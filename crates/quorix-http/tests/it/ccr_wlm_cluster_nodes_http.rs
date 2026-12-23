@@ -614,7 +614,7 @@ async fn cluster_and_nodes_remaining_http_endpoints() {
     assert_eq!(resp.status, StatusCode::OK);
     let reload = resp.json();
     assert_eq!(reload["_nodes"]["successful"], 1);
-    assert!(reload["node_results"].is_object());
+    assert_eq!(reload["nodes"]["quorix-node-1"]["name"], "quorix-node-1");
 
     let resp = node
         .post("/_nodes/quorix-node-1/reload_secure_settings", "{}")

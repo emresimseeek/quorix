@@ -184,7 +184,6 @@ impl Drop for Node {
 }
 
 const ALL_CAT_PATHS: &[&str] = &[
-    "/_cat",
     "/_cat/aliases",
     "/_cat/aliases/logs-alias",
     "/_cat/allocation",
@@ -201,7 +200,6 @@ const ALL_CAT_PATHS: &[&str] = &[
     "/_cat/nodeattrs",
     "/_cat/nodes",
     "/_cat/pending_tasks",
-    "/_cat/pit_segments",
     "/_cat/pit_segments/_all",
     "/_cat/plugins",
     "/_cat/recovery",
@@ -213,7 +211,6 @@ const ALL_CAT_PATHS: &[&str] = &[
     "/_cat/segments/logs-a",
     "/_cat/shards",
     "/_cat/shards/logs-a",
-    "/_cat/snapshots",
     "/_cat/snapshots/my-repo",
     "/_cat/tasks",
     "/_cat/templates",
@@ -223,12 +220,42 @@ const ALL_CAT_PATHS: &[&str] = &[
 ];
 
 const ALL_LIST_PATHS: &[&str] = &[
-    "/_list",
     "/_list/indices",
     "/_list/indices/logs-*",
     "/_list/shards",
     "/_list/shards/logs-*",
 ];
+
+/// Columns with a new value in every request: the clock, the load of the machine and the
+/// request itself in the list of tasks.
+const CHANGING_COLUMNS: &[&str] = &[
+    "epoch",
+    "timestamp",
+    "task_id",
+    "start_time",
+    "running_time",
+    "heap.percent",
+    "ram.percent",
+    "cpu",
+    "load_1m",
+    "load_5m",
+    "load_15m",
+    "disk.used",
+    "disk.avail",
+    "disk.percent",
+];
+
+/// Replaces the values of [`CHANGING_COLUMNS`], so that answers to two requests can be compared.
+fn steady(mut table: Value) -> Value {
+    for row in table.as_array_mut().into_iter().flatten() {
+        for name in CHANGING_COLUMNS {
+            if let Some(cell) = row.get_mut(*name) {
+                *cell = json!("*");
+            }
+        }
+    }
+    table
+}
 
 #[tokio::test]
 async fn all_24_cat_and_3_list_groups_roundtrip_all_5_formats() {
@@ -287,6 +314,22 @@ async fn all_24_cat_and_3_list_groups_roundtrip_all_5_formats() {
         StatusCode::OK
     );
 
+    assert_eq!(
+        node.put_json("/_snapshot/my-repo", r#"{"type":"sim"}"#)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        node.put_json(
+            "/_snapshot/my-repo/snap-1?wait_for_completion=true",
+            r#"{"indices":"logs-a"}"#,
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+
     let formats = [
         ("text", "text/plain"),
         ("json", "application/json"),
@@ -317,24 +360,76 @@ async fn all_24_cat_and_3_list_groups_roundtrip_all_5_formats() {
                     let _ = reply.text();
                 }
                 "json" => {
-                    let v = reply.json();
+                    let v = steady(reply.json());
                     baseline_json = Some(v);
                 }
                 "yaml" => {
-                    let v = reply.decode_xcontent(XContentType::Yaml);
+                    let v = steady(reply.decode_xcontent(XContentType::Yaml));
                     assert_eq!(Some(&v), baseline_json.as_ref(), "YAML mismatch on {path}");
                 }
                 "cbor" => {
-                    let v = reply.decode_xcontent(XContentType::Cbor);
+                    let v = steady(reply.decode_xcontent(XContentType::Cbor));
                     assert_eq!(Some(&v), baseline_json.as_ref(), "CBOR mismatch on {path}");
                 }
                 "smile" => {
-                    let v = reply.decode_xcontent(XContentType::Smile);
+                    let v = steady(reply.decode_xcontent(XContentType::Smile));
                     assert_eq!(Some(&v), baseline_json.as_ref(), "Smile mismatch on {path}");
                 }
                 _ => unreachable!(),
             }
         }
+    }
+
+    let snapshots = node.get("/_cat/snapshots/my-repo?format=json").await.json();
+    assert_eq!(snapshots.as_array().map(Vec::len), Some(1));
+    assert_eq!(snapshots[0]["id"], "snap-1");
+
+    // The two overviews are plain text in every format.
+    for (path, first, entry) in [
+        ("/_cat", "=^.^=", "/_cat/snapshots/{repository}"),
+        ("/_list", ":\u{2011}|", "/_list/shards/{index}"),
+    ] {
+        for (fmt, _) in formats {
+            let reply = node.get(&format!("{path}?format={fmt}")).await;
+            assert_eq!(reply.status, StatusCode::OK);
+            assert!(reply.content_type.starts_with("text/plain"), "{path} {fmt}");
+            assert_eq!(reply.text().lines().next(), Some(first));
+            assert!(reply.text().lines().any(|l| l == entry), "{path} {fmt}");
+        }
+    }
+
+    // Requests without the name they need, and with an unknown one.
+    for (path, status, kind, reason) in [
+        (
+            "/_cat/snapshots",
+            StatusCode::BAD_REQUEST,
+            "action_request_validation_exception",
+            "Validation Failed: 1: repository is missing;",
+        ),
+        (
+            "/_cat/pit_segments",
+            StatusCode::BAD_REQUEST,
+            "action_request_validation_exception",
+            "Validation Failed: 1: no pit ids specified;",
+        ),
+        (
+            "/_cat/snapshots/nope",
+            StatusCode::NOT_FOUND,
+            "repository_missing_exception",
+            "[nope] missing",
+        ),
+        (
+            "/_cat/snapshots/_all",
+            StatusCode::NOT_FOUND,
+            "repository_missing_exception",
+            "[_all] missing",
+        ),
+    ] {
+        let reply = node.get(path).await;
+        assert_eq!(reply.status, status, "{path}");
+        let error = &reply.json()["error"];
+        assert_eq!(error["type"], kind, "{path}");
+        assert_eq!(error["reason"], reason, "{path}");
     }
 
     // Verify Accept header negotiation works without ?format=.
@@ -377,9 +472,11 @@ async fn cat_query_params_verbose_help_projection_sort_bytes_time() {
     assert!(help.text().contains("docs.count"));
     assert!(help.text().contains("available docs"));
 
+    // The help page is text in every format.
     let help_json = node.get("/_cat/indices?help&format=json").await;
     assert_eq!(help_json.status, StatusCode::OK);
-    assert!(help_json.json().as_array().unwrap().len() >= 8);
+    assert!(help_json.content_type.starts_with("text/plain"));
+    assert_eq!(help_json.text(), help.text());
 
     // ?v + ?h= with alias & wildcard + ?s= numeric desc then lexical asc
     let sorted = node
@@ -410,10 +507,13 @@ async fn cat_query_params_verbose_help_projection_sort_bytes_time() {
             .await;
         assert_eq!(r.status, StatusCode::OK, "bytes={unit}");
     }
-    assert_eq!(
-        node.get("/_cat/indices?bytes=invalid").await.status,
-        StatusCode::BAD_REQUEST
-    );
+    // An unknown unit counts as none: the size keeps its own suffix.
+    let sizes = node
+        .get("/_cat/indices/alpha?format=json&bytes=invalid")
+        .await;
+    assert_eq!(sizes.status, StatusCode::OK);
+    let size = sizes.json()[0]["store.size"].as_str().unwrap().to_owned();
+    assert!(size.ends_with('b'), "{size}");
 
     // ?time=
     for unit in ["nanos", "micros", "ms", "s", "m", "h", "d"] {
@@ -422,10 +522,12 @@ async fn cat_query_params_verbose_help_projection_sort_bytes_time() {
             .await;
         assert_eq!(r.status, StatusCode::OK, "time={unit}");
     }
-    assert_eq!(
-        node.get("/_cat/recovery?time=bogus").await.status,
-        StatusCode::BAD_REQUEST
-    );
+    let times = node
+        .get("/_cat/recovery/alpha?format=json&time=bogus")
+        .await;
+    assert_eq!(times.status, StatusCode::OK);
+    let time = times.json()[0]["time"].as_str().unwrap().to_owned();
+    assert!(time.ends_with('s'), "{time}");
 }
 
 #[tokio::test]

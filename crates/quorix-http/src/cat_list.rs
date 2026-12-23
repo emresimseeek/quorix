@@ -1125,43 +1125,46 @@ pub(crate) const fn col_sib(
     }
 }
 
+/// First line of `GET /_cat`.
+pub const CAT_HELP_TITLE: &str = "=^.^=";
+
+/// Paths listed by `GET /_cat`, in the order of OpenSearch.
 pub const CAT_HELP_PATHS: &[&str] = &[
-    "/_cat/aliases",
-    "/_cat/aliases/{name}",
     "/_cat/allocation",
-    "/_cat/allocation/{node_id}",
-    "/_cat/cluster_manager",
-    "/_cat/count",
-    "/_cat/count/{index}",
-    "/_cat/fielddata",
-    "/_cat/fielddata/{fields}",
-    "/_cat/health",
-    "/_cat/indices",
-    "/_cat/indices/{index}",
-    "/_cat/master",
-    "/_cat/nodeattrs",
-    "/_cat/nodes",
-    "/_cat/pending_tasks",
-    "/_cat/pit_segments",
-    "/_cat/pit_segments/_all",
-    "/_cat/plugins",
-    "/_cat/recovery",
-    "/_cat/recovery/{index}",
-    "/_cat/repositories",
     "/_cat/segment_replication",
     "/_cat/segment_replication/{index}",
-    "/_cat/segments",
-    "/_cat/segments/{index}",
     "/_cat/shards",
     "/_cat/shards/{index}",
-    "/_cat/snapshots",
-    "/_cat/snapshots/{repository}",
+    "/_cat/cluster_manager",
+    "/_cat/nodes",
     "/_cat/tasks",
-    "/_cat/templates",
-    "/_cat/templates/{name}",
+    "/_cat/indices",
+    "/_cat/indices/{index}",
+    "/_cat/segments",
+    "/_cat/segments/{index}",
+    "/_cat/count",
+    "/_cat/count/{index}",
+    "/_cat/recovery",
+    "/_cat/recovery/{index}",
+    "/_cat/health",
+    "/_cat/pending_tasks",
+    "/_cat/aliases",
+    "/_cat/aliases/{alias}",
     "/_cat/thread_pool",
-    "/_cat/thread_pool/{thread_pool_patterns}",
+    "/_cat/thread_pool/{thread_pools}",
+    "/_cat/plugins",
+    "/_cat/fielddata",
+    "/_cat/fielddata/{fields}",
+    "/_cat/nodeattrs",
+    "/_cat/repositories",
+    "/_cat/snapshots/{repository}",
+    "/_cat/templates",
+    "/_cat/pit_segments",
+    "/_cat/pit_segments/{pit_id}",
 ];
+
+/// First line of `GET /_list`.
+pub const LIST_HELP_TITLE: &str = ":\u{2011}|";
 
 pub const LIST_HELP_PATHS: &[&str] = &[
     "/_list/indices",
@@ -1169,14 +1172,6 @@ pub const LIST_HELP_PATHS: &[&str] = &[
     "/_list/shards",
     "/_list/shards/{index}",
 ];
-
-pub const COLS_CAT_HELP: &[ColumnDef] = &[col(
-    "endpoint",
-    &["e"],
-    "Available _cat endpoint",
-    true,
-    false,
-)];
 
 pub use crate::cat_columns::*;
 
@@ -1187,24 +1182,27 @@ mod tests {
 
     #[test]
     fn bytes_and_time_unit_formatting() {
+        // Without a unit the value carries its suffix, with one it is a plain whole number.
         assert_eq!(format_bytes(0, None), "0b");
-        assert_eq!(format_bytes(2048, Some(ByteUnit::Kb)), "2kb");
-        assert_eq!(format_bytes(3 * 1024 * 1024, Some(ByteUnit::Mb)), "3mb");
+        assert_eq!(format_bytes(2048, None), "2kb");
+        assert_eq!(format_time_ms(5_000, None), "5s");
+        assert_eq!(format_bytes(2048, Some(ByteUnit::Kb)), "2");
+        assert_eq!(format_bytes(3 * 1024 * 1024, Some(ByteUnit::Mb)), "3");
         assert_eq!(
             format_bytes(2 * 1024 * 1024 * 1024, Some(ByteUnit::Gb)),
-            "2gb"
+            "2"
         );
         assert_eq!(
             format_bytes(2u64 * 1024 * 1024 * 1024 * 1024, Some(ByteUnit::Tb)),
-            "2tb"
+            "2"
         );
-        assert_eq!(format_time_ms(5, Some(TimeUnit::Nanos)), "5000000nanos");
-        assert_eq!(format_time_ms(5, Some(TimeUnit::Micros)), "5000micros");
-        assert_eq!(format_time_ms(500, Some(TimeUnit::Millis)), "500ms");
-        assert_eq!(format_time_ms(5_000, Some(TimeUnit::Seconds)), "5s");
-        assert_eq!(format_time_ms(120_000, Some(TimeUnit::Minutes)), "2m");
-        assert_eq!(format_time_ms(7_200_000, Some(TimeUnit::Hours)), "2h");
-        assert_eq!(format_time_ms(172_800_000, Some(TimeUnit::Days)), "2d");
+        assert_eq!(format_time_ms(5, Some(TimeUnit::Nanos)), "5000000");
+        assert_eq!(format_time_ms(5, Some(TimeUnit::Micros)), "5000");
+        assert_eq!(format_time_ms(500, Some(TimeUnit::Millis)), "500");
+        assert_eq!(format_time_ms(5_000, Some(TimeUnit::Seconds)), "5");
+        assert_eq!(format_time_ms(120_000, Some(TimeUnit::Minutes)), "2");
+        assert_eq!(format_time_ms(7_200_000, Some(TimeUnit::Hours)), "2");
+        assert_eq!(format_time_ms(172_800_000, Some(TimeUnit::Days)), "2");
     }
 
     #[test]

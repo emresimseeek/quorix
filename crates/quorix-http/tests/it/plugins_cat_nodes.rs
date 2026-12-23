@@ -163,8 +163,8 @@ async fn cat_plugins_text_verbose_and_json() {
         "header missing version: {header}"
     );
     assert!(
-        header.contains("description"),
-        "header missing description: {header}"
+        !header.contains("description"),
+        "description is shown only when asked for: {header}"
     );
     assert_eq!(lines.count(), expected_count);
 

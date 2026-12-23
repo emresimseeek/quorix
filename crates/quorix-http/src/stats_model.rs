@@ -716,7 +716,7 @@ mod tests {
         let err = unrecognized_metrics("/_stats/fieldata", &["fieldata"], &known).unwrap();
         assert_eq!(
             err.to_string(),
-            "request [/_stats/fieldata] contains unrecognized metric: [fieldata] -> did you mean [fielddata]?"
+            "illegal_argument_exception (400): request [/_stats/fieldata] contains unrecognized metric: [fieldata] -> did you mean [fielddata]?"
         );
         assert!(unrecognized_metrics("/_stats", &["docs"], &known).is_none());
     }

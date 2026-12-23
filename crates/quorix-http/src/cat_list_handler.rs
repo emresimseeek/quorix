@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hyper::body::Bytes;
-use hyper::header::CONTENT_TYPE;
+use hyper::header::{CONTENT_TYPE, HeaderValue};
 use hyper::{Response, StatusCode};
 use quorix_common::{QuorixError, QuorixResult, SecurityContext};
 use quorix_query::{MatchAllQuery, Query};
@@ -13,15 +13,17 @@ use quorix_search::CountRequest;
 
 use crate::cat_cluster;
 use crate::cat_list::{
-    CAT_HELP_PATHS, COLS_CAT_ALIASES, COLS_CAT_COUNT, COLS_CAT_FIELDDATA, COLS_CAT_HELP,
+    CAT_HELP_PATHS, CAT_HELP_TITLE, COLS_CAT_ALIASES, COLS_CAT_COUNT, COLS_CAT_FIELDDATA,
     COLS_CAT_INDICES, COLS_CAT_PIT_SEGMENTS, COLS_CAT_REPOSITORIES, COLS_CAT_SEGMENT_REPLICATION,
     COLS_CAT_SEGMENTS, COLS_CAT_SHARDS, COLS_CAT_SNAPSHOTS, COLS_CAT_TASKS, COLS_CAT_TEMPLATES,
-    LIST_HELP_PATHS, RenderedTable, TabularOptions, format_bytes, format_time_ms,
-    matches_any_pattern, paginate_cursor_rows, render_list_page, render_table, row_of,
+    LIST_HELP_PATHS, LIST_HELP_TITLE, RenderedTable, TEXT_PLAIN_CONTENT_TYPE, TabularOptions,
+    format_bytes, format_time_ms, matches_any_pattern, paginate_cursor_rows, render_list_page,
+    render_table, row_of,
 };
 use crate::engine::SingleNodeEngine;
 use crate::handshake::NodeHandshakeInfo;
 use crate::server::{FullBytesBody, HttpRequestContext};
+use crate::snapshot_handler::snap_err_resp;
 
 type Resp = Response<FullBytesBody>;
 
@@ -104,7 +106,7 @@ pub async fn dispatch_cat_or_list_with_security(
         };
 
     let res = match group {
-        "cat.help" => op_cat_help(&opts),
+        "cat.help" => Ok(help_page(CAT_HELP_TITLE, CAT_HELP_PATHS)),
         "cat.aliases" => op_cat_aliases(engine, ctx, &opts, sec).await,
         "cat.allocation" => cat_cluster::cat_allocation(engine, ctx, &opts, sec).await,
         "cat.cluster_manager" | "cat.master" => {
@@ -117,6 +119,11 @@ pub async fn dispatch_cat_or_list_with_security(
         "cat.nodeattrs" => cat_cluster::cat_nodeattrs(engine, &opts, sec),
         "cat.nodes" => cat_cluster::cat_nodes(engine, &opts, sec),
         "cat.pending_tasks" => cat_cluster::cat_pending_tasks(&opts, sec),
+        "cat.pit_segments" if !opts.help && ctx.body.trim_ascii().is_empty() => {
+            Err(QuorixError::ActionRequestValidation {
+                reason: "Validation Failed: 1: no pit ids specified;".to_owned(),
+            })
+        }
         "cat.pit_segments" | "cat.all_pit_segments" => {
             render_table(COLS_CAT_PIT_SEGMENTS, Vec::new(), &opts, sec, Some("index"))
         }
@@ -143,11 +150,11 @@ pub async fn dispatch_cat_or_list_with_security(
         "cat.segment_replication" => op_cat_segment_replication(engine, ctx, &opts, sec).await,
         "cat.segments" => op_cat_segments(engine, ctx, &opts, sec).await,
         "cat.shards" => op_cat_shards(engine, ctx, &opts, sec).await,
-        "cat.snapshots" => op_cat_snapshots(engine, ctx, &opts, sec).await,
+        "cat.snapshots" => return Some(op_cat_snapshots(engine, ctx, &opts, sec).await),
         "cat.tasks" => op_cat_tasks(engine, ctx, &opts, sec),
         "cat.templates" => op_cat_templates(engine, ctx, &opts, sec).await,
         "cat.thread_pool" => cat_cluster::cat_thread_pool(engine, ctx, &opts, sec).await,
-        "list.help" => op_list_help(&opts),
+        "list.help" => Ok(help_page(LIST_HELP_TITLE, LIST_HELP_PATHS)),
         "list.indices" => op_list_indices(engine, ctx, &opts, sec).await,
         "list.shards" => op_list_shards(engine, ctx, &opts, sec).await,
         _ => return None,
@@ -156,32 +163,17 @@ pub async fn dispatch_cat_or_list_with_security(
     Some(res.map(to_response))
 }
 
-fn op_cat_help(opts: &TabularOptions) -> QuorixResult<RenderedTable> {
-    let rows = CAT_HELP_PATHS
-        .iter()
-        .map(|p| vec![(*p).to_owned()])
-        .collect();
-    render_table(
-        COLS_CAT_HELP,
-        rows,
-        opts,
-        &SecurityContext::unrestricted(),
-        None,
-    )
-}
-
-fn op_list_help(opts: &TabularOptions) -> QuorixResult<RenderedTable> {
-    let rows = LIST_HELP_PATHS
-        .iter()
-        .map(|p| vec![(*p).to_owned()])
-        .collect();
-    render_table(
-        COLS_CAT_HELP,
-        rows,
-        opts,
-        &SecurityContext::unrestricted(),
-        None,
-    )
+/// `GET /_cat` and `GET /_list`: a list of paths, always plain text whatever `format` says.
+fn help_page(title: &str, paths: &[&str]) -> RenderedTable {
+    let mut body = format!("{title}\n");
+    for path in paths {
+        body.push_str(path);
+        body.push('\n');
+    }
+    RenderedTable {
+        content_type: HeaderValue::from_static(TEXT_PLAIN_CONTENT_TYPE),
+        body: body.into_bytes(),
+    }
 }
 
 async fn op_cat_aliases(
@@ -562,66 +554,52 @@ fn op_cat_tasks(
     render_table(columns, rows, &opts, sec, None)
 }
 
+/// `_cat/snapshots/{repository}`: the snapshots of exactly one repository; `_all` and patterns
+/// are names like any other.
 async fn op_cat_snapshots(
     engine: &Arc<SingleNodeEngine>,
     ctx: &HttpRequestContext,
     opts: &TabularOptions,
     sec: &SecurityContext,
-) -> QuorixResult<RenderedTable> {
-    let snapshots = engine.snapshot_engine();
-    let ignore_unavailable = ctx
-        .query
-        .extra
-        .get("ignore_unavailable")
-        .is_some_and(|v| v.is_empty() || v == "true");
-    let repos: Vec<String> = match ctx.matched.param("repository") {
-        Some(raw) if raw != "_all" => raw.split(',').map(str::to_owned).collect(),
-        _ => snapshots
-            .repositories()
-            .list()
-            .into_iter()
-            .map(|r| r.name)
-            .collect(),
+) -> QuorixResult<Resp> {
+    if opts.help {
+        return render_table(COLS_CAT_SNAPSHOTS, Vec::new(), opts, sec, None).map(to_response);
+    }
+    let Some(repo) = ctx.matched.param("repository") else {
+        return Err(QuorixError::ActionRequestValidation {
+            reason: "Validation Failed: 1: repository is missing;".to_owned(),
+        });
+    };
+    let found = match engine.snapshot_engine().get_snapshots(repo, "_all").await {
+        Ok(found) => found,
+        Err(err) => return Ok(snap_err_resp(&err)),
     };
     let mut rows = Vec::new();
-    for repo in repos {
-        let found = match snapshots.get_snapshots(&repo, "_all").await {
-            Ok(found) => found,
-            Err(_) if ignore_unavailable => continue,
-            Err(err) => {
-                return Err(QuorixError::ResourceNotFound {
-                    resource_type: "repository".to_owned(),
-                    resource_id: repo.clone(),
-                    reason: err.to_string(),
-                });
-            }
-        };
-        for snap in found {
-            let start = snap.start_time_in_millis / 1_000;
-            let end = snap.end_time_in_millis / 1_000;
-            let took = snap
-                .end_time_in_millis
-                .saturating_sub(snap.start_time_in_millis);
-            rows.push(row_of(
-                COLS_CAT_SNAPSHOTS,
-                vec![
-                    ("id", snap.snapshot.clone()),
-                    ("status", snap.state.as_str().to_owned()),
-                    ("start_epoch", start.to_string()),
-                    ("start_time", format_hms_utc(start)),
-                    ("end_epoch", end.to_string()),
-                    ("end_time", format_hms_utc(end)),
-                    ("duration", crate::cat_list::format_time_ms(took, opts.time)),
-                    ("indices", snap.indices.len().to_string()),
-                    ("successful_shards", snap.successful_shards.to_string()),
-                    ("failed_shards", snap.failed_shards.to_string()),
-                    ("total_shards", snap.total_shards.to_string()),
-                    ("reason", snap.failures.join(", ")),
-                ],
-            ));
-        }
+    for snap in found {
+        let start = snap.start_time_in_millis / 1_000;
+        let end = snap.end_time_in_millis / 1_000;
+        let took = snap
+            .end_time_in_millis
+            .saturating_sub(snap.start_time_in_millis);
+        rows.push(row_of(
+            COLS_CAT_SNAPSHOTS,
+            vec![
+                ("id", snap.snapshot.clone()),
+                ("status", snap.state.as_str().to_owned()),
+                ("start_epoch", start.to_string()),
+                ("start_time", format_hms_utc(start)),
+                ("end_epoch", end.to_string()),
+                ("end_time", format_hms_utc(end)),
+                ("duration", crate::cat_list::format_time_ms(took, opts.time)),
+                ("indices", snap.indices.len().to_string()),
+                ("successful_shards", snap.successful_shards.to_string()),
+                ("failed_shards", snap.failed_shards.to_string()),
+                ("total_shards", snap.total_shards.to_string()),
+                ("reason", snap.failures.join(", ")),
+            ],
+        ));
     }
-    render_table(COLS_CAT_SNAPSHOTS, rows, opts, sec, None)
+    render_table(COLS_CAT_SNAPSHOTS, rows, opts, sec, None).map(to_response)
 }
 
 async fn op_cat_templates(

@@ -546,6 +546,7 @@ impl JacksonStrictValidator {
                     "aggregations",
                     "transport",
                     "total_indexing_buffer",
+                    "total_indexing_buffer_in_bytes",
                 ],
             );
             self.require_str(&nctx, node, "name");

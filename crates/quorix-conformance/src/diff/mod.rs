@@ -90,6 +90,8 @@ impl Default for DiffMaskConfig {
             "$.nodes.*.settings.node.name",
             "$.nodes.*.process.uptime",
             "$.nodes.*.process.uptime_in_millis",
+            "$.nodes.*.jvm.uptime",
+            "$.nodes.*.jvm.uptime_in_millis",
             "$[0].name",
             "$[0].node",
             "$[0].cluster",

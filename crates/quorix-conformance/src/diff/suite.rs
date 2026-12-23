@@ -751,7 +751,11 @@ impl CoreGoldenSuite {
                     .mask_key("fs")
                     .mask_key("http")
                     .mask_key("indices")
-                    .mask_key("roles"),
+                    .mask_key("roles")
+                    // Memory of the process, another number on every node.
+                    .mask_path("$.nodes.*.jvm.mem.heap_used_in_bytes")
+                    .mask_path("$.nodes.*.jvm.mem.heap_committed_in_bytes")
+                    .mask_path("$.nodes.*.jvm.mem.heap_max_in_bytes"),
             ),
         );
 

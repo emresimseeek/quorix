@@ -32,7 +32,7 @@ fn json_resp(status: u16, body: String) -> Resp {
     resp
 }
 
-fn snap_err_resp(err: &SnapshotError) -> Resp {
+pub(crate) fn snap_err_resp(err: &SnapshotError) -> Resp {
     let status = err.status_code();
     let ty = err.error_type();
     let reason = escape_json(&err.to_string());

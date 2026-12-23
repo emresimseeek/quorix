@@ -216,6 +216,31 @@ async fn cluster_allocation_explain_and_reroute_http() {
     assert_eq!(ej["index"], "orders");
     assert_eq!(ej["shard"], 0);
     assert_eq!(ej["primary"], true);
+    // A started copy names its node and has no decisions about other nodes.
+    assert_eq!(ej["current_state"], "started");
+    assert_eq!(ej["current_node"]["name"], "quorix-node-1");
+    assert_eq!(ej["can_remain_on_current_node"], "yes");
+    assert!(ej.get("node_allocation_decisions").is_none());
+
+    let explain = node
+        .send(
+            Method::GET,
+            "/_cluster/allocation/explain",
+            r#"{"index":"orders","shard":0,"primary":false}"#,
+        )
+        .await;
+    assert_eq!(explain.status, StatusCode::OK);
+    let ej = explain.json();
+    assert_eq!(ej["current_state"], "unassigned");
+    assert_eq!(ej["can_allocate"], "no");
+    assert_eq!(
+        ej["allocate_explanation"],
+        "cannot allocate because allocation is not permitted to any of the nodes"
+    );
+    assert_eq!(
+        ej["node_allocation_decisions"][0]["deciders"][0]["decider"],
+        "same_shard"
+    );
     assert!(
         ej["node_allocation_decisions"]
             .as_array()

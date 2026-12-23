@@ -925,10 +925,10 @@ mod tests {
         let primary = rows.iter().find(|r| r[1] == "0" && r[2] == "p").unwrap();
         assert_eq!(primary[3], "STARTED");
         assert_eq!(primary[4], "3");
-        assert_eq!(primary[7], "first");
+        assert_eq!(primary[8], "first");
         let replica = rows.iter().find(|r| r[1] == "0" && r[2] == "r").unwrap();
         assert_eq!(replica[3], "INITIALIZING");
-        assert_eq!(replica[7], "second");
+        assert_eq!(replica[8], "second");
         assert_eq!(replica[4], "");
     }
 
@@ -978,9 +978,12 @@ mod tests {
         let rows = allocation_rows(&view, view.nodes(), &sizes, |b| b.to_string(), true);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0][0], "2");
-        assert_eq!(
-            node_rows(&view, view.nodes(), false, |b| b.to_string())[0][8],
-            "*"
-        );
+        let manager = COLS_CAT_NODES
+            .iter()
+            .position(|c| c.name == "cluster_manager")
+            .unwrap();
+        let nodes = node_rows(&view, view.nodes(), false, |b| b.to_string());
+        assert_eq!(nodes[0][manager], "*");
+        assert_eq!(nodes[1][manager], "-");
     }
 }

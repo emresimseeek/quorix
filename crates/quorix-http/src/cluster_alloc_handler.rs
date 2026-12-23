@@ -254,7 +254,7 @@ fn op_allocation_explain(
             if include_disk {
                 out.extend_from_slice(b",\"cluster_info\":{\"nodes\":{},\"shard_sizes\":{}}");
             }
-            out.extend_from_slice(b",\"can_allocate\":\"no\",\"allocate_explanation\":\"Cannot allocate because allocation is not permitted to any of the nodes: a node holds one copy of a shard\",\"node_allocation_decisions\":[");
+            out.extend_from_slice(b",\"can_allocate\":\"no\",\"allocate_explanation\":\"cannot allocate because allocation is not permitted to any of the nodes\",\"node_allocation_decisions\":[");
             for (i, node) in view.nodes().iter().enumerate() {
                 if i > 0 {
                     out.push(b',');
@@ -265,7 +265,25 @@ fn op_allocation_explain(
                 write_json_str(&mut out, &node.name);
                 out.extend_from_slice(b",\"transport_address\":");
                 write_json_str(&mut out, &node.data_addr);
-                out.extend_from_slice(b",\"node_decision\":\"no\"}");
+                out.extend_from_slice(b",\"node_decision\":\"no\",\"weight_ranking\":");
+                write_u64(&mut out, i as u64 + 1);
+                // A node that holds a copy of the shard refuses a second one.
+                let held = index.routing.iter().find(|r| {
+                    r.shard_id == routing.shard_id && r.node_id.as_ref() == Some(&node.id)
+                });
+                if let Some(copy) = held {
+                    out.extend_from_slice(b",\"deciders\":[{\"decider\":\"same_shard\",\"decision\":\"NO\",\"explanation\":");
+                    let text = format!(
+                        "a copy of this shard is already allocated to this node [[{index_name}][{shard}], node[{}], [{}], s[{}], a[id={}]]",
+                        node.id.as_str(),
+                        if copy.primary { "P" } else { "R" },
+                        copy.state.as_str(),
+                        crate::cluster_report::allocation_id(index, shard, &node.id)
+                    );
+                    write_json_str(&mut out, &text);
+                    out.extend_from_slice(b"}]");
+                }
+                out.push(b'}');
             }
             out.extend_from_slice(b"]}");
         }
