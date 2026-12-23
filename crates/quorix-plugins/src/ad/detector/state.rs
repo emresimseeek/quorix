@@ -213,6 +213,7 @@ fn task_from_json(value: &AdJson) -> Result<AdTask, String> {
             .get("results_written")
             .and_then(AdJson::as_u64)
             .unwrap_or(0),
+        current_piece_ms: value.get("current_piece").and_then(AdJson::as_u64),
         error: value.get_str("error").map(str::to_owned),
     })
 }

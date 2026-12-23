@@ -312,6 +312,8 @@ pub struct AdTask {
     pub detection_date_range: Option<DetectionDateRange>,
     /// Number of anomaly result documents written by this task.
     pub results_written: u64,
+    /// Start of the next window of a historical task that has not been scored yet.
+    pub current_piece_ms: Option<u64>,
     /// Error message when `state == TaskState::Failed`.
     pub error: Option<String>,
 }
@@ -337,6 +339,9 @@ impl AdTask {
             obj.insert("detection_date_range", range.to_json());
         }
         obj.insert("results_written", AdJson::u64(self.results_written));
+        if let Some(piece) = self.current_piece_ms {
+            obj.insert("current_piece", AdJson::u64(piece));
+        }
         if let Some(ref err) = self.error {
             obj.insert("error", AdJson::string(err));
         }
@@ -810,6 +815,19 @@ impl AdEngine {
         }
     }
 
+    /// Remembers where a historical task goes on after a restart.
+    pub fn set_task_progress(&self, task_id: &str, next_window_start_ms: u64) {
+        if let Some(task) = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tasks
+            .get_mut(task_id)
+        {
+            task.current_piece_ms = Some(next_window_start_ms);
+        }
+    }
+
     /// Ends a task with `state` and, for a failure, the reason.
     pub fn finish_task(&self, task_id: &str, state: TaskState, error: Option<String>) {
         let now = self.now_ms();
@@ -818,6 +836,8 @@ impl AdEngine {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let detector_id = match inner.tasks.get_mut(task_id) {
+            // A task that was stopped meanwhile stays stopped.
+            Some(task) if task.state != TaskState::Running => return,
             Some(task) => {
                 task.state = state;
                 task.execution_end_time_ms = Some(now);
@@ -1012,9 +1032,10 @@ impl AdEngine {
             (true, false) => "HISTORICAL_SINGLE_ENTITY",
             (true, true) => "HISTORICAL_HC_DETECTOR",
         };
-        state.detector.running = true;
-        state.detector.enabled_time_ms = Some(now);
+        // A historical analysis runs as a task; only a real-time start turns the detector on.
         if !is_historical {
+            state.detector.running = true;
+            state.detector.enabled_time_ms = Some(now);
             state.last_window_end_ms = None;
         }
         let interval_ms = state.detector.detection_interval_minutes.max(1) * 60_000;
@@ -1044,6 +1065,7 @@ impl AdEngine {
             execution_end_time_ms: None,
             detection_date_range: effective_range,
             results_written: 0,
+            current_piece_ms: None,
             error: None,
         };
         inner.tasks.insert(task_id, task.clone());
@@ -1228,7 +1250,9 @@ impl AdEngine {
     pub fn result_document(&self, record: &AnomalyResultRecord) -> AdJson {
         let mut source = record.to_json();
         source.insert("schema_version", AdJson::u64(5));
-        source.insert("execution_end_time", AdJson::u64(record.data_end_time_ms));
+        let executed = self.now_ms();
+        source.insert("execution_start_time", AdJson::u64(executed));
+        source.insert("execution_end_time", AdJson::u64(executed));
         let Some(detector) = self.get_detector(&record.detector_id) else {
             return source;
         };

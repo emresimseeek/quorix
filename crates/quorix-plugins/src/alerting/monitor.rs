@@ -1635,7 +1635,12 @@ pub fn build_context(
         let mut trigger_obj = JsonValue::object();
         trigger_obj.insert("id", JsonValue::string(&trigger.id));
         trigger_obj.insert("name", JsonValue::string(&trigger.name));
-        trigger_obj.insert("severity", JsonValue::u64(u64::from(trigger.severity)));
+        // OpenSearch keeps the severity of a trigger as text.
+        if trigger.raw.is_some() {
+            trigger_obj.insert("severity", JsonValue::string(trigger.severity.to_string()));
+        } else {
+            trigger_obj.insert("severity", JsonValue::u64(u64::from(trigger.severity)));
+        }
         ctx.insert("trigger", trigger_obj);
     }
     ctx.insert("results", JsonValue::Array(results.to_vec()));

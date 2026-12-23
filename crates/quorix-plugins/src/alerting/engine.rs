@@ -1069,6 +1069,8 @@ impl AlertingEngine {
         let mut state = self.lock_state();
         let count = state.monitors.len();
         state.monitors.clear();
+        let state = &mut *state;
+        state.runs.retain(|id, _| state.workflows.contains_key(id));
         count
     }
 
@@ -1197,6 +1199,7 @@ impl AlertingEngine {
             if_primary_term,
         )?;
         state.workflows.remove(id);
+        state.runs.remove(id);
         for alert in &mut state.alerts {
             if alert.workflow_id.as_deref() == Some(id) {
                 alert.state = AlertState::Deleted;
@@ -1210,6 +1213,8 @@ impl AlertingEngine {
         let mut state = self.lock_state();
         let count = state.workflows.len();
         state.workflows.clear();
+        let state = &mut *state;
+        state.runs.retain(|id, _| state.monitors.contains_key(id));
         count
     }
 

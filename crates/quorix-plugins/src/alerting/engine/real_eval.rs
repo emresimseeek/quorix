@@ -322,6 +322,12 @@ impl AlertingEngine {
             let excess = state.findings.len() - MAX_FINDINGS;
             state.findings.drain(..excess);
         }
+        if state.action_last_notification.len() > state.alerts.len() {
+            let known: BTreeSet<String> = state.alerts.iter().map(|a| a.id.clone()).collect();
+            state
+                .action_last_notification
+                .retain(|(alert_id, _), _| known.contains(alert_id));
+        }
     }
 
     /// Evaluates a monitor that was written in the format of OpenSearch.
@@ -344,15 +350,19 @@ impl AlertingEngine {
             MonitorInput::ClusterMetrics { .. } => {
                 self.backend.cluster_metrics(&real.input, &monitor.creator)
             }
-            _ => self.backend.search_raw(
-                &SearchRequest {
-                    indices: monitor.indices.clone(),
-                    query: monitor.query.clone(),
-                    size: 0,
-                    bucket_field: None,
-                },
-                &monitor.creator,
-            ),
+            _ => self
+                .render_period(&monitor.query, period_start_ms, period_end_ms)
+                .and_then(|query| {
+                    self.backend.search_raw(
+                        &SearchRequest {
+                            indices: monitor.indices.clone(),
+                            query,
+                            size: 0,
+                            bucket_field: None,
+                        },
+                        &monitor.creator,
+                    )
+                }),
         };
         let response = match response {
             Ok(response) => response,
@@ -405,7 +415,7 @@ impl AlertingEngine {
                             &monitor.name,
                             monitor.monitor_type,
                             Some(trigger),
-                            &results,
+                            &[],
                             period_start_ms,
                             period_end_ms,
                             Some(bucket),
@@ -464,6 +474,27 @@ impl AlertingEngine {
         }
         eval.raw_results = results;
         eval
+    }
+
+    /// Fills `{{period_start}}` and `{{period_end}}` (epoch milliseconds) into the search of a
+    /// monitor, as OpenSearch does before it runs the search.
+    fn render_period(
+        &self,
+        query: &JsonValue,
+        start_ms: u64,
+        end_ms: u64,
+    ) -> Result<JsonValue, String> {
+        let text = query.to_json_string();
+        if !text.contains("{{") {
+            return Ok(query.clone());
+        }
+        let Some(hooks) = self.hooks() else {
+            return Ok(query.clone());
+        };
+        let mut params = JsonValue::object();
+        params.insert("period_start", JsonValue::u64(start_ms));
+        params.insert("period_end", JsonValue::u64(end_ms));
+        crate::alerting::json::parse_json(&hooks.render(&text, &params)?)
     }
 
     fn evaluate_doc_level(
