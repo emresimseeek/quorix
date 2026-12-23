@@ -186,6 +186,14 @@ impl IngestDoc {
 }
 
 impl IngestDoc {
+    /// Takes the version and concurrency settings of the request, so processors see them.
+    pub fn seed_write_options(&mut self, opts: &crate::engine::WriteOptions) {
+        self.version = opts.version.and_then(|v| i64::try_from(v).ok());
+        self.version_type.clone_from(&opts.version_type);
+        self.if_seq_no = opts.if_seq_no;
+        self.if_primary_term = opts.if_primary_term.and_then(|v| i64::try_from(v).ok());
+    }
+
     /// A document with the given parts and the ingest timestamp.
     #[must_use]
     pub fn new(

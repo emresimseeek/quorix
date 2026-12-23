@@ -9,8 +9,10 @@
 pub mod config;
 pub mod doc;
 pub mod extra;
+pub mod geoip;
 pub mod grok;
 pub mod hash;
+pub mod mmdb;
 pub mod node_info;
 pub mod processors;
 
@@ -35,6 +37,57 @@ pub struct SimulateDocOutcome {
     pub doc: Option<IngestDoc>,
     pub error: Option<QuorixError>,
     pub processor_results: Vec<ProcessorTraceEntry>,
+}
+
+static INGEST_DOCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static INGEST_FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static INGEST_MILLIS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Documents run through pipelines, failures among them, and the time spent, in milliseconds.
+#[must_use]
+pub fn ingest_counters() -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        INGEST_DOCS.load(Relaxed),
+        INGEST_FAILED.load(Relaxed),
+        INGEST_MILLIS.load(Relaxed),
+    )
+}
+
+type PipelineCounters = std::sync::Mutex<BTreeMap<String, (u64, u64, u64)>>;
+static PIPELINE_COUNTERS: PipelineCounters = std::sync::Mutex::new(BTreeMap::new());
+/// Pipelines tracked individually; further ones are counted in the total only.
+const MAX_TRACKED_PIPELINES: usize = 1024;
+
+/// Per pipeline id: documents, failures and milliseconds.
+#[must_use]
+pub fn pipeline_counters() -> BTreeMap<String, (u64, u64, u64)> {
+    PIPELINE_COUNTERS
+        .lock()
+        .map(|m| m.clone())
+        .unwrap_or_default()
+}
+
+fn count_pipeline(id: &str, docs: usize, failed: usize, started: std::time::Instant) {
+    if let Ok(mut map) = PIPELINE_COUNTERS.lock() {
+        if !map.contains_key(id) && map.len() >= MAX_TRACKED_PIPELINES {
+            return;
+        }
+        let e = map.entry(id.to_owned()).or_insert((0, 0, 0));
+        e.0 += docs as u64;
+        e.1 += failed as u64;
+        e.2 += u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    }
+}
+
+fn count_ingest(docs: usize, failed: usize, started: std::time::Instant) {
+    use std::sync::atomic::Ordering::Relaxed;
+    INGEST_DOCS.fetch_add(docs as u64, Relaxed);
+    INGEST_FAILED.fetch_add(failed as u64, Relaxed);
+    INGEST_MILLIS.fetch_add(
+        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        Relaxed,
+    );
 }
 
 /// High-level pipeline executor backed by a [`ClusterState`] snapshot.
@@ -69,6 +122,19 @@ impl PipelineExecutor {
         doc: &mut IngestDoc,
         neural: Option<&dyn NeuralInferenceProvider>,
     ) -> QuorixResult<bool> {
+        let started = std::time::Instant::now();
+        let result = Self::execute_chain_inner(state, initial_id, final_id, doc, neural);
+        count_ingest(1, usize::from(result.is_err()), started);
+        result
+    }
+
+    fn execute_chain_inner(
+        state: &ClusterState,
+        initial_id: Option<&str>,
+        final_id: Option<&str>,
+        doc: &mut IngestDoc,
+        neural: Option<&dyn NeuralInferenceProvider>,
+    ) -> QuorixResult<bool> {
         let lookup = |id: &str| Self::load_pipeline(state, id);
         if let Some(pid) = initial_id
             && pid != "_none"
@@ -80,7 +146,10 @@ impl PipelineExecutor {
                         reason: format!("pipeline with id [{pid}] does not exist"),
                     })?;
             let def = PipelineDef::parse(&pipeline.id, pipeline.definition_json.as_bytes())?;
-            let _ = execute_pipeline_with_neural(&def, doc, &lookup, neural, false, 0)?;
+            let at = std::time::Instant::now();
+            let run = execute_pipeline_with_neural(&def, doc, &lookup, neural, false, 0);
+            count_pipeline(&pipeline.id, 1, usize::from(run.is_err()), at);
+            let _ = run?;
             if doc.dropped {
                 return Ok(true);
             }
@@ -95,7 +164,10 @@ impl PipelineExecutor {
                         reason: format!("pipeline with id [{fid}] does not exist"),
                     })?;
             let def = PipelineDef::parse(&pipeline.id, pipeline.definition_json.as_bytes())?;
-            let _ = execute_pipeline_with_neural(&def, doc, &lookup, neural, false, 0)?;
+            let at = std::time::Instant::now();
+            let run = execute_pipeline_with_neural(&def, doc, &lookup, neural, false, 0);
+            count_pipeline(&pipeline.id, 1, usize::from(run.is_err()), at);
+            let _ = run?;
             if doc.dropped {
                 return Ok(true);
             }
@@ -106,6 +178,23 @@ impl PipelineExecutor {
     /// Executes a stored pipeline chain across a batch of documents, coalescing `text_embedding`
     /// and `sparse_encoding` steps into batched provider invocations.
     pub fn execute_batch_chain_with_neural(
+        state: &ClusterState,
+        initial_id: Option<&str>,
+        final_id: Option<&str>,
+        docs: &mut [IngestDoc],
+        neural: Option<&dyn NeuralInferenceProvider>,
+    ) -> QuorixResult<Vec<Option<QuorixError>>> {
+        let started = std::time::Instant::now();
+        let result = Self::execute_batch_inner(state, initial_id, final_id, docs, neural);
+        let failed = match &result {
+            Ok(errs) => errs.iter().filter(|e| e.is_some()).count(),
+            Err(_) => docs.len(),
+        };
+        count_ingest(docs.len(), failed, started);
+        result
+    }
+
+    fn execute_batch_inner(
         state: &ClusterState,
         initial_id: Option<&str>,
         final_id: Option<&str>,
@@ -125,7 +214,13 @@ impl PipelineExecutor {
                         reason: format!("pipeline with id [{pid}] does not exist"),
                     })?;
             let def = PipelineDef::parse(&pipeline.id, pipeline.definition_json.as_bytes())?;
-            let stage_errs = execute_pipeline_batch_with_neural(&def, docs, &lookup, neural, 0)?;
+            let at = std::time::Instant::now();
+            let stage = execute_pipeline_batch_with_neural(&def, docs, &lookup, neural, 0);
+            let failed = stage
+                .as_ref()
+                .map_or(docs.len(), |e| e.iter().filter(|x| x.is_some()).count());
+            count_pipeline(&pipeline.id, docs.len(), failed, at);
+            let stage_errs = stage?;
             for (slot, err) in errors.iter_mut().zip(stage_errs) {
                 if slot.is_none() {
                     *slot = err;

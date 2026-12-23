@@ -61,6 +61,7 @@ use quorix_search::{
     SearchRequest, SearchResponse, SnapshotContextRegistry, SnapshotRegistryConfig,
 };
 
+use crate::ingest_update::dropped_update_outcome;
 use crate::json_out::write_arena_value;
 use crate::sax::{ArenaValue, DedupObject, DocArenaPool, SourceCodecPath, parse_document_dedup};
 use crate::segment_sink::{SearchSegmentSink, SegmentFileStore};
@@ -599,6 +600,8 @@ pub struct UpdateRequest {
     pub detect_noop: bool,
     /// Accepted for API compatibility (writes are serialized per shard).
     pub retry_on_conflict: u32,
+    /// The update is an item of a `_bulk` request.
+    pub via_bulk: bool,
 }
 
 impl Default for UpdateRequest {
@@ -611,6 +614,7 @@ impl Default for UpdateRequest {
             doc_as_upsert: false,
             detect_noop: true,
             retry_on_conflict: 0,
+            via_bulk: false,
         }
     }
 }
@@ -6964,6 +6968,7 @@ impl SingleNodeEngine {
                         opts.routing.clone(),
                         canonical,
                     )?;
+                    ingest_doc.seed_write_options(opts);
                     let neural = self.effective_neural_provider();
                     let dropped = crate::ingest::PipelineExecutor::execute_chain_with_neural(
                         &state_snapshot,
@@ -7668,8 +7673,13 @@ impl SingleNodeEngine {
             });
         }
         let target = self.resolve_write_alias_target(index)?;
-        let shard = self.shard(target.as_deref().unwrap_or(index))?;
+        let shard = match target.as_deref() {
+            Some(t) => self.shard(t)?,
+            // An update creates a missing index like any other write.
+            None => self.ensure_index(index)?,
+        };
         let user_concurrency = opts.concurrency()?;
+        let pipes = self.update_pipelines(&shard.name, opts.pipeline.as_deref());
         let mut guard = Self::lock(&shard);
         self.check_write_allowed(&guard.metadata)?;
         let state = &mut *guard;
@@ -7689,6 +7699,22 @@ impl SingleNodeEngine {
                     let seed = match &request.upsert {
                         Some(upsert) => canonical_source(&mut state.arena, upsert)?,
                         None => b"{}".to_vec(),
+                    };
+                    // A bulk item runs the pipelines on the upsert document before the script.
+                    let seed = match (&pipes, request.via_bulk, &request.upsert) {
+                        (Some(p), true, Some(_)) => {
+                            match self.run_update_pipelines(
+                                p,
+                                &shard.name,
+                                id,
+                                update_routing.clone(),
+                                &seed,
+                            )? {
+                                Some(piped) => piped,
+                                None => return Ok((dropped_update_outcome(&shard.name, id), None)),
+                            }
+                        }
+                        _ => seed,
                     };
                     let mut mutator =
                         quorix_query::CompiledSourceMutator::compile_update(script_spec)?;
@@ -7717,10 +7743,47 @@ impl SingleNodeEngine {
                         quorix_query::CtxOp::Index => mutation.updated_source.unwrap_or(seed),
                     }
                 } else if let Some(upsert) = &request.upsert {
-                    canonical_source(&mut state.arena, upsert)?
+                    let source = canonical_source(&mut state.arena, upsert)?;
+                    match &pipes {
+                        Some(p) if request.via_bulk => {
+                            match self.run_update_pipelines(
+                                p,
+                                &shard.name,
+                                id,
+                                update_routing.clone(),
+                                &source,
+                            )? {
+                                Some(piped) => piped,
+                                None => return Ok((dropped_update_outcome(&shard.name, id), None)),
+                            }
+                        }
+                        _ => source,
+                    }
                 } else if request.doc_as_upsert {
                     match &request.doc {
-                        Some(doc) => canonical_source(&mut state.arena, doc)?,
+                        Some(doc) => {
+                            let source = canonical_source(&mut state.arena, doc)?;
+                            match &pipes {
+                                Some(p) if request.via_bulk => {
+                                    match self.run_update_pipelines(
+                                        p,
+                                        &shard.name,
+                                        id,
+                                        update_routing.clone(),
+                                        &source,
+                                    )? {
+                                        Some(piped) => piped,
+                                        None => {
+                                            return Ok((
+                                                dropped_update_outcome(&shard.name, id),
+                                                None,
+                                            ));
+                                        }
+                                    }
+                                }
+                                _ => source,
+                            }
+                        }
                         None => {
                             return Err(QuorixError::ActionRequestValidation {
                                 reason: "Validation Failed: 1: script or doc is missing;"
@@ -7735,6 +7798,22 @@ impl SingleNodeEngine {
                         shard: Some(SHARD_ZERO),
                         doc_id: id.to_owned(),
                     });
+                };
+                // A single update indexes its final document through the pipelines.
+                let upsert_source = match &pipes {
+                    Some(p) if !request.via_bulk => {
+                        match self.run_update_pipelines(
+                            p,
+                            &shard.name,
+                            id,
+                            update_routing.clone(),
+                            &upsert_source,
+                        )? {
+                            Some(piped) => piped,
+                            None => return Ok((dropped_update_outcome(&shard.name, id), None)),
+                        }
+                    }
+                    _ => upsert_source,
                 };
                 state.routing_hint.clone_from(&update_routing);
                 let out = self.write_locked(
@@ -7821,6 +7900,26 @@ impl SingleNodeEngine {
                                 let updated = mutation
                                     .updated_source
                                     .unwrap_or_else(|| current.source.to_vec());
+                                let updated = match &pipes {
+                                    Some(p) if !request.via_bulk => {
+                                        match self.run_update_pipelines(
+                                            p,
+                                            &shard.name,
+                                            id,
+                                            update_routing.clone(),
+                                            &updated,
+                                        )? {
+                                            Some(piped) => piped,
+                                            None => {
+                                                return Ok((
+                                                    dropped_update_outcome(&shard.name, id),
+                                                    None,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    _ => updated,
+                                };
                                 state.routing_hint.clone_from(&update_routing);
                                 let out = self.write_locked(
                                     &shard,
@@ -7869,6 +7968,23 @@ impl SingleNodeEngine {
                         let guard_check = ConcurrencyCheck::IfSeqNoAndTerm {
                             if_seq_no: current.seq_no,
                             if_primary_term: current.primary_term,
+                        };
+                        let merged = match &pipes {
+                            Some(p) if !request.via_bulk => {
+                                match self.run_update_pipelines(
+                                    p,
+                                    &shard.name,
+                                    id,
+                                    update_routing.clone(),
+                                    &merged,
+                                )? {
+                                    Some(piped) => piped,
+                                    None => {
+                                        return Ok((dropped_update_outcome(&shard.name, id), None));
+                                    }
+                                }
+                            }
+                            _ => merged,
                         };
                         state.routing_hint.clone_from(&update_routing);
                         let out = self.write_locked(

@@ -675,6 +675,13 @@ impl RestoreRequest {
             .get("rename_replacement")
             .and_then(SnapJson::as_str)
             .map(str::to_owned);
+        if let Some(pattern) = &rename_pattern
+            && let Err(e) = regex::Regex::new(pattern)
+        {
+            return Err(SnapshotError::Invalid(format!(
+                "invalid rename_pattern [{pattern}]: {e}"
+            )));
+        }
         let include_global_state = val
             .get("include_global_state")
             .and_then(SnapJson::as_bool)
@@ -1039,6 +1046,41 @@ pub trait SnapshotClusterBackend: Send + Sync {
     ///
     /// Returns an error message if restoring the index fails.
     fn restore_index(&self, data: RestoredIndexData) -> Result<(), String>;
+
+    /// Checks that `target` can be restored before any index is touched.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason the restore of `target` would fail.
+    fn check_restore_target(&self, _target: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Reasons a restore target name is not a valid index name.
+fn invalid_target_name(name: &str) -> Option<String> {
+    let bad = |why: &str| Some(format!("Invalid index name [{name}], {why}"));
+    if name.is_empty() || name == "." || name == ".." {
+        return bad("must not be empty or a dot name");
+    }
+    if name.len() > 255 {
+        return bad("index name is too long, (255 bytes max)");
+    }
+    if name.starts_with(['_', '-', '+']) {
+        return bad("must not start with '_', '-', or '+'");
+    }
+    if name.chars().any(|c| c.is_uppercase()) {
+        return bad("must be lowercase");
+    }
+    if let Some(c) = name.chars().find(|c| {
+        matches!(
+            c,
+            ' ' | '"' | '*' | '\\' | '<' | '|' | ',' | '>' | '/' | '?' | '#' | ':'
+        )
+    }) {
+        return bad(&format!("must not contain the following characters [{c}]"));
+    }
+    None
 }
 
 /// Default in-memory [`SnapshotClusterBackend`] for standalone engines and tests.
@@ -1243,6 +1285,11 @@ impl SnapshotEngine {
         self.repos.set_allowed_repo_paths(paths);
     }
 
+    /// Sets the `repositories.url.allowed_urls` patterns for `url` repositories.
+    pub fn set_allowed_urls(&self, patterns: impl IntoIterator<Item = String>) {
+        self.repos.set_allowed_urls(patterns);
+    }
+
     /// Performs repository verification (`POST /_snapshot/{repository}/_verify`).
     ///
     /// # Errors
@@ -1322,6 +1369,11 @@ impl SnapshotEngine {
             ));
         }
         let repo = self.repos.get(repo_name)?;
+        if repo.read_only() {
+            return Err(SnapshotError::Invalid(format!(
+                "[{repo_name}] cannot create snapshot in a readonly repository"
+            )));
+        }
         {
             let guard = self
                 .manifests
@@ -1579,6 +1631,11 @@ impl SnapshotEngine {
         snap_name: &str,
     ) -> Result<(), SnapshotError> {
         let repo = self.repos.get(repo_name)?;
+        if repo.read_only() {
+            return Err(SnapshotError::Invalid(format!(
+                "[{repo_name}] cannot delete snapshot from a readonly repository"
+            )));
+        }
         let removed = self
             .manifests
             .write()
@@ -1612,6 +1669,11 @@ impl SnapshotEngine {
         indices_filter: &[String],
     ) -> Result<SnapshotManifest, SnapshotError> {
         let repo = self.repos.get(repo_name)?;
+        if repo.read_only() {
+            return Err(SnapshotError::Invalid(format!(
+                "[{repo_name}] cannot create snapshot in a readonly repository"
+            )));
+        }
         {
             let guard = self
                 .manifests
@@ -1738,6 +1800,24 @@ impl SnapshotEngine {
             }
             matched
         };
+
+        let mut targets: Vec<String> = Vec::with_capacity(selected.len());
+        for idx in &selected {
+            let target = req.apply_rename(&idx.name);
+            if let Some(why) = invalid_target_name(&target) {
+                return Err(SnapshotError::Invalid(why));
+            }
+            if targets.contains(&target) {
+                return Err(SnapshotError::Invalid(format!(
+                    "indices {:?} are renamed to the same index [{target}]",
+                    selected.iter().map(|i| i.name.as_str()).collect::<Vec<_>>()
+                )));
+            }
+            backend
+                .check_restore_target(&target)
+                .map_err(SnapshotError::Store)?;
+            targets.push(target);
+        }
 
         let mut restored_names = Vec::with_capacity(selected.len());
         let mut restored_shards = 0usize;
@@ -1874,5 +1954,26 @@ mod restore_option_tests {
             3
         );
         assert_eq!(shard_count_of("{}"), 1);
+    }
+}
+
+#[cfg(test)]
+mod restore_name_tests {
+    use super::*;
+
+    #[test]
+    fn restore_targets_follow_the_index_name_rules() {
+        assert!(invalid_target_name("copy_1").is_none());
+        assert!(invalid_target_name("UPPER").is_some());
+        assert!(invalid_target_name("_hidden").is_some());
+        assert!(invalid_target_name("a/b").is_some());
+        assert!(invalid_target_name("").is_some());
+    }
+
+    #[test]
+    fn an_invalid_rename_pattern_is_refused() {
+        let err = RestoreRequest::from_json(br#"{"rename_pattern":"(","rename_replacement":"x"}"#)
+            .expect_err("bad pattern");
+        assert!(err.to_string().contains("rename_pattern"));
     }
 }

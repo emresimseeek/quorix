@@ -190,6 +190,9 @@ impl QuorixNode {
                 .snapshot_engine()
                 .set_allowed_repo_paths([repo_path.clone()]);
         }
+        engine
+            .snapshot_engine()
+            .set_allowed_urls(config.repo_allowed_urls.clone());
         engine.restore_snapshot_repositories()?;
 
         // Recover all persisted indices, flushed .qseg bundles, and trailing WAL records.

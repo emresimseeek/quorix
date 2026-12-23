@@ -300,7 +300,6 @@ pub const SUPPORTED_PROCESSORS: &[&str] = &[
     "acl_routing",
     "temporal_routing",
     "geoip",
-    "user_agent",
 ];
 
 /// Returns `true` for the supported processors.
@@ -497,6 +496,10 @@ fn validate_processor_params(
                     ),
                 ));
             }
+        }
+        "geoip" => {
+            crate::ingest::geoip::validate(params)
+                .map_err(|(name, reason)| prop(&name, &reason))?;
         }
         "community_id" => {
             if let Some(IngestValue::Int(seed)) = params.get("seed")
@@ -1132,6 +1135,7 @@ fn execute_single_processor(
         "hierarchical_routing" => extra::proc_hierarchical_routing(p, doc),
         "acl_routing" => extra::proc_acl_routing(p, doc),
         "temporal_routing" => extra::proc_temporal_routing(p, doc),
+        "geoip" => crate::ingest::geoip::execute(p, doc),
         "json" => proc_json(p, doc),
         "dot_expander" => proc_dot_expander(p, doc),
         "drop" => {
@@ -2025,15 +2029,8 @@ fn proc_case(
     let target = opt_str(p, "target_field")
         .map(|s| doc.render_template(s))
         .unwrap_or_else(|| field.clone());
-    let ignore_missing = opt_bool(p, "ignore_missing", false);
-    let Some(val) = doc.get_field_owned(&field) else {
-        if ignore_missing {
-            return Ok(());
-        }
-        return Err(extra::missing_field(&field));
-    };
-    let IngestValue::Str(s) = val else {
-        return Err(illegal(format!("field [{field}] is not a string")));
+    let Some((_, _, s)) = extra::string_source(p, doc)? else {
+        return Ok(());
     };
     let out = match op {
         CaseOp::Lower => s.to_lowercase(),
@@ -2050,15 +2047,8 @@ fn proc_split(p: &BTreeMap<String, IngestValue>, doc: &mut IngestDoc) -> QuorixR
         .unwrap_or_else(|| field.clone());
     let sep = require_str(p, "separator", "split")?;
     let preserve_trailing = opt_bool(p, "preserve_trailing", false);
-    let ignore_missing = opt_bool(p, "ignore_missing", false);
-    let Some(val) = doc.get_field_owned(&field) else {
-        if ignore_missing {
-            return Ok(());
-        }
-        return Err(extra::missing_field(&field));
-    };
-    let IngestValue::Str(s) = val else {
-        return Err(illegal(format!("field [{field}] is not a string")));
+    let Some((_, _, s)) = extra::string_source(p, doc)? else {
+        return Ok(());
     };
     let re = Regex::new(sep).map_err(|e| illegal(format!("[split] invalid regex [{sep}]: {e}")))?;
     let mut parts: Vec<String> = re.split(&s).map(str::to_owned).collect();
@@ -2100,15 +2090,8 @@ fn proc_gsub(p: &BTreeMap<String, IngestValue>, doc: &mut IngestDoc) -> QuorixRe
         .unwrap_or_else(|| field.clone());
     let pattern = require_str(p, "pattern", "gsub")?;
     let replacement = require_str(p, "replacement", "gsub")?;
-    let ignore_missing = opt_bool(p, "ignore_missing", false);
-    let Some(val) = doc.get_field_owned(&field) else {
-        if ignore_missing {
-            return Ok(());
-        }
-        return Err(extra::missing_field(&field));
-    };
-    let IngestValue::Str(s) = val else {
-        return Err(illegal(format!("field [{field}] is not a string")));
+    let Some((_, _, s)) = extra::string_source(p, doc)? else {
+        return Ok(());
     };
     let re = Regex::new(pattern)
         .map_err(|e| illegal(format!("[gsub] invalid regex [{pattern}]: {e}")))?;
@@ -2117,7 +2100,6 @@ fn proc_gsub(p: &BTreeMap<String, IngestValue>, doc: &mut IngestDoc) -> QuorixRe
 }
 
 fn proc_kv(p: &BTreeMap<String, IngestValue>, doc: &mut IngestDoc) -> QuorixResult<()> {
-    let field = doc.render_template(require_str(p, "field", "kv")?);
     let target = opt_str(p, "target_field").map(|s| doc.render_template(s));
     let field_split = require_str(p, "field_split", "kv")?;
     let value_split = require_str(p, "value_split", "kv")?;
@@ -2127,16 +2109,9 @@ fn proc_kv(p: &BTreeMap<String, IngestValue>, doc: &mut IngestDoc) -> QuorixResu
     let trim_key = opt_str(p, "trim_key");
     let trim_value = opt_str(p, "trim_value");
     let strip_brackets = opt_bool(p, "strip_brackets", false);
-    let ignore_missing = opt_bool(p, "ignore_missing", false);
 
-    let Some(val) = doc.get_field_owned(&field) else {
-        if ignore_missing {
-            return Ok(());
-        }
-        return Err(extra::missing_field(&field));
-    };
-    let IngestValue::Str(raw) = val else {
-        return Err(illegal(format!("field [{field}] is not a string")));
+    let Some((_, _, raw)) = extra::string_source(p, doc)? else {
+        return Ok(());
     };
     let fs_re = Regex::new(field_split).map_err(|e| illegal(format!("[kv] field_split: {e}")))?;
     let vs_re = Regex::new(value_split).map_err(|e| illegal(format!("[kv] value_split: {e}")))?;
@@ -2409,15 +2384,8 @@ fn proc_urldecode(p: &BTreeMap<String, IngestValue>, doc: &mut IngestDoc) -> Quo
     let target = opt_str(p, "target_field")
         .map(|s| doc.render_template(s))
         .unwrap_or_else(|| field.clone());
-    let ignore_missing = opt_bool(p, "ignore_missing", false);
-    let Some(val) = doc.get_field_owned(&field) else {
-        if ignore_missing {
-            return Ok(());
-        }
-        return Err(extra::missing_field(&field));
-    };
-    let IngestValue::Str(s) = val else {
-        return Err(illegal(format!("field [{field}] is not a string")));
+    let Some((_, _, s)) = extra::string_source(p, doc)? else {
+        return Ok(());
     };
     let decoded = percent_decode(&s)?;
     doc.set_field(&target, IngestValue::Str(decoded))

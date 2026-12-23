@@ -5,13 +5,12 @@
 use crate::json_out::{write_json_str, write_key};
 
 /// Modules whose behaviour the node provides.
-const MODULES: [&str; 12] = [
+const MODULES: [&str; 11] = [
     "aggs-matrix-stats",
     "analysis-common",
     "geo",
     "ingest-common",
     "ingest-geoip",
-    "ingest-user-agent",
     "lang-expression",
     "lang-mustache",
     "lang-painless",
@@ -68,5 +67,48 @@ pub fn ingest_json() -> Vec<u8> {
         out.push(b'}');
     }
     out.extend_from_slice(b"]}");
+    out
+}
+
+/// `search_pipelines` of a node: the processor types of each stage.
+#[must_use]
+pub fn search_pipelines_json() -> Vec<u8> {
+    const STAGES: [(&str, &[&str]); 3] = [
+        (
+            "phase_results_processors",
+            &["normalization-processor", "score-ranker-processor"],
+        ),
+        ("request_processors", &["filter_query", "oversample"]),
+        (
+            "response_processors",
+            &[
+                "collapse",
+                "rename_field",
+                "rerank",
+                "retrieval_augmented_generation",
+                "sort",
+                "truncate_hits",
+            ],
+        ),
+    ];
+    let mut out = Vec::with_capacity(512);
+    out.push(b'{');
+    for (i, (stage, names)) in STAGES.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        write_key(&mut out, stage);
+        out.push(b'[');
+        for (j, name) in names.iter().enumerate() {
+            if j > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(b"{\"type\":");
+            write_json_str(&mut out, name);
+            out.push(b'}');
+        }
+        out.push(b']');
+    }
+    out.push(b'}');
     out
 }

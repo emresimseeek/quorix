@@ -111,6 +111,19 @@ impl EngineSnapshotBackend {
 }
 
 impl SnapshotClusterBackend for EngineSnapshotBackend {
+    fn check_restore_target(&self, name: &str) -> Result<(), String> {
+        if self.engine.exists_index(name) {
+            let closed = self
+                .engine
+                .get_index_metadata(name)
+                .is_ok_and(|m| is_index_closed(&m));
+            if !closed {
+                return Err(open_index_message(name));
+            }
+        }
+        Ok(())
+    }
+
     fn capture_indices(&self, patterns: &[String]) -> Vec<SnapshotIndexInput> {
         self.select(patterns)
             .iter()
@@ -126,9 +139,7 @@ impl SnapshotClusterBackend for EngineSnapshotBackend {
                 .get_index_metadata(name)
                 .is_ok_and(|m| is_index_closed(&m));
             if !closed {
-                return Err(format!(
-                    "cannot restore index [{name}] because an open index with same name already exists in the cluster. Either close or delete the existing index or restore the index under a different name by providing a rename pattern and replacement name"
-                ));
+                return Err(open_index_message(name));
             }
             self.engine.delete_index(name).map_err(|e| e.to_string())?;
         }
@@ -171,4 +182,10 @@ impl SnapshotClusterBackend for EngineSnapshotBackend {
             .map_err(|e| e.to_string())?;
         Ok(())
     }
+}
+
+fn open_index_message(name: &str) -> String {
+    format!(
+        "cannot restore index [{name}] because an open index with same name already exists in the cluster. Either close or delete the existing index or restore the index under a different name by providing a rename pattern and replacement name"
+    )
 }

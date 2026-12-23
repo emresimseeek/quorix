@@ -494,7 +494,10 @@ pub fn proc_sort(p: &Params, doc: &mut IngestDoc) -> QuorixResult<()> {
 
 /// Reads a string source field the way the string processors do; `Ok(None)` for ignored
 /// missing fields.
-fn string_source(p: &Params, doc: &IngestDoc) -> QuorixResult<Option<(String, String, String)>> {
+pub(crate) fn string_source(
+    p: &Params,
+    doc: &IngestDoc,
+) -> QuorixResult<Option<(String, String, String)>> {
     let field = doc.render_template(opt_str(p, "field").unwrap_or_default());
     let target = opt_str(p, "target_field")
         .map(|t| doc.render_template(t))
@@ -523,27 +526,34 @@ pub fn parse_byte_size(text: &str) -> QuorixResult<i64> {
         ))
     };
     let lower = text.trim().to_ascii_lowercase();
-    let units: [(&str, u32); 6] = [
+    if lower == "0" || lower == "-1" {
+        return Ok(lower.parse().unwrap_or(0));
+    }
+    let units: [(&str, u32); 11] = [
         ("pb", 5),
         ("tb", 4),
         ("gb", 3),
         ("mb", 2),
         ("kb", 1),
+        ("p", 5),
+        ("t", 4),
+        ("g", 3),
+        ("m", 2),
+        ("k", 1),
         ("b", 0),
     ];
     for (unit, power) in units {
         if let Some(num) = lower.strip_suffix(unit) {
             let num = num.trim();
-            let mult = 1024f64.powi(power as i32);
-            if let Ok(n) = num.parse::<i64>() {
-                return n
+            return match num.parse::<i64>() {
+                Ok(n) => n
                     .checked_mul(1024_i64.pow(power))
-                    .ok_or_else(|| fail("size overflows"));
-            }
-            return num
-                .parse::<f64>()
-                .map(|f| (f * mult) as i64)
-                .map_err(|_| fail("unit is missing or unrecognized"));
+                    .ok_or_else(|| fail("size overflows")),
+                Err(_) if num.parse::<f64>().is_ok() => Err(illegal(format!(
+                    "Failed to parse bytes value [{text}]. Fractional bytes values have been deprecated since Legacy 6.2. Use non-fractional bytes values instead: found for setting [Ingest Field]"
+                ))),
+                Err(_) => Err(fail("unit is missing or unrecognized")),
+            };
         }
     }
     Err(fail("unit is missing or unrecognized"))
@@ -1537,6 +1547,13 @@ mod tests {
         assert_eq!(parse_byte_size("1kb").unwrap(), 1024);
         assert_eq!(parse_byte_size("2MB").unwrap(), 2 * 1024 * 1024);
         assert!(parse_byte_size("12").is_err());
+        assert_eq!(parse_byte_size("3k").unwrap(), 3 * 1024);
+        assert!(
+            parse_byte_size("1.5kb")
+                .unwrap_err()
+                .to_string()
+                .contains("Fractional bytes values")
+        );
     }
 
     #[test]

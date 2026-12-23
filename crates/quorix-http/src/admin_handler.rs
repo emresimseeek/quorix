@@ -1898,6 +1898,7 @@ impl<F> AdminHttpHandler<F> {
             "plugins",
             "ingest",
             "aggregations",
+            "search_pipelines",
             "_all",
         ];
 
@@ -2032,6 +2033,10 @@ impl<F> AdminHttpHandler<F> {
                 out.extend_from_slice(b",\"modules\":");
                 out.extend_from_slice(&crate::ingest::node_info::modules_json());
             }
+            if want_metric(metrics.as_ref(), "search_pipelines") {
+                out.extend_from_slice(b",\"search_pipelines\":");
+                out.extend_from_slice(&crate::ingest::node_info::search_pipelines_json());
+            }
             if want_metric(metrics.as_ref(), "ingest") {
                 out.extend_from_slice(b",\"ingest\":");
                 out.extend_from_slice(&crate::ingest::node_info::ingest_json());
@@ -2079,6 +2084,32 @@ impl<F> AdminHttpHandler<F> {
                 );
                 write_u64(&mut out, stats.search_query_total);
                 out.extend_from_slice(b",\"fetch_time_in_millis\":0,\"fetch_current\":0}}");
+            }
+            if want_metric(metrics.as_ref(), "ingest") {
+                let (docs, failed, millis) = crate::ingest::ingest_counters();
+                out.extend_from_slice(b",\"ingest\":{\"total\":{\"count\":");
+                write_u64(&mut out, docs);
+                out.extend_from_slice(b",\"time_in_millis\":");
+                write_u64(&mut out, millis);
+                out.extend_from_slice(b",\"current\":0,\"failed\":");
+                write_u64(&mut out, failed);
+                out.extend_from_slice(b"},\"pipelines\":{");
+                for (i, (id, (count, failed, millis))) in
+                    crate::ingest::pipeline_counters().iter().enumerate()
+                {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    write_key(&mut out, id);
+                    out.extend_from_slice(b"{\"count\":");
+                    write_u64(&mut out, *count);
+                    out.extend_from_slice(b",\"time_in_millis\":");
+                    write_u64(&mut out, *millis);
+                    out.extend_from_slice(b",\"current\":0,\"failed\":");
+                    write_u64(&mut out, *failed);
+                    out.push(b'}');
+                }
+                out.extend_from_slice(b"}}");
             }
             if want_metric(metrics.as_ref(), "os") {
                 out.extend_from_slice(b",\"os\":{\"timestamp\":");

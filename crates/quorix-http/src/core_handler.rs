@@ -435,6 +435,19 @@ impl<F> CoreHttpHandler<F> {
         let index = required_param(ctx, "index")?;
         let id = required_param(ctx, "id")?;
         let opts = write_options(&ctx.query.extra, false)?;
+        if param_bool(&ctx.query.extra, "require_alias", false)?
+            && self
+                .engine
+                .metadata_store()
+                .current_state()
+                .alias(&index)
+                .is_none()
+        {
+            return Err(QuorixError::IndexNotFound {
+                index,
+                index_uuid: Some("_na_".to_owned()),
+            });
+        }
         let (request, body_filter) = parse_update_body(&ctx.effective_body)?;
         let mut request = request;
         request.retry_on_conflict = param_num(&ctx.query.extra, "retry_on_conflict")?.unwrap_or(0);
@@ -1700,6 +1713,12 @@ fn active_search_pipeline(
     requested: Option<&str>,
     indices: &[String],
 ) -> QuorixResult<Option<Arc<quorix_search::SearchPipelineDefinition>>> {
+    if let Some(json) =
+        requested.and_then(|r| r.strip_prefix(crate::search_dsl::INLINE_PIPELINE_MARK))
+    {
+        return quorix_search::SearchPipelineDefinition::parse("_ad_hoc_pipeline", json.as_bytes())
+            .map(|p| Some(Arc::new(p)));
+    }
     let id = match requested {
         Some(id) => Some(id.to_owned()),
         None => engine.resolve_default_search_pipeline(indices),
@@ -3447,6 +3466,7 @@ fn execute_bulk(
                                 }),
                                 Some(id) => parse_update_body(source).and_then(|(mut req, _)| {
                                     req.retry_on_conflict = item.retry_on_conflict;
+                                    req.via_bulk = true;
                                     engine.update_doc(index, id, &req, &opts).map(|(o, _)| o)
                                 }),
                             },

@@ -72,6 +72,73 @@ fn validate_repo_location(
     )))
 }
 
+/// Glob match where `*` stands for any run of characters.
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let parts: Vec<&str> = pattern.split('*').collect();
+    let (first, rest) = parts.split_first().unwrap_or((&"", &[]));
+    let Some(mut tail) = text.strip_prefix(first) else {
+        return false;
+    };
+    let Some((last, middle)) = rest.split_last() else {
+        return tail.is_empty();
+    };
+    for part in middle {
+        let Some(at) = tail.find(part) else {
+            return false;
+        };
+        tail = &tail[at + part.len()..];
+    }
+    tail.ends_with(last) && tail.len() >= last.len()
+}
+
+/// Checks the `url` of a `url` repository. Returns the local root for `file:` urls.
+fn validate_repo_url(
+    name: &str,
+    url: &str,
+    allowed_roots: &[PathBuf],
+    allowed_urls: &[String],
+) -> Result<Option<PathBuf>, RepositoryError> {
+    let not_allowed = || {
+        RepositoryError::Invalid(format!(
+            "[{name}] file url [{url}] doesn't match any of the locations specified by path.repo or repositories.url.allowed_urls"
+        ))
+    };
+    let Some((scheme, rest)) = url.split_once(':') else {
+        return Err(RepositoryError::Invalid(format!(
+            "[{name}] invalid url [{url}]"
+        )));
+    };
+    if url.contains(['\\', '%']) || url.chars().any(char::is_control) {
+        return Err(not_allowed());
+    }
+    match scheme {
+        "file" => {
+            let path = rest.strip_prefix("//").unwrap_or(rest);
+            if !path.starts_with('/') {
+                return Err(not_allowed());
+            }
+            validate_repo_location(name, path, allowed_roots)
+                .map(Some)
+                .map_err(|_| not_allowed())
+        }
+        "http" | "https" | "ftp" | "jar" => {
+            let after = rest.strip_prefix("//").unwrap_or(rest);
+            let authority = after.split(['/', '?', '#']).next().unwrap_or("");
+            if authority.is_empty() || authority.contains('@') {
+                return Err(not_allowed());
+            }
+            if allowed_urls.iter().any(|p| glob_match(p, url)) {
+                Ok(None)
+            } else {
+                Err(not_allowed())
+            }
+        }
+        other => Err(RepositoryError::Invalid(format!(
+            "[{name}] unsupported url protocol [{other}]"
+        ))),
+    }
+}
+
 fn normalize_path_allowing_missing(path: &Path) -> std::io::Result<PathBuf> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
@@ -128,6 +195,8 @@ pub enum RepositoryType {
     Azure,
     /// Deterministic in-memory [`SimObjectStore`] repository (`sim`).
     Sim,
+    /// Read-only repository addressed by URL (`url`).
+    Url,
 }
 
 impl RepositoryType {
@@ -143,6 +212,7 @@ impl RepositoryType {
             "gcs" => Ok(Self::Gcs),
             "azure" => Ok(Self::Azure),
             "sim" | "memory" | "in_memory" => Ok(Self::Sim),
+            "url" => Ok(Self::Url),
             other => Err(format!("unknown repository type [{other}]")),
         }
     }
@@ -156,6 +226,7 @@ impl RepositoryType {
             Self::Gcs => "gcs",
             Self::Azure => "azure",
             Self::Sim => "sim",
+            Self::Url => "url",
         }
     }
 }
@@ -192,6 +263,13 @@ impl fmt::Debug for SnapshotRepository {
 }
 
 impl SnapshotRepository {
+    /// Whether snapshots can only be read from this repository.
+    #[must_use]
+    pub fn read_only(&self) -> bool {
+        self.repo_type == RepositoryType::Url
+            || self.settings.get("readonly").is_some_and(|v| v == "true")
+    }
+
     /// Normalizes a logical object key under this repository's `base_path`.
     #[must_use]
     pub fn object_key(&self, relative: &str) -> String {
@@ -315,6 +393,7 @@ pub struct RepositoryRegistry {
     node_name: String,
     allowed_repo_paths: RwLock<Vec<PathBuf>>,
     allow_private_s3_endpoints_for_tests: bool,
+    allowed_urls: RwLock<Vec<String>>,
     repos: RwLock<BTreeMap<String, SnapshotRepository>>,
 }
 
@@ -358,6 +437,7 @@ impl RepositoryRegistry {
             node_name: node_name.into(),
             allowed_repo_paths: RwLock::new(Vec::new()),
             allow_private_s3_endpoints_for_tests: false,
+            allowed_urls: RwLock::new(Vec::new()),
             repos: RwLock::new(BTreeMap::new()),
         }
     }
@@ -376,6 +456,14 @@ impl RepositoryRegistry {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = paths.into_iter().collect();
+    }
+
+    /// Sets the `repositories.url.allowed_urls` patterns for `url` repositories.
+    pub fn set_allowed_urls(&self, patterns: impl IntoIterator<Item = String>) {
+        *self
+            .allowed_urls
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = patterns.into_iter().collect();
     }
 
     /// Explicitly allows loopback/private S3 endpoints (intended for local mock tests only).
@@ -484,6 +572,29 @@ impl RepositoryRegistry {
                     .clone();
                 let root = validate_repo_location(name, location, &allowed)?;
                 let config = ObjectStoreBackendConfig::Local { root };
+                let store = CloudObjectStore::from_config(&config)
+                    .map_err(|e| RepositoryError::Store(e.to_string()))?;
+                Ok(Arc::new(store))
+            }
+            RepositoryType::Url => {
+                let url = settings
+                    .get("url")
+                    .ok_or_else(|| RepositoryError::Invalid(format!("[{name}] missing url")))?;
+                let allowed_roots = self
+                    .allowed_repo_paths
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let allowed_urls = self
+                    .allowed_urls
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let config = match validate_repo_url(name, url, &allowed_roots, &allowed_urls)? {
+                    Some(root) => ObjectStoreBackendConfig::Local { root },
+                    // Remote URLs are never fetched from here.
+                    None => ObjectStoreBackendConfig::InMemory,
+                };
                 let store = CloudObjectStore::from_config(&config)
                     .map_err(|e| RepositoryError::Store(e.to_string()))?;
                 Ok(Arc::new(store))
@@ -680,6 +791,28 @@ impl RepositoryRegistry {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn url_repositories_only_reach_allowed_addresses() {
+        let allowed = vec!["http://snapshot.*".to_owned()];
+        let roots: Vec<PathBuf> = Vec::new();
+        assert!(validate_repo_url("r", "http://snapshot.one/x", &roots, &allowed).is_ok());
+        assert!(validate_repo_url("r", "http://169.254.169.254/", &roots, &allowed).is_err());
+        assert!(validate_repo_url("r", "http://snapshot.one@evil/", &roots, &allowed).is_err());
+        assert!(validate_repo_url("r", "http://snapshot.%2e/", &roots, &allowed).is_err());
+        assert!(validate_repo_url("r", "http://snapshot.one", &roots, &[]).is_err());
+        assert!(validate_repo_url("r", "file:///etc", &roots, &allowed).is_err());
+        assert!(validate_repo_url("r", "gopher://snapshot.one", &roots, &allowed).is_err());
+    }
+
+    #[test]
+    fn glob_patterns_match_whole_text() {
+        assert!(glob_match("a*c", "abbc"));
+        assert!(!glob_match("a*c", "abbcd"));
+        assert!(glob_match("*", ""));
+        assert!(glob_match("ab", "ab"));
+        assert!(!glob_match("ab", "abc"));
+    }
+
     use super::*;
 
     #[test]
