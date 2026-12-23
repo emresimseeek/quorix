@@ -1934,55 +1934,18 @@ fn execute_serial_diff(
 }
 
 fn eval_moving_fn_builtin(window: &[f64], builtin: MovingFnBuiltin) -> Option<f64> {
-    if window.is_empty() {
-        // The sum of nothing is zero; the other functions have no value.
-        return matches!(builtin, MovingFnBuiltin::Sum).then_some(0.0);
-    }
-    match builtin {
-        MovingFnBuiltin::UnweightedAvg => {
-            let sum: f64 = window.iter().copied().sum();
-            Some(sum / window.len() as f64)
-        }
-        MovingFnBuiltin::Sum => Some(window.iter().copied().sum()),
-        MovingFnBuiltin::Min => window.iter().copied().reduce(f64::min),
-        MovingFnBuiltin::Max => window.iter().copied().reduce(f64::max),
-        MovingFnBuiltin::StdDev => {
-            let n = window.len() as f64;
-            let mean = window.iter().copied().sum::<f64>() / n;
-            let var = window.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n;
-            Some(var.sqrt())
-        }
-        MovingFnBuiltin::Ewma { alpha } => {
-            let mut ewma = window[0];
-            for &v in &window[1..] {
-                ewma = alpha * v + (1.0 - alpha) * ewma;
-            }
-            Some(ewma)
-        }
-        MovingFnBuiltin::Holt { alpha, beta } => {
-            if window.len() == 1 {
-                return Some(window[0]);
-            }
-            let mut level = window[0];
-            let mut trend = window[1] - window[0];
-            for &v in &window[1..] {
-                let prev_level = level;
-                level = alpha * v + (1.0 - alpha) * (level + trend);
-                trend = beta * (level - prev_level) + (1.0 - beta) * trend;
-            }
-            Some(level + trend)
-        }
-        MovingFnBuiltin::LinearWeightedAvg => {
-            let mut weighted = 0.0_f64;
-            let mut weight_sum = 0.0_f64;
-            for (idx, &v) in window.iter().enumerate() {
-                let w = (idx + 1) as f64;
-                weighted += w * v;
-                weight_sum += w;
-            }
-            Some(weighted / weight_sum)
-        }
-    }
+    use quorix_painless::moving_functions as mf;
+    let value = match builtin {
+        MovingFnBuiltin::UnweightedAvg => mf::unweighted_avg(window),
+        MovingFnBuiltin::Sum => mf::sum(window),
+        MovingFnBuiltin::Min => mf::min(window),
+        MovingFnBuiltin::Max => mf::max(window),
+        MovingFnBuiltin::StdDev => mf::std_dev(window, mf::unweighted_avg(window)),
+        MovingFnBuiltin::Ewma { alpha } => mf::ewma(window, alpha),
+        MovingFnBuiltin::Holt { alpha, beta } => mf::holt(window, alpha, beta),
+        MovingFnBuiltin::LinearWeightedAvg => mf::linear_weighted_avg(window),
+    };
+    (!value.is_nan()).then_some(value)
 }
 
 fn execute_moving_fn(

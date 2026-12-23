@@ -89,6 +89,7 @@ fn need(group: &str) -> Need {
         "delete_script" => cluster("cluster:admin/script/delete"),
         "get_script_context" => cluster("cluster:admin/script_context/get"),
         "get_script_languages" => cluster("cluster:admin/script_language/get"),
+        "scripts_painless_context" => cluster("cluster:admin/scripts/painless/context"),
         "scripts_painless_execute" => cluster("cluster:admin/scripts/painless/execute"),
         "asynchronous_search.search" => ClusterAndIndices(
             "cluster:admin/opendistro/asynchronous_search/submit",

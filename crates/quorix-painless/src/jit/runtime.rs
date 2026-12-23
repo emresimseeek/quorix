@@ -282,17 +282,23 @@ pub(crate) extern "C" fn helper_load_const(ctx_ptr: *mut ScriptVmCtx, cid: u32) 
 
 /// `extern "C"` helper: load a context-bound global into `ret_val`.
 pub(crate) extern "C" fn helper_load_global(ctx_ptr: *mut ScriptVmCtx, global: u32) -> i32 {
-    with_host(ctx_ptr, |ctx, runtime| {
-        let value = match global as i32 {
-            GLOBAL_PARAMS => runtime.inputs.params.unwrap_or_else(DefValue::null),
+    run_arena_helper(ctx_ptr, |runtime, arena| {
+        Ok(match global as i32 {
+            GLOBAL_PARAMS => {
+                let params = runtime.inputs.params.unwrap_or_else(DefValue::null);
+                if is_tag(params, ValueTag::Map)
+                    && let Some(handle) = params.as_chunk_ref()
+                {
+                    arena.freeze_map(handle);
+                }
+                params
+            }
             GLOBAL_DOC => DefValue::from_parts(RT_TAG_DOC_ROOT, 0),
             GLOBAL_SCORE => DefValue::from_f64(f64::from(runtime.inputs.score)),
             GLOBAL_CTX => runtime.inputs.ctx.unwrap_or_else(DefValue::null),
             GLOBAL_STATE => runtime.inputs.state.unwrap_or_else(DefValue::null),
-            _ => return ctx.set_error(ScriptError::IllegalArgument),
-        };
-        ctx.ret_val = value;
-        SCRIPT_OK
+            _ => return Err(ScriptError::IllegalArgument),
+        })
     })
 }
 
@@ -3243,12 +3249,18 @@ fn invoke_map_method(
             }
         }
         "remove" => {
+            if arena.is_frozen_map(handle) {
+                return Err(ScriptError::UnsupportedOperation);
+            }
             let key = arg_at(args, 0)?;
             Ok(arena
                 .map_remove(handle, &key)
                 .unwrap_or_else(DefValue::null))
         }
         "clear" => {
+            if arena.is_frozen_map(handle) {
+                return Err(ScriptError::UnsupportedOperation);
+            }
             let mut keys = Vec::new();
             let entries = arena.map_entries(handle).ok_or(ScriptError::IllegalState)?;
             for (key, _) in entries {

@@ -3295,31 +3295,21 @@ pub enum MovingFnBuiltin {
 }
 
 impl MovingFnBuiltin {
-    /// Parses a built-in `moving_fn` script/name with optional `alpha` / `beta` parameters.
+    /// Recognises `MovingFunctions.<name>(values)` for the functions that take no further
+    /// argument; every other script runs as Painless.
     #[must_use]
-    pub fn parse(raw: &str, alpha: Option<f64>, beta: Option<f64>) -> Option<Self> {
-        let trimmed = raw.trim();
-        let name = trimmed
-            .strip_prefix("MovingFunctions.")
-            .unwrap_or(trimmed)
-            .split('(')
-            .next()
-            .unwrap_or("")
-            .trim();
-        match name {
-            "avg" | "unweightedAvg" | "unweighted_avg" => Some(Self::UnweightedAvg),
+    pub fn parse_plain_call(raw: &str) -> Option<Self> {
+        let call = raw.trim().strip_prefix("MovingFunctions.")?;
+        let (name, rest) = call.split_once('(')?;
+        if rest.trim() != "values)" {
+            return None;
+        }
+        match name.trim() {
+            "unweightedAvg" => Some(Self::UnweightedAvg),
             "sum" => Some(Self::Sum),
             "min" => Some(Self::Min),
             "max" => Some(Self::Max),
-            "stdDev" | "std_dev" | "stddev" => Some(Self::StdDev),
-            "ewma" => Some(Self::Ewma {
-                alpha: alpha.unwrap_or(DEFAULT_MOVING_FN_ALPHA),
-            }),
-            "holt" => Some(Self::Holt {
-                alpha: alpha.unwrap_or(DEFAULT_MOVING_FN_ALPHA),
-                beta: beta.unwrap_or(DEFAULT_MOVING_FN_BETA),
-            }),
-            "linearWeightedAvg" | "linear_weighted_avg" => Some(Self::LinearWeightedAvg),
+            "linearWeightedAvg" => Some(Self::LinearWeightedAvg),
             _ => None,
         }
     }

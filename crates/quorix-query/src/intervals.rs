@@ -9,8 +9,10 @@
 //! advances strictly forward with zero backtracking, giving linear-time execution on nested
 //! `all_of` / `any_of` trees even over highly repetitive text.
 
+use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::rc::Rc;
 
 use quorix_analysis::AnalyzerRegistry;
 use quorix_common::{QuorixError, QuorixResult, SecurityContext};
@@ -27,6 +29,8 @@ use crate::dsl::{
 };
 use crate::exec::QueryExecutionStats;
 use crate::phrase::{analyze_phrase_tokens, expand_prefix_terms};
+use crate::script_exec::{CompiledSearchScript, ScriptParam, ScriptValue};
+use quorix_painless::ScriptContext;
 
 /// Default Lucene 10 saturating interval scoring parameter (`k1 = 1.2`).
 pub const DEFAULT_INTERVAL_K1: f32 = 1.0;
@@ -544,6 +548,8 @@ pub enum FilterRelation {
     Overlapping,
     /// Negation of [`Self::Overlapping`].
     NotOverlapping,
+    /// The filter is a script ([`PreparedRule::ScriptFilter`]), not an interval source.
+    Script,
 }
 
 /// Linear-time relational filter iterator implementing all 8 Lucene 10 boundary predicates.
@@ -659,6 +665,7 @@ impl FilteringIntervalIterator {
                 }
                 true
             }
+            FilterRelation::Script => true,
         }
     }
 }
@@ -701,8 +708,75 @@ impl Children<'_> {
     }
 }
 
+/// Script of an interval `script` filter, compiled once per window.
+struct ScriptFilter {
+    script: RefCell<CompiledSearchScript>,
+    error: RefCell<Option<QuorixError>>,
+}
+
+/// Keeps the intervals of `source` for which the script answers `true`.
+struct ScriptFilteringIterator {
+    source: Box<dyn IntervalIterator>,
+    filter: Rc<ScriptFilter>,
+}
+
+impl IntervalIterator for ScriptFilteringIterator {
+    fn next_interval(&mut self) -> Option<Interval> {
+        while let Some(s) = self.source.next_interval() {
+            if self.filter.error.borrow().is_some() {
+                return None;
+            }
+            let interval = ScriptParam::Object(BTreeMap::from([
+                ("start".to_owned(), ScriptParam::Int(i64::from(s.start))),
+                ("end".to_owned(), ScriptParam::Int(i64::from(s.end))),
+                ("gaps".to_owned(), ScriptParam::Int(i64::from(s.gaps))),
+            ]));
+            let verdict = self
+                .filter
+                .script
+                .borrow_mut()
+                .eval_with_params(&[("interval".to_owned(), interval)], None);
+            match verdict {
+                Ok(ScriptValue::Bool(true)) => return Some(s),
+                Ok(ScriptValue::Bool(false)) => {}
+                Ok(_) => {
+                    *self.filter.error.borrow_mut() = Some(QuorixError::IllegalArgument {
+                        reason: "interval filter script must return a boolean".to_owned(),
+                    });
+                    return None;
+                }
+                Err(err) => {
+                    *self.filter.error.borrow_mut() = Some(err);
+                    return None;
+                }
+            }
+        }
+        None
+    }
+}
+
+/// First error a script filter hit while it ran, if any.
+fn take_script_error(rule: &PreparedRule) -> Option<QuorixError> {
+    match rule {
+        PreparedRule::ScriptFilter(f) => f.error.borrow_mut().take(),
+        PreparedRule::Empty | PreparedRule::TermUnion { .. } => None,
+        PreparedRule::Match { filter, .. } => {
+            filter.as_deref().and_then(|f| take_script_error(&f.1))
+        }
+        PreparedRule::AllOf { rules, filter, .. } => rules
+            .iter()
+            .find_map(take_script_error)
+            .or_else(|| filter.as_deref().and_then(|f| take_script_error(&f.1))),
+        PreparedRule::AnyOf { rules, filter } => rules
+            .iter()
+            .find_map(take_script_error)
+            .or_else(|| filter.as_deref().and_then(|f| take_script_error(&f.1))),
+    }
+}
+
 enum PreparedRule {
     Empty,
+    ScriptFilter(Rc<ScriptFilter>),
     Match {
         /// Each slot holds one or more terms (for `pos_inc == 0` query synonyms).
         slots: Vec<PreparedTermGroup>,
@@ -1045,8 +1119,24 @@ fn prepare_opt_filter(
         IntervalFilter::NotContaining(_) => FilterRelation::NotContaining,
         IntervalFilter::Overlapping(_) => FilterRelation::Overlapping,
         IntervalFilter::NotOverlapping(_) => FilterRelation::NotOverlapping,
+        IntervalFilter::Script(_) => FilterRelation::Script,
     };
-    let rule = prepare_rule(f.rule(), default_field, segment, sec, analyzers)?;
+    if let IntervalFilter::Script(spec) = f {
+        let mut wrapped = spec.clone();
+        wrapped.source = format!("def interval = params.interval; {}", spec.source);
+        let script = CompiledSearchScript::compile(&wrapped, ScriptContext::Filter)?;
+        return Ok(Some(Box::new((
+            FilterRelation::Script,
+            PreparedRule::ScriptFilter(Rc::new(ScriptFilter {
+                script: RefCell::new(script),
+                error: RefCell::new(None),
+            })),
+        ))));
+    }
+    let Some(inner) = f.rule() else {
+        return Ok(None);
+    };
+    let rule = prepare_rule(inner, default_field, segment, sec, analyzers)?;
     Ok(Some(Box::new((relation, rule))))
 }
 
@@ -1083,6 +1173,7 @@ fn approx_rule_mask(
     }
     match rule {
         PreparedRule::Empty => Ok(SelectionMask::new_empty()),
+        PreparedRule::ScriptFilter(_) => Ok(*active_mask),
         PreparedRule::TermUnion { group } => {
             approx_term_group(group, segment, sec, base_doc, active_mask, stats)
         }
@@ -1243,6 +1334,7 @@ impl<'a> DocPosCache<'a> {
     ) -> QuorixResult<Box<dyn IntervalIterator>> {
         match rule {
             PreparedRule::Empty => Ok(Box::new(EmptyIntervalIterator)),
+            PreparedRule::ScriptFilter(_) => Ok(Box::new(EmptyIntervalIterator)),
             PreparedRule::TermUnion { group } => {
                 let pos = self.read_group(doc_id, group)?;
                 if pos.is_empty() {
@@ -1385,6 +1477,12 @@ impl<'a> DocPosCache<'a> {
         let Some((rel, f_rule)) = filter else {
             return Ok(source);
         };
+        if let PreparedRule::ScriptFilter(script) = f_rule {
+            return Ok(Box::new(ScriptFilteringIterator {
+                source,
+                filter: Rc::clone(script),
+            }));
+        }
         let f_iter = self.build_iter(doc_id, f_rule)?;
         Ok(FilteringIntervalIterator::new(source, f_iter, *rel))
     }
@@ -1490,6 +1588,9 @@ pub(crate) fn eval_intervals_window(
         }
     });
 
+    if decode_err.is_none() {
+        decode_err = take_script_error(&prepared);
+    }
     if let Some(err) = decode_err {
         return Err(err);
     }

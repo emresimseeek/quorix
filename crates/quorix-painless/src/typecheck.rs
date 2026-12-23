@@ -1486,7 +1486,7 @@ impl TypeChecker {
         span: Span,
     ) -> CompileResult<ExprResult> {
         if let Some(root) = root_ident(target)
-            && (root == "params" || root == "doc")
+            && root == "doc"
         {
             return Err(self.error(
                 target.span(),
@@ -1710,6 +1710,14 @@ impl TypeChecker {
                 "randomScore" if self.context == ScriptContext::Score => {
                     Some(arguments.len().clamp(1, 2))
                 }
+                "termFreq" | "totalTermFreq" | "docFreq"
+                    if self.context == ScriptContext::Score =>
+                {
+                    Some(2usize)
+                }
+                "sumTotalTermFreq" | "sumDocFreq" if self.context == ScriptContext::Score => {
+                    Some(1usize)
+                }
                 _ => None,
             } {
                 if arguments.len() != expected_arity {
@@ -1727,7 +1735,11 @@ impl TypeChecker {
                     let checked = self.check_expr(argument)?;
                     let object_helper = name.starts_with("decayGeo")
                         || name.starts_with("decayDate")
-                        || name == "randomScore";
+                        || name == "randomScore"
+                        || name.ends_with("TermFreq")
+                        || name.ends_with("DocFreq")
+                        || name == "termFreq"
+                        || name == "docFreq";
                     if !object_helper
                         && !matches!(checked.meta.ty, PainlessType::Def)
                         && !checked.meta.ty.is_numeric()

@@ -678,15 +678,29 @@ fn expand_object_values(
     patterns: &[&str],
 ) {
     use quorix_search::FieldValue;
-    fn leaves(value: &serde_json::Value, out: &mut Vec<FieldValue>) {
+    /// A string that dynamic date detection reads as a date is written in the object's `format`.
+    fn date_text(text: &str, format: Option<&str>) -> Option<String> {
+        let format = format?;
+        if !looks_like_date(text) {
+            return None;
+        }
+        let ms = quorix_index::mapping::date::parse_date_with_format(
+            text,
+            "strict_date_optional_time||epoch_millis",
+        )?;
+        quorix_index::mapping::date::format_epoch_millis_with_format(ms, format)
+    }
+    fn leaves(value: &serde_json::Value, format: Option<&str>, out: &mut Vec<FieldValue>) {
         match value {
             serde_json::Value::Bool(b) => out.push(FieldValue::Bool(*b)),
             serde_json::Value::Number(n) => match n.as_i64() {
                 Some(i) => out.push(FieldValue::I64(i)),
                 None => out.extend(n.as_f64().map(FieldValue::F64)),
             },
-            serde_json::Value::String(s) => out.push(FieldValue::Keyword(s.clone())),
-            serde_json::Value::Array(items) => items.iter().for_each(|v| leaves(v, out)),
+            serde_json::Value::String(s) => out.push(FieldValue::Keyword(
+                date_text(s, format).unwrap_or_else(|| s.clone()),
+            )),
+            serde_json::Value::Array(items) => items.iter().for_each(|v| leaves(v, format, out)),
             _ => {}
         }
     }
@@ -731,7 +745,8 @@ fn expand_object_values(
             }
             let mut out = Vec::new();
             if let Some(leaf) = current {
-                leaves(leaf, &mut out);
+                let format = specs.get(&name).and_then(|spec| spec.format.as_deref());
+                leaves(leaf, format, &mut out);
             }
             if !out.is_empty() {
                 values.insert((*pattern).to_owned(), out);

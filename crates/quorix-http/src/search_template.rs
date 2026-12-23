@@ -448,6 +448,41 @@ pub(crate) fn op_render_search_template(
     Ok(json_response(StatusCode::OK, body))
 }
 
+/// A streaming parser reaches an unknown query type before the end of a truncated body; this
+/// closes the open objects and arrays of `rendered` and returns that error, if there is one.
+fn unknown_query_before_end(rendered: &str) -> Option<QuorixError> {
+    let mut stack = Vec::new();
+    let (mut in_string, mut escaped) = (false, false);
+    for c in rendered.chars() {
+        if in_string {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' => in_string = true,
+            '{' => stack.push('}'),
+            '[' => stack.push(']'),
+            '}' | ']' => {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+    if in_string || stack.is_empty() {
+        return None;
+    }
+    let mut completed = rendered.to_owned();
+    completed.extend(stack.iter().rev());
+    let err =
+        crate::search_dsl::parse_search_request(completed.as_bytes(), &BTreeMap::new()).err()?;
+    err.to_string().contains("unknown query [").then_some(err)
+}
+
 /// `GET|POST [/{index}]/_msearch/template`.
 /// The answer for a template that rendered to text that is not JSON.
 fn invalid_json_error(rendered: &str, at_end: bool) -> serde_json::Value {
@@ -544,7 +579,16 @@ pub(crate) fn op_msearch_template(
         broken.push(match render_request(engine, request) {
             Ok(rendered) if serde_json::from_str::<Value>(&rendered).is_err() => {
                 let at_end = serde_json::from_str::<Value>(&rendered).is_err_and(|e| e.is_eof());
-                Some(invalid_json_error(&rendered, at_end))
+                match at_end
+                    .then(|| unknown_query_before_end(&rendered))
+                    .flatten()
+                {
+                    Some(err) => {
+                        let (error, status) = TemplateError::Failure(err).error_value();
+                        Some(json!({"error": error, "status": status}))
+                    }
+                    None => Some(invalid_json_error(&rendered, at_end)),
+                }
             }
             Err(err) => {
                 let (error, status) = err.error_value();

@@ -5626,9 +5626,8 @@ impl<'de> QueryParser<'de> {
                 )));
             }
             if key == "script" {
-                return Err(p.error(
-                    "[intervals] filter.script is not supported without Painless script support",
-                ));
+                filter = Some(IntervalFilter::Script(p.parse_script_spec()?));
+                return Ok(());
             }
             let inner = p.parse_interval_rule_object(depth + 1)?;
             filter = Some(match key {

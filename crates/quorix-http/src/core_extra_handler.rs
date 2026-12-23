@@ -483,28 +483,7 @@ async fn op_by_query(
 }
 
 fn op_get_script_context() -> QuorixResult<Resp> {
-    let contexts: Vec<Value> = [
-        "aggs",
-        "aggs_combine",
-        "aggs_init",
-        "aggs_map",
-        "aggs_reduce",
-        "derived_field",
-        "field",
-        "filter",
-        "ingest",
-        "number_sort",
-        "score",
-        "similarity",
-        "similarity_weight",
-        "string_sort",
-        "terms_set",
-        "update",
-    ]
-    .into_iter()
-    .map(|name| json!({ "name": name, "methods": [] }))
-    .collect();
-    json_ok(StatusCode::OK, json!({ "contexts": contexts }))
+    crate::script_context_api::op_get_script_context()
 }
 
 fn op_get_script_languages() -> QuorixResult<Resp> {

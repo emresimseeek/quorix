@@ -86,6 +86,11 @@ pub enum RequestProcessor {
         common: ProcessorCommon,
         size: usize,
     },
+    /// Runs a script over the fields of the search source.
+    Script {
+        common: ProcessorCommon,
+        script: crate::pipeline_script::RequestScript,
+    },
 }
 
 impl RequestProcessor {
@@ -97,6 +102,7 @@ impl RequestProcessor {
             Self::Sort { .. } => "sort",
             Self::Oversample { .. } => "oversample",
             Self::SetSize { .. } => "set_size",
+            Self::Script { .. } => "script",
         }
     }
 
@@ -107,7 +113,8 @@ impl RequestProcessor {
             Self::FilterQuery { common, .. }
             | Self::Sort { common, .. }
             | Self::Oversample { common, .. }
-            | Self::SetSize { common, .. } => common,
+            | Self::SetSize { common, .. }
+            | Self::Script { common, .. } => common,
         }
     }
 }
@@ -182,6 +189,8 @@ pub enum ResponseProcessor {
         common: ProcessorCommon,
         /// `None` takes the size the request had before `oversample` enlarged it.
         size: Option<usize>,
+        /// Prefix of the `<prefix>.original_size` entry of the request context to read.
+        context_prefix: Option<String>,
     },
     /// Sorts an array field of each hit's `_source`.
     Sort {
@@ -601,6 +610,18 @@ struct RawOversample {
 }
 
 #[derive(Deserialize)]
+struct RawScriptProcessor {
+    #[serde(flatten)]
+    common: ProcessorCommon,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    lang: Option<String>,
+    #[serde(default)]
+    params: BTreeMap<String, quorix_query::ScriptParam>,
+}
+
+#[derive(Deserialize)]
 struct RawSetSize {
     #[serde(flatten)]
     common: ProcessorCommon,
@@ -663,6 +684,27 @@ fn parse_request_processor(
             Ok(RequestProcessor::SetSize {
                 common: raw.common,
                 size: raw.size,
+            })
+        }
+        "script" => {
+            let raw: RawScriptProcessor = sonic_rs::serde::from_str(cfg_json)
+                .map_err(|e| parse_err(format!("invalid [script] processor: {e}")))?;
+            let Some(source) = raw.source else {
+                return Err(illegal(
+                    "[script] requires an inline [source]; stored scripts are not available",
+                ));
+            };
+            let mut spec = quorix_query::ScriptSpec::painless(source);
+            if let Some(lang) = raw.lang {
+                spec.lang = lang;
+            }
+            for (name, value) in raw.params {
+                spec.params.insert(name, value);
+            }
+            let script = crate::pipeline_script::RequestScript::new(spec)?;
+            Ok(RequestProcessor::Script {
+                common: raw.common,
+                script,
             })
         }
         other => Err(illegal(format!("unknown request processor type [{other}]"))),
@@ -942,6 +984,8 @@ struct RawTruncateHits {
     target_size: Option<usize>,
     #[serde(default)]
     max_hits: Option<usize>,
+    #[serde(default)]
+    context_prefix: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1026,6 +1070,7 @@ fn parse_response_processor(
             Ok(ResponseProcessor::TruncateHits {
                 common: raw.common,
                 size: raw.target_size.or(raw.size).or(raw.max_hits),
+                context_prefix: raw.context_prefix,
             })
         }
         "sort" => {
@@ -1169,6 +1214,7 @@ fn apply_request_processor(
             request.size = (*size).min(request.max_result_window);
             Ok(())
         }
+        RequestProcessor::Script { script, .. } => script.run(request),
     }
 }
 
@@ -1208,8 +1254,17 @@ fn apply_response_processor(
             }
             Ok(())
         }
-        ResponseProcessor::TruncateHits { size, .. } => {
-            let target = size.or_else(|| request.and_then(|r| r.pipeline_original_size));
+        ResponseProcessor::TruncateHits {
+            size,
+            context_prefix,
+            ..
+        } => {
+            let target = size
+                .or_else(|| {
+                    let prefix = context_prefix.as_deref()?;
+                    request?.pipeline_source.original_size(prefix)
+                })
+                .or_else(|| request.and_then(|r| r.pipeline_original_size));
             if let Some(target) = target
                 && response.hits.len() > target
             {

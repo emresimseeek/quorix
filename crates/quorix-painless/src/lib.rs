@@ -13,6 +13,7 @@ mod ingest_processors;
 pub mod ir;
 pub mod jit;
 pub mod lexer;
+pub mod moving_functions;
 pub mod parser;
 pub mod promotion;
 pub mod regex_engine;
@@ -49,7 +50,7 @@ pub use bytecode::{
 pub use context::{ReturnConstraint, ScriptContext};
 pub use doc_values_bridge::{
     DocValue, DocValuesFieldKind, DocValuesIter, DocValuesProvider, DocValuesRef,
-    EARTH_MEAN_RADIUS_METERS, EMPTY_FIELD_MESSAGE, GeoPoint, ScriptDocValues,
+    EARTH_MEAN_RADIUS_METERS, EMPTY_FIELD_MESSAGE, GeoPoint, ScriptDocValues, TermStatistic,
     fielddata_disabled_message, haversin_meters, plane_distance_meters,
 };
 pub use error::{CompileError, CompileResult, script_failure};
