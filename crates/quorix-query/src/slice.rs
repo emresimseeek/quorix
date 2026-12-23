@@ -14,18 +14,48 @@ use crate::dsl::SliceQuery;
 const ID_HASH_SEED: u32 = 7919;
 
 impl SliceQuery {
-    fn contains(&self, value: i64) -> bool {
-        value.rem_euclid(i64::from(self.max)) == i64::from(self.id)
+    /// `hash` is the hash of the document's value; `shard` the shard its `_id` routes to.
+    fn contains(&self, hash: i64, shard: Option<u32>) -> bool {
+        let (Some((num_shards, _)), Some(shard)) = (self.shards, shard) else {
+            return hash.rem_euclid(i64::from(self.max)) == i64::from(self.id);
+        };
+        if self.max >= num_shards {
+            // The slices are spread over the shards.
+            let target = self.id % num_shards;
+            if shard != target {
+                return false;
+            }
+            let rest = self.max % num_shards;
+            let in_shard = self.max / num_shards + u32::from(rest > target);
+            return in_shard == 1
+                || hash.rem_euclid(i64::from(in_shard)) == i64::from(self.id / num_shards);
+        }
+        // The shards are spread over the slices; a shard of the slice belongs to it whole.
+        shard % self.max == self.id
+    }
+
+    /// Shard that OpenSearch routes `id` to.
+    fn shard_of(&self, id: &str) -> Option<u32> {
+        let (num_shards, routing_shards) = self.shards?;
+        let mut bytes = Vec::with_capacity(id.len() * 2);
+        for unit in id.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        let hash = i64::from(murmurhash3_x86_32(&bytes, 0) as i32);
+        let routing_shards = i64::from(routing_shards.max(num_shards));
+        let factor = routing_shards / i64::from(num_shards);
+        u32::try_from(hash.rem_euclid(routing_shards) / factor).ok()
     }
 
     fn contains_id(&self, id: &str, term: &mut Vec<u8>) -> bool {
         encode_id_term(id, term);
-        self.contains(i64::from(murmurhash3_x86_32(term, ID_HASH_SEED)))
+        let hash = i64::from(murmurhash3_x86_32(term, ID_HASH_SEED));
+        self.contains(hash, self.shard_of(id))
     }
 
     /// `value` is the number as OpenSearch stores it in doc values.
-    fn contains_number(&self, value: i64) -> bool {
-        self.contains(i64::from(bit_mixer_mix64(value) as i32))
+    fn contains_number(&self, value: i64, shard: Option<u32>) -> bool {
+        self.contains(i64::from(bit_mixer_mix64(value) as i32), shard)
     }
 }
 
@@ -61,6 +91,10 @@ pub(crate) fn eval_slice_window(
     {
         let words = active_mask.as_words();
         let mut present = SelectionMask::new_empty();
+        let shard_of_doc = |doc_id: u32| -> Option<u32> {
+            q.shards?;
+            q.shard_of(segment.primary_id_for_doc(doc_id, sec)?)
+        };
         let mut visit = |doc_id: u32, matches: Option<bool>| {
             if let Some(matches) = matches {
                 let rel = (doc_id - base_doc) as usize;
@@ -73,19 +107,19 @@ pub(crate) fn eval_slice_window(
         match dv.raw_column_kind() {
             ColumnKind::NumericI64 | ColumnKind::DateMillis => {
                 dv.for_each_batch_1024_i64(base_doc, words, |doc_id, values| {
-                    visit(doc_id, any_value(values, |&v| q.contains_number(v)));
+                    visit(doc_id, any_value(values, |&v| q.contains_number(v, shard_of_doc(doc_id))));
                 })?;
             }
             ColumnKind::NumericU64 => {
                 dv.for_each_batch_1024_u64(base_doc, words, |doc_id, values| {
-                    visit(doc_id, any_value(values, |&v| q.contains_number(v as i64)));
+                    visit(doc_id, any_value(values, |&v| q.contains_number(v as i64, shard_of_doc(doc_id))));
                 })?;
             }
             ColumnKind::Boolean => {
                 dv.for_each_batch_1024_bool(base_doc, words, |doc_id, values| {
                     visit(
                         doc_id,
-                        any_value(values, |&v| q.contains_number(i64::from(v))),
+                        any_value(values, |&v| q.contains_number(i64::from(v), shard_of_doc(doc_id))),
                     );
                 })?;
             }
@@ -101,7 +135,7 @@ pub(crate) fn eval_slice_window(
                 dv.for_each_batch_1024_f64(base_doc, words, |doc_id, values| {
                     visit(
                         doc_id,
-                        any_value(values, |&v| q.contains_number(sortable(v))),
+                        any_value(values, |&v| q.contains_number(sortable(v), shard_of_doc(doc_id))),
                     );
                 })?;
             }
@@ -110,8 +144,25 @@ pub(crate) fn eval_slice_window(
         missing.and_not_assign(&present);
     }
     // Documents without a value all go to the first slice.
-    if q.contains(0) {
-        out_mask.or_assign(&missing);
+    if q.shards.is_none() {
+        if q.contains(0, None) {
+            out_mask.or_assign(&missing);
+        }
+    } else {
+        for (word_idx, &word) in missing.as_words().iter().enumerate() {
+            let mut rest = word;
+            while rest != 0 {
+                let rel = word_idx * 64 + rest.trailing_zeros() as usize;
+                rest &= rest - 1;
+                let doc_id = base_doc + rel as u32;
+                let shard = segment
+                    .primary_id_for_doc(doc_id, sec)
+                    .and_then(|id| q.shard_of(id));
+                if q.contains(0, shard) {
+                    out_mask.set(rel);
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -231,6 +282,7 @@ mod tests {
             field: field.to_owned(),
             id,
             max: 2,
+            shards: None,
         };
         let first = slice("_id", 0);
         let mut buf = Vec::new();
@@ -239,7 +291,7 @@ mod tests {
             .collect();
         assert_eq!(ids, [3, 4, 5, 6, 7, 8, 9]);
         let first = slice("n", 0);
-        let numbers: Vec<i64> = (0..10).filter(|&n| first.contains_number(n)).collect();
+        let numbers: Vec<i64> = (0..10).filter(|&n| first.contains_number(n, None)).collect();
         assert_eq!(numbers, [0, 3, 4, 5, 6, 7, 9]);
     }
 

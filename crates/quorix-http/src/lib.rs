@@ -77,6 +77,7 @@ mod security_token_handler;
 pub mod segment_sink;
 pub mod server;
 pub mod snapshot_handler;
+mod slice_shards;
 mod sort_unmapped;
 mod terms_lookup_fetch;
 pub mod sql_ppl_handler;

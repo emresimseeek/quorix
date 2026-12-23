@@ -648,6 +648,7 @@ fn parse_slice_value(value: &ArenaValue<'_>) -> QuorixResult<Option<SliceQuery>>
         field,
         id: u32::try_from(id).unwrap_or(u32::MAX),
         max: u32::try_from(max).unwrap_or(u32::MAX),
+        shards: None,
     }))
 }
 

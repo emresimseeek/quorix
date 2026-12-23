@@ -8872,6 +8872,7 @@ impl SingleNodeEngine {
             });
         }
         req.query = self.resolve_terms_lookups(&req.query, sec)?;
+        self.apply_slice_shards(name, &mut req.query);
         req.query = rewrite_query_for_index(&req.query, &mapping)?;
         if scope.segment_range(position).is_empty() {
             check_values_against_mapping(&req.query, &mapping, sec)?;

@@ -211,38 +211,52 @@ fn write_term_vectors_result(out: &mut Vec<u8>, res: &TermVectorsResult) {
 
 /// Extracts the inner `query` JSON slice from a body (`{"query": {...}}` or raw query object),
 /// returning `{"match_all":{}}` if empty. Uses zero DOM allocations.
-fn extract_query_json_slice(ctx: &HttpRequestContext) -> String {
+fn extract_query_json_slice(ctx: &HttpRequestContext) -> QuorixResult<String> {
     let body = ctx.effective_body.as_ref();
     if !body.iter().all(u8::is_ascii_whitespace) {
         let mut arena = DocArenaPool::new();
-        if let Ok(parsed) = parse_document_dedup(body, &mut arena)
-            && let Some(inner) = parsed.root.get("query")
-        {
-            let mut out = Vec::with_capacity(body.len());
-            crate::json_out::write_arena_value(&mut out, inner);
-            if let Ok(s) = String::from_utf8(out) {
-                return s;
+        let parsed = parse_document_dedup(body, &mut arena)?;
+        let mut query_json = None;
+        for field in parsed.root.iter() {
+            let (key, value) = (field.key, &field.value);
+            if key != "query" {
+                return Err(QuorixError::Parsing {
+                    reason: format!("request does not support [{key}]"),
+                    line: None,
+                    col: None,
+                    caused_by: None,
+                });
             }
+            let mut out = Vec::with_capacity(body.len());
+            crate::json_out::write_arena_value(&mut out, value);
+            query_json = String::from_utf8(out).ok();
         }
-        if let Ok(text) = std::str::from_utf8(body) {
-            return text.to_owned();
-        }
+        return Ok(query_json.unwrap_or_else(|| "{\"match_all\":{}}".to_owned()));
     }
-    if let Some(q) = ctx.query.extra.get("q")
+    let extra = &ctx.query.extra;
+    if let Some(q) = extra.get("q")
         && !q.is_empty()
     {
-        let mut out = String::from("{\"query_string\":{\"query\":\"");
-        for ch in q.chars() {
-            match ch {
-                '"' => out.push_str("\\\""),
-                '\\' => out.push_str("\\\\"),
-                c => out.push(c),
+        let mut qs = serde_json::Map::new();
+        qs.insert("query".to_owned(), serde_json::Value::String(q.clone()));
+        for (param, field) in [
+            ("df", "default_field"),
+            ("analyzer", "analyzer"),
+            ("default_operator", "default_operator"),
+        ] {
+            if let Some(v) = extra.get(param) {
+                qs.insert(field.to_owned(), serde_json::Value::String(v.clone()));
             }
         }
-        out.push_str("\"}}");
-        return out;
+        for (param, field) in [("analyze_wildcard", "analyze_wildcard"), ("lenient", "lenient")] {
+            if let Some(v) = extra.get(param) {
+                qs.insert(field.to_owned(), serde_json::Value::Bool(v.is_empty() || v == "true"));
+            }
+        }
+        let query = serde_json::json!({ "query_string": qs });
+        return Ok(query.to_string());
     }
-    "{\"match_all\":{}}".to_owned()
+    Ok("{\"match_all\":{}}".to_owned())
 }
 
 type InlineDocAndFields = (Option<Vec<u8>>, Option<Vec<String>>);
@@ -1028,7 +1042,22 @@ async fn op_validate_query(
     let expr = ctx.matched.param("index").map(str::to_owned);
     let explain = param_bool(&ctx.query.extra, "explain", false)?;
     let rewrite = param_bool(&ctx.query.extra, "rewrite", false)?;
-    let query_dsl = extract_query_json_slice(ctx);
+    let query_dsl = match extract_query_json_slice(ctx)
+        .and_then(|dsl| quorix_query::parse_query_dsl(&dsl).map(|_| dsl))
+    {
+        Ok(dsl) => dsl,
+        Err(err) => {
+            // A body that does not parse is an answer, not an error.
+            let mut out = Vec::with_capacity(96);
+            out.extend_from_slice(b"{\"valid\":false");
+            if explain {
+                out.extend_from_slice(b",\"error\":");
+                write_json_str(&mut out, &err.to_string());
+            }
+            out.push(b'}');
+            return Ok(ok_json(StatusCode::OK, out));
+        }
+    };
     let eng = Arc::clone(engine);
     let res = blocking(move || {
         let targets = eng.resolve_indices(expr.as_deref(), false, true)?;
@@ -1080,7 +1109,7 @@ async fn op_explain(
 ) -> QuorixResult<Resp> {
     let index = required_param(ctx, "index")?;
     let id = required_param(ctx, "id")?;
-    let query_dsl = extract_query_json_slice(ctx);
+    let query_dsl = extract_query_json_slice(ctx)?;
     let eng = Arc::clone(engine);
     let sec = ctx.security_context.clone();
     let index_for_err = index.clone();
@@ -1107,6 +1136,32 @@ async fn op_explain(
     write_bool(&mut out, res.matched);
     out.extend_from_slice(b",\"explanation\":");
     write_explanation(&mut out, &res.explanation);
+    let extra = &ctx.query.extra;
+    let wants_get = extra.contains_key("_source")
+        || extra.contains_key("_source_includes")
+        || extra.contains_key("_source_excludes")
+        || extra.contains_key("stored_fields");
+    if wants_get {
+        let filter = crate::search_dsl::source_filter_from_params(extra, quorix_search::SourceFilter::None);
+        let eng = Arc::clone(engine);
+        let sec = ctx.security_context.clone();
+        let (index, id) = (res.index.clone(), res.id.clone());
+        let doc = blocking(move || eng.get_doc_with_security(&index, &id, true, false, &sec)).await?;
+        if let Some(doc) = doc {
+            out.extend_from_slice(b",\"get\":{\"_seq_no\":");
+            out.extend_from_slice(doc.seq_no.to_string().as_bytes());
+            out.extend_from_slice(b",\"_primary_term\":");
+            write_u64(&mut out, doc.primary_term);
+            out.extend_from_slice(b",\"found\":true");
+            let projected =
+                quorix_search::project_source(&doc.source, &filter, &ctx.security_context)?;
+            if let Some(source) = projected {
+                out.extend_from_slice(b",\"_source\":");
+                out.extend_from_slice(&source);
+            }
+            out.push(b'}');
+        }
+    }
     out.push(b'}');
     Ok(ok_json(StatusCode::OK, out))
 }

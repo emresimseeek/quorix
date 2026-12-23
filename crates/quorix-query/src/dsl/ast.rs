@@ -653,6 +653,9 @@ pub struct SliceQuery {
     pub id: u32,
     /// Number of slices.
     pub max: u32,
+    /// Shard count and routing shard count of the index when it has several shards: the slice is
+    /// then split over the shards like OpenSearch does, so that the same documents fall in it.
+    pub shards: Option<(u32, u32)>,
 }
 
 /// `exists` query.

@@ -122,15 +122,12 @@ fn looks_like_quorix_scroll_id(id: &str) -> bool {
 
 fn op_scroll(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
     let body = parse_body_json(ctx);
-    let scroll_id = ctx
-        .matched
-        .param("scroll_id")
+    // A body value replaces the one of the URL.
+    let scroll_id = body
+        .get("scroll_id")
+        .and_then(Value::as_str)
         .map(str::to_owned)
-        .or_else(|| {
-            body.get("scroll_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
+        .or_else(|| ctx.matched.param("scroll_id").map(str::to_owned))
         .ok_or_else(|| QuorixError::ResourceNotFound {
             resource_type: "scroll".to_owned(),
             resource_id: String::new(),
@@ -160,36 +157,33 @@ fn op_scroll(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> Quorix
 fn op_clear_scroll(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
     let body = parse_body_json(ctx);
     let sec = ctx.security_context.clone();
-    let out = if let Some(id) = ctx.matched.param("scroll_id") {
-        if id == "_all" {
-            engine.clear_all_scroll_ids()
-        } else {
-            engine.clear_scroll_ids(&[id.to_owned()], &sec)?
-        }
+    // A body replaces the id of the URL.
+    let mut ids = Vec::new();
+    if let Some(arr) = body.get("scroll_id").and_then(Value::as_array) {
+        ids.extend(arr.iter().filter_map(Value::as_str).map(str::to_owned));
+    } else if let Some(s) = body.get("scroll_id").and_then(Value::as_str) {
+        ids.push(s.to_owned());
+    } else if let Some(id) = ctx.matched.param("scroll_id") {
+        ids.push(id.to_owned());
+    }
+    if ids.is_empty() {
+        return Err(QuorixError::IllegalArgument {
+            reason: "scroll_id is required".to_owned(),
+        });
+    }
+    let out = if ids.iter().any(|id| id == "_all") {
+        engine.clear_all_scroll_ids()
     } else {
-        let mut ids = Vec::new();
-        if let Some(arr) = body.get("scroll_id").and_then(Value::as_array) {
-            for v in arr {
-                if let Some(s) = v.as_str() {
-                    ids.push(s.to_owned());
-                }
-            }
-        } else if let Some(s) = body.get("scroll_id").and_then(Value::as_str) {
-            ids.push(s.to_owned());
-        }
-        if ids.is_empty() {
-            return Err(QuorixError::IllegalArgument {
-                reason: "scroll_id is required".to_owned(),
-            });
-        }
-        if ids.iter().any(|id| id == "_all") {
-            engine.clear_all_scroll_ids()
-        } else {
-            engine.clear_scroll_ids(&ids, &sec)?
-        }
+        engine.clear_scroll_ids(&ids, &sec)?
+    };
+    // Nothing freed answers 404, like OpenSearch.
+    let status = if out.num_freed > 0 {
+        StatusCode::OK
+    } else {
+        StatusCode::NOT_FOUND
     };
     json_ok(
-        StatusCode::OK,
+        status,
         json!({ "succeeded": out.succeeded, "num_freed": out.num_freed }),
     )
 }
