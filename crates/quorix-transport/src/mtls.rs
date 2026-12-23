@@ -632,6 +632,13 @@ fn read_der_tlv(input: &[u8]) -> Result<DerTlv<'_>, &'static str> {
     Ok(DerTlv { tag, value, rest })
 }
 
+/// Subject DN of a verified certificate, the identity a node id is bound to.
+pub(crate) fn certificate_subject(cert_der: &[u8]) -> Option<String> {
+    parse_x509_subject_and_sans(cert_der)
+        .ok()
+        .map(|(subject, _)| subject)
+}
+
 fn parse_x509_subject_and_sans(cert_der: &[u8]) -> Result<(String, Vec<String>), &'static str> {
     let cert = read_der_tlv(cert_der)?;
     if cert.tag != 0x30 {

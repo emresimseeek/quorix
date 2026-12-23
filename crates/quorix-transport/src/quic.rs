@@ -36,7 +36,7 @@ use crate::network::{PeerCapabilities, QuorixNetwork, SearchStreamReceiver, Segm
 use crate::node_call::{
     CallAttemptError, CallClass, CallRead, CallWrite, ConnectBackoff, NodeCallContext,
     NodeCallError, NodeCallRequest, NodeCallResponse, NodeCallServer, PeerCallLimits,
-    run_client_call, serve_node_call,
+    run_client_call, serve_node_call_as,
 };
 use crate::port_socket::PortSocket;
 use crate::proto_codec::{
@@ -1649,6 +1649,13 @@ fn spawn_idle_reaper(pool: Arc<ConnectionPool>, idle_timeout: Duration) {
     });
 }
 
+/// Subject of the client certificate that the peer proved on `connection`.
+fn quic_peer_subject(connection: &Connection) -> Option<String> {
+    let identity = connection.peer_identity()?;
+    let certs = identity.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>().ok()?;
+    crate::mtls::certificate_subject(certs.first()?.as_ref())
+}
+
 async fn serve_control_connection(connection: Connection, ctx: Arc<ServerContext>) {
     while let Ok((send, recv)) = connection.accept_bi().await {
         let ctx = Arc::clone(&ctx);
@@ -1678,13 +1685,14 @@ async fn handle_control_stream(
     };
 
     if request.header.opcode == RpcOpcode::NodeCall {
-        serve_node_call(
+        serve_node_call_as(
             Arc::clone(&ctx.calls),
             Plane::Control,
             request,
             CallRead::Quic(recv),
             CallWrite::Quic(send),
             connection.remote_address(),
+            quic_peer_subject(&connection),
         )
         .await;
         return Ok(());
@@ -1752,13 +1760,14 @@ async fn handle_data_stream(
     };
 
     if plane == Plane::Bulk && request.header.opcode == RpcOpcode::NodeCall {
-        serve_node_call(
+        serve_node_call_as(
             Arc::clone(&ctx.calls),
             Plane::Bulk,
             request,
             CallRead::Quic(recv),
             CallWrite::Quic(send),
             connection.remote_address(),
+            quic_peer_subject(&connection),
         )
         .await;
         return Ok(());
