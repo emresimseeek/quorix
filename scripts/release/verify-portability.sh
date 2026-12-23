@@ -129,7 +129,8 @@ verify_linux_glibc() {
   while IFS= read -r lib; do
     [[ -n "${lib}" ]] || continue
     case "${lib}" in
-      libc.so.6 | libm.so.6 | libdl.so.2 | libpthread.so.0 | libgcc_s.so.1) ;;
+      # The loader is part of glibc; thread-local storage links it directly.
+      libc.so.6 | libm.so.6 | libdl.so.2 | libpthread.so.0 | libgcc_s.so.1 | ld-linux*.so.[0-9]) ;;
       *) fail "unexpected DT_NEEDED library: ${lib}" ;;
     esac
   done <<< "${needed}"

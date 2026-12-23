@@ -436,7 +436,7 @@ unsafe fn fastscan_accumulate_block32_avx2(
 
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx512f,avx512bw")]
-unsafe fn flush_m512_u16_into_u32(
+unsafe fn flush_avx512_u16_into_u32(
     acc: std::arch::x86_64::__m512i,
     totals: &mut [u32; FASTSCAN_BLOCK_VECTORS],
 ) {
@@ -519,14 +519,14 @@ unsafe fn fastscan_accumulate_block32_avx512bw(
         // Max lane delta per double-pair is 2 * 510 = 1020; 60 * 1020 = 61_200 <= u16::MAX.
         if flushes == 60 {
             // SAFETY: `avx512f,avx512bw` enabled.
-            unsafe { flush_m512_u16_into_u32(acc, &mut totals) };
+            unsafe { flush_avx512_u16_into_u32(acc, &mut totals) };
             acc = _mm512_setzero_si512();
             flushes = 0;
         }
     }
 
     // SAFETY: `avx512f,avx512bw` enabled.
-    unsafe { flush_m512_u16_into_u32(acc, &mut totals) };
+    unsafe { flush_avx512_u16_into_u32(acc, &mut totals) };
 
     if num_pairs % 2 == 1 {
         let p = num_pairs - 1;

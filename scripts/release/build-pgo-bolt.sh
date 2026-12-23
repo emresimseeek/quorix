@@ -147,7 +147,9 @@ case "${TARGET}" in
   aarch64-unknown-linux-gnu)
     export JEMALLOC_SYS_WITH_LG_PAGE="${JEMALLOC_SYS_WITH_LG_PAGE:-16}"
     TARGET_CPU="${QUORIX_AARCH64_TARGET_CPU:-neoverse-n1}"
-    LINK_FLAGS=("-C link-arg=-Wl,--build-id=sha1")
+    # The code of the instrumented binary is larger than the 128 MB a branch reaches. The default
+    # groups of 127 MB leave the linker too little room for its long-branch stubs.
+    LINK_FLAGS=("-C link-arg=-Wl,--build-id=sha1" "-C link-arg=-Wl,--stub-group-size=67108864")
     ;;
   x86_64-unknown-linux-musl)
     TARGET_CPU="x86-64-v2"
