@@ -10,13 +10,9 @@ on:
       - "!docs/**"
       - "!LICENSE-*"
       - "!.github/ISSUE_TEMPLATE/**"
+  # Without a filter: a pull request without a run could never be merged, because the checks are
+  # required. The job "changes" leaves the work out instead; a skipped job counts as passed.
   pull_request:
-    paths:
-      - "**"
-      - "!**.md"
-      - "!docs/**"
-      - "!LICENSE-*"
-      - "!.github/ISSUE_TEMPLATE/**"
   workflow_dispatch:
 
 concurrency:
@@ -32,8 +28,34 @@ env:
   CARGO_PROFILE_DEV_DEBUG: 0
 
 jobs:
+  # Says "false" only for a pull request that changes nothing but texts. If this job fails, the
+  # others run.
+  changes:
+    name: Changed files
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      code: ${{ steps.files.outputs.code }}
+    steps:
+      - id: files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PULL: ${{ github.event.pull_request.number }}
+        run: |
+          code=true
+          if [ -n "$PULL" ]; then
+            files="$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PULL/files" --jq '.[] | .filename, .previous_filename // empty')"
+            echo "$files"
+            if [ -n "$files" ] && ! grep -qvE '\.md$|^docs/|^LICENSE-|^\.github/ISSUE_TEMPLATE/' <<< "$files"; then code=false; fi
+          fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
   check:
     name: Build, Lint, Test & License Check
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -74,6 +96,8 @@ jobs:
 
   miri:
     name: Miri UB Check (quorix-common & quorix-storage)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     # A cache dependency reads the CPU id at start-up on x86_64, which Miri cannot run.
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
