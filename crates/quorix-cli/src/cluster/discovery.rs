@@ -15,6 +15,7 @@ use super::calls::call_json;
 use super::core::ClusterCore;
 use super::membership::commit_delta;
 use super::takeover;
+use super::write_gate::check_lease;
 use super::wire::{
     DiscoverReply, DiscoverRequest, JoinReply, JoinRequest, METHOD_DISCOVER, METHOD_JOIN,
 };
@@ -419,10 +420,14 @@ async fn keep_membership(core: &Arc<ClusterCore>, shutdown: &mut watch::Receiver
             }
         } else {
             let heard = core.heard_leader.load(std::sync::atomic::Ordering::Acquire);
-            if !heard || !up_to_date {
+            // A node that was cut off or frozen may come back to a cluster that dropped it from
+            // the Raft group: it hears no leader and its own entry still looks fine.
+            let lease = Duration::from_millis(core.settings.raft_timing.election_timeout_max_ms);
+            let cut_off = check_lease(core, lease).is_err();
+            if !heard || cut_off || !up_to_date {
                 // Until a leader has replicated to this node, the leader of its old vote may be
                 // gone or may not reach it; the seeds say who leads now.
-                let found = if heard {
+                let found = if heard && !cut_off {
                     None
                 } else {
                     probe_seeds(core)
