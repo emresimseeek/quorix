@@ -397,7 +397,10 @@ impl ForwardingHandler {
                 Some(expr) => Some(expr),
                 None => return self.run_local(ctx, cursor).await,
             },
-            None if BODY_TARGETED.contains(&group) => return self.run_local(ctx, cursor).await,
+            None if BODY_TARGETED.contains(&group) => match body_indices(group, &ctx.body) {
+                Some(expr) => Some(expr),
+                None => return self.run_local(ctx, cursor).await,
+            },
             None => None,
         };
         let deadline = Instant::now() + READ_WAIT;
@@ -841,6 +844,41 @@ const BODY_TARGETED: [&str; 5] = [
     "sql.query",
 ];
 
+/// The indices that the body of a multi-document or multi-search request names, `None` when it
+/// names none or is not readable.
+fn body_indices(group: &str, body: &[u8]) -> Option<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut add = |value: &serde_json::Value| match value {
+        serde_json::Value::String(name) => names.push(name.clone()),
+        serde_json::Value::Array(list) => {
+            names.extend(list.iter().filter_map(|v| v.as_str().map(str::to_owned)));
+        }
+        _ => {}
+    };
+    match group {
+        "mget" | "mtermvectors" => {
+            let doc: serde_json::Value = serde_json::from_slice(body).ok()?;
+            for item in doc.get("docs")?.as_array()? {
+                add(item.get("_index")?);
+            }
+        }
+        "msearch" | "msearch_template" => {
+            let text = std::str::from_utf8(body).ok()?;
+            for header in text.lines().step_by(2) {
+                if header.trim().is_empty() {
+                    continue;
+                }
+                let header: serde_json::Value = serde_json::from_str(header).ok()?;
+                add(header.get("index")?);
+            }
+        }
+        _ => return None,
+    }
+    names.sort();
+    names.dedup();
+    (!names.is_empty()).then(|| names.join(","))
+}
+
 fn reindex_sources(body: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(body).ok()?;
     let mut names: Vec<String> = Vec::new();
@@ -933,6 +971,21 @@ impl HttpHandler for ForwardingHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_indices_of_a_multi_request_come_from_its_body() {
+        let mget = br#"{"docs":[{"_index":"b","_id":"1"},{"_index":"a","_id":"2"},{"_index":"b","_id":"3"}]}"#;
+        assert_eq!(body_indices("mget", mget).as_deref(), Some("a,b"));
+        let msearch = b"{\"index\":\"s1\"}\n{\"query\":{}}\n{\"index\":[\"s2\",\"s3\"]}\n{}\n";
+        assert_eq!(
+            body_indices("msearch", msearch).as_deref(),
+            Some("s1,s2,s3")
+        );
+        // A request without an index in every part leaves the choice to the engine.
+        assert_eq!(body_indices("mget", br#"{"docs":[{"_id":"1"}]}"#), None);
+        assert_eq!(body_indices("mget", br#"{"ids":["1"]}"#), None);
+        assert_eq!(body_indices("sql.query", b"{}"), None);
+    }
 
     #[test]
     fn reindex_sources_come_from_the_body() {
