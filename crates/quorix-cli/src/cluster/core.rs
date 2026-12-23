@@ -110,6 +110,8 @@ pub struct ClusterCore {
     pub logger: NodeLogger,
     /// Set when the node stops.
     pub shutting_down: AtomicBool,
+    /// Set when a leader has replicated to this node since the process started.
+    pub heard_leader: AtomicBool,
     /// Serialises changes of the Raft membership.
     pub membership_lock: tokio::sync::Mutex<()>,
     /// The state directory of the node.
@@ -270,6 +272,7 @@ impl ClusterCore {
             forwarder,
             logger,
             shutting_down: AtomicBool::new(false),
+            heard_leader: AtomicBool::new(false),
             membership_lock: tokio::sync::Mutex::new(()),
             state_dir,
             own_cluster_uuid: cluster_uuid,
@@ -354,9 +357,22 @@ impl ClusterCore {
     #[must_use]
     pub fn is_caught_up(&self) -> bool {
         let metrics = self.metrics();
+        // A restarted node still holds the leader of its last vote, so a leader is only
+        // believed once it has replicated to this node since the start. The commit index it
+        // reported counts, not the one of the local log: a node whose log is behind learns it
+        // before it holds the entries.
+        let leads = metrics.state == openraft::ServerState::Leader;
+        if !leads && !self.heard_leader.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        let bound = if leads {
+            metrics.local_committed.as_ref().map(|id| id.index)
+        } else {
+            metrics.cluster_committed.as_ref().map(|id| id.index)
+        };
         metrics.current_leader.is_some()
-            && metrics.last_applied.as_ref().map(|id| id.index)
-                >= metrics.committed.as_ref().map(|id| id.index)
+            && bound.is_some()
+            && metrics.last_applied.as_ref().map(|id| id.index) >= bound
     }
 
     /// Raft id of the leader, when known.
