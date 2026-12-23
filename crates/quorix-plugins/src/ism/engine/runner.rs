@@ -316,6 +316,9 @@ fn conditions_met(
     now: u64,
     step_start: u64,
 ) -> bool {
+    if !conditions.has_any() {
+        return true;
+    }
     let created = if metrics.created_at_ms > 0 {
         metrics.created_at_ms
     } else {

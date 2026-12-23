@@ -99,12 +99,6 @@ impl IsmPolicy {
                         state.name, transition.state_name
                     ));
                 }
-                if !transition.conditions.has_any() {
-                    return Err(format!(
-                        "state [{}] transition to [{}] must define at least one condition",
-                        state.name, transition.state_name
-                    ));
-                }
             }
         }
         Ok(())
@@ -982,7 +976,9 @@ impl IsmTransition {
     pub fn to_json(&self) -> JsonValue {
         let mut obj = JsonValue::object();
         obj.insert("state_name", JsonValue::string(&self.state_name));
-        obj.insert("conditions", self.conditions.to_json());
+        if self.conditions.has_any() {
+            obj.insert("conditions", self.conditions.to_json());
+        }
         obj
     }
 
@@ -991,12 +987,14 @@ impl IsmTransition {
             .get_str("state_name")
             .ok_or_else(|| "transition.state_name is required".to_owned())?
             .to_owned();
-        let conditions_json = value
-            .get("conditions")
-            .ok_or_else(|| "transition.conditions is required".to_owned())?;
+        // A transition without conditions fires at once.
+        let conditions = match value.get("conditions") {
+            Some(JsonValue::Null) | None => IsmConditions::default(),
+            Some(conditions_json) => IsmConditions::from_json(conditions_json)?,
+        };
         Ok(Self {
             state_name,
-            conditions: IsmConditions::from_json(conditions_json)?,
+            conditions,
         })
     }
 }
