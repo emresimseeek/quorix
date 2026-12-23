@@ -25,8 +25,19 @@ First release of Quorix, a Rust server compatible with the OpenSearch 3.10.1 RES
   hybrid BM25 + vector fusion.
 - Scripting and query languages: Painless register VM with Cranelift JIT, OpenSearch SQL and PPL on
   Apache DataFusion.
-- Cluster building blocks as libraries, not yet reachable from the server binary: OpenRaft metadata consensus,
-  QUIC transport with a TCP+TLS fallback, segment and document replication, remote-backed storage.
+- Clusters: nodes find each other with `discovery.seed_hosts` and `cluster.initial_cluster_manager_nodes`;
+  metadata is agreed over OpenRaft on a QUIC transport with a TCP+TLS fallback and mutual TLS. Every index has
+  replicas (full copies) on other nodes, writes go to the primary and all in-sync copies, a copy takes over when
+  its node fails, and nodes can be added, removed or replaced while the cluster runs. An index is not split over
+  nodes. A request is forwarded to the node that holds the data; `_search`, `_count`, `_mget` and `_msearch`
+  over indices on different nodes are merged. Health, `_cat`, `_cluster/state`, `_nodes`, `_tasks` and
+  allocation explain answer from the cluster state on every node. The remote-backed storage building block is
+  still a library only.
+- Cluster packaging: `docker/compose.cluster.yml` (three nodes, plus `docker/compose.cluster.security.yml` for
+  login and TLS), a Helm chart for three or more nodes with `replicaCount`, `quorix health --joined` for
+  readiness checks, and a guide in `deploy/README.md`.
+- Closer to OpenSearch: more of the aggregation, search, ingest, script, index administration, document API and
+  `_cat` behaviour and error answers now match OpenSearch 3.10.1.
 - Security: TLS/mTLS with `rustls`, RBAC, document/field-level security and masking, audit logging.
 - Plugins and ML: ISM, alerting, anomaly detection, rollups, transforms, WebAssembly plugins on
   `wasmtime`, remote and local ML inference.
