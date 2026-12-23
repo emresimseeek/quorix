@@ -15,9 +15,13 @@ use quorix_index::{
 };
 
 use crate::batch::{Bm25NormLut, ScoreBuffer, SelectionMask};
-use crate::bm25::{Bm25Params, OMITTED_NORM_BYTE, ShardFieldStats, compute_avgdl, compute_idf};
+use crate::bm25::{
+    Bm25Params, OMITTED_NORM_BYTE, ShardFieldStats, compute_avgdl, compute_idf, norm_lengths,
+    term_sim_stats,
+};
 use crate::dsl::{MatchPhrasePrefixQuery, MatchPhraseQuery, ZeroTermsQuery};
 use crate::exec::{PersistentPostingCursor, QueryExecutionStats, ShardStatsView};
+use quorix_common::similarity_model::SimModel;
 
 /// Single analyzed phrase token carrying its relative position within the query.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -648,6 +652,44 @@ fn phrase_weight(boost: f32, sum_idf: f64) -> f32 {
     boost * (sum_idf as f32)
 }
 
+/// A `DFR`, `DFI`, `IB` or language model similarity scoring a phrase: the model score of every
+/// term of the phrase at the phrase frequency, summed, as Lucene's `MultiSimScorer` does.
+#[derive(Debug, Clone)]
+pub(crate) struct PhraseModel {
+    model: SimModel,
+    terms: Vec<quorix_common::similarity_model::SimStats>,
+    lengths: Box<[f32; crate::batch::NORM_LUT_LEN]>,
+}
+
+impl PhraseModel {
+    /// Terms are `(doc_freq, total_term_freq)` pairs of the phrase.
+    pub(crate) fn new(model: SimModel, field: &ShardFieldStats, terms: &[(u64, u64)]) -> Self {
+        Self {
+            model,
+            terms: terms
+                .iter()
+                .map(|&(df, ttf)| term_sim_stats(&field.with_term_total_freq(ttf), df, 1.0))
+                .collect(),
+            lengths: Box::new(norm_lengths()),
+        }
+    }
+
+    /// Score of a document with the phrase frequency `freq` and the given norm byte.
+    pub(crate) fn score(&self, boost: f32, freq: f64, norm_byte: u8) -> f32 {
+        if freq <= 0.0 || boost == 0.0 {
+            return 0.0;
+        }
+        let len = self.lengths[usize::from(norm_byte)];
+        let mut sum = 0.0_f64;
+        for stats in &self.terms {
+            let mut stats = *stats;
+            stats.boost = f64::from(boost);
+            sum += f64::from(self.model.score(&stats, freq as f32, len));
+        }
+        sum as f32
+    }
+}
+
 /// Computes Lucene 10 Phrase BM25 score (`score = weight - weight / (1 + freq * inv)`), where
 /// `weight = boost * (sum_idf as f32)` and `inv = norm_lut[norm_byte]` is the inverse norm.
 #[must_use]
@@ -834,6 +876,8 @@ pub(crate) struct ResolvedPhraseEntry<'a> {
     sum_idf: f64,
     norm_lut: Bm25NormLut,
     norms: Option<&'a [u8]>,
+    /// Set when the field does not score with BM25.
+    model: Option<Box<PhraseModel>>,
     max_doc: u32,
 }
 
@@ -851,11 +895,23 @@ impl<'a> ResolvedPhraseEntry<'a> {
         if self.fid.is_none() || self.postings.is_none() {
             return Some(0.0);
         }
+        if self.model.is_some() {
+            return None;
+        }
         let weight = phrase_weight(boost, self.sum_idf.max(0.0));
         if !weight.is_finite() {
             return None;
         }
         Some(weight)
+    }
+
+    /// Score of a document with phrase frequency `freq`.
+    #[inline]
+    fn score(&self, boost: f32, freq: f64, norm_byte: u8) -> f32 {
+        match &self.model {
+            Some(model) => model.score(boost, freq, norm_byte),
+            None => score_phrase_bm25(self.sum_idf, boost, freq, &self.norm_lut, norm_byte),
+        }
     }
 
     fn empty_placeholder() -> Self {
@@ -877,6 +933,7 @@ impl<'a> ResolvedPhraseEntry<'a> {
             sum_idf: 0.0,
             norm_lut: Bm25NormLut([0.0; 256]),
             norms: None,
+            model: None,
             max_doc: 0,
         }
     }
@@ -1030,7 +1087,7 @@ fn prepare_phrase_state<'a>(
     }
 
     // Prepare BM25 phrase scoring parameters once per segment/window stream.
-    let (sum_idf, norm_lut, norms) = compute_phrase_scoring(
+    let (sum_idf, norm_lut, norms, model) = compute_phrase_scoring(
         field,
         &slots,
         &slot_resolved,
@@ -1126,6 +1183,7 @@ fn prepare_phrase_state<'a>(
         sum_idf,
         norm_lut,
         norms,
+        model,
         max_doc: segment.effective_live_docs(sec).max_doc(),
     })
 }
@@ -1142,9 +1200,11 @@ fn compute_phrase_scoring<'a>(
     sec: &SecurityContext,
     term_stat_cache: &HashMap<(String, Vec<u8>), (ShardFieldStats, u64)>,
     bm25: Bm25Params,
-) -> (f64, Bm25NormLut, Option<&'a [u8]>) {
+) -> (f64, Bm25NormLut, Option<&'a [u8]>, Option<Box<PhraseModel>>) {
     let mut field_stats = ShardFieldStats::default();
     let mut total_idf = 0.0_f64;
+    // Document and total term frequency of every term, for the models that are not BM25.
+    let mut term_counts: Vec<(u64, u64)> = Vec::new();
 
     for (i, slot) in slots.iter().enumerate() {
         if expand_last_prefix && i == last_slot_idx {
@@ -1158,8 +1218,10 @@ fn compute_phrase_scoring<'a>(
                         field_stats = *fs;
                     }
                     term_dfs.push(*df);
+                    term_counts.push((*df, fs.term_total_freq));
                 } else {
                     term_dfs.push(u64::from(meta.doc_freq));
+                    term_counts.push((u64::from(meta.doc_freq), meta.total_term_freq));
                 }
             }
             if field_stats.doc_count == 0
@@ -1176,6 +1238,7 @@ fn compute_phrase_scoring<'a>(
             }
         } else {
             let mut term_dfs = Vec::with_capacity(slot.terms.len());
+            let counts_before = term_counts.len();
             for t in &slot.terms {
                 if let Some((fs, df)) =
                     term_stat_cache.get(&(field.to_owned(), t.as_bytes().to_vec()))
@@ -1184,6 +1247,7 @@ fn compute_phrase_scoring<'a>(
                         field_stats = *fs;
                     }
                     term_dfs.push(*df);
+                    term_counts.push((*df, fs.term_total_freq));
                 }
             }
             if field_stats.doc_count == 0
@@ -1196,6 +1260,12 @@ fn compute_phrase_scoring<'a>(
                     .iter()
                     .map(|(_, meta)| u64::from(meta.doc_freq))
                     .collect();
+                term_counts.truncate(counts_before);
+                term_counts.extend(
+                    slot_resolved[i]
+                        .iter()
+                        .map(|(_, meta)| (u64::from(meta.doc_freq), meta.total_term_freq)),
+                );
             }
             let eff_doc_count = field_stats
                 .doc_count
@@ -1209,13 +1279,17 @@ fn compute_phrase_scoring<'a>(
 
     let avgdl = compute_avgdl(field_stats.sum_total_term_freq, field_stats.doc_count);
     let lut = Bm25NormLut::from_params(field_stats.similarity.params(bm25), avgdl);
+    let model = field_stats
+        .similarity
+        .model()
+        .map(|model| Box::new(PhraseModel::new(model, &field_stats, &term_counts)));
     // A boolean similarity weighs a phrase with its boost alone; the legacy one scales the weight.
     let total_idf = if field_stats.similarity.is_boolean() {
         1.0
     } else {
         total_idf * f64::from(field_stats.similarity.boost_factor())
     };
-    (total_idf, lut, segment.norms(fid, sec))
+    (total_idf, lut, segment.norms(fid, sec), model)
 }
 
 fn ensure_phrase_readers<'a>(
@@ -1479,7 +1553,7 @@ fn eval_phrase_window_core<'a>(
     };
 
     // Fast upper-bound rejection: for any phrase doc, BM25 score <= the phrase weight.
-    let prune_bound = if needs_score {
+    let prune_bound = if needs_score && state.model.is_none() {
         competitive_pruning.and_then(crate::exec::CompetitivePruningState::min_competitive_bound)
     } else {
         None
@@ -1786,8 +1860,6 @@ fn eval_phrase_window_core<'a>(
     if state.slots_len == 1 {
         *out_mask = candidates;
         if needs_score {
-            let sum_idf = state.sum_idf;
-            let norm_lut = state.norm_lut;
             let norms = state.norms;
             if single_slot_all_one {
                 candidates.for_each_active(|rel| {
@@ -1795,8 +1867,7 @@ fn eval_phrase_window_core<'a>(
                     let norm_byte = norms
                         .and_then(|n| n.get(doc_id as usize).copied())
                         .unwrap_or(OMITTED_NORM_BYTE);
-                    out_scores.0[rel as usize] +=
-                        score_phrase_bm25(sum_idf, boost, 1.0, &norm_lut, norm_byte);
+                    out_scores.0[rel as usize] += state.score(boost, 1.0, norm_byte);
                 });
             } else if let Some(tfs) = if single_slot_from_dense {
                 dense_tfs.as_deref()
@@ -1811,8 +1882,7 @@ fn eval_phrase_window_core<'a>(
                         .and_then(|n| n.get(doc_id as usize).copied())
                         .unwrap_or(OMITTED_NORM_BYTE);
                     let freq = f64::from(tfs[rel as usize]);
-                    out_scores.0[rel as usize] +=
-                        score_phrase_bm25(sum_idf, boost, freq, &norm_lut, norm_byte);
+                    out_scores.0[rel as usize] += state.score(boost, freq, norm_byte);
                 });
             }
         }
@@ -1928,8 +1998,6 @@ fn eval_phrase_window_core<'a>(
         slot_offsets,
         slot_term_ids,
         term_alias,
-        sum_idf,
-        norm_lut,
         norms,
         ..
     } = state;
@@ -2084,8 +2152,7 @@ fn eval_phrase_window_core<'a>(
                     matched.set(rel);
                     if needs_score {
                         let norm_byte = win_norms.get(rel).copied().unwrap_or(OMITTED_NORM_BYTE);
-                        out_scores.0[rel] +=
-                            score_phrase_bm25(*sum_idf, boost, freq, norm_lut, norm_byte);
+                        out_scores.0[rel] += state.score(boost, freq, norm_byte);
                     }
                 }
             }
@@ -2141,8 +2208,7 @@ fn eval_phrase_window_core<'a>(
                     let norm_byte = norms
                         .and_then(|n| n.get(doc_id as usize).copied())
                         .unwrap_or(OMITTED_NORM_BYTE);
-                    out_scores.0[rel] +=
-                        score_phrase_bm25(*sum_idf, boost, freq, norm_lut, norm_byte);
+                    out_scores.0[rel] += state.score(boost, freq, norm_byte);
                 }
             }
         }
@@ -2191,9 +2257,9 @@ pub(crate) fn collect_phrase_stats(
                         if cache.contains_key(&key) {
                             continue;
                         }
-                        let df = shard_stats.term_doc_freq_exact(field, &term_bytes)?;
+                        let (df, ttf) = shard_stats.term_freqs_exact(field, &term_bytes)?;
                         let clamped_df = df.min(fs.doc_count);
-                        cache.insert(key, (fs, clamped_df));
+                        cache.insert(key, (fs.with_term_total_freq(ttf), clamped_df));
                     }
                 }
             }
@@ -2204,9 +2270,9 @@ pub(crate) fn collect_phrase_stats(
                 if cache.contains_key(&key) {
                     continue;
                 }
-                let df = shard_stats.term_doc_freq_exact(field, term_bytes)?;
+                let (df, ttf) = shard_stats.term_freqs_exact(field, term_bytes)?;
                 let clamped_df = df.min(fs.doc_count);
-                cache.insert(key, (fs, clamped_df));
+                cache.insert(key, (fs.with_term_total_freq(ttf), clamped_df));
             }
         }
     }
@@ -2215,6 +2281,25 @@ pub(crate) fn collect_phrase_stats(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn phrase_model_sums_the_term_scores_at_the_phrase_frequency() {
+        use quorix_common::similarity_model::SimStats;
+        let model = SimModel::LmJelinekMercer(0.3_f32.to_bits());
+        let field = ShardFieldStats::new(100, 1_000);
+        let phrase = PhraseModel::new(model, &field, &[(10, 25), (4, 6)]);
+        let norm_byte = 20_u8;
+        let len = norm_lengths()[usize::from(norm_byte)];
+        let expected: f64 = [(10_i64, 25_i64), (4, 6)]
+            .iter()
+            .map(|&(df, ttf)| {
+                let stats = SimStats::new(2.0, 100, 1_000, df, ttf);
+                f64::from(model.score(&stats, 3.0, len))
+            })
+            .sum();
+        assert_eq!(phrase.score(2.0, 3.0, norm_byte), expected as f32);
+        assert_eq!(phrase.score(2.0, 0.0, norm_byte), 0.0);
+    }
     use std::collections::BTreeMap;
     use std::sync::Arc;
 

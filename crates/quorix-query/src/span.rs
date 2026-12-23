@@ -53,7 +53,7 @@ use crate::batch::{Bm25NormLut, ScoreBuffer, SelectionMask};
 use crate::bm25::{Bm25Params, OMITTED_NORM_BYTE, ShardFieldStats, compute_avgdl, compute_idf};
 use crate::dsl::{Query, SpanQuery};
 use crate::exec::{QueryExecutionStats, ShardStatsView, cache_term_stat};
-use crate::phrase::{expand_prefix_terms, score_phrase_bm25};
+use crate::phrase::{PhraseModel, expand_prefix_terms, score_phrase_bm25};
 
 /// Expansion cap for `span_multi` `prefix` / `wildcard` / `regexp` (Lucene
 /// `BooleanQuery.getMaxClauseCount()` parity).
@@ -1046,6 +1046,24 @@ fn sum_idf_and_field_stats(
     (sum, scoring_stats.unwrap_or_default())
 }
 
+/// Document and total term frequency of the unique `(field, term)` leaves, as a model scores them.
+fn span_term_counts(leaves: &[Leaf], cache: &TermStatCache) -> Vec<(u64, u64)> {
+    let mut seen: HashSet<(&str, &[u8])> = HashSet::new();
+    let mut out = Vec::new();
+    for leaf in leaves {
+        for (bytes, meta) in &leaf.terms {
+            if !seen.insert((leaf.field.as_str(), bytes.as_slice())) {
+                continue;
+            }
+            out.push(cache.get(&(leaf.field.clone(), bytes.clone())).map_or(
+                (u64::from(meta.doc_freq), meta.total_term_freq),
+                |(fs, df)| (*df, fs.term_total_freq),
+            ));
+        }
+    }
+    out
+}
+
 /// Evaluates a [`SpanQuery`] over a 1024-doc micro-batch window using two-phase execution:
 /// postings approximation first, `ScopedPositions` decoding only for surviving candidates.
 #[allow(clippy::too_many_arguments)]
@@ -1079,6 +1097,7 @@ pub(crate) fn eval_span_window(
     }
 
     let boost = q.boost();
+    let mut model: Option<PhraseModel> = None;
     let (sum_idf, norm_lut, norms) = if needs_score {
         let (mut sum_idf, fs) = sum_idf_and_field_stats(&leaves, segment, sec, term_stat_cache);
         let mut has_multi = false;
@@ -1100,6 +1119,10 @@ pub(crate) fn eval_span_window(
             .first()
             .and_then(|l| segment.field_id_by_name(&l.field, sec))
             .and_then(|fid| segment.norms(fid, sec));
+        model = fs
+            .similarity
+            .model()
+            .map(|m| PhraseModel::new(m, &fs, &span_term_counts(&leaves, term_stat_cache)));
         (sum_idf, lut, norms)
     } else {
         (0.0, Bm25NormLut([0.0; 256]), None)
@@ -1123,8 +1146,10 @@ pub(crate) fn eval_span_window(
                         let norm_byte = norms
                             .and_then(|n| n.get(doc_id as usize).copied())
                             .unwrap_or(OMITTED_NORM_BYTE);
-                        out_scores.0[rel as usize] +=
-                            score_phrase_bm25(sum_idf, boost, freq, &norm_lut, norm_byte);
+                        out_scores.0[rel as usize] += match &model {
+                            Some(model) => model.score(boost, freq, norm_byte),
+                            None => score_phrase_bm25(sum_idf, boost, freq, &norm_lut, norm_byte),
+                        };
                     }
                 }
             }
