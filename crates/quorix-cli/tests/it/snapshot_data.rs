@@ -378,3 +378,173 @@ async fn a_closed_index_is_snapshotted_and_restored_closed() {
         .await
         .expect("shutdown");
 }
+
+async fn register_repo(addr: SocketAddr) {
+    let (st, body) = call(
+        addr,
+        "PUT",
+        "/_snapshot/repo1",
+        json!({"type": "fs", "settings": {"location": "repo1"}}),
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_data_stream_is_snapshotted_and_restored_with_all_backing_indices() {
+    let tmp = TempDir::new("stream");
+    let (node, addr) = start_node(&tmp).await;
+    register_repo(addr).await;
+    let (st, body) = call(
+        addr,
+        "PUT",
+        "/_index_template/logs-t",
+        json!({
+            "index_patterns": ["logs*"],
+            "data_stream": {},
+            "template": {"mappings": {"properties": {"@timestamp": {"type": "date"}}}}
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    let (st, body) = call(addr, "PUT", "/_data_stream/logs", Value::Null).await;
+    assert_eq!(st, 200, "{body}");
+    let (st, body) = call(
+        addr,
+        "PUT",
+        "/logs/_create/1?refresh=true",
+        json!({"@timestamp": "2026-01-01T00:00:00Z", "m": "first"}),
+    )
+    .await;
+    assert!(st == 200 || st == 201, "{body}");
+    let (st, body) = call(addr, "POST", "/logs/_rollover", Value::Null).await;
+    assert_eq!(st, 200, "{body}");
+    let (st, body) = call(
+        addr,
+        "PUT",
+        "/logs/_create/2?refresh=true",
+        json!({"@timestamp": "2026-01-02T00:00:00Z", "m": "second"}),
+    )
+    .await;
+    assert!(st == 200 || st == 201, "{body}");
+
+    let (st, body) = call(
+        addr,
+        "PUT",
+        "/_snapshot/repo1/all?wait_for_completion=true",
+        json!({"indices": "_all"}),
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(body["snapshot"]["state"], "SUCCESS", "{body}");
+    assert_eq!(body["snapshot"]["data_streams"], json!(["logs"]), "{body}");
+    assert_eq!(
+        body["snapshot"]["indices"].as_array().map(Vec::len),
+        Some(2),
+        "{body}"
+    );
+
+    // The stream is gone, then comes back with both backing indices and all documents.
+    let (st, _) = call(addr, "DELETE", "/_data_stream/logs", Value::Null).await;
+    assert_eq!(st, 200);
+    let (st, body) = call(
+        addr,
+        "POST",
+        "/_snapshot/repo1/all/_restore?wait_for_completion=true",
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    let (st, body) = call(addr, "GET", "/_data_stream/logs", Value::Null).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(
+        body["data_streams"][0]["indices"].as_array().map(Vec::len),
+        Some(2),
+        "{body}"
+    );
+    let (st, body) = call(addr, "POST", "/logs/_search", json!({"size": 10})).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(body["hits"]["total"]["value"], 2, "{body}");
+    // The restored stream takes writes into its last backing index.
+    let (st, body) = call(
+        addr,
+        "PUT",
+        "/logs/_create/3?refresh=true",
+        json!({"@timestamp": "2026-01-03T00:00:00Z", "m": "third"}),
+    )
+    .await;
+    assert!(st == 200 || st == 201, "{body}");
+
+    // The stream exists now: a second restore under the same name is refused, under a new name
+    // it works.
+    let (st, body) = call(
+        addr,
+        "POST",
+        "/_snapshot/repo1/all/_restore?wait_for_completion=true",
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, 500, "{body}");
+    let (st, body) = call(
+        addr,
+        "POST",
+        "/_snapshot/repo1/all/_restore?wait_for_completion=true",
+        json!({"indices": "logs", "rename_pattern": "logs", "rename_replacement": "logs2"}),
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    let (st, body) = call(addr, "POST", "/logs2/_search", json!({"size": 10})).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(body["hits"]["total"]["value"], 2, "{body}");
+    node.shutdown_gracefully(Duration::from_secs(30))
+        .await
+        .expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_that_cannot_read_a_blob_keeps_the_closed_index_it_would_replace() {
+    let tmp = TempDir::new("keep");
+    let (node, addr) = start_node(&tmp).await;
+    register_repo(addr).await;
+    let (st, body) = call(
+        addr,
+        "PUT",
+        "/keep/_doc/1?refresh=true",
+        json!({"msg": "kept"}),
+    )
+    .await;
+    assert!(st == 200 || st == 201, "{body}");
+    let (st, body) = call(
+        addr,
+        "PUT",
+        "/_snapshot/repo1/s1?wait_for_completion=true",
+        json!({"indices": "keep"}),
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    let (st, _) = call(addr, "POST", "/keep/_close", Value::Null).await;
+    assert_eq!(st, 200);
+
+    // A blob goes missing from the repository.
+    let blobs = blob_files(&tmp.path.join("repos"));
+    assert!(!blobs.is_empty());
+    std::fs::remove_file(&blobs[0]).expect("remove blob");
+    let (st, body) = call(
+        addr,
+        "POST",
+        "/_snapshot/repo1/s1/_restore?wait_for_completion=true",
+        json!({}),
+    )
+    .await;
+    assert_ne!(st, 200, "{body}");
+
+    // The closed index was not touched.
+    let (st, _) = call(addr, "POST", "/keep/_open", Value::Null).await;
+    assert_eq!(st, 200);
+    let (st, body) = call(addr, "GET", "/keep/_doc/1", Value::Null).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(body["_source"]["msg"], "kept");
+    node.shutdown_gracefully(Duration::from_secs(30))
+        .await
+        .expect("shutdown");
+}

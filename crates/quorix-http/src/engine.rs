@@ -74,8 +74,10 @@ mod recovery;
 mod replica;
 #[cfg(test)]
 mod replica_permit_tests;
+mod snapshot_restore;
 
 pub(crate) use recovery::RecoveryStage;
+pub(crate) use snapshot_restore::RestoredStream;
 
 /// Default per-shard indexing buffer ceiling (`256 MiB`, i.e. `~64 MiB` per active DWPT).
 pub const DEFAULT_INDEXING_BUFFER_BYTES: usize = 256 * 1024 * 1024;

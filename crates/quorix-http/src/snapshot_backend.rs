@@ -12,14 +12,14 @@ use std::time::Duration;
 use hyper::body::Bytes;
 use quorix_common::{BoxFuture, IndexSettingsUpdate, NodeId, QuorixError};
 use quorix_plugins::{
-    RestoreNote, RestoreSink, RestoredIndexData, ShardFile, SnapshotClusterBackend, SnapshotError,
-    SnapshotFileRef, SnapshotIndexMeta, SnapshotRepository, SnapshotShardSource, UploadedIndex,
-    restore_files, upload_shard,
+    RestoreNote, RestoreSink, RestoredIndexData, ShardFile, SnapshotClusterBackend,
+    SnapshotDataStream, SnapshotError, SnapshotFileRef, SnapshotIndexMeta, SnapshotRepository,
+    SnapshotShardSource, UploadedIndex, restore_files, upload_shard,
 };
 use serde_json::{Map, Value, json};
 
 use crate::cluster_service::NodeHttpRequest;
-use crate::engine::SingleNodeEngine;
+use crate::engine::{RestoredStream, SingleNodeEngine};
 use crate::indices_ops::{is_index_closed, snapshot_create_body};
 use crate::recovery::{RecoveryFile, RecoverySource, RecoveryTarget};
 
@@ -35,6 +35,9 @@ pub struct EngineSnapshotBackend {
     engine: Arc<SingleNodeEngine>,
     /// Headers of the request that calls to other nodes repeat (the credentials).
     headers: Vec<(String, String)>,
+    /// Backing indices this restore created, with their data stream: a failed restore removes
+    /// the stream as a whole.
+    created_streams: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
 }
 
 /// The pinned commit of a local index copy.
@@ -79,14 +82,48 @@ impl SnapshotShardSource for LocalSource {
 struct DiscardOnDrop<'a> {
     engine: &'a Arc<SingleNodeEngine>,
     name: String,
+    /// The data stream this restore created with the index.
+    stream: Option<String>,
     armed: bool,
 }
 
 impl Drop for DiscardOnDrop<'_> {
     fn drop(&mut self) {
-        if self.armed && self.engine.exists_index(&self.name) {
-            let _ = self.engine.delete_index(&self.name);
+        if self.armed {
+            discard_index(self.engine, &self.name, self.stream.as_deref());
         }
+    }
+}
+
+/// Removes an index that a restore created: with its data stream when it made one. A block that
+/// refuses the delete is lifted first.
+fn discard_index(engine: &SingleNodeEngine, name: &str, stream: Option<&str>) {
+    if let Some(stream) = stream {
+        if engine
+            .get_data_streams(Some(stream))
+            .iter()
+            .any(|d| d.name == stream)
+        {
+            let _ = engine.delete_data_stream(stream);
+        }
+        return;
+    }
+    if !engine.exists_index(name) {
+        return;
+    }
+    if engine.delete_index(name).is_err() {
+        let mut update = IndexSettingsUpdate::default();
+        for block in [
+            "index.blocks.read",
+            "index.blocks.write",
+            "index.blocks.read_only",
+            "index.blocks.metadata",
+            "index.blocks.read_only_allow_delete",
+        ] {
+            update = update.remove_extra(block);
+        }
+        let _ = engine.update_settings(name, update);
+        let _ = engine.delete_index(name);
     }
 }
 
@@ -159,7 +196,11 @@ impl EngineSnapshotBackend {
     /// Creates a backend for `engine`. `headers` are repeated in calls to other nodes.
     #[must_use]
     pub fn new(engine: Arc<SingleNodeEngine>, headers: Vec<(String, String)>) -> Self {
-        Self { engine, headers }
+        Self {
+            engine,
+            headers,
+            created_streams: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+        }
     }
 
     /// The names a create request selects; an empty list or `_all` selects every visible index.
@@ -176,7 +217,13 @@ impl EngineSnapshotBackend {
                 .iter()
                 .all(|p| p.trim().is_empty() || p.trim() == "_all" || p.trim() == "*");
         if wants_all {
-            all.retain(|n| !n.starts_with('.'));
+            let backing: std::collections::BTreeSet<String> = self
+                .engine
+                .get_data_streams(None)
+                .iter()
+                .flat_map(|d| d.backing_indices.clone())
+                .collect();
+            all.retain(|n| !n.starts_with('.') || backing.contains(n));
             return all;
         }
         let expr = patterns.join(",");
@@ -184,6 +231,15 @@ impl EngineSnapshotBackend {
             .engine
             .resolve_indices(Some(&expr), true, true)
             .unwrap_or_default();
+        // A data stream that is named brings its backing indices along.
+        for p in patterns {
+            let p = p.trim();
+            if !p.is_empty() && !p.starts_with('-') {
+                for ds in self.engine.get_data_streams(Some(p)) {
+                    names.extend(ds.backing_indices.iter().cloned());
+                }
+            }
+        }
         names.sort();
         names.dedup();
         names
@@ -365,12 +421,13 @@ impl EngineSnapshotBackend {
     ) -> Result<(), SnapshotError> {
         let name = &data.target_name;
         let began = now_millis();
+        let stream = data.data_stream.as_ref();
         if self.engine.exists_index(name) {
             let closed = self
                 .engine
                 .get_index_metadata(name)
                 .is_ok_and(|m| is_index_closed(&m));
-            if !closed {
+            if !closed || stream.is_some() {
                 return Err(SnapshotError::Store(open_index_message(name)));
             }
             self.engine
@@ -393,11 +450,13 @@ impl EngineSnapshotBackend {
                 other => other.as_u64().and_then(|n| u32::try_from(n).ok()),
             })
             .unwrap_or(0);
-        if clustered
-            && wanted_replicas > 0
-            && let Some(obj) = settings.as_object_mut()
-        {
-            obj.insert("index.number_of_replicas".to_owned(), json!(0));
+        if let Some(obj) = settings.as_object_mut() {
+            if clustered && wanted_replicas > 0 {
+                obj.insert("index.number_of_replicas".to_owned(), json!(0));
+            }
+            // Until the files are in, a stop in the middle (a killed node) must not leave an
+            // index that looks empty but healthy: reads are refused.
+            obj.insert("index.blocks.read".to_owned(), json!("true"));
         }
         let mut create = Map::new();
         create.insert("settings".to_owned(), settings);
@@ -411,14 +470,29 @@ impl EngineSnapshotBackend {
             create.insert("mappings".to_owned(), m);
         }
         let body = Value::Object(create).to_string();
+        let restored_stream = stream.map(|ds| RestoredStream {
+            name: &ds.name,
+            timestamp_field: &ds.timestamp_field,
+            template: &ds.template,
+            hidden: ds.hidden,
+            allow_custom_routing: ds.allow_custom_routing,
+            created_at_ms: ds.created_at_ms,
+        });
         let meta = self
             .engine
-            .create_index(name, body.as_bytes())
+            .create_restored_index(name, body.as_bytes(), restored_stream.as_ref())
             .map_err(|e| store_error(&e))?;
+        if let Some(ds) = stream {
+            self.created_streams
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(name.clone(), ds.name.clone());
+        }
         // The index goes again unless the restore ends (also when the request is dropped).
         let mut discard = DiscardOnDrop {
             engine: &self.engine,
             name: name.clone(),
+            stream: stream.map(|ds| ds.name.clone()),
             armed: true,
         };
 
@@ -461,23 +535,18 @@ impl EngineSnapshotBackend {
             }
         }
 
-        let mut update = IndexSettingsUpdate::default();
-        let mut changed = false;
+        let mut update = IndexSettingsUpdate::default().remove_extra("index.blocks.read");
         if clustered && wanted_replicas > 0 {
             update = update.with_number_of_replicas(wanted_replicas);
-            changed = true;
         }
         if let Some(blocks) = stored.get("blocks").and_then(Value::as_object) {
             for (key, value) in blocks {
                 update = update.set_extra(key.clone(), value.as_str().unwrap_or("true").to_owned());
-                changed = true;
             }
         }
-        if changed {
-            self.engine
-                .update_settings(name, update)
-                .map_err(|e| store_error(&e))?;
-        }
+        self.engine
+            .update_settings(name, update)
+            .map_err(|e| store_error(&e))?;
         if stored.get("closed").and_then(Value::as_bool) == Some(true) {
             self.engine.close_index(name).map_err(|e| store_error(&e))?;
         }
@@ -558,9 +627,65 @@ impl SnapshotClusterBackend for EngineSnapshotBackend {
     }
 
     fn discard_restored(&self, target: &str) {
-        if self.engine.exists_index(target) {
-            let _ = self.engine.delete_index(target);
+        let stream = self
+            .created_streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(target)
+            .cloned();
+        discard_index(&self.engine, target, stream.as_deref());
+    }
+
+    fn check_restore_stream(&self, name: &str, backing: &[String]) -> Result<(), String> {
+        let state = self.engine.store.current_state();
+        if state.data_stream(name).is_some()
+            || state.index_by_name(name).is_some()
+            || state.alias(name).is_some()
+        {
+            return Err(format!(
+                "cannot restore data stream [{name}] because a data stream, index or alias with the same name already exists in the cluster. Delete it or restore the data stream under a different name by providing a rename pattern and replacement name"
+            ));
         }
+        if let Some(existing) = backing.iter().find(|b| state.index_by_name(b).is_some()) {
+            return Err(format!(
+                "cannot restore the backing index [{existing}] of data stream [{name}] because an index with the same name already exists"
+            ));
+        }
+        Ok(())
+    }
+
+    fn select_data_streams(&self, patterns: &[String]) -> Vec<SnapshotDataStream> {
+        let wants_all = patterns.is_empty()
+            || patterns
+                .iter()
+                .all(|p| p.trim().is_empty() || p.trim() == "_all" || p.trim() == "*");
+        let mut streams = if wants_all {
+            self.engine.get_data_streams(None)
+        } else {
+            let mut found = Vec::new();
+            for p in patterns {
+                let p = p.trim();
+                if !p.is_empty() && !p.starts_with('-') {
+                    found.extend(self.engine.get_data_streams(Some(p)));
+                }
+            }
+            found
+        };
+        streams.sort_by(|a, b| a.name.cmp(&b.name));
+        streams.dedup_by(|a, b| a.name == b.name);
+        streams
+            .iter()
+            .map(|d| SnapshotDataStream {
+                name: d.name.clone(),
+                timestamp_field: d.timestamp_field.clone(),
+                generation: d.generation,
+                backing_indices: d.backing_indices.clone(),
+                template: d.template.clone(),
+                hidden: d.hidden,
+                allow_custom_routing: d.allow_custom_routing,
+                created_at_ms: d.created_at_ms,
+            })
+            .collect()
     }
 }
 
