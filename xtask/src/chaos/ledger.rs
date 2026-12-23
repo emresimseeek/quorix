@@ -121,7 +121,10 @@ impl Ledger {
                 version,
             } => {
                 let line = format!(
-                    "{{\"id\":\"{id}\",\"op\":{op},\"kind\":\"{}\",\"seq_no\":{seq_no},\"term\":{term},\"version\":{version}}}\n",
+                    "{{\"ts_ms\":{},\"id\":\"{id}\",\"op\":{op},\"kind\":\"{}\",\"seq_no\":{seq_no},\"term\":{term},\"version\":{version}}}\n",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis()),
                     kind.name()
                 );
                 let _ = self.acks.write_all(line.as_bytes());
@@ -134,8 +137,11 @@ impl Ledger {
                     ));
                 }
                 let track = self.tracks.entry(id.to_owned()).or_default();
+                // A delete of a missing document is no operation: it answers with the highest
+                // sequence number, which the delete before it may have used already.
+                let repeat_allowed = matches!(kind, Kind::Delete) && applied == State::Absent;
                 if let Some(high) = track.high
-                    && key <= high
+                    && (key < high || (key == high && !repeat_allowed))
                 {
                     notes.push(format!(
                         "[{id}] op {op} acknowledged at (term {term}, seq_no {seq_no}), not above the earlier acknowledged (term {}, seq_no {})",

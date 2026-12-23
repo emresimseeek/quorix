@@ -92,7 +92,11 @@ pub fn check(cluster: &Cluster, load: &Load) -> Vec<String> {
             READ_LIMIT,
         );
         if !r.as_ref().is_ok_and(|r| r.status == 200) {
-            failures.push(format!("refresh on {} failed", cluster.name(i)));
+            let why = match &r {
+                Ok(r) => format!("status {}: {}", r.status, r.body.chars().take(300).collect::<String>()),
+                Err(e) => format!("{e:?}"),
+            };
+            failures.push(format!("refresh on {} failed: {why}", cluster.name(i)));
         }
     }
     let ids = load.ledger().ids();
