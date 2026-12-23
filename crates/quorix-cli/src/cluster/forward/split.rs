@@ -673,8 +673,8 @@ mod tests {
             .collect();
         seen.sort_unstable();
         assert_eq!(seen, ["a", "b", "c"]);
-        assert_eq!(parts[0].node, n("n1"));
-        // n3 holds both b and c, so two nodes are enough besides n1.
+        // n3 holds both b and c, so it takes them first; n1 keeps a.
+        assert_eq!(parts[0].node, n("n3"));
         assert_eq!(parts.len(), 2);
     }
 

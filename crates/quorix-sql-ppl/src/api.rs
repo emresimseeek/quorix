@@ -1583,6 +1583,35 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn a_datasource_answer_and_debug_text_show_no_credentials() {
+        let record = DatasourceRecord {
+            name: "prom".to_owned(),
+            connector: "PROMETHEUS".to_owned(),
+            description: None,
+            allowed_roles: Vec::new(),
+            properties: json!({
+                "prometheus.uri": "http://example.invalid",
+                "prometheus.auth.username": "user-secret",
+                "prometheus.auth.password": "pw-secret",
+                "glue.auth.secret_key": "key-secret"
+            }),
+            status: "ACTIVE".to_owned(),
+        };
+        let shown = record.to_json().to_string();
+        let debug = format!("{record:?}");
+        for text in [shown, debug] {
+            assert!(text.contains("prometheus.uri"));
+            assert!(!text.contains("secret"));
+        }
+        // The stored form keeps them, so that a restart and the other nodes get them.
+        assert!(record.to_stored_json().to_string().contains("pw-secret"));
+        let store = DatasourceStore::new();
+        store.upsert(record.clone());
+        store.upsert(record);
+        assert_eq!(store.list().len(), 1);
+    }
+
     fn sample_batch() -> RecordBatch {
         let schema = Arc::new(Schema::new(vec![
             Field::new("host", DataType::Utf8, false),
