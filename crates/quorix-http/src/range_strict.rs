@@ -11,6 +11,8 @@ pub struct RangeCheck {
     field: String,
     format: Option<String>,
     bounds: Vec<String>,
+    /// Bounds written as JSON numbers with a fraction or an exponent, which no date format reads.
+    float_bounds: Vec<String>,
 }
 
 const DEFAULT_FORMAT: &str = "strict_date_optional_time||epoch_millis";
@@ -62,10 +64,18 @@ fn read_spec(field: &str, spec: &DedupObject<'_>) -> RangeCheck {
         _ => None,
     };
     let mut bounds = Vec::new();
+    let mut float_bounds = Vec::new();
     for key in ["gt", "gte", "lt", "lte", "from", "to"] {
         match spec.get(key) {
             Some(ArenaValue::Str(s)) => bounds.push((*s).to_owned()),
-            Some(ArenaValue::Number(n)) => bounds.push(n.as_raw_str().to_owned()),
+            Some(ArenaValue::Number(n)) => {
+                let raw = n.as_raw_str();
+                if raw.contains(['.', 'e', 'E']) {
+                    float_bounds.push(raw.to_owned());
+                } else {
+                    bounds.push(raw.to_owned());
+                }
+            }
             _ => {}
         }
     }
@@ -73,6 +83,7 @@ fn read_spec(field: &str, spec: &DedupObject<'_>) -> RangeCheck {
         field: field.to_owned(),
         format,
         bounds,
+        float_bounds,
     }
 }
 
@@ -96,8 +107,9 @@ pub fn check(meta: &IndexMetadata, checks: &[RangeCheck]) -> QuorixResult<()> {
         if !format_is_known(format) {
             continue;
         }
-        for bound in &check.bounds {
-            if !bound_fits(bound, format) {
+        for bound in check.bounds.iter().chain(&check.float_bounds) {
+            let float = check.float_bounds.contains(bound);
+            if float || !bound_fits(bound, format) {
                 return Err(QuorixError::IllegalArgument {
                     reason: format!(
                         "failed to parse date field [{bound}] with format [{format}]: \

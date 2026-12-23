@@ -47,14 +47,15 @@ pub(crate) fn check_unmapped_type(type_name: &str) -> QuorixResult<()> {
     Err(QuorixError::IllegalArgument { reason })
 }
 
-/// Rejects a `missing` value that the sorted numeric type cannot read.
+/// Rejects a `missing` value that the sorted numeric or date type cannot read.
 pub(crate) fn check_numeric_missing(type_name: &str, missing: &SortValue) -> QuorixResult<()> {
     let numeric = matches!(
         type_name,
         "long" | "integer" | "short" | "byte" | "double" | "float" | "half_float"
-            | "scaled_float" | "unsigned_long"
+            | "scaled_float" | "unsigned_long" | "boolean"
     );
-    if !numeric {
+    let date = matches!(type_name, "date" | "date_nanos");
+    if !numeric && !date {
         return Ok(());
     }
     let text = match missing {
@@ -62,7 +63,17 @@ pub(crate) fn check_numeric_missing(type_name: &str, missing: &SortValue) -> Quo
         SortValue::Bool(b) => b.to_string(),
         _ => return Ok(()),
     };
-    if text.trim().parse::<f64>().is_ok() {
+    let fits = if date {
+        text.starts_with(['+', '-'])
+            || quorix_index::parse_date_format_bounds(
+                &text,
+                "strict_date_optional_time||epoch_millis",
+            )
+            .is_some()
+    } else {
+        text.trim().parse::<f64>().is_ok()
+    };
+    if fits {
         return Ok(());
     }
     Err(QuorixError::IllegalArgument {
