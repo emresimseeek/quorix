@@ -595,19 +595,21 @@ fn gap_policy_skip_insert_zeros_and_keep_values() {
         other => panic!("unexpected by_day: {other:?}"),
     };
     assert_eq!(buckets.len(), 3);
-    // Bucket 1 (gap): d_skip omitted, d_zero = 0 - 10 = -10, d_keep = 10 - 10 = 0
-    assert!(!buckets[1].sub_aggs.contains_key("d_skip"));
+    // Bucket 1 (gap): a gap is `NaN`, so d_skip and d_keep have no value (`null`) and d_zero
+    // = 0 - 10 = -10.
+    for name in ["d_skip", "d_keep"] {
+        match &buckets[1].sub_aggs[name] {
+            AggResult::Pipeline(PipelineResult::Derivative { value, .. }) => {
+                assert!(value.is_none(), "{name}[1] must have no value");
+            }
+            other => panic!("unexpected {name}[1]: {other:?}"),
+        }
+    }
     match &buckets[1].sub_aggs["d_zero"] {
         AggResult::Pipeline(PipelineResult::Derivative { value, .. }) => {
             assert_approx(value.unwrap(), -10.0, 1e-9, "d_zero[1]");
         }
         other => panic!("unexpected d_zero[1]: {other:?}"),
-    }
-    match &buckets[1].sub_aggs["d_keep"] {
-        AggResult::Pipeline(PipelineResult::Derivative { value, .. }) => {
-            assert_approx(value.unwrap(), 0.0, 1e-9, "d_keep[1]");
-        }
-        other => panic!("unexpected d_keep[1]: {other:?}"),
     }
 }
 

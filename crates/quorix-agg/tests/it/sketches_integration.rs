@@ -238,16 +238,17 @@ fn parser_rejects_invalid_sketch_options() {
         )
         .is_err()
     );
+    // Zero digits are a valid setting.
     assert!(
         parse_aggs(
             r#"{ "p": { "percentiles": { "field": "x", "hdr": { "number_of_significant_value_digits": 0 } } } }"#
         )
-        .is_err()
+        .is_ok()
     );
-    // Non-positive compression.
+    // Negative compression.
     assert!(
         parse_aggs(
-            r#"{ "p": { "percentiles": { "field": "x", "tdigest": { "compression": 0 } } } }"#
+            r#"{ "p": { "percentiles": { "field": "x", "tdigest": { "compression": -1 } } } }"#
         )
         .is_err()
     );

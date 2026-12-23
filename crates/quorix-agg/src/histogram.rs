@@ -1231,6 +1231,29 @@ fn order_buckets_by_criteria(
 // 1. Numeric `histogram` Execution
 // ================================================================================================
 
+/// How the buckets of a `date_histogram` are cut when the zone decides where they start.
+#[derive(Clone, Copy)]
+enum Step {
+    Calendar(CalendarInterval),
+    Fixed(i64),
+}
+
+impl Step {
+    fn floor(self, ms: i64, tz: &TimeZone) -> QuorixResult<i64> {
+        match self {
+            Self::Calendar(cal) => floor_calendar_ms(ms, cal, tz),
+            Self::Fixed(interval) => crate::fixed_local::floor_fixed_local_ms(ms, interval, tz),
+        }
+    }
+
+    fn next(self, ms: i64, tz: &TimeZone) -> QuorixResult<i64> {
+        match self {
+            Self::Calendar(cal) => next_calendar_ms(ms, cal, tz),
+            Self::Fixed(interval) => crate::fixed_local::next_fixed_local_ms(ms, interval, tz),
+        }
+    }
+}
+
 /// Fails when zero-filling a range of `span` buckets would pass `search.max_buckets`.
 fn check_empty_bucket_span(
     min_doc_count: u64,
@@ -1245,6 +1268,14 @@ fn check_empty_bucket_span(
         ));
     }
     Ok(())
+}
+
+/// `hard_bounds` hold on the key of the bucket (the lower edge), and the maximum is exclusive.
+fn outside_hard_bounds(spec: &HistogramSpec, bucket: i64, interval: f64, offset: f64) -> bool {
+    spec.hard_bounds.as_ref().is_some_and(|hb| {
+        let key = bucket as f64 * interval + offset;
+        key < hb.min || key > hb.max
+    })
 }
 
 #[inline]
@@ -1294,12 +1325,10 @@ pub fn execute_histogram_agg(
                 if !v.is_finite() {
                     return;
                 }
-                if let Some(ref hb) = spec.hard_bounds
-                    && (v < hb.min || v > hb.max)
-                {
+                let b = numeric_bucket_index(v, interval, offset);
+                if outside_hard_bounds(spec, b, interval, offset) {
                     return;
                 }
-                let b = numeric_bucket_index(v, interval, offset);
                 min_idx = Some(min_idx.map_or(b, |m| m.min(b)));
                 max_idx = Some(max_idx.map_or(b, |m| m.max(b)));
             },
@@ -1366,12 +1395,10 @@ pub fn execute_histogram_agg(
                     if !v.is_finite() {
                         return;
                     }
-                    if let Some(ref hb) = spec.hard_bounds
-                        && (v < hb.min || v > hb.max)
-                    {
+                    let b = numeric_bucket_index(v, interval, offset);
+                    if outside_hard_bounds(spec, b, interval, offset) {
                         return;
                     }
-                    let b = numeric_bucket_index(v, interval, offset);
                     if b >= lo_idx && b <= hi_idx {
                         counts[(b - lo_idx) as usize] += 1;
                         if has_sub_aggs {
@@ -1408,12 +1435,10 @@ pub fn execute_histogram_agg(
                     if !v.is_finite() {
                         return;
                     }
-                    if let Some(ref hb) = spec.hard_bounds
-                        && (v < hb.min || v > hb.max)
-                    {
+                    let b = numeric_bucket_index(v, interval, offset);
+                    if outside_hard_bounds(spec, b, interval, offset) {
                         return;
                     }
-                    let b = numeric_bucket_index(v, interval, offset);
                     *map.entry(b).or_insert(0) += 1;
                     if has_sub_aggs {
                         let entry = bucket_docs
@@ -1550,13 +1575,79 @@ pub(crate) fn execute_date_histogram_agg_matched(
         })
         .transpose()?;
 
+    // `hard_bounds` hold on the key of a bucket and the maximum is exclusive: as bounds of the
+    // values this is the first bucket start at or after each rounded bound.
+    let hard_bounds_ms = match (
+        hard_bounds_ms,
+        spec.fixed_interval
+            .map(|f| Step::Fixed(f.millis))
+            .or(spec.calendar_interval.map(Step::Calendar)),
+    ) {
+        (Some((lo, hi)), Some(step)) => {
+            if let Some((emin, emax)) = ext_bounds_ms {
+                let round = |x: i64| step.floor(x, &tz);
+                let outside = (emax != i64::MAX && hi != i64::MAX && round(emax)? > round(hi)?)
+                    || (emin != i64::MIN && lo != i64::MIN && round(emin)? < round(lo)?);
+                if outside {
+                    let text = |bound: &DateBound| match bound {
+                        DateBound::Expression(e) => e.clone(),
+                        DateBound::EpochMillis(ms) => ms.to_string(),
+                        DateBound::Unbounded => "null".to_owned(),
+                    };
+                    let both = |b: &Option<crate::ast::Bounds<DateBound>>| {
+                        b.as_ref().map_or_else(String::new, |b| {
+                            format!("{}--{}", text(&b.min), text(&b.max))
+                        })
+                    };
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!(
+                            "Extended bounds have to be inside hard bounds, hard bounds: [{}], extended bounds: [{}]",
+                            both(&spec.hard_bounds),
+                            both(&spec.extended_bounds)
+                        ),
+                    });
+                }
+            }
+            let first_key_from = |x: i64| -> QuorixResult<i64> {
+                let key = step
+                    .floor(x.wrapping_sub(offset_ms), &tz)?
+                    .saturating_add(offset_ms);
+                if key >= x {
+                    Ok(key)
+                } else {
+                    Ok(step
+                        .next(key.wrapping_sub(offset_ms), &tz)?
+                        .saturating_add(offset_ms))
+                }
+            };
+            // The bounds are rounded without the offset first.
+            let lo = if lo == i64::MIN {
+                lo
+            } else {
+                first_key_from(step.floor(lo, &tz)?)?
+            };
+            let hi = if hi == i64::MAX {
+                hi
+            } else {
+                first_key_from(step.floor(hi, &tz)?)?.saturating_sub(1)
+            };
+            Some((lo, hi))
+        }
+        (bounds, _) => bounds,
+    };
+
     check_field_fls(segments, &spec.field, sec)?;
 
     let has_sub_aggs = !sub_aggs.is_empty();
     let mut raw_buckets: Vec<(i64, u64)> = Vec::new();
     let mut bucket_docs: HashMap<i64, Vec<Vec<u32>>> = HashMap::new();
 
-    if let Some(fixed) = spec.fixed_interval {
+    // A fixed interval in a zone other than UTC is cut on the local clock of the zone.
+    let local_step = spec
+        .fixed_interval
+        .filter(|_| tz != TimeZone::UTC)
+        .map(|fixed| Step::Fixed(fixed.millis));
+    if let Some(fixed) = spec.fixed_interval.filter(|_| local_step.is_none()) {
         let interval_ms = fixed.millis;
         let mut min_b: Option<i64> = None;
         let mut max_b: Option<i64> = None;
@@ -1689,11 +1780,11 @@ pub(crate) fn execute_date_histogram_agg_matched(
             }
             if let Some((emin, emax)) = ext_bounds_ms {
                 if emin != i64::MIN {
-                    let eb_min = (emin.wrapping_sub(offset_ms)).div_euclid(interval_ms);
+                    let eb_min = emin.div_euclid(interval_ms);
                     min_b = Some(min_b.map_or(eb_min, |m| m.min(eb_min)));
                 }
                 if emax != i64::MAX {
-                    let eb_max = (emax.wrapping_sub(offset_ms)).div_euclid(interval_ms);
+                    let eb_max = emax.div_euclid(interval_ms);
                     max_b = Some(max_b.map_or(eb_max, |m| m.max(eb_max)));
                 }
             }
@@ -1756,11 +1847,11 @@ pub(crate) fn execute_date_histogram_agg_matched(
 
             if let Some((emin, emax)) = ext_bounds_ms {
                 if emin != i64::MIN {
-                    let eb_min = (emin.wrapping_sub(offset_ms)).div_euclid(interval_ms);
+                    let eb_min = emin.div_euclid(interval_ms);
                     min_b = Some(min_b.map_or(eb_min, |m| m.min(eb_min)));
                 }
                 if emax != i64::MAX {
-                    let eb_max = (emax.wrapping_sub(offset_ms)).div_euclid(interval_ms);
+                    let eb_max = emax.div_euclid(interval_ms);
                     max_b = Some(max_b.map_or(eb_max, |m| m.max(eb_max)));
                 }
             }
@@ -1870,9 +1961,10 @@ pub(crate) fn execute_date_histogram_agg_matched(
                 raw_buckets.sort_by_key(|&(k, _)| k);
             }
         }
-    } else if let Some(cal) = spec.calendar_interval {
+    } else if let Some(step) = local_step.or(spec.calendar_interval.map(Step::Calendar)) {
         if tz == TimeZone::UTC
             && !has_sub_aggs
+            && let Step::Calendar(cal) = step
             && matches!(
                 cal,
                 CalendarInterval::Month | CalendarInterval::Quarter | CalendarInterval::Year
@@ -1919,7 +2011,7 @@ pub(crate) fn execute_date_histogram_agg_matched(
                             return;
                         }
                         let shifted = ts.wrapping_sub(offset_ms);
-                        match floor_calendar_ms(shifted, cal, &tz) {
+                        match step.floor(shifted, &tz) {
                             Ok(floored) => {
                                 let key_ms = floored.saturating_add(offset_ms);
                                 *map.entry(key_ms).or_insert(0) += 1;
@@ -1948,13 +2040,11 @@ pub(crate) fn execute_date_histogram_agg_matched(
 
             if let Some((emin, emax)) = ext_bounds_ms {
                 if emin != i64::MIN {
-                    let kmin = floor_calendar_ms(emin.wrapping_sub(offset_ms), cal, &tz)?
-                        .saturating_add(offset_ms);
+                    let kmin = step.floor(emin, &tz)?.saturating_add(offset_ms);
                     min_key = Some(min_key.map_or(kmin, |m| m.min(kmin)));
                 }
                 if emax != i64::MAX {
-                    let kmax = floor_calendar_ms(emax.wrapping_sub(offset_ms), cal, &tz)?
-                        .saturating_add(offset_ms);
+                    let kmax = step.floor(emax, &tz)?.saturating_add(offset_ms);
                     max_key = Some(max_key.map_or(kmax, |m| m.max(kmax)));
                 }
             }
@@ -1975,7 +2065,8 @@ pub(crate) fn execute_date_histogram_agg_matched(
                         let cnt = map.get(&cur).copied().unwrap_or(0);
                         raw_buckets.push((cur, cnt));
                         generated += 1;
-                        let next = next_calendar_ms(cur.wrapping_sub(offset_ms), cal, &tz)?
+                        let next = step
+                            .next(cur.wrapping_sub(offset_ms), &tz)?
                             .saturating_add(offset_ms);
                         if next <= cur {
                             break;
@@ -2513,13 +2604,11 @@ fn execute_utc_calendar_dense_buckets(
     }
     if let Some((emin, emax)) = ext_bounds_ms {
         if emin != i64::MIN {
-            let kmin =
-                floor_calendar_ms(emin.wrapping_sub(offset_ms), cal, tz)?.saturating_add(offset_ms);
+            let kmin = floor_calendar_ms(emin, cal, tz)?.saturating_add(offset_ms);
             min_key = Some(min_key.map_or(kmin, |m| m.min(kmin)));
         }
         if emax != i64::MAX {
-            let kmax =
-                floor_calendar_ms(emax.wrapping_sub(offset_ms), cal, tz)?.saturating_add(offset_ms);
+            let kmax = floor_calendar_ms(emax, cal, tz)?.saturating_add(offset_ms);
             max_key = Some(max_key.map_or(kmax, |m| m.max(kmax)));
         }
     }

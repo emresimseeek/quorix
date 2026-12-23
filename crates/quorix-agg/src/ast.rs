@@ -2399,6 +2399,31 @@ pub struct GeoCentroidResult {
     pub count: u64,
 }
 
+/// A number that is not a number is written as the text `"NaN"`, like OpenSearch does.
+fn nan_as_string_opt<S: serde::Serializer>(value: &Option<f64>, ser: S) -> Result<S::Ok, S::Error> {
+    match value {
+        Some(v) if v.is_nan() => ser.serialize_str("NaN"),
+        Some(v) => ser.serialize_f64(*v),
+        None => ser.serialize_none(),
+    }
+}
+
+fn nan_as_string_map<S: serde::Serializer>(
+    map: &BTreeMap<String, f64>,
+    ser: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeMap;
+    let mut out = ser.serialize_map(Some(map.len()))?;
+    for (key, value) in map {
+        if value.is_nan() {
+            out.serialize_entry(key, "NaN")?;
+        } else {
+            out.serialize_entry(key, value)?;
+        }
+    }
+    out.end()
+}
+
 /// Per-field statistics entry inside `matrix_stats.fields`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MatrixStatsFieldResult {
@@ -2410,13 +2435,17 @@ pub struct MatrixStatsFieldResult {
     pub mean: Option<f64>,
     /// Sample variance (`null` if `count < 2`).
     pub variance: Option<f64>,
-    /// Standardized 3rd central moment skewness (`null` if `count == 0` or zero variance).
+    /// Standardized 3rd central moment skewness (`"NaN"` for zero variance).
+    #[serde(serialize_with = "nan_as_string_opt")]
     pub skewness: Option<f64>,
-    /// Standardized 4th central moment kurtosis (`null` if `count == 0` or zero variance).
+    /// Standardized 4th central moment kurtosis (`"NaN"` for zero variance).
+    #[serde(serialize_with = "nan_as_string_opt")]
     pub kurtosis: Option<f64>,
     /// Pairwise sample covariance map.
+    #[serde(serialize_with = "nan_as_string_map")]
     pub covariance: BTreeMap<String, f64>,
     /// Pairwise Pearson correlation map.
+    #[serde(serialize_with = "nan_as_string_map")]
     pub correlation: BTreeMap<String, f64>,
 }
 

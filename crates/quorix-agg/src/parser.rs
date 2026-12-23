@@ -2812,11 +2812,16 @@ impl<'a> AggParser<'a> {
                 }
                 "minimum_interval" => {
                     let s = self.read_string()?;
-                    minimum_interval = Some(CalendarInterval::parse(&s).ok_or_else(|| {
-                        self.error_at_prev(format!(
-                            "invalid [minimum_interval] value [{s}] in [auto_date_histogram]"
-                        ))
-                    })?);
+                    let allowed = matches!(
+                        s.as_str(),
+                        "second" | "minute" | "hour" | "day" | "month" | "year"
+                    );
+                    minimum_interval = CalendarInterval::parse(&s).filter(|_| allowed);
+                    if minimum_interval.is_none() {
+                        return Err(self.error_at_prev(
+                            "minimum_interval must be one of [[year, minute, hour, day, month, second]]",
+                        ));
+                    }
                 }
                 "time_zone" => time_zone = Some(self.read_string()?),
                 "format" => format = Some(self.read_date_format()?),

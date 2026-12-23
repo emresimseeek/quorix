@@ -471,12 +471,8 @@ pub fn streaming_kway_merge_streams<S: SortedTermStream>(
 
         stats.total_unique_terms_merged = stats.total_unique_terms_merged.saturating_add(1);
 
+        // Terms below `min_doc_count` are no part of `sum_other_doc_count`.
         if merged_count < stream_min {
-            if let Ok(key_str) = std::str::from_utf8(&cur_term)
-                && filters.accepts(key_str)
-            {
-                sum_other_doc_count = sum_other_doc_count.saturating_add(merged_count);
-            }
             continue;
         }
         let Ok(key_str) = std::str::from_utf8(&cur_term) else {
@@ -2114,7 +2110,11 @@ fn execute_numeric_terms(
     }
 
     let mut pairs: Vec<(AnyBucketKey, TermsBucket)> = Vec::new();
-    let mut skipped_other_doc_count = 0_u64;
+    let key_ordered = min_doc_count > 1
+        && spec
+            .order
+            .first()
+            .is_some_and(|c| matches!(c.key, TermsOrderKey::Key));
     for (k, count) in counts {
         let (bucket_key, key_as_string, filter_str) = match &k {
             AnyBucketKey::Numeric(nk) => (
@@ -2138,8 +2138,8 @@ fn execute_numeric_terms(
         if !accepted {
             continue;
         }
-        if count < min_doc_count {
-            skipped_other_doc_count = skipped_other_doc_count.saturating_add(count);
+        // Ordered by key, the top `size` terms are cut before `min_doc_count` is applied.
+        if count < min_doc_count && !key_ordered {
             continue;
         }
         pairs.push((
@@ -2155,7 +2155,7 @@ fn execute_numeric_terms(
     }
 
     let use_sub_agg_order = has_sub_agg_order(spec) && !sub_aggs.is_empty();
-    let mut sum_other_doc_count = skipped_other_doc_count;
+    let mut sum_other_doc_count = 0_u64;
 
     if use_sub_agg_order {
         let mut buckets: Vec<TermsBucket> = Vec::with_capacity(pairs.len());
@@ -2188,6 +2188,9 @@ fn execute_numeric_terms(
         for (_, d) in dropped {
             sum_other_doc_count = sum_other_doc_count.saturating_add(d.doc_count);
         }
+    }
+    if key_ordered {
+        buckets_with_keys.retain(|(_, b)| b.doc_count >= min_doc_count);
     }
 
     let mut buckets: Vec<TermsBucket> = Vec::with_capacity(buckets_with_keys.len());

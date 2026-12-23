@@ -507,8 +507,9 @@ fn matrix_stats_multi_segment_exact_moments() {
     assert_eq!(json["ms"]["doc_count"], 4);
 
     let fields = json["ms"]["fields"].as_array().unwrap();
-    let price = &fields[0];
-    let qty = &fields[1];
+    let by_name = |name: &str| fields.iter().find(|f| f["name"] == name).unwrap();
+    let price = by_name("price");
+    let qty = by_name("qty");
     assert_eq!(price["name"], "price");
     assert_eq!(price["count"], 4);
     assert_close(price["mean"].as_f64().unwrap(), 2.5, 1e-12, "price mean");

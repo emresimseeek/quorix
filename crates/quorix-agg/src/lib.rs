@@ -10,6 +10,7 @@ pub mod composite;
 pub(crate) mod decimal_format;
 pub mod executor;
 pub(crate) mod field_names;
+mod fixed_local;
 pub mod geo_buckets;
 pub mod geo_matrix;
 pub mod histogram;

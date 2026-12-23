@@ -2336,8 +2336,8 @@ fn typed_prefix(
         field_type(field)
     };
     match terms_keys_of(ft, result) {
-        TermsKeys::Unmapped => names[0],
-        TermsKeys::String => names[1],
+        // An aggregation on an unmapped field is typed like one on a string field.
+        TermsKeys::Unmapped | TermsKeys::String => names[1],
         TermsKeys::Long => names[2],
         TermsKeys::Double => names[3],
         TermsKeys::UnsignedLong => names[4],
@@ -2399,7 +2399,11 @@ fn inject_top_hits_index_in_object(
         let Some(spec) = tree.get(name) else {
             continue;
         };
-        if matches!(spec.kind, AggKind::Metric(MetricAggSpec::TopHits(_))) {
+        if let AggKind::Metric(MetricAggSpec::TopHits(top)) = &spec.kind {
+            let none = top
+                .stored_fields
+                .as_deref()
+                .is_some_and(|f| matches!(f, [only] if only == "_none_"));
             if let Some(hits) = value
                 .get_mut("hits")
                 .and_then(|h| h.get_mut("hits"))
@@ -2407,6 +2411,10 @@ fn inject_top_hits_index_in_object(
             {
                 for hit in hits {
                     if let serde_json::Value::Object(hit_obj) = hit {
+                        if none {
+                            hit_obj.remove("_id");
+                            hit_obj.remove("_source");
+                        }
                         hit_obj
                             .entry("_index".to_owned())
                             .or_insert_with(|| serde_json::Value::String(default_index.to_owned()));

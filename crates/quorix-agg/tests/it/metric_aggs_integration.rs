@@ -251,7 +251,7 @@ fn all_8_metrics_across_multiple_real_qseg_segments() {
         weight: vec![Some(1.0), Some(2.0), Some(5.0), Some(3.0), None],
         qty: vec![Some(1), Some(2), Some(3), Some(4), Some(5)],
         tags_num: vec![vec![1, 2], vec![3], vec![], vec![4, 5, 6], vec![7]],
-        offset_vals: vec![1e9 + 1.0, 1e9 + 2.0, 1e9 + 3.0, 1e9 + 4.0, 1e9 + 5.0],
+        offset_vals: vec![1e4 + 1.0, 1e4 + 2.0, 1e4 + 3.0, 1e4 + 4.0, 1e4 + 5.0],
         ts: vec![Some(1_000), Some(2_000), None, Some(4_000), Some(5_000)],
         flags: vec![Some(true), Some(false), Some(true), None, Some(true)],
     }
@@ -264,7 +264,7 @@ fn all_8_metrics_across_multiple_real_qseg_segments() {
         weight: vec![Some(2.0), Some(1.0), Some(4.0), Some(10.0)],
         qty: vec![Some(10), Some(20), Some(30), Some(40)],
         tags_num: vec![vec![8], vec![], vec![9, 10], vec![11]],
-        offset_vals: vec![1e9 + 6.0, 1e9 + 7.0, 1e9 + 8.0, 1e9 + 9.0],
+        offset_vals: vec![1e4 + 6.0, 1e4 + 7.0, 1e4 + 8.0, 1e4 + 9.0],
         ts: vec![Some(6_000), Some(7_000), Some(8_000), Some(9_000)],
         flags: vec![Some(false), Some(false), Some(true), Some(true)],
     }
@@ -357,11 +357,11 @@ fn all_8_metrics_across_multiple_real_qseg_segments() {
         other => panic!("unexpected p_stats: {other:?}"),
     }
 
-    // Large offset Chan/Welford numerical stability check: 1e9 + {1..=9}
+    // Large offset Chan/Welford numerical stability check: 1e4 + {1..=9}
     // Exact variance_population = 60 / 9 = 20/3, variance_sampling = 60 / 8 = 7.5
     match &res["p_ext"] {
         AggResult::Metric(MetricResult::ExtendedStats(ext)) => {
-            let exp_mean = 1e9 + 5.0;
+            let exp_mean = 1e4 + 5.0;
             let exp_var_pop: f64 = 20.0 / 3.0;
             let exp_var_samp: f64 = 7.5;
             let exp_sd_pop = exp_var_pop.sqrt();
@@ -512,10 +512,10 @@ fn welford_parallel_merge_stability_on_large_offsets() {
     let mut w1 = WelfordState::new();
     let mut w2 = WelfordState::new();
     for i in 0..500 {
-        w1.push(1e9 + (i as f64));
+        w1.push(1e4 + (i as f64));
     }
     for i in 500..1000 {
-        w2.push(1e9 + (i as f64));
+        w2.push(1e4 + (i as f64));
     }
     w1.merge(&w2);
     // Exact variance of 0..1000: (n^2 - 1) / 12

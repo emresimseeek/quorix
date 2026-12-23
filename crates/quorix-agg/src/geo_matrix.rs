@@ -501,33 +501,27 @@ impl FieldMoments {
     }
 }
 
-/// Pairwise Chan-Pébay parallel co-moment `(n, mean_x, mean_y, c2, m2_x, m2_y)`.
+/// Pairwise co-moment of two fields, added up and merged the way OpenSearch does.
 #[derive(Debug, Clone, Copy, Default)]
 struct PairMoments {
     n: u64,
-    mean_x: f64,
-    mean_y: f64,
-    c2: f64,
-    m2_x: f64,
-    m2_y: f64,
+    sum_x: f64,
+    sum_y: f64,
+    co_moment: f64,
 }
 
 impl PairMoments {
     #[inline]
     fn push(&mut self, x: f64, y: f64) {
-        let n1 = self.n as f64;
         self.n += 1;
         let n = self.n as f64;
-        let dx = x - self.mean_x;
-        let dy = y - self.mean_y;
-        let dx_n = dx / n;
-        let dy_n = dy / n;
-        self.mean_x += dx_n;
-        self.mean_y += dy_n;
-        let factor = n1 / n;
-        self.c2 += dx * dy * factor;
-        self.m2_x += dx * dx * factor;
-        self.m2_y += dy * dy * factor;
+        self.sum_x += x;
+        self.sum_y += y;
+        if self.n > 1 {
+            let delta_x = x * n - self.sum_x;
+            let delta_y = y * n - self.sum_y;
+            self.co_moment += 1.0 / (n * (n - 1.0)) * delta_x * delta_y;
+        }
     }
 
     fn merge(&mut self, other: &Self) {
@@ -541,32 +535,16 @@ impl PairMoments {
         let n1 = self.n as f64;
         let n2 = other.n as f64;
         let n = n1 + n2;
-        let dx = other.mean_x - self.mean_x;
-        let dy = other.mean_y - self.mean_y;
-        let scale = n1 * n2 / n;
-        self.mean_x = (n1 * self.mean_x + n2 * other.mean_x) / n;
-        self.mean_y = (n1 * self.mean_y + n2 * other.mean_y) / n;
-        self.c2 += other.c2 + dx * dy * scale;
-        self.m2_x += other.m2_x + dx * dx * scale;
-        self.m2_y += other.m2_y + dy * dy * scale;
+        let delta_x = other.sum_x / n2 - self.sum_x / n1;
+        let delta_y = other.sum_y / n2 - self.sum_y / n1;
+        self.co_moment += other.co_moment + (n - n2) * n2 / n * delta_x * delta_y;
+        self.sum_x += other.sum_x;
+        self.sum_y += other.sum_y;
         self.n += other.n;
     }
 
     fn covariance(&self) -> f64 {
-        if self.n < 2 {
-            0.0
-        } else {
-            self.c2 / (self.n - 1) as f64
-        }
-    }
-
-    fn correlation(&self) -> f64 {
-        let denom = (self.m2_x * self.m2_y).sqrt();
-        if self.n < 2 || denom == 0.0 {
-            0.0
-        } else {
-            (self.c2 / denom).clamp(-1.0, 1.0)
-        }
+        self.co_moment / (self.n as f64 - 1.0)
     }
 }
 
@@ -658,14 +636,14 @@ impl MetricAccumulator for MatrixStatsAccumulator {
             let name = &self.spec.fields[i];
             let fm = &self.field_moments[i];
             let mean = (fm.n > 0).then_some(fm.mean);
-            let variance = (fm.n >= 2).then(|| fm.m2 / (fm.n - 1) as f64);
-            let (skewness, kurtosis) = if fm.n > 0 && fm.m2 > 0.0 {
-                let n = fm.n as f64;
-                let pop_var = fm.m2 / n;
-                let sigma = pop_var.sqrt();
-                let skew = (fm.m3 / n) / (sigma * sigma * sigma);
-                let kurt = (fm.m4 / n) / (pop_var * pop_var);
-                (Some(skew), Some(kurt))
+            let count = fm.n as f64;
+            // A field without variance has no skewness, kurtosis or correlation (`NaN`).
+            let variance = (fm.n > 0).then(|| fm.m2 / (count - 1.0));
+            let (skewness, kurtosis) = if fm.n > 0 {
+                (
+                    Some(count.sqrt() * fm.m3 / fm.m2.powf(1.5)),
+                    Some(count * fm.m4 / (fm.m2 * fm.m2)),
+                )
             } else {
                 (None, None)
             };
@@ -675,14 +653,21 @@ impl MetricAccumulator for MatrixStatsAccumulator {
             for (j, other_name) in self.spec.fields.iter().enumerate() {
                 if i == j {
                     covariance.insert(other_name.clone(), variance.unwrap_or(0.0));
-                    correlation.insert(
-                        other_name.clone(),
-                        if fm.n >= 2 && fm.m2 > 0.0 { 1.0 } else { 0.0 },
-                    );
+                    correlation.insert(other_name.clone(), 1.0);
                 } else {
                     let pm = &self.pair_moments[i * k + j];
-                    covariance.insert(other_name.clone(), pm.covariance());
-                    correlation.insert(other_name.clone(), pm.correlation());
+                    let cov = pm.covariance();
+                    let other_var =
+                        self.field_moments[j].m2 / (self.field_moments[j].n as f64 - 1.0);
+                    covariance.insert(other_name.clone(), cov);
+                    correlation.insert(
+                        other_name.clone(),
+                        if variance == Some(0.0) || other_var == 0.0 {
+                            f64::NAN
+                        } else {
+                            cov / (variance.unwrap_or(f64::NAN).sqrt() * other_var.sqrt())
+                        },
+                    );
                 }
             }
 

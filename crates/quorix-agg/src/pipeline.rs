@@ -1746,7 +1746,38 @@ fn read_parent_series(
     let mut series = Vec::with_capacity(buckets.len());
     for b in &buckets {
         let val = resolve_bucket_metric_value(b, &parsed.segments, &parsed.raw)?;
-        series.push(val.filter(|v| v.is_finite()));
+        // An empty bucket has no value for anything but its document count.
+        let empty = b.doc_count == 0 && !matches!(parsed.segments[0], BucketsPathSegment::Count);
+        series.push(val.filter(|v| v.is_finite() && !empty));
+    }
+    Ok(series)
+}
+
+/// Like [`read_parent_series`], but tells a gap (`NaN`) from a bucket that has no such
+/// aggregation at all (`None`).
+fn read_parent_series_with_nan(
+    sub_aggs: &AggTree,
+    bucket_res: &AggResult,
+    raw_path: &str,
+) -> QuorixResult<Vec<Option<f64>>> {
+    let parsed = parse_buckets_path(raw_path)?;
+    validate_path_against_tree(sub_aggs, &parsed.segments, &parsed.raw, true)?;
+    let buckets = const_bucket_views(bucket_res)
+        .ok_or_else(|| agg_exec_err("parent pipeline requires a bucket aggregation"))?;
+    let mut series = Vec::with_capacity(buckets.len());
+    for b in &buckets {
+        if let [BucketsPathSegment::Agg { name, .. }] = parsed.segments.as_slice()
+            && !b.sub_aggs.contains_key(name)
+        {
+            series.push(None);
+            continue;
+        }
+        let val = resolve_bucket_metric_value(b, &parsed.segments, &parsed.raw)?;
+        let empty = b.doc_count == 0 && !matches!(parsed.segments[0], BucketsPathSegment::Count);
+        series.push(Some(match val {
+            Some(v) if v.is_finite() && !empty => v,
+            _ => f64::NAN,
+        }));
     }
     Ok(series)
 }
@@ -1816,39 +1847,39 @@ fn execute_derivative(
     parent_interval: Option<ParentInterval>,
 ) -> QuorixResult<()> {
     let scale = derivative_scale_factor(spec.unit, parent_interval)?;
-    let series = read_parent_series(sub_aggs, bucket_res, &spec.buckets_path)?;
+    let series = read_parent_series_with_nan(sub_aggs, bucket_res, &spec.buckets_path)?;
     let buckets = bucket_views(bucket_res)
         .ok_or_else(|| agg_exec_err("derivative requires a bucket aggregation"))?;
 
+    // A gap is `NaN` and still gives a (null) derivative; a missing aggregation gives none.
     let mut prev: Option<f64> = None;
     for (b, opt) in buckets.into_iter().zip(series) {
-        let effective = match opt {
-            Some(v) => Some(v),
-            None => match spec.gap_policy {
-                GapPolicy::Skip => None,
-                GapPolicy::InsertZeros => Some(0.0),
-                GapPolicy::KeepValues => prev,
-            },
-        };
-        if let Some(curr) = effective {
-            if let Some(p) = prev {
-                let diff = curr - p;
-                let normalized_value = scale.map(|s| diff * s);
-                b.sub_aggs.insert(
-                    name.to_owned(),
-                    AggResult::Pipeline(PipelineResult::Derivative {
-                        value: Some(diff),
-                        value_as_string: format_optional_value(Some(diff), spec.format.as_deref()),
-                        normalized_value,
-                        normalized_value_as_string: format_optional_value(
-                            normalized_value,
-                            spec.format.as_deref(),
-                        ),
-                    }),
-                );
+        let effective = opt.map(|v| {
+            if v.is_nan() && spec.gap_policy == GapPolicy::InsertZeros {
+                0.0
+            } else {
+                v
             }
-            prev = Some(curr);
+        });
+        if let (Some(curr), Some(p)) = (effective, prev) {
+            let diff = curr - p;
+            let finite = |x: f64| x.is_finite().then_some(x);
+            let value = finite(diff);
+            let normalized_value = scale.and_then(|s| finite(diff * s));
+            b.sub_aggs.insert(
+                name.to_owned(),
+                AggResult::Pipeline(PipelineResult::Derivative {
+                    value,
+                    value_as_string: format_optional_value(value, spec.format.as_deref()),
+                    normalized_value,
+                    normalized_value_as_string: format_optional_value(
+                        normalized_value,
+                        spec.format.as_deref(),
+                    ),
+                }),
+            );
         }
+        prev = effective;
     }
     Ok(())
 }
@@ -1963,41 +1994,31 @@ fn execute_moving_fn(
         return Err(agg_exec_err("moving_fn [window] must be >= 1"));
     }
     let series = read_parent_series(sub_aggs, bucket_res, &spec.buckets_path)?;
-    let n = series.len();
-    let mut normalized: Vec<Option<f64>> = Vec::with_capacity(n);
-    let mut last_valid: Option<f64> = None;
-
-    for opt in series {
-        let eff = match opt {
-            Some(v) => {
-                last_valid = Some(v);
-                Some(v)
-            }
-            None => match spec.gap_policy {
-                GapPolicy::Skip => None,
-                GapPolicy::InsertZeros => {
-                    last_valid = Some(0.0);
-                    Some(0.0)
-                }
-                GapPolicy::KeepValues => last_valid,
-            },
-        };
-        normalized.push(eff);
-    }
+    // A gap has no value and gets no result; the window is made of the values that exist.
+    let normalized: Vec<Option<f64>> = series
+        .into_iter()
+        .map(|opt| match (opt, spec.gap_policy) {
+            (Some(v), _) => Some(v),
+            (None, GapPolicy::InsertZeros) => Some(0.0),
+            (None, _) => None,
+        })
+        .collect();
+    let values: Vec<f64> = normalized.iter().flatten().copied().collect();
 
     let buckets = bucket_views(bucket_res)
         .ok_or_else(|| agg_exec_err("moving_fn requires a bucket aggregation"))?;
 
     let mut win_buf = Vec::with_capacity(spec.window);
-    for (i, b) in buckets.into_iter().enumerate() {
-        let end = i.saturating_add(spec.shift).min(n);
-        let start = end.saturating_sub(spec.window);
-        win_buf.clear();
-        for &v in &normalized[start..end] {
-            if let Some(val) = v {
-                win_buf.push(val);
-            }
+    let mut index = 0_usize;
+    for (b, eff) in buckets.into_iter().zip(&normalized) {
+        if eff.is_none() {
+            continue;
         }
+        let end = index.saturating_add(spec.shift).min(values.len());
+        let start = (index + spec.shift).saturating_sub(spec.window).min(end);
+        index += 1;
+        win_buf.clear();
+        win_buf.extend_from_slice(&values[start..end]);
         let val = if let Some(ref script) = spec.custom_script {
             crate::scripted::eval_moving_fn_custom_script(script, &win_buf)?
         } else {

@@ -334,7 +334,6 @@ fn missing_needs_column(kind: &AggKind, missing: &serde_json::Value) -> bool {
         )
         | AggKind::RareTerms(_)
         | AggKind::SignificantTerms(_)
-        | AggKind::AutoDateHistogram(_)
         | AggKind::Missing(_)
         | AggKind::DiversifiedSampler(_)
         | AggKind::GeoDistance(_)

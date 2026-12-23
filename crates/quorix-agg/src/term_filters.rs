@@ -6,7 +6,7 @@ use std::sync::Arc;
 use quorix_common::{QuorixError, QuorixResult, SecurityContext};
 use quorix_index::SegmentReader;
 
-use crate::ast::{BucketKey, TermsFilter, TermsResult};
+use crate::ast::{AggKind, BucketKey, MetricAggSpec, TermsFilter, TermsResult};
 
 /// Field types that are no strings: a regular expression cannot match their terms.
 const NON_STRING_TYPES: &[&str] = &[
@@ -56,9 +56,19 @@ pub(crate) fn reject_pattern_on_non_string(
         return Ok(());
     };
     if NON_STRING_TYPES.contains(&type_name.as_str()) {
+        let hint = if type_name == "ip" {
+            "values"
+        } else {
+            "numeric values"
+        };
+        let tail = if type_name == "ip" {
+            ""
+        } else {
+            " used to filter numeric fields"
+        };
         return Err(QuorixError::AggregationExecution {
             reason: format!(
-                "Aggregation [{agg_name}] cannot support regular expression style include/exclude settings as they can only be applied to string fields. Use an array of values for include/exclude clauses"
+                "Aggregation [{agg_name}] cannot support regular expression style include/exclude settings as they can only be applied to string fields. Use an array of {hint} for include/exclude clauses{tail}"
             ),
         });
     }
@@ -135,4 +145,111 @@ pub(crate) fn apply_value_type(result: &mut TermsResult, value_type: Option<&str
             _ => {}
         }
     }
+}
+
+/// Field types whose values are strings: aggregations that read numbers or dates refuse them.
+const STRING_TYPES: &[&str] = &[
+    "keyword",
+    "text",
+    "match_only_text",
+    "wildcard",
+    "constant_keyword",
+    "flat_object",
+    "binary",
+];
+
+/// Refuses a numeric or date aggregation on a string field with the text of OpenSearch, before
+/// any segment is read.
+pub(crate) fn require_number_or_date_field(
+    kind: &AggKind,
+    segments: &[Arc<dyn SegmentReader>],
+    sec: &SecurityContext,
+) -> QuorixResult<()> {
+    let (agg, field, ip) = match kind {
+        AggKind::Histogram(spec) => ("histogram", spec.field.as_str(), false),
+        AggKind::DateHistogram(spec) => ("date_histogram", spec.field.as_str(), false),
+        AggKind::AutoDateHistogram(spec) => ("auto_date_histogram", spec.field.as_str(), false),
+        AggKind::Range(spec) => ("range", spec.field.as_str(), false),
+        AggKind::DateRange(spec) => ("date_range", spec.field.as_str(), false),
+        AggKind::IpRange(spec) => ("ip_range", spec.field.as_str(), true),
+        AggKind::Metric(MetricAggSpec::Percentiles(spec)) => {
+            ("percentiles", spec.field.as_str(), false)
+        }
+        AggKind::Metric(MetricAggSpec::PercentileRanks(spec)) => {
+            ("percentile_ranks", spec.field.as_str(), false)
+        }
+        AggKind::Metric(MetricAggSpec::MedianAbsoluteDeviation(spec)) => {
+            ("median_absolute_deviation", spec.field.as_str(), false)
+        }
+        AggKind::Metric(MetricAggSpec::WeightedAvg(spec)) => {
+            for term in [&spec.value, &spec.weight] {
+                if let Some(t) = field_type_name(&term.field, segments, sec)
+                    && STRING_TYPES.contains(&t.as_str())
+                {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!(
+                            "Expected numeric type on field [{}], but got [{t}]",
+                            term.field
+                        ),
+                    });
+                }
+            }
+            return Ok(());
+        }
+        _ => return Ok(()),
+    };
+    if field.is_empty() {
+        return Ok(());
+    }
+    let Some(t) = field_type_name(field, segments, sec) else {
+        return Ok(());
+    };
+    let refused = if ip {
+        t != "ip"
+    } else {
+        STRING_TYPES.contains(&t.as_str())
+    };
+    if refused {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!(
+                "Field [{field}] of type [{t}] is not supported for aggregation [{agg}]"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// A `top_hits` sort on a field that no segment maps fails like a sort of the search does.
+pub(crate) fn require_sort_fields_mapped(
+    kind: &AggKind,
+    segments: &[Arc<dyn SegmentReader>],
+) -> QuorixResult<()> {
+    let AggKind::Metric(MetricAggSpec::TopHits(top)) = kind else {
+        return Ok(());
+    };
+    if segments.is_empty() {
+        return Ok(());
+    }
+    // A field hidden by field-level security is not a missing mapping: it fails later.
+    let sec = &SecurityContext::unrestricted();
+    for sort in &top.sort {
+        let name = sort.field.as_str();
+        if name.starts_with('_') {
+            continue;
+        }
+        let known = |n: &str| {
+            segments
+                .iter()
+                .any(|segment| segment.field_id_by_name(n, sec).is_some())
+        };
+        // A path below an object or `flat_object` is read through its parent.
+        let root = name.split('.').next().unwrap_or(name);
+        if !known(name) && !known(root) {
+            return Err(QuorixError::QueryShard {
+                reason: format!("No mapping found for [{name}] in order to sort on"),
+                cause: None,
+            });
+        }
+    }
+    Ok(())
 }

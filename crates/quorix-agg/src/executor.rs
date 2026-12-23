@@ -428,6 +428,17 @@ where
     let now_ms = jiff::Timestamp::now().as_millisecond();
 
     for (name, spec) in tree.iter() {
+        crate::term_filters::require_number_or_date_field(&spec.kind, segments, sec)?;
+        crate::term_filters::require_sort_fields_mapped(&spec.kind, segments)?;
+        if let AggKind::AutoDateHistogram(auto) = &spec.kind {
+            // The largest inner interval below years is 30.
+            let ceiling = ctx.max_buckets() / 30;
+            if auto.buckets as u64 > ceiling {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!("buckets must be less than {ceiling}"),
+                });
+            }
+        }
         match spec.kind {
             AggKind::Metric(MetricAggSpec::Cardinality(ref c)) if c.script.is_some() => {
                 let script = c.script.as_ref().expect("checked is_some");

@@ -685,3 +685,43 @@ fn breadth_first_vs_depth_first_equivalence_with_nested_terms_and_metrics() {
         Some(70.0)
     );
 }
+
+/// The documents of terms below `min_doc_count` are no part of `sum_other_doc_count`.
+#[test]
+fn sum_other_doc_count_skips_terms_below_min_doc_count() {
+    let seg = build_keyword_segment(
+        31,
+        vec![
+            Some("a"),
+            Some("a"),
+            Some("a"),
+            Some("b"),
+            Some("b"),
+            Some("c"),
+        ],
+        vec![Some(1.0); 6],
+        vec![Some("us"); 6],
+        vec![vec![]; 6],
+        vec![Some(1); 6],
+        vec![Some(true); 6],
+        None,
+    );
+    let segments = vec![seg];
+    let sec = SecurityContext::unrestricted();
+    let run = |body: &str| {
+        let tree = parse_aggs(body).expect("parse");
+        let results = execute_aggs(&tree, &segments, &sec, None).expect("execute");
+        unwrap_terms(&results, "c").clone()
+    };
+
+    let by_count = run(r#"{"c":{"terms":{"field":"category","min_doc_count":2,"size":1}}}"#);
+    assert_eq!(by_count.buckets.len(), 1);
+    assert_eq!(by_count.sum_other_doc_count, 2);
+
+    // Ordered by key, the top `size` terms are cut first and the rest is counted.
+    let by_key = run(
+        r#"{"c":{"terms":{"field":"category","min_doc_count":2,"size":1,"order":{"_key":"desc"}}}}"#,
+    );
+    assert!(by_key.buckets.is_empty());
+    assert_eq!(by_key.sum_other_doc_count, 5);
+}
