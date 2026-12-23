@@ -732,8 +732,7 @@ async fn mget_docs_and_ids_with_per_doc_filtering_and_errors() {
                 {"_index":"m1","_id":"1","_source":["a"]},
                 {"_index":"m2","_id":"9"},
                 {"_index":"m1","_id":"2","_source":false},
-                {"_index":"ghost","_id":"1"},
-                {"_id":"1"}
+                {"_index":"ghost","_id":"1"}
             ]}"#,
         )
         .await;
@@ -743,9 +742,24 @@ async fn mget_docs_and_ids_with_per_doc_filtering_and_errors() {
     assert_eq!(docs[1]["_source"], json!({"z":9}));
     assert!(docs[2].get("_source").is_none());
     assert_eq!(docs[3]["error"]["type"], "index_not_found_exception");
-    assert!(docs[4]["error"].is_object());
     // Healthy docs unaffected by failing siblings.
     assert_eq!(docs[0]["found"], true);
+
+    // A doc without an index fails the whole request.
+    let no_index = n
+        .call(
+            "GET",
+            "/_mget",
+            r#"{"docs":[{"_index":"m1","_id":"1"},{"_index":"ghost","_id":"1"},{"_id":"1"}]}"#,
+        )
+        .await;
+    assert_eq!(no_index.status, StatusCode::BAD_REQUEST);
+    let error = &no_index.json()["error"];
+    assert_eq!(error["type"], "action_request_validation_exception");
+    assert_eq!(
+        error["reason"],
+        "Validation Failed: 1: index is missing for doc 2;"
+    );
     n.shutdown().await;
 }
 

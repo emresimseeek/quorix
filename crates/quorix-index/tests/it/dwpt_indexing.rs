@@ -308,7 +308,7 @@ fn optimistic_concurrency_version_conflicts_match_opensearch_409_envelope() {
             PrimaryTerm::INITIAL,
         ))
         .expect_err("external_gte zero");
-    assert_eq!(err.status_code(), 400);
+    assert_409(err, "higher than the one provided [0]");
 
     let ext_hi = pool
         .index_document(&doc(
