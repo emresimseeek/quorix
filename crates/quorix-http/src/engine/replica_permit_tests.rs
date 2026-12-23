@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use super::replica::Applied;
 use super::*;
 use quorix_common::ReplicationFault;
 
@@ -126,4 +127,53 @@ fn a_late_duplicate_does_not_bring_back_a_deleted_document_after_its_tombstone_i
             .expect("get")
             .is_none()
     );
+}
+
+#[test]
+fn a_delete_that_settles_late_keeps_the_source_of_a_newer_write() {
+    let engine = SingleNodeEngine::new().expect("engine");
+    let uuid = engine
+        .create_index(
+            "idx",
+            br#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#,
+        )
+        .expect("index")
+        .uuid;
+    let shard = engine.shard_by_uuid(&uuid).expect("shard");
+    // The batch with the delete has changed the version map and waits for the shard lock.
+    shard
+        .pool
+        .apply_replicated_delete(
+            "d1",
+            PrimaryTerm::new(1),
+            ReplicatedStamp {
+                seq_no: SeqNo::from_raw(0).expect("seq"),
+                version: Some(1),
+            },
+            0,
+            None,
+        )
+        .expect("delete")
+        .expect("applied");
+    // Another batch writes the document again and ends first.
+    engine
+        .apply_replicated_ops(&uuid, 1, vec![op(1, 1)], false)
+        .expect("newer write");
+    engine.settle_applied(
+        &shard,
+        &[Applied {
+            seq_no: 0,
+            id: "d1".to_owned(),
+            is_delete: true,
+            stale: false,
+            auto_flushed_bytes: 0,
+            source: None,
+            routing: None,
+        }],
+    );
+    let doc = engine
+        .get_doc("idx", "d1", true, false)
+        .expect("get")
+        .expect("the newer document");
+    assert_eq!(doc.seq_no, 1);
 }

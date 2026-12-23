@@ -6,6 +6,7 @@ use super::*;
 use crate::operation_permits::EXCLUSIVE_WAIT;
 use crate::replication::{Checkpoints, ReplicaCheckpoints};
 use quorix_common::ReplicationFault;
+use quorix_index::LiveVersionMap;
 
 /// Documents of a replicated batch that one pool task applies.
 const REPLICA_CHUNK_OPS: usize = 256;
@@ -37,15 +38,15 @@ struct ReplicaItem {
 }
 
 /// What applying one operation did.
-struct Applied {
-    seq_no: u64,
-    id: String,
-    is_delete: bool,
-    stale: bool,
-    auto_flushed_bytes: u64,
+pub(super) struct Applied {
+    pub(super) seq_no: u64,
+    pub(super) id: String,
+    pub(super) is_delete: bool,
+    pub(super) stale: bool,
+    pub(super) auto_flushed_bytes: u64,
     /// `_source` of an index operation, for the real-time get until the next refresh.
-    source: Option<Bytes>,
-    routing: Option<String>,
+    pub(super) source: Option<Bytes>,
+    pub(super) routing: Option<String>,
 }
 
 impl SingleNodeEngine {
@@ -734,7 +735,7 @@ impl SingleNodeEngine {
                     )?;
                     if applied.is_some() {
                         let mut state = Self::lock(shard);
-                        state.pending.remove(&op.id);
+                        forget_pending(&mut state, &vmap, &op.id, op.seq_no);
                         shard.has_unrefreshed_writes.store(true, Ordering::Release);
                         shard.delete_total.fetch_add(1, Ordering::Relaxed);
                     }
@@ -828,7 +829,7 @@ impl SingleNodeEngine {
     }
 
     /// Updates the real-time `_source` of documents that the applied operations changed.
-    fn settle_applied(&self, shard: &Arc<IndexShard>, applied: &[Applied]) {
+    pub(super) fn settle_applied(&self, shard: &Arc<IndexShard>, applied: &[Applied]) {
         let vmap = shard.pool.live_version_map();
         let mut sorted: Vec<&Applied> = applied.iter().filter(|a| !a.stale).collect();
         sorted.sort_by_key(|a| a.seq_no);
@@ -847,7 +848,7 @@ impl SingleNodeEngine {
                 flushed |= done.auto_flushed_bytes > 0;
                 if done.is_delete {
                     deleted += 1;
-                    state.pending.remove(&done.id);
+                    forget_pending(&mut state, &vmap, &done.id, done.seq_no);
                 } else {
                     indexed += 1;
                     let current = vmap.get(&done.id).is_some_and(|entry| {
@@ -1024,6 +1025,17 @@ pub(super) fn wal_entry(op: &ReplicatedOp) -> WalBatchEntry {
         routing,
         doc_id: op.id.clone(),
         canonical_source: source,
+    }
+}
+
+/// Drops the real-time `_source` of a document that the operation `seq_no` deleted. Batches run at
+/// the same time and settle in any order: a newer write of the document keeps its source.
+fn forget_pending(state: &mut ShardState, vmap: &LiveVersionMap, id: &str, seq_no: u64) {
+    let written_again = vmap.get(id).is_some_and(|entry| {
+        !entry.deleted && u64::try_from(entry.seq_no.as_i64()).is_ok_and(|seq| seq > seq_no)
+    });
+    if !written_again {
+        state.pending.remove(id);
     }
 }
 
