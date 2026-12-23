@@ -1,6 +1,7 @@
 //! A node that works with others: identity, discovery, membership, the cluster store, and the
 //! forwarding of requests.
 
+pub mod admin_bootstrap;
 pub mod apply_frames;
 pub mod blocking;
 pub mod boot;

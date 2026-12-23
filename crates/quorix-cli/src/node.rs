@@ -266,7 +266,16 @@ impl QuorixNode {
         );
 
         if config.security_enabled {
-            bootstrap_initial_admin(&engine, &logger)?;
+            if cluster_core.is_some() {
+                // The user is created once the cluster has a cluster manager, after the start;
+                // a weak password is refused here, as for a node that runs alone.
+                if let Some(password) = initial_admin_password_from_env() {
+                    quorix_security::validate_initial_admin_password(&password)
+                        .map_err(|err| err.to_quorix_error())?;
+                }
+            } else {
+                bootstrap_initial_admin(&engine, &logger)?;
+            }
             match &config.masking_salt {
                 Some(salt) => quorix_search::set_masking_salt(salt)?,
                 None => logger.warn(
@@ -384,6 +393,13 @@ impl QuorixNode {
             );
             runtime.adopt(replication.start(runtime.stop_signal())?);
             cluster = Some(runtime);
+            if config.security_enabled {
+                crate::cluster::admin_bootstrap::spawn(
+                    Arc::clone(&engine),
+                    Arc::clone(core),
+                    logger.clone(),
+                );
+            }
         } else {
             register_alone(&engine_store, &config, &node_id, Some(local_addr))?;
         }
