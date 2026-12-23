@@ -29,6 +29,8 @@ pub async fn call_node_http(
                 false,
             ));
         };
+        core.wait_primaries_applied(tokio::time::Instant::now() + request.timeout)
+            .await;
         return local
             .run(&request)
             .await
@@ -38,6 +40,7 @@ pub async fn call_node_http(
         method: request.method.clone(),
         path: request.path.clone(),
         headers: request.headers.clone(),
+        state_version: core.state().state_version,
     };
     let header = encode(&head).map_err(|err| NodeCallError::from_quorix(&err, false))?;
     let answer = call_collect(

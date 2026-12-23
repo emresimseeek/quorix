@@ -14,6 +14,7 @@ use quorix_transport::{
 
 use super::core::ClusterCore;
 use super::membership::{commit_delta, handle_join, handle_leave, not_leader};
+use super::replica_apply::wait_for_version;
 use super::wire::{
     DiscoverReply, DiscoverRequest, HttpAnswerHead, HttpCallHead, JoinRequest, LeaderRef,
     LeaveRequest, METHOD_DELTA, METHOD_DISCOVER, METHOD_HTTP, METHOD_JOIN, METHOD_LEAVE,
@@ -132,6 +133,15 @@ async fn dispatch(core: &Arc<ClusterCore>, call: NodeCallContext) -> Result<(), 
             handle_leave(core, request, &peer).await
         }
         METHOD_PING => {
+            // A node that said goodbye must not be taken for one that came back.
+            if core.is_shutting_down() {
+                return Err(NodeCallError::new(
+                    503,
+                    "node_not_connected_exception",
+                    "the node is shutting down",
+                    false,
+                ));
+            }
             let reply = PingReply {
                 node: core.describe(),
                 cluster_uuid: core.cluster_uuid_text(),
@@ -266,6 +276,11 @@ async fn run_http(core: &Arc<ClusterCore>, call: NodeCallContext) -> Result<(), 
     };
     let limit = usize::try_from(core.settings.max_request_body).unwrap_or(usize::MAX);
     let body = body.collect(limit).await?;
+    // The sender chose this node by a state that may not have arrived here yet.
+    wait_for_version(core, head.state_version, deadline)
+        .await
+        .map_err(|err| NodeCallError::from_quorix(&err, false))?;
+    core.wait_primaries_applied(deadline).await;
     let timeout = deadline
         .saturating_duration_since(tokio::time::Instant::now())
         .max(Duration::from_millis(1));

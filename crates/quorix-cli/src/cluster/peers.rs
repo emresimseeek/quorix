@@ -1,6 +1,6 @@
 //! The other nodes as the transport knows them: ids, resolved addresses, Raft ids.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -34,6 +34,9 @@ pub struct PeerBook {
 struct Inner {
     by_raft: HashMap<u64, NodeId>,
     registered: HashMap<NodeId, Registered>,
+    /// Nodes that a state listed. Only these are forgotten when a later state lacks them: a peer
+    /// that discovery or a join registered is not in the state yet.
+    from_state: HashMap<NodeId, u64>,
 }
 
 impl PeerBook {
@@ -56,6 +59,24 @@ impl PeerBook {
             .by_raft
             .get(&raft_id)
             .cloned()
+    }
+
+    /// Registers a node of which only the control address is known, as a probe finds it. A node
+    /// that is registered with this control address keeps its registration. The data address
+    /// follows with [`Self::register`].
+    pub fn register_probed(&self, id: &NodeId, control: SocketAddr) {
+        let mut inner = self.inner.write().unwrap_or_else(|p| p.into_inner());
+        if inner
+            .registered
+            .get(id)
+            .is_some_and(|known| known.control == control)
+        {
+            return;
+        }
+        // The transport gets a wrong data address, so the next registration must replace it.
+        inner.registered.remove(id);
+        drop(inner);
+        self.transport.register_peer(id.clone(), control, control);
     }
 
     /// Registers a node, or updates its addresses. Does nothing for this node itself.
@@ -113,21 +134,33 @@ impl PeerBook {
             .insert(node.raft_id, node.id.clone());
     }
 
-    /// Registers every node and forgets the peers that are not listed any more.
-    pub async fn sync<'a>(&self, nodes: impl IntoIterator<Item = &'a ClusterNode>) {
+    /// Registers every node of a state and forgets the peers that an earlier state listed and
+    /// this one does not, unless they still belong to the Raft group (`members`).
+    pub async fn sync<'a>(
+        &self,
+        nodes: impl IntoIterator<Item = &'a ClusterNode>,
+        members: &BTreeSet<u64>,
+    ) {
         let nodes: Vec<&ClusterNode> = nodes.into_iter().collect();
         for node in &nodes {
             self.register(node).await;
         }
         let listed: std::collections::HashSet<&NodeId> = nodes.iter().map(|n| &n.id).collect();
         let gone: Vec<NodeId> = {
-            let inner = self.inner.read().unwrap_or_else(|p| p.into_inner());
-            inner
-                .registered
-                .keys()
-                .filter(|id| !listed.contains(id))
-                .cloned()
-                .collect()
+            let mut inner = self.inner.write().unwrap_or_else(|p| p.into_inner());
+            let gone: Vec<NodeId> = inner
+                .from_state
+                .iter()
+                .filter(|(id, raft_id)| !listed.contains(id) && !members.contains(raft_id))
+                .map(|(id, _)| id.clone())
+                .collect();
+            inner.from_state.retain(|id, _| !gone.contains(id));
+            for node in &nodes {
+                if node.id != self.me {
+                    inner.from_state.insert(node.id.clone(), node.raft_id);
+                }
+            }
+            gone
         };
         for id in gone {
             self.forget(&id);

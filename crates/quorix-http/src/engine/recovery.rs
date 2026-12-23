@@ -54,6 +54,9 @@ impl SingleNodeEngine {
             .persistence
             .as_ref()
             .ok_or_else(|| unsupported("serving a recovery"))?;
+        // The commit is written even when no segment changed: a delete of a missing document
+        // takes a sequence number too, and the commit has to say that it is covered.
+        Self::lock(&shard).commit_pending = true;
         self.flush_index(&shard.name)?;
         let pin = persistence.pin_commit(&shard.name, shard.uuid)?;
         let vmap = shard.pool.live_version_map();

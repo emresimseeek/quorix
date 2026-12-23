@@ -536,7 +536,10 @@ impl ShardTracker {
     /// The copies a write goes to, read now. A write calls this after its local write.
     #[must_use]
     pub fn targets(&self) -> Targets {
-        let inner = self.lock();
+        Self::targets_of(&self.lock())
+    }
+
+    fn targets_of(inner: &Inner) -> Targets {
         Targets {
             term: inner.term,
             state_version: inner.state_version,
@@ -549,6 +552,15 @@ impl ShardTracker {
                 .map(|(node, _)| node.clone())
                 .collect(),
         }
+    }
+
+    /// [`Self::targets`] while this node is the active primary, else `None`. Both are read in one
+    /// step: a primary that was deposed knows no copies any more, and a write must not take that
+    /// for an index without copies.
+    #[must_use]
+    pub fn active_targets(&self) -> Option<Targets> {
+        let inner = self.lock();
+        (inner.phase == Phase::Active).then(|| Self::targets_of(&inner))
     }
 
     /// Adds a copy whose recovery starts to the set that writes go to. Returns the epoch from
@@ -1010,6 +1022,18 @@ mod tests {
         // A lower report never lowers it.
         assert_eq!(tracker.record_checkpoint(&node("b"), 3), None);
         assert_eq!(tracker.global_checkpoint(), 11);
+    }
+
+    #[test]
+    fn a_deposed_primary_names_no_copies_to_write_to() {
+        let tracker = active(&["a", "b"], &[]);
+        assert_eq!(
+            tracker.active_targets().expect("active").in_sync,
+            vec![node("b")]
+        );
+        tracker.apply_state(&alloc(3, "b", &["a", "b"], &[]), 9);
+        // An empty set of copies would read as "nothing to wait for".
+        assert!(tracker.active_targets().is_none());
     }
 
     #[test]

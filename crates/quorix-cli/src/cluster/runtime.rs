@@ -1,5 +1,6 @@
 //! Starts the background work of a clustered node and ends it again.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -76,6 +77,10 @@ impl ClusterRuntime {
     pub async fn leave(&self) {
         let core = &self.core;
         core.shutting_down.store(true, Ordering::Release);
+        if others_have_left(core) {
+            core.logger.info("cluster", "leave_without_quorum", &[]);
+            return;
+        }
         if core.is_leader()
             && let Err(err) = core.raft.graceful_step_down(STEP_DOWN_WAIT).await
         {
@@ -132,5 +137,37 @@ impl ClusterRuntime {
         // A peer that never answers must not keep the process from ending.
         let _ = tokio::time::timeout(STOP_WAIT, self.core.raft.raft().shutdown()).await;
         let _ = tokio::time::timeout(STOP_WAIT, self.core.transport.shutdown()).await;
+    }
+}
+
+/// `true` when so many voters have said goodbye that nothing can be committed any more, as at the
+/// end of a full stop. Nobody could take over or confirm that this node leaves.
+fn others_have_left(core: &ClusterCore) -> bool {
+    let state = core.state();
+    let present = state
+        .nodes
+        .values()
+        .filter(|node| node.present)
+        .map(|node| node.raft_id)
+        .collect();
+    !has_majority(&core.voters(), &present)
+}
+
+/// `true` when more than half of `voters` are in `present`.
+fn has_majority(voters: &BTreeSet<u64>, present: &BTreeSet<u64>) -> bool {
+    voters.intersection(present).count() * 2 > voters.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_majority_is_more_than_half_of_the_voters() {
+        let voters = BTreeSet::from([1, 2, 3]);
+        assert!(has_majority(&voters, &BTreeSet::from([1, 2, 9])));
+        assert!(!has_majority(&voters, &BTreeSet::from([1, 9])));
+        assert!(!has_majority(&BTreeSet::from([1, 2]), &BTreeSet::from([1])));
+        assert!(has_majority(&BTreeSet::from([1]), &BTreeSet::from([1])));
     }
 }

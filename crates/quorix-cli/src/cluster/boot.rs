@@ -44,12 +44,14 @@ pub async fn open(
         });
     }
     let raft_dir = state_dir.join("raft");
-    let has_raft = has_durable_raft_state(storage.as_ref(), &raft_dir)
-        .await
-        .map_err(|err| QuorixError::Io {
-            reason: format!("failed to inspect {}: {err}", raft_dir.display()),
-            caused_by: None,
-        })?;
+    // The directory does not exist before the first start.
+    let has_raft = raft_dir.try_exists()?
+        && has_durable_raft_state(storage.as_ref(), &raft_dir)
+            .await
+            .map_err(|err| QuorixError::Io {
+                reason: format!("failed to inspect {}: {err}", raft_dir.display()),
+                caused_by: None,
+            })?;
     let founder =
         founder_name(&settings.initial_cluster_manager_nodes) == Some(settings.node_name.as_str());
     if !has_raft && !founder && takeover::has_untaken_metadata(state_dir) {

@@ -93,6 +93,9 @@ pub struct HttpCallHead {
     pub path: String,
     /// Headers of the request.
     pub headers: Vec<(String, String)>,
+    /// Version of the cluster state by which the sender chose the node.
+    #[serde(default)]
+    pub state_version: u64,
 }
 
 /// Head of the answer to a [`METHOD_HTTP`] call; the body follows it.

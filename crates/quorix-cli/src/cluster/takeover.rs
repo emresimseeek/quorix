@@ -151,7 +151,7 @@ pub async fn run(core: &ClusterCore) -> QuorixResult<usize> {
     if !has_untaken_metadata(&state_dir) {
         return Ok(0);
     }
-    let uuid = core.state().cluster_uuid;
+    let uuid = core.own_cluster_uuid;
     let name = core.settings.cluster_name.clone();
     let dir = state_dir.clone();
     let local = tokio::task::spawn_blocking(move || read_local_state(&dir, uuid, &name))

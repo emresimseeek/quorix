@@ -22,6 +22,15 @@ const CROCKFORD_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 pub struct IndexUuid([u8; 16]);
 
 impl IndexUuid {
+    /// The value that stands for "no identifier yet".
+    pub const NIL: Self = Self::from_bytes([0; 16]);
+
+    /// `true` for [`Self::NIL`].
+    #[must_use]
+    pub fn is_nil(&self) -> bool {
+        *self == Self::NIL
+    }
+
     /// Creates an [`IndexUuid`] from raw 16-byte big-endian storage.
     #[must_use]
     pub const fn from_bytes(bytes: [u8; 16]) -> Self {

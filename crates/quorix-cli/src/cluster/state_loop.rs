@@ -37,7 +37,10 @@ pub fn spawn(
         loop {
             let state = core.state();
             core.peers
-                .sync(state.nodes.values().map(|node| &**node))
+                .sync(
+                    state.nodes.values().map(|node| &**node),
+                    &core.raft_members(),
+                )
                 .await;
             sync_cluster_uuid(&core, &state, &mut saved_uuid);
             let mut failed = false;
@@ -54,7 +57,10 @@ pub fn spawn(
                 })
                 .await
                 {
-                    Ok(Ok(())) => applied = Some(state.state_version),
+                    Ok(Ok(())) => {
+                        applied = Some(state.state_version);
+                        core.set_applied(Arc::clone(&state));
+                    }
                     Ok(Err(err)) => {
                         failed = true;
                         core.logger.warn(
@@ -100,7 +106,7 @@ pub fn spawn(
 /// A node that joined takes the uuid of the cluster: the transport checks it in every call and
 /// the next start reads it from the file.
 fn sync_cluster_uuid(core: &ClusterCore, state: &ClusterState, saved: &mut String) {
-    if !core.has_cluster() {
+    if !core.has_cluster() || state.cluster_uuid.is_nil() {
         return;
     }
     let text = state.cluster_uuid.to_hyphenated_string();

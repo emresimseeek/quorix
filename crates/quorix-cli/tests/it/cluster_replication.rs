@@ -296,13 +296,15 @@ async fn recovery_under_writes_with_updates_and_deletes_ends_equal() {
                     )
                     .await
                 };
-                assert!(reply.is_ok_and(|r| r.status < 500));
+                let reply = reply.expect("write request");
+                assert!(reply.status < 500, "{}: {}", reply.status, reply.body);
                 done.fetch_add(1, Ordering::AcqRel);
                 i += 1;
             }
         }
     });
     wait_for("writes before the recovery", || async {
+        assert!(!writer.is_finished(), "a write was refused");
         done.load(Ordering::Acquire) >= 60
     })
     .await;
@@ -318,6 +320,7 @@ async fn recovery_under_writes_with_updates_and_deletes_ends_equal() {
     cluster.wait_in_sync("stream", 3).await;
     let seen = done.load(Ordering::Acquire);
     wait_for("writes after the recovery", || async {
+        assert!(!writer.is_finished(), "a write was refused");
         done.load(Ordering::Acquire) >= seen + 30
     })
     .await;

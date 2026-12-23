@@ -21,17 +21,19 @@ use tokio::time::{Instant, timeout_at};
 
 use super::core::ClusterCore;
 use super::recovery::SOURCE_IDLE_EXPIRY;
+use super::repl_calls::call_checkpoints;
 use super::repl_wire::{
-    FileRef, IndexRef, MAX_READ_BYTES, RecoveryFinalizeReply, RecoveryFinalizeRequest,
-    RecoveryReadReply, RecoveryReadRequest, RecoveryReleaseReply, RecoveryReleaseRequest,
-    RecoveryStartReply, RecoveryStartRequest,
+    CheckpointsRequest, FileRef, IndexRef, MAX_READ_BYTES, RecoveryFinalizeReply,
+    RecoveryFinalizeRequest, RecoveryReadReply, RecoveryReadRequest, RecoveryReleaseReply,
+    RecoveryReleaseRequest, RecoveryStartReply, RecoveryStartRequest,
 };
 use super::tracker::{NO_CHECKPOINT, Phase, RecoveryPhase, ShardTracker, TrackerRefusal, Trackers};
 
 /// Sources a node serves at the same time, at most.
 const MAX_SOURCES: usize = 256;
-/// Longest a finalize keeps new writes out while it waits for the writes in flight.
-const FINALIZE_BLOCK_LIMIT: Duration = Duration::from_secs(10);
+/// Longest a recovery keeps new writes out while it waits for the writes in flight, and for the
+/// checkpoint of the copy.
+const WRITE_BLOCK_LIMIT: Duration = Duration::from_secs(10);
 
 /// What a finalize decides from the checkpoints, with writes blocked and none in flight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -474,6 +476,37 @@ impl RecoveryService {
         deadline: Instant,
     ) -> QuorixResult<RecoverySource> {
         wait_for_writes_before(tracker, epoch, deadline).await?;
+        // Every write that did not see the target is over, so its operation is at or below this.
+        let needed = self.engine.checkpoints(&uuid)?.max_seq_no;
+        let first = self.commit_and_pin(uuid).await?;
+        if first.committed_seq_no >= needed {
+            return Ok(first);
+        }
+        // Writes that run meanwhile keep the claim of a commit below operations that the target
+        // never got (their deletes are held back with newer ones). A second commit without
+        // writes covers everything. It is short: the first one wrote the large part, and
+        // keeping it pinned keeps the hashes of its files.
+        let _block = tracker.block_writes();
+        let limit = deadline.min(Instant::now() + WRITE_BLOCK_LIMIT);
+        if !wait_for_no_writes(tracker, limit).await {
+            return Err(timeout_error("waiting for the writes in flight to end"));
+        }
+        let needed = self.engine.checkpoints(&uuid)?.max_seq_no;
+        let second = self.commit_and_pin(uuid).await?;
+        drop(first);
+        if second.committed_seq_no < needed {
+            return Err(QuorixError::IllegalState {
+                reason: format!(
+                    "the commit of [{}] covers operations up to [{}], the index has [{needed}]",
+                    tracker.name(),
+                    second.committed_seq_no
+                ),
+            });
+        }
+        Ok(second)
+    }
+
+    async fn commit_and_pin(&self, uuid: IndexUuid) -> QuorixResult<RecoverySource> {
         let engine = Arc::clone(&self.engine);
         tokio::task::spawn_blocking(move || engine.open_recovery_source(&uuid))
             .await
@@ -535,13 +568,21 @@ impl RecoveryService {
         // to reach the copy in between would cancel its recovery after the check and the copy
         // would join the set without that operation.
         let block = live.tracker.block_writes();
-        let limit = deadline.min(Instant::now() + FINALIZE_BLOCK_LIMIT);
+        let limit = deadline.min(Instant::now() + WRITE_BLOCK_LIMIT);
         let drained = wait_for_no_writes(&live.tracker, limit).await;
         let primary_local = self.engine.checkpoints(&live.uuid)?.local;
-        live.tracker
-            .record_checkpoint(&live.target, request.local_checkpoint);
+        let mut copy_local = request.local_checkpoint;
+        if drained && copy_local < primary_local {
+            // Writes reached the copy after it had sent its request, so it is asked again now
+            // that none is in flight. Else a copy would never catch up with a steady writer.
+            copy_local = self
+                .ask_checkpoint(&live, limit)
+                .await
+                .unwrap_or(copy_local);
+        }
+        live.tracker.record_checkpoint(&live.target, copy_local);
         let verdict = if drained {
-            judge(request.local_checkpoint, primary_local)
+            judge(copy_local, primary_local)
         } else {
             CatchUp::Behind {
                 needed: primary_local,
@@ -587,6 +628,27 @@ impl RecoveryService {
             needed_checkpoint: NO_CHECKPOINT,
             fault: None,
         })
+    }
+
+    /// The local checkpoint of the copy that `live` serves; `None` when it does not answer.
+    async fn ask_checkpoint(
+        &self,
+        live: &Live<Arc<RecoverySource>>,
+        deadline: Instant,
+    ) -> Option<i64> {
+        let request = CheckpointsRequest {
+            index: Some(IndexRef::new(&live.uuid, live.tracker.name())),
+            primary_term: live.term,
+            state_version: 0,
+            sender: self.core.node_id.to_string(),
+        };
+        let timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1));
+        call_checkpoints(&self.core.network, &live.target, &request, timeout)
+            .await
+            .ok()
+            .map(|reply| reply.local_checkpoint)
     }
 
     /// `recovery.release`.

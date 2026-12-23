@@ -106,7 +106,7 @@ async fn decide(core: &Arc<ClusterCore>, probe: &Probe, round: u64) -> Step {
     let clusters: BTreeSet<&str> = probe
         .found
         .iter()
-        .filter(|f| f.reply.has_cluster)
+        .filter(|f| f.reply.has_cluster && !f.reply.cluster_uuid.is_empty())
         .map(|f| f.reply.cluster_uuid.as_str())
         .collect();
     if clusters.len() > 1 {
@@ -120,7 +120,7 @@ async fn decide(core: &Arc<ClusterCore>, probe: &Probe, round: u64) -> Step {
         );
         return Step::Retry;
     }
-    if !clusters.is_empty() {
+    if probe.found.iter().any(|f| f.reply.has_cluster) {
         let leader = probe.found.iter().find_map(|f| f.reply.leader.as_ref());
         let Some(leader) = leader else {
             log_waiting(core, round, "a cluster exists but has no leader yet");
@@ -223,6 +223,7 @@ async fn founding(core: &Arc<ClusterCore>, probe: &Probe, round: u64) -> Step {
             .warn("discovery", "no_leader_after_founding", &[]);
         return Step::Retry;
     }
+    name_cluster(core).await;
     if let Err(err) = commit_delta(
         core,
         ClusterStateDelta::NodeJoined {
@@ -251,6 +252,24 @@ async fn founding(core: &Arc<ClusterCore>, probe: &Probe, round: u64) -> Step {
         ),
     }
     Step::Done
+}
+
+/// Gives a cluster that has no uuid yet the one of this node, which must lead. Usually the
+/// founder does this; when it stops right after the founding, the next leader does.
+async fn name_cluster(core: &ClusterCore) {
+    if !core.state().cluster_uuid.is_nil() {
+        return;
+    }
+    let delta = ClusterStateDelta::SetClusterUuid {
+        cluster_uuid: core.own_cluster_uuid,
+    };
+    if let Err(err) = commit_delta(core, delta).await {
+        core.logger.warn(
+            "discovery",
+            "cluster_not_named",
+            &[("error", &err.to_string())],
+        );
+    }
 }
 
 async fn wait_for_leadership(core: &ClusterCore) -> bool {
@@ -352,8 +371,7 @@ async fn probe_one(core: &Arc<ClusterCore>, addr: SocketAddr) -> Option<Found> {
         );
         return None;
     }
-    core.transport
-        .register_peer(caps.node_id.clone(), addr, addr);
+    core.peers.register_probed(&caps.node_id, addr);
     let reply: DiscoverReply = call_json(
         &core.network,
         &caps.node_id,
@@ -380,6 +398,9 @@ async fn keep_membership(core: &Arc<ClusterCore>, shutdown: &mut watch::Receiver
     loop {
         if core.is_shutting_down() || *shutdown.borrow() {
             return;
+        }
+        if core.is_leader() {
+            name_cluster(core).await;
         }
         let mine = core.describe();
         let state = core.state();
@@ -424,6 +445,7 @@ fn adoption_due(core: &ClusterCore) -> bool {
         == Some(core.settings.node_name.as_str())
         && takeover::has_untaken_metadata(&core.state_dir)
         && core.leader_id().is_some()
+        && !core.state().cluster_uuid.is_nil()
         // The copies are placed by the order in which nodes got data: this node comes first.
         && core
             .state()

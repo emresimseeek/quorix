@@ -154,7 +154,10 @@ impl ForwardingHandler {
         if !self.core.has_cluster() || !response.status().is_success() {
             return response;
         }
-        let uuid = self.core.cluster_uuid_text();
+        let uuid = match self.core.cluster_uuid_text() {
+            text if text.is_empty() => "_na_".to_owned(),
+            text => text,
+        };
         let (mut parts, body) = response.into_parts();
         let bytes = body.into_bytes();
         let new = std::str::from_utf8(&bytes).ok().and_then(|text| {
@@ -232,6 +235,9 @@ impl ForwardingHandler {
                 }
             };
             if node == *self.me() {
+                if !read {
+                    self.core.wait_primaries_applied(deadline).await;
+                }
                 return Outcome::Local;
             }
             let mut call = request.clone();
@@ -657,6 +663,7 @@ impl ForwardingHandler {
                 |a| matches!(self.bulk_target(&state, a), BulkTarget::Node(n) if n == *self.me()),
             );
             if all_here {
+                self.core.wait_primaries_applied(deadline).await;
                 return self.run_local(ctx, None).await;
             }
         }

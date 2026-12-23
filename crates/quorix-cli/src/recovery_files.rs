@@ -259,27 +259,50 @@ pub(crate) fn pin_latest_commit(
     })
 }
 
+/// The recoveries that run on this node. While one runs it owns the directories of its copy, so
+/// nobody else completes a swap or removes the directory it fills.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RunningRecoveries(Arc<Mutex<BTreeSet<[u8; 16]>>>);
+
+impl RunningRecoveries {
+    fn set(&self) -> std::sync::MutexGuard<'_, BTreeSet<[u8; 16]>> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn contains(&self, shard_uuid: &[u8; 16]) -> bool {
+        self.set().contains(shard_uuid)
+    }
+}
+
 /// The new directory of a recovery.
 pub(crate) struct DiskRecoveryStore {
+    running: RunningRecoveries,
     live: PathBuf,
     new: PathBuf,
     shard_uuid: [u8; 16],
 }
 
 impl DiskRecoveryStore {
-    pub(crate) fn begin(live: PathBuf, shard_uuid: [u8; 16]) -> QuorixResult<Self> {
-        let new = recovering_dir(&live);
-        match std::fs::remove_dir_all(&new) {
+    pub(crate) fn begin(
+        live: PathBuf,
+        shard_uuid: [u8; 16],
+        running: &RunningRecoveries,
+    ) -> QuorixResult<Self> {
+        let store = Self {
+            running: running.clone(),
+            new: recovering_dir(&live),
+            live,
+            shard_uuid,
+        };
+        store.running.set().insert(shard_uuid);
+        let new = &store.new;
+        match std::fs::remove_dir_all(new) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
         }
-        std::fs::create_dir_all(&new)?;
-        Ok(Self {
-            live,
-            new,
-            shard_uuid,
-        })
+        std::fs::create_dir_all(new)?;
+        Ok(store)
     }
 }
 
@@ -426,6 +449,7 @@ impl Drop for DiskRecoveryStore {
     fn drop(&mut self) {
         // Nothing is left after a swap; an abandoned recovery leaves nothing behind.
         let _ = std::fs::remove_dir_all(&self.new);
+        self.running.set().remove(&self.shard_uuid);
     }
 }
 

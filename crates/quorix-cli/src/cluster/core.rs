@@ -18,6 +18,7 @@ use quorix_storage::NativeStorageIo;
 use quorix_transport::{
     AdaptiveTransport, NodeCallContext, NodeCallError, QuicConfig, QuicTlsConfig, TransportMode,
 };
+use tokio::sync::watch;
 
 use super::calls::{NodeCallDeltaForwarder, NodeCallRaftTransport};
 use super::loopback::LocalHttp;
@@ -113,9 +114,14 @@ pub struct ClusterCore {
     pub membership_lock: tokio::sync::Mutex<()>,
     /// The state directory of the node.
     pub state_dir: std::path::PathBuf,
+    /// Uuid that this node gives to a cluster it founds.
+    pub own_cluster_uuid: IndexUuid,
     base_node: ClusterNode,
     http_addr: OnceLock<String>,
     advertised_host: String,
+    /// The state that the engine and the replication of this node follow; behind the Raft state
+    /// while a change is applied.
+    applied: watch::Sender<Option<Arc<ClusterState>>>,
     seekers: RwLock<std::collections::BTreeMap<NodeId, ClusterNode>>,
 }
 
@@ -211,7 +217,9 @@ impl ClusterCore {
             storage,
             raft_dir,
             raft_id,
-            cluster_uuid,
+            // Every replica starts from the same empty state. The founder names the cluster
+            // through the log, so all nodes agree on the uuid.
+            IndexUuid::NIL,
             settings.cluster_name.clone(),
             config,
             TransportNetworkFactory::new(raft_transport),
@@ -222,9 +230,12 @@ impl ClusterCore {
             caused_by: None,
         })?;
         let raft = Arc::new(raft);
-        if restarted {
+        {
             use quorix_common::MetadataStore;
-            transport.set_cluster_uuid(&raft.current_state().cluster_uuid.to_hyphenated_string());
+            let stored = raft.current_state().cluster_uuid;
+            if !stored.is_nil() {
+                transport.set_cluster_uuid(&stored.to_hyphenated_string());
+            }
         }
 
         let control_port = transport.control_addr().port();
@@ -261,8 +272,10 @@ impl ClusterCore {
             shutting_down: AtomicBool::new(false),
             membership_lock: tokio::sync::Mutex::new(()),
             state_dir,
+            own_cluster_uuid: cluster_uuid,
             base_node,
             http_addr: OnceLock::new(),
+            applied: watch::channel(None).0,
             seekers: RwLock::new(std::collections::BTreeMap::new()),
             advertised_host,
         });
@@ -312,6 +325,23 @@ impl ClusterCore {
         self.raft.current_state()
     }
 
+    /// Notes that the engine and its listeners follow `state`.
+    pub fn set_applied(&self, state: Arc<ClusterState>) {
+        self.applied.send_replace(Some(state));
+    }
+
+    /// Waits until the engine took over every index whose primary the cluster state puts on this
+    /// node. Between the commit of such a state and its application the engine refuses writes to
+    /// the index, although every node sends them here. After `deadline` the caller goes on and
+    /// the engine answers for itself.
+    pub async fn wait_primaries_applied(&self, deadline: tokio::time::Instant) {
+        let mut applied = self.applied.subscribe();
+        let ready = applied.wait_for(|applied| {
+            !primaries_missing(&self.state(), applied.as_deref(), &self.node_id)
+        });
+        let _ = tokio::time::timeout_at(deadline, ready).await;
+    }
+
     /// Current Raft metrics.
     #[must_use]
     pub fn metrics(&self) -> RaftMetrics<QuorixRaftTypeConfig> {
@@ -340,6 +370,17 @@ impl ClusterCore {
             .collect()
     }
 
+    /// Every member of the Raft group, voters and learners.
+    #[must_use]
+    pub fn raft_members(&self) -> BTreeSet<u64> {
+        self.metrics()
+            .membership_config
+            .membership()
+            .nodes()
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
     /// `true` when this node belongs to a Raft group.
     #[must_use]
     pub fn has_cluster(&self) -> bool {
@@ -364,10 +405,15 @@ impl ClusterCore {
         self.leader_node().map(|node| node.id)
     }
 
-    /// Cluster uuid of the applied state, hyphenated.
+    /// Cluster uuid of the applied state, hyphenated; empty while the cluster has none.
     #[must_use]
     pub fn cluster_uuid_text(&self) -> String {
-        self.state().cluster_uuid.to_hyphenated_string()
+        let uuid = self.state().cluster_uuid;
+        if uuid.is_nil() {
+            String::new()
+        } else {
+            uuid.to_hyphenated_string()
+        }
     }
 
     /// `true` once shutdown started.
@@ -408,4 +454,76 @@ fn outbound_ip(target: SocketAddr) -> Option<IpAddr> {
     socket.connect(target).ok()?;
     let ip = socket.local_addr().ok()?.ip();
     (!ip.is_unspecified()).then_some(ip)
+}
+
+/// `true` when `state` names `me` primary of an index for which `applied` does not.
+fn primaries_missing(state: &ClusterState, applied: Option<&ClusterState>, me: &NodeId) -> bool {
+    if applied.is_some_and(|applied| applied.state_version >= state.state_version) {
+        return false;
+    }
+    let mine = |meta: &quorix_common::IndexMetadata| meta.allocation.primary.as_ref() == Some(me);
+    state
+        .indices
+        .values()
+        .filter(|meta| mine(meta))
+        .any(|meta| {
+            applied
+                .and_then(|applied| applied.index_by_uuid(&meta.uuid))
+                .is_none_or(|known| !mine(known))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quorix_common::{ClusterStateDelta, IndexMapping, IndexSettings};
+
+    #[test]
+    fn a_primary_is_missing_until_the_engine_follows_the_state_that_names_it() {
+        let me = NodeId::new("a").expect("node id");
+        let node = ClusterNode {
+            id: me.clone(),
+            raft_id: 7,
+            name: "a".to_owned(),
+            control_addr: "a:9300".to_owned(),
+            data_addr: "a:9301".to_owned(),
+            http_addr: "a:9200".to_owned(),
+            roles: vec!["data".to_owned(), "cluster_manager".to_owned()],
+            version: "3.10.1".to_owned(),
+            attributes: Default::default(),
+            present: true,
+        };
+        let step = |state: &ClusterState, delta| {
+            state
+                .apply_delta_pure(delta)
+                .expect("delta applies")
+                .next_state
+        };
+        let empty = ClusterState::empty(IndexUuid::from_bytes([1; 16]), "c");
+        let joined = step(&empty, ClusterStateDelta::NodeJoined { node });
+        let created = step(
+            &joined,
+            ClusterStateDelta::CreateIndex {
+                uuid: IndexUuid::from_bytes([2; 16]),
+                name: "logs".to_owned(),
+                settings: IndexSettings::new(1, 0),
+                mapping: IndexMapping::default(),
+                shards: Vec::new(),
+            },
+        );
+        assert!(!primaries_missing(&joined, None, &me), "no index is here");
+        assert!(primaries_missing(&created, None, &me));
+        assert!(primaries_missing(&created, Some(&joined), &me));
+        assert!(!primaries_missing(&created, Some(&created), &me));
+        let other = NodeId::new("b").expect("node id");
+        assert!(!primaries_missing(&created, Some(&joined), &other));
+        // A change that takes the primary away does not hold writes back.
+        let later = step(
+            &created,
+            ClusterStateDelta::NodeLeft {
+                node_id: me.clone(),
+            },
+        );
+        assert!(!primaries_missing(&later, Some(&created), &me));
+    }
 }

@@ -1,6 +1,6 @@
 //! Sends an engine-level write to the primary of its index (`write.ops`).
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use quorix_common::{
@@ -17,7 +17,7 @@ use super::forward::placement::{WriteTarget, write_target};
 use super::repl_calls::{CopyCallError, call_write_ops};
 use super::repl_wire::{FaultKind, IndexRef, WriteKind, WriteOpsReply, WriteOpsRequest};
 use super::settings::WRITE_TIMEOUT;
-use super::write_forward::{refresh_text, result_of, shards_of};
+use super::write_forward::{WriteForwardService, refresh_text, result_of, shards_of};
 
 /// Longest pause before the target of a write is looked at again when no new state came.
 const RETRY_SLICE: Duration = Duration::from_millis(250);
@@ -25,6 +25,8 @@ const RETRY_SLICE: Duration = Duration::from_millis(250);
 /// The writer of the engine of a clustered node.
 pub struct RemoteWrites {
     core: Arc<ClusterCore>,
+    /// Runs a write on this node; weak, because it holds the engine that holds this writer.
+    here: Weak<WriteForwardService>,
     runtime: Handle,
     timeout: Duration,
 }
@@ -32,9 +34,14 @@ pub struct RemoteWrites {
 impl RemoteWrites {
     /// Creates the writer; a write is tried for the default write timeout.
     #[must_use]
-    pub fn new(core: Arc<ClusterCore>, runtime: Handle) -> Arc<Self> {
+    pub fn new(
+        core: Arc<ClusterCore>,
+        here: &Arc<WriteForwardService>,
+        runtime: Handle,
+    ) -> Arc<Self> {
         Arc::new(Self {
             core,
+            here: Arc::downgrade(here),
             runtime,
             timeout: WRITE_TIMEOUT,
         })
@@ -46,12 +53,21 @@ impl RemoteWrites {
         loop {
             let state = self.core.state();
             let (index, node, uuid) = self.target_of(&state, write.index)?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
             let refused = if node == self.core.node_id {
-                // The state says this node is the primary, but its own engine does not act as
-                // one yet: the state it works with is behind.
-                not_primary(&index)
+                // The state says this node is the primary, but its engine refused the write: it
+                // was behind the state. The write runs here as soon as the engine follows.
+                self.core.wait_primaries_applied(deadline).await;
+                let Some(here) = self.here.upgrade() else {
+                    return Err(not_primary(&index));
+                };
+                let request = request_of(write, &index, uuid, remaining);
+                match here.write_ops(request, deadline).await {
+                    Ok(reply) => return outcome_of(&reply, &index),
+                    Err(err) if refused_here(&err) => err,
+                    Err(err) => return Err(err),
+                }
             } else {
-                let remaining = deadline.saturating_duration_since(Instant::now());
                 let request = request_of(write, &index, uuid, remaining);
                 match call_write_ops(&self.core.network, &node, &request, remaining).await {
                     Ok(reply) => return outcome_of(&reply, &index),
@@ -115,6 +131,17 @@ fn not_primary(index: &str) -> QuorixError {
         fault: ReplicationFault::NotPrimary,
         reason: format!("this node is not the primary of [{index}] yet"),
     }
+}
+
+/// `true` when the engine of this node refused the write before it ran.
+fn refused_here(err: &QuorixError) -> bool {
+    matches!(
+        err,
+        QuorixError::Replication {
+            fault: ReplicationFault::NotPrimary,
+            ..
+        } | QuorixError::NoLocalCopy { .. }
+    )
 }
 
 /// `true` when the answer says that nothing was executed, so the write may be sent again.

@@ -24,7 +24,8 @@ use quorix_storage::{
 
 use crate::config::stripe_shard_dir;
 use crate::recovery_files::{
-    BothPins, DiskRecoveryStore, RecoveryPins, complete_swap, has_sealed_copy, pin_latest_commit,
+    BothPins, DiskRecoveryStore, RecoveryPins, RunningRecoveries, complete_swap, has_sealed_copy,
+    pin_latest_commit,
 };
 
 /// Write buffer of the sequential `.qseg` file writer; payloads larger than it bypass it.
@@ -323,6 +324,7 @@ pub struct DiskNodePersistence {
     /// Indices that were deleted. A refresh, flush or merge that was already running when the
     /// index went away must not bring its shard back.
     deleted: Mutex<HashSet<IndexUuid>>,
+    recoveries: RunningRecoveries,
 }
 
 impl std::fmt::Debug for DiskNodePersistence {
@@ -353,6 +355,7 @@ impl DiskNodePersistence {
             shards: Mutex::new(HashMap::new()),
             async_wal: Mutex::new(Vec::new()),
             deleted: Mutex::new(HashSet::new()),
+            recoveries: RunningRecoveries::default(),
         }
     }
 
@@ -384,8 +387,11 @@ impl DiskNodePersistence {
 
     /// Returns `true` when this node has files of the index (after a swap of directories that a
     /// crash interrupted is completed). An index of the cluster without them has its copies on
-    /// other nodes.
+    /// other nodes. `false` while a recovery of the copy runs: its files are not to be opened.
     pub fn has_local_copy(&self, index_name: &str, uuid: IndexUuid) -> QuorixResult<bool> {
+        if self.recoveries.contains(uuid.as_bytes()) {
+            return Ok(false);
+        }
         let shard_dir = self.shard_dir_for(index_name, uuid);
         complete_swap(&shard_dir)?;
         Ok(shard_dir.is_dir())
@@ -1440,7 +1446,13 @@ impl NodePersistence for DiskNodePersistence {
 
     fn begin_recovery(&self, index: &str, uuid: IndexUuid) -> QuorixResult<Box<dyn RecoveryStore>> {
         let live = self.shard_dir_for(index, uuid);
-        Ok(Box::new(DiskRecoveryStore::begin(live, *uuid.as_bytes())?))
+        let store = DiskRecoveryStore::begin(live, *uuid.as_bytes(), &self.recoveries)?;
+        // A copy that was removed here before (it was placed elsewhere) comes back.
+        self.deleted
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&uuid);
+        Ok(Box::new(store))
     }
 
     fn install_recovered(&self, index: &str, uuid: IndexUuid) -> QuorixResult<RecoveredIndexData> {

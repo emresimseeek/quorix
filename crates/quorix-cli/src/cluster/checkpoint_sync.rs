@@ -13,7 +13,7 @@ use super::apply_frames::{ApplyHead, send_frames};
 use super::copy_outcomes::{CopyReport, settle};
 use super::repl_wire::IndexRef;
 use super::replicator::Replicator;
-use super::tracker::{NO_CHECKPOINT, Phase, ShardTracker};
+use super::tracker::{NO_CHECKPOINT, ShardTracker};
 
 /// What is known about the global checkpoint that the copies of one index have been sent.
 #[derive(Debug)]
@@ -108,10 +108,9 @@ impl Replicator {
     /// One round: sends the global checkpoint to the in-sync copies. Returns `false` when it
     /// could not reach all of them, or this node is no longer the primary.
     async fn send_checkpoint(&self, tracker: &Arc<ShardTracker>, sync: &ShardSync) -> bool {
-        if tracker.phase() != Phase::Active {
+        let Some(targets) = tracker.active_targets() else {
             return false;
-        }
-        let targets = tracker.targets();
+        };
         if targets.global_checkpoint <= sync.sent() {
             return true;
         }

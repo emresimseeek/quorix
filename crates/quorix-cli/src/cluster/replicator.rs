@@ -29,7 +29,7 @@ use super::checkpoint_sync::ShardSync;
 use super::copy_outcomes::{CopyReport, settle};
 use super::core::ClusterCore;
 use super::repl_wire::IndexRef;
-use super::tracker::{Phase, ShardTracker, TrackerRefusal, Trackers};
+use super::tracker::{ShardTracker, TrackerRefusal, Trackers};
 use super::write_gate::{ActiveShards, active_enough, check_lease};
 use super::write_settings::{effective_active_shards, stored_value};
 
@@ -134,15 +134,14 @@ impl Replicator {
         batch: OpBatch,
     ) -> QuorixResult<ShardAck> {
         let index = batch.index.clone();
-        if tracker.phase() != Phase::Active {
+        // Read after the local write: a copy that starts its recovery from now on either is in
+        // this set or finds the operation in the commit it copies.
+        let Some(targets) = tracker.active_targets() else {
             return Err(unconfirmed(
                 &index,
                 "this node is no longer the active primary",
             ));
-        }
-        // Read after the local write: a copy that starts its recovery from now on either is in
-        // this set or finds the operation in the commit it copies.
-        let targets = tracker.targets();
+        };
         let recovering_listed = tracker.recovering_copies().len();
         let frames = Arc::new(split_frames(&batch.ops, self.settings.max_apply_bytes));
         let head = Arc::new(ApplyHead {

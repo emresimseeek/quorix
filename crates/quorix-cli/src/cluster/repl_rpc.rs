@@ -226,6 +226,7 @@ impl Replication {
         self.engine.set_replication_hook(hook)?;
         self.engine.set_remote_writer(RemoteWrites::new(
             Arc::clone(&self.core),
+            &self.writes,
             self.runtime.clone(),
         ))?;
         Ok(Arc::clone(&self.recovery_driver).spawn(shutdown))
