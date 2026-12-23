@@ -414,6 +414,11 @@ where
 {
     let _load_scope = crate::parallel::LoadScope::enter();
     let mut tracker = AggMemoryTracker::new(ctx.breaker());
+    let prepared = crate::value_source::prepare(tree, segments, sec, &mut tracker, &mut fill_mask)?;
+    let (tree, segments) = match &prepared {
+        Some(prepared) => (&prepared.tree, prepared.segments.as_slice()),
+        None => (tree, segments),
+    };
     let mut global_accs: Vec<(String, AnyMetricAccumulator)> = Vec::new();
     let mut metric_specs: Vec<&MetricAggSpec> = Vec::new();
     let mut sketch_aggs: Vec<(&String, &MetricAggSpec)> = Vec::new();

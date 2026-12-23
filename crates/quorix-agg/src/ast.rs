@@ -120,6 +120,35 @@ pub struct AggSpec {
     /// Optional nested sub-aggregations (reserved for bucket aggregations).
     #[serde(default, skip_serializing_if = "AggTree::is_empty")]
     pub sub_aggs: AggTree,
+    /// Script, `missing` and `value_type` of the value sources of this aggregation, for the
+    /// ones a plain `field` read cannot express.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub value_sources: Vec<ValueSourceExt>,
+}
+
+/// What a value source of an aggregation adds to its `field`: a `script` that produces or
+/// transforms the values, a `missing` replacement that is not a plain number the aggregation
+/// applies itself, and the `value_type` hint.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ValueSourceExt {
+    /// Which value source of the aggregation: `0` for the only one, the position in
+    /// `multi_terms.terms` or `composite.sources`, `0` for the value and `1` for the weight of
+    /// `weighted_avg`.
+    #[serde(default)]
+    pub slot: u32,
+    /// Script that produces the values (or, next to a `field`, transforms each of its values
+    /// as `_value`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<quorix_query::ScriptSpec>,
+    /// Replacement for documents without a value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<serde_json::Value>,
+    /// `value_type` hint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_type: Option<String>,
+    /// Output `format` of aggregations that keep it here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
 }
 
 impl AggSpec {
@@ -129,6 +158,7 @@ impl AggSpec {
         Self {
             kind,
             sub_aggs: AggTree::new(),
+            value_sources: Vec::new(),
         }
     }
 

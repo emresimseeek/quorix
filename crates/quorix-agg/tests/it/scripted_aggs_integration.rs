@@ -189,6 +189,7 @@ fn script_value_source_on_sum_terms_and_histogram() {
         AggSpec {
             kind: AggKind::Metric(MetricAggSpec::Sum(sum_spec)),
             sub_aggs: AggTree::new(),
+            value_sources: Vec::new(),
         },
     );
 
@@ -199,6 +200,7 @@ fn script_value_source_on_sum_terms_and_histogram() {
         AggSpec {
             kind: AggKind::Terms(terms_spec),
             sub_aggs: AggTree::new(),
+            value_sources: Vec::new(),
         },
     );
 

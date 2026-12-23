@@ -55,6 +55,7 @@ pub fn strip_pipeline_sub_aggs(tree: &AggTree) -> AggTree {
                 AggSpec {
                     kind: spec.kind.clone(),
                     sub_aggs,
+                    value_sources: spec.value_sources.clone(),
                 },
             );
         }

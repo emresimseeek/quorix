@@ -202,11 +202,12 @@ pub use quorix_vector::{
     KnnGraphPin, KnnIndexCacheStats, parse_knn_memory_limit,
 };
 pub use reader::{
-    DlsBitsetProvider, QsegSegmentReader, ScopedBkdNdReader, ScopedBkdReader, ScopedDenseBitset,
-    ScopedDocValues, ScopedIdIndex, ScopedIdIndexIter, ScopedPositions, ScopedPositionsReader,
-    ScopedPostingCursor, ScopedPostings, ScopedSparsePostingCursor, ScopedStarTree, ScopedTermDict,
-    ScopedTermDictIter, ScopedVectorReader, SegmentReader, ShardReaderManager, ShardReaderPinSet,
-    ShardReaderSnapshot, SnapshotGuard, SnapshotSegment, ValueMask,
+    DlsBitsetProvider, MemoryColumn, OverlayColumn, OverlaySegment, QsegSegmentReader,
+    ScopedBkdNdReader, ScopedBkdReader, ScopedDenseBitset, ScopedDocValues, ScopedIdIndex,
+    ScopedIdIndexIter, ScopedPositions, ScopedPositionsReader, ScopedPostingCursor, ScopedPostings,
+    ScopedSparsePostingCursor, ScopedStarTree, ScopedTermDict, ScopedTermDictIter,
+    ScopedVectorReader, SegmentReader, ShardReaderManager, ShardReaderPinSet, ShardReaderSnapshot,
+    SnapshotGuard, SnapshotSegment, ValueMask,
 };
 pub use star_tree::{
     DEFAULT_STAR_TREE_MAX_LEAF_DOCS, DEFAULT_STAR_TREE_NAME, DateCalendarGranularity,

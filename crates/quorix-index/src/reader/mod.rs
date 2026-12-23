@@ -4,10 +4,14 @@
 //!
 //! Strictly 100% safe Rust (`#![deny(unsafe_code)]`, zero `unsafe` blocks).
 
+mod memory_column;
+mod overlay;
 mod scoped;
 mod segment;
 mod snapshot;
 
+pub use memory_column::MemoryColumn;
+pub use overlay::{OverlayColumn, OverlaySegment};
 pub use scoped::{
     ScopedBkdNdReader, ScopedBkdReader, ScopedDenseBitset, ScopedDocValues, ScopedIdIndex,
     ScopedIdIndexIter, ScopedPositions, ScopedPositionsReader, ScopedPostingCursor, ScopedPostings,

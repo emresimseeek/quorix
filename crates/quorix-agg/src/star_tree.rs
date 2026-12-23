@@ -84,7 +84,7 @@ pub fn execute_aggs_with_star_tree_stats(
 /// Checks whether the entire [`AggTree`] shape is eligible for star-tree fast-path execution.
 fn tree_is_star_tree_eligible(tree: &AggTree) -> bool {
     for (_, spec) in tree.iter() {
-        if !spec.sub_aggs.is_empty() {
+        if !spec.sub_aggs.is_empty() || !spec.value_sources.is_empty() {
             return false;
         }
         match &spec.kind {
