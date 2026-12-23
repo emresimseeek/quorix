@@ -18,7 +18,7 @@ pub use json::{JsonValue, parse_json};
 pub use rollup::{
     DEFAULT_ROLLUP_PAGE_SIZE, DEFAULT_ROLLUP_SCHEDULE_INTERVAL_MS, RollupCheckpoint,
     RollupDimension, RollupEngine, RollupExecutionReport, RollupJob, RollupMetric,
-    RollupMetricKind, RollupPutResult, RollupRunOutcome, parse_interval_ms,
+    RollupMetricKind, RollupPutResult, RollupRunOutcome, cron_of_schedule, parse_interval_ms,
     parse_interval_ms_value, parse_rollup_json_body, rewrite_rollup_query, stable_hash64,
 };
 pub use router::{ROLLUP_API_OPERATIONS, RollupsTransformsPluginRouter, TRANSFORM_API_OPERATIONS};

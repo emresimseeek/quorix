@@ -200,6 +200,24 @@ impl TransformAggregation {
         }
     }
 
+    /// The aggregation as OpenSearch shows it inside the map of named aggregations.
+    fn to_named_json(&self) -> JsonValue {
+        let full = self.to_json();
+        let mut out = JsonValue::object();
+        for (kind, spec) in full.as_object().into_iter().flatten() {
+            let shown = match (kind.as_str(), spec.get_str("source_field")) {
+                ("scripted_metric", _) | (_, None) => spec.clone(),
+                (_, Some(field)) => {
+                    let mut inner = JsonValue::object();
+                    inner.insert("field", JsonValue::string(field));
+                    inner
+                }
+            };
+            out.insert(kind.clone(), shown);
+        }
+        out
+    }
+
     /// Target aggregation field name.
     #[must_use]
     pub fn target_field(&self) -> &str {
@@ -484,11 +502,16 @@ impl TransformJob {
         }
         let mut aggregations = Vec::new();
         if let Some(aggs_json) = obj.get("aggregations") {
-            let Some(array) = aggs_json.as_array() else {
-                return Err("transform aggregations must be an array".to_owned());
-            };
-            for (idx, item) in array.iter().enumerate() {
-                aggregations.push(parse_transform_aggregation(item, idx)?);
+            if let Some(named) = aggs_json.as_object() {
+                for (idx, (name, item)) in named.iter().enumerate() {
+                    aggregations.push(parse_named_aggregation(name, item, idx)?);
+                }
+            } else if let Some(array) = aggs_json.as_array() {
+                for (idx, item) in array.iter().enumerate() {
+                    aggregations.push(parse_transform_aggregation(item, idx)?);
+                }
+            } else {
+                return Err("transform aggregations must be an object".to_owned());
             }
         }
         let job = Self {
@@ -532,15 +555,14 @@ impl TransformJob {
             "groups",
             JsonValue::Array(self.groups.iter().map(TransformGroup::to_json).collect()),
         );
-        obj.insert(
-            "aggregations",
-            JsonValue::Array(
-                self.aggregations
-                    .iter()
-                    .map(TransformAggregation::to_json)
-                    .collect(),
-            ),
-        );
+        let mut aggregations = JsonValue::object();
+        for aggregation in &self.aggregations {
+            aggregations.insert(
+                aggregation.target_field().to_owned(),
+                aggregation.to_named_json(),
+            );
+        }
+        obj.insert("aggregations", aggregations);
         obj
     }
 
@@ -651,6 +673,28 @@ fn parse_transform_group(item: &JsonValue) -> Result<TransformGroup, String> {
         });
     }
     Err("transform group must be one of terms, date_histogram, or histogram".to_owned())
+}
+
+/// One aggregation in the form of OpenSearch: `{"name": {"sum": {"field": "v"}}}`; the name is
+/// the field of the result.
+fn parse_named_aggregation(
+    name: &str,
+    item: &JsonValue,
+    index: usize,
+) -> Result<TransformAggregation, String> {
+    let mut entry = JsonValue::object();
+    if let Some(map) = item.as_object() {
+        for (kind, spec) in map {
+            let mut spec = spec.clone();
+            if matches!(spec, JsonValue::Object(_))
+                && (kind != "scripted_metric" || spec.get("target_field").is_none())
+            {
+                spec.insert("target_field", JsonValue::string(name));
+            }
+            entry.insert(kind.clone(), spec);
+        }
+    }
+    parse_transform_aggregation(&entry, index)
 }
 
 fn parse_transform_aggregation(
@@ -1063,24 +1107,20 @@ impl TransformBucket {
         out
     }
 
-    fn entity_source(&self, job: &TransformJob, now_ms: u64) -> JsonValue {
+    fn entity_source(&self, job: &TransformJob, _now_ms: u64) -> JsonValue {
         let aggs = self.finalize_aggregations(&job.aggregations);
         let mut source = JsonValue::object();
         for (field, value) in &self.fields {
             source.insert(field.clone(), value.clone());
         }
-        source.insert("doc_count", JsonValue::u64(self.doc_count));
-        let mut agg_obj = JsonValue::object();
         for (field, value) in &aggs {
-            agg_obj.insert(field.clone(), value.clone());
             source.insert(field.clone(), value.clone());
         }
-        source.insert("aggregations", agg_obj);
+        source.insert("_doc_count", JsonValue::u64(self.doc_count));
         let mut meta = JsonValue::object();
-        meta.insert("transform_id", JsonValue::string(&job.id));
-        meta.insert("group_key", JsonValue::string(&self.canonical));
-        meta.insert("generated_at_ms", JsonValue::u64(now_ms));
-        source.insert("_transform", meta);
+        meta.insert("_id", JsonValue::string(&job.id));
+        meta.insert("_doc_count", JsonValue::u64(self.doc_count));
+        source.insert("transform", meta);
         source
     }
 }
@@ -1405,12 +1445,12 @@ impl TransformEngine {
             "finished"
         } else if checkpoint.failure_reason.is_some() && job.started {
             "failed"
-        } else if !job.enabled {
-            "disabled"
-        } else if job.started {
-            "started"
-        } else {
+        } else if !job.enabled || !job.started {
             "stopped"
+        } else if checkpoint.cycles_completed == 0 {
+            "init"
+        } else {
+            "started"
         };
         let mut stats = JsonValue::object();
         stats.insert(
@@ -1425,31 +1465,33 @@ impl TransformEngine {
             "documents_indexed",
             JsonValue::u64(checkpoint.buckets_processed),
         );
+        stats.insert("index_time_in_millis", JsonValue::u64(0));
+        stats.insert("search_time_in_millis", JsonValue::u64(0));
         let mut metadata = JsonValue::object();
         metadata.insert("transform_id", JsonValue::string(&job.id));
+        metadata.insert(
+            "last_updated_at",
+            JsonValue::u64(if checkpoint.last_run_ms > 0 {
+                checkpoint.last_run_ms
+            } else {
+                job.last_updated_time_ms
+            }),
+        );
         metadata.insert("status", JsonValue::string(status));
         metadata.insert(
-            "status_upper",
-            JsonValue::string(status.to_ascii_uppercase()),
+            "failure_reason",
+            checkpoint
+                .failure_reason
+                .as_deref()
+                .map_or(JsonValue::Null, JsonValue::string),
         );
-        metadata.insert("enabled", JsonValue::Bool(job.enabled));
-        metadata.insert("started", JsonValue::Bool(job.started));
-        metadata.insert("continuous", JsonValue::Bool(job.continuous));
-        if let Some(reason) = &checkpoint.failure_reason {
-            metadata.insert("failure_reason", JsonValue::string(reason));
-        }
-        metadata.insert("checkpoint", checkpoint.to_json());
-        metadata.insert("stats", stats.clone());
-        let mut inner_meta = JsonValue::object();
-        inner_meta.insert("transform_id", JsonValue::string(&job.id));
-        inner_meta.insert("status", JsonValue::string(status));
-        inner_meta.insert("continuous", JsonValue::Bool(job.continuous));
-        inner_meta.insert("stats", stats);
-        metadata.insert("transform_metadata", inner_meta);
+        metadata.insert("stats", stats);
         let mut entry = JsonValue::object();
-        entry.insert("transform", job.to_config_json());
-        entry.insert("metadata", metadata);
-        entry.insert("checkpoint", checkpoint.to_json());
+        entry.insert(
+            "metadata_id",
+            JsonValue::string(format!("{:016x}", super::rollup::stable_hash64(&job.id))),
+        );
+        entry.insert("transform_metadata", metadata);
         let mut root = JsonValue::object();
         root.insert(transform_id, entry);
         Some(root)

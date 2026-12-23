@@ -15,6 +15,7 @@ const STATUS_COMPLETED: &str = "completed";
 const STATUS_NOT_MET: &str = "condition_not_met";
 const STATUS_FAILED: &str = "failed";
 const STATUS_TIMED_OUT: &str = "timed_out";
+const STATUS_STARTING: &str = "starting";
 const TRANSITION_ACTION: &str = "transition";
 const TRANSITION_STEP: &str = "attempt_transition_step";
 const SCAN_EVERY_MS: u64 = 2_000;
@@ -275,6 +276,17 @@ fn steps_of(action: &IsmAction) -> &'static [&'static str] {
     }
 }
 
+/// Whether running the step twice does no harm (the `isIdempotent` of the steps of OpenSearch).
+fn is_repeatable(action: &IsmAction, step: &str) -> bool {
+    !matches!(
+        (action, step),
+        (IsmAction::ForceMerge { .. }, "attempt_call_force_merge")
+            | (IsmAction::Shrink { .. }, "attempt_shrink_step")
+            | (IsmAction::Snapshot { .. }, "attempt_snapshot")
+            | (IsmAction::Notification { .. }, _)
+    )
+}
+
 fn fnv(key: &str, salt: u64) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325_u64 ^ salt;
     for byte in key.bytes() {
@@ -408,6 +420,7 @@ impl IsmEngine {
         settings: &IsmRunSettings,
         max_jobs: usize,
         budget: Duration,
+        persist: &dyn Fn(),
     ) -> IsmRunReport {
         let mut report = IsmRunReport::default();
         if !settings.enabled {
@@ -451,7 +464,7 @@ impl IsmEngine {
                 report.more = true;
                 break;
             }
-            self.run_one(&key, now_ms, settings);
+            self.run_one(&key, now_ms, settings, persist);
             report.ran += 1;
             report.changed = true;
             self.lock_state().cursor = key;
@@ -522,7 +535,7 @@ impl IsmEngine {
         attached
     }
 
-    fn run_one(&self, key: &str, now_ms: u64, settings: &IsmRunSettings) {
+    fn run_one(&self, key: &str, now_ms: u64, settings: &IsmRunSettings, persist: &dyn Fn()) {
         let (mut m, policy) = {
             let st = self.lock_state();
             let Some(m) = st.managed.get(key).cloned() else {
@@ -539,7 +552,7 @@ impl IsmEngine {
             settings.jitter,
             key,
         );
-        let removed = self.run_job(&mut m, policy.as_ref(), now_ms);
+        let removed = self.run_job(&mut m, policy.as_ref(), now_ms, persist);
         let mut st = self.lock_state();
         if removed {
             if st.managed.get(key).is_some_and(|cur| {
@@ -563,7 +576,13 @@ impl IsmEngine {
     }
 
     /// One run of one job. Returns `true` when the managed index is gone.
-    fn run_job(&self, m: &mut ManagedIndex, policy: Option<&IsmPolicy>, now: u64) -> bool {
+    fn run_job(
+        &self,
+        m: &mut ManagedIndex,
+        policy: Option<&IsmPolicy>,
+        now: u64,
+        persist: &dyn Fn(),
+    ) -> bool {
         let Some(metrics) = self
             .backend
             .metrics(&m.target_index)
@@ -577,6 +596,14 @@ impl IsmEngine {
         if !m.rt.initialized {
             self.initialise(m, policy, &metrics, now);
             return false;
+        }
+        // An index that was deleted and created again under the same name is a new index.
+        if m.target_index == m.index_name
+            && !m.rt.index_uuid.is_empty()
+            && !metrics.index_uuid.is_empty()
+            && m.rt.index_uuid != metrics.index_uuid
+        {
+            return true;
         }
         if m.rt.policy_completed || m.rt.retry_failed {
             m.rt.disabled = true;
@@ -682,6 +709,34 @@ impl IsmEngine {
             }
             _ => now,
         };
+        let repeatable = is_transition || is_repeatable(&state.actions[action_index], step_name);
+        if !repeatable {
+            // A step that must not run twice was started and the node went down before it
+            // could record the result.
+            if m.rt
+                .step
+                .as_ref()
+                .is_some_and(|s| s.name == step_name && s.status == STATUS_STARTING)
+            {
+                if let Some(a) = &mut m.rt.action {
+                    a.failed = true;
+                }
+                m.rt.info = "Previous action was not able to update IndexMetaData.".to_owned();
+                m.rt.info_cause = None;
+                m.rt.retry_failed = true;
+                m.rt.disabled = true;
+                self.publish_error(m, policy, now);
+                return false;
+            }
+            // Written before the step runs: a restart in the middle finds the mark.
+            m.rt.step = Some(StepMeta {
+                name: step_name.to_owned(),
+                start_ms: step_start,
+                status: STATUS_STARTING.to_owned(),
+            });
+            self.store_progress(m);
+            persist();
+        }
         let outcome = if is_transition {
             self.transition_step(m, &state.transitions, &metrics, now, step_start)
         } else {
@@ -722,6 +777,18 @@ impl IsmEngine {
             }
         }
         false
+    }
+
+    /// Copies the progress of a running job into the shared state, unless the job was changed
+    /// (new policy, removed) while it ran.
+    fn store_progress(&self, m: &ManagedIndex) {
+        let mut st = self.lock_state();
+        if let Some(cur) = st.managed.get_mut(&m.index_name)
+            && cur.policy_id == m.policy_id
+            && cur.state_entered_at_ms == m.state_entered_at_ms
+        {
+            *cur = m.clone();
+        }
     }
 
     fn initialise(

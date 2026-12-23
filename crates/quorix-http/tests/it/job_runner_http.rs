@@ -165,7 +165,7 @@ async fn rollup_and_transform_created_over_http_fill_their_target_indices() {
     )
     .await;
     assert_eq!(
-        explain["by_host"]["metadata"]["status"], "finished",
+        explain["by_host"]["rollup_metadata"]["status"], "finished",
         "{explain}"
     );
     let (_, explain) = send(
@@ -176,7 +176,7 @@ async fn rollup_and_transform_created_over_http_fill_their_target_indices() {
     )
     .await;
     assert_eq!(
-        explain["per_host"]["metadata"]["status"], "finished",
+        explain["per_host"]["transform_metadata"]["status"], "finished",
         "{explain}"
     );
 

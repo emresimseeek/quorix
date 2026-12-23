@@ -53,6 +53,7 @@ fn round(engine: &IsmEngine, minutes: u64) -> usize {
             &settings(),
             100,
             Duration::from_secs(5),
+            &|| {},
         )
         .ran
 }
@@ -131,6 +132,48 @@ fn a_failing_action_retries_with_its_backoff_and_then_fails_the_job() {
     assert_eq!(failed.get_bool("enabled"), Some(false));
     // A failed job is not run again.
     assert_eq!(round(&engine, 7), 0);
+}
+
+#[test]
+fn a_restart_in_the_middle_of_a_snapshot_step_does_not_run_it_twice() {
+    let (engine, cluster) = ism_engine(
+        r#"{"policy":{"description":"d","default_state":"hot","states":[
+          {"name":"hot","actions":[{"snapshot":{"repository":"repo","snapshot":"s"}}],
+           "transitions":[]}]}}"#,
+    );
+    round(&engine, 0);
+    round(&engine, 1);
+    // What is on disk when the step starts.
+    let disk = Mutex::new(String::new());
+    engine.run_due_at(
+        START + 2 * MINUTE,
+        &settings(),
+        100,
+        Duration::from_secs(5),
+        &|| *disk.lock().expect("disk") = engine.export_state(),
+    );
+    assert_eq!(cluster.index_state("idx").expect("index").snapshots.len(), 1);
+
+    // The node went down before the result was stored: the new process reads the old state.
+    let clock: Arc<dyn QuorixClock> = Arc::new(SimClock::new(START));
+    let restarted = Arc::new(IsmEngine::new(
+        Arc::new(cluster.clone()) as Arc<dyn IsmClusterBackend>,
+        Arc::new(InMemoryJobLockStore::new(Arc::clone(&clock))) as Arc<dyn JobLockStore>,
+        NodeId::new("node-a").expect("node id"),
+        clock,
+    ));
+    restarted.enable_native_runner();
+    restarted
+        .import_state(&disk.lock().expect("disk"))
+        .expect("import");
+    assert_eq!(round(&restarted, 3), 1);
+    assert_eq!(cluster.index_state("idx").expect("index").snapshots.len(), 1);
+    let failed = entry(&restarted);
+    assert_eq!(
+        failed.get("info").and_then(|i| i.get_str("message")),
+        Some("Previous action was not able to update IndexMetaData.")
+    );
+    assert_eq!(failed.get_bool("enabled"), Some(false));
 }
 
 #[test]

@@ -397,12 +397,10 @@ fn rollup_start_stop_explain_and_authorization() {
     let explain_json = response_json(&explain);
     let entry = explain_json.get("r-life").expect("explain keyed by job id");
     assert_eq!(
-        entry.get("metadata").and_then(|m| m.get_str("status")),
-        Some("started")
-    );
-    assert_eq!(
-        entry.get("metadata").and_then(|m| m.get_bool("started")),
-        Some(true)
+        entry
+            .get("rollup_metadata")
+            .and_then(|m| m.get_str("status")),
+        Some("init")
     );
 
     let stopped = dispatch(
@@ -423,7 +421,7 @@ fn rollup_start_stop_explain_and_authorization() {
     assert_eq!(
         explain_stopped
             .get("r-life")
-            .and_then(|e| e.get("metadata"))
+            .and_then(|e| e.get("rollup_metadata"))
             .and_then(|m| m.get_str("status")),
         Some("stopped")
     );
@@ -621,12 +619,13 @@ fn rollup_incremental_execution_and_fenced_checkpointing() {
         "",
         &sec,
     ));
-    let checkpoint = explain
+    let stats = explain
         .get("r-exec")
-        .and_then(|e| e.get("checkpoint"))
-        .expect("explain checkpoint");
-    assert_eq!(checkpoint.get_u64("executions"), Some(2));
-    assert_eq!(checkpoint.get_u64("docs_processed"), Some(8));
+        .and_then(|e| e.get("rollup_metadata"))
+        .and_then(|m| m.get("stats"))
+        .expect("explain stats");
+    assert_eq!(stats.get_u64("pages_processed"), Some(2));
+    assert_eq!(stats.get_u64("documents_processed"), Some(8));
 }
 
 fn target_summaries(docs: &[DataDocument]) -> BTreeMap<(i64, String), JsonValue> {
@@ -960,7 +959,7 @@ fn transform_preview_returns_documents_without_writing_target() {
     assert_eq!(preview.len(), 1);
     let item = &preview[0];
     assert_eq!(item.get_str("service"), Some("api"));
-    assert_eq!(item.get_u64("doc_count"), Some(2));
+    assert_eq!(item.get_u64("_doc_count"), Some(2));
     assert_eq!(item.get_f64("total_amount"), Some(30.0));
     assert_eq!(item.get_f64("avg_amount"), Some(15.0));
     assert_eq!(item.get_u64("count_amount"), Some(2));
@@ -1012,12 +1011,10 @@ fn transform_start_stop_explain_and_authorization() {
         .get("t-life")
         .expect("explain keyed by transform id");
     assert_eq!(
-        entry.get("metadata").and_then(|m| m.get_str("status")),
-        Some("started")
-    );
-    assert_eq!(
-        entry.get("metadata").and_then(|m| m.get_bool("started")),
-        Some(true)
+        entry
+            .get("transform_metadata")
+            .and_then(|m| m.get_str("status")),
+        Some("init")
     );
     assert_eq!(
         dispatch(
@@ -1040,7 +1037,7 @@ fn transform_start_stop_explain_and_authorization() {
     assert_eq!(
         explain_stopped
             .get("t-life")
-            .and_then(|e| e.get("metadata"))
+            .and_then(|e| e.get("transform_metadata"))
             .and_then(|m| m.get_str("status")),
         Some("stopped")
     );
@@ -1208,7 +1205,7 @@ fn transform_paginated_composite_checkpoint_survives_restart_with_zero_duplicate
         .iter()
         .find(|d| d.source.get_str("service") == Some("s1"))
         .expect("s1 bucket");
-    assert_eq!(s1.source.get_u64("doc_count"), Some(2));
+    assert_eq!(s1.source.get_u64("_doc_count"), Some(2));
     assert_eq!(s1.source.get_f64("total_amount"), Some(30.0));
     assert_eq!(s1.source.get_f64("avg_amount"), Some(15.0));
 
@@ -1253,14 +1250,14 @@ fn transform_paginated_composite_checkpoint_survives_restart_with_zero_duplicate
         .iter()
         .find(|d| d.source.get_str("service") == Some("s1"))
         .expect("s1 updated");
-    assert_eq!(s1_after.source.get_u64("doc_count"), Some(3));
+    assert_eq!(s1_after.source.get_u64("_doc_count"), Some(3));
     assert_eq!(s1_after.source.get_f64("total_amount"), Some(70.0));
     assert_eq!(s1_after.source.get_f64("avg_amount"), Some(70.0 / 3.0));
     let s6 = target_after
         .iter()
         .find(|d| d.source.get_str("service") == Some("s6"))
         .expect("s6 new");
-    assert_eq!(s6.source.get_u64("doc_count"), Some(1));
+    assert_eq!(s6.source.get_u64("_doc_count"), Some(1));
     assert_eq!(s6.source.get_f64("total_amount"), Some(70.0));
 
     // Re-running the same scheduled slot is CAS-fenced with zero side effects.
@@ -1278,12 +1275,12 @@ fn transform_paginated_composite_checkpoint_survives_restart_with_zero_duplicate
         "",
         &sec,
     ));
-    assert!(
+    assert_eq!(
         explain
             .get("t-page")
-            .and_then(|e| e.get("checkpoint"))
-            .and_then(|c| c.get_bool("completed"))
-            == Some(true)
+            .and_then(|e| e.get("transform_metadata"))
+            .and_then(|m| m.get_str("status")),
+        Some("started")
     );
 }
 
@@ -1398,7 +1395,7 @@ fn rollup_and_transform_enforce_creator_security_context_isolation() {
     let transform_target = h.backend.documents_in_index("sec-transform-out");
     assert_eq!(transform_target.len(), 1);
     let t_doc = &transform_target[0].source;
-    assert_eq!(t_doc.get_u64("doc_count"), Some(1));
+    assert_eq!(t_doc.get_u64("_doc_count"), Some(1));
     assert_eq!(t_doc.get_f64("total_amount"), Some(10.0));
     assert_eq!(t_doc.get_u64("count_amount"), Some(1));
     assert_eq!(t_doc.get_u64("orgs"), Some(1));

@@ -51,6 +51,9 @@ pub(crate) fn run_due(engine: &Arc<SingleNodeEngine>, now_ms: u64) {
         &settings_of(engine),
         MAX_JOBS_PER_ROUND,
         ROUND_BUDGET,
+        &|| {
+            let _ = engine.plugin_registry().persist_all_plugin_state();
+        },
     );
     if report.changed {
         let _ = engine.plugin_registry().persist_all_plugin_state();

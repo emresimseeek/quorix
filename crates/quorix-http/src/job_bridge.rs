@@ -164,3 +164,16 @@ pub(crate) fn write_back(
 pub(crate) fn clear(backend: &InMemoryDataBackend, index: &str) {
     backend.clear_index(index);
 }
+
+/// When a job with `schedule` that last ran at `last_run_ms` runs next: the next cron time in
+/// the time zone of the schedule, or one interval after the last run.
+pub(crate) fn next_run_ms(schedule: &str, interval_ms: u64, last_run_ms: u64) -> u64 {
+    if let Some((expression, zone)) = quorix_plugins::cron_of_schedule(schedule) {
+        let offset = |at: u64| crate::ism_jobs::zone_offset_ms(&zone, at).unwrap_or(0);
+        if let Ok(Some(next)) = quorix_plugins::cron_next_after_ms(&expression, last_run_ms, &offset)
+        {
+            return next;
+        }
+    }
+    last_run_ms.saturating_add(interval_ms)
+}

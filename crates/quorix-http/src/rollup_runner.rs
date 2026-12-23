@@ -41,9 +41,11 @@ pub(crate) fn run_due(engine: &Arc<SingleNodeEngine>, now_ms: u64) {
         }
         let due = checkpoint.executions == 0
             || now_ms
-                >= checkpoint
-                    .last_run_ms
-                    .saturating_add(job.schedule_interval_ms);
+                >= bridge::next_run_ms(
+                    &job.schedule,
+                    job.schedule_interval_ms,
+                    checkpoint.last_run_ms,
+                );
         if !due {
             continue;
         }

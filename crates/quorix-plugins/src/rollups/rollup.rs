@@ -72,6 +72,22 @@ pub(crate) fn schedule_json(text: &str) -> JsonValue {
     JsonValue::string(text)
 }
 
+/// The cron expression and time zone of a schedule, when it is a cron schedule: the object
+/// `{"cron":{"expression":..,"timezone":..}}` or a plain five or six field expression.
+#[must_use]
+pub fn cron_of_schedule(schedule: &str) -> Option<(String, String)> {
+    let trimmed = schedule.trim();
+    if trimmed.starts_with('{') {
+        let parsed = parse_json(trimmed).ok()?;
+        let cron = parsed.get("cron")?;
+        let expression = cron.get_str("expression")?.to_owned();
+        let zone = cron.get_str("timezone").unwrap_or("UTC").to_owned();
+        return Some((expression, zone));
+    }
+    let fields = trimmed.split_whitespace().count();
+    (fields == 5 || fields == 6).then(|| (trimmed.to_owned(), "UTC".to_owned()))
+}
+
 /// Parses a duration/cron string into milliseconds.
 #[must_use]
 pub fn parse_interval_ms(text: &str) -> Option<u64> {
@@ -1257,12 +1273,12 @@ impl RollupEngine {
             "finished"
         } else if checkpoint.failure_reason.is_some() && job.started {
             "failed"
-        } else if !job.enabled {
-            "disabled"
-        } else if job.started {
-            "started"
-        } else {
+        } else if !job.enabled || !job.started {
             "stopped"
+        } else if checkpoint.executions == 0 {
+            "init"
+        } else {
+            "started"
         };
         let mut stats = JsonValue::object();
         stats.insert("pages_processed", JsonValue::u64(checkpoint.executions));
@@ -1271,35 +1287,36 @@ impl RollupEngine {
             JsonValue::u64(checkpoint.docs_processed),
         );
         stats.insert(
-            "rollup_docs_indexed",
+            "rollups_indexed",
             JsonValue::u64(checkpoint.buckets_written),
         );
-        stats.insert("executions", JsonValue::u64(checkpoint.executions));
+        stats.insert("index_time_in_millis", JsonValue::u64(0));
+        stats.insert("search_time_in_millis", JsonValue::u64(0));
         let mut metadata = JsonValue::object();
         metadata.insert("rollup_id", JsonValue::string(&job.id));
+        metadata.insert(
+            "last_updated_time",
+            JsonValue::u64(if checkpoint.last_run_ms > 0 {
+                checkpoint.last_run_ms
+            } else {
+                job.last_updated_time_ms
+            }),
+        );
         metadata.insert("status", JsonValue::string(status));
         metadata.insert(
-            "status_upper",
-            JsonValue::string(status.to_ascii_uppercase()),
+            "failure_reason",
+            checkpoint
+                .failure_reason
+                .as_deref()
+                .map_or(JsonValue::Null, JsonValue::string),
         );
-        metadata.insert("enabled", JsonValue::Bool(job.enabled));
-        metadata.insert("started", JsonValue::Bool(job.started));
-        metadata.insert("continuous", JsonValue::Bool(job.continuous));
-        if let Some(reason) = &checkpoint.failure_reason {
-            metadata.insert("failure_reason", JsonValue::string(reason));
-        }
-        metadata.insert("checkpoint", checkpoint.to_json());
-        metadata.insert("stats", stats.clone());
-        let mut inner_meta = JsonValue::object();
-        inner_meta.insert("rollup_id", JsonValue::string(&job.id));
-        inner_meta.insert("status", JsonValue::string(status));
-        inner_meta.insert("continuous", JsonValue::Bool(job.continuous));
-        inner_meta.insert("stats", stats);
-        metadata.insert("rollup_metadata", inner_meta);
+        metadata.insert("stats", stats);
         let mut entry = JsonValue::object();
-        entry.insert("rollup", job.to_config_json());
-        entry.insert("metadata", metadata);
-        entry.insert("checkpoint", checkpoint.to_json());
+        entry.insert(
+            "metadata_id",
+            JsonValue::string(format!("{:016x}", stable_hash64(&job.id))),
+        );
+        entry.insert("rollup_metadata", metadata);
         let mut root = JsonValue::object();
         root.insert(job_id, entry);
         Some(root)
