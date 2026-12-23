@@ -303,7 +303,13 @@ impl<'a> ShardStatsView<'a> {
     }
 
     pub fn term_doc_freq_exact(&self, field: &str, term: &[u8]) -> QuorixResult<u64> {
+        Ok(self.term_freqs_exact(field, term)?.0)
+    }
+
+    /// Documents with the term and occurrences of the term in all segments.
+    pub fn term_freqs_exact(&self, field: &str, term: &[u8]) -> QuorixResult<(u64, u64)> {
         let mut total = 0_u64;
+        let mut total_freq = 0_u64;
         for seg in &self.segments {
             let Some(fid) = seg.field_id_by_name(field, self.sec) else {
                 continue;
@@ -313,9 +319,10 @@ impl<'a> ShardStatsView<'a> {
             };
             if let Some(meta) = dict.seek_exact(term)? {
                 total = total.saturating_add(u64::from(meta.doc_freq));
+                total_freq = total_freq.saturating_add(meta.total_term_freq);
             }
         }
-        Ok(total)
+        Ok((total, total_freq))
     }
 
     /// `whole_text` is set for the tokens of an analyzed query: a field that is a constant-scored
@@ -5668,7 +5675,7 @@ fn is_join_link_field(field: &str) -> bool {
 }
 
 #[inline]
-fn is_constant_score_field_type(field_type: &str) -> bool {
+pub(crate) fn is_constant_score_field_type(field_type: &str) -> bool {
     matches!(
         field_type,
         "keyword"

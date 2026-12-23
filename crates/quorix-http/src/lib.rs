@@ -66,7 +66,6 @@ mod host_stats;
 mod hot_threads;
 mod index_date_math;
 mod index_expr;
-mod index_field_query;
 mod index_settings;
 pub mod indices_ops;
 pub mod indices_ops_handler;

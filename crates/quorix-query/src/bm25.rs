@@ -485,6 +485,34 @@ pub struct Bm25Scorer {
     model: Option<ModelState>,
 }
 
+/// Statistics a [`SimModel`] scores one term with; without a known `totalTermFreq` the document
+/// frequency stands in for it.
+#[must_use]
+pub(crate) fn term_sim_stats(field: &ShardFieldStats, doc_freq: u64, boost: f32) -> SimStats {
+    let ttf = if field.term_total_freq == 0 {
+        doc_freq
+    } else {
+        field.term_total_freq
+    };
+    SimStats::new(
+        boost,
+        i64::try_from(field.doc_count.max(1)).unwrap_or(i64::MAX),
+        field.sum_total_term_freq.max(1),
+        i64::try_from(doc_freq).unwrap_or(i64::MAX),
+        i64::try_from(ttf).unwrap_or(i64::MAX),
+    )
+}
+
+/// Field length of every norm byte.
+#[must_use]
+pub(crate) fn norm_lengths() -> [f32; NORM_LUT_LEN] {
+    let mut lengths = [0.0_f32; NORM_LUT_LEN];
+    for (byte, slot) in lengths.iter_mut().enumerate() {
+        *slot = byte4_to_int(byte as u8) as f32;
+    }
+    lengths
+}
+
 /// A non-BM25 model with the statistics of one term and the field length of every norm byte.
 #[derive(Debug, Clone)]
 struct ModelState {
@@ -543,29 +571,10 @@ impl Bm25Scorer {
         let params = similarity.params(params);
         params.validate()?;
         stats.validate()?;
-        let model = similarity.model().map(|model| {
-            let field = stats.field;
-            let ttf = if field.term_total_freq == 0 {
-                stats.doc_freq
-            } else {
-                field.term_total_freq
-            };
-            let docs = i64::try_from(field.doc_count.max(1)).unwrap_or(i64::MAX);
-            let mut lengths = [0.0_f32; NORM_LUT_LEN];
-            for (byte, slot) in lengths.iter_mut().enumerate() {
-                *slot = byte4_to_int(byte as u8) as f32;
-            }
-            ModelState {
-                model,
-                stats: SimStats::new(
-                    stats.boost,
-                    docs,
-                    field.sum_total_term_freq.max(1),
-                    i64::try_from(stats.doc_freq).unwrap_or(i64::MAX),
-                    i64::try_from(ttf).unwrap_or(i64::MAX),
-                ),
-                lengths,
-            }
+        let model = similarity.model().map(|model| ModelState {
+            model,
+            stats: term_sim_stats(&stats.field, stats.doc_freq, stats.boost),
+            lengths: norm_lengths(),
         });
         let (idf, weight) = if similarity.is_boolean() {
             (1.0, stats.boost)

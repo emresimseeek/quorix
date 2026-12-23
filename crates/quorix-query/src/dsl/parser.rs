@@ -2420,12 +2420,22 @@ impl<'de> QueryParser<'de> {
         }
     }
 
+    fn parse_mlt_version(&mut self) -> QuorixResult<i64> {
+        let text = self.parse_string_or_scalar_as_string()?;
+        text.trim().parse::<i64>().map_err(|_| {
+            self.error_at_prev(format!(
+                "failed to parse More Like This item. [version] must be a whole number but was [{text}]"
+            ))
+        })
+    }
+
     fn parse_mlt_source_item(&mut self, depth: usize) -> QuorixResult<MoreLikeThisLike> {
         match self.peek_ws() {
             Some(b'"') => Ok(MoreLikeThisLike::Text(self.read_string()?)),
             Some(b'{') => {
                 let mut index = None;
                 let mut id = None;
+                let mut version: Option<i64> = None;
                 let mut artificial: Option<String> = None;
                 let mut routing = None;
                 self.for_each_object_field(|p, key| match key {
@@ -2445,8 +2455,12 @@ impl<'de> QueryParser<'de> {
                         routing = Some(p.parse_string_or_scalar_as_string()?);
                         Ok(())
                     }
+                    "version" => {
+                        version = Some(p.parse_mlt_version()?);
+                        Ok(())
+                    }
                     // `fields` and `per_field_analyzer` only shape the term vectors of the item.
-                    "version" | "version_type" | "per_field_analyzer" => {
+                    "version_type" | "per_field_analyzer" => {
                         p.skip_json_value(1)?;
                         Ok(())
                     }
@@ -2480,7 +2494,12 @@ impl<'de> QueryParser<'de> {
                     return Ok(MoreLikeThisLike::Artificial(source));
                 }
                 let id = id.unwrap_or_default();
-                Ok(MoreLikeThisLike::Doc(MltDocRef { index, id, routing }))
+                Ok(MoreLikeThisLike::Doc(MltDocRef {
+                    index,
+                    id,
+                    routing,
+                    version,
+                }))
             }
             Some(_) => Err(self.error_at_prev(
                 "expected text string or document reference object in [more_like_this]",
@@ -6931,6 +6950,22 @@ mod unknown_query_tests {
         assert_eq!(mlt.fields, ["*"]);
         assert!(matches!(&mlt.like[0], MoreLikeThisLike::Artificial(src) if src.contains("bar")));
         assert!(matches!(&mlt.like[1], MoreLikeThisLike::Doc(d) if d.id == "2"));
+    }
+
+    #[test]
+    fn more_like_this_item_keeps_its_index_and_version() {
+        let query = parse_query_dsl(
+            r#"{"more_like_this":{"fields":["f"],"like":[{"_index":"i","_id":"1","version":"7"}]}}"#,
+        )
+        .expect("parses");
+        let Query::MoreLikeThis(mlt) = query else {
+            panic!("more_like_this expected");
+        };
+        assert!(matches!(&mlt.like[0], MoreLikeThisLike::Doc(d)
+            if d.index.as_deref() == Some("i") && d.version == Some(7)));
+        assert!(
+            parse_query_dsl(r#"{"more_like_this":{"like":[{"_id":"1","version":"x"}]}}"#).is_err()
+        );
     }
 
     #[test]

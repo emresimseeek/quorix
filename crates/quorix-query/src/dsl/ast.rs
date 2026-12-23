@@ -2519,6 +2519,14 @@ pub enum MoreLikeThisLike {
     Doc(MltDocRef),
     /// Document given inline (`{"doc": {...}}`): its JSON supplies the example text.
     Artificial(String),
+    /// A document reference that the node already looked up: `source` is its JSON, `None` when it
+    /// does not exist (or its version differs). Its id still counts as an excluded document.
+    Fetched {
+        /// Document `_id`.
+        id: String,
+        /// Stored `_source` of the document.
+        source: Option<String>,
+    },
 }
 
 /// Reference to an existing document for `more_like_this` (`{"_index": "...", "_id": "..."}`).
@@ -2531,6 +2539,8 @@ pub struct MltDocRef {
     /// `routing` of the reference: the document is found only when it leads to the shard of
     /// the document.
     pub routing: Option<String>,
+    /// Version the document must have for the item to count.
+    pub version: Option<i64>,
 }
 
 /// `more_like_this` query configuration. Rewritten into an optimized [`BoolQuery`] over selected

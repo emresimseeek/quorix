@@ -45,6 +45,34 @@ pub(crate) fn check_field_queries(meta: &IndexMetadata, query: &Query) -> Quorix
                 }
             }
         }
+        Query::Regexp(q) if q.field == "_index" => {
+            return Err(QuorixError::QueryShard {
+                reason: "Can only use regexp queries on keyword and text fields - not on [_index] which is of type [_index]".to_owned(),
+                cause: None,
+            });
+        }
+        Query::MatchPhrasePrefix(q) if q.field == "_index" => {
+            return Err(QuorixError::query_creation_failed(
+                QuorixError::IllegalArgument {
+                    reason: "Can only use phrase prefix queries on text fields - not on [_index] which is of type [_index]".to_owned(),
+                },
+            ));
+        }
+        Query::Fuzzy(q) if q.field == "_index" => {
+            return Err(QuorixError::query_creation_failed(
+                QuorixError::IllegalArgument {
+                    reason: "Can only use fuzzy queries on keyword and text fields - not on [_index] which is of type [_index]".to_owned(),
+                },
+            ));
+        }
+        Query::Range(q) if q.field == "_index" => {
+            return Err(QuorixError::query_creation_failed(
+                QuorixError::IllegalArgument {
+                    reason: "Field [_index] of type [_index] does not support range queries"
+                        .to_owned(),
+                },
+            ));
+        }
         Query::Fuzzy(q)
             if meta
                 .mapping
