@@ -83,7 +83,12 @@ mod tests {
             in_window: true,
             second: Some(1.0),
         };
-        let out = wrap(leaf(1.0, "first"), &clause(), &step, Some(leaf(1.0, "second")));
+        let out = wrap(
+            leaf(1.0, "first"),
+            &clause(),
+            &step,
+            Some(leaf(1.0, "second")),
+        );
         assert_eq!(out.value, 15.0);
         assert_eq!(out.description, "total of:");
         assert_eq!(out.details.len(), 2);

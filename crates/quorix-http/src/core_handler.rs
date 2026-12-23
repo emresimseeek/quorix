@@ -2844,6 +2844,18 @@ pub(crate) fn run_search(
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(crate::reduce_phases::DEFAULT_BATCH);
     result.num_reduce_phases = crate::reduce_phases::phases(total_shards as usize, batch);
+    result.shards_skipped = crate::can_match::skipped_shards(
+        engine,
+        &scope,
+        &request.query,
+        parsed.aggs.as_ref(),
+        parsed.suggest.is_some(),
+        params
+            .get("pre_filter_shard_size")
+            .and_then(|v| v.parse::<u32>().ok()),
+        total_shards,
+        sec,
+    );
     if let Some(suggest) = &parsed.suggest {
         let suggest_started = std::time::Instant::now();
         let (suggest_json, suggest_failures) =

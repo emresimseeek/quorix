@@ -2454,7 +2454,11 @@ fn sync_doc_values_from_mapping(shard: &IndexShard, mapping: &IndexMapping) {
                 format!("{prefix}.{name}")
             };
             if let Some(field_id) = registry.get(&path) {
-                pool.set_field_doc_values(field_id, field.doc_values);
+                // Shapes keep an internal column that feeds the shape index.
+                pool.set_field_doc_values(
+                    field_id,
+                    field.doc_values || field.field_type == FieldType::GeoShape,
+                );
                 pool.set_field_text_options(field_id, &quorix_index::text_field_options(field));
             }
             if !field.sub_fields.is_empty() {
@@ -4135,6 +4139,7 @@ impl SingleNodeEngine {
             collect("", &metadata.mapping.fields, &mut all_fields);
             for (path, field) in all_fields {
                 if !field.doc_values
+                    && field.field_type != FieldType::GeoShape
                     && let Some(field_id) = registry.get(&path)
                 {
                     pool_inner.set_field_doc_values(field_id, false);

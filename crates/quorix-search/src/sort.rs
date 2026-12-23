@@ -776,7 +776,10 @@ fn shortest_f32_as_f64(v: f64) -> f64 {
 fn render_present_sort_value(field_type: &str, spec: &SortSpec, key: &mut SortValue) {
     // `numeric_type: long` reads the values of a floating point field as whole numbers.
     if spec.numeric_type.as_deref() == Some("long")
-        && matches!(field_type, "scaled_float" | "float" | "half_float" | "double")
+        && matches!(
+            field_type,
+            "scaled_float" | "float" | "half_float" | "double"
+        )
     {
         let decoded = match (&*key, spec.scaled_float_factor) {
             (SortValue::I64(scaled), Some(factor)) if field_type == "scaled_float" => {
@@ -1428,7 +1431,9 @@ pub fn extract_docvalue_fields(
                 }
                 ColumnKind::NumericF64 => {
                     for v in dv.iter_doc_values_f64(doc_id)? {
-                        vals.push(decimal_docvalue(v, effective_format).unwrap_or(FieldValue::F64(v)));
+                        vals.push(
+                            decimal_docvalue(v, effective_format).unwrap_or(FieldValue::F64(v)),
+                        );
                     }
                 }
                 ColumnKind::Boolean => {

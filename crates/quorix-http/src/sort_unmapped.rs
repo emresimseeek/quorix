@@ -182,7 +182,11 @@ pub(crate) fn check_unsigned_long_mix(
         let unsigned = mapped
             .iter()
             .any(|kind| *kind == quorix_common::FieldType::UnsignedLong);
-        if unsigned && mapped.iter().any(|kind| *kind != quorix_common::FieldType::UnsignedLong) {
+        if unsigned
+            && mapped
+                .iter()
+                .any(|kind| *kind != quorix_common::FieldType::UnsignedLong)
+        {
             return Err(QuorixError::shard_failed(
                 "query",
                 indices.first().map_or("", String::as_str),

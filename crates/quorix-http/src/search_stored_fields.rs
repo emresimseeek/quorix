@@ -47,12 +47,18 @@ pub(crate) fn populate(
             if !stored {
                 continue;
             }
-            let Some(found) = name.split('.').try_fold(&source, |node, part| node.get(part)) else {
+            let Some(found) = name
+                .split('.')
+                .try_fold(&source, |node, part| node.get(part))
+            else {
                 continue;
             };
             let values: Vec<FieldValue> = match found {
                 Value::Null => continue,
-                Value::Array(items) => items.iter().filter_map(crate::fetch_fields::plain).collect(),
+                Value::Array(items) => items
+                    .iter()
+                    .filter_map(crate::fetch_fields::plain)
+                    .collect(),
                 other => crate::fetch_fields::plain(other).into_iter().collect(),
             };
             if !values.is_empty() {

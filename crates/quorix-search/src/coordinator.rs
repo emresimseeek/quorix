@@ -28,8 +28,8 @@ use crate::explain::explain_hit;
 use crate::request::{CountRequest, SearchRequest, SortField, SortMissing, SortOrder, SortSpec};
 use crate::response::{CountResponse, SearchHitDocument, SearchResponse, SortValue};
 use crate::sort::{
-    RescoreStep, SegmentIdResolver, SortCandidate, apply_missing_sort_sentinels, compare_candidates,
-    compare_id_to_key, compare_key_prefix, effective_sort_specs,
+    RescoreStep, SegmentIdResolver, SortCandidate, apply_missing_sort_sentinels,
+    compare_candidates, compare_id_to_key, compare_key_prefix, effective_sort_specs,
     effective_sort_specs_with_shard_doc, extract_docvalue_fields, extract_script_fields,
     extract_window_sort_keys_deferring_ids, is_after_cursor, is_fast_score_only_sort,
     is_id_sort_spec, normalize_search_after_missing_sentinels, sort_needs_score,

@@ -37,7 +37,11 @@ enum CanonicalKeyVal {
 
 fn geotile_code(text: &str) -> Option<u64> {
     let mut parts = text.split('/').map(str::parse::<u64>);
-    let (zoom, x, y) = (parts.next()?.ok()?, parts.next()?.ok()?, parts.next()?.ok()?);
+    let (zoom, x, y) = (
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+    );
     parts
         .next()
         .is_none()
@@ -434,8 +438,10 @@ fn extract_source_keys_for_segment(
                         }
                         match encode_geotile(lat, lon, ggs.precision) {
                             Ok(tile) => {
-                                let key = geotile_code(&tile)
-                                    .map_or(CanonicalKeyVal::String(tile), CanonicalKeyVal::GeoTile);
+                                let key = geotile_code(&tile).map_or(
+                                    CanonicalKeyVal::String(tile),
+                                    CanonicalKeyVal::GeoTile,
+                                );
                                 out.entry(doc_id).or_default().push(key);
                             }
                             Err(e) => err = Some(e),
@@ -523,8 +529,10 @@ where
                     (
                         Some(CompositeKeyValue::String(text)),
                         CompositeSourceSpec::GeotileGrid(_),
-                    ) => geotile_code(text)
-                        .map_or_else(|| CanonicalKeyVal::String(text.clone()), CanonicalKeyVal::GeoTile),
+                    ) => geotile_code(text).map_or_else(
+                        || CanonicalKeyVal::String(text.clone()),
+                        CanonicalKeyVal::GeoTile,
+                    ),
                     (Some(kv), _) => CanonicalKeyVal::from_kv(kv),
                     (None, _) => CanonicalKeyVal::Null,
                 }

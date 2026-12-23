@@ -1104,9 +1104,47 @@ fn wkt_coordinates(value: &Value, depth: usize) -> Option<String> {
     Some(parts?.join(", "))
 }
 
+/// GeoJSON form of a WKT string, for the simple shape kinds.
+fn wkt_to_geojson(text: &str) -> Option<Value> {
+    use quorix_index::Geometry;
+    let pair = |c: &quorix_index::Coord2D| Value::from(vec![c.x, c.y]);
+    let line = |cs: &[quorix_index::Coord2D]| Value::Array(cs.iter().map(pair).collect());
+    let polygon = |p: &quorix_index::Polygon| {
+        Value::Array(
+            std::iter::once(line(&p.exterior))
+                .chain(p.holes.iter().map(|h| line(h)))
+                .collect(),
+        )
+    };
+    let (kind, coordinates) = match quorix_index::parse_wkt(text).ok()? {
+        Geometry::Point(c) => ("Point", pair(&c)),
+        Geometry::MultiPoint(cs) => ("MultiPoint", line(&cs)),
+        Geometry::LineString(cs) => ("LineString", line(&cs)),
+        Geometry::MultiLineString(ls) => (
+            "MultiLineString",
+            Value::Array(ls.iter().map(|l| line(l)).collect()),
+        ),
+        Geometry::Polygon(p) => ("Polygon", polygon(&p)),
+        Geometry::MultiPolygon(ps) => (
+            "MultiPolygon",
+            Value::Array(ps.iter().map(polygon).collect()),
+        ),
+        _ => return None,
+    };
+    let mut map = Map::new();
+    map.insert("type".to_owned(), Value::from(kind));
+    map.insert("coordinates".to_owned(), coordinates);
+    Some(Value::Object(map))
+}
+
 fn geo_shape(value: &Value, format: &str) -> Result<Option<FieldValue>, String> {
     if !matches!(format, "geojson" | "wkt") {
         return Err(format!("Unrecognized geometry format [{format}]."));
+    }
+    if let Value::String(text) = value
+        && let Some(converted) = wkt_to_geojson(text)
+    {
+        return geo_shape(&converted, format);
     }
     let Value::Object(map) = value else {
         return Ok(Some(FieldValue::Keyword(java_to_string(value))));
