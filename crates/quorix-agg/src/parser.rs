@@ -3554,8 +3554,14 @@ impl<'a> AggParser<'a> {
                             sort.push(self.parse_bucket_sort_entry(depth + 1)?);
                         }
                     }
-                    Some(b'{' | b'"') => {
+                    Some(b'{') => {
                         sort.push(self.parse_bucket_sort_entry(depth + 1)?);
+                    }
+                    Some(b'"') => {
+                        let _ = self.read_string()?;
+                        return Err(names::unknown_field_text(
+                            "[bucket_sort] sort doesn't support values of type: VALUE_STRING",
+                        ));
                     }
                     _ => {
                         return Err(self.error("expected array or object for [bucket_sort.sort]"));

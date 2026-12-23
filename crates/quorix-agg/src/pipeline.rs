@@ -1255,7 +1255,7 @@ pub fn execute_pipelines(
             }
             // Now execute parent pipelines attached to this bucket aggregation.
             let interval = parent_interval_for(spec, bucket_res);
-            run_parent_pipelines(&spec.sub_aggs, bucket_res, interval)?;
+            run_parent_pipelines(&spec.sub_aggs, bucket_res, interval, &spec.kind)?;
         }
     }
 
@@ -1299,7 +1299,7 @@ pub fn execute_bucket_level_pipelines(
                 }
             }
             let interval = parent_interval_for(spec, bucket_res);
-            run_parent_pipelines(&spec.sub_aggs, bucket_res, interval)?;
+            run_parent_pipelines(&spec.sub_aggs, bucket_res, interval, &spec.kind)?;
         }
     }
 
@@ -1328,7 +1328,7 @@ pub fn resolve_and_execute_pipelines(
                 }
             }
             let interval = parent_interval_for(spec, bucket_res);
-            run_parent_pipelines(&spec.sub_aggs, bucket_res, interval)?;
+            run_parent_pipelines(&spec.sub_aggs, bucket_res, interval, &spec.kind)?;
         }
     }
 
@@ -1699,6 +1699,7 @@ fn run_parent_pipelines(
     sub_aggs: &AggTree,
     bucket_res: &mut AggResult,
     parent_interval: Option<ParentInterval>,
+    parent_kind: &AggKind,
 ) -> QuorixResult<()> {
     let parent_order = topo_sort_pipelines(sub_aggs, true, false)?;
     if parent_order.is_empty() {
@@ -1717,7 +1718,7 @@ fn run_parent_pipelines(
                 execute_serial_diff(name, spec, sub_aggs, bucket_res)?;
             }
             PipelineAggSpec::MovingFn(spec) => {
-                execute_moving_fn(name, spec, sub_aggs, bucket_res)?;
+                execute_moving_fn(name, spec, sub_aggs, bucket_res, parent_kind)?;
             }
             PipelineAggSpec::BucketScript(spec) => {
                 execute_bucket_script_pipeline(name, spec, sub_aggs, bucket_res)?;
@@ -1847,13 +1848,30 @@ fn execute_derivative(
     parent_interval: Option<ParentInterval>,
 ) -> QuorixResult<()> {
     let scale = derivative_scale_factor(spec.unit, parent_interval)?;
+    // Over dates the gap between two buckets is the real distance of their keys (a month is
+    // not always the same length).
+    let date_unit_ms = match (spec.unit, parent_interval) {
+        (Some(u), Some(ParentInterval::Millis(_))) => u.as_millis(),
+        _ => None,
+    };
+    let keys: Vec<f64> = match bucket_res {
+        AggResult::DateHistogram(DateHistogramResult::Unkeyed { buckets }) => {
+            buckets.iter().map(|b| b.key as f64).collect()
+        }
+        AggResult::DateHistogram(DateHistogramResult::Keyed { buckets }) => {
+            buckets.values().map(|b| b.key as f64).collect()
+        }
+        _ => Vec::new(),
+    };
+    let mut prev_key: Option<f64> = None;
     let series = read_parent_series_with_nan(sub_aggs, bucket_res, &spec.buckets_path)?;
     let buckets = bucket_views(bucket_res)
         .ok_or_else(|| agg_exec_err("derivative requires a bucket aggregation"))?;
 
     // A gap is `NaN` and still gives a (null) derivative; a missing aggregation gives none.
     let mut prev: Option<f64> = None;
-    for (b, opt) in buckets.into_iter().zip(series) {
+    for (idx, (b, opt)) in buckets.into_iter().zip(series).enumerate() {
+        let this_key = keys.get(idx).copied();
         let effective = opt.map(|v| {
             if v.is_nan() && spec.gap_policy == GapPolicy::InsertZeros {
                 0.0
@@ -1865,7 +1883,10 @@ fn execute_derivative(
             let diff = curr - p;
             let finite = |x: f64| x.is_finite().then_some(x);
             let value = finite(diff);
-            let normalized_value = scale.and_then(|s| finite(diff * s));
+            let normalized_value = match (date_unit_ms, this_key, prev_key) {
+                (Some(unit_ms), Some(k), Some(pk)) if k > pk => finite(diff / ((k - pk) / unit_ms)),
+                _ => scale.and_then(|s| finite(diff * s)),
+            };
             b.sub_aggs.insert(
                 name.to_owned(),
                 AggResult::Pipeline(PipelineResult::Derivative {
@@ -1880,6 +1901,7 @@ fn execute_derivative(
             );
         }
         prev = effective;
+        prev_key = this_key;
     }
     Ok(())
 }
@@ -1993,12 +2015,10 @@ fn execute_moving_fn(
     spec: &MovingFnSpec,
     sub_aggs: &AggTree,
     bucket_res: &mut AggResult,
+    parent_kind: &AggKind,
 ) -> QuorixResult<()> {
     if spec.window == 0 {
         return Err(agg_exec_err("moving_fn [window] must be >= 1"));
-    }
-    if spec.legacy_moving_avg && spec.predict.is_some() {
-        return Err(agg_exec_err("[predict] is not supported in [moving_avg]"));
     }
     let series = read_parent_series(sub_aggs, bucket_res, &spec.buckets_path)?;
     // A gap has no value and gets no result; the window is made of the values that exist.
@@ -2017,10 +2037,12 @@ fn execute_moving_fn(
 
     let mut win_buf = Vec::with_capacity(spec.window);
     let mut index = 0_usize;
-    for (b, eff) in buckets.into_iter().zip(&normalized) {
+    let mut last_valid_position = 0_usize;
+    for (position, (b, eff)) in buckets.into_iter().zip(&normalized).enumerate() {
         if eff.is_none() {
             continue;
         }
+        last_valid_position = position;
         let upper = i64::try_from(values.len()).unwrap_or(i64::MAX);
         let at = i64::try_from(index)
             .unwrap_or(i64::MAX)
@@ -2049,6 +2071,114 @@ fn execute_moving_fn(
                 value_as_string: format_optional_value(val, spec.format.as_deref()),
             }),
         );
+    }
+    if spec.legacy_moving_avg
+        && let Some(count) = spec.predict.filter(|&n| n > 0)
+        && !normalized.is_empty()
+    {
+        let tail = &values[values.len().saturating_sub(spec.window)..];
+        let predictions = moving_avg_predictions(tail, spec.builtin, count);
+        append_moving_avg_predictions(
+            name,
+            spec,
+            bucket_res,
+            parent_kind,
+            last_valid_position,
+            &predictions,
+        )?;
+    }
+    Ok(())
+}
+
+/// The values a moving average forecasts after the last bucket.
+fn moving_avg_predictions(
+    tail: &[f64],
+    builtin: MovingFnBuiltin,
+    count: usize,
+) -> Vec<Option<f64>> {
+    if tail.is_empty() {
+        return vec![None; count];
+    }
+    match builtin {
+        MovingFnBuiltin::Holt { alpha, beta } => {
+            let (mut level, mut trend) = (tail[0], 0.0_f64);
+            for &v in &tail[1..] {
+                let (prev_level, prev_trend) = (level, trend);
+                level = alpha * v + (1.0 - alpha) * (prev_level + prev_trend);
+                trend = beta * (level - prev_level) + (1.0 - beta) * prev_trend;
+            }
+            (0..count).map(|i| Some(level + i as f64 * trend)).collect()
+        }
+        other => vec![eval_moving_fn_builtin(tail, other); count],
+    }
+}
+
+/// Puts forecasts on the buckets that follow the last bucket with a value, and adds buckets for
+/// those that run past the end.
+fn append_moving_avg_predictions(
+    name: &str,
+    spec: &MovingFnSpec,
+    bucket_res: &mut AggResult,
+    parent_kind: &AggKind,
+    last_valid_position: usize,
+    predictions: &[Option<f64>],
+) -> QuorixResult<()> {
+    let value = |v: Option<f64>| {
+        AggResult::Pipeline(PipelineResult::Value {
+            value: v,
+            value_as_string: format_optional_value(v, spec.format.as_deref()),
+        })
+    };
+    match (bucket_res, parent_kind) {
+        (
+            AggResult::DateHistogram(DateHistogramResult::Unkeyed { buckets }),
+            AggKind::DateHistogram(dh),
+        ) => {
+            let Some(mut key) = buckets.get(last_valid_position).map(|b| b.key) else {
+                return Ok(());
+            };
+            for (i, &prediction) in predictions.iter().enumerate() {
+                key = crate::histogram::next_date_histogram_key(dh, key)?;
+                let at = last_valid_position + i + 1;
+                if let Some(existing) = buckets.get_mut(at) {
+                    existing.key = key;
+                    existing.key_as_string = crate::histogram::date_histogram_key_string(dh, key)?;
+                    existing.sub_aggs.insert(name.to_owned(), value(prediction));
+                } else {
+                    let mut sub_aggs = BTreeMap::new();
+                    sub_aggs.insert(name.to_owned(), value(prediction));
+                    buckets.push(crate::ast::DateHistogramBucket {
+                        key_as_string: crate::histogram::date_histogram_key_string(dh, key)?,
+                        key,
+                        doc_count: 0,
+                        sub_aggs,
+                    });
+                }
+            }
+        }
+        (AggResult::Histogram(HistogramResult::Unkeyed { buckets }), AggKind::Histogram(h)) => {
+            let Some(mut key) = buckets.get(last_valid_position).map(|b| b.key) else {
+                return Ok(());
+            };
+            for (i, &prediction) in predictions.iter().enumerate() {
+                key += h.interval;
+                let at = last_valid_position + i + 1;
+                if let Some(existing) = buckets.get_mut(at) {
+                    existing.key = key;
+                    existing.sub_aggs.insert(name.to_owned(), value(prediction));
+                } else {
+                    let mut sub_aggs = BTreeMap::new();
+                    sub_aggs.insert(name.to_owned(), value(prediction));
+                    buckets.push(crate::ast::HistogramBucket {
+                        key,
+                        key_as_string: None,
+                        doc_count: 0,
+                        sub_aggs,
+                    });
+                }
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -2435,5 +2565,34 @@ mod compensated_sum_tests {
         let mut values = vec![1.0e16];
         values.extend(std::iter::repeat_n(1.0, 10));
         assert_eq!(compensated_sum(&values), 1.0e16 + 10.0);
+    }
+}
+
+#[cfg(test)]
+mod moving_avg_prediction_tests {
+    use super::moving_avg_predictions;
+    use crate::ast::MovingFnBuiltin;
+
+    #[test]
+    fn simple_model_repeats_the_average() {
+        let got = moving_avg_predictions(&[1.0, 2.0, 3.0], MovingFnBuiltin::UnweightedAvg, 2);
+        assert_eq!(got, vec![Some(2.0), Some(2.0)]);
+    }
+
+    #[test]
+    fn holt_model_extends_the_trend_from_the_level() {
+        let builtin = MovingFnBuiltin::Holt {
+            alpha: 0.5,
+            beta: 0.5,
+        };
+        // level 1 -> 2.0 (trend 0.5) -> 3.75 (trend 1.125)
+        let got = moving_avg_predictions(&[1.0, 3.0, 5.0], builtin, 2);
+        assert_eq!(got, vec![Some(3.75), Some(4.875)]);
+    }
+
+    #[test]
+    fn no_values_give_no_forecast() {
+        let got = moving_avg_predictions(&[], MovingFnBuiltin::UnweightedAvg, 2);
+        assert_eq!(got, vec![None, None]);
     }
 }
