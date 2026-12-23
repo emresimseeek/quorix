@@ -70,7 +70,7 @@ pub(crate) fn write_docs(
             .index_doc(target, Some(id), source.to_string().as_bytes(), &options)
             .map_err(|err| err.to_string())?;
     }
-    engine.refresh_index(target).map_err(|err| err.to_string())
+    crate::job_access::refresh(engine, target)
 }
 
 /// When a job with `schedule` that last ran at `last_run_ms` runs next: the next cron time in

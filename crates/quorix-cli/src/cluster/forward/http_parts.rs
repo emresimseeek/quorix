@@ -114,7 +114,7 @@ pub fn node_request(ctx: &HttpRequestContext, timeout: Duration) -> NodeHttpRequ
         .uri
         .path_and_query()
         .map_or_else(|| ctx.uri.path().to_owned(), |pq| pq.as_str().to_owned());
-    let headers = ctx
+    let headers: Vec<(String, String)> = ctx
         .headers
         .iter()
         .filter_map(|(name, value)| {
@@ -127,6 +127,7 @@ pub fn node_request(ctx: &HttpRequestContext, timeout: Duration) -> NodeHttpRequ
     NodeHttpRequest {
         method: ctx.method.as_str().to_owned(),
         path,
+        node_identity: NodeHttpRequest::identity_of(&headers),
         headers,
         body: ctx.body.clone(),
         timeout,

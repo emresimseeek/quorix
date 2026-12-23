@@ -82,6 +82,7 @@ pub(crate) mod ism_jobs;
 pub mod ism_live_backend;
 #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
 pub(crate) mod ism_runner;
+pub(crate) mod job_access;
 pub mod job_runner;
 mod join_field;
 pub mod json_out;

@@ -316,6 +316,7 @@ async fn run_http(core: &Arc<ClusterCore>, call: NodeCallContext) -> Result<(), 
         headers: head.headers,
         body: body.into(),
         timeout,
+        node_identity: head.node_identity,
     };
     let answer = local
         .run(&request)

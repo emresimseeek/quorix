@@ -53,6 +53,7 @@ pub(crate) async fn get_from_nodes(
     timeout: Duration,
 ) -> Vec<NodeReply> {
     let headers = forwarded_headers(headers);
+    let node_identity = NodeHttpRequest::identity_of(&headers);
     let mut calls: JoinSet<(usize, Result<Bytes, String>)> = JoinSet::new();
     for (slot, node) in nodes.iter().enumerate() {
         let cluster = Arc::clone(cluster);
@@ -63,6 +64,7 @@ pub(crate) async fn get_from_nodes(
             headers: headers.clone(),
             body: Bytes::new(),
             timeout,
+            node_identity,
         };
         calls.spawn(async move {
             let answer = tokio::time::timeout(timeout, cluster.node_http(&id, request)).await;
