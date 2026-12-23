@@ -221,7 +221,9 @@ let it retry or use several nodes. For an upgrade replace the binary or image be
 ## Backup
 
 Use the snapshot API. A repository of type `fs` is a directory that every node can write to under the same
-path, for example a network volume; name its parent in `path.repo` of every node:
+path, for example a network volume; name its parent in `path.repo` of every node. The user that runs Quorix must
+be allowed to write there: in the image that is uid 65532, so `chown 65532:65532` the directory once. The Helm
+chart has no value for such a directory yet; use the migration tool below there.
 
 ```bash
 curl -XPUT localhost:9200/_snapshot/backup -H 'content-type: application/json' \
@@ -230,6 +232,8 @@ curl -XPUT 'localhost:9200/_snapshot/backup/first?wait_for_completion=true'
 curl -XPOST localhost:9200/_snapshot/backup/first/_restore -H 'content-type: application/json' \
   -d '{"indices":"books","rename_pattern":"(.+)","rename_replacement":"restored-$1"}'
 ```
+
+`_snapshot/backup/_verify` checks the node that answers, not the others, so ask each node once.
 
 Snapshots are incremental: segments that a former snapshot holds are not copied again. Snapshot policies
 (`_plugins/_sm/policies`) take and delete them on a schedule.
