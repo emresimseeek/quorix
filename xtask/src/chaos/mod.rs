@@ -59,7 +59,7 @@ fn parse(args: Vec<String>) -> Result<Options, String> {
         writers: 3,
         readers: 2,
         ids: 80,
-        hang_limit: 45,
+        hang_limit: 100,
     };
     let mut it = args.into_iter();
     while let Some(flag) = it.next() {
@@ -155,6 +155,11 @@ fn drive(
         let l = Arc::clone(&load);
         let seed = o.seed;
         threads.push(std::thread::spawn(move || load::writer(&l, seed, w)));
+    }
+    {
+        let l = Arc::clone(&load);
+        let seed = o.seed;
+        threads.push(std::thread::spawn(move || load::maintenance(&l, seed)));
     }
     for r in 0..o.readers {
         let l = Arc::clone(&load);

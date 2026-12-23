@@ -99,7 +99,11 @@ fn roles(cluster: &Cluster) -> (Option<usize>, Option<usize>) {
     (None, None)
 }
 
-fn choose_targets(cluster: &Cluster, rng: &mut Rng, journal: &mut Journal) -> Vec<usize> {
+fn choose_targets(
+    cluster: &Cluster,
+    rng: &mut Rng,
+    journal: &mut Journal,
+) -> (Vec<usize>, Option<usize>) {
     let n = cluster.len();
     let (leader, primary) = roles(cluster);
     let random = rng.index(n);
@@ -125,7 +129,7 @@ fn choose_targets(cluster: &Cluster, rng: &mut Rng, journal: &mut Journal) -> Ve
         leader.map_or("?", |i| cluster.name(i)),
         primary.map_or("?", |i| cluster.name(i)),
     ));
-    targets
+    (targets, primary)
 }
 
 fn wait_with_watch(cluster: &mut Cluster, span: Duration) {
@@ -201,7 +205,7 @@ pub fn run(
         round += 1;
         cluster.watch();
         journal.note(&format!("round {round}"));
-        let targets = choose_targets(cluster, rng, journal);
+        let (targets, primary) = choose_targets(cluster, rng, journal);
         let mut faults = Vec::new();
         let mixed = rng.chance(25);
         let first = Fault::pick(rng);
@@ -219,7 +223,9 @@ pub fn run(
                 Fault::Freeze => cluster.freeze(*t),
             }
         }
-        let long = rng.chance(10);
+        let frozen_primary = primary.filter(|p| faults.contains(&(*p, Fault::Freeze)));
+        let freezes = faults.iter().any(|(_, f)| *f == Fault::Freeze);
+        let long = rng.chance(if freezes { 35 } else { 10 });
         let dwell = if long {
             rng.range(32, 40)
         } else {
@@ -227,6 +233,27 @@ pub fn run(
         };
         journal.note(&format!("hold the fault for {dwell}s"));
         wait_with_watch(cluster, Duration::from_secs(dwell));
+        if frozen_primary.is_some()
+            && (0..cluster.len()).filter(|i| cluster.life(*i) == RUNNING).count() > cluster.len() / 2
+        {
+            // The frozen primary wakes up only after another copy took over.
+            let end = Instant::now() + Duration::from_secs(60);
+            let mut taken = false;
+            while Instant::now() < end {
+                cluster.watch();
+                if roles(cluster).1.is_some_and(|p| Some(p) != frozen_primary) {
+                    taken = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            journal.note(if taken {
+                "another primary took over"
+            } else {
+                "no other primary within 60s"
+            });
+            wait_with_watch(cluster, Duration::from_millis(rng.range(0, 2500)));
+        }
         for (t, fault) in &faults {
             match fault {
                 Fault::Freeze => {
@@ -244,6 +271,9 @@ pub fn run(
                 wait_with_watch(cluster, Duration::from_millis(rng.range(100, 3000)));
             }
         }
+        if rng.chance(20) {
+            bounce(cluster, rng, journal, &faults, failures);
+        }
         if rng.chance(40) {
             let ok = wait_green(cluster, Duration::from_secs(60));
             journal.note(if ok {
@@ -256,6 +286,33 @@ pub fn run(
             }
         } else {
             wait_with_watch(cluster, Duration::from_secs(rng.range(1, 12)));
+        }
+    }
+}
+
+/// Kills the nodes that were just started once more, while they recover or the cluster
+/// promotes a copy, and starts them again.
+fn bounce(
+    cluster: &mut Cluster,
+    rng: &mut Rng,
+    journal: &mut Journal,
+    faults: &[(usize, Fault)],
+    failures: &mut Vec<String>,
+) {
+    wait_with_watch(cluster, Duration::from_millis(rng.range(200, 6000)));
+    let mut hit = Vec::new();
+    for (t, fault) in faults {
+        if *fault != Fault::Freeze && cluster.life(*t) == RUNNING {
+            journal.note(&format!("bounce: SIGKILL {} during recovery", cluster.name(*t)));
+            cluster.kill(*t);
+            hit.push(*t);
+        }
+    }
+    wait_with_watch(cluster, Duration::from_secs(rng.range(0, 6)));
+    for t in hit {
+        journal.note(&format!("start {}", cluster.name(t)));
+        if let Err(e) = cluster.start(t) {
+            failures.push(e);
         }
     }
 }

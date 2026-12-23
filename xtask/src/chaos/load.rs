@@ -193,6 +193,31 @@ pub fn writer(load: &Load, seed: u64, w: u64) {
     }
 }
 
+/// Flushes, refreshes and merges on random nodes while faults come, so that a kill can land in
+/// the middle of one. Failures are only counted: the nodes may be down.
+pub fn maintenance(load: &Load, seed: u64) {
+    let mut rng = Rng::derive(seed, 900);
+    while !load.stop.load(Ordering::SeqCst) {
+        let view = load.pick(&mut rng);
+        let (path, label) = match rng.below(4) {
+            0 => (format!("/{INDEX}/_flush"), "flush"),
+            1 => (format!("/{INDEX}/_refresh"), "refresh"),
+            2 => (format!("/{INDEX}/_forcemerge?max_num_segments=1"), "forcemerge"),
+            _ => (format!("/{INDEX}/_flush?force=true"), "forced flush"),
+        };
+        match load.send(view, "POST", &path, "") {
+            Ok(r) if r.status >= 400 => {
+                let item = r.json().unwrap_or(Value::Null);
+                load.ledger()
+                    .count_error(format!("{label}: {}", error_label(r.status, &item)));
+            }
+            Err(f) => load.ledger().count_error(format!("{label}: client {f:?}")),
+            Ok(_) => {}
+        }
+        std::thread::sleep(Duration::from_millis(rng.range(300, 2500)));
+    }
+}
+
 fn single_request(p: &Pending, w: u64, rng: &mut Rng) -> (&'static str, String, String) {
     let id = &p.id;
     match p.kind {
