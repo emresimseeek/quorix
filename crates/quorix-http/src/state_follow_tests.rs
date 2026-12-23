@@ -121,6 +121,28 @@ fn a_node_without_a_copy_serves_metadata_and_refuses_documents() {
     assert_eq!(meta.allocation.recovering.len(), 1);
 }
 
+/// Another request (here: another engine) created the index; its copy is not open here yet.
+#[test]
+fn a_write_to_an_index_that_was_just_created_opens_its_copy() {
+    let p = pair();
+    for index in ["one", "two"] {
+        p.a.create_index(index, b"").expect("create");
+    }
+    let new_on_b: Vec<&str> = ["one", "two"]
+        .into_iter()
+        .filter(|index| Arc::ptr_eq(p.by_primary(index).0, &p.b))
+        .collect();
+    assert!(!new_on_b.is_empty(), "primaries are spread");
+    for index in new_on_b {
+        assert!(matches!(
+            p.b.shard(index),
+            Err(QuorixError::NoLocalCopy { .. })
+        ));
+        p.b.index_doc(index, None, br#"{"a":1}"#, &WriteOptions::default())
+            .expect("write");
+    }
+}
+
 #[test]
 fn metadata_changes_from_the_node_without_a_copy_reach_the_copy() {
     let p = pair();

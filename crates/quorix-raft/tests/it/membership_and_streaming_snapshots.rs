@@ -383,6 +383,14 @@ async fn graceful_leader_step_down_hands_off_cleanly() {
         .iter()
         .find(|(store, _, _)| store.node_id() == outcome.new_leader_id)
         .expect("new leader is one of the nodes");
+    // The old leader learns of the election before the new one has reported it itself.
+    new_leader
+        .0
+        .raft()
+        .wait(Some(HANG_LIMIT))
+        .current_leader(outcome.new_leader_id, "the new leader knows its role")
+        .await
+        .expect("the new leader takes over");
     new_leader
         .0
         .apply_delta(make_create_index_delta(1))

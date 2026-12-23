@@ -4247,9 +4247,11 @@ impl SingleNodeEngine {
         best
     }
 
+    /// The copy to write `name` to, created when the index does not exist. Called outside all
+    /// engine locks: another request may have created the index a moment ago.
     fn ensure_index(&self, name: &str) -> QuorixResult<Arc<IndexShard>> {
         if let Some(target) = self.resolve_write_alias_target(name)? {
-            return self.shard(&target);
+            return self.shard_to_write(&target);
         }
         if let Some(shard) = self
             .indices
@@ -4261,7 +4263,7 @@ impl SingleNodeEngine {
             return Ok(shard);
         }
         if self.exists_index(name) {
-            return self.shard(name);
+            return self.shard_to_write(name);
         }
         self.check_auto_create(name)?;
         let resolved = resolve_template(&self.store.current_state(), name);
@@ -4276,7 +4278,7 @@ impl SingleNodeEngine {
             });
         }
         match self.create_index(name, b"") {
-            Ok(_) | Err(QuorixError::ResourceAlreadyExists { .. }) => self.shard(name),
+            Ok(_) | Err(QuorixError::ResourceAlreadyExists { .. }) => self.shard_to_write(name),
             Err(err) => Err(err),
         }
     }

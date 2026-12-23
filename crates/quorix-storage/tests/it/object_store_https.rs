@@ -1,5 +1,6 @@
 //! The S3 client talks HTTPS through rustls and signs its requests (no system OpenSSL).
-
+// Miri cannot run the C code of the TLS library.
+#![cfg(not(miri))]
 // The workspace uses the ring provider everywhere (no aws-lc-rs).
 #![allow(deprecated)]
 
