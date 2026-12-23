@@ -94,21 +94,18 @@ pub fn resolve_targets(
     all_data_streams.sort();
 
     let mut selected: BTreeMap<String, FilterAccum> = BTreeMap::new();
-    let mut had_wildcard = false;
 
     for part in raw.split(',').map(str::trim).filter(|p| !p.is_empty()) {
         if part == "_none" {
             continue;
         }
         if part == "_all" || part == "*" {
-            had_wildcard = true;
             for name in &all_indices {
                 mark_unfiltered(&mut selected, name);
             }
         } else if let Some(exclude) = part.strip_prefix('-') {
             selected.retain(|name, _| !wildcard_match(exclude, name));
         } else if part.contains('*') {
-            had_wildcard = true;
             for name in &all_indices {
                 if wildcard_match(part, name) {
                     mark_unfiltered(&mut selected, name);
@@ -167,7 +164,7 @@ pub fn resolve_targets(
         }
     }
 
-    if selected.is_empty() && had_wildcard && !opts.allow_no_indices {
+    if selected.is_empty() && !opts.allow_no_indices {
         return Err(QuorixError::IndexNotFound {
             index: raw.to_owned(),
             index_uuid: Some("_na_".to_owned()),

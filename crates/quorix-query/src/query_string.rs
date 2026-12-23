@@ -236,6 +236,8 @@ pub struct QueryStringParseOptions {
     pub default_fields: Vec<ResolvedField>,
     /// All FLS-visible field names (used to expand `field*:...` / `f?eld:...` prefixes).
     pub visible_fields: Vec<String>,
+    /// Analyzed text fields: their wildcard and prefix terms are normalized to lowercase.
+    pub normalized_fields: Vec<String>,
     /// Field aliases the expression names that lead to a visible field.
     pub visible_aliases: Vec<String>,
     /// Default boolean operator (`OR` / `AND`).
@@ -285,6 +287,15 @@ pub struct QueryStringParseOptions {
 }
 
 impl QueryStringParseOptions {
+    /// The wildcard or prefix term as the field's analyzer normalizes it.
+    fn normalize_term(&self, field: &str, term: &str) -> String {
+        if self.analyze_wildcard || self.normalized_fields.iter().any(|f| f == field) {
+            term.to_lowercase()
+        } else {
+            term.to_owned()
+        }
+    }
+
     /// Whether a clause may address the field `name`. Without a list of fields every name is
     /// allowed; with one, a hidden or unknown field matches nothing.
     fn may_name(&self, name: &str) -> bool {
@@ -302,6 +313,7 @@ impl Default for QueryStringParseOptions {
         Self {
             default_fields: Vec::new(),
             visible_fields: Vec::new(),
+            normalized_fields: Vec::new(),
             visible_aliases: Vec::new(),
             default_operator: MatchOperator::Or,
             query_type: MultiMatchType::BestFields,
@@ -386,10 +398,13 @@ pub fn parse_query_string(
 ) -> QuorixResult<Query> {
     let default_fields =
         expand_query_string_fields(&q.fields, q.default_field.as_deref(), segments, sec)?;
-    let visible_fields: Vec<String> = list_permitted_fields(segments, sec)
-        .into_iter()
-        .map(|(n, _, _)| n)
+    let permitted = list_permitted_fields(segments, sec);
+    let normalized_fields: Vec<String> = permitted
+        .iter()
+        .filter(|(_, field_type, _)| matches!(field_type.as_str(), "text" | "match_only_text"))
+        .map(|(n, _, _)| n.clone())
         .collect();
+    let visible_fields: Vec<String> = permitted.into_iter().map(|(n, _, _)| n).collect();
     let visible_aliases = named_fields(&lex_query_string(&q.query)?)
         .filter(|name| {
             !visible_fields.iter().any(|field| field == name)
@@ -402,6 +417,7 @@ pub fn parse_query_string(
     let opts = QueryStringParseOptions {
         default_fields,
         visible_fields,
+        normalized_fields,
         visible_aliases,
         default_operator: q.default_operator,
         query_type: q.query_type,
@@ -1305,11 +1321,6 @@ impl<'a> QsParser<'a> {
                         };
                         return self.expensive_term(reason);
                     }
-                    let pat = if self.opts.analyze_wildcard {
-                        value.to_lowercase()
-                    } else {
-                        value.clone()
-                    };
                     return Ok(combine_across_fields(
                         fields,
                         self.opts.query_type,
@@ -1318,7 +1329,7 @@ impl<'a> QsParser<'a> {
                         |f, fb| {
                             Query::Wildcard(WildcardQuery {
                                 field: f.to_owned(),
-                                value: pat.clone(),
+                                value: self.opts.normalize_term(f, value),
                                 case_insensitive: self.opts.analyze_wildcard,
                                 rewrite: self.opts.rewrite,
                                 max_determinized_states: self.opts.max_determinized_states,

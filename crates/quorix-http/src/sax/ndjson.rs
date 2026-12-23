@@ -87,6 +87,12 @@ pub struct BulkActionMeta<'a> {
     pub retry_on_conflict: Option<u32>,
     /// Optional ingest `pipeline` name override (`_bulk` action metadata).
     pub pipeline: Option<Cow<'a, str>>,
+    /// Optional per-item `require_alias` flag.
+    pub require_alias: Option<bool>,
+    /// An `index` action with `op_type` `create`.
+    pub op_type_create: bool,
+    /// Raw JSON of the `_source` filter of an `update` action.
+    pub source: Option<Cow<'a, str>>,
 }
 
 /// Aggregate counters collected while streaming an NDJSON `_bulk` payload.
@@ -425,11 +431,11 @@ fn parse_action_with_parser<'de>(
 
     match next_ws::<false>(parser) {
         Some(b'}') => {
-            return Err(parsing_error(
-                payload,
-                parser.offset().saturating_sub(1),
-                "empty bulk action object",
-            ));
+            return Err(quorix_common::QuorixError::IllegalArgument {
+                reason: format!(
+                    "Malformed action/metadata line [{action_line}], expected FIELD_NAME but found [END_OBJECT]"
+                ),
+            });
         }
         Some(b'"') => {}
         Some(_) => {
@@ -501,6 +507,9 @@ fn parse_action_with_parser<'de>(
     let mut version_type: Option<Cow<'de, str>> = None;
     let mut retry_on_conflict: Option<u32> = None;
     let mut pipeline: Option<Cow<'de, str>> = None;
+    let mut require_alias: Option<bool> = None;
+    let mut op_type_create = false;
+    let mut source: Option<Cow<'de, str>> = None;
 
     match next_ws::<false>(parser) {
         Some(b'}') => {}
@@ -519,6 +528,9 @@ fn parse_action_with_parser<'de>(
                     "version_type" => 7u8,
                     "retry_on_conflict" | "_retry_on_conflict" => 8u8,
                     "pipeline" => 9u8,
+                    "require_alias" => 10u8,
+                    "op_type" => 11u8,
+                    "_source" => 12u8,
                     _ => 0u8,
                 }
             };
@@ -622,6 +634,20 @@ fn parse_action_with_parser<'de>(
                             5 => if_primary_term = raw.parse::<u64>().ok(),
                             6 => version = raw.parse::<u64>().ok(),
                             7 => version_type = Some(Cow::Borrowed(raw)),
+                            10 => require_alias = Some(raw == "true"),
+                            11 => op_type_create = raw == "create",
+                            12 => {
+                                if raw.starts_with('[') {
+                                    return Err(quorix_common::QuorixError::IllegalArgument {
+                                        reason: format!(
+                                            "Malformed action/metadata line [{action_line}], expected a simple value for field [_source] but found [START_ARRAY]"
+                                        ),
+                                    });
+                                }
+                                source = std::str::from_utf8(&payload[before..after])
+                                    .ok()
+                                    .map(|text| Cow::Borrowed(text.trim()));
+                            }
                             _ => retry_on_conflict = raw.parse::<u32>().ok(),
                         }
                     }
@@ -701,6 +727,9 @@ fn parse_action_with_parser<'de>(
             version_type,
             retry_on_conflict,
             pipeline,
+            require_alias,
+            op_type_create,
+            source,
         }),
         Some(b',') => Err(parsing_error(
             payload,

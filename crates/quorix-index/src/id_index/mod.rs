@@ -106,7 +106,7 @@ impl fmt::Display for IdIndexError {
                 f,
                 "doc_id ({doc_id}) exceeds i32::MAX ({MAX_QSEG_DOC_COUNT})"
             ),
-            Self::EmptyDocumentId => f.write_str("document _id must not be empty"),
+            Self::EmptyDocumentId => f.write_str("if _id is specified it must not be empty"),
             Self::DuplicateId { id } => {
                 write!(f, "duplicate document _id '{id}' in ID_PRIMARY_INDEX")
             }

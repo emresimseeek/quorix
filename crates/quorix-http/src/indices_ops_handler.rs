@@ -275,6 +275,26 @@ fn extract_inline_doc_and_fields(body: &[u8]) -> QuorixResult<InlineDocAndFields
     Ok((inline_doc, fields))
 }
 
+/// Fields an item of `docs` of a multi term vectors request may carry.
+const MTV_ITEM_KEYS: &[&str] = &[
+    "_index",
+    "_id",
+    "doc",
+    "fields",
+    "field_statistics",
+    "offsets",
+    "positions",
+    "payloads",
+    "preference",
+    "routing",
+    "term_statistics",
+    "version",
+    "version_type",
+    "filter",
+    "per_field_analyzer",
+    "realtime",
+];
+
 fn parse_mtermvectors_requests(
     default_index: Option<&str>,
     body: &[u8],
@@ -295,6 +315,19 @@ fn parse_mtermvectors_requests(
             let ArenaValue::Object(obj) = item else {
                 continue;
             };
+            for field in obj.iter() {
+                if !MTV_ITEM_KEYS.contains(&field.key) {
+                    return Err(QuorixError::Parsing {
+                        reason: format!(
+                            "failed to parse term vectors request. unknown field [{}]",
+                            field.key
+                        ),
+                        line: None,
+                        col: None,
+                        caused_by: None,
+                    });
+                }
+            }
             let index = obj
                 .get("_index")
                 .and_then(|v| match v {
@@ -890,6 +923,7 @@ async fn op_get_field_mapping(
 ) -> QuorixResult<Resp> {
     let expr = ctx.matched.param("index").map(str::to_owned);
     let fields_raw = required_param(ctx, "fields")?;
+    let include_defaults = param_bool(&ctx.query.extra, "include_defaults", false)?;
     let patterns = split_csv(Some(&fields_raw));
     let eng = Arc::clone(engine);
     let sec = ctx.security_context.clone();
@@ -924,7 +958,17 @@ async fn op_get_field_mapping(
             {
                 let inner = &rendered[start + 13 + val_start + 1..];
                 let inner = inner.strip_suffix("}}").unwrap_or(inner);
-                out.extend_from_slice(inner.as_bytes());
+                match serde_json::from_str::<serde_json::Value>(inner) {
+                    Ok(serde_json::Value::Object(mut object)) if include_defaults => {
+                        crate::field_defaults::with_defaults(&mut object);
+                        out.extend_from_slice(
+                            serde_json::to_string(&object)
+                                .unwrap_or_default()
+                                .as_bytes(),
+                        );
+                    }
+                    _ => out.extend_from_slice(inner.as_bytes()),
+                }
             } else {
                 out.extend_from_slice(b"{\"type\":\"object\"}");
             }
@@ -1202,9 +1246,18 @@ async fn op_mtermvectors(
     let field_statistics = param_bool(&ctx.query.extra, "field_statistics", true)?;
     let term_statistics = param_bool(&ctx.query.extra, "term_statistics", false)?;
     let realtime = param_bool(&ctx.query.extra, "realtime", true)?;
+    let ids_body;
+    let body: &[u8] = match ctx.query.extra.get("ids") {
+        Some(ids) if ctx.effective_body.iter().all(u8::is_ascii_whitespace) => {
+            let list: Vec<&str> = ids.split(',').map(str::trim).collect();
+            ids_body = serde_json::json!({ "ids": list }).to_string();
+            ids_body.as_bytes()
+        }
+        _ => &ctx.effective_body,
+    };
     let reqs = parse_mtermvectors_requests(
         default_index.as_deref(),
-        &ctx.effective_body,
+        body,
         positions,
         offsets,
         field_statistics,
@@ -1222,18 +1275,45 @@ async fn op_mtermvectors(
                 &req.index,
                 &["indices:data/read/mtv[shard]"],
             )?;
-            list.push(eng.term_vectors(req, &sec)?);
+            list.push(match eng.term_vectors(req, &sec) {
+                Ok(done) => Ok(done),
+                // An unknown index fails that document only.
+                Err(err @ QuorixError::IndexNotFound { .. }) => {
+                    Err((req.index.clone(), req.id.clone(), err))
+                }
+                Err(err) => return Err(err),
+            });
         }
         Ok(list)
     })
     .await?;
+    let error_trace = ctx.query.error_trace;
     let mut out = Vec::with_capacity(256);
     out.extend_from_slice(b"{\"docs\":[");
     for (i, res) in results.iter().enumerate() {
         if i > 0 {
             out.push(b',');
         }
-        write_term_vectors_result(&mut out, res);
+        match res {
+            Ok(res) => write_term_vectors_result(&mut out, res),
+            Err((index, id, err)) => {
+                out.extend_from_slice(b"{\"_index\":");
+                write_json_str(&mut out, index);
+                if let Some(id) = id {
+                    out.extend_from_slice(b",\"_id\":");
+                    write_json_str(&mut out, id);
+                }
+                out.extend_from_slice(b",\"error\":");
+                out.extend_from_slice(&crate::doc_reads::item_error_json(
+                    err,
+                    index,
+                    error_trace,
+                    false,
+                    true,
+                ));
+                out.push(b'}');
+            }
+        }
     }
     out.extend_from_slice(b"]}");
     Ok(ok_json(StatusCode::OK, out))

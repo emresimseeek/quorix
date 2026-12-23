@@ -540,6 +540,7 @@ pub(crate) fn apply_mapping_groups(
                 dynamic_date_formats: existing_meta.mapping.dynamic_date_formats.clone(),
                 numeric_detection: existing_meta.mapping.numeric_detection,
                 dynamic_templates: existing_meta.mapping.dynamic_templates.clone(),
+                source_enabled: existing_meta.mapping.source_enabled,
                 fields: accepted_fields,
             },
             shards: Arc::clone(&existing_meta.shards),

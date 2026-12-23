@@ -1,5 +1,8 @@
 //! `DwptPool`, per-thread buffer checkout/checkin, 80% auto-flush controller, and NRT `refresh()`.
 
+/// Longest `_id` OpenSearch accepts, in UTF-8 bytes.
+const MAX_DOC_ID_BYTES: usize = 512;
+
 use std::cell::Cell;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -886,7 +889,16 @@ impl DwptPool {
         }
         if doc.id.with_str(str::is_empty) {
             return Err(QuorixError::IllegalArgument {
-                reason: "document _id must not be empty".to_owned(),
+                reason: "if _id is specified it must not be empty".to_owned(),
+            });
+        }
+        let id_len = doc.id.with_str(str::len);
+        if id_len > MAX_DOC_ID_BYTES {
+            let id = doc.id.to_id_string();
+            return Err(QuorixError::ActionRequestValidation {
+                reason: format!(
+                    "Validation Failed: 1: id [{id}] is too long, must be no longer than {MAX_DOC_ID_BYTES} bytes but was: {id_len};"
+                ),
             });
         }
 

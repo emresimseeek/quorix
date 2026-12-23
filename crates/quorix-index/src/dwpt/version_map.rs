@@ -1811,11 +1811,6 @@ impl LiveVersionMap {
                     }
                 },
                 VersionType::External => {
-                    if version == 0 {
-                        return Err(QuorixError::IllegalArgument {
-                            reason: "external version must be >= 1".to_owned(),
-                        });
-                    }
                     if let Some(entry) = existing
                         && version <= entry.version
                     {
@@ -1827,11 +1822,6 @@ impl LiveVersionMap {
                     version
                 }
                 VersionType::ExternalGte => {
-                    if version == 0 {
-                        return Err(QuorixError::IllegalArgument {
-                            reason: "external_gte version must be >= 1".to_owned(),
-                        });
-                    }
                     if let Some(entry) = existing
                         && version < entry.version
                     {
@@ -1913,11 +1903,6 @@ impl LiveVersionMap {
                     }
                 },
                 VersionType::External => {
-                    if version == 0 {
-                        return Err(QuorixError::IllegalArgument {
-                            reason: "external version must be >= 1".to_owned(),
-                        });
-                    }
                     if let Some(entry) = existing
                         && version <= entry.version
                     {
@@ -1929,11 +1914,6 @@ impl LiveVersionMap {
                     version
                 }
                 VersionType::ExternalGte => {
-                    if version == 0 {
-                        return Err(QuorixError::IllegalArgument {
-                            reason: "external_gte version must be >= 1".to_owned(),
-                        });
-                    }
                     if let Some(entry) = existing
                         && version < entry.version
                     {

@@ -20,8 +20,8 @@ use std::rc::Rc;
 
 use quorix_common::metadata::DynamicTemplate;
 use quorix_common::{
-    ApplyOutcome, ClusterStateDelta, CoarseMap, DocMappingGroup, DynamicMappingMode, FieldId,
-    FieldMapping, FieldType, IndexMapping, IndexSettings, IndexUuid, MetadataStore,
+    ApplyOutcome, CausedBy, ClusterStateDelta, CoarseMap, DocMappingGroup, DynamicMappingMode,
+    FieldId, FieldMapping, FieldType, IndexMapping, IndexSettings, IndexUuid, MetadataStore,
     PutMappingDelta, QuorixError, QuorixResult,
 };
 use regex::Regex;
@@ -719,6 +719,16 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
             if raw_key.contains('.') {
                 let segments: Vec<&str> = raw_key.split('.').collect();
                 if segments.iter().any(|s| s.is_empty()) {
+                    if raw_key.bytes().all(|b| b == b'.') {
+                        return Err(QuorixError::MapperParsing {
+                            reason: "failed to parse".to_owned(),
+                            index: Some(self.index_name.to_owned()),
+                            caused_by: Some(Box::new(CausedBy::new(
+                                "illegal_argument_exception",
+                                "field name cannot contain only the character [.]",
+                            ))),
+                        });
+                    }
                     return Err(mapper_err(
                         self.index_name,
                         format!("invalid dotted field name [{raw_key}] within [{parent_ctx}]"),
@@ -784,10 +794,17 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                 if is_null_or_empty_array(value_node_idx, self.scratch) {
                     return Ok(());
                 }
-                match cur_dynamic {
-                    DynamicMappingMode::False => return Ok(()),
-                    DynamicMappingMode::Strict => {
-                        return Err(strict_err(self.index_name, seg, ctx_of(&cur_path)));
+                let mode = cur_dynamic;
+                let allowed = mode.allows_templates()
+                    && self
+                        .match_dynamic_template(seg, &next_path, "object", FieldType::Object)
+                        .is_some();
+                match mode.resolved(allowed) {
+                    DynamicMappingMode::False | DynamicMappingMode::FalseAllowTemplates => {
+                        return Ok(());
+                    }
+                    DynamicMappingMode::Strict | DynamicMappingMode::StrictAllowTemplates => {
+                        return Err(strict_err(self.index_name, mode, seg, ctx_of(&cur_path)));
                     }
                     DynamicMappingMode::True => {
                         self.stage_object_path(&next_path)?;
@@ -1008,10 +1025,27 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                             }
                         }
                     } else {
-                        match parent_dynamic {
-                            DynamicMappingMode::False => continue,
-                            DynamicMappingMode::Strict => {
-                                return Err(strict_err(self.index_name, leaf_key, parent_ctx));
+                        let allowed = parent_dynamic.allows_templates()
+                            && self
+                                .match_dynamic_template(
+                                    leaf_key,
+                                    full_path,
+                                    "object",
+                                    FieldType::Object,
+                                )
+                                .is_some();
+                        match parent_dynamic.resolved(allowed) {
+                            DynamicMappingMode::False | DynamicMappingMode::FalseAllowTemplates => {
+                                continue;
+                            }
+                            DynamicMappingMode::Strict
+                            | DynamicMappingMode::StrictAllowTemplates => {
+                                return Err(strict_err(
+                                    self.index_name,
+                                    parent_dynamic,
+                                    leaf_key,
+                                    parent_ctx,
+                                ));
                             }
                             DynamicMappingMode::True => {
                                 if let Some(tpl_obj) = self.match_dynamic_template(
@@ -1063,10 +1097,20 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                         }
                         self.emit_for_field(full_path, existing, scalar)?;
                     } else {
-                        match parent_dynamic {
-                            DynamicMappingMode::False => continue,
-                            DynamicMappingMode::Strict => {
-                                return Err(strict_err(self.index_name, leaf_key, parent_ctx));
+                        let allowed = parent_dynamic.allows_templates()
+                            && self.scalar_matches_template(leaf_key, full_path, scalar);
+                        match parent_dynamic.resolved(allowed) {
+                            DynamicMappingMode::False | DynamicMappingMode::FalseAllowTemplates => {
+                                continue;
+                            }
+                            DynamicMappingMode::Strict
+                            | DynamicMappingMode::StrictAllowTemplates => {
+                                return Err(strict_err(
+                                    self.index_name,
+                                    parent_dynamic,
+                                    leaf_key,
+                                    parent_ctx,
+                                ));
                             }
                             DynamicMappingMode::True => {
                                 let inferred =
@@ -1085,13 +1129,23 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
         Ok(())
     }
 
-    fn infer_dynamic_field(
+    /// Whether a dynamic template matches the scalar `node` of an unmapped field.
+    fn scalar_matches_template(&self, leaf_key: &str, full_path: &str, node: SaxNode) -> bool {
+        self.scalar_dynamic_type(full_path, node)
+            .ok()
+            .and_then(|(name, default)| {
+                self.match_dynamic_template(leaf_key, full_path, name, default)
+            })
+            .is_some()
+    }
+
+    /// The dynamic type name of a scalar and the field type it maps to without a template.
+    fn scalar_dynamic_type(
         &self,
-        leaf_key: &str,
         full_path: &str,
         node: SaxNode,
-    ) -> QuorixResult<FieldMapping> {
-        let (dynamic_type_name, default_type) = match node {
+    ) -> QuorixResult<(&'static str, FieldType)> {
+        Ok(match node {
             SaxNode::Bool(_) => ("boolean", FieldType::Boolean),
             SaxNode::Number(span) => {
                 let raw_num = &self.raw_str[span.start as usize..(span.start + span.len) as usize];
@@ -1146,7 +1200,16 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
             SaxNode::Null | SaxNode::Array { .. } | SaxNode::Object { .. } => {
                 unreachable!("only scalar nodes reach infer_dynamic_field")
             }
-        };
+        })
+    }
+
+    fn infer_dynamic_field(
+        &self,
+        leaf_key: &str,
+        full_path: &str,
+        node: SaxNode,
+    ) -> QuorixResult<FieldMapping> {
+        let (dynamic_type_name, default_type) = self.scalar_dynamic_type(full_path, node)?;
 
         if let Some(templated) =
             self.match_dynamic_template(leaf_key, full_path, dynamic_type_name, default_type)
@@ -3212,6 +3275,7 @@ fn dynamic_template_matches(
     if let Some(mmt) = tpl.match_mapping_type.as_deref()
         && mmt != "*"
         && mmt != dynamic_type
+        && !(mmt == "double" && dynamic_type == "float")
     {
         return false;
     }
@@ -4011,10 +4075,16 @@ fn sax_token_name(node: SaxNode) -> &'static str {
     }
 }
 
-fn strict_err(index_name: &str, leaf_key: &str, parent_ctx: &str) -> QuorixError {
+fn strict_err(
+    index_name: &str,
+    mode: DynamicMappingMode,
+    leaf_key: &str,
+    parent_ctx: &str,
+) -> QuorixError {
+    let mode = mode.as_str();
     QuorixError::StrictDynamicMapping {
         reason: format!(
-            "mapping set to strict, dynamic introduction of [{leaf_key}] within [{parent_ctx}] is not allowed"
+            "mapping set to {mode}, dynamic introduction of [{leaf_key}] within [{parent_ctx}] is not allowed"
         ),
         index: Some(index_name.to_owned()),
     }

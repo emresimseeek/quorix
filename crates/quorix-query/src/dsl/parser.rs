@@ -645,6 +645,12 @@ impl<'de> QueryParser<'de> {
                         boost,
                     }));
                 }
+                if field == "_id" {
+                    return Ok(Query::Ids(IdsQuery {
+                        values: vec![val.as_term_string().into_owned()],
+                        boost,
+                    }));
+                }
                 Ok(Query::Term(TermQuery {
                     doc_freq: None,
                     field,
@@ -653,6 +659,12 @@ impl<'de> QueryParser<'de> {
                 }))
             } else {
                 let val = this.parse_term_value()?;
+                if field == "_id" {
+                    return Ok(Query::Ids(IdsQuery {
+                        values: vec![val.as_term_string().into_owned()],
+                        boost: 1.0,
+                    }));
+                }
                 Ok(Query::Term(TermQuery {
                     doc_freq: None,
                     field,
@@ -707,6 +719,15 @@ impl<'de> QueryParser<'de> {
 
         let field =
             field.ok_or_else(|| self.error_at_prev("[terms] query requires a field array"))?;
+        if field == "_id" {
+            return Ok(Query::Ids(IdsQuery {
+                values: values
+                    .iter()
+                    .map(|v| v.as_term_string().into_owned())
+                    .collect(),
+                boost,
+            }));
+        }
         Ok(Query::Terms(TermsQuery {
             field,
             values,

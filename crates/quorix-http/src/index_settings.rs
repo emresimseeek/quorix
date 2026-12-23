@@ -358,6 +358,8 @@ const STORED: &[&str] = &[
     "index.highlight.max_analyzed_offset",
     "index.analyze.max_token_count",
     "index.mapping.field_name_length.limit",
+    "index.append_only.enabled",
+    "index.bulk.adaptive_shard_selection.enabled",
     "index.mapping.nested_fields.limit",
     "index.mapping.nested_objects.limit",
     "index.query.max_nested_depth",
@@ -453,7 +455,7 @@ pub(crate) fn is_list(key: &str) -> bool {
 }
 
 /// Similarity of two keys as Lucene's spell checker computes it: `1 - edits / longer length`.
-fn similarity(a: &str, b: &str) -> f32 {
+pub(crate) fn similarity(a: &str, b: &str) -> f32 {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
     if a.is_empty() || b.is_empty() {
@@ -807,6 +809,16 @@ pub(crate) fn validate_new_index(
     mapping: &IndexMapping,
     settings: &quorix_common::IndexSettings,
 ) -> QuorixResult<()> {
+    if setting(&settings.extra, "bulk.adaptive_shard_selection.enabled")
+        .is_some_and(|value| value.trim() == "true")
+        && !crate::doc_checks::is_append_only(settings)
+    {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!(
+                "index [{name}] is not append-only index, bulk adaptive shard selection is enabled, which is not supported. Please disable bulk adaptive shard selection or set index to append-only index."
+            ),
+        });
+    }
     let partition = limit(&settings.extra, "routing_partition_size", 1);
     if partition != 1 && partition >= settings.routing_num_shards as usize {
         return Err(QuorixError::IllegalArgument {
