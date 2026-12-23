@@ -1701,6 +1701,15 @@ impl TypeChecker {
                 "decayNumericLinear" | "decayNumericExp" | "decayNumericGauss" => Some(5usize),
                 "sigmoid" => Some(3usize),
                 "saturation" => Some(2usize),
+                "decayGeoLinear" | "decayGeoExp" | "decayGeoGauss" | "decayDateLinear"
+                | "decayDateExp" | "decayDateGauss"
+                    if self.context == ScriptContext::Score =>
+                {
+                    Some(5usize)
+                }
+                "randomScore" if self.context == ScriptContext::Score => {
+                    Some(arguments.len().clamp(1, 2))
+                }
                 _ => None,
             } {
                 if arguments.len() != expected_arity {
@@ -1716,7 +1725,11 @@ impl TypeChecker {
                 let mut typed_args = Vec::with_capacity(arguments.len());
                 for argument in arguments {
                     let checked = self.check_expr(argument)?;
-                    if !matches!(checked.meta.ty, PainlessType::Def)
+                    let object_helper = name.starts_with("decayGeo")
+                        || name.starts_with("decayDate")
+                        || name == "randomScore";
+                    if !object_helper
+                        && !matches!(checked.meta.ty, PainlessType::Def)
                         && !checked.meta.ty.is_numeric()
                     {
                         return Err(self.error(
@@ -2116,8 +2129,29 @@ impl TypeChecker {
             };
             return self.check_index(object, &key, null_safe, span);
         }
-        let field = resolve_field(&object_checked.meta.ty, property)
-            .map_err(|err| self.map_allowlist_error(span, property, err))?;
+        let field = match resolve_field(&object_checked.meta.ty, property) {
+            Ok(field) => field,
+            Err(err) => {
+                // `x.name` reads `x.getName()` or `x.isName()` when the class has no such field.
+                if let Some(first) = property.chars().next() {
+                    let rest = &property[first.len_utf8()..];
+                    let cap = format!("{}{rest}", first.to_uppercase());
+                    for prefix in ["get", "is"] {
+                        let getter = format!("{prefix}{cap}");
+                        if resolve_method(&object_checked.meta.ty, &getter, 0, &[]).is_ok() {
+                            let callee = Expr::Member {
+                                object: Box::new(object.clone()),
+                                property: getter,
+                                null_safe,
+                                span,
+                            };
+                            return self.check_call(&callee, &[], null_safe, span);
+                        }
+                    }
+                }
+                return Err(self.map_allowlist_error(span, property, err));
+            }
+        };
         Ok(ExprResult::new(
             TypedExprKind::Member {
                 object: Box::new(object_checked.expr),

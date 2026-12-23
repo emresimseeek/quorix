@@ -16,6 +16,7 @@ pub mod parser;
 pub mod promotion;
 pub mod regex_engine;
 pub mod runtime_error;
+pub mod score_helpers;
 pub mod script_cache;
 pub mod stdlib_collections;
 pub mod stdlib_math;

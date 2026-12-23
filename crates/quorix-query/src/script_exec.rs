@@ -503,6 +503,7 @@ pub struct SegmentDocValuesBridge<'a> {
     live_docs: EffectiveLiveDocs<'a>,
     fields: Vec<BridgeFieldEntry<'a>>,
     current_doc_live: bool,
+    current_doc_id: u32,
 }
 
 impl<'a> SegmentDocValuesBridge<'a> {
@@ -548,6 +549,7 @@ impl<'a> SegmentDocValuesBridge<'a> {
             live_docs,
             fields,
             current_doc_live: false,
+            current_doc_id: 0,
         }
     }
 
@@ -575,6 +577,7 @@ impl<'a> SegmentDocValuesBridge<'a> {
     /// Returns `false` if `doc_id` is deleted or excluded by DLS (in which case all cached
     /// fields are cleared so scripts observe empty values).
     pub fn load_doc(&mut self, doc_id: u32) -> bool {
+        self.current_doc_id = doc_id;
         if !self.live_docs.is_live(doc_id) {
             self.current_doc_live = false;
             for f in &mut self.fields {
@@ -684,6 +687,7 @@ impl<'a> SegmentDocValuesBridge<'a> {
             fields: &self.fields,
             kw_slices: &kw_slices,
             is_live: self.current_doc_live,
+            doc_id: self.current_doc_id,
         };
         f(&view)
     }
@@ -694,11 +698,16 @@ struct DocValuesView<'b, 'a> {
     fields: &'b [BridgeFieldEntry<'a>],
     kw_slices: &'b [Vec<&'b str>],
     is_live: bool,
+    doc_id: u32,
 }
 
 impl DocValuesProvider for DocValuesView<'_, '_> {
     fn index_name(&self) -> &str {
         self.index_name
+    }
+
+    fn current_doc_id(&self) -> i64 {
+        i64::from(self.doc_id)
     }
 
     fn field_kind(&self, field: &str) -> Option<DocValuesFieldKind> {
@@ -795,13 +804,42 @@ struct VectorHelperCall {
     doc_field_name: String,
 }
 
-/// Extracts `doc['field']` and `doc["field"]` field names referenced by a Painless source.
+/// Extracts `doc['field']`, `doc["field"]` and `doc.field` field names referenced by a Painless source.
 #[must_use]
 pub fn extract_doc_field_refs(source: &str) -> Vec<String> {
     let mut fields = Vec::new();
     let bytes = source.as_bytes();
     let mut i = 0;
     while i + 4 < bytes.len() {
+        // `doc.name` is shorthand for `doc['name']`.
+        if &bytes[i..i + 4] == b"doc."
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_')
+        {
+            let start = i + 4;
+            let mut j = start;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            if j > start
+                && let Ok(name) = std::str::from_utf8(&bytes[start..j])
+                && !name.starts_with(|c: char| c.is_ascii_digit())
+                && !fields.iter().any(|f| f == name)
+            {
+                fields.push(name.to_owned());
+            }
+            i = j.max(i + 1);
+            continue;
+        }
+        if source[i..].starts_with("randomScore(")
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_')
+            && let Some(close) = source[i..].find(')')
+            && let Some((_, second)) = source[i + 12..i + close].split_once(',')
+        {
+            let name = second.trim().trim_matches(|c| c == '\'' || c == '"');
+            if !name.is_empty() && !fields.iter().any(|f| f == name) {
+                fields.push(name.to_owned());
+            }
+        }
         if &bytes[i..i + 4] == b"doc["
             && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_')
         {
