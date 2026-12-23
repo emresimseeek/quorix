@@ -261,3 +261,38 @@ async fn a_nested_query_on_an_unmapped_path_is_refused_unless_told_to_ignore_it(
     assert_eq!(value["hits"]["total"]["value"], 0);
     node.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn documents_add_fields_below_a_mapped_nested_field() {
+    let node = node().await;
+    let mapping = r#"{"mappings":{"properties":{
+"bare":{"type":"nested"},
+"n":{"type":"nested","properties":{"a":{"type":"integer"},"r":{"type":"nested"}}}}}}"#;
+    let (status, _) = node.call("PUT", "/nd", mapping).await;
+    assert_eq!(status, StatusCode::OK);
+    let doc = r#"{"bare":[{"x":1},{"x":2}],"n":[{"a":1,"b":2,"r":[{"y":3},{"y":4}]}]}"#;
+    let (status, value) = node.call("PUT", "/nd/_doc/1?refresh=true", doc).await;
+    assert!(status.is_success(), "{value}");
+    let (_, value) = node.call("GET", "/nd/_mapping", "").await;
+    assert_eq!(
+        value["nd"]["mappings"]["properties"],
+        serde_json::json!({
+            "bare": {"type": "nested", "properties": {"x": {"type": "long"}}},
+            "n": {"type": "nested", "properties": {
+                "a": {"type": "integer"},
+                "b": {"type": "long"},
+                "r": {"type": "nested", "properties": {"y": {"type": "long"}}}
+            }}
+        })
+    );
+    for (path, field, term) in [("bare", "x", 2), ("n", "b", 2), ("n.r", "y", 4)] {
+        let body = format!(
+            r#"{{"query":{{"nested":{{"path":"{path}","query":{{"term":{{"{path}.{field}":{term}}}}},"inner_hits":{{}}}}}}}}"#
+        );
+        let (_, value) = node.call("POST", "/nd/_search", &body).await;
+        assert_eq!(value["hits"]["total"]["value"], 1, "{path}: {value}");
+        let inner = &value["hits"]["hits"][0]["inner_hits"][path]["hits"]["total"]["value"];
+        assert_eq!(*inner, 1, "{path}");
+    }
+    node.shutdown().await;
+}

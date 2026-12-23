@@ -2947,7 +2947,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
     fn stage_object_path(&mut self, dotted_path: &str) -> QuorixResult<()> {
         let segments: Vec<&str> = dotted_path.split('.').collect();
         let first = segments[0];
-        let mut root = self.take_or_shell_root(first, FieldType::Object)?;
+        let mut root = self.take_or_shell_root(first)?;
         {
             let mut cur = &mut root;
             let mut existing_cur = self.mapping.fields.get(first);
@@ -3017,7 +3017,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
 
         let first = segments[0];
         let mut new_objects = 0usize;
-        let mut root = self.take_or_shell_root(first, FieldType::Object)?;
+        let mut root = self.take_or_shell_root(first)?;
         if !self.mapping.fields.contains_key(first) {
             new_objects = new_objects.saturating_add(1);
         }
@@ -3059,27 +3059,27 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
         Ok(())
     }
 
-    fn take_or_shell_root(
-        &mut self,
-        root_name: &str,
-        expected_type: FieldType,
-    ) -> QuorixResult<FieldMapping> {
+    /// The staged object at `root_name`, or a shell of the mapped one: an object or a nested field.
+    fn take_or_shell_root(&mut self, root_name: &str) -> QuorixResult<FieldMapping> {
         if let Some(staged_root) = self.staged.remove(root_name) {
             return Ok(staged_root);
         }
         if let Some(existing_root) = self.mapping.fields.get(root_name) {
-            if existing_root.field_type != expected_type {
+            if !matches!(
+                existing_root.field_type,
+                FieldType::Object | FieldType::Nested
+            ) {
                 return Err(mapper_err(
                     self.index_name,
                     format!(
-                        "mapper [{root_name}] cannot be changed from type [{}] to [{expected_type}]",
+                        "mapper [{root_name}] cannot be changed from type [{}] to [object]",
                         existing_root.field_type
                     ),
                 ));
             }
             return Ok(field_shell_from_existing(existing_root));
         }
-        Ok(FieldMapping::new(root_name, expected_type))
+        Ok(FieldMapping::new(root_name, FieldType::Object))
     }
 }
 
