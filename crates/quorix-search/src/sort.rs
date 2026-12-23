@@ -8,6 +8,7 @@ use quorix_common::{QuorixError, QuorixResult, SecurityContext};
 use quorix_index::{ColumnKind, ScopedDocValues, SegmentReader};
 use quorix_query::{MICRO_BATCH_DOCS, SelectionMask, geo_distance_meters};
 
+use crate::numeric_type::NumericCast;
 use crate::request::{
     DocValueFieldSpec, ScriptSortType, SortField, SortMissing, SortMode, SortOrder, SortSpec,
 };
@@ -358,7 +359,7 @@ pub fn is_after_cursor(
 
 /// Reduces the values of one document to the sort key of `mode`, rounding like OpenSearch does
 /// for integer columns.
-fn reduce_i64(vals: &[i64], mode: SortMode) -> Option<i64> {
+pub(crate) fn reduce_i64(vals: &[i64], mode: SortMode) -> Option<i64> {
     if vals.is_empty() {
         return None;
     }
@@ -438,7 +439,8 @@ fn sum_ascending(vals: &[f64]) -> f64 {
     sorted.iter().sum()
 }
 
-fn reduce_f64_distances(vals: &[f64], mode: SortMode) -> Option<f64> {
+/// [`reduce_i64`] for floating point columns and distances, which are not rounded.
+pub(crate) fn reduce_f64(vals: &[f64], mode: SortMode) -> Option<f64> {
     if vals.is_empty() {
         return None;
     }
@@ -458,6 +460,22 @@ fn reduce_f64_distances(vals: &[f64], mode: SortMode) -> Option<f64> {
                 Some((sorted[mid - 1] + sorted[mid]) * 0.5)
             }
         }
+    }
+}
+
+/// Sort key of the whole numbers of one document, read as the `numeric_type` of the clause.
+fn sort_key_i64(vals: &[i64], mode: SortMode, cast: Option<NumericCast>) -> Option<SortValue> {
+    match cast {
+        Some(cast) => cast.reduce(vals, SortValue::I64, mode),
+        None => reduce_i64(vals, mode).map(SortValue::I64),
+    }
+}
+
+/// [`sort_key_i64`] for floating point columns.
+fn sort_key_f64(vals: &[f64], mode: SortMode, cast: Option<NumericCast>) -> Option<SortValue> {
+    match cast {
+        Some(cast) => cast.reduce(vals, SortValue::F64, mode),
+        None => reduce_f64(vals, mode).map(SortValue::F64),
     }
 }
 
@@ -615,6 +633,7 @@ fn extract_window_sort_keys_inner(
                     continue;
                 };
                 let mut is_ip = false;
+                let mut cast = None;
                 if let Some(fi) = segment.field_info(fid, sec) {
                     if !fi.doc_values {
                         return Err(QuorixError::IllegalArgument {
@@ -625,6 +644,7 @@ fn extract_window_sort_keys_inner(
                         });
                     }
                     is_ip = fi.field_type == "ip";
+                    cast = NumericCast::of(spec, &fi.field_type);
                 }
                 let Some(dv) = segment.doc_values(fid, sec) else {
                     constant(col_buf);
@@ -639,6 +659,7 @@ fn extract_window_sort_keys_inner(
                         active_mask,
                         spec.mode,
                         is_ip,
+                        cast,
                         sec,
                         analyzers,
                         col_buf,
@@ -650,6 +671,7 @@ fn extract_window_sort_keys_inner(
                         active_mask,
                         spec.mode,
                         is_ip,
+                        cast,
                         col_buf,
                     )?;
                 }
@@ -749,7 +771,7 @@ fn extract_window_sort_keys_inner(
                                 ));
                             }
                         }
-                        if let Some(meters) = reduce_f64_distances(&dist_scratch, spec.mode) {
+                        if let Some(meters) = reduce_f64(&dist_scratch, spec.mode) {
                             col_buf[rel] = SortValue::F64(geo_spec.unit.from_meters(meters));
                         }
                     },
@@ -771,64 +793,11 @@ fn shortest_f32_as_f64(v: f64) -> f64 {
     f.to_string().parse::<f64>().unwrap_or(v)
 }
 
-/// Applies `numeric_type` of a sort clause to a present value; false when the value is left as
-/// it is. Floating point values become whole numbers, whole numbers become doubles, and dates
-/// change their resolution.
-fn convert_numeric_type(
-    field_type: &str,
-    kind: &str,
-    spec: &SortSpec,
-    key: &mut SortValue,
-) -> bool {
-    const NANOS_PER_MILLI: i64 = 1_000_000;
-    let floating = matches!(
-        field_type,
-        "scaled_float" | "float" | "half_float" | "double"
-    );
-    let decoded = match (&*key, spec.scaled_float_factor) {
-        (SortValue::I64(scaled), Some(factor)) if field_type == "scaled_float" => {
-            Some(quorix_index::decode_scaled_float(*scaled, factor))
-        }
-        (SortValue::F64(value), _) if floating => Some(*value),
-        _ => None,
-    };
-    let converted = match (kind, field_type) {
-        ("long" | "date" | "date_nanos", _) if floating => {
-            decoded.map(|value| SortValue::I64(value as i64))
-        }
-        ("double", "date_nanos") => match key {
-            SortValue::I64(v) => Some(SortValue::F64((*v / NANOS_PER_MILLI) as f64)),
-            _ => None,
-        },
-        ("double", "long" | "integer" | "short" | "byte" | "date") => match key {
-            SortValue::I64(v) => Some(SortValue::F64(*v as f64)),
-            _ => None,
-        },
-        ("date_nanos", "date") => match key {
-            SortValue::I64(v) => Some(SortValue::I64(v.saturating_mul(NANOS_PER_MILLI))),
-            _ => None,
-        },
-        ("date", "date_nanos") => match key {
-            SortValue::I64(v) => Some(SortValue::I64(v.div_euclid(NANOS_PER_MILLI))),
-            _ => None,
-        },
-        _ => None,
-    };
-    match converted {
-        Some(value) => {
-            *key = value;
-            true
-        }
-        None => false,
-    }
-}
-
 /// Renders a present sort value of a mapped numeric field the way OpenSearch does: 32-bit
-/// precision for `float` / `half_float`, and the decoded double for `scaled_float`.
+/// precision for `float` / `half_float`, and the decoded double for `scaled_float`. A value that
+/// was read as another `numeric_type` is shown as it was compared.
 fn render_present_sort_value(field_type: &str, spec: &SortSpec, key: &mut SortValue) {
-    if let Some(kind) = spec.numeric_type.as_deref()
-        && convert_numeric_type(field_type, kind, spec, key)
-    {
+    if NumericCast::of(spec, field_type).is_some() {
         return;
     }
     match (field_type, &*key) {
@@ -905,7 +874,9 @@ pub fn apply_missing_sort_sentinels(
             continue;
         }
         let use_max = (spec.order == SortOrder::Asc) ^ matches!(spec.missing, SortMissing::First);
-        match field_type.as_str() {
+        let shown_type = NumericCast::of(spec, &field_type)
+            .map_or(field_type.as_str(), |cast| cast.target_type());
+        match shown_type {
             "float" | "double" | "half_float" | "scaled_float" => {
                 *key =
                     SortValue::Keyword(if use_max { "Infinity" } else { "-Infinity" }.to_owned());
@@ -925,6 +896,40 @@ pub fn apply_missing_sort_sentinels(
     }
 }
 
+/// Type of the field `name` in the first segment that has it.
+fn mapped_field_type(
+    segments: &[std::sync::Arc<dyn SegmentReader>],
+    name: &str,
+    sec: &SecurityContext,
+) -> Option<String> {
+    segments.iter().find_map(|seg| {
+        let fid = seg.field_id_by_name(name, sec)?;
+        seg.field_info(fid, sec).map(|fi| fi.field_type.clone())
+    })
+}
+
+/// Reads the `missing` value of every clause as its `numeric_type`, so that documents without the
+/// field compare with the values of the others.
+pub(crate) fn cast_custom_missing(
+    segments: &[std::sync::Arc<dyn SegmentReader>],
+    sort_specs: &mut [SortSpec],
+    sec: &SecurityContext,
+) {
+    for spec in sort_specs {
+        let (SortField::Field(name), SortMissing::Custom(value), Some(_)) =
+            (&spec.field, &spec.missing, &spec.numeric_type)
+        else {
+            continue;
+        };
+        let cast = mapped_field_type(segments, name, sec)
+            .and_then(|field_type| NumericCast::of(spec, &field_type))
+            .and_then(|cast| cast.cast_missing(value));
+        if let Some(value) = cast {
+            spec.missing = SortMissing::Custom(value);
+        }
+    }
+}
+
 /// Converts OpenSearch missing-sort sentinel values in a `search_after` cursor back to
 /// [`SortValue::Missing`] so cursor comparisons against missing documents terminate properly.
 pub fn normalize_search_after_missing_sentinels(
@@ -940,18 +945,20 @@ pub fn normalize_search_after_missing_sentinels(
         let SortField::Field(name) = &spec.field else {
             continue;
         };
-        let Some(field_type) = segments.iter().find_map(|seg| {
-            let fid = seg.field_id_by_name(name, sec)?;
-            seg.field_info(fid, sec).map(|fi| fi.field_type.clone())
-        }) else {
+        let Some(field_type) = mapped_field_type(segments, name, sec) else {
             continue;
         };
-        normalize_cursor_precision(field_type.as_str(), spec, key);
+        let cast = NumericCast::of(spec, &field_type);
+        match cast {
+            Some(cast) => cast.read_cursor(key),
+            None => normalize_cursor_precision(field_type.as_str(), spec, key),
+        }
         if matches!(spec.missing, SortMissing::Custom(_)) {
             continue;
         }
         let use_max = (spec.order == SortOrder::Asc) ^ matches!(spec.missing, SortMissing::First);
-        let is_sentinel = match field_type.as_str() {
+        let shown_type = cast.map_or(field_type.as_str(), |cast| cast.target_type());
+        let is_sentinel = match shown_type {
             "float" | "double" | "half_float" | "scaled_float" => matches!(
                 key,
                 SortValue::Keyword(s) if s == if use_max { "Infinity" } else { "-Infinity" }
@@ -985,6 +992,7 @@ fn extract_nested_dv_column_window(
     active_mask: &SelectionMask,
     mode: SortMode,
     is_ip: bool,
+    cast: Option<NumericCast>,
     sec: &SecurityContext,
     analyzers: &quorix_query::AnalyzerRegistry,
     col_buf: &mut [SortValue; MICRO_BATCH_DOCS],
@@ -1047,7 +1055,7 @@ fn extract_nested_dv_column_window(
         if child_docs.is_empty() {
             return;
         }
-        match aggregate_nested_children_dv(dv, &child_docs, mode, is_ip) {
+        match aggregate_nested_children_dv(dv, &child_docs, mode, is_ip, cast) {
             Ok(Some(v)) => col_buf[rel as usize] = v,
             Ok(None) => {}
             Err(e) => err = Some(e),
@@ -1064,6 +1072,7 @@ fn aggregate_nested_children_dv(
     child_docs: &[u32],
     mode: SortMode,
     is_ip: bool,
+    cast: Option<NumericCast>,
 ) -> QuorixResult<Option<SortValue>> {
     match dv.raw_column_kind() {
         ColumnKind::NumericI64 | ColumnKind::DateMillis => {
@@ -1073,8 +1082,7 @@ fn aggregate_nested_children_dv(
                     vals.push(v);
                 }
             }
-            let picked = reduce_i64(&vals, mode);
-            Ok(picked.map(SortValue::I64))
+            Ok(sort_key_i64(&vals, mode, cast))
         }
         ColumnKind::NumericU64 => {
             let mut vals = Vec::new();
@@ -1093,7 +1101,7 @@ fn aggregate_nested_children_dv(
                     vals.push(v);
                 }
             }
-            Ok(reduce_f64_distances(&vals, mode).map(SortValue::F64))
+            Ok(sort_key_f64(&vals, mode, cast))
         }
         ColumnKind::Boolean => {
             let mut vals = Vec::new();
@@ -1166,16 +1174,16 @@ fn extract_dv_column_window(
     active_mask: &SelectionMask,
     mode: SortMode,
     is_ip: bool,
+    cast: Option<NumericCast>,
     col_buf: &mut [SortValue; MICRO_BATCH_DOCS],
 ) -> QuorixResult<()> {
     let words = active_mask.as_words();
     match dv.raw_column_kind() {
         ColumnKind::NumericI64 | ColumnKind::DateMillis => {
             dv.for_each_batch_1024_i64(base_doc, words, |doc_id, vals| {
-                let picked = reduce_i64(vals, mode);
-                if let Some(v) = picked {
+                if let Some(key) = sort_key_i64(vals, mode, cast) {
                     let rel = (doc_id - base_doc) as usize;
-                    col_buf[rel] = SortValue::I64(v);
+                    col_buf[rel] = key;
                 }
             })?;
         }
@@ -1190,10 +1198,9 @@ fn extract_dv_column_window(
         }
         ColumnKind::NumericF64 => {
             dv.for_each_batch_1024_f64(base_doc, words, |doc_id, vals| {
-                let picked = reduce_f64_distances(vals, mode);
-                if let Some(v) = picked {
+                if let Some(key) = sort_key_f64(vals, mode, cast) {
                     let rel = (doc_id - base_doc) as usize;
-                    col_buf[rel] = SortValue::F64(v);
+                    col_buf[rel] = key;
                 }
             })?;
         }
@@ -1551,21 +1558,6 @@ mod reduce_tests {
     use super::*;
 
     #[test]
-    fn numeric_type_changes_the_unit_of_a_value() {
-        let spec = SortSpec::new(SortField::Field("f".to_owned()));
-        let mut key = SortValue::F64(-2.9);
-        assert!(convert_numeric_type("double", "long", &spec, &mut key));
-        assert_eq!(key, SortValue::I64(-2));
-        let mut key = SortValue::I64(5);
-        assert!(convert_numeric_type("long", "double", &spec, &mut key));
-        assert_eq!(key, SortValue::F64(5.0));
-        let mut key = SortValue::I64(1_500);
-        assert!(convert_numeric_type("date", "date_nanos", &spec, &mut key));
-        assert_eq!(key, SortValue::I64(1_500_000_000));
-        assert!(!convert_numeric_type("keyword", "long", &spec, &mut key));
-    }
-
-    #[test]
     fn integer_modes_follow_opensearch() {
         let vals = [1_i64, 2, 4, 10];
         assert_eq!(reduce_i64(&vals, SortMode::Sum), Some(17));
@@ -1581,6 +1573,6 @@ mod reduce_tests {
     #[test]
     fn double_sum_adds_all_values() {
         let vals = [0.5_f64, 1.25, 2.0];
-        assert_eq!(reduce_f64_distances(&vals, SortMode::Sum), Some(3.75));
+        assert_eq!(reduce_f64(&vals, SortMode::Sum), Some(3.75));
     }
 }

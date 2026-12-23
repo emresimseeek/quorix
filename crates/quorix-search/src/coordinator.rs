@@ -25,15 +25,16 @@ use quorix_query::{
 
 use crate::collapse::{GroupedHits, keep_first_of_group};
 use crate::explain::explain_hit;
+use crate::numeric_type::NumericCast;
 use crate::request::{CountRequest, SearchRequest, SortField, SortMissing, SortOrder, SortSpec};
 use crate::response::{CountResponse, SearchHitDocument, SearchResponse, SortValue};
 use crate::sort::{
     RescoreStep, SegmentIdResolver, SortCandidate, apply_missing_sort_sentinels,
-    compare_candidates, compare_id_to_key, compare_key_prefix, effective_sort_specs,
-    effective_sort_specs_with_shard_doc, extract_docvalue_fields, extract_script_fields,
-    extract_window_sort_keys_deferring_ids, is_after_cursor, is_fast_score_only_sort,
-    is_id_sort_spec, normalize_search_after_missing_sentinels, sort_needs_score,
-    validate_search_after,
+    cast_custom_missing, compare_candidates, compare_id_to_key, compare_key_prefix,
+    effective_sort_specs, effective_sort_specs_with_shard_doc, extract_docvalue_fields,
+    extract_script_fields, extract_window_sort_keys_deferring_ids, is_after_cursor,
+    is_fast_score_only_sort, is_id_sort_spec, normalize_search_after_missing_sentinels,
+    sort_needs_score, validate_search_after,
 };
 use crate::source_filter::SourceProjector;
 use crate::tasks::{ACTION_SEARCH, TASK_TYPE_TRANSPORT, TaskRegistry, TaskSpec};
@@ -747,11 +748,12 @@ impl LocalSearchCoordinator {
             .rescore
             .iter()
             .fold(k, |acc, clause| acc.max(clause.window_size));
-        let effective_sort = if force_shard_doc {
+        let mut effective_sort = if force_shard_doc {
             effective_sort_specs_with_shard_doc(&request.sort)
         } else {
             effective_sort_specs(&request.sort)
         };
+        cast_custom_missing(segments, &mut effective_sort, sec);
 
         let fast_path = !force_shard_doc
             && is_fast_score_only_sort(&request.sort)
@@ -1706,7 +1708,8 @@ pub fn rank_inner_docs(
     analyzers: &AnalyzerRegistry,
     sec: &SecurityContext,
 ) -> QuorixResult<Vec<SortCandidate>> {
-    let specs = effective_sort_specs(&request.sort);
+    let mut specs = effective_sort_specs(&request.sort);
+    cast_custom_missing(segments, &mut specs, sec);
     let priv_token =
         InternalSystemPrivilege::acquire_audited_internal("quorix-search::doc_offsets");
     let mut offsets = Vec::with_capacity(segments.len());
@@ -1834,6 +1837,10 @@ fn unscale_sort_keys(winners: &mut [SortCandidate], request: &SearchRequest) {
         let Some(factor) = spec.scaled_float_factor else {
             continue;
         };
+        // Read as another type, the keys are decoded already.
+        if NumericCast::of(spec, "scaled_float").is_some() {
+            continue;
+        }
         for winner in winners.iter_mut() {
             if let Some(key @ SortValue::I64(_)) = winner.sort_keys.get_mut(position)
                 && let SortValue::I64(scaled) = *key
@@ -2561,6 +2568,19 @@ fn eval_sorted_bkd_walk<'a>(
     Ok(Some((heap, matched)))
 }
 
+/// Whether `numeric_type` of `spec` changes the values of the field before they are compared.
+fn is_cast(
+    segment: &dyn SegmentReader,
+    fid: quorix_common::FieldId,
+    spec: &SortSpec,
+    sec: &SecurityContext,
+) -> bool {
+    spec.numeric_type.is_some()
+        && segment
+            .field_info(fid, sec)
+            .is_some_and(|info| NumericCast::of(spec, &info.field_type).is_some())
+}
+
 /// Tight single-field primitive numeric/date Top-K path with dynamic tie-aware competitive
 /// pruning across 1024-doc windows and persistent-pool intra-segment parallelism via
 /// `quorix_query::parallel` when `single_segment && max_doc >= 65_536`.
@@ -2603,6 +2623,10 @@ fn eval_single_segment_sorted_primitive(
     let Some(fid) = segment.field_id_by_name(field_name, sec) else {
         return Ok(None);
     };
+    // This path compares the stored values.
+    if is_cast(segment, fid, spec, sec) {
+        return Ok(None);
+    }
     let Some(dv) = segment.doc_values(fid, sec) else {
         return Ok(None);
     };
@@ -2991,6 +3015,10 @@ fn lead_bound_doc_values<'s>(
         return None;
     };
     let fid = segment.field_id_by_name(name, sec)?;
+    // The bounds of a window are stored values, the keys are not.
+    if is_cast(segment, fid, spec, sec) {
+        return None;
+    }
     let dv = segment.doc_values(fid, sec)?;
     if dv.is_multi_valued() {
         return None;
