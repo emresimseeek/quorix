@@ -1157,3 +1157,15 @@ fn instanceof_accepts_class_names_of_the_allowlist() {
         ScriptContext::Score,
     );
 }
+
+#[test]
+fn function_parameters_and_aggregation_scripts_may_reuse_context_names() {
+    compile(
+        "int f(int doc, int params) { return doc + params } return f(1, 2)",
+        ScriptContext::Score,
+    );
+    compile(
+        "def doc = 1; def state = 2; return doc + state",
+        ScriptContext::Aggs,
+    );
+}

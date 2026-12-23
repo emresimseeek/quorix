@@ -215,6 +215,9 @@ pub fn resolve_time_zone(tz: Option<&str>) -> QuorixResult<TimeZone> {
     if s.is_empty() || s.eq_ignore_ascii_case("utc") || s == "Z" {
         return Ok(TimeZone::UTC);
     }
+    if let Some(tz) = quorix_index::java_zone_id(s) {
+        return Ok(tz);
+    }
     if s.starts_with('+') || s.starts_with('-') {
         return parse_fixed_offset_tz(s);
     }

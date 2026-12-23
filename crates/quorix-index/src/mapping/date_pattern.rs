@@ -903,6 +903,81 @@ impl Fields {
     }
 }
 
+/// A time zone named by a `time_zone` parameter, read like Java's `ZoneId.of`: `Z`, an offset such
+/// as `+03`, `+0330` or `+03:30:15`, `UTC`, `GMT` or `UT` alone or followed by an offset, or a
+/// region identifier in its exact case.
+#[derive(Debug, Clone)]
+pub struct LocalZone(TimeZone);
+
+impl LocalZone {
+    /// Reads `id`; `None` when it names no zone.
+    #[must_use]
+    pub fn parse(id: &str) -> Option<Self> {
+        java_zone_id(id).map(Self)
+    }
+
+    /// The instant, in epoch milliseconds, of the wall clock time `local_ms` (milliseconds since
+    /// the epoch as if the zone were UTC). A time in a gap moves forward and a time that exists
+    /// twice is the earlier one.
+    #[must_use]
+    pub fn local_to_utc_millis(&self, local_ms: i64) -> i64 {
+        let local_ns = i128::from(local_ms) * NS_PER_MS;
+        region_offset_ms(&self.0, local_ns).map_or(local_ms, |offset| local_ms - offset)
+    }
+}
+
+/// The zone of a Java zone identifier, see [`LocalZone`].
+#[must_use]
+pub fn java_zone_id(id: &str) -> Option<TimeZone> {
+    use jiff::tz::Offset;
+    let offset_zone = |text: &str| -> Option<TimeZone> {
+        let bytes = text.as_bytes();
+        let sign: i32 = match bytes.first()? {
+            b'+' => 1,
+            b'-' => -1,
+            _ => return None,
+        };
+        let digits = |range: core::ops::Range<usize>| -> Option<i32> {
+            let part = text.get(range)?;
+            (part.bytes().all(|b| b.is_ascii_digit())).then(|| part.parse().ok())?
+        };
+        let (h, m, sec) = match bytes.len() {
+            2 => (digits(1..2)?, 0, 0),
+            3 => (digits(1..3)?, 0, 0),
+            5 => (digits(1..3)?, digits(3..5)?, 0),
+            6 if bytes[3] == b':' => (digits(1..3)?, digits(4..6)?, 0),
+            7 => (digits(1..3)?, digits(3..5)?, digits(5..7)?),
+            9 if bytes[3] == b':' && bytes[6] == b':' => {
+                (digits(1..3)?, digits(4..6)?, digits(7..9)?)
+            }
+            _ => return None,
+        };
+        if h > 18 || m > 59 || sec > 59 || h * 3600 + m * 60 + sec > 18 * 3600 {
+            return None;
+        }
+        let offset = Offset::from_seconds(sign * (h * 3600 + m * 60 + sec)).ok()?;
+        Some(TimeZone::fixed(offset))
+    };
+    if id == "Z" || id == "UTC" || id == "GMT" || id == "UT" {
+        return Some(TimeZone::UTC);
+    }
+    if id.starts_with(['+', '-']) {
+        return offset_zone(id);
+    }
+    for prefix in ["UTC", "GMT", "UT"] {
+        if let Some(rest) = id.strip_prefix(prefix)
+            && rest.starts_with(['+', '-'])
+        {
+            return offset_zone(rest);
+        }
+    }
+    if matches!(id, "EST" | "MST" | "HST") {
+        return None;
+    }
+    let tz = TimeZone::get(id).ok()?;
+    (tz.iana_name() == Some(id)).then_some(tz)
+}
+
 /// Offset of `tz` at the local date and time of `local_ns` (nanoseconds since the epoch day 0 as
 /// if the zone were UTC). A time that does not exist takes the offset before the gap, and a time
 /// that exists twice the earlier one, like the Java date reader.
@@ -1158,6 +1233,38 @@ mod zone_tests {
         let (lo, hi) = parse_date_format_bounds(input, format)?;
         assert_eq!(lo, hi, "{input} with {format}");
         i64::try_from(lo / NS_PER_MS).ok()
+    }
+
+    /// Instants of range bounds with a `time_zone` recorded from OpenSearch 3.10.1: the wall clock
+    /// time as if UTC, and the instant it names in the zone.
+    #[test]
+    fn time_zone_parameters_shift_wall_clock_times() {
+        for (id, local, instant) in [
+            ("America/New_York", 1_615_689_000_000, 1_615_707_000_000),
+            ("America/New_York", 1_636_248_600_000, 1_636_263_000_000),
+            ("America/New_York", 1_615_685_400_000, 1_615_703_400_000),
+            ("Europe/Istanbul", 1_625_307_060_000, 1_625_296_260_000),
+            ("GMT+3", 1_612_347_060_000, 1_612_336_260_000),
+            ("UTC-5", 1_612_318_260_000, 1_612_336_260_000),
+            ("Etc/GMT+5", 1_625_278_260_000, 1_625_296_260_000),
+            ("Australia/Lord_Howe", 1_612_375_860_000, 1_612_336_260_000),
+            ("+0300", 1_612_347_060_000, 1_612_336_260_000),
+            ("+3", 1_612_347_060_000, 1_612_336_260_000),
+        ] {
+            let zone = LocalZone::parse(id).unwrap_or_else(|| panic!("{id}"));
+            assert_eq!(zone.local_to_utc_millis(local), instant, "{id}");
+        }
+        for id in [
+            "EST",
+            "utc",
+            "europe/paris",
+            "GMT+19:00",
+            "UTC+",
+            "+03:0",
+            "Nowhere/City",
+        ] {
+            assert!(LocalZone::parse(id).is_none(), "{id}");
+        }
     }
 
     #[test]

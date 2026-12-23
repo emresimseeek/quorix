@@ -36,7 +36,9 @@ pub(crate) fn check_field_queries(meta: &IndexMetadata, query: &Query) -> Quorix
                 if let Some(filter) = &func.filter {
                     check_field_queries(meta, filter)?;
                 }
+                // Without a seed the function hashes document ids and reads no field.
                 if let Some(ScoreFunctionKind::RandomScore(rs)) = &func.kind
+                    && rs.seed.is_some()
                     && let Some(field) = rs.field.as_deref()
                 {
                     check_field(meta, field)?;
@@ -114,17 +116,41 @@ fn check_field(meta: &IndexMetadata, field: &str) -> QuorixResult<()> {
     };
     match field {
         "_id" | "_seq_no" | "_index" => return Ok(()),
-        "_version" => {
-            return fail(
-                "Fielddata is not supported on field [_version] of type [_version]".to_owned(),
-            );
+        "_version" | "_routing" | "_source" | "_field_names" | "_ignored" | "_doc_count"
+        | "_nested_path" => {
+            return fail(format!(
+                "Fielddata is not supported on field [{field}] of type [{field}]"
+            ));
         }
         _ => {}
     }
+    // An index without any mapping is empty, and the function then scores by document.
+    if meta.mapping.fields.is_empty() {
+        return Ok(());
+    }
     if let Some(mapping) = meta.mapping.get_field_path(field) {
-        if mapping.field_type == quorix_common::FieldType::Text
-            && !quorix_index::field_params(mapping).fielddata
-        {
+        use quorix_common::FieldType;
+        let unmapped = matches!(mapping.field_type, FieldType::Object | FieldType::Nested);
+        if unmapped {
+            return fail(format!(
+                "Field [{field}] is not mapped on [[{}/{}]] and cannot be used as a source of random numbers.",
+                meta.name, meta.uuid
+            ));
+        }
+        if matches!(
+            mapping.field_type,
+            FieldType::Completion | FieldType::Binary
+        ) {
+            let name = mapping.field_type.as_str();
+            return fail(if mapping.field_type == FieldType::Binary {
+                format!(
+                    "Can't load fielddata on [{field}] because fielddata is unsupported on fields of type [{name}]. Use doc values instead."
+                )
+            } else {
+                format!("Fielddata is not supported on field [{field}] of type [{name}]")
+            });
+        }
+        if mapping.field_type == FieldType::Text && !quorix_index::field_params(mapping).fielddata {
             return fail(format!(
                 "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{field}] in order to load field data by uninverting the inverted index. Note that this can use significant memory."
             ));

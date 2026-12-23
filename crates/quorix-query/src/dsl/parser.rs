@@ -924,7 +924,13 @@ impl<'de> QueryParser<'de> {
                     Ok(())
                 }
                 "time_zone" => {
-                    time_zone = Some(p.read_string()?);
+                    let zone = p.read_string()?;
+                    if quorix_index::LocalZone::parse(&zone).is_none() {
+                        return Err(p.error_at_prev(format!(
+                            "java.time.zone.ZoneRulesException: Unknown time-zone ID: {zone}"
+                        )));
+                    }
+                    time_zone = Some(zone);
                     Ok(())
                 }
                 "relation" => {
@@ -949,7 +955,10 @@ impl<'de> QueryParser<'de> {
                 ))),
             })?;
 
-            let tz_offset_ms = time_zone.as_deref().and_then(parse_tz_offset_ms);
+            let tz_offset_ms = time_zone
+                .as_deref()
+                .and_then(quorix_index::LocalZone::parse);
+            let tz_offset_ms = tz_offset_ms.as_ref();
             let finish = |end: RangeEnd, inclusive: bool, is_upper: bool| -> RangeBound {
                 let value = match end {
                     RangeEnd::Unset | RangeEnd::Null => return RangeBound::Unbounded,
@@ -4663,14 +4672,14 @@ fn coerce_range_string(s: &str) -> RangeValue {
 fn coerce_range_string_with_format(
     s: &str,
     format: Option<&str>,
-    tz_offset_ms: Option<i64>,
+    tz_offset_ms: Option<&quorix_index::LocalZone>,
     round_up: bool,
 ) -> RangeValue {
     let apply_tz = |ms: i64| -> i64 {
-        if let Some(off) = tz_offset_ms
+        if let Some(zone) = tz_offset_ms
             && !has_explicit_tz_suffix(s)
         {
-            ms.checked_sub(off).unwrap_or(ms)
+            zone.local_to_utc_millis(ms)
         } else {
             ms
         }
@@ -4742,42 +4751,6 @@ fn has_explicit_tz_suffix(s: &str) -> bool {
         return time_part.iter().any(|&b| b == b'+' || b == b'-');
     }
     false
-}
-
-fn parse_tz_offset_ms(tz: &str) -> Option<i64> {
-    let tz = tz.trim();
-    if tz.eq_ignore_ascii_case("Z") || tz.eq_ignore_ascii_case("UTC") {
-        return Some(0);
-    }
-    let bytes = tz.as_bytes();
-    let sign = match bytes.first()? {
-        b'+' => 1_i64,
-        b'-' => -1_i64,
-        _ => return None,
-    };
-    let rest = &bytes[1..];
-    let (h, m) = if rest.len() == 5 && rest[2] == b':' {
-        (
-            std::str::from_utf8(&rest[0..2]).ok()?.parse::<i64>().ok()?,
-            std::str::from_utf8(&rest[3..5]).ok()?.parse::<i64>().ok()?,
-        )
-    } else if rest.len() == 4 {
-        (
-            std::str::from_utf8(&rest[0..2]).ok()?.parse::<i64>().ok()?,
-            std::str::from_utf8(&rest[2..4]).ok()?.parse::<i64>().ok()?,
-        )
-    } else if rest.len() == 2 {
-        (
-            std::str::from_utf8(&rest[0..2]).ok()?.parse::<i64>().ok()?,
-            0,
-        )
-    } else {
-        return None;
-    };
-    if h > 18 || m > 59 {
-        return None;
-    }
-    Some(sign * (h * 3_600_000 + m * 60_000))
 }
 
 fn parse_date_with_format(s: &str, format: &str) -> Option<i64> {
@@ -6416,5 +6389,43 @@ mod partial_date_range_tests {
             coerce_range_string_with_format("2020-01-01", None, None, false),
             RangeValue::DateMillis(_)
         ));
+    }
+
+    /// The bound moves by the offset the zone has at that date; instants from OpenSearch 3.10.1.
+    #[test]
+    fn range_bounds_follow_the_daylight_saving_time_of_their_zone() {
+        for (zone, bound, expected) in [
+            (
+                "America/New_York",
+                "2021-03-14T02:30:00.000",
+                1_615_707_000_000,
+            ),
+            (
+                "America/New_York",
+                "2021-11-07T01:30:00.000",
+                1_636_263_000_000,
+            ),
+            (
+                "Europe/Istanbul",
+                "2021-07-03T10:11:00.000",
+                1_625_296_260_000,
+            ),
+            ("GMT+3", "2021-02-03T10:11:00.000", 1_612_336_260_000),
+        ] {
+            let body =
+                format!(r#"{{"range": {{"d": {{"gte": "{bound}", "time_zone": "{zone}"}}}}}}"#);
+            let Ok(Query::Range(range)) = parse_query_dsl(&body) else {
+                panic!("{zone}")
+            };
+            assert!(
+                matches!(range.lower, RangeBound::Included(RangeValue::DateMillis(ms)) if ms == expected),
+                "{zone}: {:?}",
+                range.lower
+            );
+        }
+        assert!(
+            parse_query_dsl(r#"{"range": {"d": {"gte": "2021-01-01", "time_zone": "EST"}}}"#)
+                .is_err()
+        );
     }
 }
