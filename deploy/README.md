@@ -36,7 +36,6 @@ and replace nodes, restart them, and what happens when nodes fail.
 ### Docker Compose
 
 ```bash
-docker build -f docker/Dockerfile -t quorix:1.0.0 .
 docker compose -f docker/compose.cluster.yml up -d --wait
 curl -s 'http://127.0.0.1:9200/_cluster/health?wait_for_status=green&timeout=120s&pretty'
 ```
@@ -44,7 +43,8 @@ curl -s 'http://127.0.0.1:9200/_cluster/health?wait_for_status=green&timeout=120
 `--wait` returns when all three containers report that they found their cluster manager. The nodes are
 reachable from this machine only, on `127.0.0.1:9200`, `9201` and `9202`. Each has its own volume and a
 2 GiB memory limit. `docker compose -f docker/compose.cluster.yml down` keeps the volumes, `down -v`
-deletes the data. To use another image, set `QUORIX_IMAGE`.
+deletes the data. The nodes run the released image
+`ghcr.io/emresimseeek/quorix:1.0.0`; to use another one, set `QUORIX_IMAGE`.
 
 ### Plain processes
 
@@ -82,7 +82,7 @@ done
 ### Kubernetes (Helm)
 
 ```bash
-helm install quorix deploy/helm/quorix --set image.repository=<your registry>/quorix --set replicaCount=3
+helm install quorix deploy/helm/quorix --set replicaCount=3
 kubectl rollout status statefulset/quorix
 ```
 

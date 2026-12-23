@@ -9,12 +9,13 @@
 
 <p align="center">
   <a href="https://github.com/emresimseeek/quorix/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/emresimseeek/quorix/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <a href="https://github.com/emresimseeek/quorix/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/emresimseeek/quorix"></a>
   <a href="LICENSE-MIT"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue"></a>
   <img alt="Rust 1.100.1" src="https://img.shields.io/badge/rust-1.100.1-orange">
 </p>
 
-> **Early stage, not for production.** Quorix runs alone or as a [cluster](deploy/README.md) of several nodes.
-> APIs, settings and the on-disk format may still change.
+> **1.0.0 is the first release.** Quorix runs alone or as a [cluster](deploy/README.md) of several nodes. Read the
+> [known differences](CHANGELOG.md#known-differences) from OpenSearch before you move an application to it.
 
 Quorix is a from-scratch Rust implementation of the OpenSearch 3.10.1 REST API. It runs as one native binary
 without a JVM, stores data in its own segment format, and aims to work with existing OpenSearch clients.
@@ -31,21 +32,19 @@ without a JVM, stores data in its own segment format, and aims to work with exis
 ## Quickstart
 
 ```bash
-git clone https://github.com/emresimseeek/quorix.git && cd quorix
-docker build -f docker/Dockerfile -t quorix:1.0.0 .
-docker run -d --name quorix -p 127.0.0.1:9200:9200 -v quorix-data:/var/lib/quorix/data quorix:1.0.0
+docker run -d --name quorix -p 127.0.0.1:9200:9200 -v quorix-data:/var/lib/quorix/data ghcr.io/emresimseeek/quorix:1.0.0
 
 curl -s localhost:9200/
 curl -s -XPOST 'localhost:9200/books/_doc/1?refresh=true' -H 'Content-Type: application/json' -d '{"title":"Rust search"}'
 curl -s localhost:9200/books/_search -H 'Content-Type: application/json' -d '{"query":{"match":{"title":"rust"}}}'
 ```
 
-Each [release](https://github.com/emresimseeek/quorix/releases) also has Linux binaries and the image
-`ghcr.io/emresimseeek/quorix`.
+The image is for x86_64 and arm64. Each [release](https://github.com/emresimseeek/quorix/releases) also has Linux
+binaries with checksums. To build the image yourself: `docker build -f docker/Dockerfile -t quorix:1.0.0 .`
 
 Security is off by default: publish on `127.0.0.1` only. To require login add `-e plugins.security.disabled=false
 -e QUORIX_INITIAL_ADMIN_PASSWORD=<password>` plus TLS (`http.tls.cert`, `http.tls.key`); the first user is `admin`.
-Also: `docker compose -f docker/compose.yml up -d`, or `cargo run --release -p quorix-cli -- -E path.data=./data`.
+From a clone of this repository: `docker compose -f docker/compose.yml up -d`, or `cargo run --release -p quorix-cli -- -E path.data=./data`.
 Three nodes: `docker compose -f docker/compose.cluster.yml up -d --wait`; see [deploy/README.md](deploy/README.md).
 
 ## Configuration

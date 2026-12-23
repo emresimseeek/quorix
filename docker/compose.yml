@@ -1,8 +1,9 @@
 # Single Quorix node with persistent data, reachable from this machine only.
 #
-#   docker build -f docker/Dockerfile -t quorix:1.0.0 .
 #   docker compose -f docker/compose.yml up -d
 #   curl -s http://127.0.0.1:9200/
+#
+# To use an image of your own, set QUORIX_IMAGE.
 #
 # Security is off by default, so the port is published on the loopback interface only. To expose
 # the node, enable security first (plugins.security.disabled=false, http.tls.*, and
@@ -10,7 +11,7 @@
 
 services:
   quorix:
-    image: ${QUORIX_IMAGE:-quorix:1.0.0}
+    image: ${QUORIX_IMAGE:-ghcr.io/emresimseeek/quorix:1.0.0}
     restart: unless-stopped
     mem_limit: 2g
     ports:

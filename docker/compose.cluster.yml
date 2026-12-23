@@ -1,6 +1,5 @@
 # Three Quorix nodes that form one cluster, reachable from this machine only.
 #
-#   docker build -f docker/Dockerfile -t quorix:1.0.0 .
 #   docker compose -f docker/compose.cluster.yml up -d --wait
 #   curl -s 'http://127.0.0.1:9200/_cluster/health?wait_for_status=green&timeout=120s&pretty'
 #
@@ -13,7 +12,7 @@
 # node is limited to 2 GiB of memory, which is also the budget it plans with.
 
 x-quorix-node: &quorix-node
-  image: ${QUORIX_IMAGE:-quorix:1.0.0}
+  image: ${QUORIX_IMAGE:-ghcr.io/emresimseeek/quorix:1.0.0}
   restart: unless-stopped
   mem_limit: 2g
   stop_grace_period: 60s

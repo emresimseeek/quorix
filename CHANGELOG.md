@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The Docker Compose files and the Helm chart use the released image `ghcr.io/emresimseeek/quorix:1.0.0` by default.
+
 ## [1.0.0] - 2026-12-23
 
 First release of Quorix, a Rust server compatible with the OpenSearch 3.10.1 REST API

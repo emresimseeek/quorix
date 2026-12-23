@@ -2,11 +2,12 @@
 
 ## Supported Versions
 
-Quorix is currently in pre-release active development on the `main` branch. Security fixes are applied directly to `main`.
+Security fixes are made on `main` and shipped in the next release.
 
 | Branch / Version | Supported |
 | --- | --- |
-| `main` (pre-release) | Yes |
+| `1.0.x` (latest release) | Yes |
+| `main` | Yes |
 
 ---
 
