@@ -157,3 +157,205 @@ async fn mutations_persist_before_ack_and_failures_roll_back_impl() {
         "memory rolled back to the durable state"
     );
 }
+
+#[derive(Default)]
+struct LatestSink {
+    latest: Mutex<std::collections::BTreeMap<String, String>>,
+}
+
+impl PluginStateSink for LatestSink {
+    fn persist(&self, plugin: &str, state: &str) -> Result<(), QuorixError> {
+        self.latest
+            .lock()
+            .unwrap()
+            .insert(plugin.to_owned(), state.to_owned());
+        Ok(())
+    }
+}
+
+const MONITOR: &str = r#"{"name":"m","type":"query_level_monitor","indices":["logs-app"],
+    "query":{"query":{"match_all":{}}},"schedule_interval_ms":30000,
+    "triggers":[{"id":"t1","name":"any","severity":2,
+      "condition":{"threshold":{"metric":"doc_count","operator":">","value":0}},
+      "actions":[{"id":"a1","name":"n","destination_id":"d","subject_template":"s",
+        "message_template":"m","throttle_enabled":false}]}]}"#;
+
+const WORKFLOW: &str = r#"{"name":"wf","monitor_ids":["m1"],"condition":"all","triggers":[]}"#;
+
+const DETECTOR: &str = r#"{"name":"det","description":"d","time_field":"@timestamp",
+    "indices":["metrics-*"],
+    "feature_attributes":[{"feature_id":"f1","feature_name":"cpu","feature_enabled":true,"field":"cpu"}],
+    "detection_interval":{"period":{"interval":2,"unit":"Minutes"}},
+    "window_delay":{"period":{"interval":1,"unit":"Minutes"}},"shingle_size":8}"#;
+
+const ROLLUP: &str = r#"{"job":{"enabled":true,"schedule":"*/5 * * * *","source_index":"logs-*",
+    "target_index":"logs-rollup","page_size":500,"delay":0,"continuous":true,
+    "dimensions":[
+      {"date_histogram":{"source_field":"@timestamp","target_field":"ts","fixed_interval":"1h"}},
+      {"terms":{"source_field":"service","target_field":"service"}}],
+    "metrics":[{"source_field":"latency","target_field":"avg_latency","metrics":[{"avg":{}},{"max":{}}]}]}}"#;
+
+const TRANSFORM: &str = r#"{"transform":{"enabled":true,"continuous":true,"schedule":"*/5 * * * *",
+    "source_index":"logs-*","target_index":"logs-transform","page_size":100,
+    "data_selection_query":{"match_all":{}},
+    "groups":[{"terms":{"source_field":"service","target_field":"service"}}],
+    "aggregations":[{"sum":{"source_field":"amount","target_field":"total"}},
+      {"scripted_metric":{"expression":"doc['amount'].value * 2","target_field":"double"}}]}}"#;
+
+const FEATURESET: &str = r#"{"featureset":{"name":"fs1","features":[
+    {"name":"title_match","params":["q"],"template":{"match":{"title":"{{q}}"}}},
+    {"name":"pop","params":[],"template":{"field_value_factor":{"field":"pop"}}}]}}"#;
+
+const MODEL: &str = r#"{"name":"xgb1","model":{"type":"model/xgboost+json","definition":
+    "[{\"nodeid\":0,\"split\":\"pop\",\"split_condition\":5.0,\"yes\":1,\"no\":2,\"missing\":1,\"children\":[{\"nodeid\":1,\"leaf\":0.5},{\"nodeid\":2,\"leaf\":10.0}]}]"}}"#;
+
+async fn send(
+    registry: &PluginRegistry,
+    sec: &SecurityContext,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> String {
+    let resp = registry
+        .dispatch(request(method, path, body), sec)
+        .await
+        .unwrap_or_else(|| panic!("no route for {method} {path}"))
+        .unwrap_or_else(|err| panic!("{method} {path}: {err}"));
+    assert!(
+        resp.status < 300,
+        "{method} {path} answered {}",
+        resp.status
+    );
+    String::from_utf8(resp.body).unwrap()
+}
+
+#[test]
+fn definitions_of_all_five_plugins_come_back_after_a_restart() {
+    block_on(async {
+        let first = PluginRegistry::with_compiled_plugins();
+        let sink = Arc::new(LatestSink::default());
+        first.set_state_sink(Arc::clone(&sink) as Arc<dyn PluginStateSink>);
+        let admin = SecurityContext::unrestricted();
+        let alice = SecurityContext::new(
+            quorix_common::Principal::new("alice"),
+            quorix_common::Tenant::Global,
+            1,
+        );
+
+        send(
+            &first,
+            &alice,
+            "PUT",
+            "/_plugins/_alerting/monitors/m1",
+            MONITOR,
+        )
+        .await;
+        send(
+            &first,
+            &admin,
+            "PUT",
+            "/_plugins/_alerting/workflows/wf1",
+            WORKFLOW,
+        )
+        .await;
+        let created = send(
+            &first,
+            &admin,
+            "POST",
+            "/_plugins/_anomaly_detection/detectors",
+            DETECTOR,
+        )
+        .await;
+        let detector_id = quorix_plugins::ad::parse_json(&created)
+            .unwrap()
+            .get_str("_id")
+            .unwrap()
+            .to_owned();
+        let start = format!("/_plugins/_anomaly_detection/detectors/{detector_id}/_start");
+        send(&first, &admin, "POST", &start, "").await;
+        send(&first, &admin, "PUT", "/_plugins/_rollup/jobs/r1", ROLLUP).await;
+        send(
+            &first,
+            &admin,
+            "POST",
+            "/_plugins/_rollup/jobs/r1/_start",
+            "",
+        )
+        .await;
+        send(&first, &admin, "PUT", "/_plugins/_transform/t1", TRANSFORM).await;
+        send(&first, &admin, "PUT", "/_ltr/movies", "").await;
+        send(
+            &first,
+            &admin,
+            "PUT",
+            "/_ltr/movies/_featureset/fs1",
+            FEATURESET,
+        )
+        .await;
+        send(
+            &first,
+            &admin,
+            "POST",
+            "/_ltr/movies/_featureset/fs1/_createmodel",
+            MODEL,
+        )
+        .await;
+
+        let reads = [
+            "/_plugins/_alerting/monitors/m1".to_owned(),
+            "/_plugins/_alerting/workflows/wf1".to_owned(),
+            format!("/_plugins/_anomaly_detection/detectors/{detector_id}"),
+            "/_plugins/_rollup/jobs/r1".to_owned(),
+            "/_plugins/_transform/t1".to_owned(),
+            "/_ltr/movies/_featureset/fs1".to_owned(),
+            "/_ltr/movies/_model/xgb1".to_owned(),
+        ];
+        let mut before = Vec::new();
+        for path in &reads {
+            before.push(send(&first, &admin, "GET", path, "").await);
+        }
+
+        let second = PluginRegistry::with_compiled_plugins();
+        let written = sink.latest.lock().unwrap().clone();
+        for plugin in ["alerting", "anomaly-detection", "rollup", "ltr"] {
+            let state = written
+                .get(plugin)
+                .unwrap_or_else(|| panic!("plugin [{plugin}] wrote no state"));
+            second.restore_plugin_state(plugin, state).unwrap();
+        }
+        for (path, expected) in reads.iter().zip(&before) {
+            let after = send(&second, &admin, "GET", path, "").await;
+            assert_eq!(&after, expected, "{path} differs after the restart");
+        }
+        let detector = send(
+            &second,
+            &admin,
+            "GET",
+            &format!("/_plugins/_anomaly_detection/detectors/{detector_id}"),
+            "",
+        )
+        .await;
+        assert!(detector.contains("\"detection_interval\""));
+    });
+}
+
+#[test]
+fn invalid_state_of_a_plugin_changes_nothing() {
+    block_on(async {
+        let registry = PluginRegistry::with_compiled_plugins();
+        let admin = SecurityContext::unrestricted();
+        send(
+            &registry,
+            &admin,
+            "PUT",
+            "/_plugins/_rollup/jobs/r1",
+            ROLLUP,
+        )
+        .await;
+        for plugin in ["alerting", "anomaly-detection", "rollup", "ltr"] {
+            assert!(registry.restore_plugin_state(plugin, "{broken").is_err());
+        }
+        let job = send(&registry, &admin, "GET", "/_plugins/_rollup/jobs/r1", "").await;
+        assert!(job.contains("logs-rollup"));
+    });
+}

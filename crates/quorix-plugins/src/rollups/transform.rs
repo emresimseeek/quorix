@@ -20,6 +20,8 @@ use super::rollup::{
 };
 use crate::scheduler::{FenceRejected, InMemoryJobLockStore, JobLockStore};
 
+mod state;
+
 /// Default transform page size.
 pub const DEFAULT_TRANSFORM_PAGE_SIZE: usize = 1000;
 

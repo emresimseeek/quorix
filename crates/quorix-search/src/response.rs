@@ -214,7 +214,7 @@ pub struct SearchHitDocument {
 pub struct SearchResponse {
     /// Elapsed wall-clock execution time in milliseconds.
     pub took_ms: u64,
-    /// Whether the search timed out (always `false` on `Ok`; timeout returns `QuorixError::Timeout`).
+    /// Whether the timeout stopped the search; the hits are then partial.
     pub timed_out: bool,
     /// Total matching hit count and relation (`eq` or `gte`).
     pub total_hits: TotalHits,

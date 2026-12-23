@@ -18,6 +18,8 @@ use super::monitor::{
 };
 use crate::scheduler::{FenceRejected, InMemoryJobLockStore, JobLockStore, SlotFenceGuard};
 
+mod state;
+
 /// Alert lifecycle state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AlertState {

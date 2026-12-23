@@ -1092,12 +1092,32 @@ impl SingleNodeEngine {
         let parsed: QuorixResult<Query> = parse_query_dsl(query_dsl);
         let total = targets.len() as u64;
         match parsed {
-            Ok(query) => {
+            Ok(mut query) => {
                 let rewritten_str = format!("{query:?}");
-                let explanations = if explain || rewrite {
+                let expensive_errors: Vec<Option<String>> = if self.allow_expensive_queries() {
+                    vec![None; targets.len()]
+                } else {
+                    crate::search_limits::forbid_expensive_query_strings(&mut query);
                     targets
                         .iter()
                         .map(|idx| {
+                            let index = std::slice::from_ref(idx);
+                            let string_field = |f: &str| self.field_is_string(index, f);
+                            crate::search_limits::check_expensive(&query, &string_field)
+                                .err()
+                                .map(|e| match QuorixError::query_creation_failed(e) {
+                                    QuorixError::QueryShard { reason, .. } => reason,
+                                    other => other.to_string(),
+                                })
+                        })
+                        .collect()
+                };
+                let all_valid = expensive_errors.iter().all(Option::is_none);
+                let explanations = if explain || rewrite {
+                    targets
+                        .iter()
+                        .zip(&expensive_errors)
+                        .map(|(idx, failure)| {
                             let meta = self
                                 .shard(idx)
                                 .ok()
@@ -1109,11 +1129,15 @@ impl SingleNodeEngine {
                             };
                             ValidateQueryExplanation {
                                 index: idx.clone(),
-                                valid: true,
-                                explanation: renderer
-                                    .render(&query)
-                                    .unwrap_or_else(|| rewritten_str.clone()),
-                                error: None,
+                                valid: failure.is_none(),
+                                explanation: if failure.is_some() {
+                                    String::new()
+                                } else {
+                                    renderer
+                                        .render(&query)
+                                        .unwrap_or_else(|| rewritten_str.clone())
+                                },
+                                error: failure.clone(),
                             }
                         })
                         .collect()
@@ -1121,7 +1145,7 @@ impl SingleNodeEngine {
                     Vec::new()
                 };
                 ValidateQueryResult {
-                    valid: true,
+                    valid: all_valid,
                     shards_total: total,
                     shards_successful: total,
                     explanations,
@@ -1172,7 +1196,14 @@ impl SingleNodeEngine {
         let (scope, sec) = self.limit_scope(scope, sec)?;
         let sec = &sec;
         let readers = &scope.snapshot.segments;
-        let query = parse_query_dsl(query_dsl)?;
+        let mut query = parse_query_dsl(query_dsl)?;
+        if !self.allow_expensive_queries() {
+            let index = std::slice::from_ref(&shard.name);
+            let string_field = |f: &str| self.field_is_string(index, f);
+            crate::search_limits::check_expensive(&query, &string_field)
+                .map_err(QuorixError::query_creation_failed)?;
+            crate::search_limits::forbid_expensive_query_strings(&mut query);
+        }
         let seg_refs: Vec<&dyn SegmentReader> = readers.iter().map(AsRef::as_ref).collect();
 
         // Find live `(segment_idx, doc_id)` matching `_id`.

@@ -2,6 +2,8 @@
 
 #![deny(unsafe_code)]
 
+#[cfg(any(feature = "plugin-alerting", feature = "plugin-rollups"))]
+mod creator_state;
 pub mod router;
 pub mod scheduler;
 pub mod snapshot;

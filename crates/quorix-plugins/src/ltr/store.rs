@@ -8,6 +8,8 @@ use std::sync::{Arc, RwLock};
 use super::json::LtrJson;
 use super::models::{LtrModel, ModelType};
 
+mod state;
+
 /// Internal key for the default LTR store (`/_ltr`).
 pub const DEFAULT_STORE_NAME: &str = "_default";
 

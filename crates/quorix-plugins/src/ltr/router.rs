@@ -143,6 +143,16 @@ impl PluginRouter for LtrPluginRouter {
         }
     }
 
+    fn export_state(&self) -> Option<String> {
+        Some(self.engine.export_state())
+    }
+
+    fn import_state(&self, state: &str) -> Result<(), QuorixError> {
+        self.engine
+            .import_state(state)
+            .map_err(|reason| QuorixError::IllegalArgument { reason })
+    }
+
     fn routes(&self) -> Vec<PluginRoute> {
         LTR_API_OPERATIONS
             .iter()

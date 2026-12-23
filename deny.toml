@@ -1,4 +1,12 @@
 [graph]
+# The platforms that Quorix is built for; dependencies of others are never compiled or shipped.
+targets = [
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "x86_64-unknown-linux-musl",
+  "aarch64-unknown-linux-musl",
+  "aarch64-apple-darwin",
+]
 all-features = false
 no-default-features = false
 
@@ -29,6 +37,8 @@ multiple-versions = "warn"
 wildcards = "allow"
 deny = [
   { crate = "imbl", reason = "MPL-2.0+ copyleft license is forbidden; use Arc<hashbrown::HashMap<...>> coarse CoW instead." },
+  { crate = "openssl-sys", reason = "TLS is rustls everywhere; the Linux build must not link the system OpenSSL." },
+  { crate = "native-tls", reason = "TLS is rustls everywhere; native-tls pulls in the system OpenSSL on Linux." },
 ]
 
 [sources]

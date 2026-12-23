@@ -670,6 +670,27 @@ fn source_filtering_fls_dls_masking_docvalue_fields_and_count() {
 }
 
 #[test]
+fn expired_deadline_answers_partial_results_flagged_timed_out() {
+    let coord = LocalSearchCoordinator::new(make_pools(2));
+    let shard = build_fixture_shard();
+    let analyzers = AnalyzerRegistry::with_builtins();
+    let sec = SecurityContext::unrestricted();
+    let req = SearchRequest::new("test", Query::match_all());
+    let expired = CancellationToken::with_deadline(std::time::Instant::now());
+    let res = coord
+        .search(&shard, &req, &analyzers, &sec, expired)
+        .expect("a timeout is an answer, not an error");
+    assert!(res.timed_out);
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    assert!(
+        coord
+            .search(&shard, &req, &analyzers, &sec, cancelled)
+            .is_err()
+    );
+}
+
+#[test]
 fn cancellation_aborts_in_flight_search() {
     #[cfg(miri)]
     let docs_per_seg: u32 = 2_200;

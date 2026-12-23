@@ -170,6 +170,24 @@ impl PluginRouter for RollupsTransformsPluginRouter {
         }
     }
 
+    fn export_state(&self) -> Option<String> {
+        let mut root = JsonValue::object();
+        root.insert("rollups", self.rollup_engine.export_state_json());
+        root.insert("transforms", self.transform_engine.export_state_json());
+        Some(root.to_json_string())
+    }
+
+    fn import_state(&self, state: &str) -> Result<(), QuorixError> {
+        let bad = |reason: String| QuorixError::IllegalArgument { reason };
+        let root = super::json::parse_json(state).map_err(bad)?;
+        let part = |key: &str| root.get(key).ok_or_else(|| bad(format!("missing [{key}]")));
+        let (rollups, transforms) = (part("rollups")?, part("transforms")?);
+        self.rollup_engine.import_state_json(rollups).map_err(bad)?;
+        self.transform_engine
+            .import_state_json(transforms)
+            .map_err(bad)
+    }
+
     fn routes(&self) -> Vec<PluginRoute> {
         let mut routes =
             Vec::with_capacity(ROLLUP_API_OPERATIONS.len() + TRANSFORM_API_OPERATIONS.len());

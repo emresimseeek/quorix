@@ -10098,6 +10098,9 @@ impl SingleNodeEngine {
                 }
                 let mapping = shard.mapping_snapshot.load();
                 let mut req = request.clone();
+                if !allow_expensive {
+                    crate::search_limits::forbid_expensive_query_strings(&mut req.query);
+                }
                 if let Some(name) = scope.indices.get(position) {
                     let filters = scope.filters_for(name);
                     if !filters.is_empty() {

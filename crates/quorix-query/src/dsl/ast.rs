@@ -1897,6 +1897,9 @@ pub struct QueryStringQuery {
     /// Whether format/type conversion errors are ignored; by default only when all fields are
     /// searched.
     pub lenient: Option<bool>,
+    /// Whether wildcard, prefix, regexp and fuzzy terms may run; `false` while
+    /// `search.allow_expensive_queries` is `false`.
+    pub allow_expensive: bool,
     /// Maximum determinized DFA states for wildcard/regexp terms (default `10_000`).
     pub max_determinized_states: usize,
     /// Optional `minimum_should_match` constraint.
@@ -1956,6 +1959,7 @@ impl QueryStringQuery {
             fuzzy_prefix_length: 0,
             fuzzy_transpositions: true,
             lenient: None,
+            allow_expensive: true,
             max_determinized_states: DEFAULT_MAX_DETERMINIZED_STATES,
             minimum_should_match: None,
             phrase_slop: 0,
@@ -1988,6 +1992,7 @@ impl QueryStringQuery {
             && self.fuzzy_prefix_length == other.fuzzy_prefix_length
             && self.fuzzy_transpositions == other.fuzzy_transpositions
             && self.lenient == other.lenient
+            && self.allow_expensive == other.allow_expensive
             && self.max_determinized_states == other.max_determinized_states
             && self.minimum_should_match == other.minimum_should_match
             && self.phrase_slop == other.phrase_slop

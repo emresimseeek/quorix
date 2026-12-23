@@ -17,6 +17,8 @@ use super::backend::{
 use super::json::{JsonValue, parse_json};
 use crate::scheduler::{FenceRejected, InMemoryJobLockStore, JobLockStore};
 
+mod state;
+
 /// Default rollup page size.
 pub const DEFAULT_ROLLUP_PAGE_SIZE: usize = 1000;
 /// Default rollup schedule interval (1 minute).

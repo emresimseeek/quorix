@@ -17,9 +17,10 @@ use crate::automaton::{
 };
 use crate::dsl::{
     BoolQuery, DisMaxQuery, ExistsQuery, FuzzyQuery, MatchAllQuery, MatchBoolPrefixQuery,
-    MatchOperator, MatchPhrasePrefixQuery, MatchPhraseQuery, MatchQuery, MinimumShouldMatch,
-    MultiMatchQuery, MultiMatchType, PrefixQuery, Query, QueryStringQuery, RangeBound, RangeQuery,
-    RangeValue, RegexpQuery, SimpleQueryStringFlags, SimpleQueryStringQuery, WildcardQuery,
+    MatchNoneQuery, MatchOperator, MatchPhrasePrefixQuery, MatchPhraseQuery, MatchQuery,
+    MinimumShouldMatch, MultiMatchQuery, MultiMatchType, PrefixQuery, Query, QueryStringQuery,
+    RangeBound, RangeQuery, RangeValue, RegexpQuery, SimpleQueryStringFlags,
+    SimpleQueryStringQuery, WildcardQuery,
 };
 use crate::multi_field::{ResolvedField, parse_field_boost_spec};
 
@@ -261,6 +262,10 @@ pub struct QueryStringParseOptions {
     pub fuzzy_transpositions: bool,
     /// Ignore format/type conversion errors when `true`.
     pub lenient: bool,
+    /// Whether wildcard, prefix, regexp and fuzzy terms may run.
+    pub allow_expensive: bool,
+    /// Whether a term that may not run matches nothing instead of failing the query.
+    pub expensive_lenient: bool,
     /// Maximum determinized DFA states.
     pub max_determinized_states: usize,
     /// Optional `minimum_should_match` constraint.
@@ -308,6 +313,8 @@ impl Default for QueryStringParseOptions {
             fuzzy_prefix_length: 0,
             fuzzy_transpositions: true,
             lenient: false,
+            allow_expensive: true,
+            expensive_lenient: false,
             max_determinized_states: DEFAULT_MAX_DETERMINIZED_STATES,
             minimum_should_match: None,
             phrase_slop: 0,
@@ -405,6 +412,8 @@ pub fn parse_query_string(
         fuzzy_prefix_length: q.fuzzy_prefix_length,
         fuzzy_transpositions: q.fuzzy_transpositions,
         lenient: q.is_lenient(),
+        allow_expensive: q.allow_expensive,
+        expensive_lenient: q.is_lenient(),
         max_determinized_states: q.max_determinized_states,
         minimum_should_match: q.minimum_should_match.clone(),
         phrase_slop: q.phrase_slop,
@@ -1184,6 +1193,9 @@ impl<'a> QsParser<'a> {
             }
             QsToken::Regex(pattern) => {
                 let boost = self.parse_optional_boost()?;
+                if !self.opts.allow_expensive {
+                    return self.expensive_term(expensive_reason("regexp"));
+                }
                 Ok(combine_across_fields(
                     fields,
                     self.opts.query_type,
@@ -1232,6 +1244,9 @@ impl<'a> QsParser<'a> {
                 let boost = self.parse_optional_boost()?;
 
                 if let Some(fuzziness) = fuzzy_opt {
+                    if !self.opts.allow_expensive {
+                        return self.expensive_term(expensive_reason("fuzzy"));
+                    }
                     return Ok(combine_across_fields(
                         fields,
                         self.opts.query_type,
@@ -1263,6 +1278,18 @@ impl<'a> QsParser<'a> {
                         return Err(parsing_err(format!(
                             "leading wildcard is not allowed when allow_leading_wildcard=false: [{value}]"
                         )));
+                    }
+                    if !self.opts.allow_expensive {
+                        let reason = if is_prefix_pattern(value) {
+                            format!(
+                                "[prefix] queries cannot be executed when \
+                                 '{EXPENSIVE_QUERIES}' is set to false. For optimised prefix \
+                                 queries on text fields please enable [index_prefixes]."
+                            )
+                        } else {
+                            expensive_reason("wildcard")
+                        };
+                        return self.expensive_term(reason);
                     }
                     let pat = if self.opts.analyze_wildcard {
                         value.to_lowercase()
@@ -1359,6 +1386,17 @@ impl<'a> QsParser<'a> {
                 }),
             },
         )
+    }
+
+    /// The query of a term that runs only while `search.allow_expensive_queries` is `true`:
+    /// nothing when the query is lenient, a failure otherwise.
+    fn expensive_term(&self, reason: String) -> QuorixResult<Query> {
+        if self.opts.expensive_lenient {
+            return Ok(Query::MatchNone(MatchNoneQuery));
+        }
+        Err(QuorixError::query_creation_failed(QuorixError::Generic {
+            reason,
+        }))
     }
 
     fn parse_optional_boost(&mut self) -> QuorixResult<f32> {
@@ -1924,6 +1962,19 @@ impl<'a> SqsParser<'a> {
     }
 }
 
+const EXPENSIVE_QUERIES: &str = "search.allow_expensive_queries";
+
+fn expensive_reason(what: &str) -> String {
+    format!("[{what}] queries cannot be executed when '{EXPENSIVE_QUERIES}' is set to false.")
+}
+
+/// A term with one trailing `*` and no other wildcard is a prefix query.
+fn is_prefix_pattern(value: &str) -> bool {
+    value
+        .strip_suffix('*')
+        .is_some_and(|head| !head.contains(['*', '?']))
+}
+
 #[cold]
 #[inline(never)]
 fn parsing_err(reason: impl Into<String>) -> QuorixError {
@@ -1970,6 +2021,41 @@ mod clause_tests {
             b.should.iter().map(text_of).collect(),
             b.must_not.iter().map(text_of).collect(),
         )
+    }
+
+    fn expensive(text: &str, lenient: bool) -> QuorixResult<Query> {
+        let opts = QueryStringParseOptions {
+            default_fields: vec![ResolvedField {
+                name: "t".to_owned(),
+                boost: 1.0,
+            }],
+            allow_expensive: false,
+            expensive_lenient: lenient,
+            ..QueryStringParseOptions::default()
+        };
+        parse_query_string_expr(text, &opts)
+    }
+
+    #[test]
+    fn expensive_terms_are_refused_or_dropped_when_not_allowed() {
+        for (text, what) in [
+            ("re*", "prefix"),
+            ("r?x", "wildcard"),
+            ("a*b", "wildcard"),
+            ("/re.*/", "regexp"),
+            ("rex~1", "fuzzy"),
+        ] {
+            let err = expensive(text, false).unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("[{what}] queries cannot be executed")),
+                "{text}: {err}"
+            );
+            assert!(
+                matches!(expensive(text, true), Ok(Query::MatchNone(_))),
+                "{text}"
+            );
+        }
+        assert!(matches!(expensive("plain", false), Ok(Query::Match(_))));
     }
 
     #[test]

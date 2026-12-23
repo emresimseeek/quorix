@@ -433,3 +433,107 @@ async fn ism_policy_survives_restart_via_plugin_state() {
         .expect("handler");
     assert_eq!(resp.status, 200, "policy must be restored");
 }
+
+const PLUGIN_DEFINITIONS: [(&str, &str, &str); 5] = [
+    (
+        "PUT",
+        "/_plugins/_alerting/monitors/m1",
+        r#"{"name":"m","type":"query_level_monitor","indices":["logs"],
+            "query":{"query":{"match_all":{}}},"triggers":[]}"#,
+    ),
+    (
+        "POST",
+        "/_plugins/_anomaly_detection/detectors",
+        r#"{"name":"det","time_field":"@timestamp","indices":["metrics-*"],
+            "feature_attributes":[{"feature_id":"f1","feature_name":"cpu","feature_enabled":true,"field":"cpu"}],
+            "detection_interval":{"period":{"interval":1,"unit":"Minutes"}},
+            "window_delay":{"period":{"interval":1,"unit":"Minutes"}},"shingle_size":8}"#,
+    ),
+    (
+        "PUT",
+        "/_plugins/_rollup/jobs/r1",
+        r#"{"job":{"enabled":true,"schedule":"*/5 * * * *","source_index":"logs-*",
+            "target_index":"logs-rollup","page_size":500,"delay":0,"continuous":true,
+            "dimensions":[{"terms":{"source_field":"service","target_field":"service"}}],
+            "metrics":[{"source_field":"latency","target_field":"avg_latency","metrics":[{"avg":{}}]}]}}"#,
+    ),
+    (
+        "PUT",
+        "/_plugins/_transform/t1",
+        r#"{"transform":{"enabled":true,"continuous":true,"schedule":"*/5 * * * *",
+            "source_index":"logs-*","target_index":"logs-transform","page_size":100,
+            "data_selection_query":{"match_all":{}},
+            "groups":[{"terms":{"source_field":"service","target_field":"service"}}],
+            "aggregations":[{"sum":{"source_field":"amount","target_field":"total"}}]}}"#,
+    ),
+    (
+        "PUT",
+        "/_ltr/_featureset/fs1",
+        r#"{"featureset":{"name":"fs1","features":[
+            {"name":"pop","params":[],"template":{"field_value_factor":{"field":"pop"}}}]}}"#,
+    ),
+];
+
+async fn plugin_call(engine: &SingleNodeEngine, method: &str, path: &str, body: &str) -> String {
+    let sec = SecurityContext::unrestricted();
+    let resp = engine
+        .plugin_registry()
+        .dispatch(plugin_request(method, path, body), &sec)
+        .await
+        .expect("route")
+        .expect("handler");
+    assert!(resp.status < 300, "{method} {path}: {}", resp.status);
+    String::from_utf8(resp.body).unwrap()
+}
+
+#[tokio::test]
+async fn alerting_ad_rollup_transform_and_ltr_definitions_survive_restart() {
+    let dir = TempDir::new("plugins-restart");
+    let reads = [
+        "/_plugins/_alerting/monitors/m1",
+        "/_plugins/_rollup/jobs/r1",
+        "/_plugins/_transform/t1",
+        "/_ltr/_featureset/fs1",
+    ];
+    let mut before = Vec::new();
+    let detector_id;
+    {
+        let engine = open_engine(&dir.wal()).unwrap();
+        plugin_call(&engine, "PUT", "/_ltr", "").await;
+        let mut created = String::new();
+        for (method, path, body) in PLUGIN_DEFINITIONS {
+            let answer = plugin_call(&engine, method, path, body).await;
+            if path.ends_with("/detectors") {
+                created = answer;
+            }
+        }
+        detector_id = serde_json::from_str::<serde_json::Value>(&created).unwrap()["_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        for path in reads {
+            before.push(plugin_call(&engine, "GET", path, "").await);
+        }
+        before.push(
+            plugin_call(
+                &engine,
+                "GET",
+                &format!("/_plugins/_anomaly_detection/detectors/{detector_id}"),
+                "",
+            )
+            .await,
+        );
+    }
+    let engine = open_engine(&dir.wal()).unwrap();
+    let mut paths: Vec<String> = reads.iter().map(|p| (*p).to_owned()).collect();
+    paths.push(format!(
+        "/_plugins/_anomaly_detection/detectors/{detector_id}"
+    ));
+    for (path, expected) in paths.iter().zip(&before) {
+        assert_eq!(
+            &plugin_call(&engine, "GET", path, "").await,
+            expected,
+            "{path} after restart"
+        );
+    }
+}

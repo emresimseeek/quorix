@@ -55,6 +55,7 @@ quorix-cluster.workspace = true
 quorix-security.workspace = true
 quorix-sql-ppl.workspace = true
 quorix-ml.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

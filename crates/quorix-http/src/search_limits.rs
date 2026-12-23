@@ -286,6 +286,17 @@ pub(crate) fn check_expensive(
     })
 }
 
+/// Tells every `query_string` of the query that its wildcard, prefix, regexp and fuzzy terms may
+/// not run. They are only known once the string is parsed, which happens per shard.
+pub(crate) fn forbid_expensive_query_strings(query: &mut Query) {
+    let _ = visit_mut(query, &mut |q| {
+        if let Query::QueryString(qs) = q {
+            qs.allow_expensive = false;
+        }
+        Ok(())
+    });
+}
+
 /// Rejects aggregations whose filters run only while `search.allow_expensive_queries` is true.
 pub(crate) fn check_expensive_aggs(
     tree: &AggTree,
