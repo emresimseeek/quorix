@@ -43,34 +43,27 @@ jobs:
           path: ${{ runner.temp }}/notes.md
           if-no-files-found: error
 
-  # The tests run here only if CI has not passed for this commit already.
+  # Only a commit that CI has passed is released. No job of this workflow is ever skipped for it:
+  # a skipped job also skips everything that depends on it later.
   tested:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       actions: read
-    outputs:
-      runs: ${{ steps.ci.outputs.runs }}
     steps:
-      - id: ci
-        env:
+      - env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           runs="$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --status success --json databaseId --jq length)"
-          echo "runs=$runs" >> "$GITHUB_OUTPUT"
-
-  checks:
-    needs: [notes, tested]
-    if: needs.tested.outputs.runs == '0'
-    uses: ./.github/workflows/ci.yml
+          if [ "$runs" = 0 ]; then
+            echo "::error::CI has not passed for $GITHUB_SHA; run it, then run this job again"
+            exit 1
+          fi
 
   # Profile-guided optimised binaries for all three targets.
   build:
-    needs: [notes, tested, checks]
-    if: >-
-      !cancelled() && needs.notes.result == 'success' && needs.tested.result == 'success' &&
-      (needs.checks.result == 'success' || needs.checks.result == 'skipped')
+    needs: [notes, tested]
     uses: ./.github/workflows/release-pgo-bolt.yml
 
   package:
@@ -121,7 +114,6 @@ jobs:
 
   image:
     needs: package
-    if: ${{ !cancelled() && needs.package.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -171,7 +163,6 @@ jobs:
 
   release:
     needs: [package, image]
-    if: ${{ !cancelled() && needs.package.result == 'success' && needs.image.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
