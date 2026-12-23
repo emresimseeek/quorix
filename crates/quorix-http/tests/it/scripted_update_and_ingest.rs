@@ -371,13 +371,13 @@ async fn update_by_query_and_reindex_execute_painless_script() {
 }
 
 #[test]
-fn ingest_pipeline_script_processor_mutates_and_drops() {
+fn ingest_pipeline_script_processor_mutates_and_keeps_op_as_a_field() {
     let pipeline_json = br#"{
         "description": "painless script test",
         "processors": [
             {
                 "script": {
-                    "source": "if (ctx._source.drop == true) { ctx.op = 'delete'; } else { ctx._source.score = ctx._source.score + params.bonus; }",
+                    "source": "if (ctx.drop == true) { ctx.op = 'delete'; } else { ctx.score = ctx.score + params.bonus; }",
                     "params": { "bonus": 100 }
                 }
             }
@@ -406,5 +406,11 @@ fn ingest_pipeline_script_processor_mutates_and_drops() {
     )
     .unwrap();
     execute_pipeline(&pipeline, &mut drop_doc, &no_lookup, false, 0).unwrap();
-    assert!(drop_doc.dropped);
+    // Only the `drop` processor discards a document; `ctx.op` is an ordinary field here.
+    assert!(!drop_doc.dropped);
+    let encoded: Value = serde_json::from_slice(&drop_doc.source_to_json_bytes()).unwrap();
+    assert_eq!(
+        encoded,
+        serde_json::json!({"score": 1, "drop": true, "op": "delete"})
+    );
 }

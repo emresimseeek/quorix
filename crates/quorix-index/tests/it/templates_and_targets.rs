@@ -103,8 +103,8 @@ fn component_composed_of_order_and_inline_override() {
     assert!(resolved.data_stream.as_ref().unwrap().hidden);
 
     let settings: Value = serde_json::from_str(resolved.settings_json.as_deref().unwrap()).unwrap();
-    assert_eq!(settings["number_of_shards"], 4); // comp-override beat comp-base
-    assert_eq!(settings["refresh_interval"], "1s"); // inline beat comp-base
+    assert_eq!(settings["index"]["number_of_shards"], 4); // comp-override beat comp-base
+    assert_eq!(settings["index"]["refresh_interval"], "1s"); // inline beat comp-base
 
     let mappings: Value = serde_json::from_str(resolved.mappings_json.as_deref().unwrap()).unwrap();
     assert_eq!(mappings["properties"]["host"]["type"], "keyword");
@@ -115,8 +115,8 @@ fn component_composed_of_order_and_inline_override() {
     let merged =
         merge_create_index_body(&resolved, br#"{"settings":{"number_of_shards":1}}"#).unwrap();
     let merged_val: Value = serde_json::from_slice(&merged).unwrap();
-    assert_eq!(merged_val["settings"]["number_of_shards"], 1);
-    assert_eq!(merged_val["settings"]["refresh_interval"], "1s");
+    assert_eq!(merged_val["settings"]["index"]["number_of_shards"], 1);
+    assert_eq!(merged_val["settings"]["index"]["refresh_interval"], "1s");
 }
 
 #[test]
@@ -239,8 +239,8 @@ fn legacy_fallback_merges_by_ascending_order_and_loses_to_composable() {
     assert!(resolved.source_name.is_none());
     assert_eq!(resolved.matched_legacy, vec!["legacy-low", "legacy-high"]);
     let settings: Value = serde_json::from_str(resolved.settings_json.as_deref().unwrap()).unwrap();
-    assert_eq!(settings["number_of_shards"], 2);
-    assert_eq!(settings["number_of_replicas"], 0);
+    assert_eq!(settings["index"]["number_of_shards"], 2);
+    assert_eq!(settings["index"]["number_of_replicas"], 0);
 
     // Add a composable template; it MUST win exclusively over legacy templates.
     store
@@ -265,8 +265,8 @@ fn legacy_fallback_merges_by_ascending_order_and_loses_to_composable() {
     assert_eq!(resolved.source_name.as_deref(), Some("composable-app"));
     assert!(resolved.matched_legacy.is_empty());
     let settings: Value = serde_json::from_str(resolved.settings_json.as_deref().unwrap()).unwrap();
-    assert_eq!(settings["number_of_shards"], 5);
-    assert!(settings.get("number_of_replicas").is_none());
+    assert_eq!(settings["index"]["number_of_shards"], 5);
+    assert!(settings["index"].get("number_of_replicas").is_none());
 }
 
 #[test]

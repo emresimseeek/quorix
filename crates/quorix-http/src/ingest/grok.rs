@@ -205,9 +205,19 @@ mod tests {
     #[test]
     fn runaway_backtracking_fails_instead_of_hanging() {
         let mut defs = BTreeMap::new();
+        let input = format!("{}b", "a".repeat(64));
+        // Without look-around the expression runs on the linear engine and just does not match.
         defs.insert("EVIL".to_owned(), "(a+)+$".to_owned());
         let compiled = compile_grok("%{EVIL}", &defs).unwrap();
-        let input = format!("{}b", "a".repeat(64));
-        assert!(compiled.regex.captures(&input).is_err());
+        assert!(matches!(compiled.regex.captures(&input), Ok(None)));
+        // Look-around needs backtracking, which the limit has to stop.
+        defs.insert("EVIL".to_owned(), "((?=a)a+)+$".to_owned());
+        let compiled = compile_grok("%{EVIL}", &defs).unwrap();
+        assert!(matches!(
+            compiled.regex.captures(&input),
+            Err(fancy_regex::Error::RuntimeError(
+                fancy_regex::RuntimeError::BacktrackLimitExceeded
+            ))
+        ));
     }
 }
