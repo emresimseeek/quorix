@@ -3928,6 +3928,17 @@ impl SingleNodeEngine {
         uuid: IndexUuid,
         metadata: Arc<IndexMetadata>,
     ) -> QuorixResult<IndexShard> {
+        self.build_shard_with_ids(name, uuid, metadata, &[])
+    }
+
+    /// Builds a shard whose field registry keeps the field ids that `stored` names.
+    pub(crate) fn build_shard_with_ids(
+        &self,
+        name: &str,
+        uuid: IndexUuid,
+        metadata: Arc<IndexMetadata>,
+        stored: &[(u32, String)],
+    ) -> QuorixResult<IndexShard> {
         let file_store = match &self.persistence {
             Some(p) => p.segment_file_store(name, uuid)?,
             None => None,
@@ -3974,7 +3985,7 @@ impl SingleNodeEngine {
             Box::new(quorix_common::SimRng::from_seed(11)),
         )?;
         let index_analyzers = self.build_index_analyzer_registry(&metadata.settings.extra)?;
-        let registry = FieldIdRegistry::from_mapping(&metadata.mapping);
+        let registry = FieldIdRegistry::seeded(stored, &metadata.mapping);
         {
             fn collect<'a>(
                 prefix: &str,
@@ -4139,12 +4150,20 @@ impl SingleNodeEngine {
                     "recovered index [{name}] missing from cluster state"
                 ))
             })?;
-        let shard = Arc::new(self.build_shard(name, uuid, metadata)?);
+        let mut opened = Vec::with_capacity(segments.len());
+        let mut stored: Vec<(u32, String)> = Vec::new();
+        for (ulid, path, qseg_bytes_len, file_xxh3_128) in segments {
+            let qseg = open_qseg(&path)?;
+            if let Some(infos) = qseg.read_field_infos()? {
+                stored.extend(infos.fields.into_iter().map(|f| (f.field_id, f.name)));
+            }
+            opened.push((ulid, qseg, qseg_bytes_len, file_xxh3_128));
+        }
+        let shard = Arc::new(self.build_shard_with_ids(name, uuid, metadata, &stored)?);
         {
             let mut state = Self::lock(&shard);
-            let mut readers_snapshot = Vec::with_capacity(segments.len());
-            for (ulid, path, qseg_bytes_len, file_xxh3_128) in segments {
-                let qseg = open_qseg(&path)?;
+            let mut readers_snapshot = Vec::with_capacity(opened.len());
+            for (ulid, qseg, qseg_bytes_len, file_xxh3_128) in opened {
                 let doc_count = qseg.doc_count();
                 state.sink.register_recovered(ulid, Arc::clone(&qseg));
                 state.registered_flushes.insert(ulid);
