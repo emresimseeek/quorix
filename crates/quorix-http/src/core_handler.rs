@@ -867,36 +867,25 @@ fn parse_optional_query_f64(
     }
 }
 
-fn resolve_search_expression<'a>(
-    engine: &SingleNodeEngine,
-    expr: Option<&'a str>,
-) -> QuorixResult<(Option<&'a str>, Option<quorix_cluster::RemoteClusterConfig>)> {
-    let Some(raw) = expr else {
-        return Ok((None, None));
-    };
-    let (alias, pattern) = quorix_cluster::parse_ccs_target(raw);
-    let Some(alias) = alias else {
-        return Ok((Some(raw), None));
-    };
-    let config =
-        engine
-            .remote_clusters()
-            .get(alias)
-            .ok_or_else(|| QuorixError::IllegalArgument {
-                reason: format!("no remote cluster configured with alias [{alias}]"),
-            })?;
-    Ok((Some(pattern), Some(config)))
-}
-
-fn inject_ccs_clusters(out: &mut Vec<u8>, remote: &quorix_cluster::RemoteClusterConfig) {
-    if out.last() == Some(&b'}') {
-        out.pop();
+/// Refuses names of indices on a remote cluster (`remote:index`): nothing may be answered from
+/// local indices in their place.
+fn refuse_remote_indices(expr: Option<&str>) -> QuorixResult<()> {
+    let remote = expr
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .find(|name| {
+            // Date math names (`<logs-{now/d{yyyy|+01:00}}>`) may hold a colon.
+            !name.starts_with('<') && !name.starts_with("-<") && name.contains(':')
+        });
+    match remote {
+        None => Ok(()),
+        Some(name) => Err(QuorixError::IllegalArgument {
+            reason: format!(
+                "cross-cluster search is not supported: [{name}] names an index of a remote cluster"
+            ),
+        }),
     }
-    out.extend_from_slice(
-        b",\"_clusters\":{\"total\":1,\"successful\":1,\"skipped\":0,\"remote_cluster\":",
-    );
-    crate::json_out::write_json_str(out, &remote.alias);
-    out.extend_from_slice(b"}}");
 }
 
 fn source_field_value<'a>(
@@ -2558,13 +2547,11 @@ pub(crate) fn run_search(
     }
 
     // A point in time brings its own indices and segments.
-    let mut remote_cluster = None;
     let open_scope = match &request.pit {
         Some(pit) => engine.open_pit_scope(pit, sec)?,
         None => {
-            let (local_expr, remote) = resolve_search_expression(engine, expr)?;
-            remote_cluster = remote;
-            let resolved = engine.resolve_search_targets(local_expr, ignore, allow)?;
+            refuse_remote_indices(expr)?;
+            let resolved = engine.resolve_search_targets(expr, ignore, allow)?;
             let resolved = engine.searchable_targets(resolved, sec)?;
             let mut opened = engine.open_search_scope(resolved)?;
             opened.stats_groups = crate::stats_counters::search_stats_groups(effective_body);
@@ -2622,9 +2609,6 @@ pub(crate) fn run_search(
         result.failures = failures;
         result.suggest_json = Some(suggest_json);
         write_search_response(out, &result, parsed.omit_total, status, None);
-        if let Some(remote) = remote_cluster {
-            inject_ccs_clusters(out, &remote);
-        }
         return Ok(());
     }
 
@@ -2667,7 +2651,6 @@ pub(crate) fn run_search(
         && !parsed.profile
         && !parsed.verbose_pipeline
         && active_pipeline.is_none()
-        && remote_cluster.is_none()
         && status.is_none()
         && !body_has_dynamic_token
         && sec.dls.is_unrestricted()
@@ -2864,9 +2847,6 @@ pub(crate) fn run_search(
     }
     #[cfg(not(any(feature = "all-plugins", feature = "plugin-relevance")))]
     let _ = search_started;
-    if let Some(remote) = remote_cluster {
-        inject_ccs_clusters(out, &remote);
-    }
     Ok(())
 }
 

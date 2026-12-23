@@ -64,6 +64,7 @@ Answers are compared with a real OpenSearch 3.10.1 node; most requests match, so
 
 - an index is not split over nodes: each copy is complete, so one node must hold the whole index
 - index files are Quorix segments, and JVM plugins do not load
+- searches on indices of a remote cluster (`remote:index`) are refused
 
 Please report differences with the [compatibility label](https://github.com/emresimseeek/quorix/issues?q=label%3Acompatibility).
 

@@ -397,7 +397,7 @@ async fn wlm_five_routes_stats_and_429_quota_rejection() {
 }
 
 #[tokio::test]
-async fn ccs_remote_info_and_remote_search() {
+async fn remote_info_and_refused_remote_search() {
     let node = Node::start().await;
     node.engine
         .remote_clusters()
@@ -426,18 +426,16 @@ async fn ccs_remote_info_and_remote_search() {
         .await;
     assert_eq!(resp.status, StatusCode::CREATED);
 
-    let resp = node.get("/remote_a:logs-*/_search").await;
-    assert_eq!(resp.status, StatusCode::OK);
-    let body = resp.json();
-    assert_eq!(body["_clusters"]["total"], 1);
-    assert_eq!(body["_clusters"]["successful"], 1);
-    assert_eq!(body["_clusters"]["skipped"], 0);
-    assert_eq!(body["hits"]["total"]["value"], 1);
-
-    // Unknown remote alias fails with 400.
-    let resp = node.get("/does_not_exist:logs-*/_search").await;
-    assert_eq!(resp.status, StatusCode::BAD_REQUEST);
-    assert_eq!(resp.json()["error"]["type"], "illegal_argument_exception");
+    // Never answered from the local index, with a configured remote cluster or without one.
+    for path in [
+        "/remote_a:logs-*/_search",
+        "/logs-1,remote_a:logs-1/_search",
+        "/does_not_exist:logs-*/_search",
+    ] {
+        let resp = node.get(path).await;
+        assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{path}");
+        assert_eq!(resp.json()["error"]["type"], "illegal_argument_exception");
+    }
 
     node.shutdown().await;
 }
