@@ -32,8 +32,8 @@ fn split_number(text: &str) -> Option<(f64, &str)> {
 
 /// Parses a distance such as `200km` into meters. A bare number is meters.
 pub fn parse_distance_meters(text: &str) -> Result<f64, ScriptError> {
-    let (number, unit) =
-        split_number(text).ok_or_else(|| illegal(format!("failed to parse [{text}] as a distance")))?;
+    let (number, unit) = split_number(text)
+        .ok_or_else(|| illegal(format!("failed to parse [{text}] as a distance")))?;
     let factor = match unit {
         "" | "m" | "meters" | "meter" => 1.0,
         "km" | "kilometers" | "kilometer" => 1000.0,
@@ -121,8 +121,9 @@ pub fn decay_value(shape: DecayShape, scale: f64, decay: f64, distance: f64) -> 
 /// Java `String.hashCode`.
 #[must_use]
 pub fn java_string_hash(text: &str) -> i32 {
-    text.encode_utf16()
-        .fold(0i32, |h, unit| h.wrapping_mul(31).wrapping_add(i32::from(unit)))
+    text.encode_utf16().fold(0i32, |h, unit| {
+        h.wrapping_mul(31).wrapping_add(i32::from(unit))
+    })
 }
 
 /// The `randomScore` of OpenSearch: a value in `[0, 1)` from the seed, the index and the
@@ -163,7 +164,10 @@ mod tests {
     fn decay_is_one_at_zero_distance_and_falls() {
         for shape in [DecayShape::Linear, DecayShape::Exp, DecayShape::Gauss] {
             assert!((decay_value(shape, 10.0, 0.5, 0.0) - 1.0).abs() < 1e-12);
-            assert!((decay_value(shape, 10.0, 0.5, 10.0) - 0.5).abs() < 1e-9 || shape == DecayShape::Linear);
+            assert!(
+                (decay_value(shape, 10.0, 0.5, 10.0) - 0.5).abs() < 1e-9
+                    || shape == DecayShape::Linear
+            );
             assert!(decay_value(shape, 10.0, 0.5, 20.0) < decay_value(shape, 10.0, 0.5, 5.0));
         }
     }

@@ -1197,7 +1197,11 @@ fn insert_derived_fields(
         }
         if !spec.properties.is_empty() {
             let raw = serde_json::to_string(&spec.properties).unwrap_or_default();
-            set_meta_value(&mut field, FIELD_META_DERIVED_PROPERTIES, Some(raw.as_str()));
+            set_meta_value(
+                &mut field,
+                FIELD_META_DERIVED_PROPERTIES,
+                Some(raw.as_str()),
+            );
         }
         target.insert(name, field);
     }

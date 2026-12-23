@@ -188,7 +188,9 @@ impl ScriptSpec {
             return Ok(());
         }
         if !self.lang.eq_ignore_ascii_case(DEFAULT_SCRIPT_LANG)
-            && !self.lang.eq_ignore_ascii_case(crate::expression_lang::EXPRESSION_LANG)
+            && !self
+                .lang
+                .eq_ignore_ascii_case(crate::expression_lang::EXPRESSION_LANG)
         {
             return Err(QuorixError::IllegalArgument {
                 reason: format!(
@@ -1046,7 +1048,10 @@ impl CompiledSearchScript {
     /// Compiles `spec` to Tier-0 bytecode immediately.
     pub fn compile(spec: &ScriptSpec, context: ScriptContext) -> QuorixResult<Self> {
         spec.validate()?;
-        let source = if spec.lang.eq_ignore_ascii_case(crate::expression_lang::EXPRESSION_LANG) {
+        let source = if spec
+            .lang
+            .eq_ignore_ascii_case(crate::expression_lang::EXPRESSION_LANG)
+        {
             crate::expression_lang::to_painless(&spec.source)?
         } else {
             spec.source.clone()
@@ -1069,7 +1074,9 @@ impl CompiledSearchScript {
 
         let references_source = script_references_source(&rewritten_source);
 
-        let is_expression = spec.lang.eq_ignore_ascii_case(crate::expression_lang::EXPRESSION_LANG);
+        let is_expression = spec
+            .lang
+            .eq_ignore_ascii_case(crate::expression_lang::EXPRESSION_LANG);
         let tier0 = compile_tier0(rewritten_source.as_str(), context).map_err(|err| {
             if is_expression {
                 quorix_painless::script_failure(
@@ -1543,7 +1550,10 @@ fn runtime_failure(err: &quorix_painless::ScriptError, source: &str, lang: &str)
         source,
         lang,
         None,
-        Some(quorix_common::CausedBy::new(err.cause_type(), err.to_string())),
+        Some(quorix_common::CausedBy::new(
+            err.cause_type(),
+            err.to_string(),
+        )),
     )
 }
 
@@ -1556,6 +1566,14 @@ fn map_script_err(err: impl std::fmt::Display) -> QuorixError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doc_member_names_are_references() {
+        let fields = extract_doc_field_refs(
+            "doc.price.value + doc['qty'].value + doc.tags[0] + randomScore(7, '_seq_no')",
+        );
+        assert_eq!(fields, ["price", "qty", "tags", "_seq_no"]);
+    }
 
     #[test]
     fn vector_math_helpers_compute_expected_values() {

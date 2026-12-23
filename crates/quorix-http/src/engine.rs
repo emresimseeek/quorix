@@ -7661,7 +7661,8 @@ impl SingleNodeEngine {
         }
         let target = self.resolve_write_alias_target(index)?;
         // An update that can create the document also creates a missing index.
-        let shard = if request.upsert.is_some() || request.doc_as_upsert || request.scripted_upsert {
+        let shard = if request.upsert.is_some() || request.doc_as_upsert || request.scripted_upsert
+        {
             self.ensure_index(target.as_deref().unwrap_or(index))?
         } else {
             self.shard(target.as_deref().unwrap_or(index))?
@@ -8500,12 +8501,19 @@ impl SingleNodeEngine {
         let loaded = shard.mapping_snapshot.load();
         // Derived fields are indexed as the type of their values.
         let mut derived = extract_mapped_derived_fields(&loaded);
-        derived.extend(scope.request_derived.iter().map(|(k, v)| (k.clone(), v.clone())));
+        derived.extend(
+            scope
+                .request_derived
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone())),
+        );
         derived.extend(request.derived.iter().map(|(k, v)| (k.clone(), v.clone())));
         let mapping: Arc<IndexMapping> = if derived.is_empty() {
             Arc::clone(&loaded)
         } else {
-            Arc::new(crate::derived_overlay::mapping_with_derived_types(&loaded, &derived))
+            Arc::new(crate::derived_overlay::mapping_with_derived_types(
+                &loaded, &derived,
+            ))
         };
         req.query = rewrite_query_for_index(&req.query, &mapping)?;
         if scope.segment_range(position).is_empty() {
@@ -10962,7 +10970,7 @@ fn parse_create_settings(body: &[u8]) -> QuorixResult<IndexSettings> {
                 }
             }
         }
-        any.then(|| serde_json::Value::Object(root))
+        any.then_some(serde_json::Value::Object(root))
     }
     #[derive(serde::Deserialize, Default)]
     struct Body {

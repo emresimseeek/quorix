@@ -147,7 +147,10 @@ fn doc_access(chars: &[char], open: usize) -> QuorixResult<(String, usize)> {
             i + ".value".len(),
         ))
     } else if take(".empty") {
-        Ok((format!("({doc}.size() == 0 ? 1.0 : 0.0)"), i + ".empty".len()))
+        Ok((
+            format!("({doc}.size() == 0 ? 1.0 : 0.0)"),
+            i + ".empty".len(),
+        ))
     } else if take(".length") {
         Ok((format!("(double) {doc}.size()"), i + ".length".len()))
     } else {

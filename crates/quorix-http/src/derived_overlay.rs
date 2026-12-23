@@ -11,9 +11,10 @@ use std::sync::{Arc, OnceLock};
 
 use hyper::body::Bytes;
 use quorix_common::{
-    BoxFuture, EffectiveLiveDocs, FieldId, FieldType, IndexMapping, InternalSystemPrivilege, QuorixError, QuorixResult, SecurityContext, SegmentUlid, ShardId,
+    BoxFuture, EffectiveLiveDocs, FieldId, FieldType, IndexMapping, InternalSystemPrivilege,
+    QuorixError, QuorixResult, SecurityContext, SegmentUlid, ShardId,
 };
-use quorix_common::{FieldMapping, DynamicMappingMode};
+use quorix_common::{DynamicMappingMode, FieldMapping};
 use quorix_index::block_join::ScopedBlockJoin;
 use quorix_index::index_sort::{EarlyTermScanResult, IndexSortField, IndexSortSpec};
 use quorix_index::qseg::{FieldBm25Stats, FieldInfoEntry};
@@ -108,7 +109,6 @@ fn looks_like_date(s: &str) -> bool {
         && (b.len() == 10 || b[10] == b'T')
 }
 
-
 /// `mapping` with its derived fields replaced by the real fields they are indexed as, so that
 /// queries are prepared for the type of the values.
 pub(crate) fn mapping_with_derived_types(
@@ -138,11 +138,9 @@ fn json_of(value: &ScriptValue) -> serde_json::Value {
             .map_or(serde_json::Value::Null, serde_json::Value::Number),
         ScriptValue::String(s) => serde_json::Value::String(s.clone()),
         ScriptValue::Array(items) => serde_json::Value::Array(items.iter().map(json_of).collect()),
-        ScriptValue::Object(map) => serde_json::Value::Object(
-            map.iter()
-                .map(|(k, v)| (k.clone(), json_of(v)))
-                .collect(),
-        ),
+        ScriptValue::Object(map) => {
+            serde_json::Value::Object(map.iter().map(|(k, v)| (k.clone(), json_of(v))).collect())
+        }
     }
 }
 
@@ -232,7 +230,11 @@ impl DerivedOverlaySegment {
             .as_ref()
     }
 
-    fn build(&self, slot: &Slot, sec: &SecurityContext) -> Result<Arc<QsegSegmentReader>, QuorixError> {
+    fn build(
+        &self,
+        slot: &Slot,
+        sec: &SecurityContext,
+    ) -> Result<Arc<QsegSegmentReader>, QuorixError> {
         let token = InternalSystemPrivilege::acquire_audited_internal("derived_field_overlay");
         let max_doc = self.inner.doc_count_internal(&token);
         if max_doc > MAX_DERIVED_DOCS {
@@ -340,9 +342,11 @@ impl DerivedOverlaySegment {
             let prepared = engine.prepare_document(&self.index_name, &mapping, 0, &raw)?;
             let tuples = prepared.to_dwpt_fields(&mut registry);
             pool.index_document(&DwptDocument {
-                id: DocumentId::user_provided(doc.to_string()).map_err(|e| QuorixError::Internal {
-                    reason: e.to_string(),
-                    caused_by: None,
+                id: DocumentId::user_provided(doc.to_string()).map_err(|e| {
+                    QuorixError::Internal {
+                        reason: e.to_string(),
+                        caused_by: None,
+                    }
                 })?,
                 op_type: DocOpType::Index,
                 concurrency: quorix_index::ConcurrencyCheck::None,
@@ -560,7 +564,9 @@ impl SegmentReader for DerivedOverlaySegment {
             let overlay = self.overlay(slot, sec)?;
             let id = overlay.field_id_by_name(field_name, sec)?;
             let slot = u32::try_from(slot).ok()?;
-            return Some(FieldId::new(FIELD_ID_OFFSET + slot * SLOT_WIDTH + id.as_u32()));
+            return Some(FieldId::new(
+                FIELD_ID_OFFSET + slot * SLOT_WIDTH + id.as_u32(),
+            ));
         }
         self.inner.field_id_by_name(field_name, sec)
     }
@@ -620,7 +626,8 @@ impl crate::engine::SingleNodeEngine {
         let mut per_target: Vec<Option<Arc<BTreeMap<String, DerivedFieldSpec>>>> =
             Vec::with_capacity(raw.shards.len());
         for shard in &raw.shards {
-            let mut specs = crate::engine::extract_mapped_derived_fields(&shard.mapping_snapshot.load());
+            let mut specs =
+                crate::engine::extract_mapped_derived_fields(&shard.mapping_snapshot.load());
             for (name, spec) in request_derived {
                 specs.insert(name.clone(), spec.clone());
             }

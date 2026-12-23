@@ -25,8 +25,8 @@ use crate::doc_values_bridge::{
     DocValue, DocValuesProvider, EMPTY_FIELD_MESSAGE, GeoPoint, ScriptDocValues,
 };
 use crate::regex_engine::{CompiledPattern, RegexConfig};
-use crate::score_helpers;
 use crate::runtime_error::ScriptError;
+use crate::score_helpers;
 use crate::stdlib_math::{
     Boolean, Double, Float, Integer, Long, Math, compare_f64, java_double_to_string,
     java_float_to_string, max_f32, max_f64, min_f32, min_f64,
@@ -2473,16 +2473,19 @@ impl<'a, 'i> Executor<'a, 'i> {
             }
             "decayGeoLinear" | "decayGeoExp" | "decayGeoGauss" => {
                 let origin = score_helpers::parse_geo_point(&self.exact_string(arg_at(args, 0)?)?)?;
-                let scale = score_helpers::parse_distance_meters(&self.exact_string(arg_at(args, 1)?)?)?;
-                let offset = score_helpers::parse_distance_meters(&self.exact_string(arg_at(args, 2)?)?)?;
+                let scale =
+                    score_helpers::parse_distance_meters(&self.exact_string(arg_at(args, 1)?)?)?;
+                let offset =
+                    score_helpers::parse_distance_meters(&self.exact_string(arg_at(args, 2)?)?)?;
                 let decay = self.to_f64(arg_at(args, 3)?)?;
                 let RegValue::GeoPoint(point) = arg_at(args, 4)? else {
                     return Err(ScriptError::IllegalArgumentMessage(
                         "the last argument of a geo decay function must be a geo point".to_owned(),
                     ));
                 };
-                let distance =
-                    crate::doc_values_bridge::haversin_meters(origin.0, origin.1, point.lat, point.lon);
+                let distance = crate::doc_values_bridge::haversin_meters(
+                    origin.0, origin.1, point.lat, point.lon,
+                );
                 let shape = match method {
                     "decayGeoLinear" => score_helpers::DecayShape::Linear,
                     "decayGeoExp" => score_helpers::DecayShape::Exp,
@@ -2491,11 +2494,15 @@ impl<'a, 'i> Executor<'a, 'i> {
                 score_helpers::decay_value(shape, scale, decay, (distance - offset).max(0.0))
             }
             "decayDateLinear" | "decayDateExp" | "decayDateGauss" => {
-                let origin = score_helpers::parse_date_millis(&self.exact_string(arg_at(args, 0)?)?)?;
-                let scale = score_helpers::parse_time_millis(&self.exact_string(arg_at(args, 1)?)?)?;
-                let offset = score_helpers::parse_time_millis(&self.exact_string(arg_at(args, 2)?)?)?;
+                let origin =
+                    score_helpers::parse_date_millis(&self.exact_string(arg_at(args, 0)?)?)?;
+                let scale =
+                    score_helpers::parse_time_millis(&self.exact_string(arg_at(args, 1)?)?)?;
+                let offset =
+                    score_helpers::parse_time_millis(&self.exact_string(arg_at(args, 2)?)?)?;
                 let decay = self.to_f64(arg_at(args, 3)?)?;
-                let RegValue::Time(time_methods::TimeValue::ZonedDateTime(zoned)) = arg_at(args, 4)?
+                let RegValue::Time(time_methods::TimeValue::ZonedDateTime(zoned)) =
+                    arg_at(args, 4)?
                 else {
                     return Err(ScriptError::IllegalArgumentMessage(
                         "the last argument of a date decay function must be a date".to_owned(),
@@ -2520,9 +2527,9 @@ impl<'a, 'i> Executor<'a, 'i> {
                     let view = ScriptDocValues::new(provider, &field, security)?;
                     match to_owned_doc_value(view.get(0)?) {
                         OwnedDocValue::Int(v) => v.to_string(),
-                        OwnedDocValue::Long(v) | OwnedDocValue::DateMillis(v) | OwnedDocValue::DateNanos(v) => {
-                            v.to_string()
-                        }
+                        OwnedDocValue::Long(v)
+                        | OwnedDocValue::DateMillis(v)
+                        | OwnedDocValue::DateNanos(v) => v.to_string(),
                         OwnedDocValue::Float(v) => java_float_to_string(v),
                         OwnedDocValue::Double(v) => java_double_to_string(v),
                         OwnedDocValue::UnsignedLong(v) => v.to_string(),
@@ -2533,7 +2540,12 @@ impl<'a, 'i> Executor<'a, 'i> {
                 } else {
                     provider.current_doc_id().to_string()
                 };
-                score_helpers::random_score(provider.index_name(), provider.shard_id(), seed, &seed_value)
+                score_helpers::random_score(
+                    provider.index_name(),
+                    provider.shard_id(),
+                    seed,
+                    &seed_value,
+                )
             }
             _ => {
                 return Err(ScriptError::IllegalArgumentMessage(format!(

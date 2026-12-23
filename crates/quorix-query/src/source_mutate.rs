@@ -176,6 +176,15 @@ impl CompiledSourceMutator {
             .map_insert(ctx_handle, k_now, DefValue::from_i64(input.now_millis))
             .map_err(map_script_err)?;
 
+        let k_underscore_now = self.arena.alloc_str("_now").map_err(map_script_err)?;
+        self.arena
+            .map_insert(
+                ctx_handle,
+                k_underscore_now,
+                DefValue::from_i64(input.now_millis),
+            )
+            .map_err(map_script_err)?;
+
         let inputs = Tier0Inputs::new().with_params(params_dv).with_ctx(ctx_dv);
         self.vm
             .execute(&self.bytecode, &mut self.arena, &inputs)

@@ -538,24 +538,36 @@ where
 {
     execute_script_terms_agg_ordered(
         script,
-        size,
-        min_doc_count,
-        &[],
-        false,
+        ScriptTermsParams {
+            size,
+            min_doc_count,
+            order: &[],
+            numeric_as_double: false,
+        },
         segments,
         sec,
         fill_mask,
     )
 }
 
+/// Size, ordering and key typing of a `terms` aggregation over a script.
+#[derive(Clone, Copy)]
+pub struct ScriptTermsParams<'a> {
+    /// Number of buckets returned.
+    pub size: usize,
+    /// Minimum document count of a bucket.
+    pub min_doc_count: u64,
+    /// Bucket order.
+    pub order: &'a [crate::ast::TermsOrderCriterion],
+    /// Whether numeric keys are doubles (a script next to a field).
+    pub numeric_as_double: bool,
+}
+
 /// Executes a `terms` aggregation with a Painless `script` value source,
 /// honoring `order` criteria before truncating to `size`.
 pub fn execute_script_terms_agg_ordered<F>(
     script: &ScriptSpec,
-    size: usize,
-    min_doc_count: u64,
-    order: &[crate::ast::TermsOrderCriterion],
-    numeric_as_double: bool,
+    params: ScriptTermsParams<'_>,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
     mut fill_mask: F,
@@ -563,6 +575,12 @@ pub fn execute_script_terms_agg_ordered<F>(
 where
     F: FnMut(usize, u32, &mut SelectionMask),
 {
+    let ScriptTermsParams {
+        size,
+        min_doc_count,
+        order,
+        numeric_as_double,
+    } = params;
     let mut counts: BTreeMap<String, u64> = BTreeMap::new();
     // Keys that came from numbers: whole numbers or fractions.
     let mut kinds: BTreeMap<String, bool> = BTreeMap::new();

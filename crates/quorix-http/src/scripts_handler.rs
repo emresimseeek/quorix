@@ -246,7 +246,8 @@ fn op_put_script(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> Qu
 
     if let (Some(script_context), false) = (explicit_context, is_template)
         && lang.eq_ignore_ascii_case("painless")
-        && let Err(err) = quorix_search::quorix_painless::compile_tier0(source.as_str(), script_context)
+        && let Err(err) =
+            quorix_search::quorix_painless::compile_tier0(source.as_str(), script_context)
     {
         return Err(err.to_script_failure(&source, "painless"));
     }

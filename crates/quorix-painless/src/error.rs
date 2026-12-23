@@ -184,6 +184,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn script_failure_shows_a_window_around_the_offset() {
+        let source = "_score * foo bar + doc['myParent.weight'].value";
+        let err = script_failure("compile error", source, "painless", Some(13), None);
+        assert_eq!(err.error_type(), "script_exception");
+        assert_eq!(err.status_code(), 400);
+        let QuorixError::Script(failure) = err else {
+            panic!("expected a script failure");
+        };
+        let position = failure.details.position.expect("position");
+        assert_eq!((position.offset, position.start, position.end), (13, 0, 38));
+        assert_eq!(failure.details.script_stack.len(), 2);
+        assert!(failure.details.script_stack[0].ends_with(" ..."));
+        assert_eq!(
+            failure.details.script_stack[1],
+            format!("{}^---- HERE", " ".repeat(13))
+        );
+    }
+
+    #[test]
     fn compile_error_maps_to_script_exception_details() {
         let err = CompileError::new(3, 7, 42, "unexpected token ['!~']", "!~");
         assert_eq!(err.line, 3);

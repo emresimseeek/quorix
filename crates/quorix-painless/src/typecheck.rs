@@ -2666,9 +2666,74 @@ fn compound_assignable(target: &PainlessType, computed: &PainlessType) -> bool {
     is_assignable(target, computed)
 }
 
+fn is_true_literal(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Literal {
+            value: Literal::Bool(true),
+            ..
+        }
+    )
+}
+
+/// Whether a loop body has a `break`, `return` or `throw` that can end the loop.
+fn can_leave_loop(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Break { .. } | Stmt::Return { .. } | Stmt::Throw { .. } => true,
+        Stmt::Block(block) => block.statements.iter().any(can_leave_loop),
+        Stmt::If {
+            then_branch,
+            else_branch,
+            ..
+        } => can_leave_loop(then_branch) || else_branch.as_deref().is_some_and(can_leave_loop),
+        Stmt::For { body, .. }
+        | Stmt::ForEach { body, .. }
+        | Stmt::While { body, .. }
+        | Stmt::DoWhile { body, .. } => can_leave_loop(body),
+        Stmt::Try {
+            body,
+            catches,
+            finally,
+            ..
+        } => {
+            body.statements.iter().any(can_leave_loop)
+                || catches
+                    .iter()
+                    .any(|c| c.body.statements.iter().any(can_leave_loop))
+                || finally
+                    .as_ref()
+                    .is_some_and(|f| f.statements.iter().any(can_leave_loop))
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doc_member_is_shorthand_for_index() {
+        compile_to_ir("return doc.price.value;", ScriptContext::Field).expect("compile");
+        compile_to_ir("return doc.tags[0];", ScriptContext::Field).expect("compile");
+    }
+
+    #[test]
+    fn getter_shorthand_reads_bean_property() {
+        compile_to_ir(
+            "return Instant.ofEpochMilli(0L).atZone(ZoneId.of('UTC')).dayOfWeekEnum.value;",
+            ScriptContext::Field,
+        )
+        .expect("compile");
+    }
+
+    #[test]
+    fn endless_loop_without_exit_is_refused() {
+        let err = compile_to_ir("while (true) { int x = 1; }", ScriptContext::Field)
+            .expect_err("must not compile");
+        assert!(err.to_string().contains("no paths escape from while loop"));
+        compile_to_ir("while (true) { break; }", ScriptContext::Field).expect("compile");
+    }
 
     #[test]
     fn integer_division_stays_integral() {
@@ -2713,47 +2778,5 @@ mod tests {
             allowlist::compatibility_score(allowlist::TypeDesc::String, &PainlessType::Int)
                 .is_none()
         );
-    }
-}
-
-fn is_true_literal(expr: &Expr) -> bool {
-    matches!(
-        expr,
-        Expr::Literal {
-            value: Literal::Bool(true),
-            ..
-        }
-    )
-}
-
-/// Whether a loop body has a `break`, `return` or `throw` that can end the loop.
-fn can_leave_loop(stmt: &Stmt) -> bool {
-    match stmt {
-        Stmt::Break { .. } | Stmt::Return { .. } | Stmt::Throw { .. } => true,
-        Stmt::Block(block) => block.statements.iter().any(can_leave_loop),
-        Stmt::If {
-            then_branch,
-            else_branch,
-            ..
-        } => can_leave_loop(then_branch) || else_branch.as_deref().is_some_and(can_leave_loop),
-        Stmt::For { body, .. }
-        | Stmt::ForEach { body, .. }
-        | Stmt::While { body, .. }
-        | Stmt::DoWhile { body, .. } => can_leave_loop(body),
-        Stmt::Try {
-            body,
-            catches,
-            finally,
-            ..
-        } => {
-            body.statements.iter().any(can_leave_loop)
-                || catches
-                    .iter()
-                    .any(|c| c.body.statements.iter().any(can_leave_loop))
-                || finally
-                    .as_ref()
-                    .is_some_and(|f| f.statements.iter().any(can_leave_loop))
-        }
-        _ => false,
     }
 }
