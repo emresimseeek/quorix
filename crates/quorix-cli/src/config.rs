@@ -78,6 +78,12 @@ pub struct HealthArgs {
     pub url: String,
     /// Skip TLS certificate verification (self-signed node certificates).
     pub insecure: bool,
+    /// Also require that the node has found its cluster manager (`--joined`).
+    pub joined: bool,
+    /// User name for the request (`--user`); the password is read from `password_env`.
+    pub user: Option<String>,
+    /// Name of the environment variable that holds the password (`--password-env`).
+    pub password_env: Option<String>,
 }
 
 /// Parses the arguments after `quorix health`.
@@ -88,6 +94,9 @@ where
     let mut args = HealthArgs {
         url: "http://127.0.0.1:9200".to_owned(),
         insecure: false,
+        joined: false,
+        user: None,
+        password_env: None,
     };
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -97,13 +106,24 @@ where
                 })?;
             }
             "--insecure" => args.insecure = true,
+            "--joined" => args.joined = true,
+            flag @ ("--user" | "--password-env") => {
+                let value = iter.next().ok_or_else(|| QuorixError::IllegalArgument {
+                    reason: format!("flag [{flag}] requires a value"),
+                })?;
+                if flag == "--user" {
+                    args.user = Some(value);
+                } else {
+                    args.password_env = Some(value);
+                }
+            }
             other if other.starts_with("--url=") => {
                 args.url = other.trim_start_matches("--url=").to_owned();
             }
             other => {
                 return Err(QuorixError::IllegalArgument {
                     reason: format!(
-                        "unknown health argument [{other}]; use [--url URL] [--insecure]"
+                        "unknown health argument [{other}]; use [--url URL] [--insecure] [--joined] [--user NAME --password-env VAR]"
                     ),
                 });
             }
@@ -2160,5 +2180,21 @@ http.tls.client_auth: true
             parse_cli_args(["health", "--url", "https://h:9200", "--insecure"]).expect("parse");
         assert!(matches!(&action, CliAction::Health(a) if a.url == "https://h:9200" && a.insecure));
         assert!(parse_cli_args(["health", "--bogus"]).is_err());
+        let action = parse_cli_args([
+            "health",
+            "--joined",
+            "--user",
+            "admin",
+            "--password-env",
+            "PW",
+        ])
+        .expect("parse");
+        assert!(matches!(
+            &action,
+            CliAction::Health(a) if a.joined
+                && a.user.as_deref() == Some("admin")
+                && a.password_env.as_deref() == Some("PW")
+        ));
+        assert!(parse_cli_args(["health", "--user"]).is_err());
     }
 }
