@@ -1153,6 +1153,24 @@ impl IsmConditions {
             }
             Some(single) => cron.push(CronCondition::from_json(single)?),
         }
+        let given = [
+            min_index_age_ms.is_some(),
+            min_doc_count.is_some(),
+            min_size_bytes.is_some(),
+            !cron.is_empty(),
+            min_rollover_age_ms.is_some(),
+            no_alias.is_some(),
+            min_state_age.is_some(),
+        ];
+        if given.iter().filter(|g| **g).count() > 1 {
+            return Err("Cannot provide more than one Transition condition".to_owned());
+        }
+        if min_doc_count == Some(0) {
+            return Err("Transition doc count condition must be greater than 0".to_owned());
+        }
+        if min_size_bytes == Some(0) {
+            return Err("Transition size condition must be greater than 0".to_owned());
+        }
         Ok(Self {
             min_index_age_ms,
             min_state_age,
@@ -1756,7 +1774,7 @@ mod tests {
                   {"allocation": {"require": {"a": "b"}, "include": {}, "exclude": {}, "wait_for": "1m"}}
                 ],
                 "transitions": [
-                  {"state_name": "warm", "conditions": {"min_index_age": "1d", "min_state_age": "30m", "min_doc_count": 1, "min_size": "1gb", "min_primary_shard_size": "512mb", "no_alias": true, "cron": [{"expression": "0 5 * * *", "timezone": "UTC"}]}}
+                  {"state_name": "warm", "conditions": {"min_state_age": "30m"}}
                 ]
               },
               {"name": "warm", "actions": [], "transitions": []}
@@ -1785,12 +1803,23 @@ mod tests {
         let conditions = &policy.states[0].transitions[0].conditions;
         assert!(conditions.has_any());
         assert_eq!(conditions.min_state_age, Some(30 * 60_000));
-        assert_eq!(conditions.no_alias, Some(true));
         let rendered = policy.to_envelope_json().to_json_string();
         let reparsed = super::super::json::parse_json(&rendered).expect("render valid");
         let policy2 =
             IsmPolicy::from_json_with_id(&reparsed, Some("p1"), 1234).expect("reparse policy");
         assert_eq!(policy.states, policy2.states);
+    }
+
+    #[test]
+    fn transition_allows_one_condition_only() {
+        let two = super::super::json::parse_json(r#"{"min_index_age": "1d", "min_doc_count": 5}"#)
+            .expect("json");
+        assert_eq!(
+            IsmConditions::from_json(&two).expect_err("two conditions"),
+            "Cannot provide more than one Transition condition"
+        );
+        let one = super::super::json::parse_json(r#"{"min_doc_count": 5}"#).expect("json");
+        assert!(IsmConditions::from_json(&one).is_ok());
     }
 
     #[test]

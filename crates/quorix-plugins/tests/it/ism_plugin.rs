@@ -1000,7 +1000,7 @@ fn official_ism_stories_policy_crud_concurrency_add_explain_change_retry_remove_
 fn policy_json_parse_and_template_wire_round_trip() {
     let body = simple_policy_json(
         "hot",
-        r#"[{"name":"hot","actions":[{"rollover":{"min_size":"10gb","min_doc_count":100,"min_index_age":"1d","min_primary_shard_size":"5gb","copy_alias":true}},{"notification":{"destination":"slack","message_template":"{{index}} in {{state}}"}}],"transitions":[{"state_name":"warm","conditions":{"min_index_age":"2d","min_doc_count":5,"min_size":"1gb","min_primary_shard_size":"512mb","cron":[{"expression":"0 5 * * *","timezone":"UTC"}]}}]},{"name":"warm","actions":[{"allocation":{"require":{"zone":"a"},"include":{},"exclude":{},"wait_for":"1m"}}],"transitions":[]}]"#,
+        r#"[{"name":"hot","actions":[{"rollover":{"min_size":"10gb","min_doc_count":100,"min_index_age":"1d","min_primary_shard_size":"5gb","copy_alias":true}},{"notification":{"destination":"slack","message_template":"{{index}} in {{state}}"}}],"transitions":[{"state_name":"warm","conditions":{"min_index_age":"2d"}}]},{"name":"warm","actions":[{"allocation":{"require":{"zone":"a"},"include":{},"exclude":{},"wait_for":"1m"}}],"transitions":[]}]"#,
         r#"[{"index_patterns":["logs-*"],"priority":100}]"#,
     );
     let policy =

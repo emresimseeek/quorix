@@ -494,6 +494,7 @@ fn op_cluster_state(
             if let Some(index) = view.index(name) {
                 crate::cluster_report::write_term_and_sync(&mut out, index);
             }
+            crate::rollover_info::write_json(&mut out, meta);
             out.push(b'}');
         }
         out.extend_from_slice(b"}}");

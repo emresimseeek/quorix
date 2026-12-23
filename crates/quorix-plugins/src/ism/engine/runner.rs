@@ -430,7 +430,9 @@ fn conditions_met(
     if let Some(age) = conditions.min_rollover_age_ms
         && m.rt
             .rolled_over_at_ms
-            .is_some_and(|at| now.saturating_sub(at) >= age)
+            .map(|at| now.saturating_sub(at))
+            .or(metrics.rollover_age_ms)
+            .is_some_and(|since| since >= age)
     {
         return true;
     }
@@ -938,6 +940,7 @@ impl IsmEngine {
             .iter()
             .any(|t| t.conditions.min_rollover_age_ms.is_some())
             && m.rt.rolled_over_at_ms.is_none()
+            && metrics.rollover_age_ms.is_none()
         {
             return Outcome::Failed(
                 format!(
@@ -992,6 +995,14 @@ impl IsmEngine {
                         None,
                     );
                 };
+                if let Some(age) = metrics.rollover_age_ms {
+                    m.rt.rolled_over = true;
+                    m.rt.rolled_over_at_ms
+                        .get_or_insert_with(|| now.saturating_sub(age));
+                    return Outcome::Completed(format!(
+                        "This index has already been rolled over using this alias, treating as a success [index={index}, alias={alias}]"
+                    ));
+                }
                 if metrics.data_stream.is_none()
                     && metrics.alias_write_index.as_deref() != Some(target.as_str())
                 {

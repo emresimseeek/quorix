@@ -4564,6 +4564,7 @@ impl SingleNodeEngine {
                 })
                 .map_err(normalize_mapping_limit_error)?;
             self.apply_cluster_state()?;
+            self.record_rollover(&old_index, target, now_ms, &eval.conditions);
 
             return Ok(RolloverOutcome {
                 acknowledged: true,
@@ -4640,6 +4641,7 @@ impl SingleNodeEngine {
                 definition: new_def,
             });
             self.update_aliases(actions)?;
+            self.record_rollover(&old_index, target, now_ms, &eval.conditions);
             return Ok(RolloverOutcome {
                 acknowledged: true,
                 shards_acknowledged: true,
@@ -4660,6 +4662,26 @@ impl SingleNodeEngine {
         Err(QuorixError::IllegalArgument {
             reason: format!("rollover target [{target}] does not exist"),
         })
+    }
+
+    /// Keeps the rollover in the metadata of the index that was rolled away from. The rollover
+    /// itself is done by then, so a failure here only loses the record.
+    fn record_rollover(
+        &self,
+        old_index: &str,
+        alias: &str,
+        time_ms: i64,
+        conditions: &BTreeMap<String, bool>,
+    ) {
+        let Some(meta) = self.store.current_state().index_by_name(old_index).cloned() else {
+            return;
+        };
+        let (key, value) = crate::rollover_info::entry(alias, time_ms, conditions);
+        let update = IndexSettingsUpdate {
+            extra: BTreeMap::from([(key, Some(value))]),
+            ..IndexSettingsUpdate::default()
+        };
+        let _ = self.apply_settings_update(old_index, meta, update);
     }
 
     fn collect_rollover_stats(
