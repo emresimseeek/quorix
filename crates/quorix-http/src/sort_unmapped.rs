@@ -47,23 +47,35 @@ pub(crate) fn check_unmapped_type(type_name: &str) -> QuorixResult<()> {
     Err(QuorixError::IllegalArgument { reason })
 }
 
-/// Rejects a `missing` value that the sorted numeric or date type cannot read.
+#[derive(Clone, Copy, PartialEq)]
+enum MissingKind {
+    Integer,
+    Float,
+    Text,
+    Other,
+}
+
+fn missing_kind(type_name: &str) -> MissingKind {
+    match type_name {
+        "long" | "integer" | "short" | "byte" | "boolean" | "date" | "date_nanos" => {
+            MissingKind::Integer
+        }
+        "double" | "float" | "half_float" | "scaled_float" => MissingKind::Float,
+        "keyword" | "text" | "match_only_text" | "search_as_you_type" | "wildcard" => {
+            MissingKind::Text
+        }
+        _ => MissingKind::Other,
+    }
+}
+
+/// Rejects a `missing` value that the sorted numeric or date type cannot read: whole-number types
+/// read a string like `Long.parseLong`, floating types like `Double.parseDouble`.
 pub(crate) fn check_numeric_missing(type_name: &str, missing: &SortValue) -> QuorixResult<()> {
-    let numeric = matches!(
-        type_name,
-        "long"
-            | "integer"
-            | "short"
-            | "byte"
-            | "double"
-            | "float"
-            | "half_float"
-            | "scaled_float"
-            | "unsigned_long"
-            | "boolean"
-    );
-    let date = matches!(type_name, "date" | "date_nanos");
-    if !numeric && !date {
+    let kind = match type_name {
+        "unsigned_long" => MissingKind::Integer,
+        _ => missing_kind(type_name),
+    };
+    if kind != MissingKind::Integer && kind != MissingKind::Float {
         return Ok(());
     }
     let text = match missing {
@@ -71,13 +83,8 @@ pub(crate) fn check_numeric_missing(type_name: &str, missing: &SortValue) -> Quo
         SortValue::Bool(b) => b.to_string(),
         _ => return Ok(()),
     };
-    let fits = if date {
-        text.starts_with(['+', '-'])
-            || quorix_index::parse_date_format_bounds(
-                &text,
-                "strict_date_optional_time||epoch_millis",
-            )
-            .is_some()
+    let fits = if kind == MissingKind::Integer {
+        text.parse::<i128>().is_ok()
     } else {
         text.trim().parse::<f64>().is_ok()
     };
@@ -87,4 +94,68 @@ pub(crate) fn check_numeric_missing(type_name: &str, missing: &SortValue) -> Quo
     Err(QuorixError::IllegalArgument {
         reason: format!("For input string: \"{text}\""),
     })
+}
+
+/// A whole number cut to the width of the sorted type, as Java narrows it.
+fn wrap_integer(type_name: &str, value: i128) -> SortValue {
+    SortValue::I64(match type_name {
+        "integer" => i64::from(value as i32),
+        "short" => i64::from(value as i16),
+        "byte" => i64::from(value as i8),
+        _ => value as i64,
+    })
+}
+
+/// Turns the custom `missing` value of every sort clause into the kind of value its field sorts
+/// by: a string for a number field becomes a number, a number for a keyword field a string.
+pub(crate) fn normalize_missing(
+    engine: &crate::engine::SingleNodeEngine,
+    indices: &[String],
+    sort: &mut [quorix_search::SortSpec],
+) {
+    for spec in sort {
+        let quorix_search::SortField::Field(name) = &spec.field else {
+            continue;
+        };
+        let quorix_search::SortMissing::Custom(missing) = &mut spec.missing else {
+            continue;
+        };
+        let mapped = engine.field_type_for_targets(indices, name);
+        let type_name = match (&mapped, &spec.unmapped_type) {
+            (Some(kind), _) => kind.as_str().to_owned(),
+            (None, Some(t)) => t.clone(),
+            _ => continue,
+        };
+        let replaced = match (missing_kind(&type_name), &*missing) {
+            (MissingKind::Integer, SortValue::Keyword(s)) => s
+                .parse::<i64>()
+                .ok()
+                .map(|v| wrap_integer(&type_name, i128::from(v))),
+            (MissingKind::Integer, SortValue::F64(v)) if v.is_finite() => {
+                Some(wrap_integer(&type_name, *v as i128))
+            }
+            (MissingKind::Integer, SortValue::I64(v))
+                if type_name != "date" && type_name != "long" =>
+            {
+                Some(wrap_integer(&type_name, i128::from(*v)))
+            }
+            (MissingKind::Float, SortValue::Keyword(s)) => {
+                s.trim().parse::<f64>().ok().map(SortValue::F64)
+            }
+            (MissingKind::Text, SortValue::I64(v)) => Some(SortValue::Keyword(v.to_string())),
+            (MissingKind::Text, SortValue::U64(v)) => Some(SortValue::Keyword(v.to_string())),
+            (MissingKind::Text, SortValue::Bool(v)) => Some(SortValue::Keyword(v.to_string())),
+            (MissingKind::Text, SortValue::F64(v)) => {
+                Some(SortValue::Keyword(if v.fract() == 0.0 && v.abs() < 1e15 {
+                    format!("{v:.1}")
+                } else {
+                    v.to_string()
+                }))
+            }
+            _ => None,
+        };
+        if let Some(value) = replaced {
+            *missing = value;
+        }
+    }
 }

@@ -33,6 +33,40 @@ pub fn parse_date_format_bounds(input: &str, format: &str) -> Option<(i128, i128
         .find_map(|alternative| single_format_bounds(input.trim(), alternative.trim()))
 }
 
+/// Whether every alternative of `format` has a reader here, so that a text it does not read is
+/// really not a date of that format.
+#[must_use]
+pub fn format_is_readable(format: &str) -> bool {
+    format.split("||").all(|alternative| {
+        let alternative = alternative.trim();
+        if matches!(
+            alternative,
+            "epoch_millis"
+                | "epoch_second"
+                | "strict_date_optional_time"
+                | "date_optional_time"
+                | "strict_date_optional_time_nanos"
+                | "iso8601"
+        ) {
+            return true;
+        }
+        let (strict, base) = match alternative.strip_prefix("strict_") {
+            Some(rest) => (true, rest),
+            None => (false, alternative),
+        };
+        let named = named_pattern(base, strict);
+        if strict && named.is_none() {
+            return false;
+        }
+        let pattern: Vec<char> = named.as_deref().unwrap_or(alternative).chars().collect();
+        let style = Style {
+            named: named.is_some(),
+            lenient: false,
+        };
+        compile(&pattern, &mut 0, style, false).is_some()
+    })
+}
+
 fn single_format_bounds(input: &str, format: &str) -> Option<(i128, i128)> {
     match format {
         "epoch_millis" => epoch_bounds(input, 6),
@@ -43,7 +77,13 @@ fn single_format_bounds(input: &str, format: &str) -> Option<(i128, i128)> {
         | "iso8601"
         | "rfc3339_lenient" => {
             let digits_only = input.bytes().all(|b| b.is_ascii_digit());
-            if (digits_only && input.len() != 4) || input.starts_with('-') {
+            if (digits_only && input.len() != 4)
+                || (input.starts_with('-')
+                    && !input
+                        .as_bytes()
+                        .get(5)
+                        .is_some_and(|b| matches!(b, b'-' | b'T')))
+            {
                 None
             } else {
                 parse_date_literal_bounds(input)

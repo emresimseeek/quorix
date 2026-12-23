@@ -460,12 +460,21 @@ fn parse_sort_value(
                     {
                         geo.ignore_unmapped = ignore;
                     }
+                    let mut geo_spec = SortSpec::geo_distance(geo);
                     if let Some(order) = opts.get("order").and_then(ArenaValue::as_str) {
-                        let parsed_order = parse_order(order)?;
-                        out.push(SortSpec::geo_distance(geo).with_order(parsed_order));
-                    } else {
-                        out.push(SortSpec::geo_distance(geo));
+                        geo_spec = geo_spec.with_order(parse_order(order)?);
                     }
+                    // Only the modes that a geo distance sort refuses are kept; they are checked
+                    // against the mapping with the other sort clauses.
+                    if let Some(mode) = opts.get("mode").and_then(ArenaValue::as_str) {
+                        match mode.to_ascii_lowercase().as_str() {
+                            "sum" => geo_spec = geo_spec.with_mode(SortMode::Sum),
+                            "avg" => geo_spec = geo_spec.with_mode(SortMode::Avg),
+                            "median" => geo_spec = geo_spec.with_mode(SortMode::Median),
+                            _ => {}
+                        }
+                    }
+                    out.push(geo_spec);
                     continue;
                 }
                 let mut spec = spec_for_name(field.key);
@@ -1352,7 +1361,10 @@ pub fn parse_search_request_with_limit(
         request.query = parse_query_bytes_compat(&bytes)?;
     }
     let aggs = match aggs_bytes {
-        Some(bytes) => Some(parse_aggs_bytes(&bytes)?),
+        Some(bytes) => {
+            range_checks.extend(crate::range_strict::collect_aggs(&bytes));
+            Some(parse_aggs_bytes(&bytes)?)
+        }
         None => None,
     };
     let post_filter = match post_filter_bytes {

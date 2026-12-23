@@ -2995,7 +2995,62 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
         Ok(())
     }
 
+    /// Refuses a dynamic `nested` field that goes beyond `index.mapping.nested_fields.limit`.
+    fn check_nested_limit(&self, dotted_path: &str, leaf: &FieldMapping) -> QuorixResult<()> {
+        fn collect(fields: &BTreeMap<String, FieldMapping>, parent: &str, out: &mut Vec<String>) {
+            for (name, field) in fields {
+                let path = if parent.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{parent}.{name}")
+                };
+                if field.field_type == FieldType::Nested {
+                    out.push(path.clone());
+                }
+                collect(&field.sub_fields, &path, out);
+            }
+        }
+        let mut added = Vec::new();
+        collect(
+            &BTreeMap::from([(dotted_path.to_owned(), leaf.clone())]),
+            "",
+            &mut added,
+        );
+        if added.is_empty() {
+            return Ok(());
+        }
+        let limit = self
+            .settings
+            .extra
+            .get("index.mapping.nested_fields.limit")
+            .or_else(|| self.settings.extra.get("mapping.nested_fields.limit"))
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(50);
+        let mut paths = Vec::new();
+        let stored: BTreeMap<String, FieldMapping> = self
+            .mapping
+            .fields
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        collect(&stored, "", &mut paths);
+        collect(&self.staged, "", &mut paths);
+        paths.extend(added);
+        paths.sort();
+        paths.dedup();
+        if paths.len() > limit {
+            return Err(mapper_err(
+                self.index_name,
+                format!("Limit of nested fields [{limit}] has been exceeded"),
+            ));
+        }
+        Ok(())
+    }
+
     fn stage_leaf_field(&mut self, dotted_path: &str, leaf: FieldMapping) -> QuorixResult<()> {
+        if leaf.field_type == FieldType::Nested {
+            self.check_nested_limit(dotted_path, &leaf)?;
+        }
         let leaf_count = leaf.field_count();
         let segments: Vec<&str> = dotted_path.split('.').collect();
         if segments.len() == 1 {

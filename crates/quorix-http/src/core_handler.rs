@@ -1037,6 +1037,27 @@ fn validate_query_against_meta(
     query: &Query,
 ) -> QuorixResult<()> {
     match query {
+        Query::CombinedFields(q) => {
+            for spec in &q.fields {
+                let name = spec.split('^').next().unwrap_or(spec);
+                if name.contains('*') {
+                    continue;
+                }
+                if let Some(mapping) = lookup_field_mapping(meta, name)
+                    && !matches!(
+                        mapping.field_type,
+                        FieldType::Text | FieldType::MatchOnlyText | FieldType::SearchAsYouType
+                    )
+                {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!(
+                            "failed to create query: Field [{name}] of type [{}] does not support [combined_fields] queries",
+                            mapping.field_type.as_str()
+                        ),
+                    });
+                }
+            }
+        }
         Query::Wildcard(q) => {
             if let Some(mapping) = lookup_field_mapping(meta, &q.field)
                 && !is_text_like_field(mapping.field_type)
@@ -1477,6 +1498,7 @@ pub(crate) fn apply_index_limits(
     }
     request.docvalue_fields =
         crate::docvalue_wildcards::expand(engine, indices, &request.docvalue_fields);
+    crate::sort_unmapped::normalize_missing(engine, indices, &mut request.sort);
     let max_docvalue = engine.index_limit(
         indices,
         "max_docvalue_fields_search",

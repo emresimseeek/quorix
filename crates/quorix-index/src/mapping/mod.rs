@@ -34,7 +34,8 @@ pub use completion::{
 };
 
 pub use date_pattern::{
-    format_epoch_millis_at_offset, format_epoch_nanos_at_offset, parse_date_format_bounds,
+    format_epoch_millis_at_offset, format_epoch_nanos_at_offset, format_is_readable,
+    parse_date_format_bounds,
 };
 
 pub use date::{

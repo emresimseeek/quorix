@@ -13,6 +13,7 @@ pub struct RangeCheck {
     bounds: Vec<String>,
     /// Bounds written as JSON numbers with a fraction or an exponent, which no date format reads.
     float_bounds: Vec<String>,
+    time_zone: Option<String>,
 }
 
 const DEFAULT_FORMAT: &str = "strict_date_optional_time||epoch_millis";
@@ -32,6 +33,61 @@ pub fn collect(query_bytes: &[u8]) -> Vec<RangeCheck> {
 
 fn contains_range(bytes: &[u8]) -> bool {
     bytes.windows(7).any(|w| w == b"\"range\"")
+}
+
+/// Collects the `date_range` aggregations of canonical aggregation bytes.
+pub fn collect_aggs(aggs_bytes: &[u8]) -> Vec<RangeCheck> {
+    let mut found = Vec::new();
+    if !aggs_bytes.windows(12).any(|w| w == b"\"date_range\"") {
+        return found;
+    }
+    let mut pool = DocArenaPool::new();
+    if let Ok(doc) = parse_document_dedup(aggs_bytes, &mut pool) {
+        walk_aggs(&doc.root, &mut found);
+    }
+    found
+}
+
+fn walk_aggs(obj: &DedupObject<'_>, found: &mut Vec<RangeCheck>) {
+    for field in obj.iter() {
+        if field.key == "date_range"
+            && let ArenaValue::Object(spec) = &field.value
+        {
+            if let Some(check) = read_agg_spec(spec) {
+                found.push(check);
+            }
+            continue;
+        }
+        match &field.value {
+            ArenaValue::Object(inner) => walk_aggs(inner, found),
+            ArenaValue::Array(items) => {
+                for item in items.iter() {
+                    if let ArenaValue::Object(inner) = item {
+                        walk_aggs(inner, found);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn read_agg_spec(spec: &DedupObject<'_>) -> Option<RangeCheck> {
+    let ArenaValue::Str(field) = spec.get("field")? else {
+        return None;
+    };
+    let mut check = read_spec(field, spec);
+    // Number bounds of an aggregation are doubles, which the readers accept.
+    check.float_bounds.clear();
+    if let Some(ArenaValue::Array(ranges)) = spec.get("ranges") {
+        for range in ranges.iter() {
+            if let ArenaValue::Object(range) = range {
+                let one = read_spec(field, range);
+                check.bounds.extend(one.bounds);
+            }
+        }
+    }
+    Some(check)
 }
 
 fn walk_object(obj: &DedupObject<'_>, found: &mut Vec<RangeCheck>) {
@@ -79,11 +135,16 @@ fn read_spec(field: &str, spec: &DedupObject<'_>) -> RangeCheck {
             _ => {}
         }
     }
+    let time_zone = match spec.get("time_zone") {
+        Some(ArenaValue::Str(z)) => Some((*z).to_owned()),
+        _ => None,
+    };
     RangeCheck {
         field: field.to_owned(),
         format,
         bounds,
         float_bounds,
+        time_zone,
     }
 }
 
@@ -104,12 +165,24 @@ pub fn check(meta: &IndexMetadata, checks: &[RangeCheck]) -> QuorixResult<()> {
             .as_deref()
             .or_else(|| quorix_index::field_date_format(mapping))
             .unwrap_or(DEFAULT_FORMAT);
-        if !format_is_known(format) {
+        if let Some(zone) = check.time_zone.as_deref()
+            && !zone_is_known(zone)
+        {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("java.time.zone.ZoneRulesException: Unknown time-zone ID: {zone}"),
+            });
+        }
+        if !quorix_index::format_is_readable(format) {
             continue;
         }
         for bound in check.bounds.iter().chain(&check.float_bounds) {
             let float = check.float_bounds.contains(bound);
-            if float || !bound_fits(bound, format) {
+            // Dates of `date_nanos` start in 1970.
+            let before_epoch = mapping.field_type == FieldType::DateNanos
+                && bound
+                    .strip_prefix('-')
+                    .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
+            if float || before_epoch || !bound_fits(bound, format) {
                 return Err(QuorixError::IllegalArgument {
                     reason: format!(
                         "failed to parse date field [{bound}] with format [{format}]: \
@@ -134,29 +207,6 @@ fn lookup<'a>(meta: &'a IndexMetadata, path: &str) -> Option<&'a quorix_common::
     Some(current)
 }
 
-/// Whether the reader of every alternative of `format` is complete, so that a refusal is right.
-fn format_is_known(format: &str) -> bool {
-    format.split("||").all(|alt| {
-        let alt = alt.trim();
-        let named = alt
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-        !named
-            || matches!(
-                alt,
-                "epoch_millis"
-                    | "epoch_second"
-                    | "strict_date_optional_time"
-                    | "date_optional_time"
-                    | "strict_date_optional_time_nanos"
-                    | "iso8601"
-                    | "basic_date"
-                    | "date"
-                    | "strict_date"
-            )
-    })
-}
-
 fn bound_fits(bound: &str, format: &str) -> bool {
     let (anchor, math) = match bound.split_once("||") {
         Some((anchor, math)) => (Some(anchor), math),
@@ -170,12 +220,22 @@ fn bound_fits(bound: &str, format: &str) -> bool {
     }
     match anchor {
         None => true,
-        Some(text) => {
-            // Signed and expanded years are read by OpenSearch and not by every reader here.
-            text.starts_with(['+', '-'])
-                || quorix_index::parse_date_format_bounds(text, format).is_some()
-        }
+        Some(text) => quorix_index::parse_date_format_bounds(text, format).is_some(),
     }
+}
+
+/// Whether a `time_zone` text names a zone. Offsets and `UTC`/`GMT` forms are always accepted;
+/// only region-like names that the time zone database does not know are refused.
+fn zone_is_known(zone: &str) -> bool {
+    let zone = zone.trim();
+    let region_like = zone.contains('/')
+        || (!zone.is_empty()
+            && zone.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_')
+            && !matches!(
+                zone.to_ascii_uppercase().as_str(),
+                "Z" | "UT" | "UTC" | "GMT"
+            ));
+    !region_like || jiff::tz::TimeZone::get(zone).is_ok()
 }
 
 /// Date math: `+1d`, `-2h`, `/M`, repeated.

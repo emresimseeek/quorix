@@ -2029,7 +2029,7 @@ fn normalize_mapping_limit_error(err: QuorixError) -> QuorixError {
         ref index,
         ..
     } = err
-        && reason.contains("limit of total fields")
+        && (reason.contains("limit of total fields") || reason.contains("Limit of nested fields"))
     {
         let _ = index;
         return QuorixError::IllegalArgument {
@@ -9587,6 +9587,10 @@ impl SingleNodeEngine {
                         };
                         let state = Self::lock(&shard);
                         if let Some(field) = state.metadata.mapping.get_field_path(name) {
+                            // An object has no values to sort on: it counts as unmapped.
+                            if matches!(field.field_type, FieldType::Object | FieldType::Nested) {
+                                continue;
+                            }
                             mapped = Some(field.field_type);
                             fielddata = quorix_index::field_params(field).fielddata;
                             break;
@@ -9643,6 +9647,11 @@ impl SingleNodeEngine {
                         }
                         Some(FieldType::FlatObject) => {
                             return Err(flat_object_root_doc_values_error(name));
+                        }
+                        Some(FieldType::Binary) => {
+                            return Err(QuorixError::IllegalArgument {
+                                reason: "can't sort on binary field".to_owned(),
+                            });
                         }
                         Some(FieldType::Completion) => {
                             return Err(QuorixError::IllegalArgument {

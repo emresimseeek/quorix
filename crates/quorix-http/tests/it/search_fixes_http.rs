@@ -301,3 +301,122 @@ async fn mapping_boost_and_positionless_phrases() {
     assert_eq!(reply["hits"]["total"]["value"], 1);
     n.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn date_range_aggregation_reads_bounds_strictly() {
+    let n = node().await;
+    put(
+        &n,
+        "g1",
+        json!({"settings": {"number_of_replicas": 0},
+               "mappings": {"properties": {
+                   "day": {"type": "date", "format": "dd/MM/yyyy"},
+                   "at": {"type": "date"}}}}),
+    )
+    .await;
+    bulk(
+        &n,
+        "g1",
+        &[(
+            "1".into(),
+            r#"{"day":"05/01/2024","at":"2024-01-05"}"#.into(),
+        )],
+    )
+    .await;
+    let agg = |field: &str, range: Value| json!({"size": 0, "aggs": {"a": {"date_range": {"field": field, "ranges": [range]}}}});
+    // A `null` bound is no bound.
+    let (status, reply) = search(&n, "g1", agg("at", json!({"from": null}))).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["aggregations"]["a"]["buckets"][0]["key"], "*-*");
+    // The field format reads the bound; an ISO date does not fit it.
+    let (status, _) = search(&n, "g1", agg("day", json!({"from": "05/01/2024"}))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = search(&n, "g1", agg("day", json!({"from": "2024-01-05"}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = search(&n, "g1", agg("at", json!({"from": "2024-01-05||+1q"}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // An unknown time zone name is refused, in queries and aggregations.
+    let (status, _) = search(
+        &n,
+        "g1",
+        json!({"query": {"range": {"at": {"gte": "2024-01-05", "time_zone": "Nowhere/Land"}}}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // An expanded year with a sign is a date of the default format.
+    let (status, reply) = search(
+        &n,
+        "g1",
+        json!({"query": {"range": {"at": {"gte": "+002024-01-05"}}}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["hits"]["total"]["value"], 1);
+    n.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sort_missing_is_read_as_the_type_of_the_field() {
+    let n = node().await;
+    put(
+        &n,
+        "m1",
+        json!({"settings": {"number_of_replicas": 0},
+               "mappings": {"properties": {
+                   "n": {"type": "long"}, "k": {"type": "keyword"},
+                   "bin": {"type": "binary", "doc_values": true},
+                   "o": {"type": "nested"}}}}),
+    )
+    .await;
+    bulk(
+        &n,
+        "m1",
+        &[
+            ("1".into(), r#"{"n":1,"k":"a"}"#.into()),
+            ("2".into(), r#"{"z":1}"#.into()),
+        ],
+    )
+    .await;
+    // A numeric string is a number for a number field and a number is text for a keyword.
+    let (_, reply) = search(&n, "m1", json!({"sort": [{"n": {"missing": "5"}}]})).await;
+    assert_eq!(reply["hits"]["hits"][1]["sort"][0], 5);
+    let (_, reply) = search(&n, "m1", json!({"sort": [{"k": {"missing": 7}}]})).await;
+    assert_eq!(reply["hits"]["hits"][0]["sort"][0], "7");
+    // Whole-number types do not read exponents; objects and binary fields cannot be sorted on.
+    for sort in [
+        json!({"n": {"missing": "1e3"}}),
+        json!({"bin": {}}),
+        json!({"o": {}}),
+    ] {
+        let (status, _) = search(&n, "m1", json!({"sort": [sort]})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    n.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dynamic_nested_fields_respect_their_limit() {
+    let n = node().await;
+    put(
+        &n,
+        "l1",
+        json!({"settings": {"number_of_replicas": 0, "index.mapping.nested_fields.limit": 1},
+               "mappings": {"dynamic_templates": [
+                   {"n": {"match": "dn*", "mapping": {"type": "nested"}}}]}}),
+    )
+    .await;
+    let (status, reply) = n.call("PUT", "/l1/_doc/1", r#"{"dn1":[{"a":1}]}"#).await;
+    assert!(status.is_success(), "{reply}");
+    let (status, _) = n.call("PUT", "/l1/_doc/2", r#"{"dn2":[{"a":1}]}"#).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // The settings `mapping.depth.limit` and `field_name_length.limit` can be changed.
+    let (status, reply) = n
+        .call(
+            "PUT",
+            "/l1/_settings",
+            r#"{"index":{"mapping.depth.limit":5,"mapping.field_name_length.limit":100}}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    n.shutdown().await;
+}
