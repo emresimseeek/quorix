@@ -381,6 +381,8 @@ pub(crate) fn check_expensive_aggs(
                 quorix_agg::FiltersInput::Keyed(map) => map.values().try_for_each(check)?,
                 quorix_agg::FiltersInput::Anonymous(list) => list.iter().try_for_each(check)?,
             },
+            AggKind::SignificantTerms(s) => s.background_filter.iter().try_for_each(check)?,
+            AggKind::SignificantText(s) => s.background_filter.iter().try_for_each(check)?,
             _ => {}
         }
         check_expensive_aggs(&spec.sub_aggs, kind)?;

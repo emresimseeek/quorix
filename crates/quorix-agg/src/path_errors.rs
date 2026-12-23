@@ -10,7 +10,7 @@ use crate::pipeline::{BucketsPathSegment, const_bucket_views_of};
 
 const PREFIX: &str = "buckets_path must reference either a number value or a single value numeric metric aggregation";
 
-fn class_error(class: &str, at: &str) -> QuorixError {
+pub(crate) fn class_error(class: &str, at: &str) -> QuorixError {
     QuorixError::AggregationExecution {
         reason: format!("{PREFIX}, got: [{class}] at aggregation [{at}]"),
     }

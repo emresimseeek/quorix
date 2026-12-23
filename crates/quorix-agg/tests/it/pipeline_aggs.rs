@@ -539,7 +539,7 @@ fn chained_multi_level_pipeline_and_bucket_sort() {
 }
 
 #[test]
-fn gap_policy_skip_insert_zeros_and_keep_values() {
+fn gap_policy_skip_and_insert_zeros() {
     // Buckets 0, 10, 20 with min_doc_count=0: bucket 0 has avg=10, bucket 10 is empty (avg=null), bucket 20 has avg=30
     let seg = build_segment(
         4,
@@ -558,13 +558,11 @@ fn gap_policy_skip_insert_zeros_and_keep_values() {
             "aggs": {
                 "avg_sales": { "avg": { "field": "sales" } },
                 "d_skip": { "derivative": { "buckets_path": "avg_sales", "gap_policy": "skip" } },
-                "d_zero": { "derivative": { "buckets_path": "avg_sales", "gap_policy": "insert_zeros" } },
-                "d_keep": { "derivative": { "buckets_path": "avg_sales", "gap_policy": "keep_values" } }
+                "d_zero": { "derivative": { "buckets_path": "avg_sales", "gap_policy": "insert_zeros" } }
             }
         },
         "avg_skip": { "avg_bucket": { "buckets_path": "by_day>avg_sales", "gap_policy": "skip" } },
-        "avg_zero": { "avg_bucket": { "buckets_path": "by_day>avg_sales", "gap_policy": "insert_zeros" } },
-        "avg_keep": { "avg_bucket": { "buckets_path": "by_day>avg_sales", "gap_policy": "keep_values" } }
+        "avg_zero": { "avg_bucket": { "buckets_path": "by_day>avg_sales", "gap_policy": "insert_zeros" } }
     }"#;
 
     let tree = parse_aggs(json).expect("parse aggs");
@@ -584,27 +582,18 @@ fn gap_policy_skip_insert_zeros_and_keep_values() {
         }
         other => panic!("unexpected avg_zero: {other:?}"),
     }
-    match &res["avg_keep"] {
-        AggResult::Pipeline(PipelineResult::Value { value, .. }) => {
-            assert_approx(value.unwrap(), 50.0 / 3.0, 1e-9, "avg_keep");
-        }
-        other => panic!("unexpected avg_keep: {other:?}"),
-    }
 
     let buckets = match &res["by_day"] {
         AggResult::DateHistogram(DateHistogramResult::Unkeyed { buckets }) => buckets,
         other => panic!("unexpected by_day: {other:?}"),
     };
     assert_eq!(buckets.len(), 3);
-    // Bucket 1 (gap): a gap is `NaN`, so d_skip and d_keep have no value (`null`) and d_zero
-    // = 0 - 10 = -10.
-    for name in ["d_skip", "d_keep"] {
-        match &buckets[1].sub_aggs[name] {
-            AggResult::Pipeline(PipelineResult::Derivative { value, .. }) => {
-                assert!(value.is_none(), "{name}[1] must have no value");
-            }
-            other => panic!("unexpected {name}[1]: {other:?}"),
+    // Bucket 1 (gap): a gap is `NaN`, so d_skip has no value (`null`) and d_zero = 0 - 10 = -10.
+    match &buckets[1].sub_aggs["d_skip"] {
+        AggResult::Pipeline(PipelineResult::Derivative { value, .. }) => {
+            assert!(value.is_none(), "d_skip[1] must have no value");
         }
+        other => panic!("unexpected d_skip[1]: {other:?}"),
     }
     match &buckets[1].sub_aggs["d_zero"] {
         AggResult::Pipeline(PipelineResult::Derivative { value, .. }) => {
@@ -612,6 +601,16 @@ fn gap_policy_skip_insert_zeros_and_keep_values() {
         }
         other => panic!("unexpected d_zero[1]: {other:?}"),
     }
+
+    // There is no third policy.
+    let err = parse_aggs(&json.replace("insert_zeros", "keep_values")).expect_err("keep_values");
+    assert_eq!(err.status_code(), 400);
+    assert_eq!(err.error_type(), "parsing_exception");
+    assert!(
+        matches!(&err, QuorixError::Parsing { reason, .. } if reason
+            == "Invalid gap policy: [keep_values], accepted values: [insert_zeros, skip]"),
+        "{err:?}"
+    );
 }
 
 #[test]
@@ -671,7 +670,7 @@ fn stats_extended_stats_and_percentiles_sub_paths() {
 }
 
 #[test]
-fn invalid_cyclic_and_unsupported_pipelines_return_aggregation_execution_error() {
+fn invalid_cyclic_and_unsupported_pipelines_are_refused() {
     let seg = build_segment(
         6,
         vec![Some(10.0), Some(20.0)],
@@ -681,7 +680,8 @@ fn invalid_cyclic_and_unsupported_pipelines_return_aggregation_execution_error()
 
     let cases = [
         // Cyclic parent pipelines
-        r#"{
+        (
+            r#"{
             "by_day": {
                 "date_histogram": { "field": "ts", "calendar_interval": "day" },
                 "aggs": {
@@ -690,8 +690,11 @@ fn invalid_cyclic_and_unsupported_pipelines_return_aggregation_execution_error()
                 }
             }
         }"#,
+            "Cyclical dependency found with pipeline aggregator [a]",
+        ),
         // Self-reference cycle
-        r#"{
+        (
+            r#"{
             "by_day": {
                 "date_histogram": { "field": "ts", "calendar_interval": "day" },
                 "aggs": {
@@ -699,54 +702,66 @@ fn invalid_cyclic_and_unsupported_pipelines_return_aggregation_execution_error()
                 }
             }
         }"#,
+            "Cyclical dependency found with pipeline aggregator [a]",
+        ),
         // Missing target aggregation
-        r#"{
+        (
+            r#"{
             "by_day": {
                 "date_histogram": { "field": "ts", "calendar_interval": "day" },
                 "aggs": { "s": { "sum": { "field": "sales" } } }
             },
             "bad": { "avg_bucket": { "buckets_path": "by_day>missing_metric" } }
         }"#,
+            "No aggregation [missing_metric] found for path [by_day>missing_metric]",
+        ),
         // Non-bucket parent target
-        r#"{
+        (
+            r#"{
             "s": { "sum": { "field": "sales" } },
             "bad": { "avg_bucket": { "buckets_path": "s>sub" } }
         }"#,
-        // Non-numeric _key on keyword terms
+            "No aggregation [sub] found for path [s>sub]",
+        ),
+        // Parent pipeline at root level
+        (
+            r#"{
+            "bad": { "derivative": { "buckets_path": "sales" } }
+        }"#,
+            "No aggregation found for path [sales]",
+        ),
+    ];
+
+    for (json, text) in cases {
+        let err = parse_aggs(json).expect_err(text);
+        assert_eq!(err.status_code(), 400, "{text}");
+        assert!(
+            matches!(&err, QuorixError::ActionRequestValidation { reason }
+                if *reason == format!("Validation Failed: 1: {text};")),
+            "{text}: {err:?}"
+        );
+    }
+
+    // The `_key` of keyword terms is no number; that shows only when the buckets are there.
+    let tree = parse_aggs(
         r#"{
             "by_cat": { "terms": { "field": "category" } },
             "bad": { "avg_bucket": { "buckets_path": "by_cat>_key" } }
         }"#,
-        // Parent pipeline at root level
-        r#"{
-            "bad": { "derivative": { "buckets_path": "sales" } }
-        }"#,
-    ];
-
-    for (idx, json) in cases.iter().enumerate() {
-        let tree = parse_aggs(json).unwrap_or_else(|e| panic!("case {idx} should parse: {e}"));
-        let err = execute_aggs(
-            &tree,
-            &[Arc::clone(&seg)],
-            &SecurityContext::unrestricted(),
-            None,
-        )
-        .expect_err(&format!("case {idx} should fail"));
-        assert!(
-            matches!(
-                err,
-                QuorixError::AggregationExecution { .. }
-                    | QuorixError::ActionRequestValidation { .. }
-            ),
-            "case {idx}: expected AggregationExecution or ActionRequestValidation, got {err:?}"
-        );
-        assert_eq!(err.status_code(), 400);
-        if idx == 2 {
-            assert_eq!(err.error_type(), "action_request_validation_exception");
-        } else {
-            assert_eq!(err.error_type(), "aggregation_execution_exception");
-        }
-    }
+    )
+    .expect("parse aggs");
+    let err = execute_aggs(
+        &tree,
+        &[Arc::clone(&seg)],
+        &SecurityContext::unrestricted(),
+        None,
+    )
+    .expect_err("keyword _key");
+    assert!(
+        matches!(&err, QuorixError::AggregationExecution { reason } if reason
+            == "buckets_path must reference either a number value or a single value numeric metric aggregation, got: [String] at aggregation [_key]"),
+        "{err:?}"
+    );
 
     // A moving_fn script that does not compile: `MovingFunctions` has no one-argument `ewma` or
     // `stdDev`, and a bare function name is an unknown symbol.

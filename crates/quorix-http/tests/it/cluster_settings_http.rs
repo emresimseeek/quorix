@@ -518,17 +518,24 @@ async fn expensive_queries_are_refused_when_not_allowed() {
     );
 
     // The filter of an aggregation fails as it is.
-    let filtered = n
-        .post(
-            "/exp/_search",
-            r#"{"size":0,"aggs":{"f":{"filter":{"wildcard":{"k":"a*"}}}}}"#,
-        )
-        .await;
-    assert_eq!(filtered.status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(
-        filtered.json()["error"]["failed_shards"][0]["reason"],
-        json!({"type": "exception", "reason": refused("wildcard")})
-    );
+    for agg in [
+        r#"{"filter":{"wildcard":{"k":"a*"}}}"#,
+        r#"{"significant_terms":{"field":"k","background_filter":{"wildcard":{"k":"a*"}}}}"#,
+        r#"{"significant_text":{"field":"k","background_filter":{"wildcard":{"k":"a*"}}}}"#,
+    ] {
+        let filtered = n
+            .post(
+                "/exp/_search",
+                &format!(r#"{{"size":0,"aggs":{{"f":{agg}}}}}"#),
+            )
+            .await;
+        assert_eq!(filtered.status, StatusCode::INTERNAL_SERVER_ERROR, "{agg}");
+        assert_eq!(
+            filtered.json()["error"]["failed_shards"][0]["reason"],
+            json!({"type": "exception", "reason": refused("wildcard")}),
+            "{agg}"
+        );
+    }
 
     // Queries that are not expensive keep working.
     for query in [r#"{"term":{"k":"abc"}}"#, r#"{"range":{"n":{"gte":1}}}"#] {

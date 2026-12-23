@@ -832,7 +832,8 @@ mod tests {
         let extra = |v: &str| BTreeMap::from([(AUTO_EXPAND.to_owned(), v.to_owned())]);
         assert_eq!(auto_expand_replicas(&extra("0-1"), true), Some(0));
         assert_eq!(auto_expand_replicas(&extra("0-all"), true), Some(0));
-        assert_eq!(auto_expand_replicas(&extra("1-all"), true), Some(1));
+        // One data node allows no replica, less than the minimum: the count stays as it is.
+        assert_eq!(auto_expand_replicas(&extra("1-all"), true), None);
         assert_eq!(auto_expand_replicas(&extra("false"), true), None);
         assert_eq!(auto_expand_replicas(&BTreeMap::new(), true), None);
     }

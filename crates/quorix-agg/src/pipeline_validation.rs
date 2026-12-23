@@ -28,20 +28,13 @@ fn validate_level(tree: &AggTree, parent: Option<&AggSpec>, errors: &mut Vec<Str
             _ => None,
         })
         .collect();
-    let mut resolved = true;
-    for (_, pipe) in &pipelines {
-        for path in bucket_paths(pipe) {
-            if let Some(error) = resolve_path(tree, &path) {
-                errors.push(error);
-                resolved = false;
-                break;
-            }
-        }
-        if !resolved {
-            break;
-        }
-    }
-    if resolved {
+    let mut done = Vec::new();
+    let unresolved = pipelines
+        .iter()
+        .find_map(|(name, pipe)| resolve_order(tree, name, pipe, &mut Vec::new(), &mut done));
+    if let Some(error) = unresolved {
+        errors.push(error);
+    } else {
         for (name, pipe) in &pipelines {
             validate_one(name, pipe, tree, parent, errors);
         }
@@ -51,6 +44,43 @@ fn validate_level(tree: &AggTree, parent: Option<&AggSpec>, errors: &mut Vec<Str
             validate_level(&spec.sub_aggs, Some(spec), errors);
         }
     }
+}
+
+/// Follows the paths of `pipe` through the other pipelines of its level, depth first. Returns
+/// the text of the first path that leads nowhere or back to a pipeline still being followed.
+fn resolve_order<'a>(
+    tree: &'a AggTree,
+    name: &'a str,
+    pipe: &'a PipelineAggSpec,
+    open: &mut Vec<&'a str>,
+    done: &mut Vec<&'a str>,
+) -> Option<String> {
+    if open.contains(&name) {
+        return Some(format!(
+            "Cyclical dependency found with pipeline aggregator [{name}]"
+        ));
+    }
+    if done.contains(&name) {
+        return None;
+    }
+    open.push(name);
+    for path in bucket_paths(pipe) {
+        if let Some(error) = resolve_path(tree, &path) {
+            return Some(error);
+        }
+        if path == "_count" || path == "_key" {
+            continue;
+        }
+        if let Some((next, spec)) = tree.aggs.get_key_value(element_names(&path)[0])
+            && let AggKind::Pipeline(next_pipe) = &spec.kind
+            && let Some(error) = resolve_order(tree, next, next_pipe, open, done)
+        {
+            return Some(error);
+        }
+    }
+    open.pop();
+    done.push(name);
+    None
 }
 
 fn bucket_paths(pipe: &PipelineAggSpec) -> Vec<String> {

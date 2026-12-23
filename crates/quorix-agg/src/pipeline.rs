@@ -721,14 +721,13 @@ fn parent_interval_for(spec: &AggSpec, result: &AggResult) -> Option<ParentInter
 // Numeric Extraction Helpers
 // ================================================================================================
 
-fn bucket_key_as_f64(key: &BucketKey, path_raw: &str) -> QuorixResult<f64> {
+fn bucket_key_as_f64(key: &BucketKey) -> QuorixResult<f64> {
     match key {
         BucketKey::Integer(v) => Ok(*v as f64),
         BucketKey::Unsigned(v) => Ok(*v as f64),
         BucketKey::Float(v) => Ok(*v),
-        BucketKey::String(_) | BucketKey::Bool(_) => Err(agg_exec_err(format!(
-            "buckets_path [{path_raw}] targets non-numeric bucket key [{key:?}]"
-        ))),
+        BucketKey::Bool(v) => Ok(f64::from(u8::from(*v))),
+        BucketKey::String(_) => Err(crate::path_errors::class_error("String", "_key")),
     }
 }
 
@@ -937,7 +936,7 @@ fn resolve_bucket_metric_value(
 ) -> QuorixResult<Option<f64>> {
     match segments {
         [BucketsPathSegment::Count] => Ok(Some(bucket.doc_count as f64)),
-        [BucketsPathSegment::Key] => bucket_key_as_f64(&bucket.key, path_raw).map(Some),
+        [BucketsPathSegment::Key] => bucket_key_as_f64(&bucket.key).map(Some),
         [BucketsPathSegment::Agg { name, sub_path }] => {
             let Some(res) = bucket.sub_aggs.get(name) else {
                 // Missing sub-agg inside a bucket (e.g. derivative/serial_diff on bucket 0) is a gap.

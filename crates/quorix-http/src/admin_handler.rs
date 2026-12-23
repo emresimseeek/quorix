@@ -2407,7 +2407,10 @@ impl<F> AdminHttpHandler<F> {
             opts,
             level,
         };
-        let breakers = self.engine.breaker_registry().all_stats();
+        // Credits that idle threads keep for their next request are not memory in use.
+        let registry = self.engine.breaker_registry();
+        registry.flush_all_cached_credits();
+        let breakers = registry.all_stats();
         let answers = crate::nodes_report::collect(
             &self.engine,
             ctx,
