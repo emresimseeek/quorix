@@ -116,12 +116,7 @@ fn illegal(reason: impl Into<String>) -> QuorixError {
 }
 
 fn error_message(err: &QuorixError) -> String {
-    match err {
-        QuorixError::IllegalArgument { reason } | QuorixError::Parsing { reason, .. } => {
-            reason.clone()
-        }
-        other => other.to_string(),
-    }
+    err.formatted_reason().into_owned()
 }
 
 fn parse_processor_list(

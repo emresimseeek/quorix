@@ -733,7 +733,9 @@ impl QuorixError {
         }
     }
 
-    fn formatted_reason(&self) -> Cow<'_, str> {
+    /// The reason alone, without the error type and status that `Display` adds.
+    #[must_use]
+    pub fn formatted_reason(&self) -> Cow<'_, str> {
         match self {
             Self::IllegalArgument { reason }
             | Self::Parsing { reason, .. }

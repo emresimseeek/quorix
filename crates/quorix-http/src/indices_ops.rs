@@ -924,6 +924,7 @@ impl SingleNodeEngine {
                 });
             }
             TransformMode::Split => {
+                routing_factor(src_shards, target_shards)?;
                 let routing = if src_shards == 1 {
                     target_shards
                 } else {
@@ -935,9 +936,6 @@ impl SingleNodeEngine {
                             "the number of routing shards [{routing}] must be a multiple of the target shards [{target_shards}]"
                         ),
                     });
-                }
-                if src_shards != 1 {
-                    routing_factor(src_shards, target_shards)?;
                 }
             }
             TransformMode::Clone => {}

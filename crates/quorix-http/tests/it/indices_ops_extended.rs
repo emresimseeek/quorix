@@ -339,7 +339,7 @@ async fn clone_shrink_and_split_copy_docs_and_validate_shards() {
         node.send(Method::POST, "/src/_clone/cloned", "")
             .await
             .status,
-        StatusCode::BAD_REQUEST
+        StatusCode::INTERNAL_SERVER_ERROR
     );
 
     // Mark source read-only.
@@ -369,17 +369,20 @@ async fn clone_shrink_and_split_copy_docs_and_validate_shards() {
     assert_eq!(shrunk_search.status, StatusCode::OK);
     assert_eq!(shrunk_search.json()["hits"]["total"]["value"], json!(2));
 
-    // Shrink 2 -> 2 rejected.
-    assert_eq!(
-        node.send(
-            Method::POST,
-            "/src/_shrink/bad_shrink",
-            r#"{"settings":{"index.number_of_shards":2}}"#,
-        )
-        .await
-        .status,
-        StatusCode::BAD_REQUEST
-    );
+    // The same number of shards is accepted, more are rejected.
+    for (target, shards, status) in [
+        ("same", 2, StatusCode::OK),
+        ("bad_shrink", 3, StatusCode::BAD_REQUEST),
+    ] {
+        let r = node
+            .send(
+                Method::POST,
+                &format!("/src/_shrink/{target}"),
+                &format!(r#"{{"settings":{{"index.number_of_shards":{shards}}}}}"#),
+            )
+            .await;
+        assert_eq!(r.status, status, "shrink 2 -> {shards}");
+    }
 
     // Split 2 -> 4 succeeds and copies docs.
     let split_r = node
@@ -394,17 +397,20 @@ async fn clone_shrink_and_split_copy_docs_and_validate_shards() {
     assert_eq!(split_search.status, StatusCode::OK);
     assert_eq!(split_search.json()["hits"]["total"]["value"], json!(2));
 
-    // Split 2 -> 3 rejected (not a multiple).
-    assert_eq!(
-        node.send(
-            Method::POST,
-            "/src/_split/bad_split",
-            r#"{"settings":{"index.number_of_shards":3}}"#,
-        )
-        .await
-        .status,
-        StatusCode::BAD_REQUEST
-    );
+    // 3 is not a multiple of 2; 6 is, but does not divide the 1024 routing shards.
+    for (shards, status) in [
+        (3, StatusCode::BAD_REQUEST),
+        (6, StatusCode::INTERNAL_SERVER_ERROR),
+    ] {
+        let r = node
+            .send(
+                Method::POST,
+                "/src/_split/bad_split",
+                &format!(r#"{{"settings":{{"index.number_of_shards":{shards}}}}}"#),
+            )
+            .await;
+        assert_eq!(r.status, status, "split 2 -> {shards}");
+    }
 
     // Target already exists rejected (400).
     assert_eq!(

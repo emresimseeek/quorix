@@ -222,7 +222,7 @@ async fn simulate_covers_all_23_processors_verbose_and_on_failure() {
                 {"urldecode": {"field": "encoded"}},
                 {"foreach": {"field": "nums", "processor": {"convert": {"field": "_ingest._value", "type": "integer"}}}},
                 {"pipeline": {"name": "enrich-sub"}},
-                {"fingerprint": {"fields": ["title"], "method": "SHA-256", "target_field": "fp"}}
+                {"fingerprint": {"fields": ["title"], "hash_method": "SHA-256@2.16.0", "target_field": "fp"}}
             ]
         },
         "docs": [{
@@ -257,7 +257,8 @@ async fn simulate_covers_all_23_processors_verbose_and_on_failure() {
     assert_eq!(st, StatusCode::OK, "body={body}");
     let v: serde_json::Value = serde_json::from_str(&body).unwrap();
     let results = v["docs"][0]["processor_results"].as_array().unwrap();
-    assert_eq!(results.len(), 21);
+    // The step of the called pipeline has its own entry.
+    assert_eq!(results.len(), 22);
     let final_doc = &results.last().unwrap()["doc"]["_source"];
     assert_eq!(final_doc["title"], "Hello World");
     assert_eq!(final_doc["title_upper"], "HELLO WORLD");
@@ -273,21 +274,24 @@ async fn simulate_covers_all_23_processors_verbose_and_on_failure() {
     assert_eq!(final_doc["detail"], "boom");
     assert_eq!(final_doc["client_ip"], "10.0.0.1");
     assert_eq!(final_doc["status"], 200);
-    assert_eq!(final_doc["@timestamp"], "2026-12-20T01:00:00Z");
+    assert_eq!(final_doc["@timestamp"], "2026-12-20T01:00:00.000Z");
     assert_eq!(final_doc["payload_obj"]["nested"], true);
     assert_eq!(final_doc["a"]["b"], "expanded");
     assert_eq!(final_doc["encoded"], "hello world!");
     assert_eq!(final_doc["nums"], serde_json::json!([1, 2]));
     assert_eq!(final_doc["from_sub"], "yes");
-    assert_eq!(final_doc["fp"].as_str().unwrap().len(), 64);
+    assert_eq!(
+        final_doc["fp"],
+        "SHA-256@2.16.0:raC9VfG1YdT/HGxwB1IdJNKbQMtK7AY1UAkfjO2xAzA="
+    );
 
     // Test `fail`, `ignore_failure`, and `on_failure` metadata + `drop`.
     let err_sim = r#"{
         "pipeline": {
             "processors": [
                 {"fail": {"tag": "boom", "message": "bad {{id}}", "on_failure": [
-                    {"set": {"field": "err_msg", "copy_from": "_ingest.on_failure_message"}},
-                    {"set": {"field": "err_tag", "copy_from": "_ingest.on_failure_processor_tag"}}
+                    {"set": {"field": "err_msg", "value": "{{_ingest.on_failure_message}}"}},
+                    {"set": {"field": "err_tag", "value": "{{_ingest.on_failure_processor_tag}}"}}
                 ]}},
                 {"fail": {"message": "ignored", "ignore_failure": true}},
                 {"drop": {"if": "ctx.should_drop == true"}}
@@ -305,7 +309,8 @@ async fn simulate_covers_all_23_processors_verbose_and_on_failure() {
     let v: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["docs"][0]["doc"]["_source"]["err_msg"], "bad X");
     assert_eq!(v["docs"][0]["doc"]["_source"]["err_tag"], "boom");
-    assert_eq!(v["docs"][1]["dropped"], true);
+    assert_eq!(v["docs"][1], serde_json::Value::Null);
+    assert_eq!(v["docs"].as_array().unwrap().len(), 2);
 
     node.shutdown().await;
 }
@@ -330,7 +335,12 @@ async fn pipeline_cycle_guard_and_doc_bulk_reindex_hooks() {
         )
         .await;
     assert_eq!(st, StatusCode::OK);
-    assert!(body.contains("maximum depth"));
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["docs"][0]["error"]["type"], "illegal_state_exception");
+    assert_eq!(
+        v["docs"][0]["error"]["reason"],
+        "Cycle detected for pipeline: loop-a"
+    );
 
     // Register default, final, and override pipelines.
     node.send(

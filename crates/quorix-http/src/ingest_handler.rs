@@ -274,6 +274,11 @@ fn op_simulate(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> Quor
 }
 
 fn write_simulate_outcome(out: &mut Vec<u8>, outcome: &SimulateDocOutcome, verbose: bool) {
+    if !verbose && outcome.error.is_none() && outcome.doc.is_none() {
+        // A dropped document.
+        out.extend_from_slice(b"null");
+        return;
+    }
     out.push(b'{');
     if verbose {
         out.extend_from_slice(b"\"processor_results\":[");
@@ -327,8 +332,6 @@ fn write_simulate_outcome(out: &mut Vec<u8>, outcome: &SimulateDocOutcome, verbo
     } else if let Some(ref doc) = outcome.doc {
         out.extend_from_slice(b"\"doc\":");
         doc.write_envelope_json(out);
-    } else {
-        out.extend_from_slice(b"\"doc\":null");
     }
     out.push(b'}');
 }
