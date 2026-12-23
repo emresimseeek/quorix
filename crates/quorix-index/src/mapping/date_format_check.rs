@@ -129,6 +129,43 @@ fn camel_case(snake: &str) -> String {
     out
 }
 
+/// Camel case names of the formats, with the snake case name each one stands for.
+fn camel_names() -> &'static std::collections::HashMap<String, &'static str> {
+    static MAP: std::sync::OnceLock<std::collections::HashMap<String, &'static str>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(|| {
+        NAMES
+            .iter()
+            .filter(|name| name.contains('_') && !NO_CAMEL_CASE.contains(name))
+            .map(|name| (camel_case(name), *name))
+            .collect()
+    })
+}
+
+/// The format the way OpenSearch reads it: without the leading `8` of the old java.time marker and
+/// with the camel case names of named formats written in snake case.
+#[must_use]
+pub fn canonical_date_format(format: &str) -> std::borrow::Cow<'_, str> {
+    let stripped = format.strip_prefix('8').unwrap_or(format);
+    let needs_names = stripped.split("||").any(|alternative| {
+        let alternative = alternative.trim();
+        alternative.starts_with(|c: char| c.is_ascii_lowercase())
+            && alternative.bytes().any(|b| b.is_ascii_uppercase())
+            && camel_names().contains_key(alternative)
+    });
+    if !needs_names {
+        return std::borrow::Cow::Borrowed(stripped);
+    }
+    let renamed: Vec<&str> = stripped
+        .split("||")
+        .map(|alternative| {
+            let trimmed = alternative.trim();
+            camel_names().get(trimmed).copied().unwrap_or(trimmed)
+        })
+        .collect();
+    std::borrow::Cow::Owned(renamed.join("||"))
+}
+
 /// `Ok` when OpenSearch builds a formatter for `format`, else the reason it gives.
 ///
 /// # Errors

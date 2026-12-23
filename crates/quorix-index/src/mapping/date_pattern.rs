@@ -9,6 +9,7 @@ use jiff::tz::TimeZone;
 use super::date::{
     days_from_civil, days_in_month, is_leap_year, parse_date_literal_bounds, parse_timezone,
 };
+use super::date_format_check::canonical_date_format;
 use crate::star_tree::format::civil_from_days;
 
 const NS_PER_MS: i128 = 1_000_000;
@@ -31,6 +32,7 @@ const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 /// Returns `None` when no alternative reads the whole text or when a format is not supported.
 #[must_use]
 pub fn parse_date_format_bounds(input: &str, format: &str) -> Option<(i128, i128)> {
+    let format = canonical_date_format(format);
     format
         .split("||")
         .find_map(|alternative| single_format_bounds(input, alternative.trim()))
@@ -54,6 +56,7 @@ const JAVA_PATTERN_LETTERS: &str = "GuyDMLdQqYwWEecFaBhKkHmsSAnNVvzOXxZp";
 /// nor a Java pattern.
 #[must_use]
 pub fn unknown_date_pattern_letter(format: &str) -> Option<char> {
+    let format = canonical_date_format(format);
     format.split("||").find_map(|alternative| {
         let alternative = alternative.trim();
         let name = alternative.strip_prefix("strict_").unwrap_or(alternative);
@@ -75,6 +78,7 @@ pub fn unknown_date_pattern_letter(format: &str) -> Option<char> {
 /// really not a date of that format.
 #[must_use]
 pub fn is_readable_date_format(format: &str) -> bool {
+    let format = canonical_date_format(format);
     format.split("||").all(|alternative| {
         let alternative = alternative.trim();
         if SPECIAL_FORMATS.contains(&alternative) {
@@ -181,7 +185,8 @@ pub fn format_epoch_nanos_in_zone(ns: i128, tz: &TimeZone, format: &str) -> Opti
 }
 
 fn format_with_zone(ns: i128, zone: PrintZone, format: &str) -> Option<String> {
-    let format = format.split("||").next().unwrap_or(format).trim();
+    let canonical = canonical_date_format(format);
+    let format = canonical.split("||").next().unwrap_or(&canonical).trim();
     let is_name = format.contains('_')
         && format
             .bytes()
@@ -345,6 +350,15 @@ impl Printer {
                 return;
             }
             'M' | 'L' => i64::from(self.month),
+            'Q' | 'q' if count >= 3 => {
+                let quarter = (self.month - 1) / 3 + 1;
+                let prefixed = (letter == 'Q' && count <= 4) || (letter == 'q' && count == 4);
+                if prefixed {
+                    out.push('Q');
+                }
+                let _ = write!(out, "{quarter}");
+                return;
+            }
             'Q' | 'q' => i64::from(self.month - 1) / 3 + 1,
             'G' => {
                 out.push_str(if self.year > 0 { "CE" } else { "BCE" });
@@ -468,6 +482,17 @@ fn push_name(names: &[&str], index: i64, count: usize, out: &mut String) {
 }
 
 fn pattern_bounds(input: &str, format: &str) -> Option<(i128, i128)> {
+    let items = compile_format(format)?;
+    let mut fields = Fields::default();
+    let end = read_items(&items, input.as_bytes(), 0, &mut fields)?;
+    if end != input.len() {
+        return None;
+    }
+    fields.bounds()
+}
+
+/// The items of one alternative of a format, named or written as a pattern.
+fn compile_format(format: &str) -> Option<Vec<Item>> {
     let (strict, base) = match format.strip_prefix("strict_") {
         Some(rest) => (true, rest),
         None => (false, format),
@@ -482,13 +507,28 @@ fn pattern_bounds(input: &str, format: &str) -> Option<(i128, i128)> {
         named: named.is_some(),
         lenient,
     };
-    let items = compile(&pattern, &mut 0, style, false)?;
-    let mut fields = Fields::default();
-    let end = read_items(&items, input.as_bytes(), 0, &mut fields)?;
-    if end != input.len() {
-        return None;
+    compile(&pattern, &mut 0, style, false)
+}
+
+/// Why `format` cannot read `input`, in the words of the Java formatter that OpenSearch asks.
+#[must_use]
+pub fn date_text_failure(input: &str, format: &str) -> String {
+    let format = canonical_date_format(format);
+    if format.contains("||") {
+        return "Failed to parse with all enclosed parsers".to_owned();
     }
-    fields.bounds()
+    let mut fields = Fields::default();
+    let end = compile_format(format.trim())
+        .and_then(|items| read_items(&items, input.as_bytes(), 0, &mut fields));
+    match end {
+        Some(end) if end != input.len() => {
+            format!("Text '{input}' could not be parsed, unparsed text found at index {end}")
+        }
+        _ => format!(
+            "Text '{input}' could not be parsed at index {}",
+            fields.failed_at
+        ),
+    }
 }
 
 /// Java pattern of a named format. `name` comes without its `strict_` prefix, which `strict` tells.
@@ -571,6 +611,12 @@ enum Part {
     Second,
     Fraction,
     HalfDay,
+    /// Quarter of the year as a number; it does not set a date field.
+    Quarter,
+    /// Quarter of the year as text: `Q1` with the prefix, `1` without.
+    QuarterText {
+        prefixed: bool,
+    },
     Zone(Zone),
 }
 
@@ -649,7 +695,7 @@ fn compile(pattern: &[char], pos: &mut usize, style: Style, nested: bool) -> Opt
             _ => items.push(Item::Literal(ch)),
         }
     }
-    (!nested).then_some(items)
+    Some(items)
 }
 
 fn compile_part(letter: char, count: usize, style: Style) -> Option<Item> {
@@ -670,6 +716,9 @@ fn compile_part(letter: char, count: usize, style: Style) -> Option<Item> {
         ('s', 1 | 2) => Part::Second,
         ('S', 1..=9) => Part::Fraction,
         ('a', 1) => Part::HalfDay,
+        ('Q' | 'q', 1 | 2) => Part::Quarter,
+        ('Q', 3 | 4) | ('q', 4) => Part::QuarterText { prefixed: true },
+        ('Q', 5) | ('q', 3 | 5) => Part::QuarterText { prefixed: false },
         ('X', _) if style.named => Part::Zone(Zone::Any),
         ('z' | 'V', _) => Part::Zone(Zone::Id),
         ('O', 1) => Part::Zone(Zone::Localized { full: false }),
@@ -684,7 +733,7 @@ fn compile_part(letter: char, count: usize, style: Style) -> Option<Item> {
     let (min, max) = match (part, count) {
         (Part::Year | Part::WeekYear, 1) => (1, 9),
         (Part::DayOfYear, 1) => (1, 3),
-        (Part::Fraction, _) | (Part::Weekday, _) => (count, count),
+        (Part::Fraction, _) | (Part::Weekday, _) | (Part::Quarter, _) => (count, count),
         (_, 1) => (1, 2),
         (Part::Month | Part::Day | Part::Week | Part::Hour | Part::Minute | Part::Second, 2)
             if style.lenient =>
@@ -714,6 +763,8 @@ struct Fields {
     offset_ms: i64,
     /// Region of the text; its offset depends on the local date and time.
     region: Option<TimeZone>,
+    /// Furthest position at which a field could not be read.
+    failed_at: usize,
 }
 
 fn read_items(items: &[Item], input: &[u8], mut pos: usize, fields: &mut Fields) -> Option<usize> {
@@ -722,7 +773,13 @@ fn read_items(items: &[Item], input: &[u8], mut pos: usize, fields: &mut Fields)
             Item::Literal(ch) => {
                 let mut buf = [0_u8; 4];
                 let literal = ch.encode_utf8(&mut buf).as_bytes();
-                input.get(pos..)?.starts_with(literal).then_some(())?;
+                if !input
+                    .get(pos..)
+                    .is_some_and(|rest| rest.starts_with(literal))
+                {
+                    fields.failed_at = fields.failed_at.max(pos);
+                    return None;
+                }
                 pos + literal.len()
             }
             Item::Optional(inner) => {
@@ -735,7 +792,13 @@ fn read_items(items: &[Item], input: &[u8], mut pos: usize, fields: &mut Fields)
                     None => pos,
                 }
             }
-            Item::Part { part, min, max } => read_part(*part, *min, *max, input, pos, fields)?,
+            Item::Part { part, min, max } => {
+                let Some(end) = read_part(*part, *min, *max, input, pos, fields) else {
+                    fields.failed_at = fields.failed_at.max(pos);
+                    return None;
+                };
+                end
+            }
         };
     }
     Some(pos)
@@ -875,6 +938,14 @@ fn read_part(
             fields.afternoon = marker == b"PM";
             return (fields.afternoon || marker == b"AM").then_some(pos + 2);
         }
+        Part::QuarterText { prefixed } => {
+            let at = if prefixed {
+                (input.get(pos) == Some(&b'Q')).then_some(pos + 1)?
+            } else {
+                pos
+            };
+            return matches!(input.get(at), Some(b'1'..=b'4')).then_some(at + 1);
+        }
         Part::Zone(zone) => {
             let (read, end) = read_zone(zone, input, pos)?;
             match read {
@@ -913,10 +984,19 @@ fn read_part(
         Part::Hour12 => fields.hour12 = within(12)?,
         Part::Minute => fields.minute = within(59)?,
         Part::Second => fields.second = within(59)?,
+        Part::Quarter => {
+            if !(1..=4).contains(&value) {
+                return None;
+            }
+        }
         Part::Fraction => {
             fields.nanos = Some(value * 10_u32.pow(u32::try_from(9 - (end - pos)).ok()?));
         }
-        Part::MonthName | Part::WeekdayName | Part::HalfDay | Part::Zone(_) => {
+        Part::MonthName
+        | Part::WeekdayName
+        | Part::HalfDay
+        | Part::QuarterText { .. }
+        | Part::Zone(_) => {
             return None;
         }
     }
@@ -1461,6 +1541,80 @@ mod zone_tests {
         assert_eq!(
             format_epoch_millis_in_zone(summer, &new_york, "yyyy-MM-dd HH:mm VV").as_deref(),
             Some("2021-07-03 06:11 America/New_York")
+        );
+    }
+}
+
+#[cfg(test)]
+mod format_name_tests {
+    use super::*;
+
+    const MARCH_2021: i64 = 1_615_075_200_000;
+
+    #[test]
+    fn leading_eight_and_camel_case_names_read_like_the_plain_format() {
+        assert_eq!(
+            parse_date_format_bounds("2021", "8yyyy"),
+            parse_date_format_bounds("2021", "yyyy")
+        );
+        assert!(parse_date_format_bounds("2021-03-07", "dateOptionalTime").is_some());
+        assert!(parse_date_format_bounds("2021-03-07", "strictDateOptionalTime").is_some());
+        assert_eq!(
+            format_epoch_millis_at_offset(MARCH_2021, 0, "8yyyy").as_deref(),
+            Some("2021")
+        );
+        assert_eq!(
+            format_epoch_millis_at_offset(MARCH_2021, 0, "basicDate").as_deref(),
+            Some("20210307")
+        );
+    }
+
+    #[test]
+    fn quarters_print_like_the_root_locale() {
+        let print = |pattern: &str| {
+            format_epoch_millis_at_offset(MARCH_2021, 0, pattern).unwrap_or_default()
+        };
+        assert_eq!(print("yyyyQ"), "20211");
+        assert_eq!(print("yyyyQQ"), "202101");
+        assert_eq!(print("yyyyQQQ"), "2021Q1");
+        assert_eq!(print("yyyyQQQQ"), "2021Q1");
+        assert_eq!(print("yyyyQQQQQ"), "20211");
+        assert_eq!(print("yyyyqqq"), "20211");
+        assert_eq!(print("yyyyqqqq"), "2021Q1");
+    }
+
+    #[test]
+    fn quarter_text_is_read_and_a_bare_year_is_not() {
+        assert!(parse_date_format_bounds("2021Q3", "yyyyqqqq").is_some());
+        assert!(parse_date_format_bounds("2021", "yyyyqqqq").is_none());
+        assert!(parse_date_format_bounds("2021Q5", "yyyyQQQ").is_none());
+        assert!(is_readable_date_format("yyyyqqqq"));
+    }
+
+    #[test]
+    fn an_optional_section_without_its_end_closes_at_the_end() {
+        assert!(parse_date_format_bounds("2021-03-07", "yyyy-MM-dd[").is_some());
+        assert!(parse_date_format_bounds("2021", "yyyy-MM-dd[").is_none());
+        assert!(is_readable_date_format("yyyy-MM-dd["));
+    }
+
+    #[test]
+    fn the_reason_of_a_refused_text_names_the_index() {
+        assert_eq!(
+            date_text_failure("x", "yyyy-MM-dd"),
+            "Text 'x' could not be parsed at index 0"
+        );
+        assert_eq!(
+            date_text_failure("2021-1-1", "yyyy-MM-dd"),
+            "Text '2021-1-1' could not be parsed at index 5"
+        );
+        assert_eq!(
+            date_text_failure("2021-03-07x", "yyyy-MM-dd"),
+            "Text '2021-03-07x' could not be parsed, unparsed text found at index 10"
+        );
+        assert_eq!(
+            date_text_failure("x", "strict_date_optional_time||epoch_millis"),
+            "Failed to parse with all enclosed parsers"
         );
     }
 }

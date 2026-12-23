@@ -1077,25 +1077,6 @@ impl<'de> QueryParser<'de> {
                 ))),
             })?;
 
-            if let Some(f) = format.as_deref()
-                && quorix_index::is_readable_date_format(f)
-            {
-                // The format of the request replaces the one of the field.
-                for end in [&lower, &upper] {
-                    let text = match end {
-                        RangeEnd::Raw(s) => s.clone(),
-                        RangeEnd::Value(RangeValue::Int(n)) => n.to_string(),
-                        _ => continue,
-                    };
-                    if !explicit_format_reads(&text, f) {
-                        return Err(QuorixError::IllegalArgument {
-                            reason: format!(
-                                "failed to parse date field [{text}] with format [{f}]"
-                            ),
-                        });
-                    }
-                }
-            }
             let tz_offset_ms = time_zone
                 .as_deref()
                 .and_then(quorix_index::LocalZone::parse);
@@ -4847,13 +4828,6 @@ fn escape_wildcard_literal(raw: &str) -> String {
 
 fn coerce_range_string(s: &str) -> RangeValue {
     coerce_range_string_with_format(s, None, None, false)
-}
-
-/// Whether `text` is a date, or date math, that the request `format` reads.
-fn explicit_format_reads(text: &str, format: &str) -> bool {
-    eval_date_math_millis(text, Some(format), false).is_some()
-        || quorix_index::parse_date_format_bounds(text, format).is_some()
-        || parse_date_with_format(text, format).is_some()
 }
 
 fn coerce_range_string_with_format(
