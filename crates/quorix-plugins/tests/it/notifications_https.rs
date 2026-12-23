@@ -271,4 +271,13 @@ fn private_hosts_need_to_be_named_and_the_deny_list_wins() {
     assert!(denied.validate_url("https://blocked.example/hook").is_err());
     // Unlike the private blocks, the deny list does not touch public addresses by default.
     assert!(denied.validate_url("https://93.184.216.34/hook").is_ok());
+    // Named hosts still cannot reach the metadata address, and the deny list sees mapped forms.
+    let metadata: std::net::IpAddr = "169.254.169.254".parse().expect("ip");
+    assert!(
+        named
+            .validate_resolved("hooks.corp.internal", metadata)
+            .is_err()
+    );
+    let mapped: std::net::IpAddr = "::ffff:10.1.2.9".parse().expect("ip");
+    assert!(denied.validate_resolved("x.example", mapped).is_err());
 }

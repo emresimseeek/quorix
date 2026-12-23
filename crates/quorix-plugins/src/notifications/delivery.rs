@@ -763,7 +763,7 @@ fn send_http_raw(
     match tls {
         Some(tls) => {
             let mut secure = tls
-                .connect_blocking(stream, &parsed.host)
+                .connect_blocking(stream, &parsed.host, deadline)
                 .map_err(|e| tls_failure(&parsed.host, &e))?;
             http_exchange(&mut secure, req.as_bytes(), body, deadline)
         }
@@ -861,7 +861,7 @@ fn send_smtp(
     match (method, tls) {
         (SmtpMethod::Ssl, Some(tls)) => {
             let secure = tls
-                .connect_blocking(stream, host)
+                .connect_blocking(stream, host, Instant::now() + timeout)
                 .map_err(|e| tls_failure(host, &e))?;
             let mut reader = BufReader::new(secure);
             expect_smtp_code(&mut reader, &[220], "greeting")?;
@@ -879,7 +879,7 @@ fn send_smtp(
                 ));
             }
             let secure = tls
-                .connect_blocking(reader.into_inner(), host)
+                .connect_blocking(reader.into_inner(), host, Instant::now() + timeout)
                 .map_err(|e| tls_failure(host, &e))?;
             smtp_transaction(&mut BufReader::new(secure), &message)
         }
@@ -970,7 +970,14 @@ fn expect_smtp_code<S: Read>(
     stage: &str,
 ) -> Result<u16, AttemptError> {
     let mut last_line;
+    let mut lines = 0usize;
     loop {
+        lines += 1;
+        if lines > 128 {
+            return Err(AttemptError::permanent(format!(
+                "SMTP {stage}: reply has too many lines"
+            )));
+        }
         let mut line = String::new();
         let n = reader
             .by_ref()

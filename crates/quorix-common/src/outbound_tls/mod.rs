@@ -243,15 +243,23 @@ impl OutboundTls {
         })
     }
 
-    /// Completes the TLS handshake on `tcp`; the caller sets the socket timeouts.
+    /// Completes the TLS handshake on `tcp` before `deadline`; the caller sets the socket
+    /// timeouts, the deadline stops a peer that sends a few bytes at a time.
     pub fn connect_blocking(
         &self,
         mut tcp: TcpStream,
         host: &str,
+        deadline: Instant,
     ) -> io::Result<StreamOwned<ClientConnection, TcpStream>> {
         let mut conn = ClientConnection::new(Arc::clone(&self.config), Self::server_name(host)?)
             .map_err(io::Error::other)?;
         while conn.is_handshaking() {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "TLS handshake deadline exceeded",
+                ));
+            }
             conn.complete_io(&mut tcp)?;
         }
         Ok(StreamOwned::new(conn, tcp))
@@ -469,7 +477,8 @@ mod tls_tests {
         let tcp = TcpStream::connect(server.addr)?;
         tcp.set_read_timeout(Some(Duration::from_secs(5)))?;
         tcp.set_write_timeout(Some(Duration::from_secs(5)))?;
-        let mut stream = tls.connect_blocking(tcp, host)?;
+        let mut stream =
+            tls.connect_blocking(tcp, host, Instant::now() + Duration::from_secs(5))?;
         stream.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")?;
         let line = read_line_bounded(&mut stream, 1024, Instant::now() + Duration::from_secs(5))?;
         Ok(String::from_utf8_lossy(&line).trim().to_owned())

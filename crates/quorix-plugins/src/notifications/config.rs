@@ -535,6 +535,8 @@ impl CidrBlock {
     }
 
     fn contains(&self, ip: IpAddr) -> bool {
+        // An IPv4 address in IPv6 form must not slip past an IPv4 block.
+        let ip = ip.to_canonical();
         let (net, ip) = match (self.network, ip) {
             (IpAddr::V4(n), IpAddr::V4(i)) => (u128::from(u32::from(n)), u128::from(u32::from(i))),
             (IpAddr::V6(n), IpAddr::V6(i)) => (u128::from(n), u128::from(i)),
@@ -709,7 +711,22 @@ impl NotificationsSsrfPolicy {
             });
         }
         if self.is_allowed_private(host) {
-            return Ok(());
+            // Named hosts may be private or loopback, never link-local (cloud metadata),
+            // unspecified or multicast.
+            return match ip.to_canonical() {
+                ip if ip.is_unspecified() || ip.is_multicast() => Err(QuorixError::Forbidden {
+                    reason: format!("resolved address [{ip}] is not allowed"),
+                }),
+                IpAddr::V4(v4) if v4.is_link_local() => Err(QuorixError::Forbidden {
+                    reason: format!("resolved address [{v4}] is not allowed"),
+                }),
+                IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80 => {
+                    Err(QuorixError::Forbidden {
+                        reason: format!("resolved address [{v6}] is not allowed"),
+                    })
+                }
+                _ => Ok(()),
+            };
         }
         self.inner.validate_ip(ip)
     }
