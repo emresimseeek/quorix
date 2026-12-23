@@ -820,6 +820,7 @@ impl<'de> QueryParser<'de> {
             id: 0,
             max: 1,
             shards: Some(crate::dsl::ShardSelection { selected, math }),
+            layout: None,
         }))
     }
 

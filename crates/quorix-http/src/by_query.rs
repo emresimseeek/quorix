@@ -1428,6 +1428,7 @@ fn slice_request(base: &SearchRequest, id: usize, max: usize) -> SearchRequest {
             id: id as u32,
             max: max as u32,
             shards: None,
+            layout: None,
         })],
         should: Vec::new(),
         must_not: Vec::new(),

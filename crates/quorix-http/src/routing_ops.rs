@@ -32,14 +32,17 @@ pub(crate) fn partition_size(meta: &IndexMetadata) -> u32 {
         .max(1)
 }
 
-/// A partitioned index must require routing in its mapping.
+/// A partitioned index must require routing in its mapping. OpenSearch checks this when a
+/// mapping is merged, so an index created without `mappings` passes here and fails at its first
+/// write.
 pub(crate) fn check_partitioned_mapping(
     name: &str,
+    body: &[u8],
     settings: &quorix_common::IndexSettings,
     mapping: &quorix_common::IndexMapping,
 ) -> QuorixResult<()> {
     let size = limit(&settings.extra, "routing_partition_size", 1);
-    if size > 1 && !mapping.routing_required {
+    if size > 1 && !mapping.routing_required && has_mappings(body) {
         return Err(QuorixError::IllegalArgument {
             reason: format!(
                 "mapping type [_doc] must have routing required for partitioned index [{name}]"
@@ -47,6 +50,13 @@ pub(crate) fn check_partitioned_mapping(
         });
     }
     Ok(())
+}
+
+/// Whether a create-index body names `mappings`.
+fn has_mappings(body: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .is_some_and(|value| value.get("mappings").is_some_and(|m| !m.is_null()))
 }
 
 /// The shard that holds the document `id` written with `routing`.
@@ -107,11 +117,18 @@ pub(crate) fn check_read(
     Ok(())
 }
 
-/// Tells the `more_like_this` queries of `query` how the index places documents in shards.
-pub(crate) fn annotate_mlt(query: &mut quorix_query::Query, math: ShardMath) {
+/// Tells the queries of `query` that depend on the shards of the index (`more_like_this`
+/// references and slices) how the index places documents in shards and which shards are searched.
+pub(crate) fn annotate_shards(query: &mut quorix_query::Query, math: ShardMath, searched: &[u32]) {
     use quorix_query::Query;
     match query {
         Query::MoreLikeThis(q) => q.shards = Some(math),
+        Query::Slice(q) if q.shards.is_none() => {
+            q.layout = Some(quorix_query::SliceLayout {
+                shards: searched.to_vec(),
+                math,
+            });
+        }
         Query::Bool(q) => {
             for clause in q
                 .must
@@ -120,10 +137,24 @@ pub(crate) fn annotate_mlt(query: &mut quorix_query::Query, math: ShardMath) {
                 .chain(q.should.iter_mut())
                 .chain(q.must_not.iter_mut())
             {
-                annotate_mlt(clause, math);
+                annotate_shards(clause, math, searched);
             }
         }
-        Query::ConstantScore(q) => annotate_mlt(&mut q.filter, math),
+        Query::ConstantScore(q) => annotate_shards(&mut q.filter, math, searched),
+        Query::DisMax(q) => {
+            for clause in &mut q.queries {
+                annotate_shards(clause, math, searched);
+            }
+        }
+        Query::Boosting(q) => {
+            annotate_shards(&mut q.positive, math, searched);
+            annotate_shards(&mut q.negative, math, searched);
+        }
+        Query::FunctionScore(q) => annotate_shards(&mut q.query, math, searched),
+        Query::ScriptScore(q) => annotate_shards(&mut q.query, math, searched),
+        Query::Nested(q) => annotate_shards(&mut q.query, math, searched),
+        Query::HasChild(q) => annotate_shards(&mut q.query, math, searched),
+        Query::HasParent(q) => annotate_shards(&mut q.query, math, searched),
         _ => {}
     }
 }
@@ -317,6 +348,31 @@ pub(crate) fn resolve_search_routing(
     (!routings.is_empty()).then_some(routings)
 }
 
+/// Whether an alias named by `expr` carries a search routing.
+fn names_search_routing(state: &ClusterState, expr: Option<&str>) -> bool {
+    let has_routing = |name: &str| {
+        state.alias(name).is_some_and(|bindings| {
+            bindings
+                .values()
+                .any(|def| !alias_search_values(def).is_empty())
+        })
+    };
+    expr.unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty() && !part.starts_with('-'))
+        .any(|part| {
+            if part.contains('*') {
+                state
+                    .aliases
+                    .keys()
+                    .any(|alias| wildcard_match(part, alias) && has_routing(alias))
+            } else {
+                has_routing(part)
+            }
+        })
+}
+
 /// The shards that `preference=_shards:..` allows; `None` for any other preference.
 pub(crate) fn preference_shards(preference: Option<&str>) -> QuorixResult<Option<BTreeSet<u32>>> {
     let Some(rest) = preference.and_then(|p| p.strip_prefix("_shards:")) else {
@@ -358,8 +414,12 @@ pub(crate) fn restrict(
     preference: Option<&str>,
     resolved: &mut ResolvedTarget,
 ) -> QuorixResult<bool> {
-    let routings = resolve_search_routing(state, expr, routing);
     let allowed = preference_shards(preference)?;
+    if routing.is_none() && allowed.is_none() && !names_search_routing(state, expr) {
+        // The usual search: nothing to limit.
+        return Ok(false);
+    }
+    let routings = resolve_search_routing(state, expr, routing);
     if routings.is_none() && allowed.is_none() {
         return Ok(false);
     }

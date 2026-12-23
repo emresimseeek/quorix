@@ -41,6 +41,12 @@ pub(crate) fn eval_slice_window(
     if let Some(shards) = &q.shards {
         return eval_shard_window(shards, base_doc, active_mask, out_mask, segment);
     }
+    if q.field == "_id"
+        && let Some(layout) = &q.layout
+        && layout.shards.len() > 1
+    {
+        return eval_sharded_id_window(q, layout, base_doc, active_mask, out_mask, segment);
+    }
     if q.field == "_id" {
         let mut term = Vec::with_capacity(32);
         for (word_idx, &word) in active_mask.as_words().iter().enumerate() {
@@ -166,6 +172,73 @@ fn eval_shard_window(
     Ok(())
 }
 
+impl SliceQuery {
+    /// The slice that applies inside the shard at `ordinal` of `shards` searched shards: `None`
+    /// when the shard takes no part, `Some(None)` when all of it does, else the id and the number
+    /// of slices inside the shard. This is how OpenSearch shares slices over shards.
+    fn within_shard(&self, ordinal: u32, shards: u32) -> Option<Option<(u32, u32)>> {
+        if self.max >= shards {
+            if self.id % shards != ordinal {
+                return None;
+            }
+            let count = self.max / shards + u32::from(self.max % shards > ordinal);
+            return Some((count > 1).then_some((self.id / shards, count)));
+        }
+        (ordinal % self.max == self.id).then_some(None)
+    }
+}
+
+/// `_id` slice of an index with several shards: shards share the slices first, then a shard that
+/// holds several slices splits its documents by the hash of the `_id`.
+fn eval_sharded_id_window(
+    q: &SliceQuery,
+    layout: &crate::dsl::SliceLayout,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    out_mask: &mut SelectionMask,
+    segment: &dyn SegmentReader,
+) -> QuorixResult<()> {
+    let sec = SecurityContext::unrestricted();
+    let routing_values = segment
+        .field_id_by_name(ROUTING_FIELD, &sec)
+        .and_then(|fid| segment.doc_values(fid, &sec));
+    let shards = layout.shards.len() as u32;
+    let mut term = Vec::with_capacity(32);
+    for (word_idx, &word) in active_mask.as_words().iter().enumerate() {
+        let mut rest = word;
+        while rest != 0 {
+            let rel = word_idx * 64 + rest.trailing_zeros() as usize;
+            rest &= rest - 1;
+            let doc = base_doc + rel as u32;
+            let Some(id) = segment.primary_id_for_doc(doc, &sec) else {
+                continue;
+            };
+            let routing = routing_values
+                .as_ref()
+                .and_then(|dv| dv.doc_terms(doc).ok())
+                .and_then(|terms| terms.into_iter().next())
+                .and_then(|bytes| String::from_utf8(bytes).ok());
+            let shard = layout.math.doc_shard(id, routing.as_deref());
+            let Ok(ordinal) = layout.shards.binary_search(&shard) else {
+                continue;
+            };
+            let take = match q.within_shard(ordinal as u32, shards) {
+                None => false,
+                Some(None) => true,
+                Some(Some((slice_id, count))) => {
+                    encode_id_term(id, &mut term);
+                    i64::from(murmurhash3_x86_32(&term, ID_HASH_SEED)).rem_euclid(i64::from(count))
+                        == i64::from(slice_id)
+                }
+            };
+            if take {
+                out_mask.set(rel);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn any_value<T>(values: &[T], matches: impl Fn(&T) -> bool) -> Option<bool> {
     (!values.is_empty()).then(|| values.iter().any(matches))
 }
@@ -282,6 +355,7 @@ mod tests {
             id,
             max: 2,
             shards: None,
+            layout: None,
         };
         let first = slice("_id", 0);
         let mut buf = Vec::new();
@@ -292,6 +366,35 @@ mod tests {
         let first = slice("n", 0);
         let numbers: Vec<i64> = (0..10).filter(|&n| first.contains_number(n)).collect();
         assert_eq!(numbers, [0, 3, 4, 5, 6, 7, 9]);
+    }
+
+    #[test]
+    fn slices_share_out_the_shards_so_that_every_document_has_one_slice() {
+        for shards in 2..=6_u32 {
+            for max in 2..=9_u32 {
+                for ordinal in 0..shards {
+                    for hash in 0..max * shards {
+                        let owners = (0..max)
+                            .filter(|&id| {
+                                let slice = SliceQuery {
+                                    field: "_id".to_owned(),
+                                    id,
+                                    max,
+                                    shards: None,
+                                    layout: None,
+                                };
+                                match slice.within_shard(ordinal, shards) {
+                                    None => false,
+                                    Some(None) => true,
+                                    Some(Some((slice_id, count))) => hash % count == slice_id,
+                                }
+                            })
+                            .count();
+                        assert_eq!(owners, 1, "shards {shards} max {max} ordinal {ordinal}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

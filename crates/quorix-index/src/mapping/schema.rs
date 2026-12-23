@@ -585,7 +585,7 @@ struct RawMappingBody {
 /// The `required` parameter of a `_routing` mapping; any other parameter is refused the way
 /// OpenSearch does.
 fn parse_routing_mapping(raw: Option<&serde_json::Value>) -> QuorixResult<Option<bool>> {
-    let refuse = |reason: String| QuorixError::MapperParsing {
+    let refuse_mapper = |reason: String| QuorixError::MapperParsing {
         reason,
         index: None,
         caused_by: None,
@@ -594,12 +594,14 @@ fn parse_routing_mapping(raw: Option<&serde_json::Value>) -> QuorixResult<Option
         return Ok(None);
     };
     let Some(object) = raw.as_object() else {
-        return Err(refuse("[_routing] must be an object".to_owned()));
+        return Err(QuorixError::IllegalArgument {
+            reason: "[_parent] must be an object containing [type]".to_owned(),
+        });
     };
     let mut required = None;
     for (key, value) in object {
         if key != "required" {
-            return Err(refuse(format!(
+            return Err(refuse_mapper(format!(
                 "unknown parameter [{key}] on mapper [_routing] of type [null]"
             )));
         }
@@ -608,9 +610,14 @@ fn parse_routing_mapping(raw: Option<&serde_json::Value>) -> QuorixResult<Option
             serde_json::Value::String(text) if text == "true" => true,
             serde_json::Value::String(text) if text == "false" => false,
             other => {
-                return Err(refuse(format!(
-                    "Failed to parse value [{other}] as only [true] or [false] are allowed."
-                )));
+                let shown = other
+                    .as_str()
+                    .map_or_else(|| other.to_string(), str::to_owned);
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!(
+                        "Failed to parse value [{shown}] as only [true] or [false] are allowed."
+                    ),
+                });
             }
         });
     }

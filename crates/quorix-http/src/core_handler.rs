@@ -592,6 +592,7 @@ impl<F> CoreHttpHandler<F> {
     async fn op_bulk(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
         let default_index = ctx.matched.param("index").map(str::to_owned);
         let default_pipeline = ctx.query.extra.get("pipeline").cloned();
+        let default_routing = ctx.query.extra.get("routing").cloned();
         let refresh = RefreshPolicy::parse(ctx.query.extra.get("refresh").map(String::as_str))?;
         let require_alias = param_bool(&ctx.query.extra, "require_alias", false)?;
         let wait_for_active_shards = ctx.query.extra.get("wait_for_active_shards").cloned();
@@ -620,6 +621,7 @@ impl<F> CoreHttpHandler<F> {
                 &payload,
                 default_index.as_deref(),
                 default_pipeline.as_deref(),
+                default_routing.as_deref(),
                 refresh,
                 require_alias,
                 wait_for_active_shards,
@@ -3327,6 +3329,7 @@ fn execute_bulk(
     payload: &Bytes,
     default_index: Option<&str>,
     default_pipeline: Option<&str>,
+    default_routing: Option<&str>,
     refresh: RefreshPolicy,
     require_alias: bool,
     wait_for_active_shards: Option<String>,
@@ -3410,7 +3413,13 @@ fn execute_bulk(
             Ok(())
         },
     )?;
-    let items = items.into_inner();
+    let mut items = items.into_inner();
+    if let Some(routing) = default_routing {
+        // The `routing` of the URL is the default of every item that names none.
+        for item in items.iter_mut().filter(|item| item.routing.is_none()) {
+            item.routing = Some(routing.to_owned());
+        }
+    }
     let extra_sources = Bytes::from(extra_sources);
     if items.is_empty() {
         return Err(QuorixError::ActionRequestValidation {
@@ -3935,11 +3944,25 @@ fn execute_bulk(
             Err(err) => {
                 errors = true;
                 let err_index = index.map_or_else(String::new, |raw| {
-                    engine
-                        .metadata_store()
-                        .current_state()
+                    let state = engine.metadata_store().current_state();
+                    state
                         .data_stream(raw)
                         .and_then(|ds| ds.current_write_index().map(str::to_owned))
+                        .or_else(|| {
+                            // An alias shows the index it writes to.
+                            if state.index_by_name(raw).is_some() {
+                                return None;
+                            }
+                            let bindings = state.alias(raw)?;
+                            state
+                                .write_index_for_alias(raw)
+                                .map(str::to_owned)
+                                .or_else(|| {
+                                    (bindings.len() == 1)
+                                        .then(|| bindings.keys().next().cloned())
+                                        .flatten()
+                                })
+                        })
                         .unwrap_or_else(|| raw.to_owned())
                 });
                 results.push(b'{');

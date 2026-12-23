@@ -74,6 +74,8 @@ mod recovery;
 mod replica;
 #[cfg(test)]
 mod replica_permit_tests;
+#[cfg(test)]
+mod replica_routing_tests;
 mod stats;
 
 pub(crate) use recovery::RecoveryStage;
@@ -3992,7 +3994,7 @@ impl SingleNodeEngine {
         };
         let mut mapping = parse_create_index_mapping(name, &merged_body)?;
         let mut settings = parse_create_settings(&merged_body, self.default_replicas())?;
-        crate::routing_ops::check_partitioned_mapping(name, &settings, &mapping)?;
+        crate::routing_ops::check_partitioned_mapping(name, &merged_body, &settings, &mapping)?;
         if let Some(routing) = routing_num_shards {
             settings.routing_num_shards = routing;
             settings.routing_factor = routing / settings.number_of_shards.max(1);
@@ -9355,7 +9357,15 @@ impl SingleNodeEngine {
         if let Some(meta) = self.store.current_state().index_by_name(name)
             && meta.settings.number_of_shards > 1
         {
-            crate::routing_ops::annotate_mlt(&mut req.query, crate::routing_ops::math_of(meta));
+            let searched: Vec<u32> = match scope.resolved.index_shards.get(name) {
+                Some(selected) => selected.iter().copied().collect(),
+                None => (0..meta.settings.number_of_shards).collect(),
+            };
+            crate::routing_ops::annotate_shards(
+                &mut req.query,
+                crate::routing_ops::math_of(meta),
+                &searched,
+            );
         }
         if scope.segment_range(position).is_empty() {
             check_values_against_mapping(&req.query, &mapping, sec)?;

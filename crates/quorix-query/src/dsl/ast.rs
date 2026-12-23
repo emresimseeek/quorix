@@ -607,6 +607,17 @@ pub struct SliceQuery {
     pub max: u32,
     /// The shards of the index that the slice is limited to, when a request names routing.
     pub shards: Option<ShardSelection>,
+    /// How the shards of the index share the slices, set for an index with several shards.
+    pub layout: Option<SliceLayout>,
+}
+
+/// The shards that a sliced search looks at, in order: the slices are shared out over them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SliceLayout {
+    /// Numbers of the shards that are searched, ascending.
+    pub shards: Vec<u32>,
+    /// How routing values map to shards.
+    pub math: quorix_common::ShardMath,
 }
 
 /// The documents of the shards `selected`, as OpenSearch would place them in the shards of the
