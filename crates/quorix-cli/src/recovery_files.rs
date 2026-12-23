@@ -349,9 +349,26 @@ impl RecoveryStore for DiskRecoveryStore {
     }
 
     fn seal(&mut self, commit: &[u8], files: &[RecoveryFile]) -> QuorixResult<()> {
+        self.seal_commit(commit, files, false)
+    }
+
+    fn seal_restored(&mut self, commit: &[u8], files: &[RecoveryFile]) -> QuorixResult<()> {
+        self.seal_commit(commit, files, true)
+    }
+}
+
+impl DiskRecoveryStore {
+    /// Checks the files against `files` and writes the commit; `rebind` takes a commit of
+    /// another index (a restored snapshot) and binds it to this copy.
+    fn seal_commit(
+        &mut self,
+        commit: &[u8],
+        files: &[RecoveryFile],
+        rebind: bool,
+    ) -> QuorixResult<()> {
         let meta = decode_commit_meta(commit)
             .map_err(|err| corruption(format!("the commit of the recovery is invalid: {err}")))?;
-        if meta.shard_uuid != self.shard_uuid {
+        if meta.shard_uuid != self.shard_uuid && !rebind {
             return Err(corruption(
                 "the commit of the recovery belongs to another index".to_owned(),
             ));
@@ -423,6 +440,7 @@ impl RecoveryStore for DiskRecoveryStore {
         // The log of the new copy starts empty, and what it keeps for other copies cannot be
         // known from the files: its operations above the commit come from the primary.
         let mut meta = meta;
+        meta.shard_uuid = self.shard_uuid;
         meta.min_wal_gen = 1;
         meta.global_checkpoint = None;
         let encoded = encode_commit_meta(&meta)?;

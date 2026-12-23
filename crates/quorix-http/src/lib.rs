@@ -112,6 +112,7 @@ pub mod server;
 pub(crate) mod sm_runner;
 pub mod snapshot_backend;
 pub mod snapshot_handler;
+mod snapshot_node;
 mod sort_unmapped;
 pub mod sql_ppl_handler;
 mod state_follow;

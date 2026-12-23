@@ -826,6 +826,14 @@ async fn op_recovery(
             }
             first = false;
             let peer = !routing.primary && primary_node.is_some();
+            let restored = if routing.primary {
+                engine
+                    .get_index_metadata(&info.index)
+                    .ok()
+                    .and_then(|m| engine.snapshot_engine().restore_note(&m.uuid.to_string()))
+            } else {
+                None
+            };
             body.extend_from_slice(b"{\"id\":");
             write_u64(&mut body, u64::from(routing.shard_id.as_u32()));
             let closed = engine
@@ -835,6 +843,8 @@ async fn op_recovery(
                 .is_some_and(|m| crate::indices_ops::is_index_closed(m));
             body.extend_from_slice(if peer {
                 b",\"type\":\"PEER\""
+            } else if restored.is_some() {
+                b",\"type\":\"SNAPSHOT\""
             } else if closed {
                 b",\"type\":\"EXISTING_STORE\""
             } else {
@@ -847,7 +857,15 @@ async fn op_recovery(
             });
             body.extend_from_slice(b",\"primary\":");
             write_bool(&mut body, routing.primary);
-            let now = crate::cluster_report::creation_millis(&view, index);
+            let (now, stop) = restored.as_ref().map_or_else(
+                || {
+                    let created = crate::cluster_report::creation_millis(&view, index);
+                    (created, created)
+                },
+                |note| (note.start_time_in_millis, note.stop_time_in_millis),
+            );
+            let took = stop.saturating_sub(now);
+            let took_text = crate::cat_list::format_time_ms(took, None);
             if ctx.query.human {
                 let stamp = crate::cluster_alloc_handler::iso_utc(now);
                 body.extend_from_slice(b",\"start_time\":");
@@ -856,25 +874,44 @@ async fn op_recovery(
             body.extend_from_slice(b",\"start_time_in_millis\":");
             write_u64(&mut body, now);
             if ctx.query.human {
-                let stamp = crate::cluster_alloc_handler::iso_utc(now);
+                let stamp = crate::cluster_alloc_handler::iso_utc(stop);
                 body.extend_from_slice(b",\"stop_time\":");
                 write_json_str(&mut body, &stamp);
             }
             body.extend_from_slice(b",\"stop_time_in_millis\":");
-            write_u64(&mut body, now);
+            write_u64(&mut body, stop);
             if ctx.query.human {
-                body.extend_from_slice(b",\"total_time\":\"0s\"");
+                body.extend_from_slice(b",\"total_time\":");
+                write_json_str(&mut body, &took_text);
             }
-            body.extend_from_slice(b",\"total_time_in_millis\":0,\"source\":");
-            match primary_node.filter(|_| peer) {
-                Some(source) => write_recovery_node(&mut body, source),
-                None => body.extend_from_slice(b"{}"),
+            body.extend_from_slice(
+                format!(",\"total_time_in_millis\":{took},\"source\":").as_bytes(),
+            );
+            match (&restored, primary_node.filter(|_| peer)) {
+                (Some(note), _) => body.extend_from_slice(
+                    serde_json::json!({
+                        "repository": note.repository,
+                        "snapshot": note.snapshot,
+                        "version": "3.10.1",
+                        "index": note.source_index,
+                    })
+                    .to_string()
+                    .as_bytes(),
+                ),
+                (None, Some(source)) => write_recovery_node(&mut body, source),
+                (None, None) => body.extend_from_slice(b"{}"),
             }
             body.extend_from_slice(b",\"target\":");
             write_recovery_node(&mut body, target);
-            let empty = !peer && !closed;
-            let size = if empty { 0 } else { info.size_in_bytes };
-            let recovered = if peer && done { size } else { 0 };
+            let empty = !peer && !closed && restored.is_none();
+            let size = match &restored {
+                Some(note) => note.bytes,
+                None if empty => 0,
+                None => info.size_in_bytes,
+            };
+            let copied = peer || restored.is_some();
+            let recovered = if copied && done { size } else { 0 };
+            let files = restored.as_ref().map_or(0, |note| note.files);
             let percent = if (done && !empty) || recovered > 0 {
                 "100.0%"
             } else {
@@ -890,13 +927,16 @@ async fn op_recovery(
             body.extend_from_slice(b",\"index\":{\"size\":{");
             let mark = body.len();
             human_size(&mut body, "total", size);
-            human_size(&mut body, "reused", if peer || empty { 0 } else { size });
+            human_size(&mut body, "reused", if copied || empty { 0 } else { size });
             human_size(&mut body, "recovered", recovered);
             body[mark] = b' ';
             body.extend_from_slice(b",\"percent\":");
             write_json_str(&mut body, percent);
             body.extend_from_slice(
-                b"},\"files\":{\"total\":0,\"reused\":0,\"recovered\":0,\"percent\":",
+                format!(
+                    "}},\"files\":{{\"total\":{files},\"reused\":0,\"recovered\":{files},\"percent\":"
+                )
+                .as_bytes(),
             );
             write_json_str(&mut body, if empty { "0.0%" } else { "100.0%" });
             if detailed {

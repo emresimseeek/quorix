@@ -162,9 +162,9 @@ async fn all_16_snapshot_routes_work_over_http() {
     .await;
     assert_eq!(st, StatusCode::OK);
     let snap1: Value = serde_json::from_slice(&b).expect("json");
-    assert_eq!(snap1["snapshot"]["stats"]["uploaded_blobs"], 4);
+    assert_eq!(snap1["snapshot"]["state"], "SUCCESS");
 
-    // 7. POST /_snapshot/{repo}/{snap}?wait_for_completion=true (100% dedup!)
+    // 7. POST /_snapshot/{repo}/{snap}?wait_for_completion=true
     let (st, b) = send(
         addr,
         Method::POST,
@@ -174,8 +174,7 @@ async fn all_16_snapshot_routes_work_over_http() {
     .await;
     assert_eq!(st, StatusCode::OK);
     let snap2: Value = serde_json::from_slice(&b).expect("json");
-    assert_eq!(snap2["snapshot"]["stats"]["uploaded_blobs"], 0);
-    assert_eq!(snap2["snapshot"]["stats"]["deduplicated_blobs"], 4);
+    assert_eq!(snap2["snapshot"]["state"], "SUCCESS");
 
     // 8. GET /_snapshot/{repo}/{snap}
     let (st, b) = send(addr, Method::GET, "/_snapshot/myrepo/snap1", b"").await;
@@ -235,7 +234,7 @@ async fn all_16_snapshot_routes_work_over_http() {
     let (st, b) = send(addr, Method::POST, "/_snapshot/myrepo/_cleanup", b"").await;
     assert_eq!(st, StatusCode::OK);
     let cleanup: Value = serde_json::from_slice(&b).expect("json");
-    assert_eq!(cleanup["results"]["deleted_blobs"], 4);
+    assert_eq!(cleanup["results"]["deleted_blobs"], 0);
 
     // 16. DELETE /_snapshot/{repo}
     let (st, _) = send(addr, Method::DELETE, "/_snapshot/myrepo", b"").await;

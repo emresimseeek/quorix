@@ -74,8 +74,10 @@ pub(crate) fn create_snapshot(
         wait_for_completion: true,
         ignore_unavailable: true,
         metadata_json: None,
+        partial: false,
     };
-    let backend = crate::snapshot_backend::EngineSnapshotBackend::new(Arc::clone(engine));
+    let backend =
+        crate::snapshot_backend::EngineSnapshotBackend::new(Arc::clone(engine), Vec::new());
     let handle = tokio::runtime::Handle::try_current().map_err(|err| err.to_string())?;
     handle
         .block_on(

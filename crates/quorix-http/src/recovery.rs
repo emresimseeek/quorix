@@ -95,6 +95,13 @@ pub trait RecoveryStore: Send {
     /// files of the existing copy), writes the commit, and makes the new directory durable and
     /// complete. The live directory is replaced by [`crate::NodePersistence::install_recovered`].
     fn seal(&mut self, commit: &[u8], files: &[RecoveryFile]) -> QuorixResult<()>;
+    /// Like [`Self::seal`] for the files of another index (a restored snapshot): the commit is
+    /// bound to this copy before it is written. The files are checked the same way.
+    fn seal_restored(&mut self, _commit: &[u8], _files: &[RecoveryFile]) -> QuorixResult<()> {
+        Err(QuorixError::IllegalState {
+            reason: "this store cannot take the files of another index".to_owned(),
+        })
+    }
 }
 
 /// Recovered on-disk state of an index copy.
@@ -184,9 +191,28 @@ impl RecoveryTarget {
     /// that the mapping lacks, for example), calling it again continues with the buffered
     /// operations; `commit` and `files` are then not used.
     pub fn finish(&mut self, commit: &[u8], files: &[RecoveryFile]) -> QuorixResult<()> {
+        self.finish_with(commit, files, false)
+    }
+
+    /// Like [`Self::finish`] for the files of another index: a restored snapshot. The commit is
+    /// bound to this copy.
+    pub fn finish_restored(&mut self, commit: &[u8], files: &[RecoveryFile]) -> QuorixResult<()> {
+        self.finish_with(commit, files, true)
+    }
+
+    fn finish_with(
+        &mut self,
+        commit: &[u8],
+        files: &[RecoveryFile],
+        restored: bool,
+    ) -> QuorixResult<()> {
         if self.stage == RecoveryStage::Receiving {
             self.engine.check_recovery_buffer(&self.uuid)?;
-            self.store()?.seal(commit, files)?;
+            if restored {
+                self.store()?.seal_restored(commit, files)?;
+            } else {
+                self.store()?.seal(commit, files)?;
+            }
             self.stage = RecoveryStage::Sealed;
         }
         if self.stage == RecoveryStage::Sealed {

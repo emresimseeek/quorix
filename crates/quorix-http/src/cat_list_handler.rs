@@ -595,7 +595,7 @@ async fn op_cat_snapshots(
                 ("successful_shards", snap.successful_shards.to_string()),
                 ("failed_shards", snap.failed_shards.to_string()),
                 ("total_shards", snap.total_shards.to_string()),
-                ("reason", snap.failures.join(", ")),
+                ("reason", snap.reason.clone().unwrap_or_default()),
             ],
         ));
     }

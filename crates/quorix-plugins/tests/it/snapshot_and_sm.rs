@@ -8,13 +8,15 @@ use std::future::Future;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
+use quorix_common::BoxFuture;
 use quorix_common::{NodeId, QuorixClock, SecurityContext, SimClock};
 use quorix_plugins::{
     AdEngine, AdPluginRouter, AlertingEngine, AlertingPluginRouter, CreateSnapshotRequest,
-    InMemoryJobLockStore, InMemorySnapshotCluster, IsmEngine, IsmPluginRouter, JobLockStore,
-    PluginRegistry, PluginRequest, PluginRouter, RepositoryType, RestoreRequest, SM_API_OPERATIONS,
-    SNAPSHOT_API_OPERATIONS, SmEngine, SmPolicy, SnapshotEngine, SnapshotIndexInput,
-    SnapshotSegmentInput,
+    InMemoryIndex, InMemoryJobLockStore, InMemorySnapshotCluster, IsmEngine, IsmPluginRouter,
+    JobLockStore, PluginRegistry, PluginRequest, PluginRouter, RepositoryType, RestoreRequest,
+    RestoredIndexData, SM_API_OPERATIONS, SNAPSHOT_API_OPERATIONS, SmEngine, SmPolicy,
+    SnapshotClusterBackend, SnapshotEngine, SnapshotError, SnapshotIndexMeta, SnapshotRepository,
+    UploadedIndex,
 };
 use quorix_storage::{QuorixObjectStore, SimObjectStore};
 
@@ -30,12 +32,60 @@ fn block_on<F: Future>(future: F) -> F::Output {
     }
 }
 
-fn make_segments(count: usize) -> Vec<SnapshotSegmentInput> {
+fn mem_index(name: &str, files: &[(String, Vec<u8>)]) -> InMemoryIndex {
+    InMemoryIndex {
+        meta: SnapshotIndexMeta {
+            name: name.to_owned(),
+            uuid: format!("uuid-{name}"),
+            mappings_json: r#"{"properties":{"msg":{"type":"text"}}}"#.to_owned(),
+            settings_json: r#"{"settings":{"number_of_shards":1}}"#.to_owned(),
+            shard_count: 1,
+        },
+        commit: format!("commit-of-{name}").into_bytes(),
+        files: files.iter().cloned().collect(),
+    }
+}
+
+fn make_files(count: usize) -> Vec<(String, Vec<u8>)> {
     (0..count)
-        .map(|i| SnapshotSegmentInput {
-            name: format!("_{i}.qseg"),
-            bytes: format!("qseg-immutable-payload-segment-{i:04}-data").into_bytes(),
+        .map(|i| {
+            (
+                format!("_{i}.qseg"),
+                format!("qseg-immutable-payload-segment-{i:04}-data").into_bytes(),
+            )
         })
+        .collect()
+}
+
+fn request() -> CreateSnapshotRequest {
+    CreateSnapshotRequest {
+        include_global_state: true,
+        wait_for_completion: true,
+        ..CreateSnapshotRequest::default()
+    }
+}
+
+fn repo_engine(seed: u64) -> (SnapshotEngine, Arc<dyn QuorixObjectStore>) {
+    let clock: Arc<dyn QuorixClock> = Arc::new(SimClock::new(1_700_000_000_000));
+    let store: Arc<dyn QuorixObjectStore> =
+        Arc::new(SimObjectStore::with_seed(Arc::clone(&clock), seed));
+    let engine = SnapshotEngine::new(clock);
+    engine.repositories().register_with_store(
+        "sim-repo",
+        RepositoryType::Sim,
+        BTreeMap::new(),
+        Arc::clone(&store),
+    );
+    (engine, store)
+}
+
+async fn blob_names(store: &Arc<dyn QuorixObjectStore>) -> Vec<String> {
+    store
+        .list_prefix("blobs")
+        .await
+        .expect("list")
+        .into_iter()
+        .map(|o| o.path)
         .collect()
 }
 
@@ -46,147 +96,330 @@ fn api_operation_counts_match_spec() {
 }
 
 #[test]
-fn incremental_xxh3_dedup_clone_and_fresh_cluster_restore() {
+fn a_second_snapshot_copies_only_new_files_and_delete_keeps_shared_blobs() {
     block_on(async {
-        let clock: Arc<dyn QuorixClock> = Arc::new(SimClock::new(1_700_000_000_000));
-        let sim_store: Arc<dyn QuorixObjectStore> =
-            Arc::new(SimObjectStore::with_seed(Arc::clone(&clock), 42));
-
-        let engine = SnapshotEngine::new(Arc::clone(&clock));
-        engine.repositories().register_with_store(
-            "sim-repo",
-            RepositoryType::Sim,
-            BTreeMap::new(),
-            Arc::clone(&sim_store),
-        );
-
-        let verify = engine
-            .verify_repository("sim-repo")
-            .await
-            .expect("verify repo");
-        assert_eq!(verify.nodes.len(), 1);
-
+        let (engine, store) = repo_engine(42);
         let cluster = InMemorySnapshotCluster::new();
-        let initial_segments = make_segments(10);
-        let vectors = vec![1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
-        cluster.put_index(SnapshotIndexInput {
-            name: "logs-2026".to_owned(),
-            mappings_json: r#"{"properties":{"msg":{"type":"text"},"emb":{"type":"knn_vector"}}}"#
-                .to_owned(),
-            settings_json: r#"{"number_of_shards":1,"number_of_replicas":0}"#.to_owned(),
-            documents_json:
-                r#"[{"_id":"1","_source":{"msg":"hello"}},{"_id":"2","_source":{"msg":"world"}}]"#
-                    .to_owned(),
-            segments: initial_segments.clone(),
-            vectors: vectors.clone(),
-        });
+        let files = make_files(10);
+        cluster.put_index(mem_index("logs-2026", &files));
+        let req = request();
 
-        // Take snap-1: 10 segments + 1 vector blob = 11 uploaded, 0 deduplicated.
-        let req = CreateSnapshotRequest {
-            indices: Vec::new(),
-            include_global_state: true,
-            wait_for_completion: true,
-            metadata_json: None,
-            ignore_unavailable: false,
-        };
         let snap1 = engine
             .create_snapshot("sim-repo", "snap-1", &req, &cluster)
             .await
             .expect("snap-1");
         assert_eq!(snap1.state.as_str(), "SUCCESS");
-        assert_eq!(snap1.stats.uploaded_blobs, 11);
-        assert_eq!(snap1.stats.deduplicated_blobs, 0);
+        let s1 = snap1.stats();
+        // The files and the commit.
+        assert_eq!((s1.total_file_count, s1.incremental_file_count), (11, 11));
 
-        // Append 10% new data: 1 new segment, 10 unchanged segments + unchanged vectors.
-        let mut updated_segments = initial_segments.clone();
-        updated_segments.push(SnapshotSegmentInput {
-            name: "_10.qseg".to_owned(),
-            bytes: b"qseg-new-appended-segment-0010-data".to_vec(),
-        });
-        cluster.put_index(SnapshotIndexInput {
-            name: "logs-2026".to_owned(),
-            mappings_json: r#"{"properties":{"msg":{"type":"text"},"emb":{"type":"knn_vector"}}}"#
-                .to_owned(),
-            settings_json: r#"{"number_of_shards":1,"number_of_replicas":0}"#.to_owned(),
-            documents_json: r#"[{"_id":"1","_source":{"msg":"hello"}},{"_id":"2","_source":{"msg":"world"}},{"_id":"3","_source":{"msg":"new"}}]"#
-                .to_owned(),
-            segments: updated_segments.clone(),
-            vectors: vectors.clone(),
-        });
+        // Nothing changed: no data is copied.
+        let snap_same = engine
+            .create_snapshot("sim-repo", "snap-same", &req, &cluster)
+            .await
+            .expect("snap-same");
+        let same = snap_same.stats();
+        assert_eq!(
+            (same.total_file_count, same.incremental_file_count),
+            (11, 1)
+        );
+        assert_eq!(same.incremental_size, b"commit-of-logs-2026".len() as u64);
+        assert_eq!(blob_names(&store).await.len(), 10);
 
+        // One new file: only it is copied.
+        let mut more = files.clone();
+        more.push((
+            "_10.qseg".to_owned(),
+            b"qseg-new-appended-segment-0010-data".to_vec(),
+        ));
+        cluster.put_index(mem_index("logs-2026", &more));
         let snap2 = engine
             .create_snapshot("sim-repo", "snap-2", &req, &cluster)
             .await
             .expect("snap-2");
-        assert_eq!(snap2.state.as_str(), "SUCCESS");
+        let s2 = snap2.stats();
+        assert_eq!((s2.total_file_count, s2.incremental_file_count), (12, 2));
         assert_eq!(
-            snap2.stats.uploaded_blobs, 1,
-            "only 1 new segment blob should upload"
+            s2.incremental_size,
+            35 + b"commit-of-logs-2026".len() as u64
         );
-        assert_eq!(
-            snap2.stats.deduplicated_blobs, 11,
-            "10 segments + 1 vector blob must be reused"
-        );
+        assert_eq!(blob_names(&store).await.len(), 11);
 
-        // Server-side clone uploads 0 blobs.
-        let cloned = engine
-            .clone_snapshot("sim-repo", "snap-2", "snap-2-clone", &[])
-            .await
-            .expect("clone");
-        assert_eq!(cloned.stats.uploaded_blobs, 0);
-        assert_eq!(cloned.stats.deduplicated_blobs, 12);
-
-        // Fresh empty cluster/engine sharing only the object store restores snap-2 with 100% fidelity.
-        let fresh_engine = SnapshotEngine::new(Arc::clone(&clock));
-        fresh_engine.repositories().register_with_store(
-            "sim-repo",
-            RepositoryType::Sim,
-            BTreeMap::new(),
-            Arc::clone(&sim_store),
-        );
-        let fresh_cluster = InMemorySnapshotCluster::new();
-        let restore_req = RestoreRequest {
-            indices: vec!["logs-*".to_owned()],
-            rename_pattern: Some("logs-(.+)".to_owned()),
-            rename_replacement: Some("restored-logs-$1".to_owned()),
-            include_global_state: true,
-            ignore_unavailable: false,
-            ..RestoreRequest::default()
-        };
-        let restored = fresh_engine
-            .restore_snapshot("sim-repo", "snap-2", &restore_req, &fresh_cluster, None)
-            .await
-            .expect("restore");
-        assert_eq!(restored.indices, vec!["restored-logs-2026"]);
-
-        let got = fresh_cluster
-            .get_index("restored-logs-2026")
-            .expect("restored index present");
-        assert_eq!(got.segments, updated_segments);
-        assert_eq!(got.vectors, vectors);
-        assert!(got.documents_json.contains("\"new\""));
-        assert!(got.mappings_json.contains("knn_vector"));
-        assert!(got.settings_json.contains("number_of_shards"));
-
-        // Cleanup after deleting all manifests reclaims all 12 blobs.
+        // Deleting the first snapshots removes no blob that snap-2 uses.
         engine
             .delete_snapshot("sim-repo", "snap-1")
             .await
-            .expect("del snap-1");
+            .expect("del 1");
+        engine
+            .delete_snapshot("sim-repo", "snap-same")
+            .await
+            .expect("del same");
+        assert_eq!(blob_names(&store).await.len(), 11);
+
+        // A fresh engine that shares only the repository restores snap-2 byte for byte.
+        let clock: Arc<dyn QuorixClock> = Arc::new(SimClock::new(1_700_000_000_000));
+        let fresh = SnapshotEngine::new(clock);
+        fresh.repositories().register_with_store(
+            "sim-repo",
+            RepositoryType::Sim,
+            BTreeMap::new(),
+            Arc::clone(&store),
+        );
+        let target = InMemorySnapshotCluster::new();
+        let restore_req = RestoreRequest {
+            rename_pattern: Some("logs-(.+)".to_owned()),
+            rename_replacement: Some("restored-logs-$1".to_owned()),
+            ..RestoreRequest::default()
+        };
+        let restored = fresh
+            .restore_snapshot("sim-repo", "snap-2", &restore_req, &target, None)
+            .await
+            .expect("restore");
+        assert_eq!(restored.indices, vec!["restored-logs-2026"]);
+        let got = target.get_index("restored-logs-2026").expect("restored");
+        assert_eq!(got.files, more.iter().cloned().collect());
+        assert_eq!(got.commit, b"commit-of-logs-2026");
+        assert!(got.meta.mappings_json.contains("text"));
+
+        // Deleting the last snapshot leaves nothing, and cleanup finds nothing to remove.
         engine
             .delete_snapshot("sim-repo", "snap-2")
             .await
-            .expect("del snap-2");
-        engine
-            .delete_snapshot("sim-repo", "snap-2-clone")
-            .await
-            .expect("del snap-2-clone");
+            .expect("del 2");
+        assert!(blob_names(&store).await.is_empty());
         let cleanup = engine
             .cleanup_repository("sim-repo")
             .await
             .expect("cleanup");
-        assert_eq!(cleanup.deleted_blobs, 12);
-        assert_eq!(cleanup.retained_blobs, 0);
+        assert_eq!(cleanup.deleted_blobs, 0);
+    });
+}
+
+#[test]
+fn a_damaged_blob_is_refused_and_restores_nothing() {
+    block_on(async {
+        let (engine, store) = repo_engine(1);
+        let cluster = InMemorySnapshotCluster::new();
+        cluster.put_index(mem_index("idx", &make_files(3)));
+        engine
+            .create_snapshot("sim-repo", "snap", &request(), &cluster)
+            .await
+            .expect("snap");
+        let victim = blob_names(&store).await.remove(0);
+        let (bytes, _) = store.get_bytes(&victim).await.expect("blob");
+        let mut damaged = bytes.clone();
+        damaged[0] ^= 0xff;
+        store
+            .put_bytes(&victim, damaged, quorix_storage::PutCasMode::Overwrite)
+            .await
+            .expect("damage");
+
+        let target = InMemorySnapshotCluster::new();
+        let err = engine
+            .restore_snapshot(
+                "sim-repo",
+                "snap",
+                &RestoreRequest::default(),
+                &target,
+                None,
+            )
+            .await
+            .expect_err("restore must fail");
+        assert!(
+            matches!(err, SnapshotError::IntegrityMismatch { .. }),
+            "{err}"
+        );
+        assert!(target.get_index("idx").is_none());
+
+        // The next snapshot notices the damaged blob and does not rely on it.
+        let again = engine
+            .create_snapshot("sim-repo", "snap-again", &request(), &cluster)
+            .await
+            .expect("again");
+        assert!(again.stats().incremental_file_count <= 4);
+    });
+}
+
+#[test]
+fn a_failing_index_gives_partial_or_failed() {
+    block_on(async {
+        let (engine, _store) = repo_engine(2);
+        let cluster = InMemorySnapshotCluster::new();
+        cluster.put_index(mem_index("good", &make_files(2)));
+        cluster.put_index(mem_index("bad", &make_files(2)));
+        cluster.set_unreadable("bad", true);
+
+        let failed = engine
+            .create_snapshot("sim-repo", "no-partial", &request(), &cluster)
+            .await
+            .expect("recorded");
+        assert_eq!(failed.state.as_str(), "FAILED");
+        assert_eq!(failed.failed_shards, 1);
+        assert_eq!(failed.failures.len(), 1);
+        assert_eq!(failed.failures[0].index, "bad");
+        assert_eq!(
+            failed.reason.as_deref(),
+            Some("Indices don't have primary shards [bad]")
+        );
+        let target = InMemorySnapshotCluster::new();
+        let err = engine
+            .restore_snapshot(
+                "sim-repo",
+                "no-partial",
+                &RestoreRequest::default(),
+                &target,
+                None,
+            )
+            .await
+            .expect_err("a failed snapshot is not restored");
+        assert!(matches!(err, SnapshotError::Restore(_)), "{err}");
+
+        let partial_req = CreateSnapshotRequest {
+            partial: true,
+            ..request()
+        };
+        let partial = engine
+            .create_snapshot("sim-repo", "with-partial", &partial_req, &cluster)
+            .await
+            .expect("partial");
+        assert_eq!(partial.state.as_str(), "PARTIAL");
+        assert_eq!((partial.total_shards, partial.successful_shards), (2, 1));
+        assert!(
+            partial
+                .indices
+                .iter()
+                .any(|i| i.name == "bad" && i.failure.is_some())
+        );
+
+        let err = engine
+            .restore_snapshot(
+                "sim-repo",
+                "with-partial",
+                &RestoreRequest::default(),
+                &target,
+                None,
+            )
+            .await
+            .expect_err("a partly taken index is refused");
+        assert!(matches!(err, SnapshotError::Restore(_)), "{err}");
+        assert!(target.list_index_names().is_empty());
+        let only_good = RestoreRequest {
+            partial: true,
+            ..RestoreRequest::default()
+        };
+        let restored = engine
+            .restore_snapshot("sim-repo", "with-partial", &only_good, &target, None)
+            .await
+            .expect("partial restore");
+        assert_eq!(restored.indices, vec!["good"]);
+        assert_eq!(target.list_index_names(), vec!["good"]);
+    });
+}
+
+/// Delegates to a cluster, but never finishes the copy of one index.
+struct Stalling {
+    inner: InMemorySnapshotCluster,
+    stalled: &'static str,
+}
+
+impl SnapshotClusterBackend for Stalling {
+    fn select_indices(&self, patterns: &[String]) -> Vec<SnapshotIndexMeta> {
+        self.inner.select_indices(patterns)
+    }
+
+    fn snapshot_index<'a>(
+        &'a self,
+        repo: &'a SnapshotRepository,
+        index: &'a SnapshotIndexMeta,
+    ) -> BoxFuture<'a, Result<UploadedIndex, SnapshotError>> {
+        if index.name == self.stalled {
+            return Box::pin(std::future::pending());
+        }
+        self.inner.snapshot_index(repo, index)
+    }
+
+    fn restore_index<'a>(
+        &'a self,
+        repo: &'a SnapshotRepository,
+        data: RestoredIndexData,
+    ) -> BoxFuture<'a, Result<(), SnapshotError>> {
+        self.inner.restore_index(repo, data)
+    }
+}
+
+fn poll_once<F: Future>(fut: &mut std::pin::Pin<&mut F>) -> Poll<F::Output> {
+    fut.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+}
+
+#[test]
+fn an_interrupted_create_leaves_the_repository_usable() {
+    block_on(async {
+        let (engine, store) = repo_engine(3);
+        let backend = Stalling {
+            inner: InMemorySnapshotCluster::new(),
+            stalled: "b",
+        };
+        backend.inner.put_index(mem_index(
+            "a",
+            &[("_u.qseg".to_owned(), b"unique-to-a".to_vec())],
+        ));
+        backend.inner.put_index(mem_index("b", &make_files(2)));
+        let req = request();
+        {
+            // The copy of "a" is done and the copy of "b" never ends: the future is dropped.
+            let create = engine.create_snapshot("sim-repo", "snap", &req, &backend);
+            let mut create = std::pin::pin!(create);
+            assert!(poll_once(&mut create).is_pending());
+
+            // While it runs, a second snapshot of the same name is refused, a snapshot of
+            // another name goes through, and nothing that removes blobs may start.
+            let err = engine
+                .create_snapshot("sim-repo", "snap", &req, &backend.inner)
+                .await
+                .expect_err("same name");
+            assert!(matches!(err, SnapshotError::AlreadyExists { .. }), "{err}");
+            let only_b = CreateSnapshotRequest {
+                indices: vec!["b".to_owned()],
+                ..request()
+            };
+            engine
+                .create_snapshot("sim-repo", "other", &only_b, &backend.inner)
+                .await
+                .expect("other name");
+            let err = engine
+                .delete_snapshot("sim-repo", "other")
+                .await
+                .expect_err("delete while a create runs");
+            assert!(matches!(err, SnapshotError::Concurrent(_)), "{err}");
+            let err = engine
+                .cleanup_repository("sim-repo")
+                .await
+                .expect_err("cleanup while a create runs");
+            assert!(matches!(err, SnapshotError::Concurrent(_)), "{err}");
+        }
+        // No manifest of the interrupted snapshot exists, the repository works as before.
+        assert!(engine.get_snapshots("sim-repo", "snap").await.is_err());
+        let listed = engine
+            .get_snapshots("sim-repo", "_all")
+            .await
+            .expect("list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].snapshot, "other");
+        engine
+            .delete_snapshot("sim-repo", "other")
+            .await
+            .expect("delete");
+        // What the interrupted snapshot copied is not referenced; cleanup removes it.
+        assert!(!blob_names(&store).await.is_empty());
+        engine
+            .cleanup_repository("sim-repo")
+            .await
+            .expect("cleanup");
+        assert!(blob_names(&store).await.is_empty());
+        engine
+            .create_snapshot("sim-repo", "snap", &req, &backend.inner)
+            .await
+            .expect("the name is free again");
     });
 }
 
@@ -211,26 +444,16 @@ fn post_restore_hooks_reactivate_alerting_ism_and_ad() {
             ".opendistro-ism-config",
             ".opendistro-anomaly-detectors",
         ] {
-            cluster.put_index(SnapshotIndexInput {
-                name: sys_index.to_owned(),
-                mappings_json: "{}".to_owned(),
-                settings_json: "{}".to_owned(),
-                documents_json: "[]".to_owned(),
-                segments: vec![SnapshotSegmentInput {
-                    name: "_0.qseg".to_owned(),
-                    bytes: format!("sys-{sys_index}").into_bytes(),
-                }],
-                vectors: Vec::new(),
-            });
+            cluster.put_index(mem_index(
+                sys_index,
+                &[(
+                    "_0.qseg".to_owned(),
+                    format!("sys-{sys_index}").into_bytes(),
+                )],
+            ));
         }
 
-        let req = CreateSnapshotRequest {
-            indices: Vec::new(),
-            include_global_state: true,
-            wait_for_completion: true,
-            metadata_json: None,
-            ignore_unavailable: false,
-        };
+        let req = request();
         snap_engine
             .create_snapshot("hooks-repo", "sys-snap", &req, &cluster)
             .await
@@ -338,14 +561,7 @@ fn sm_policy_lifecycle_cas_fencing_and_retention() {
             Arc::clone(&sim_store),
         );
         let cluster = InMemorySnapshotCluster::new();
-        cluster.put_index(SnapshotIndexInput {
-            name: "metrics-1".to_owned(),
-            mappings_json: "{}".to_owned(),
-            settings_json: "{}".to_owned(),
-            documents_json: "[]".to_owned(),
-            segments: make_segments(2),
-            vectors: Vec::new(),
-        });
+        cluster.put_index(mem_index("metrics-1", &make_files(2)));
 
         let sm = SmEngine::new(
             Arc::clone(&clock_dyn),
@@ -422,5 +638,44 @@ fn sm_policy_lifecycle_cas_fencing_and_retention() {
         // Delete removes policy cleanly.
         sm.delete_policy("daily-metrics").expect("delete");
         assert!(sm.get_policy("daily-metrics").is_err());
+    });
+}
+
+#[test]
+fn a_manifest_that_cannot_be_read_stops_delete_and_cleanup_before_any_blob_goes() {
+    block_on(async {
+        let (engine, store) = repo_engine(7);
+        let cluster = InMemorySnapshotCluster::new();
+        cluster.put_index(mem_index("logs", &make_files(4)));
+        engine
+            .create_snapshot("sim-repo", "good", &request(), &cluster)
+            .await
+            .expect("good");
+        let blobs = blob_names(&store).await;
+        assert!(!blobs.is_empty());
+
+        // A manifest of another snapshot is damaged: its blobs are unknown, so none may go.
+        store
+            .put_bytes(
+                "manifests/damaged.json",
+                b"{ not json".to_vec(),
+                quorix_storage::PutCasMode::Overwrite,
+            )
+            .await
+            .expect("put");
+        assert!(engine.delete_snapshot("sim-repo", "good").await.is_err());
+        assert!(engine.cleanup_repository("sim-repo").await.is_err());
+        assert_eq!(blob_names(&store).await, blobs);
+
+        // Once the damaged manifest is gone the delete works.
+        store
+            .delete("manifests/damaged.json")
+            .await
+            .expect("delete");
+        engine
+            .delete_snapshot("sim-repo", "good")
+            .await
+            .expect("delete good");
+        assert!(blob_names(&store).await.is_empty());
     });
 }
