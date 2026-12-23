@@ -324,6 +324,8 @@ const INT_MIN: &[(&str, i64)] = &[
     ("index.max_adjacency_matrix_filters", 2),
     ("index.highlight.max_analyzed_offset", 1),
     ("index.analyze.max_token_count", 1),
+    ("index.mapping.field_name_length.limit", 1),
+    ("index.mapping.nested_fields.limit", 0),
     ("index.query.max_nested_depth", 1),
     ("index.max_slices_per_scroll", 1),
     ("index.max_slices_per_pit", 1),
@@ -354,6 +356,8 @@ const STORED: &[&str] = &[
     "index.max_adjacency_matrix_filters",
     "index.highlight.max_analyzed_offset",
     "index.analyze.max_token_count",
+    "index.mapping.field_name_length.limit",
+    "index.mapping.nested_fields.limit",
     "index.query.max_nested_depth",
     "index.max_slices_per_scroll",
     "index.max_slices_per_pit",
@@ -810,7 +814,21 @@ pub(crate) fn validate_new_index(
             ),
         });
     }
+    crate::mapping_limits::check_new_mapping(mapping, settings)?;
     index_sort_plan(&settings.extra, Some(mapping))?;
+    for field in list_setting(&settings.extra, "sort.field").unwrap_or_default() {
+        let nested = field.match_indices('.').any(|(at, _)| {
+            lookup_field(mapping, &field[..at])
+                .is_some_and(|parent| parent.field_type == FieldType::Nested)
+        });
+        if nested {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "index sorting on nested fields is not supported: found nested sort field [{field}] in [{name}]"
+                ),
+            });
+        }
+    }
     Ok(())
 }
 
@@ -839,6 +857,58 @@ pub(crate) fn validate_analysis_limits(extra: &BTreeMap<String, String>) -> Quor
     else {
         return Ok(());
     };
+    check_analysis_limits(&analysis, extra)
+}
+
+/// `index.analyze.max_token_count`: an `_analyze` answer with more tokens is refused.
+pub(crate) fn check_analyze_token_count(
+    response: &quorix_analysis::AnalyzeResponse,
+    extra: &BTreeMap<String, String>,
+) -> QuorixResult<()> {
+    let max = limit(extra, "analyze.max_token_count", 10_000);
+    let count = response.tokens.as_ref().map_or(0, Vec::len);
+    if count > max {
+        return Err(QuorixError::IllegalState {
+            reason: format!(
+                "The number of tokens produced by calling _analyze has exceeded the allowed maximum of [{max}]. This limit can be set by changing the [index.analyze.max_token_count] index level setting."
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Checks the inline tokenizer and filters of an `_analyze` request against the limits of `extra`
+/// (the defaults when the request names no index).
+pub(crate) fn validate_inline_analysis_limits(
+    request: &quorix_analysis::AnalyzeRequest,
+    extra: &BTreeMap<String, String>,
+) -> QuorixResult<()> {
+    let mut analysis = serde_json::Map::new();
+    if let Some(tokenizer) = &request.tokenizer
+        && let Ok(value) = serde_json::to_value(tokenizer)
+    {
+        analysis.insert(
+            "tokenizer".to_owned(),
+            serde_json::json!({ "inline": value }),
+        );
+    }
+    if let Some(filters) = &request.filter
+        && let Ok(serde_json::Value::Array(values)) = serde_json::to_value(filters)
+    {
+        let defs: serde_json::Map<String, serde_json::Value> = values
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| (i.to_string(), v))
+            .collect();
+        analysis.insert("filter".to_owned(), serde_json::Value::Object(defs));
+    }
+    check_analysis_limits(&serde_json::Value::Object(analysis), extra)
+}
+
+fn check_analysis_limits(
+    analysis: &serde_json::Value,
+    extra: &BTreeMap<String, String>,
+) -> QuorixResult<()> {
     let max_ngram_diff = limit(extra, "max_ngram_diff", DEFAULT_MAX_NGRAM_DIFF) as i64;
     let max_shingle_diff = limit(extra, "max_shingle_diff", DEFAULT_MAX_SHINGLE_DIFF) as i64;
     for section in ["tokenizer", "filter"] {

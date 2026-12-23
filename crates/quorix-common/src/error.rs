@@ -516,6 +516,11 @@ pub enum QuorixError {
         /// What is wrong.
         reason: String,
     },
+    /// An operation that the target does not support (`500`, `unsupported_operation_exception`).
+    UnsupportedOperation {
+        /// What is wrong.
+        reason: String,
+    },
     /// In-flight request or task was cancelled (`400`, `task_cancelled_exception`).
     TaskCancelled {
         /// Cancellation reason.
@@ -616,7 +621,8 @@ impl QuorixError {
             | Self::Io { .. }
             | Self::Search { .. }
             | Self::Generic { .. }
-            | Self::IllegalState { .. } => 500,
+            | Self::IllegalState { .. }
+            | Self::UnsupportedOperation { .. } => 500,
             Self::UnavailableShards { .. }
             | Self::ClusterManagerNotDiscovered { .. }
             | Self::NotLeader { .. }
@@ -655,6 +661,7 @@ impl QuorixError {
             Self::Search { .. } => "search_exception",
             Self::Generic { .. } => "exception",
             Self::IllegalState { .. } => "illegal_state_exception",
+            Self::UnsupportedOperation { .. } => "unsupported_operation_exception",
             Self::TaskCancelled { .. } => "task_cancelled_exception",
             Self::Timeout { .. } => "timeout_exception",
             Self::AggregationExecution { .. } => "aggregation_execution_exception",
@@ -694,6 +701,7 @@ impl QuorixError {
             | Self::Search { reason }
             | Self::Generic { reason }
             | Self::IllegalState { reason }
+            | Self::UnsupportedOperation { reason }
             | Self::TaskCancelled { reason }
             | Self::Timeout { reason }
             | Self::AggregationExecution { reason }
@@ -820,6 +828,7 @@ impl QuorixError {
         let mut root_cause =
             RootCause::new(self.error_type(), self.formatted_reason().into_owned());
         let mut outer_cause: Option<Box<CausedBy>> = None;
+        let mut parser_root: Option<RootCause> = None;
 
         match self {
             Self::IllegalArgument { .. }
@@ -834,6 +843,7 @@ impl QuorixError {
             | Self::Search { .. }
             | Self::Generic { .. }
             | Self::IllegalState { .. }
+            | Self::UnsupportedOperation { .. }
             | Self::TaskCancelled { .. }
             | Self::Timeout { .. }
             | Self::AggregationExecution { .. }
@@ -853,6 +863,17 @@ impl QuorixError {
             } => {
                 root_cause.index = index.clone();
                 outer_cause = caused_by.clone();
+                // A parser exception below the mapper is the root cause, like in OpenSearch.
+                if let Some(cause) = caused_by
+                    && matches!(
+                        cause.error_type.as_str(),
+                        "parsing_exception" | "parse_exception" | "x_content_parse_exception"
+                    )
+                {
+                    let mut inner = RootCause::new(cause.error_type.clone(), cause.reason.clone());
+                    inner.index = index.clone();
+                    parser_root = Some(inner);
+                }
             }
             Self::StrictDynamicMapping { index, .. } => {
                 root_cause.index = index.clone();
@@ -958,8 +979,12 @@ impl QuorixError {
             }
         }
 
+        let mut error = OpenSearchErrorBody::from_root_cause(root_cause, outer_cause);
+        if let Some(inner) = parser_root {
+            error.root_cause = vec![inner];
+        }
         OpenSearchErrorEnvelope {
-            error: OpenSearchErrorBody::from_root_cause(root_cause, outer_cause),
+            error,
             status: self.status_code(),
         }
     }

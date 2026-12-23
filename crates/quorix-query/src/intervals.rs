@@ -1267,6 +1267,20 @@ pub(crate) fn eval_intervals_window(
     if active_mask.is_empty() {
         return Ok(());
     }
+    if let Some(fid) = segment.field_id_by_name(&q.field, sec)
+        && segment
+            .field_info(fid, sec)
+            .is_some_and(|fi| fi.indexed && fi.field_type == "text" && !fi.has_positions)
+    {
+        return Err(QuorixError::query_creation_failed(
+            QuorixError::IllegalArgument {
+                reason: format!(
+                    "Cannot create intervals over field [{}] with no positions indexed",
+                    q.field
+                ),
+            },
+        ));
+    }
     let prepared = prepare_rule(&q.rule, &q.field, segment, sec, analyzers)?;
     if matches!(prepared, PreparedRule::Empty) {
         return Ok(());

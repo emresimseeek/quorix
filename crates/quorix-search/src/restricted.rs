@@ -18,6 +18,7 @@ use quorix_index::{
 
 use crate::coordinator::fetch_sec_for_projection;
 use crate::derived::project_source_for_script;
+use crate::source_filter::doc_value_mask;
 
 /// The documents of one segment that a document rule allows.
 struct AllowedDocs(Arc<FixedBitset>);
@@ -65,6 +66,18 @@ impl RestrictedSegment {
                 .segment
                 .field_info(field_id, &self.rules)
                 .is_none_or(|info| self.is_masked_name(&info.name))
+    }
+
+    /// A keyword column of a masked field shows the masked values; other columns stay hidden.
+    fn masked_keywords<'a>(
+        &self,
+        field_id: FieldId,
+        values: Option<ScopedDocValues<'a>>,
+    ) -> Option<ScopedDocValues<'a>> {
+        let values = values.filter(ScopedDocValues::is_sorted_keyword)?;
+        let name = &self.segment.field_info(field_id, &self.rules)?.name;
+        let rule = self.rules.masking_rule_for(name)?;
+        Some(values.with_value_mask(doc_value_mask(&rule.algorithm)?))
     }
 
     fn is_masked_name(&self, field: &str) -> bool {
@@ -120,10 +133,11 @@ impl SegmentReader for RestrictedSegment {
     }
 
     fn doc_values(&self, field_id: FieldId, _: &SecurityContext) -> Option<ScopedDocValues<'_>> {
+        let values = self.segment.doc_values(field_id, &self.rules);
         if self.is_masked(field_id) {
-            return None;
+            return self.masked_keywords(field_id, values);
         }
-        self.segment.doc_values(field_id, &self.rules)
+        values
     }
 
     fn date_format(&self, field_id: FieldId, _: &SecurityContext) -> Option<String> {
@@ -144,15 +158,20 @@ impl SegmentReader for RestrictedSegment {
         self.segment.random_score_salt()
     }
 
+    fn index_token(&self) -> u64 {
+        self.segment.index_token()
+    }
+
     fn agg_doc_values(
         &self,
         field_id: FieldId,
         _: &SecurityContext,
     ) -> Option<ScopedDocValues<'_>> {
+        let values = self.segment.agg_doc_values(field_id, &self.rules);
         if self.is_masked(field_id) {
-            return None;
+            return self.masked_keywords(field_id, values);
         }
-        self.segment.agg_doc_values(field_id, &self.rules)
+        values
     }
 
     fn bkd_tree(&self, field_id: FieldId, _: &SecurityContext) -> Option<ScopedBkdReader<'_>> {

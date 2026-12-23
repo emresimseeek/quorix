@@ -498,11 +498,12 @@ fn parse_sort_value(
                             });
                         }
                         if let Some(unmapped_type) = opts.get("unmapped_type") {
-                            if !matches!(unmapped_type, ArenaValue::Str(_)) {
+                            let ArenaValue::Str(type_name) = unmapped_type else {
                                 return Err(parse_err("[unmapped_type] must be a string"));
-                            }
+                            };
                             if !field.key.starts_with('_') {
                                 unmapped_sort_fields.insert(field.key.to_owned());
+                                spec.unmapped_type = Some((*type_name).to_owned());
                             }
                         }
                         if let Some(nested_val) = opts.get("nested") {
@@ -591,8 +592,8 @@ fn parse_slice_value(value: &ArenaValue<'_>) -> QuorixResult<Option<SliceQuery>>
     for entry in obj.iter() {
         let number = || {
             scalar_number(&entry.value)
-                .filter(|n| n.fract() == 0.0 && n.abs() <= f64::from(i32::MAX))
-                .map(|n| n as i64)
+                .filter(|n| n.abs() <= f64::from(i32::MAX))
+                .map(|n| n.trunc() as i64)
                 .ok_or_else(|| parse_err(format!("[slice] failed to parse field [{}]", entry.key)))
         };
         match entry.key {
@@ -634,12 +635,32 @@ fn parse_collapse_value(
     max_clause_count: usize,
 ) -> QuorixResult<CollapseSpec> {
     let ArenaValue::Object(obj) = value else {
-        return Err(parse_err("[collapse] must be an object"));
+        let token = match value {
+            ArenaValue::Str(_) => "VALUE_STRING",
+            ArenaValue::Number(_) => "VALUE_NUMBER",
+            ArenaValue::Bool(_) => "VALUE_BOOLEAN",
+            ArenaValue::Null => "VALUE_NULL",
+            _ => return Err(parse_err("[collapse] must be an object")),
+        };
+        return Err(parse_err(format!(
+            "Unknown key for a {token} in [collapse]."
+        )));
     };
     let mut field = None;
     let mut inner_hits = Vec::new();
     for entry in obj.iter() {
         match (entry.key, &entry.value) {
+            ("field", ArenaValue::Str("")) => {
+                return Err(QuorixError::Parsing {
+                    reason: "[collapse] failed to parse field [field]".to_owned(),
+                    line: None,
+                    col: None,
+                    caused_by: Some(Box::new(quorix_common::CausedBy::new(
+                        "illegal_argument_exception",
+                        "field name is null or empty",
+                    ))),
+                });
+            }
             ("field", ArenaValue::Str(name)) => field = Some((*name).to_owned()),
             ("inner_hits", ArenaValue::Array(items)) => {
                 for item in items.iter() {
@@ -673,9 +694,50 @@ fn parse_group_hits(
     let ArenaValue::Object(obj) = value else {
         return Err(parse_err("[collapse.inner_hits] must be an object"));
     };
-    let (name, parsed) = parse_hit_options(obj, max_clause_count)?;
+    let (name, parsed) =
+        parse_hit_options(obj, max_clause_count).map_err(wrap_collapse_inner_hits_error)?;
     let name = name.ok_or_else(|| illegal("Field name cannot be null"))?;
     Ok((name, parsed))
+}
+
+/// A rejected `collapse.inner_hits` is reported as a failure of the field around the cause.
+fn wrap_collapse_inner_hits_error(err: QuorixError) -> QuorixError {
+    let x_content = |reason: &str| CausedBy::new("x_content_parse_exception", reason);
+    let cause = match &err {
+        QuorixError::Parsing { reason, .. } if reason == "Invalid token in the inner collapse" => {
+            x_content("[inner_hits] failed to parse field [collapse]")
+                .with_cause(CausedBy::new("parsing_exception", reason))
+        }
+        QuorixError::Parsing { reason, .. } if reason.starts_with("[inner_hits] ") => {
+            x_content(reason)
+        }
+        QuorixError::IllegalArgument { reason }
+            if reason.starts_with("[size] parameter cannot be negative")
+                || reason.starts_with("[from] parameter cannot be negative") =>
+        {
+            let field = if reason.starts_with("[size]") {
+                "size"
+            } else {
+                "from"
+            };
+            x_content(&format!("[inner_hits] failed to parse field [{field}]")).with_cause(
+                CausedBy::new(
+                    "illegal_argument_exception",
+                    format!("illegal {field} value, at least 0 or higher"),
+                ),
+            )
+        }
+        other => {
+            let inner = other.to_envelope().error;
+            CausedBy::new(inner.error_type, inner.reason)
+        }
+    };
+    QuorixError::Parsing {
+        reason: "[collapse] failed to parse field [inner_hits]".to_owned(),
+        line: None,
+        col: None,
+        caused_by: Some(Box::new(cause)),
+    }
 }
 
 /// Parses the `inner_hits` object of a `nested`, `has_child` or `has_parent` query with the
@@ -688,6 +750,18 @@ pub(crate) fn parse_inner_hits_body(
     let mut pool = DocArenaPool::new();
     let doc = parse_document_dedup(body.as_bytes(), &mut pool)?;
     parse_hit_options(&doc.root, max_clause_count).map(|(_, parsed)| parsed)
+}
+
+/// An inner collapse is `{"field": "<name>"}` and nothing else.
+fn is_inner_collapse(value: &ArenaValue<'_>) -> bool {
+    let ArenaValue::Object(obj) = value else {
+        return false;
+    };
+    let mut entries = obj.iter();
+    matches!(
+        (entries.next(), entries.next()),
+        (Some(entry), None) if entry.key == "field" && matches!(entry.value, ArenaValue::Str(_))
+    )
 }
 
 /// The search options of an `inner_hits` object, with its optional `name`.
@@ -717,6 +791,9 @@ fn parse_hit_options(
         match entry.key {
             "name" => name = entry.value.as_str().map(str::to_owned),
             "ignore_unmapped" => {}
+            "collapse" if !is_inner_collapse(&entry.value) => {
+                return Err(parse_err("Invalid token in the inner collapse"));
+            }
             option if OPTIONS.contains(&option) => {
                 if body.len() > 1 {
                     body.push(b',');
@@ -979,9 +1056,31 @@ fn parse_suggest_value(value: &ArenaValue<'_>) -> QuorixResult<quorix_search::Su
                 write_arena_value(&mut bytes, &entry.value);
                 let mut json: serde_json::Value = serde_json::from_slice(&bytes)
                     .map_err(|e| parse_err(format!("[suggest] [{name}] is malformed: {e}")))?;
-                normalize_phrase_collate(&mut json)?;
-                let clause: quorix_search::SuggestClause = serde_json::from_value(json)
+                let mut completion = None;
+                let phrase = match json.as_object_mut() {
+                    Some(map) => {
+                        for (key, value) in map.iter() {
+                            let scalar = !value.is_object() && !value.is_null();
+                            if scalar && !matches!(key.as_str(), "text" | "prefix" | "regex") {
+                                return Err(parse_err(format!(
+                                    "suggestion does not support [{key}]"
+                                )));
+                            }
+                        }
+                        completion = map
+                            .remove("completion")
+                            .map(|v| crate::suggest_parse::parse_completion_suggester(&v))
+                            .transpose()?;
+                        map.remove("phrase")
+                            .map(|v| crate::suggest_parse::parse_phrase_suggester(&v))
+                            .transpose()?
+                    }
+                    None => None,
+                };
+                let mut clause: quorix_search::SuggestClause = serde_json::from_value(json)
                     .map_err(|e| parse_err(format!("[suggest] [{name}] is malformed: {e}")))?;
+                clause.phrase = phrase;
+                clause.completion = completion;
                 if quorix_search::suggester_kind(&clause).is_none() {
                     return Err(illegal(format!(
                         "suggester [{name}] must specify one of [completion], [term], or [phrase]"
@@ -995,78 +1094,6 @@ fn parse_suggest_value(value: &ArenaValue<'_>) -> QuorixResult<quorix_search::Su
         }
     }
     Ok(request)
-}
-
-/// Rewrites a phrase `collate` clause given as a query template (`query.source` with `params`)
-/// into the engine's field based form. Only a `match` or `match_phrase` over one field is
-/// understood; the field and the `{{suggestion}}` placeholder may come from `params`.
-fn normalize_phrase_collate(clause: &mut serde_json::Value) -> QuorixResult<()> {
-    let Some(collate) = clause
-        .get_mut("phrase")
-        .and_then(|p| p.get_mut("collate"))
-        .and_then(serde_json::Value::as_object_mut)
-    else {
-        return Ok(());
-    };
-    let Some(query) = collate.remove("query") else {
-        return Ok(());
-    };
-    let params = collate.remove("params");
-    let mut source = match query.get("source").cloned().unwrap_or(query) {
-        serde_json::Value::String(raw) => serde_json::from_str(&raw)
-            .map_err(|e| parse_err(format!("[collate] query source is malformed: {e}")))?,
-        other => other,
-    };
-    if let Some(serde_json::Value::Object(params)) = params {
-        substitute_template_keys(&mut source, &params);
-    }
-    let unsupported = || {
-        illegal("[collate] only a [match] or [match_phrase] query over a single field is supported")
-    };
-    let obj = source.as_object().ok_or_else(unsupported)?;
-    let [(kind, body)] = obj.iter().collect::<Vec<_>>()[..] else {
-        return Err(unsupported());
-    };
-    if kind != "match" && kind != "match_phrase" {
-        return Err(unsupported());
-    }
-    let field = body
-        .as_object()
-        .and_then(|o| (o.len() == 1).then(|| o.keys().next()).flatten())
-        .ok_or_else(unsupported)?;
-    collate.insert("field".to_owned(), serde_json::Value::String(field.clone()));
-    collate.insert(
-        "require_phrase".to_owned(),
-        serde_json::Value::Bool(kind == "match_phrase"),
-    );
-    Ok(())
-}
-
-/// Replaces `{{name}}` placeholders in object keys with the matching string parameter.
-fn substitute_template_keys(
-    value: &mut serde_json::Value,
-    params: &serde_json::Map<String, serde_json::Value>,
-) {
-    match value {
-        serde_json::Value::Object(map) => {
-            let taken = std::mem::take(map);
-            for (mut key, mut inner) in taken {
-                if let Some(name) = key.strip_prefix("{{").and_then(|k| k.strip_suffix("}}"))
-                    && let Some(serde_json::Value::String(replacement)) = params.get(name)
-                {
-                    key.clone_from(replacement);
-                }
-                substitute_template_keys(&mut inner, params);
-                map.insert(key, inner);
-            }
-        }
-        serde_json::Value::Array(items) => {
-            for item in items {
-                substitute_template_keys(item, params);
-            }
-        }
-        _ => {}
-    }
 }
 
 /// Adds the term suggester implied by the `suggest_field` + `suggest_text` (or `q`) URL
@@ -1364,6 +1391,18 @@ pub fn parse_search_request_with_limit(
     if let Some(v) = params.get("terminate_after") {
         terminate_after = Some(parse_usize_param("terminate_after", v)? as u64);
     }
+    if let Some(v) = params.get("rest_total_hits_as_int")
+        && parse_bool_param("rest_total_hits_as_int", v)?
+        && !omit_total
+        && let TrackTotalHits::Count(n) = request.track_total_hits
+    {
+        if total_in_body || params.contains_key("track_total_hits") {
+            return Err(illegal(format!(
+                "[rest_total_hits_as_int] cannot be used if the tracking of total hits is not accurate, got {n}"
+            )));
+        }
+        request.track_total_hits = TrackTotalHits::Accurate;
+    }
     let limited_total = (total_in_body || params.contains_key("track_total_hits"))
         && request.track_total_hits != TrackTotalHits::Accurate;
     Ok(ParsedSearch {
@@ -1498,6 +1537,17 @@ fn apply_body(
                             });
                         }
                         ArenaValue::Object(obj) => {
+                            if obj.get("field").is_none() {
+                                return Err(illegal("Required [field]"));
+                            }
+                            for entry in obj.iter() {
+                                if !matches!(entry.key, "field" | "format") {
+                                    return Err(parse_err(format!(
+                                        "[fields] unknown field [{}]",
+                                        entry.key
+                                    )));
+                                }
+                            }
                             if let Some(ArenaValue::Str(field)) = obj.get("field") {
                                 request.fields.push((*field).to_owned());
                                 fetch_fields.push(crate::fetch_fields::FieldAndFormat {
@@ -1509,6 +1559,7 @@ fn apply_body(
                                 });
                             }
                         }
+                        ArenaValue::Number(_) | ArenaValue::Bool(_) => {}
                         _ => return Err(parse_err("[fields] entries must be strings or objects")),
                     }
                 }
@@ -2458,6 +2509,51 @@ pub fn apply_typed_keys_to_aggregations(json: &str, tree: &AggTree) -> QuorixRes
     })
 }
 
+/// Key of the object that stands for a piece of JSON that is written as it is.
+const RAW_JSON_KEY: &str = "\u{0}raw";
+
+/// Wraps rendered JSON so that `write_hits` writes it byte for byte: a `Value` would sort the
+/// keys and change the numbers.
+pub(crate) fn raw_json(bytes: Vec<u8>) -> QuorixResult<serde_json::Value> {
+    let text = String::from_utf8(bytes).map_err(|err| QuorixError::Internal {
+        reason: format!("failed to render inner hits: {err}"),
+        caused_by: None,
+    })?;
+    Ok(serde_json::json!({ RAW_JSON_KEY: text }))
+}
+
+/// Writes the extra members of a hit; pieces made by [`raw_json`] are written as they are.
+fn write_extra(out: &mut Vec<u8>, value: &serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            if let Some(serde_json::Value::String(raw)) = map.get(RAW_JSON_KEY) {
+                out.extend_from_slice(raw.as_bytes());
+                return;
+            }
+            out.push(b'{');
+            for (i, (key, member)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                write_key(out, key);
+                write_extra(out, member);
+            }
+            out.push(b'}');
+        }
+        serde_json::Value::Array(items) => {
+            out.push(b'[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                write_extra(out, item);
+            }
+            out.push(b']');
+        }
+        other => write_fragment(out, other),
+    }
+}
+
 /// Writes the `hits` object of a search response.
 pub(crate) fn write_hits(out: &mut Vec<u8>, result: &EngineSearchResult, omit_total: bool) {
     let resp = &result.response;
@@ -2520,7 +2616,7 @@ pub(crate) fn write_hits(out: &mut Vec<u8>, result: &EngineSearchResult, omit_to
             for (key, value) in extras {
                 out.push(b',');
                 write_key(out, key);
-                write_fragment(out, value);
+                write_extra(out, value);
             }
         }
         out.push(b'}');
@@ -2702,8 +2798,12 @@ mod tests {
             .as_ref()
             .and_then(|p| p.collate.as_ref())
             .expect("collate");
-        assert_eq!(collate.field.as_deref(), Some("t"));
-        assert!(collate.prune && !collate.require_phrase);
+        assert!(collate.prune);
+        assert_eq!(
+            collate.params.get("field_name").map(String::as_str),
+            Some("t")
+        );
+        assert!(collate.query.contains("{{suggestion}}"));
     }
 
     #[test]

@@ -65,8 +65,9 @@ pub const DEFAULT_SIGNIFICANT_TERMS_MIN_DOC_COUNT: u64 = 3;
 /// Default bucket key separator for `adjacency_matrix`.
 pub const DEFAULT_ADJACENCY_MATRIX_SEPARATOR: &str = "&";
 
-/// Maximum number of named filters permitted in `adjacency_matrix` (OpenSearch limit).
-pub const MAX_ADJACENCY_MATRIX_FILTERS: usize = 100;
+/// Hard ceiling of named filters in `adjacency_matrix`; `index.max_adjacency_matrix_filters` sets
+/// the limit below it.
+pub const MAX_ADJACENCY_MATRIX_FILTERS: usize = 4096;
 
 /// Ordered map of named aggregations supporting arbitrary nesting for sub-aggregations.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

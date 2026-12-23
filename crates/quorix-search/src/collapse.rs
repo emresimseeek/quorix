@@ -150,6 +150,16 @@ impl<'a> GroupedHits<'a> {
     }
 }
 
+/// Keeps the first of the sorted `hits` for every value of `field`.
+pub fn keep_first_per_value(
+    hits: Vec<SortCandidate>,
+    segments: &[std::sync::Arc<dyn SegmentReader>],
+    field: &str,
+    sec: &SecurityContext,
+) -> QuorixResult<Vec<SortCandidate>> {
+    keep_first_of_group(hits, segments, |_| Some(field), sec)
+}
+
 /// Keeps the first hit of every group. `hits` are sorted; `field_of` names the collapse field of
 /// the index a segment belongs to.
 pub(crate) fn keep_first_of_group<'a>(

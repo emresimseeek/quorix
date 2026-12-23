@@ -9,9 +9,11 @@
 pub mod codecs;
 pub mod completion;
 pub mod date;
+pub mod date_format_check;
 mod date_pattern;
 pub mod derived;
 pub mod engine;
+mod join;
 pub mod schema;
 pub mod text_params;
 
@@ -25,8 +27,9 @@ pub use codecs::{
 
 pub use completion::{
     CompletionContextDef, CompletionContextKind, CompletionTerm, DEFAULT_GEO_CONTEXT_PRECISION,
-    completion_contexts, completion_max_input_length, completion_term_input,
-    decode_completion_term, encode_completion_term, geohash_bounds, geohash_center, geohash_encode,
+    completion_contexts, completion_max_input_length, completion_preserve_position_increments,
+    completion_preserve_separators, completion_term_input, decode_completion_term,
+    encode_completion_term, geohash_bounds, geohash_center, geohash_encode,
     geohash_levels_for_meters, geohash_neighbors, parse_distance_meters, parse_lat_lon,
 };
 
@@ -56,6 +59,7 @@ pub use schema::{
     field_search_analyzer, field_term_vector, mapping_with_normalizer_filters,
     normalize_keyword_query_value, parse_create_index_mapping, parse_mapping_body,
     parse_put_mapping_delta, render_index_mapping_response, render_mapping_json,
+    validate_template_mapping_dates,
 };
 pub use text_params::{
     FIELD_META_PARAMS, FieldParams, FreqFilter, IndexOptionsLevel, PrefixConfig, SimilarityKind,

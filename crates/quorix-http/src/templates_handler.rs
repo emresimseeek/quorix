@@ -181,6 +181,9 @@ fn parse_template_body(val: Option<&Value>) -> QuorixResult<TemplateBody> {
             caused_by: None,
         });
     };
+    if let Some(mappings) = obj.get("mappings") {
+        quorix_index::mapping::validate_template_mapping_dates(mappings)?;
+    }
     Ok(TemplateBody {
         settings_json: opt_obj_to_json(obj.get("settings"))?,
         mappings_json: opt_obj_to_json(obj.get("mappings"))?,
@@ -604,11 +607,18 @@ async fn op_put_index_template(
     blocking(move || {
         let map = parse_body_object(&body)?;
         let template = IndexTemplate {
-            name,
+            name: name.clone(),
             index_patterns: parse_string_list(map.get("index_patterns"), "index_patterns")?,
             priority: map.get("priority").and_then(Value::as_u64).unwrap_or(0),
             composed_of: parse_string_list(map.get("composed_of"), "composed_of")?,
-            template: parse_template_body(map.get("template"))?,
+            template: parse_template_body(map.get("template")).map_err(|err| match err {
+                QuorixError::MapperParsing { .. } => QuorixError::IllegalArgument {
+                    reason: format!(
+                        "composable template [{name}] template after composition is invalid"
+                    ),
+                },
+                other => other,
+            })?,
             version: map.get("version").and_then(Value::as_i64),
             meta_json: opt_obj_to_json(map.get("_meta"))?,
             allow_auto_create: map.get("allow_auto_create").and_then(Value::as_bool),
@@ -778,6 +788,9 @@ async fn op_put_legacy_template(
         } else {
             parse_string_list(map.get("template"), "template")?
         };
+        if let Some(mappings) = map.get("mappings") {
+            quorix_index::mapping::validate_template_mapping_dates(mappings)?;
+        }
         let template = LegacyIndexTemplate {
             name,
             index_patterns: patterns,

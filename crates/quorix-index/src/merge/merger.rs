@@ -486,7 +486,8 @@ pub fn compact_segments(
                         let new_doc = total_live_u64 as u32;
                         seg_map[child as usize] = new_doc;
                         for (lvl, parent_list) in merged_bj_levels.iter_mut().enumerate().skip(1) {
-                            if bj.parent_bitset(lvl).is_some_and(|pb| pb.is_parent(child)) {
+                            // A segment with fewer levels has no document deeper than its own last level.
+                            if bj.parent_bitset(lvl).is_none_or(|pb| pb.is_parent(child)) {
                                 parent_list.push(new_doc);
                             }
                         }
@@ -712,10 +713,8 @@ pub fn compact_segments_sorted(
                     let new_doc = total_live_u64 as u32;
                     seg_map[old_doc as usize] = new_doc;
                     for (lvl, parent_list) in merged_bj_levels.iter_mut().enumerate().skip(1) {
-                        if bj
-                            .parent_bitset(lvl)
-                            .is_some_and(|pb| pb.is_parent(old_doc))
-                        {
+                        // A segment with fewer levels has no document deeper than its last level.
+                        if bj.parent_bitset(lvl).is_none_or(|pb| pb.is_parent(old_doc)) {
                             parent_list.push(new_doc);
                         }
                     }

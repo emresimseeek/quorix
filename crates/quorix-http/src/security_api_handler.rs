@@ -11,7 +11,6 @@
 #![deny(unsafe_code)]
 
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use hyper::body::Bytes;
 use hyper::{Response, StatusCode};
@@ -1188,6 +1187,14 @@ extra_route!(
     &[]
 );
 extra_route!(
+    POST_OBO_TOKEN_V2,
+    0xE12F,
+    Post,
+    "/_plugins/_security/api/obo/token",
+    "security.generate_obo_token",
+    &[]
+);
+extra_route!(
     GET_SSLINFO,
     0xE12E,
     Get,
@@ -1426,6 +1433,11 @@ pub fn match_security_api_extra_route(method: HttpMethod, path: &str) -> Option<
         (HttpMethod::Post, ["api", "generateonbehalfoftoken"]) => {
             Some(extra_match(&POST_OBO_TOKEN, Vec::new(), HttpMethod::Post))
         }
+        (HttpMethod::Post, ["api", "obo", "token"]) => Some(extra_match(
+            &POST_OBO_TOKEN_V2,
+            Vec::new(),
+            HttpMethod::Post,
+        )),
         _ => None,
     }
 }
@@ -1454,21 +1466,6 @@ fn parse_json_body(ctx: &HttpRequestContext) -> QuorixResult<Value> {
         col: None,
         caused_by: None,
     })
-}
-
-fn parse_optional_json_body(ctx: &HttpRequestContext) -> QuorixResult<Option<Value>> {
-    let trimmed = ctx.effective_body.trim_ascii();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    serde_json::from_slice(trimmed)
-        .map(Some)
-        .map_err(|err| QuorixError::Parsing {
-            reason: format!("failed to parse JSON body: {err}"),
-            line: None,
-            col: None,
-            caused_by: None,
-        })
 }
 
 fn path_param(ctx: &HttpRequestContext, name: &str) -> QuorixResult<String> {
@@ -1584,6 +1581,21 @@ fn get_collection_response(store: &SecurityConfigStore, kind: &str) -> QuorixRes
     Ok(ok_json(StatusCode::OK, store.get_collection(kind)))
 }
 
+fn forbidden_response(message: &str) -> Resp {
+    ok_json(
+        StatusCode::FORBIDDEN,
+        json!({"status": "FORBIDDEN", "message": message}),
+    )
+}
+
+/// A static or reserved resource answers 403 like the plugin; other errors pass on.
+fn immutable_or(err: SecurityConfigError) -> QuorixResult<Resp> {
+    match err {
+        SecurityConfigError::Immutable { reason } => Ok(forbidden_response(&reason)),
+        other => Err(other.into()),
+    }
+}
+
 fn upsert_resource_response(
     store: &SecurityConfigStore,
     kind: &str,
@@ -1591,7 +1603,10 @@ fn upsert_resource_response(
     body: Value,
     principal: &str,
 ) -> QuorixResult<Resp> {
-    let outcome = store.upsert_resource(kind, id, body, principal)?;
+    let outcome = match store.upsert_resource(kind, id, body, principal) {
+        Err(SecurityConfigError::Immutable { reason }) => return Ok(forbidden_response(&reason)),
+        other => other?,
+    };
     Ok(mutation_response(&outcome, id, "created", "updated"))
 }
 
@@ -1601,7 +1616,9 @@ fn delete_resource_response(
     id: &str,
     principal: &str,
 ) -> QuorixResult<Resp> {
-    store.delete_resource(kind, id, principal)?;
+    if let Err(err) = store.delete_resource(kind, id, principal) {
+        return immutable_or(err);
+    }
     Ok(ok_json(
         StatusCode::OK,
         json!({
@@ -1618,7 +1635,9 @@ fn patch_resource_response(
     body: Value,
     principal: &str,
 ) -> QuorixResult<Resp> {
-    store.patch_resource(kind, id, &body, principal)?;
+    if let Err(err) = store.patch_resource(kind, id, &body, principal) {
+        return immutable_or(err);
+    }
     Ok(config_updated_response(id))
 }
 
@@ -1628,7 +1647,9 @@ fn patch_collection_response(
     body: Value,
     principal: &str,
 ) -> QuorixResult<Resp> {
-    store.patch_collection(kind, &body, principal)?;
+    if let Err(err) = store.patch_collection(kind, &body, principal) {
+        return immutable_or(err);
+    }
     Ok(config_updated_response(kind))
 }
 
@@ -1778,39 +1799,16 @@ fn permissions_info(store: &SecurityConfigStore, principal: &str) -> Value {
     })
 }
 
-fn generate_token(
-    store: &SecurityConfigStore,
-    principal: &str,
-    target: &str,
-) -> QuorixResult<Resp> {
-    let outcome = store.record_operation(principal, "POST", "authtoken", target, "OK")?;
-    let token = format!(
-        "quorix-authtoken-{}-{}-{}",
-        target,
-        outcome.security_epoch,
-        now_epoch_millis()
-    );
-    Ok(ok_json(
-        StatusCode::OK,
-        json!({
-            "user": target,
-            "token": token,
-            "duration_seconds": 3600
-        }),
-    ))
-}
-
-fn now_epoch_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
-
 fn change_password(
     store: &SecurityConfigStore,
     ctx: &HttpRequestContext,
     principal: &str,
 ) -> QuorixResult<Resp> {
+    if crate::security_token_handler::is_token_authenticated(&ctx.security_context.principal) {
+        return Ok(forbidden_response(
+            "Token-authenticated users cannot change passwords",
+        ));
+    }
     let body = parse_json_body(ctx)?;
     let text = |member: &str| body.get(member).and_then(Value::as_str);
     let Some(current) = text("current_password") else {
@@ -1942,7 +1940,11 @@ fn dispatch_operation(store: &SecurityConfigStore, ctx: &HttpRequestContext) -> 
             &principal,
         ),
         "security.generate_user_token" | "security.generate_user_token_legacy" => {
-            generate_token(store, &principal, &path_param(ctx, "username")?)
+            crate::security_token_handler::service_account_token(
+                store,
+                &path_param(ctx, "username")?,
+                &principal,
+            )
         }
 
         // Roles
@@ -2151,17 +2153,10 @@ fn dispatch_operation(store: &SecurityConfigStore, ctx: &HttpRequestContext) -> 
                 }),
             ))
         }
-        "security.authtoken" | "security.generate_obo_token" => {
-            let target = match parse_optional_json_body(ctx)? {
-                Some(body) => body
-                    .get("user")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| principal.clone()),
-                None => principal.clone(),
-            };
-            generate_token(store, &principal, &target)
-        }
+        "security.authtoken" => Ok(crate::security_token_handler::authtoken_endpoint()),
+        "security.generate_obo_token" => Ok(
+            crate::security_token_handler::generate_on_behalf_of_token(store, ctx, &principal),
+        ),
         "security.health" => Ok(ok_json(
             StatusCode::OK,
             json!({"status": "UP", "message": "Security is healthy"}),

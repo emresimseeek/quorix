@@ -227,6 +227,8 @@ pub struct SortSpec {
     /// Sort values and `search_after` cursors of such a field are exchanged as decoded doubles,
     /// while the stored column holds the scaled long.
     pub scaled_float_factor: Option<f64>,
+    /// `unmapped_type` of the clause: the type that an unmapped field sorts as.
+    pub unmapped_type: Option<String>,
 }
 
 impl SortSpec {
@@ -241,6 +243,7 @@ impl SortSpec {
             mode: SortMode::default_for(order),
             nested: None,
             scaled_float_factor: None,
+            unmapped_type: None,
         }
     }
 

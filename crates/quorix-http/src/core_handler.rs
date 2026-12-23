@@ -265,6 +265,10 @@ fn write_get_doc(out: &mut Vec<u8>, snap: &DocSnapshot, source: Option<&Bytes>) 
     crate::json_out::write_i64(out, snap.seq_no);
     out.extend_from_slice(b",\"_primary_term\":");
     write_u64(out, snap.primary_term);
+    if let Some(routing) = &snap.routing {
+        out.extend_from_slice(b",\"_routing\":");
+        write_json_str(out, routing);
+    }
     out.extend_from_slice(b",\"found\":true");
     if let Some(source) = source {
         out.extend_from_slice(b",\"_source\":");
@@ -846,8 +850,17 @@ pub(crate) fn compute_highlights(
                 .and_then(quorix_index::field_term_vector)
                 .is_some_and(|tv| tv.contains("offsets"))
         };
+        let analyzers_of = |field: &str| {
+            let mapping = meta.as_ref().and_then(|m| lookup_field_mapping(m, field))?;
+            let index = mapping.analyzer.clone()?;
+            Some((
+                index,
+                quorix_index::field_search_analyzer(mapping).map(str::to_owned),
+            ))
+        };
         let mut ctx = quorix_query::HighlightContext::without_segment(&analyzers, sec);
         ctx.offset_term_vectors = Some(&offsets_mapped);
+        ctx.field_analyzer = Some(&analyzers_of);
         let Some(source_bytes) = hit.full_source.as_ref().or(hit.source.as_ref()) else {
             out.push(None);
             continue;
@@ -866,65 +879,75 @@ pub(crate) fn compute_highlights(
             "highlight.max_analyzed_offset",
             crate::index_settings::DEFAULT_MAX_ANALYZED_OFFSET,
         );
-        let mut cut: BTreeMap<String, &str> = BTreeMap::new();
+        let mut cut: BTreeMap<String, Vec<&str>> = BTreeMap::new();
         for (field, cfg) in &expanded.fields {
-            let Some(text) = source_field_value(&source, field).and_then(serde_json::Value::as_str)
-            else {
+            let values: Vec<&str> = match source_field_value(&source, field) {
+                Some(serde_json::Value::String(text)) => vec![text.as_str()],
+                Some(serde_json::Value::Array(items)) => {
+                    items.iter().filter_map(serde_json::Value::as_str).collect()
+                }
+                _ => continue,
+            };
+            if values.is_empty() {
                 continue;
-            };
-            let per_field = cfg.max_analyzer_offset.or(expanded.max_analyzer_offset);
-            // UTF-16 units never outnumber bytes, so short texts skip the count.
-            let length = if text.len() > limit {
-                text.encode_utf16().count()
-            } else {
-                0
-            };
-            let setting_hint = "This maximum can be set by changing the \
+            }
+            let mut texts = Vec::with_capacity(values.len());
+            for text in values {
+                let per_field = cfg.max_analyzer_offset.or(expanded.max_analyzer_offset);
+                // UTF-16 units never outnumber bytes, so short texts skip the count.
+                let length = if text.len() > limit {
+                    text.encode_utf16().count()
+                } else {
+                    0
+                };
+                let setting_hint = "This maximum can be set by changing the \
                  [index.highlight.max_analyzed_offset] index level setting.";
-            let kind = expanded.resolve_for_field(field).highlight_type;
-            let analyzes = matches!(
-                kind,
-                quorix_query::HighlightType::Plain | quorix_query::HighlightType::Unified
-            );
-            if let Some(max) = per_field.filter(|_| analyzes) {
-                if max > limit {
-                    return Err(QuorixError::IllegalArgument {
-                        reason: format!(
-                            "max_analyzer_offset has exceeded [{limit}] - maximum allowed to be \
+                let kind = expanded.resolve_for_field(field).highlight_type;
+                let analyzes = matches!(
+                    kind,
+                    quorix_query::HighlightType::Plain | quorix_query::HighlightType::Unified
+                );
+                if let Some(max) = per_field.filter(|_| analyzes) {
+                    if max > limit {
+                        return Err(QuorixError::IllegalArgument {
+                            reason: format!(
+                                "max_analyzer_offset has exceeded [{limit}] - maximum allowed to be \
                              analyzed for highlighting. {setting_hint} For large texts, indexing \
                              with offsets or term vectors is recommended!"
+                            ),
+                        });
+                    }
+                    texts.push(quorix_query::truncate_utf16_safe(text, max));
+                    continue;
+                }
+                let analyzed = match kind {
+                    quorix_query::HighlightType::Plain => Some(
+                        "For large texts, indexing with offsets or term vectors, and highlighting \
+                     with unified or fvh highlighter is recommended!",
+                    ),
+                    quorix_query::HighlightType::Unified if !offsets_mapped(field) => Some(
+                        "For large texts, indexing with offsets or term vectors is recommended!",
+                    ),
+                    _ => None,
+                };
+                if let Some(advice) = analyzed
+                    && length > limit
+                {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!(
+                            "The length of [{field}] field of [{}] doc of [{}] index has exceeded \
+                         [{limit}] - maximum allowed to be analyzed for highlighting. \
+                         {setting_hint} {advice}",
+                            hit.id, hit.index
                         ),
                     });
                 }
-                cut.insert(field.clone(), quorix_query::truncate_utf16_safe(text, max));
-                continue;
+                texts.push(text);
             }
-            let analyzed = match kind {
-                quorix_query::HighlightType::Plain => Some(
-                    "For large texts, indexing with offsets or term vectors, and highlighting \
-                     with unified or fvh highlighter is recommended!",
-                ),
-                quorix_query::HighlightType::Unified if !offsets_mapped(field) => {
-                    Some("For large texts, indexing with offsets or term vectors is recommended!")
-                }
-                _ => None,
-            };
-            if let Some(advice) = analyzed
-                && length > limit
-            {
-                return Err(QuorixError::IllegalArgument {
-                    reason: format!(
-                        "The length of [{field}] field of [{}] doc of [{}] index has exceeded \
-                         [{limit}] - maximum allowed to be analyzed for highlighting. \
-                         {setting_hint} {advice}",
-                        hit.id, hit.index
-                    ),
-                });
-            }
-            cut.insert(field.clone(), text);
+            cut.insert(field.clone(), texts);
         }
-        let field_values = |field: &str| -> Option<&str> { cut.get(field).copied() };
-        let result = quorix_query::highlight_document(field_values, query, &expanded, &ctx)?;
+        let field_values = |field: &str| -> Option<Vec<&str>> { cut.get(field).cloned() };
+        let result = quorix_query::highlight_document_values(field_values, query, &expanded, &ctx)?;
         if result.is_empty() {
             out.push(None);
         } else {
@@ -990,6 +1013,25 @@ fn range_bound_keyword(bound: &RangeBound) -> Option<&str> {
     }
 }
 
+/// Rank feature fields only answer `rank_feature` queries.
+fn reject_rank_feature_field(meta: &quorix_common::IndexMetadata, field: &str) -> QuorixResult<()> {
+    if let Some(mapping) = lookup_field_mapping(meta, field)
+        && matches!(
+            mapping.field_type,
+            FieldType::RankFeature | FieldType::RankFeatures
+        )
+    {
+        return Err(QuorixError::QueryShard {
+            reason: format!(
+                "Queries on [{}] fields are not supported",
+                mapping.field_type
+            ),
+            cause: None,
+        });
+    }
+    Ok(())
+}
+
 fn validate_query_against_meta(
     meta: &quorix_common::IndexMetadata,
     query: &Query,
@@ -1024,6 +1066,7 @@ fn validate_query_against_meta(
             }
         }
         Query::Range(q) => {
+            reject_rank_feature_field(meta, &q.field)?;
             if let Some(mapping) = lookup_field_mapping(meta, &q.field) {
                 for bound in [&q.lower, &q.upper] {
                     if let Some(raw) = range_bound_keyword(bound) {
@@ -1059,6 +1102,7 @@ fn validate_query_against_meta(
             }
         }
         Query::Term(q) => {
+            reject_rank_feature_field(meta, &q.field)?;
             if let Some(mapping) = lookup_field_mapping(meta, &q.field)
                 && matches!(mapping.field_type, FieldType::Date | FieldType::DateNanos)
                 && let TermValue::String(raw) = &q.value
@@ -1067,6 +1111,28 @@ fn validate_query_against_meta(
                 return Err(QuorixError::IllegalArgument {
                     reason: format!("failed to parse date field [{raw}]"),
                 });
+            }
+        }
+        Query::Match(q) => reject_rank_feature_field(meta, &q.field)?,
+        Query::RankFeature(q) => {
+            if let Some(mapping) = lookup_field_mapping(meta, &q.field) {
+                if mapping.field_type != FieldType::RankFeature {
+                    return Err(QuorixError::QueryShard {
+                        reason: format!(
+                            "[rank_feature] query only works on [rank_feature] fields and features of [rank_features] fields, not [{}]",
+                            mapping.field_type
+                        ),
+                        cause: None,
+                    });
+                }
+                if matches!(q.function, quorix_query::RankFeatureFunction::Log { .. })
+                    && !quorix_index::mapping::schema::field_positive_score_impact(mapping)
+                {
+                    return Err(QuorixError::QueryShard {
+                        reason: "failed to create query: Cannot use the [log] function with a field that has a negative score impact as it would trigger negative scores".to_owned(),
+                        cause: None,
+                    });
+                }
             }
         }
         Query::Bool(b) => {
@@ -1364,6 +1430,11 @@ fn validate_search_options(
             ([spec], Some(collapse))
                 if spec.field == quorix_search::SortField::Field(collapse.field.clone())
         );
+        if request.search_after.is_some() && request.sort.is_empty() {
+            return Err(QuorixError::IllegalArgument {
+                reason: "Sort must contain at least one field.".to_owned(),
+            });
+        }
         if request.search_after.is_some() && !sorted_by_field {
             return Err(search_exception(
                 "collapse field and sort field must be the same when use `collapse` in \
@@ -1748,6 +1819,7 @@ impl SearchRun<'_> {
                 .map_err(|err| run.fetch_failed(err))?;
         }
         engine.populate_ignored_metadata(scope, &mut result, sec);
+        crate::join_field::populate_routing(scope, &mut result, sec);
         if !parsed.fetch_fields.is_empty() {
             let skip = request.derived.keys().map(String::as_str).collect();
             crate::fetch_fields::populate(scope, &parsed.fetch_fields, &skip, &mut result, sec)
@@ -1861,6 +1933,12 @@ impl SearchRun<'_> {
             inner.index_name.clone_from(&request.index_name);
             inner.derived.clone_from(&request.derived);
             inner.max_result_window = request.max_result_window;
+            // Sorting by score alone is the default order, and `stored_fields` is not read here.
+            if matches!(inner.sort.as_slice(), [spec] if spec.field == quorix_search::SortField::Score && spec.order == quorix_search::SortOrder::Desc)
+            {
+                inner.sort.clear();
+            }
+            inner.stored_fields = None;
             let run = SearchRun {
                 parsed: &parsed,
                 ..*self
@@ -1896,17 +1974,11 @@ impl SearchRun<'_> {
                 let page = run.execute(&inner, None, false, keep_result)?;
                 let mut bytes = Vec::with_capacity(256);
                 write_hits(&mut bytes, &page.result, parsed.omit_total);
-                let hits = serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|err| {
-                    QuorixError::Internal {
-                        reason: format!("failed to render inner hits: {err}"),
-                        caused_by: None,
-                    }
-                })?;
                 let groups = extras
                     .get_or_insert_with(serde_json::Map::new)
                     .entry("inner_hits")
                     .or_insert_with(|| serde_json::json!({}));
-                groups[name] = serde_json::json!({ "hits": hits });
+                groups[name] = serde_json::json!({ "hits": crate::search_dsl::raw_json(bytes)? });
             }
         }
         Ok(())
@@ -2291,8 +2363,10 @@ pub(crate) fn run_search(
         && let Some(suggest) = &parsed.suggest
     {
         let started = Instant::now();
-        let suggest_json = engine.suggest_json(&scope, suggest, typed_keys, sec)?;
+        let (suggest_json, suggest_failures) =
+            engine.suggest_json(&scope, suggest, typed_keys, &request.source_filter, sec)?;
         let mut result = suggest_only_result(started.elapsed(), total_indices);
+        failures.extend(suggest_failures);
         result.failures = failures;
         result.suggest_json = Some(suggest_json);
         write_search_response(out, &result, parsed.omit_total, status, None);
@@ -2433,7 +2507,10 @@ pub(crate) fn run_search(
     result.failures = failures;
     result.shards_total = u32::try_from(total_indices).unwrap_or(u32::MAX);
     if let Some(suggest) = &parsed.suggest {
-        result.suggest_json = Some(engine.suggest_json(&scope, suggest, typed_keys, sec)?);
+        let (suggest_json, suggest_failures) =
+            engine.suggest_json(&scope, suggest, typed_keys, &request.source_filter, sec)?;
+        result.suggest_json = Some(suggest_json);
+        result.failures.extend(suggest_failures);
     }
     if let (Some(json), Some(tree)) = (result.aggregations_json.as_mut(), parsed.aggs.as_ref()) {
         *json = inject_top_hits_index_in_aggregations(json, tree, &request.index_name)?;
@@ -2442,6 +2519,10 @@ pub(crate) fn run_search(
         })?;
         if typed_keys {
             *json = apply_typed_keys_to_aggregations(json, tree)?;
+        }
+        // OpenSearch stops collecting hits when only aggregations are asked for.
+        if request.size == 0 {
+            result.terminated_early = true;
         }
     }
 

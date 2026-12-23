@@ -9,18 +9,18 @@ use std::sync::Arc;
 
 use quorix_analysis::AnalyzerRegistry;
 use quorix_common::{
-    DlsFilter, FieldId, FixedBitset, FlsPolicy, QuorixError, SecurityContext, SegmentUlid,
+    DlsFilter, FieldId, FixedBitset, FlsPolicy, PrimaryTerm, SecurityContext, SegmentUlid, SeqNo,
 };
 use quorix_index::{
     BlockJoinBlock, BlockJoinWriter, DlsBitsetProvider, DocValuesSectionWriter, FieldInfoEntry,
-    FieldInfosProto, LiveDocs, QsegReader, QsegSegmentReader, QsegWriter, SectionKind,
-    StoredCompressionCodec, StoredFieldsConfig, StoredFieldsWriter,
+    FieldInfosProto, IdEntry, IdPrimaryIndexWriter, LiveDocs, QsegReader, QsegSegmentReader,
+    QsegWriter, SectionKind, StoredCompressionCodec, StoredFieldsConfig, StoredFieldsWriter,
 };
 use quorix_query::JoinFieldValue;
 use quorix_query::{
-    Bm25Params, JoinRelationMap, NestedScoreMode, PreparedInnerHit, Query, QueryExecOptions,
-    execute_query_on_segment, extract_inner_hit_defs, parse_join_field_value, parse_query_dsl,
-    validate_join_document, validate_routing_co_location,
+    Bm25Params, InnerHitKind, JoinInnerHits, JoinRelationMap, NestedScoreMode, PreparedInnerHit,
+    Query, QueryExecOptions, execute_query_on_segment, extract_inner_hit_defs,
+    parse_join_field_value, parse_query_dsl, validate_join_document, validate_routing_co_location,
 };
 
 fn ulid_from_seed(seed: u64) -> SegmentUlid {
@@ -46,6 +46,7 @@ impl DlsBitsetProvider for StaticDlsProvider {
 
 #[derive(Clone)]
 struct TestDoc {
+    id: Option<&'static str>,
     tag: Option<&'static str>,
     flag: Option<&'static str>,
     a_name: Option<&'static str>,
@@ -58,6 +59,7 @@ struct TestDoc {
 impl TestDoc {
     fn new() -> Self {
         Self {
+            id: None,
             tag: None,
             flag: None,
             a_name: None,
@@ -66,6 +68,10 @@ impl TestDoc {
             price: None,
             source: "{}".to_owned(),
         }
+    }
+    fn with_id(mut self, v: &'static str) -> Self {
+        self.id = Some(v);
+        self
     }
     fn with_tag(mut self, v: &'static str) -> Self {
         self.tag = Some(v);
@@ -174,6 +180,17 @@ fn build_segment(
         bj.write_to_qseg(&mut qseg).expect("write block join");
     }
 
+    if docs.iter().any(|d| d.id.is_some()) {
+        let mut ids = IdPrimaryIndexWriter::new();
+        for (doc, id) in (0_u32..).zip(docs).filter_map(|(n, d)| Some((n, d.id?))) {
+            let seq_no = SeqNo::new(u64::from(doc)).expect("seq no");
+            let entry = IdEntry::new(doc, 1, seq_no, PrimaryTerm::INITIAL).expect("id entry");
+            ids.add(id, entry).expect("add id");
+        }
+        qseg.add_section(SectionKind::IdPrimaryIndex, ids.finish().expect("id index"))
+            .expect("add id index");
+    }
+
     let mut sf = StoredFieldsWriter::new(
         StoredFieldsConfig::default().with_compression(StoredCompressionCodec::None),
     )
@@ -214,6 +231,24 @@ fn execute(seg: &QsegSegmentReader, q: &Query) -> quorix_query::QueryExecutionRe
 fn inner_docs(seg: &QsegSegmentReader, q: &Query, hit: u32) -> Vec<(u32, f32)> {
     let defs = extract_inner_hit_defs(q).expect("definitions");
     let sec = SecurityContext::unrestricted();
+    let joined = JoinInnerHits::new(
+        &defs[0],
+        &[seg],
+        &sec,
+        &AnalyzerRegistry::with_builtins(),
+        Bm25Params::default(),
+    )
+    .expect("join inner hits");
+    if matches!(
+        defs[0].kind,
+        InnerHitKind::HasChild { .. } | InnerHitKind::HasParent { .. }
+    ) {
+        return joined
+            .candidates(0, hit)
+            .iter()
+            .map(|&(_, doc, score)| (doc, score))
+            .collect();
+    }
     let prepared = PreparedInnerHit::new(
         &defs[0],
         seg,
@@ -556,7 +591,7 @@ fn nested_query_multilevel_and_ignore_unmapped() {
     docs[2].source = r#"{"a":"beta"}"#.to_owned();
     docs[3].source = r#"{"title":"root"}"#.to_owned();
 
-    let seg = build_segment(1002, &docs, Some(&[(0, 3)]), &[&[1, 3]], &[], None);
+    let seg = build_segment(1002, &docs, Some(&[(0, 3)]), &[&[1, 2, 3]], &[], None);
 
     // Standalone nested "a.b" climbs from level-1 parent (doc 1) to root doc 3.
     let deep = parse_query_dsl(r#"{"nested":{"path":"a.b","query":{"term":{"a.b.x":"deep"}}}}"#)
@@ -590,16 +625,9 @@ fn nested_query_multilevel_and_ignore_unmapped() {
     let res = execute(&seg, &alpha);
     assert_eq!(doc_ids(&res), vec![3]);
 
-    // Unmapped path: error by default, empty with ignore_unmapped.
+    // The mapping check refuses unmapped paths; a segment without nested documents has no match.
     let plain_seg = build_segment(1003, &docs, None, &[], &[], None);
-    let err = execute_query_on_segment(
-        &deep,
-        &plain_seg,
-        &SecurityContext::unrestricted(),
-        &AnalyzerRegistry::with_builtins(),
-        QueryExecOptions::default(),
-    );
-    assert!(matches!(err, Err(QuorixError::IllegalArgument { .. })));
+    assert!(execute(&plain_seg, &deep).hits.is_empty());
 
     let ignore = parse_query_dsl(
         r#"{"nested":{"path":"a.b","ignore_unmapped":true,"query":{"term":{"a.b.x":"deep"}}}}"#,
@@ -616,31 +644,37 @@ fn join_docs() -> Vec<TestDoc> {
             .with_join("answer#q1")
             .with_tag("yes")
             .with_price(5)
-            .with_source(r#"{"child":0}"#),
+            .with_source(r#"{"child":0}"#)
+            .with_id("a1"),
         TestDoc::new()
             .with_join("answer#q1")
             .with_tag("yes")
             .with_price(15)
-            .with_source(r#"{"child":1}"#),
+            .with_source(r#"{"child":1}"#)
+            .with_id("a2"),
         TestDoc::new()
             .with_join("question")
             .with_price(100)
-            .with_source(r#"{"parent":"q1"}"#),
+            .with_source(r#"{"parent":"q1"}"#)
+            .with_id("q1"),
         // parent 4 = question q2; child 3 = answer#q2
         TestDoc::new()
             .with_join("answer#q2")
             .with_tag("yes")
             .with_price(20)
-            .with_source(r#"{"child":3}"#),
+            .with_source(r#"{"child":3}"#)
+            .with_id("a3"),
         TestDoc::new()
             .with_join("question")
             .with_price(200)
-            .with_source(r#"{"parent":"q2"}"#),
+            .with_source(r#"{"parent":"q2"}"#)
+            .with_id("q2"),
         // childless parent 5
         TestDoc::new()
             .with_join("question")
             .with_price(300)
-            .with_source(r#"{"parent":"q3"}"#),
+            .with_source(r#"{"parent":"q3"}"#)
+            .with_id("q3"),
     ]
 }
 
@@ -659,7 +693,7 @@ fn has_child_has_parent_and_parent_id_queries() {
     ids.sort_unstable();
     assert_eq!(ids, vec![2, 4]);
     for h in &res.hits {
-        assert_eq!(h.score, 0.0);
+        assert_eq!(h.score, 1.0);
     }
 
     // min_children / max_children filters
@@ -685,7 +719,7 @@ fn has_child_has_parent_and_parent_id_queries() {
         ("avg", BTreeMap::from([(2u32, 3.0), (4, 1.0)])),
         ("min", BTreeMap::from([(2u32, 1.0), (4, 1.0)])),
         ("max", BTreeMap::from([(2u32, 5.0), (4, 1.0)])),
-        ("none", BTreeMap::from([(2u32, 0.0), (4, 0.0)])),
+        ("none", BTreeMap::from([(2u32, 1.0), (4, 1.0)])),
     ] {
         let q = parse_query_dsl(&format!(
             r#"{{"has_child":{{"type":"answer","score_mode":"{mode}","query":{inner}}}}}"#

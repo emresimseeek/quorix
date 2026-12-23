@@ -88,7 +88,7 @@ async fn create_join_index(addr: std::net::SocketAddr) -> Value {
         },
         "mappings": {
             "properties": {
-                "relation": { "type": "join" },
+                "relation": { "type": "join", "relations": { "question": "answer" } },
                 "title": { "type": "keyword" },
                 "tag": { "type": "keyword" }
             }
@@ -124,7 +124,7 @@ async fn seed_join_docs(addr: std::net::SocketAddr) {
         "ha_join",
         "a1",
         "q1",
-        r#"{"relation":"answer#q1","tag":"yes"}"#,
+        r#"{"relation":{"name":"answer","parent":"q1"},"tag":"yes"}"#,
     )
     .await;
     put_doc(
@@ -132,7 +132,7 @@ async fn seed_join_docs(addr: std::net::SocketAddr) {
         "ha_join",
         "a2",
         "q2",
-        r#"{"relation":"answer#q2","tag":"no"}"#,
+        r#"{"relation":{"name":"answer","parent":"q2"},"tag":"no"}"#,
     )
     .await;
     let refresh = http_request(addr, "POST", "/ha_join/_refresh", "")
@@ -370,7 +370,7 @@ async fn three_node_ha_cluster_join_parity_failover_zero_data_loss() {
         "ha_join",
         "a3",
         "q3",
-        r#"{"relation":"answer#q3","tag":"yes"}"#,
+        r#"{"relation":{"name":"answer","parent":"q3"},"tag":"yes"}"#,
     )
     .await;
     let refresh = http_request(survivor_addr, "POST", "/ha_join/_refresh", "")

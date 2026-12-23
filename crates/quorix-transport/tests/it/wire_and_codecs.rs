@@ -27,6 +27,7 @@ fn sample_wal_batch() -> BulkWalBatch {
             BulkWalOp {
                 kind: BulkWalOpKind::Index,
                 doc_id: "doc-1".to_owned(),
+                routing: None,
                 source: br#"{"msg":"hello"}"#.to_vec(),
                 seq_no: 100,
                 primary_term: 7,
@@ -34,6 +35,7 @@ fn sample_wal_batch() -> BulkWalBatch {
             BulkWalOp {
                 kind: BulkWalOpKind::Delete,
                 doc_id: "doc-2".to_owned(),
+                routing: None,
                 source: Vec::new(),
                 seq_no: 101,
                 primary_term: 7,

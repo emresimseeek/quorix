@@ -5,10 +5,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use quorix_agg::{
-    AdjacencyMatrixSpec, AggKind, AggResult, AggSpec, AggTree, BucketKey, MetricResult,
-    SignificanceHeuristic, compute_significance_score, execute_aggs, execute_aggs_with_masks,
-    execute_aggs_with_masks_async, execute_aggs_with_star_tree_stats, format_aggregations_json,
-    parse_aggs,
+    AdjacencyMatrixSpec, AggKind, AggResult, AggSpec, AggTree, BucketKey,
+    MAX_ADJACENCY_MATRIX_FILTERS, MetricResult, SignificanceHeuristic, compute_significance_score,
+    execute_aggs, execute_aggs_with_masks, execute_aggs_with_masks_async,
+    execute_aggs_with_star_tree_stats, format_aggregations_json, parse_aggs,
 };
 use quorix_common::{
     BreakerLimits, CircuitBreakerRegistry, DlsFilter, FieldId, FixedBitset, FlsPolicy, QuorixError,
@@ -679,9 +679,9 @@ fn adjacency_matrix_intersections_separator_and_limit() {
     let seg = build_segment(5, &sample_docs(), None);
     let sec = SecurityContext::unrestricted();
 
-    // Reject > 100 filters.
+    // Reject more filters than the hard ceiling.
     let mut too_many = BTreeMap::new();
-    for i in 0..101 {
+    for i in 0..=MAX_ADJACENCY_MATRIX_FILTERS {
         too_many.insert(
             format!("f_{i}"),
             Query::Term(TermQuery {
@@ -698,7 +698,7 @@ fn adjacency_matrix_intersections_separator_and_limit() {
         AggSpec::new(AggKind::AdjacencyMatrix(AdjacencyMatrixSpec::new(too_many))),
     );
     let err = execute_aggs(&over_tree, &[Arc::clone(&seg)], &sec, None)
-        .expect_err(">100 filters must be rejected");
+        .expect_err("more filters than the ceiling must be rejected");
     assert!(matches!(err, QuorixError::IllegalArgument { .. }));
 
     // Valid adjacency_matrix with custom separator and sub-agg.

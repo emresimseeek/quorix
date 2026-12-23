@@ -585,6 +585,31 @@ pub fn error_response_with_options(
 }
 
 pub(crate) fn err_to_http_envelope(err: &QuorixError) -> OpenSearchErrorEnvelope {
+    let mut envelope = err_to_http_envelope_inner(err);
+    for rc in &mut envelope.error.root_cause {
+        retype_parser_cause(&mut rc.error_type, &mut rc.reason);
+    }
+    if let Some(shards) = envelope.error.failed_shards.as_mut() {
+        for shard in shards {
+            retype_parser_cause(&mut shard.reason.error_type, &mut shard.reason.reason);
+        }
+    }
+    envelope
+}
+
+/// Gives a failure that a request parser raised inside a shard the exception type of that parser.
+fn retype_parser_cause(error_type: &mut String, reason: &mut String) {
+    if let Some(stripped) = reason.strip_prefix(crate::sax::parser::XCONTENT_PARSE_PREFIX) {
+        "x_content_parse_exception".clone_into(error_type);
+        *reason = stripped.to_owned();
+    } else if reason == "geo context must be an object or string"
+        || reason.starts_with("unsupported symbol [")
+    {
+        "parse_exception".clone_into(error_type);
+    }
+}
+
+fn err_to_http_envelope_inner(err: &QuorixError) -> OpenSearchErrorEnvelope {
     if let QuorixError::CircuitBreaking { reason, .. } = err
         && let Some(detail) = reason.strip_prefix(crate::engine::TOO_MANY_BUCKETS_MARKER)
     {
@@ -670,6 +695,10 @@ pub(crate) fn err_to_http_envelope(err: &QuorixError) -> OpenSearchErrorEnvelope
             return envelope;
         }
         if reason.starts_with("failed to parse [percentage] significance heuristic.") {
+            retype_envelope(&mut envelope, "parse_exception");
+            return envelope;
+        }
+        if reason == "the required field option [field] is missing" {
             retype_envelope(&mut envelope, "parse_exception");
             return envelope;
         }
@@ -1178,6 +1207,7 @@ impl QuorixHttpServer {
     /// when security is enforced.
     #[must_use]
     pub fn with_security_store(mut self, store: Arc<quorix_security::SecurityConfigStore>) -> Self {
+        store.set_cluster_name(&self.config.handshake.cluster_name);
         self.security.set_store(store);
         self
     }
@@ -1431,6 +1461,7 @@ struct ResponseMeta<'a> {
     pretty: bool,
     error_trace: bool,
     filter: Option<&'a FilterPath>,
+    total_as_int: bool,
 }
 
 fn attach_common_headers(
@@ -1492,6 +1523,14 @@ fn finalize_response(
             && let Some(traced) = inject_error_trace(&bytes, meta.method, meta.path)
         {
             bytes = Bytes::from(traced);
+            parts.headers.remove(CONTENT_LENGTH);
+        }
+
+        if meta.total_as_int
+            && status.is_success()
+            && let Some(rewritten) = crate::total_hits::rewrite_total_hits(&bytes)
+        {
+            bytes = Bytes::from(rewritten);
             parts.headers.remove(CONTENT_LENGTH);
         }
 
@@ -1621,6 +1660,7 @@ async fn handle_request<H: HttpHandler + ?Sized>(
                 pretty: false,
                 error_trace: false,
                 filter: None,
+                total_as_int: false,
             };
             return maybe_close_http1(finalize_response(error_response(&err), &meta), version);
         }
@@ -1644,6 +1684,7 @@ async fn handle_request<H: HttpHandler + ?Sized>(
                     pretty: params.pretty,
                     error_trace: params.error_trace,
                     filter: None,
+                    total_as_int: false,
                 };
                 return maybe_close_http1(finalize_response(error_response(&err), &meta), version);
             }
@@ -1698,6 +1739,7 @@ async fn handle_request<H: HttpHandler + ?Sized>(
                     pretty: params.pretty,
                     error_trace: params.error_trace,
                     filter: compiled_filter.as_ref(),
+                    total_as_int: false,
                 };
                 return maybe_close_http1(finalize_response(error_response(&err), &meta), version);
             }
@@ -1718,6 +1760,11 @@ async fn handle_request<H: HttpHandler + ?Sized>(
         pretty: params.pretty,
         error_trace: params.error_trace,
         filter: compiled_filter.as_ref(),
+        total_as_int: params
+            .extra
+            .get("rest_total_hits_as_int")
+            .is_some_and(|v| v == "true")
+            && crate::total_hits::path_renders_hits(&path),
     };
 
     let Some(http_method) = HttpMethod::from_bytes(parts.method.as_str().as_bytes()) else {

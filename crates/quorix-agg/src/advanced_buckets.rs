@@ -1862,7 +1862,7 @@ where
     if spec.filters.len() > MAX_ADJACENCY_MATRIX_FILTERS {
         return Err(QuorixError::IllegalArgument {
             reason: format!(
-                "adjacency_matrix [filters] supports at most {MAX_ADJACENCY_MATRIX_FILTERS} filters, got {}",
+                "Number of filters is too large, must be less than or equal to: [{MAX_ADJACENCY_MATRIX_FILTERS}] but was [{}]",
                 spec.filters.len()
             ),
         });

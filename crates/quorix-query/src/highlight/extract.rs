@@ -104,6 +104,129 @@ impl ExtractedQueryTerms {
             && self.phrases.is_empty()
     }
 
+    /// Adds an analyzed phrase: one token is a plain term, more are matched in position.
+    fn push_phrase(&mut self, toks: Vec<(String, u32, u32, u32)>, slop: u32) {
+        if toks.len() == 1 {
+            self.intern_exact(toks[0].0.clone());
+        } else if !toks.is_empty() {
+            let first_pos = i64::from(toks[0].1);
+            let mut tokens = Vec::with_capacity(toks.len());
+            let mut term_ids = Vec::with_capacity(toks.len());
+            let mut rel_pos = Vec::with_capacity(toks.len());
+            for (t, pos, _, _) in toks {
+                let id = self.intern_phrase_term(t.clone());
+                tokens.push(t);
+                term_ids.push(id);
+                rel_pos.push(i64::from(pos) - first_pos);
+            }
+            self.phrases.push(PhraseSpec {
+                tokens,
+                slop,
+                rel_pos,
+                term_ids,
+            });
+        }
+    }
+
+    /// Adds the positive clauses of a `query_string` or `simple_query_string` text: quoted
+    /// phrases, wildcard words and plain words; operators and negated clauses add nothing.
+    fn push_query_string(
+        &mut self,
+        text: &str,
+        registry: &AnalyzerRegistry,
+        analyzer: &str,
+        field_ok: &dyn Fn(&str) -> bool,
+        fielded: bool,
+    ) {
+        let chars: Vec<char> = text.chars().collect();
+        let mut i = 0;
+        let mut negate_next = false;
+        while i < chars.len() {
+            let c = chars[i];
+            if c.is_whitespace() || matches!(c, '(' | ')') {
+                i += 1;
+                continue;
+            }
+            let mut negated = std::mem::take(&mut negate_next);
+            let mut j = i;
+            while j < chars.len() && matches!(chars[j], '+' | '-' | '!') {
+                negated |= chars[j] != '+';
+                j += 1;
+            }
+            let mut field_target = true;
+            if fielded {
+                // `name:` before a clause names the field it searches.
+                let mut k = j;
+                while k < chars.len()
+                    && !chars[k].is_whitespace()
+                    && !matches!(chars[k], ':' | '"' | '(')
+                {
+                    k += 1;
+                }
+                if k < chars.len() && chars[k] == ':' && k > j {
+                    let name: String = chars[j..k].iter().collect();
+                    field_target = field_ok(&name);
+                    j = k + 1;
+                }
+            }
+            if j < chars.len() && chars[j] == '"' {
+                let start = j + 1;
+                let mut end = start;
+                while end < chars.len() && chars[end] != '"' {
+                    end += 1;
+                }
+                let phrase: String = chars[start..end.min(chars.len())].iter().collect();
+                i = (end + 1).min(chars.len());
+                let mut slop = 0_u32;
+                if i < chars.len() && chars[i] == '~' {
+                    let mut k = i + 1;
+                    while k < chars.len() && chars[k].is_ascii_digit() {
+                        k += 1;
+                    }
+                    slop = chars[i + 1..k]
+                        .iter()
+                        .collect::<String>()
+                        .parse()
+                        .unwrap_or(0);
+                    i = k;
+                }
+                if !negated && field_target {
+                    self.push_phrase(analyze_to_tokens(registry, analyzer, &phrase), slop);
+                }
+                continue;
+            }
+            let start = j;
+            while j < chars.len()
+                && !chars[j].is_whitespace()
+                && !matches!(chars[j], '(' | ')' | '"')
+            {
+                j += 1;
+            }
+            i = j.max(i + 1);
+            let word: String = chars[start..j].iter().collect();
+            let word = word.split(['^', '~']).next().unwrap_or_default();
+            if word.is_empty() {
+                continue;
+            }
+            match word {
+                "NOT" | "!" => negate_next = true,
+                "AND" | "OR" | "&&" | "||" | "|" => {}
+                _ if negated || !field_target => {}
+                _ if word.contains(['*', '?']) => {
+                    if let Ok(dfa) = compile_wildcard(&word.to_lowercase(), false, 10_000) {
+                        let id = self.alloc_id();
+                        self.wildcards.push((dfa, id));
+                    }
+                }
+                _ => {
+                    for (tok, _, _, _) in analyze_to_tokens(registry, analyzer, word) {
+                        self.intern_exact(tok);
+                    }
+                }
+            }
+        }
+    }
+
     fn intern_exact(&mut self, term: String) -> usize {
         self.free_terms.insert(term.clone());
         self.intern_phrase_term(term)
@@ -335,27 +458,7 @@ fn extract_query_recursive(
             if field_matches(&q.field, field, require_field_match) {
                 let analyzer = q.analyzer.as_deref().unwrap_or(default_analyzer);
                 let toks = analyze_to_tokens(registry, analyzer, &q.query);
-                if toks.len() == 1 {
-                    // One token is a plain term query.
-                    out.intern_exact(toks[0].0.clone());
-                } else if !toks.is_empty() {
-                    let first_pos = i64::from(toks[0].1);
-                    let mut tokens = Vec::with_capacity(toks.len());
-                    let mut term_ids = Vec::with_capacity(toks.len());
-                    let mut rel_pos = Vec::with_capacity(toks.len());
-                    for (t, pos, _, _) in toks {
-                        let id = out.intern_phrase_term(t.clone());
-                        tokens.push(t);
-                        term_ids.push(id);
-                        rel_pos.push(i64::from(pos) - first_pos);
-                    }
-                    out.phrases.push(PhraseSpec {
-                        tokens,
-                        slop: q.slop,
-                        rel_pos,
-                        term_ids,
-                    });
-                }
+                out.push_phrase(toks, q.slop);
             }
         }
         Query::MatchPhrasePrefix(q) => {
@@ -429,9 +532,8 @@ fn extract_query_recursive(
                     .any(|f| field_matches(f, field, require_field_match));
             if matches_any {
                 let analyzer = q.analyzer.as_deref().unwrap_or(default_analyzer);
-                for (tok, _, _, _) in analyze_to_tokens(registry, analyzer, &q.query) {
-                    out.intern_exact(tok);
-                }
+                let is_target = |name: &str| field_matches(name, field, require_field_match);
+                out.push_query_string(&q.query, registry, analyzer, &is_target, true);
             }
         }
         Query::SimpleQueryString(q) => {
@@ -441,9 +543,7 @@ fn extract_query_recursive(
                     .any(|f| field_matches(f, field, require_field_match));
             if matches_any {
                 let analyzer = q.analyzer.as_deref().unwrap_or(default_analyzer);
-                for (tok, _, _, _) in analyze_to_tokens(registry, analyzer, &q.query) {
-                    out.intern_exact(tok);
-                }
+                out.push_query_string(&q.query, registry, analyzer, &|_| true, false);
             }
         }
         Query::Bool(b) => {

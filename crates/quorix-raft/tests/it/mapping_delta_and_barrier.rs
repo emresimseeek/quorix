@@ -2,122 +2,18 @@
 //! `mapping_version` replica barrier.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use openraft::Config;
-use openraft::type_config::async_runtime::WatchReceiver;
 use quorix_common::{
-    ClusterStateDelta, FieldType, IndexMapping, IndexSettings, IndexUuid, MetadataStore,
-    QuorixError,
+    ClusterStateDelta, FieldType, IndexMapping, IndexSettings, MetadataStore, QuorixError,
 };
 use quorix_raft::{
     CanonicalPutMappingDelta, DocMappingGroup, FieldMappingEntry, GroupApplyOutcome,
-    LocalClusterRouter, OpenRaftMetadataStore, Plane2ReplicaWalApplier, Plane2WalFrame,
-    QuorixRaftNode, RaftCommand,
+    Plane2ReplicaWalApplier, Plane2WalFrame, RaftCommand,
 };
-use quorix_storage::SimStorageIo;
 
-fn test_raft_config(cluster_name: &str) -> Arc<Config> {
-    Arc::new(
-        Config {
-            cluster_name: cluster_name.to_owned(),
-            heartbeat_interval: 50,
-            // No test here waits for an election, so a busy machine must not start one: the node that
-            // initializes the cluster is elected at once and stays the leader.
-            election_timeout_min: 30_000,
-            election_timeout_max: 60_000,
-            ..Default::default()
-        }
-        .validate()
-        .expect("valid raft config"),
-    )
-}
-
-fn uuid_from_u64(v: u64) -> IndexUuid {
-    let mut bytes = [0u8; 16];
-    bytes[..8].copy_from_slice(&v.to_le_bytes());
-    IndexUuid::from_bytes(bytes)
-}
-
-type ClusterNode = (
-    Arc<OpenRaftMetadataStore<SimStorageIo>>,
-    Arc<SimStorageIo>,
-    PathBuf,
-);
-
-async fn boot_three_node_cluster(
-    cluster_uuid: IndexUuid,
-    cluster_name: &str,
-) -> (LocalClusterRouter<SimStorageIo>, Vec<ClusterNode>, usize) {
-    let router = LocalClusterRouter::new();
-    let config = test_raft_config(cluster_name);
-    let mut nodes = Vec::new();
-    let mut membership = BTreeMap::new();
-
-    for id in 1u64..=3 {
-        let storage = Arc::new(SimStorageIo::new());
-        let dir = PathBuf::from(format!("/raft-mapping-node-{id}"));
-        storage.create_dir_all(&dir).expect("create_dir_all");
-
-        let store = Arc::new(
-            OpenRaftMetadataStore::open(
-                Arc::clone(&storage),
-                dir.clone(),
-                id,
-                cluster_uuid,
-                cluster_name,
-                Arc::clone(&config),
-                router.factory(),
-            )
-            .await
-            .expect("open OpenRaftMetadataStore"),
-        );
-        router
-            .register(id, store.raft().clone(), store.leader_contact_handle())
-            .await;
-        membership.insert(
-            id,
-            QuorixRaftNode::new(
-                id,
-                format!("127.0.0.1:{}", 19300 + id),
-                format!("127.0.0.1:{}", 19400 + id),
-            ),
-        );
-        nodes.push((store, storage, dir));
-    }
-
-    nodes[0]
-        .0
-        .raft()
-        .initialize(membership)
-        .await
-        .expect("initialize 3-node cluster");
-
-    let leader_idx = wait_for_leader(&nodes, Duration::from_secs(30)).await;
-    (router, nodes, leader_idx)
-}
-
-async fn wait_for_leader(nodes: &[ClusterNode], timeout: Duration) -> usize {
-    let deadline = Instant::now() + timeout;
-    loop {
-        for (idx, (store, _, _)) in nodes.iter().enumerate() {
-            let m = store.raft().metrics().borrow_watched().clone();
-            if m.state == openraft::ServerState::Leader
-                && m.current_leader == Some(store.node_id())
-                && m.last_applied.is_some()
-            {
-                return idx;
-            }
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for leader election"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
+use crate::support::{ClusterNode, HANG_LIMIT, boot_three_node_cluster, uuid_from_u64};
 
 async fn wait_for_index_mapping_version(
     nodes: &[ClusterNode],
@@ -238,7 +134,7 @@ async fn bulk_atomic_partial_apply_leaks_zero_phantom_fields_across_three_nodes(
     // Initial version (1) + seed (1) + 10 committed groups = 12.
     assert_eq!(batch_result.new_mapping_version, 12);
 
-    wait_for_index_mapping_version(&nodes, index_name, 12, Duration::from_secs(30)).await;
+    wait_for_index_mapping_version(&nodes, index_name, 12, HANG_LIMIT).await;
 
     let mut expected_fields: Vec<String> = (0..5)
         .map(|i| format!("valid_field_{i}"))
@@ -357,7 +253,7 @@ async fn total_fields_limit_rejects_overflowing_group_atomically() {
     ));
     assert_eq!(result.new_mapping_version, 3);
 
-    wait_for_index_mapping_version(&nodes, index_name, 3, Duration::from_secs(30)).await;
+    wait_for_index_mapping_version(&nodes, index_name, 3, HANG_LIMIT).await;
 
     for (store, _, _) in &nodes {
         let state = store.current_state();
@@ -458,7 +354,7 @@ fn canonical_put_mapping_delta_is_byte_identical_across_input_orderings() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn plane2_wal_frame_waits_on_mapping_version_barrier_and_times_out_when_missing() {
     let (_router, nodes, leader_idx) =
         boot_three_node_cluster(uuid_from_u64(3103), "barrier-cluster").await;
@@ -480,7 +376,7 @@ async fn plane2_wal_frame_waits_on_mapping_version_barrier_and_times_out_when_mi
 
     // Ensure follower has seen initial index (mapping_version = 1).
     follower
-        .wait_for_mapping_version(index_name, 1, Duration::from_secs(30))
+        .wait_for_mapping_version(index_name, 1, HANG_LIMIT)
         .await
         .expect("follower sees v1");
 
@@ -496,10 +392,11 @@ async fn plane2_wal_frame_waits_on_mapping_version_barrier_and_times_out_when_mi
     };
 
     let applier = Plane2ReplicaWalApplier::new(Arc::clone(&follower));
-    let mut apply_task =
-        tokio::spawn(async move { applier.apply_frame(&frame, Duration::from_secs(30)).await });
+    let apply_task = tokio::spawn(async move { applier.apply_frame(&frame, HANG_LIMIT).await });
 
     // Confirm the replica pauses cleanly instead of failing immediately with schema errors.
+    // The runtime has one thread: the task has run up to its wait when this returns.
+    tokio::task::yield_now().await;
     assert!(
         !apply_task.is_finished(),
         "Plane 2 WAL frame must wait until Raft replicates mapping_version = 2"
@@ -525,9 +422,8 @@ async fn plane2_wal_frame_waits_on_mapping_version_barrier_and_times_out_when_mi
     assert_eq!(res.new_mapping_version, 2);
 
     // Replica must unblock and validate the frame with zero schema errors.
-    let receipt = tokio::time::timeout(Duration::from_secs(30), &mut apply_task)
+    let receipt = apply_task
         .await
-        .expect("task completes promptly")
         .expect("task join ok")
         .expect("Plane 2 WAL frame applies cleanly");
     assert_eq!(receipt.applied_mapping_version, 2);

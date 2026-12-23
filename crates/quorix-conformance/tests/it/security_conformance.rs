@@ -897,33 +897,18 @@ async fn story_19_authtoken_and_obo_token(client: &ConformanceHttpClient) {
         Some(&json!({})),
     )
     .await;
-    assert!(
-        token["token"]
-            .as_str()
-            .is_some_and(|value| !value.is_empty())
-    );
-    assert_eq!(token["user"], "admin");
-    assert_eq!(token["duration_seconds"], 3600);
+    assert_eq!(token["status"], "OK");
+    assert!(token.get("token").is_none());
 
-    let obo = send_json_ok(
-        client,
-        "POST",
-        "/_plugins/_security/api/generateonbehalfoftoken",
-        Some(&json!({"user": "alice"})),
-    )
-    .await;
-    assert_eq!(obo["user"], "alice");
-    assert!(obo["token"].as_str().is_some_and(|v| !v.is_empty()));
-
-    let user_token = send_json_ok(
+    let (status, body, _) = send_json(
         client,
         "POST",
         "/_plugins/_security/api/internalusers/alice/authtoken",
         Some(&json!({})),
     )
     .await;
-    assert_eq!(user_token["user"], "alice");
-    assert!(user_token["token"].as_str().is_some_and(|v| !v.is_empty()));
+    assert!(status == 400 || status == 404, "{body}");
+    assert!(body.get("token").is_none());
 }
 
 async fn story_20_migrate_and_upgrade_perform(client: &ConformanceHttpClient) {

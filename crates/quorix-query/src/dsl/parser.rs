@@ -920,15 +920,10 @@ impl<'de> QueryParser<'de> {
                     Ok(())
                 }
                 "format" => {
-                    let f = p.read_string()?;
-                    if let Some(letter) = quorix_index::unknown_date_pattern_letter(&f) {
-                        return Err(QuorixError::IllegalArgument {
-                            reason: format!(
-                                "Invalid format: [{f}]: Unknown pattern letter: {letter}"
-                            ),
-                        });
-                    }
-                    format = Some(f);
+                    let text = p.read_string()?;
+                    quorix_index::mapping::date_format_check::validate_date_format(&text)
+                        .map_err(|reason| QuorixError::IllegalArgument { reason })?;
+                    format = Some(text);
                     Ok(())
                 }
                 "time_zone" => {
@@ -1159,6 +1154,11 @@ impl<'de> QueryParser<'de> {
                 let raw = self.read_number_raw(b)?;
                 raw.parse::<u32>()
                     .map_err(|_| self.error_at_prev(format!("invalid {what} integer [{raw}]")))?
+            }
+            Some(b'-') if what.ends_with("_children") => {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!("[has_child] requires non-negative '{what}' field"),
+                });
             }
             Some(_) => {
                 return Err(self.error_at_prev(format!("expected non-negative integer {what}")));
@@ -1570,6 +1570,7 @@ impl<'de> QueryParser<'de> {
         let mut query: Option<Query> = None;
         let mut score_mode = NestedScoreMode::None;
         let mut min_children = 0_u32;
+        let mut min_given = false;
         let mut max_children: Option<u32> = None;
         let mut ignore_unmapped = false;
         let mut inner_hits: Option<InnerHitsSpec> = None;
@@ -1589,16 +1590,11 @@ impl<'de> QueryParser<'de> {
             }
             "min_children" => {
                 min_children = this.parse_u32_value("min_children")?;
+                min_given = true;
                 Ok(())
             }
             "max_children" => {
-                let v = this.parse_u32_value("max_children")?;
-                if v < min_children {
-                    return Err(this.error_at_prev(
-                        "[max_children] must be greater than or equal to [min_children]",
-                    ));
-                }
-                max_children = Some(v);
+                max_children = Some(this.parse_u32_value("max_children")?);
                 Ok(())
             }
             "ignore_unmapped" => {
@@ -1625,11 +1621,13 @@ impl<'de> QueryParser<'de> {
             type_name.ok_or_else(|| self.error_at_prev("[has_child] query requires [type]"))?;
         let query =
             query.ok_or_else(|| self.error_at_prev("[has_child] query requires [query]"))?;
+        // The default minimum is one child.
         if let Some(max) = max_children
-            && max < min_children
+            && max < if min_given { min_children } else { 1 }
         {
-            return Err(self
-                .error_at_prev("[max_children] must be greater than or equal to [min_children]"));
+            return Err(QuorixError::IllegalArgument {
+                reason: "[has_child] 'max_children' is less than 'min_children'".to_owned(),
+            });
         }
         if let Some(spec) = &mut inner_hits {
             spec.ignore_unmapped = ignore_unmapped;
@@ -1643,6 +1641,7 @@ impl<'de> QueryParser<'de> {
             ignore_unmapped,
             inner_hits,
             boost,
+            resolved: None,
         }))
     }
 
@@ -1700,6 +1699,7 @@ impl<'de> QueryParser<'de> {
             ignore_unmapped,
             inner_hits,
             boost,
+            resolved: None,
         }))
     }
 
@@ -2211,12 +2211,14 @@ impl<'de> QueryParser<'de> {
                         id = Some(p.parse_string_or_scalar_as_string()?);
                         Ok(())
                     }
-                    "_routing" => {
+                    // A shard answers for every document of its index, so the routing of the
+                    // item has no effect here.
+                    "routing" | "version" | "version_type" => {
                         p.skip_json_value(1)?;
                         Ok(())
                     }
                     other => Err(p.error(format!(
-                        "[more_like_this] document reference does not support field [{other}]"
+                        "failed to parse More Like This item. unknown field [{other}]"
                     ))),
                 })?;
                 let id = id.ok_or_else(|| {
@@ -2577,6 +2579,23 @@ impl<'de> QueryParser<'de> {
                 "[{name}] function does not support parameter [{other}]"
             ))),
         })?;
+        let allowed: &[&str] = match name {
+            "saturation" => &["pivot"],
+            "log" => &["scaling_factor"],
+            "sigmoid" => &["pivot", "exponent"],
+            _ => &[],
+        };
+        for (key, given) in [
+            ("pivot", pivot.is_some()),
+            ("scaling_factor", scaling_factor.is_some()),
+            ("exponent", exponent.is_some()),
+        ] {
+            if given && !allowed.contains(&key) {
+                return Err(self.error_at_prev(format!(
+                    "[{name}] function does not support parameter [{key}]"
+                )));
+            }
+        }
         match name {
             "saturation" => Ok(match pivot {
                 Some(pivot) => RankFeatureFunction::Saturation { pivot },

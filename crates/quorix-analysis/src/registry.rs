@@ -1269,8 +1269,17 @@ impl AnalyzerRegistry {
                 });
             }
         };
-        let settings: IndexAnalysisSettings = serde_json::from_value(analysis_obj.clone())
-            .map_err(|err| QuorixError::IllegalArgument {
+        let mut analysis_obj = analysis_obj.clone();
+        // An analyzer without a `type` is a custom one.
+        if let Some(Value::Object(analyzers)) = analysis_obj.get_mut("analyzer") {
+            for def in analyzers.values_mut() {
+                if let Value::Object(def) = def {
+                    def.entry("type").or_insert_with(|| Value::from("custom"));
+                }
+            }
+        }
+        let settings: IndexAnalysisSettings =
+            serde_json::from_value(analysis_obj).map_err(|err| QuorixError::IllegalArgument {
                 reason: format!("invalid analysis settings: {err}"),
             })?;
         self.apply_index_settings(&settings)

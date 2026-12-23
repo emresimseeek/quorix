@@ -666,6 +666,17 @@ fn prepare(
             let Some(meta) = dict.seek_exact(t.value.as_bytes())? else {
                 return Ok(Node::Empty);
             };
+            if segment
+                .field_info(fid, sec)
+                .is_some_and(|fi| fi.indexed && fi.field_type == "text" && !fi.has_positions)
+            {
+                return Err(QuorixError::IllegalState {
+                    reason: format!(
+                        "field \"{}\" was indexed without position data; cannot run SpanTermQuery (term={})",
+                        t.field, t.value
+                    ),
+                });
+            }
             leaves.push(Leaf {
                 field: t.field.clone(),
                 terms: vec![(t.value.as_bytes().to_vec(), meta)],
@@ -1041,8 +1052,16 @@ pub(crate) fn eval_span_window(
     let boost = q.boost();
     let (sum_idf, norm_lut, norms) = if needs_score {
         let (sum_idf, fs) = sum_idf_and_field_stats(&leaves, segment, sec, term_stat_cache);
-        let lut =
-            Bm25NormLut::from_params(bm25, compute_avgdl(fs.sum_total_term_freq, fs.doc_count));
+        let lut = Bm25NormLut::from_params(
+            fs.similarity.params(bm25),
+            compute_avgdl(fs.sum_total_term_freq, fs.doc_count),
+        );
+        // `BooleanSimilarity`: a matching span scores its boost.
+        let sum_idf = if fs.similarity.is_boolean() {
+            1.0
+        } else {
+            sum_idf
+        };
         let norms = leaves
             .first()
             .and_then(|l| segment.field_id_by_name(&l.field, sec))

@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use openraft::type_config::async_runtime::WatchReceiver;
 use quorix_common::{
@@ -13,11 +13,11 @@ use quorix_common::{
 };
 use quorix_raft::{
     BootstrapAction, ClusterBootstrapConfig, DeltaForwarder, LocalClusterRouter,
-    OpenRaftMetadataStore, QuorixRaftNode, RaftTimingConfig, bootstrap_cluster_node,
+    OpenRaftMetadataStore, QuorixRaftNode, bootstrap_cluster_node,
 };
 use quorix_storage::{NativeStorageIo, ReactorConfig, SimStorageIo};
 
-const WAIT: Duration = Duration::from_secs(30);
+use crate::support::{HANG_LIMIT, Router, elect, open_fresh_node, test_raft_config};
 
 fn cluster_node(name: &str) -> ClusterNode {
     let id = NodeId::new(name).expect("node id");
@@ -43,53 +43,19 @@ fn raft_node(node: &ClusterNode) -> QuorixRaftNode {
     )
 }
 
-fn test_timing() -> RaftTimingConfig {
-    RaftTimingConfig {
-        heartbeat_ms: 50,
-        // Elections are started by the tests, never by a busy machine.
-        election_timeout_min_ms: 30_000,
-        election_timeout_max_ms: 60_000,
-    }
-}
-
 type Store = Arc<OpenRaftMetadataStore<SimStorageIo>>;
 
-async fn open_sim(
-    router: &LocalClusterRouter<SimStorageIo>,
-    node: &ClusterNode,
-    cluster_uuid: IndexUuid,
-) -> Store {
-    let storage = Arc::new(SimStorageIo::new());
-    let dir = PathBuf::from(format!("/raft-{}", node.raft_id));
-    storage.create_dir_all(&dir).expect("create_dir_all");
-    let config = test_timing().to_config("join-test").expect("config");
-    let store = Arc::new(
-        OpenRaftMetadataStore::open(
-            storage,
-            dir,
-            node.raft_id,
-            cluster_uuid,
-            "join-test",
-            config,
-            router.factory(),
-        )
+async fn open_sim(router: &Router, node: &ClusterNode, cluster_uuid: IndexUuid) -> Store {
+    let config = test_raft_config("join-test");
+    open_fresh_node(router, node.raft_id, cluster_uuid, "join-test", config)
         .await
-        .expect("open"),
-    );
-    router
-        .register(
-            node.raft_id,
-            store.raft().clone(),
-            store.leader_contact_handle(),
-        )
-        .await;
-    store
+        .0
 }
 
 async fn wait_for_leader(store: &Store, leader: u64) {
     store
         .raft()
-        .wait(Some(WAIT))
+        .wait(Some(HANG_LIMIT))
         .current_leader(leader, "leader known")
         .await
         .expect("leader known");
@@ -121,7 +87,7 @@ impl DeltaForwarder for DirectForwarder {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn join_promote_remove_and_forward_through_hashed_raft_ids() {
     let cluster_uuid = IndexUuid::from_bytes([3; 16]);
-    let router = LocalClusterRouter::new();
+    let router = Router::new();
     let nodes: Vec<ClusterNode> = ["alpha", "beta", "gamma", "delta"]
         .iter()
         .map(|name| cluster_node(name))
@@ -139,19 +105,8 @@ async fn join_promote_remove_and_forward_through_hashed_raft_ids() {
     let first = &stores[&nodes[0].raft_id];
     first.raft().initialize(initial).await.expect("initialize");
 
-    // Whoever won, find the leader and a follower.
-    let leader_id = loop {
-        let metrics = first.raft().metrics().borrow_watched().clone();
-        if let Some(id) = metrics.current_leader {
-            break id;
-        }
-        first
-            .raft()
-            .wait(Some(WAIT))
-            .metrics(|m| m.current_leader.is_some(), "a leader")
-            .await
-            .expect("leader elected");
-    };
+    elect(first).await;
+    let leader_id = first.node_id();
     let leader = Arc::clone(&stores[&leader_id]);
     let follower_id = nodes[..3]
         .iter()
@@ -163,7 +118,7 @@ async fn join_promote_remove_and_forward_through_hashed_raft_ids() {
 
     // A follower names the leader instead of failing with text.
     let refused = follower
-        .handle_join_request(raft_node(&nodes[3]), true, Duration::from_secs(30))
+        .handle_join_request(raft_node(&nodes[3]), true, HANG_LIMIT)
         .await
         .expect_err("a follower cannot admit a node");
     assert!(
@@ -174,7 +129,7 @@ async fn join_promote_remove_and_forward_through_hashed_raft_ids() {
     // Join as a voter through the leader; repeating is safe.
     for _ in 0..2 {
         leader
-            .handle_join_request(raft_node(&nodes[3]), true, Duration::from_secs(30))
+            .handle_join_request(raft_node(&nodes[3]), true, HANG_LIMIT)
             .await
             .expect("join");
     }
@@ -198,14 +153,14 @@ async fn join_promote_remove_and_forward_through_hashed_raft_ids() {
                 node: nodes[0].clone(),
             },
             &forwarder,
-            WAIT,
+            HANG_LIMIT,
         )
         .await
         .expect("forwarded write");
     let version = outcome.state_version;
     for store in stores.values() {
         store
-            .wait_for_state_version(version, WAIT)
+            .wait_for_state_version(version, HANG_LIMIT)
             .await
             .expect("state version reached");
         assert!(store.current_state().node(&nodes[0].id).is_some());
@@ -259,7 +214,7 @@ async fn restart_on_native_storage_keeps_state_and_skips_bootstrap() {
     let cluster_uuid = IndexUuid::from_bytes([5; 16]);
     let node = cluster_node("solo");
     let router: LocalClusterRouter<NativeStorageIo> = LocalClusterRouter::new();
-    let config = test_timing().to_config("restart-test").expect("config");
+    let config = test_raft_config("restart-test");
     let bootstrap =
         ClusterBootstrapConfig::new(vec!["solo:9300".to_owned()], vec!["solo".to_owned()]);
     let members = BTreeMap::from([(node.raft_id, raft_node(&node))]);
@@ -272,7 +227,7 @@ async fn restart_on_native_storage_keeps_state_and_skips_bootstrap() {
             cluster_uuid,
             "restart-test",
             Arc::clone(&config),
-            router.factory(),
+            router.factory_for(node.raft_id),
         )
     };
 
@@ -288,12 +243,7 @@ async fn restart_on_native_storage_keeps_state_and_skips_bootstrap() {
     .await
     .expect("bootstrap");
     assert!(matches!(action, BootstrapAction::InitializedCluster { .. }));
-    store
-        .raft()
-        .wait(Some(WAIT))
-        .current_leader(node.raft_id, "single node leads")
-        .await
-        .expect("leader");
+    elect(&store).await;
     let outcome = store
         .apply_delta(ClusterStateDelta::NodeJoined { node: node.clone() })
         .await
@@ -314,20 +264,9 @@ async fn restart_on_native_storage_keeps_state_and_skips_bootstrap() {
     .await
     .expect("bootstrap after restart");
     assert_eq!(action, BootstrapAction::RecoveredExistingState);
+    elect(&reopened).await;
     reopened
-        .raft()
-        .trigger()
-        .elect(false)
-        .await
-        .expect("start an election");
-    reopened
-        .raft()
-        .wait(Some(WAIT))
-        .current_leader(node.raft_id, "single node leads again")
-        .await
-        .expect("leader after restart");
-    reopened
-        .wait_for_state_version(version, WAIT)
+        .wait_for_state_version(version, HANG_LIMIT)
         .await
         .expect("state replayed");
     assert!(reopened.current_state().node(&node.id).is_some());

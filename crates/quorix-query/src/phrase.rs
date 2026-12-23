@@ -979,27 +979,13 @@ fn prepare_phrase_state<'a>(
             .field_info(fid, sec)
             .is_some_and(|fi| fi.indexed && fi.field_type == "text" && !fi.has_positions)
     {
-        let multi = expand_last_prefix || slots.iter().any(|slot| slot.terms.len() > 1);
-        let phrase = slots
-            .iter()
-            .map(|slot| slot.terms.join(" "))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let reason = format!(
-            "field \"{field}\" was indexed without position data; cannot run {} (phrase={field}:\"{phrase}\")",
-            if multi {
-                "MultiPhraseQuery"
-            } else {
-                "PhraseQuery"
-            }
-        );
-        return Err(QuorixError::Internal {
-            reason: reason.clone(),
-            caused_by: Some(Box::new(quorix_common::CausedBy::new(
-                "illegal_state_exception",
-                reason,
-            ))),
-        });
+        return Err(QuorixError::query_creation_failed(
+            QuorixError::IllegalState {
+                reason: format!(
+                    "field:[{field}] was indexed without position data; cannot run PhraseQuery"
+                ),
+            },
+        ));
     }
 
     let mut slot_resolved: Vec<Vec<(String, TermMeta)>> = Vec::with_capacity(slots.len());

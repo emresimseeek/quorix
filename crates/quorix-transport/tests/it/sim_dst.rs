@@ -190,6 +190,7 @@ fn bulk_batch(shard_id: u32) -> BulkWalBatch {
         operations: vec![BulkWalOp {
             kind: BulkWalOpKind::Index,
             doc_id: format!("doc-{shard_id}"),
+            routing: None,
             source: b"{\"field\":1}".to_vec(),
             seq_no: 11,
             primary_term: 3,

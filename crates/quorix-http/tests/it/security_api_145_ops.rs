@@ -147,12 +147,8 @@ impl Node {
         let resp = sender.send_request(req).await.expect("send request");
         let status = resp.status();
         let raw = read_response_bytes(resp.into_body()).await;
-        let json: Value = serde_json::from_slice(&raw).unwrap_or_else(|err| {
-            panic!(
-                "invalid JSON from {uri} ({status}): {err}: {}",
-                String::from_utf8_lossy(&raw)
-            )
-        });
+        let json: Value = serde_json::from_slice(&raw)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&raw).into_owned()));
         Reply { status, raw, json }
     }
 
@@ -1135,20 +1131,25 @@ async fn misc_security_endpoints_and_mutations() {
     let events = store.audit_events().len();
     let reply = node.post("/_plugins/_security/api/authtoken", "{}").await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.json);
-    assert!(reply.json["token"].as_str().is_some_and(|t| !t.is_empty()));
-    expect_mutation(&store, epoch, events, "POST", "authtoken", "admin");
+    assert_eq!(reply.json["status"], "OK");
+    assert!(reply.json.get("token").is_none());
+    assert_eq!(store.current_security_epoch(), epoch);
+    assert_eq!(store.audit_events().len(), events);
 
-    let epoch = store.current_security_epoch();
-    let events = store.audit_events().len();
+    // On-behalf-of tokens are off until the configuration switches them on.
     let reply = node
         .post(
             "/_plugins/_security/api/generateonbehalfoftoken",
-            r#"{"user":"alice"}"#,
+            r#"{"description":"x"}"#,
         )
         .await;
-    assert_eq!(reply.status, StatusCode::OK, "{}", reply.json);
-    assert_eq!(reply.json["user"], "alice");
-    expect_mutation(&store, epoch, events, "POST", "authtoken", "alice");
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert!(
+        reply
+            .json
+            .as_str()
+            .is_some_and(|text| text.contains("has been disabled"))
+    );
 
     let reply = node
         .post(
@@ -1156,8 +1157,8 @@ async fn misc_security_endpoints_and_mutations() {
             "{}",
         )
         .await;
-    assert_eq!(reply.status, StatusCode::OK, "{}", reply.json);
-    assert_eq!(reply.json["user"], "alice");
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.json);
+    assert!(reply.json.get("token").is_none());
 
     let epoch = store.current_security_epoch();
     let events = store.audit_events().len();

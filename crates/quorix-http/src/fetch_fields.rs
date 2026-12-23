@@ -252,7 +252,37 @@ fn no_format(format: Option<&str>, name: &str, ty: &str, short: bool) -> QuorixR
     }
 }
 
+/// The first letter of a custom date pattern that Java's pattern syntax does not know.
+fn unknown_pattern_letter(format: &str) -> Option<char> {
+    const LETTERS: &str = "GuyDMLdQqYwWEecFaBhKkHmsSAnNVvzOXxZp";
+    const WORDS: &[&str] = &["date", "year", "hour", "time"];
+    format
+        .split("||")
+        .map(str::trim)
+        .filter(|alt| !alt.contains('_') && !WORDS.contains(alt))
+        .find_map(|alt| {
+            let mut quoted = false;
+            alt.chars().find(|c| {
+                if *c == '\'' {
+                    quoted = !quoted;
+                    return false;
+                }
+                !quoted && c.is_ascii_alphabetic() && !LETTERS.contains(*c)
+            })
+        })
+}
+
 fn plan_for(name: &str, field: &FieldMapping, format: Option<&str>) -> QuorixResult<Plan> {
+    if matches!(
+        field.field_type,
+        FieldType::Date | FieldType::DateNanos | FieldType::DateRange
+    ) && let Some(fmt) = format
+        && let Some(letter) = unknown_pattern_letter(fmt)
+    {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!("Invalid format: [{fmt}]: Unknown pattern letter: {letter}"),
+        });
+    }
     let ty = field.field_type.as_str();
     let coerce = field.coerce.unwrap_or(true);
     let number = |kind: Num| -> QuorixResult<Plan> {
@@ -1125,7 +1155,14 @@ pub(crate) fn populate(
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let mapping = shard.mapping_snapshot.load();
-                entry.insert(FieldsFetcher::build(&mapping, requests, skip, sec)?)
+                // The segments already hide what the rules hide; the rules tell which of the
+                // remaining values are masked.
+                let rules = scope
+                    .snapshot
+                    .rules
+                    .get(index)
+                    .map_or(sec, |rules| &**rules);
+                entry.insert(FieldsFetcher::build(&mapping, requests, skip, rules)?)
             }
         };
         let source: Value = hit
