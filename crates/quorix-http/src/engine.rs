@@ -7128,7 +7128,7 @@ impl SingleNodeEngine {
     ) -> QuorixResult<WriteOutcome> {
         let effective_create_only = opts.create_only || id.is_none();
         match self.pipelines_before_creation(index, id, source, opts)? {
-            Some(reroute::Rerouted::Dropped(outcome)) => return Ok(outcome),
+            Some(reroute::Rerouted::Dropped(outcome)) => return Ok(*outcome),
             Some(reroute::Rerouted::To {
                 index,
                 id,

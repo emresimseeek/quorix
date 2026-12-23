@@ -6,13 +6,13 @@ use super::*;
 /// What the pipelines of a write to a missing index decided.
 pub(super) enum Rerouted {
     /// The document was dropped.
-    Dropped(WriteOutcome),
+    Dropped(Box<WriteOutcome>),
     /// The document goes to another index, already processed.
     To {
         index: String,
         id: Option<String>,
         source: Vec<u8>,
-        opts: WriteOptions,
+        opts: Box<WriteOptions>,
     },
 }
 
@@ -74,7 +74,7 @@ impl SingleNodeEngine {
             Some(neural.as_ref()),
         )?;
         if dropped {
-            return Ok(Some(Rerouted::Dropped(WriteOutcome {
+            return Ok(Some(Rerouted::Dropped(Box::new(WriteOutcome {
                 index: doc.index,
                 id: doc.id.unwrap_or_default(),
                 version: 0,
@@ -83,7 +83,7 @@ impl SingleNodeEngine {
                 primary_term: 0,
                 forced_refresh: false,
                 shards: ShardAck::single(),
-            })));
+            }))));
         }
         let target = if doc.index == index {
             index
@@ -104,7 +104,7 @@ impl SingleNodeEngine {
             index: doc.index,
             id: doc.id,
             source: bytes,
-            opts: patched,
+            opts: Box::new(patched),
         }))
     }
 }

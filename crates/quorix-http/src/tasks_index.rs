@@ -39,7 +39,6 @@ fn creation_body() -> Value {
             }
         },
         "mappings": {
-            "_meta": { "version": 5 },
             "dynamic": "strict",
             "properties": {
                 "completed": { "type": "boolean" },

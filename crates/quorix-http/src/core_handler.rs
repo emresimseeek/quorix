@@ -613,6 +613,10 @@ impl<F> CoreHttpHandler<F> {
         let sec = ctx.security_context.clone();
         let default_source = source_filter_from_params(&ctx.query.extra, SourceFilter::None);
         let error_trace = ctx.query.error_trace;
+        let write_timeout = match ctx.query.extra.get("timeout") {
+            Some(raw) => crate::search_dsl::parse_timeout(raw)?,
+            None => None,
+        };
         let body = blocking(move || {
             execute_bulk(
                 &engine,
@@ -625,6 +629,7 @@ impl<F> CoreHttpHandler<F> {
                 &sec,
                 &default_source,
                 error_trace,
+                write_timeout,
             )
         })
         .await?;
@@ -3284,6 +3289,7 @@ fn execute_bulk(
     sec: &SecurityContext,
     default_source: &SourceFilter,
     error_trace: bool,
+    write_timeout: Option<Duration>,
 ) -> QuorixResult<Vec<u8>> {
     let started = Instant::now();
     // Pass 1: zero-DOM NDJSON framing + last-key-wins dedup. Malformed framing fails the whole
@@ -3505,6 +3511,7 @@ fn execute_bulk(
     let mut touched: BTreeSet<String> = BTreeSet::new();
     let mut wal_batch = crate::engine::WriteBatch {
         wait_for_active_shards,
+        write_timeout,
         ..Default::default()
     };
     let mut precomputed: Vec<Option<QuorixResult<WriteOutcome>>> =

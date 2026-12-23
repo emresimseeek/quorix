@@ -335,6 +335,7 @@ pub fn schema(kind: &str) -> Option<&'static [(&'static str, Spec)]> {
             ("regex_file", OptStr),
             ("properties", OptList),
             ("ignore_missing", Bool),
+            ("ecs", Bool),
         ],
         _ => return None,
     })
