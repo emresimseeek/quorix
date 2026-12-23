@@ -229,9 +229,9 @@ impl AdPluginRouter {
         };
 
         match op {
-            AdOp::CreateDetector => self.handle_create_detector(&req),
+            AdOp::CreateDetector => self.handle_create_detector(&req, sec),
             AdOp::GetDetector(id) => self.handle_get_detector(&id),
-            AdOp::UpdateDetector(id) => self.handle_update_detector(&id, &req),
+            AdOp::UpdateDetector(id) => self.handle_update_detector(&id, &req, sec),
             AdOp::DeleteDetector(id) => self.handle_delete_detector(&id),
             AdOp::SearchDetectors => self.handle_search_detectors(),
             AdOp::CountDetectors => self.handle_count_detectors(),
@@ -251,15 +251,16 @@ impl AdPluginRouter {
         }
     }
 
-    fn handle_create_detector(&self, req: &PluginRequest) -> PluginResponse {
+    fn handle_create_detector(&self, req: &PluginRequest, sec: &SecurityContext) -> PluginResponse {
         let body = match parse_json_body(&req.body) {
             Ok(v) => v,
             Err(e) => return error_response(400, "parsing_exception", &e),
         };
-        let detector = match parse_detector_json(&body, None) {
+        let mut detector = match parse_detector_json(&body, None) {
             Ok(d) => d,
             Err(e) => return error_response(400, "parsing_exception", &e),
         };
+        detector.creator = Some(sec.clone());
         match self.engine.create_detector(detector) {
             Ok(created) => json_response(201, &created.to_envelope_json()),
             Err(e) => error_response(400, "illegal_argument_exception", &e),
@@ -277,15 +278,21 @@ impl AdPluginRouter {
         }
     }
 
-    fn handle_update_detector(&self, detector_id: &str, req: &PluginRequest) -> PluginResponse {
+    fn handle_update_detector(
+        &self,
+        detector_id: &str,
+        req: &PluginRequest,
+        sec: &SecurityContext,
+    ) -> PluginResponse {
         let body = match parse_json_body(&req.body) {
             Ok(v) => v,
             Err(e) => return error_response(400, "parsing_exception", &e),
         };
-        let detector = match parse_detector_json(&body, Some(detector_id)) {
+        let mut detector = match parse_detector_json(&body, Some(detector_id)) {
             Ok(d) => d,
             Err(e) => return error_response(400, "parsing_exception", &e),
         };
+        detector.creator = Some(sec.clone());
         match self.engine.update_detector(detector_id, detector) {
             Ok(updated) => json_response(200, &updated.to_envelope_json()),
             Err(e) if e.contains("Can't find detector") => {
@@ -489,10 +496,26 @@ impl AdPluginRouter {
                 &format!("Can't find detector with id: {detector_id}"),
             );
         };
-        let state = if det.running { "RUNNING" } else { "DISABLED" };
+        let latest = self
+            .engine
+            .list_tasks()
+            .into_iter()
+            .find(|task| task.detector_id == detector_id && task.is_latest);
+        let has_result = !self
+            .engine
+            .search_results(Some(detector_id), None, 1)
+            .is_empty();
+        let state = match (det.running, has_result) {
+            (false, _) => "DISABLED",
+            (true, true) => "RUNNING",
+            (true, false) => "INIT",
+        };
         let tracked_bytes = self.engine.detector_tracked_bytes(detector_id).unwrap_or(0) as u64;
         let mut resp = AdJson::object();
         resp.insert("state", AdJson::string(state));
+        if let Some(error) = latest.and_then(|task| task.error) {
+            resp.insert("error", AdJson::string(error));
+        }
         resp.insert(
             "detector_type",
             AdJson::string(det.detector_type().as_str()),

@@ -486,7 +486,9 @@ impl AlertingPluginRouter {
                 body.insert("_version", JsonValue::u64(monitor.seq_no + 1));
                 body.insert("_seq_no", JsonValue::u64(monitor.seq_no));
                 body.insert("_primary_term", JsonValue::u64(monitor.primary_term));
-                body.insert("_source", monitor.to_json());
+                if monitor.real.is_none() {
+                    body.insert("_source", monitor.to_json());
+                }
                 body.insert("monitor", monitor.to_json());
                 json_response(200, &body)
             }
@@ -556,13 +558,21 @@ impl AlertingPluginRouter {
         let hits: Vec<JsonValue> = monitors
             .iter()
             .map(|monitor| {
-                let mut source = JsonValue::object();
-                source.insert("type", JsonValue::string(monitor.monitor_type.as_str()));
-                source.insert("name", JsonValue::string(&monitor.name));
-                source.insert("monitor", monitor.to_json());
+                let source = if monitor.real.is_some() {
+                    monitor.to_json()
+                } else {
+                    let mut source = JsonValue::object();
+                    source.insert("type", JsonValue::string(monitor.monitor_type.as_str()));
+                    source.insert("name", JsonValue::string(&monitor.name));
+                    source.insert("monitor", monitor.to_json());
+                    source
+                };
                 let mut hit = JsonValue::object();
                 hit.insert("_index", JsonValue::string(".opendistro-alerting-config"));
                 hit.insert("_id", JsonValue::string(&monitor.id));
+                hit.insert("_version", JsonValue::u64(monitor.seq_no + 1));
+                hit.insert("_seq_no", JsonValue::u64(monitor.seq_no));
+                hit.insert("_primary_term", JsonValue::u64(monitor.primary_term));
                 hit.insert("_score", JsonValue::Number(1.0));
                 hit.insert("_source", source);
                 hit
@@ -617,10 +627,18 @@ impl AlertingPluginRouter {
         if let Err(reason) = ensure_owner(sec, &existing.creator.principal.username) {
             return error_response(403, "security_exception", &reason);
         }
-        let scheduled_slot_ms = match optional_query_u64(req, "scheduled_slot_ms") {
+        let mut scheduled_slot_ms = match optional_query_u64(req, "scheduled_slot_ms") {
             Ok(value) => value,
             Err(reason) => return error_response(400, "illegal_argument_exception", &reason),
         };
+        if existing.real.is_some() {
+            if req.query.get("dryrun").is_some_and(|value| value == "true")
+                && let Some(report) = self.engine.dry_run_real_json(id)
+            {
+                return json_response(200, &report);
+            }
+            scheduled_slot_ms.get_or_insert_with(|| self.engine.clock_now_ms());
+        }
         match self.engine.execute_monitor_live(id, scheduled_slot_ms) {
             MonitorRunOutcome::Fenced { report, .. } => json_response(200, &report.to_json()),
             MonitorRunOutcome::FenceRejected(rejected) => error_response(
@@ -647,10 +665,33 @@ impl AlertingPluginRouter {
             Err(reason) => return error_response(400, "parsing_exception", &reason),
         };
         let alert_ids = parse_alert_ids(&body);
+        let known = self.engine.list_all_alerts();
         let acknowledged =
             self.engine
                 .acknowledge_alerts(monitor_id, workflow_id, alert_ids.as_deref());
         let mut obj = JsonValue::object();
+        let requested = alert_ids.clone().unwrap_or_default();
+        let ids = |alerts: &[super::engine::Alert]| -> JsonValue {
+            JsonValue::Array(alerts.iter().map(|alert| JsonValue::string(&alert.id)).collect())
+        };
+        obj.insert("success", ids(&acknowledged));
+        let failed: Vec<JsonValue> = requested
+            .iter()
+            .filter(|id| {
+                known.iter().any(|alert| &alert.id == *id)
+                    && !acknowledged.iter().any(|alert| &alert.id == *id)
+            })
+            .map(JsonValue::string)
+            .collect();
+        let missing: Vec<JsonValue> = requested
+            .iter()
+            .filter(|id| !known.iter().any(|alert| &alert.id == *id))
+            .map(JsonValue::string)
+            .collect();
+        obj.insert("failed", JsonValue::Array(failed));
+        if !missing.is_empty() {
+            obj.insert("missing", JsonValue::Array(missing));
+        }
         obj.insert("acknowledged", JsonValue::Bool(true));
         obj.insert(
             "alerts",
@@ -667,7 +708,7 @@ impl AlertingPluginRouter {
 
     fn handle_list_monitor_alerts(&self, req: &PluginRequest) -> PluginResponse {
         let monitor_id = req.query.get("monitor_id").map(String::as_str);
-        let state = match req.query.get("state") {
+        let state = match req.query.get("state").filter(|raw| !raw.eq_ignore_ascii_case("ALL")) {
             Some(raw) => match AlertState::parse(raw) {
                 Some(state) => Some(state),
                 None => {
@@ -681,12 +722,12 @@ impl AlertingPluginRouter {
             None => None,
         };
         let alerts = self.engine.list_monitor_alerts(monitor_id, state);
-        alerts_response(&alerts)
+        alerts_response(&alerts, req)
     }
 
     fn handle_list_workflow_alerts(&self, req: &PluginRequest) -> PluginResponse {
         let workflow_id = req.query.get("workflow_id").map(String::as_str);
-        let state = match req.query.get("state") {
+        let state = match req.query.get("state").filter(|raw| !raw.eq_ignore_ascii_case("ALL")) {
             Some(raw) => match AlertState::parse(raw) {
                 Some(state) => Some(state),
                 None => {
@@ -700,7 +741,7 @@ impl AlertingPluginRouter {
             None => None,
         };
         let alerts = self.engine.list_workflow_alerts(workflow_id, state);
-        alerts_response(&alerts)
+        alerts_response(&alerts, req)
     }
 
     fn handle_search_findings(&self, req: &PluginRequest) -> PluginResponse {
@@ -716,6 +757,40 @@ impl AlertingPluginRouter {
                     .and_then(|q| q.get("term"))
                     .and_then(|t| t.get_str("monitor_id"))
             });
+        if req.body.is_empty() {
+            let monitor_id = req.query.get("monitorId").map(String::as_str).or(monitor_id);
+            let finding_id = req.query.get("findingId").map(String::as_str);
+            let mut findings = self.engine.list_findings(monitor_id);
+            findings.retain(|finding| finding_id.is_none_or(|id| finding.id == id));
+            let total = findings.len();
+            let start = req
+                .query
+                .get("startIndex")
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(0);
+            let size = req
+                .query
+                .get("size")
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(20)
+                .min(10_000);
+            let items: Vec<JsonValue> = findings
+                .iter()
+                .rev()
+                .skip(start)
+                .take(size)
+                .map(|finding| {
+                    let mut entry = JsonValue::object();
+                    entry.insert("id", JsonValue::string(&finding.id));
+                    entry.insert("finding", finding.to_real_json());
+                    entry
+                })
+                .collect();
+            let mut body = JsonValue::object();
+            body.insert("total_findings", JsonValue::u64(total as u64));
+            body.insert("findings", JsonValue::Array(items));
+            return json_response(200, &body);
+        }
         let findings = self.engine.list_findings(monitor_id);
         let hits: Vec<JsonValue> = findings
             .iter()
@@ -1023,7 +1098,9 @@ fn monitor_put_response(result: MonitorPutResult) -> PluginResponse {
     body.insert("_seq_no", JsonValue::u64(monitor.seq_no));
     body.insert("_primary_term", JsonValue::u64(monitor.primary_term));
     body.insert("monitor", monitor.to_json());
-    body.insert("_source", monitor.to_json());
+    if monitor.real.is_none() {
+        body.insert("_source", monitor.to_json());
+    }
     json_response(status, &body)
 }
 
@@ -1032,13 +1109,72 @@ fn resource_put_response(kind: ResourceKind, result: ResourcePutResult) -> Plugi
     json_response(status, &result.resource.to_envelope_json(kind.body_key()))
 }
 
-fn alerts_response(alerts: &[super::engine::Alert]) -> PluginResponse {
+fn alerts_response(alerts: &[super::engine::Alert], req: &PluginRequest) -> PluginResponse {
+    let mut selected: Vec<&super::engine::Alert> = alerts.iter().collect();
+    let param = |names: &[&str]| names.iter().find_map(|name| req.query.get(*name));
+    if let Some(ids) = param(&["monitorIds"]) {
+        let wanted: Vec<&str> = ids.split(',').collect();
+        selected.retain(|alert| wanted.contains(&alert.monitor_id.as_str()));
+    }
+    if let Some(id) = param(&["monitorId"]) {
+        selected.retain(|alert| &alert.monitor_id == id);
+    }
+    if let Some(state) = param(&["alertState"])
+        && !state.eq_ignore_ascii_case("ALL")
+        && let Some(state) = AlertState::parse(state)
+    {
+        selected.retain(|alert| alert.state == state);
+    }
+    if let Some(level) = param(&["severityLevel"])
+        && level != "ALL"
+        && let Ok(level) = level.parse::<u8>()
+    {
+        selected.retain(|alert| alert.severity == level);
+    }
+    if let Some(text) = param(&["searchString"]).filter(|text| !text.is_empty()) {
+        let needle = text.to_ascii_lowercase();
+        selected.retain(|alert| {
+            alert.monitor_name.to_ascii_lowercase().contains(&needle)
+                || alert.trigger_name.to_ascii_lowercase().contains(&needle)
+        });
+    }
+    let descending = param(&["sortOrder"]).is_some_and(|order| order.eq_ignore_ascii_case("desc"));
+    match param(&["sortString"]).map(String::as_str) {
+        Some("start_time") => selected.sort_by_key(|alert| alert.start_time),
+        Some("severity") => selected.sort_by_key(|alert| alert.severity),
+        _ => selected.sort_by(|a, b| {
+            a.monitor_name
+                .cmp(&b.monitor_name)
+                .then(a.start_time.cmp(&b.start_time))
+        }),
+    }
+    if descending {
+        selected.reverse();
+    }
+    let total = selected.len();
+    let start = param(&["startIndex"])
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    let size = param(&["size"])
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(20)
+        .min(10_000);
+    let page: Vec<JsonValue> = selected
+        .into_iter()
+        .skip(start)
+        .take(size)
+        .map(|alert| {
+            if alert.real {
+                alert.to_real_json()
+            } else {
+                alert.to_json()
+            }
+        })
+        .collect();
     let mut body = JsonValue::object();
-    body.insert(
-        "alerts",
-        JsonValue::Array(alerts.iter().map(super::engine::Alert::to_json).collect()),
-    );
-    body.insert("total_alerts", JsonValue::u64(alerts.len() as u64));
+    body.insert("alerts", JsonValue::Array(page));
+    body.insert("totalAlerts", JsonValue::u64(total as u64));
+    body.insert("total_alerts", JsonValue::u64(total as u64));
     json_response(200, &body)
 }
 

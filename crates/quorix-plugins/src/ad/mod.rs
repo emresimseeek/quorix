@@ -9,9 +9,9 @@ pub mod rcf;
 pub mod router;
 
 pub use detector::{
-    AdEngine, AdStats, AdTask, AnomalyDetector, AnomalyResultRecord, DEFAULT_MAX_HOT_ENTITIES,
+    AdEngine, AdResultStore, AdStats, AdTask, AnomalyDetector, AnomalyResultRecord, DEFAULT_MAX_HOT_ENTITIES,
     DEFAULT_MAX_STORED_RESULTS, DEFAULT_MULTI_ENTITY_MEMORY_CAP_BYTES, DetectionDateRange,
-    DetectorType, FeatureAttribute, MultiEntityCache, TaskState, detector_job_id,
+    DetectorType, FeatureAttribute, MultiEntityCache, RealtimeJob, TaskState, detector_job_id,
     parse_detector_json, validate_detector,
 };
 pub use json::{AdJson, parse_json, parse_json_body};

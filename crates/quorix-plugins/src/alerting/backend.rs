@@ -2,12 +2,14 @@
 
 #![deny(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::sync::RwLock;
 
 use quorix_common::{SecurityContext, Tenant};
 
 use super::json::{JsonValue, parse_json};
 use super::monitor::lookup_path;
+use super::real::{DocQuery, MonitorInput};
 
 /// Search request issued by the alerting engine under a monitor's creator context.
 #[derive(Debug, Clone, PartialEq)]
@@ -145,6 +147,75 @@ impl SearchResult {
 pub trait AlertingSearchBackend: Send + Sync {
     /// Executes `request` on behalf of `sec`, enforcing DLS/FLS/tenant visibility.
     fn search(&self, request: &SearchRequest, sec: &SecurityContext) -> SearchResult;
+
+    /// Executes `request` and returns the whole response of the search, aggregations included.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason when the search fails.
+    fn search_raw(
+        &self,
+        request: &SearchRequest,
+        sec: &SecurityContext,
+    ) -> Result<JsonValue, String> {
+        let result = self.search(request, sec);
+        match result.error {
+            Some(error) => Err(error),
+            None => Ok(result.to_json()),
+        }
+    }
+
+    /// Calls a cluster API on behalf of `sec` and returns its response.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason when the call fails or is not available.
+    fn cluster_metrics(
+        &self,
+        _input: &MonitorInput,
+        _sec: &SecurityContext,
+    ) -> Result<JsonValue, String> {
+        Err("cluster metrics are not available".to_owned())
+    }
+
+    /// Finds the documents that were written after `checkpoints` and match one of `queries`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason when a search fails or document-level monitors are not available.
+    fn doc_level(
+        &self,
+        _indices: &[String],
+        _queries: &[DocQuery],
+        _checkpoints: &BTreeMap<String, u64>,
+        _sec: &SecurityContext,
+    ) -> Result<DocLevelRun, String> {
+        Err("document-level monitors are not available".to_owned())
+    }
+}
+
+/// A document that matched queries of a document-level monitor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DocMatch {
+    /// Concrete index of the document.
+    pub index: String,
+    /// Document identifier.
+    pub id: String,
+    /// Document source.
+    pub source: JsonValue,
+    /// Identifiers of the queries that matched.
+    pub query_ids: Vec<String>,
+}
+
+/// Result of one run of the queries of a document-level monitor.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DocLevelRun {
+    /// Matching documents.
+    pub matches: Vec<DocMatch>,
+    /// Highest sequence number per concrete index that this run has covered.
+    pub checkpoints: BTreeMap<String, u64>,
+    /// Whether a bound of the run cut it short; the rest follows on the next run.
+    pub truncated: bool,
 }
 
 /// Document stored in the in-memory alerting backend.

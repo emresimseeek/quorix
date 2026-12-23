@@ -7,7 +7,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use quorix_common::{BreakerKind, BreakerLimits, CircuitBreakerRegistry, MemoryReservation};
+use quorix_common::{
+    BreakerKind, BreakerLimits, CircuitBreakerRegistry, MemoryReservation, QuorixClock,
+    SecurityContext,
+};
 
 use super::json::AdJson;
 use super::rcf::{AnomalyResult, ImputationMethod, RandomCutForest, RcfConfig};
@@ -98,7 +101,7 @@ impl DetectionDateRange {
 }
 
 /// Feature attribute definition inside an anomaly detector.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FeatureAttribute {
     /// Unique feature identifier.
     pub feature_id: String,
@@ -108,6 +111,8 @@ pub struct FeatureAttribute {
     pub feature_enabled: bool,
     /// Aggregation field hint (e.g., `"cpu_pct"`).
     pub field: String,
+    /// Aggregation that computes the feature value for one window, as written in the request.
+    pub aggregation_query: Option<AdJson>,
 }
 
 impl FeatureAttribute {
@@ -119,6 +124,9 @@ impl FeatureAttribute {
         obj.insert("feature_name", AdJson::string(&self.feature_name));
         obj.insert("feature_enabled", AdJson::Bool(self.feature_enabled));
         obj.insert("field", AdJson::string(&self.field));
+        if let Some(aggregation) = &self.aggregation_query {
+            obj.insert("aggregation_query", aggregation.clone());
+        }
         obj
     }
 }
@@ -162,6 +170,12 @@ pub struct AnomalyDetector {
     pub primary_term: u64,
     /// Whether this detector is currently active (started).
     pub running: bool,
+    /// Query that selects the documents of the source indices, as written in the request.
+    pub filter_query: Option<AdJson>,
+    /// Moment the detector was started last.
+    pub enabled_time_ms: Option<u64>,
+    /// User who created or last changed the detector; its jobs run with these permissions.
+    pub creator: Option<SecurityContext>,
 }
 
 impl AnomalyDetector {
@@ -257,6 +271,9 @@ impl AnomalyDetector {
         }
         if let Some(range) = self.detection_date_range {
             obj.insert("detection_date_range", range.to_json());
+        }
+        if let Some(filter) = &self.filter_query {
+            obj.insert("filter_query", filter.clone());
         }
         obj
     }
@@ -604,6 +621,31 @@ impl MultiEntityCache {
 struct DetectorState {
     detector: AnomalyDetector,
     cache: MultiEntityCache,
+    /// End of the last window the detector has seen; the next one starts there.
+    last_window_end_ms: Option<u64>,
+}
+
+/// Durable home of anomaly results, for example an index of the node.
+pub trait AdResultStore: Send + Sync {
+    /// Writes one result.
+    fn store(&self, record: &AnomalyResultRecord);
+
+    /// Reads results, newest first; `None` when the store cannot answer.
+    fn search(
+        &self,
+        detector_id: Option<&str>,
+        result_index: Option<&str>,
+        size: usize,
+    ) -> Option<Vec<AnomalyResultRecord>>;
+}
+
+/// A real-time detector that the node has to run, with the end of its last window.
+#[derive(Debug, Clone)]
+pub struct RealtimeJob {
+    /// The detector.
+    pub detector: AnomalyDetector,
+    /// End of the last window; `None` before the first run.
+    pub last_window_end_ms: Option<u64>,
 }
 
 struct AdEngineInner {
@@ -622,6 +664,8 @@ pub struct AdEngine {
     scheduler: Option<Arc<DistributedJobScheduler>>,
     next_id: AtomicU64,
     clock_ms: Mutex<u64>,
+    real_clock: Option<Arc<dyn QuorixClock>>,
+    result_store: RwLock<Option<Arc<dyn AdResultStore>>>,
     max_memory_bytes: usize,
     max_hot_entities: usize,
 }
@@ -690,8 +734,118 @@ impl AdEngine {
             scheduler,
             next_id: AtomicU64::new(1),
             clock_ms: Mutex::new(1_700_000_000_000),
+            real_clock: None,
+            result_store: RwLock::new(None),
             max_memory_bytes,
             max_hot_entities,
+        }
+    }
+
+    /// Makes the engine read the time from `clock` instead of counting up from a fixed start.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn QuorixClock>) -> Self {
+        self.real_clock = Some(clock);
+        self
+    }
+
+    /// Installs the durable store of results.
+    pub fn set_result_store(&self, store: Arc<dyn AdResultStore>) {
+        *self
+            .result_store
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(store);
+    }
+
+    fn result_store(&self) -> Option<Arc<dyn AdResultStore>> {
+        self.result_store
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Running real-time detectors and the end of their last window.
+    #[must_use]
+    pub fn realtime_jobs(&self) -> Vec<RealtimeJob> {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .detectors
+            .values()
+            .filter(|state| state.detector.running && state.detector.detection_date_range.is_none())
+            .map(|state| RealtimeJob {
+                detector: state.detector.clone(),
+                last_window_end_ms: state.last_window_end_ms,
+            })
+            .collect()
+    }
+
+    /// Running historical tasks with their detector.
+    #[must_use]
+    pub fn historical_jobs(&self) -> Vec<(AdTask, AnomalyDetector)> {
+        let inner = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner
+            .tasks
+            .values()
+            .filter(|task| task.state == TaskState::Running && task.detection_date_range.is_some())
+            .filter_map(|task| {
+                let state = inner.detectors.get(&task.detector_id)?;
+                Some((task.clone(), state.detector.clone()))
+            })
+            .collect()
+    }
+
+    /// Remembers that the detector has seen the data up to `end_ms`.
+    pub fn record_window_end(&self, detector_id: &str, end_ms: u64) {
+        if let Some(state) = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .detectors
+            .get_mut(detector_id)
+        {
+            state.last_window_end_ms = Some(end_ms);
+        }
+    }
+
+    /// Ends a task with `state` and, for a failure, the reason.
+    pub fn finish_task(&self, task_id: &str, state: TaskState, error: Option<String>) {
+        let now = self.now_ms();
+        let mut inner = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let detector_id = match inner.tasks.get_mut(task_id) {
+            Some(task) => {
+                task.state = state;
+                task.execution_end_time_ms = Some(now);
+                task.error = error;
+                task.detector_id.clone()
+            }
+            None => return,
+        };
+        if state != TaskState::Running
+            && let Some(detector) = inner.detectors.get_mut(&detector_id)
+            && detector.detector.detection_date_range.is_some()
+        {
+            detector.detector.running = false;
+        }
+    }
+
+    /// Records a failure of the latest task of a detector without stopping the detector.
+    pub fn note_task_error(&self, detector_id: &str, error: Option<String>) {
+        for task in self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tasks
+            .values_mut()
+        {
+            if task.detector_id == detector_id && task.is_latest {
+                task.error.clone_from(&error);
+            }
         }
     }
 
@@ -704,6 +858,9 @@ impl AdEngine {
     /// Returns the current engine clock in epoch milliseconds.
     #[must_use]
     pub fn now_ms(&self) -> u64 {
+        if let Some(clock) = &self.real_clock {
+            return clock.now_unix_ms();
+        }
         let mut guard = self
             .clock_ms
             .lock()
@@ -753,6 +910,7 @@ impl AdEngine {
             DetectorState {
                 detector: detector.clone(),
                 cache,
+                last_window_end_ms: None,
             },
         );
         Ok(detector)
@@ -855,6 +1013,10 @@ impl AdEngine {
             (true, true) => "HISTORICAL_HC_DETECTOR",
         };
         state.detector.running = true;
+        state.detector.enabled_time_ms = Some(now);
+        if !is_historical {
+            state.last_window_end_ms = None;
+        }
         let interval_ms = state.detector.detection_interval_minutes.max(1) * 60_000;
 
         if !is_historical && let Some(ref sched) = self.scheduler {
@@ -981,6 +1143,10 @@ impl AdEngine {
             inner.results.remove(0);
         }
         inner.results.push(record.clone());
+        drop(inner);
+        if let Some(store) = self.result_store() {
+            store.store(&record);
+        }
         Ok(record)
     }
 
@@ -1037,6 +1203,11 @@ impl AdEngine {
         result_index: Option<&str>,
         size: usize,
     ) -> Vec<AnomalyResultRecord> {
+        if let Some(store) = self.result_store()
+            && let Some(found) = store.search(detector_id, result_index, size.max(1))
+        {
+            return found;
+        }
         let inner = self
             .inner
             .read()
@@ -1357,6 +1528,7 @@ pub fn parse_detector_json(
                         feature_name: fname,
                         feature_enabled: enabled,
                         field,
+                        aggregation_query: f.get("aggregation_query").cloned(),
                     }
                 })
                 .collect::<Vec<_>>()
@@ -1416,5 +1588,8 @@ pub fn parse_detector_json(
         seq_no: 0,
         primary_term: 1,
         running: false,
+        filter_query: value.get("filter_query").cloned(),
+        enabled_time_ms: None,
+        creator: None,
     })
 }

@@ -7,19 +7,21 @@ pub mod backend;
 pub mod engine;
 pub mod json;
 pub mod monitor;
+pub mod real;
 pub mod router;
 
 pub use backend::{
-    AlertDocument, AlertingSearchBackend, BucketEntry, InMemoryAlertingBackend, SearchHit,
+    AlertDocument, AlertingSearchBackend, BucketEntry, DocLevelRun, DocMatch, InMemoryAlertingBackend, SearchHit,
     SearchRequest, SearchResult, glob_matches, query_matches,
 };
 pub use engine::{
-    ActionExecutionResult, Alert, AlertState, AlertingEngine, DryRunReport, Finding,
+    ActionExecutionResult, Alert, AlertState, AlertingEngine, AlertingScriptHooks, DryRunReport, Finding,
     InMemoryNotificationSink, MonitorPutResult, MonitorRunOutcome, MonitorRunReport,
-    NotificationPayload, NotificationSink, ResourceKind, ResourcePutResult, StoredResource,
+    NotificationPayload, NotificationSink, ResourceKind, RunInfo, ScheduleEntry, TriggerOutcome, ResourcePutResult, StoredResource,
     TriggerPreview, WorkflowPutResult, WorkflowRunOutcome, idempotency_key,
 };
 pub use json::{JsonValue, parse_json};
+pub use real::{BucketSpec, DocQuery, MonitorInput, RealMonitor, Schedule, TriggerKind};
 pub use monitor::{
     Action, ComparisonOp, CompositeCondition, DEFAULT_SCHEDULE_INTERVAL_MS, Monitor, MonitorType,
     Trigger, TriggerCondition, TriggerMetric, Workflow, build_context, evaluate_condition,
