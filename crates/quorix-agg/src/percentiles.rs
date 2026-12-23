@@ -10,702 +10,45 @@
 //!   associative `merge`.
 
 use std::collections::BTreeMap;
-use std::f64::consts::PI;
 
 use quorix_common::{QuorixError, QuorixResult, SecurityContext};
 use quorix_index::{ColumnKind, ScopedDocValues, SegmentReader};
 use quorix_query::{MICRO_BATCH_DOCS, MICRO_BATCH_WORDS, SelectionMask};
 
 use crate::ast::{
-    DEFAULT_TDIGEST_COMPRESSION, MAX_HDR_SIGNIFICANT_DIGITS, MIN_HDR_SIGNIFICANT_DIGITS,
-    MetricResult, PercentileBucket, PercentileMethod, PercentileRanksSpec, PercentilesResult,
-    PercentilesSpec, format_percentile_key,
+    MAX_HDR_SIGNIFICANT_DIGITS, MIN_HDR_SIGNIFICANT_DIGITS, MetricResult, PercentileBucket,
+    PercentileMethod, PercentileRanksSpec, PercentilesResult, PercentilesSpec,
+    format_percentile_key,
 };
 use crate::traits::{AggMemoryTracker, MetricAccumulator};
 
-/// Single weighted centroid in a [`TDigest`].
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Centroid {
-    /// Weighted mean of observations in this centroid.
-    pub mean: f64,
-    /// Total observation weight (count) in this centroid.
-    pub weight: f64,
-}
+pub use crate::tdigest::{Centroid, TDigest};
 
-impl Centroid {
-    #[inline]
-    fn add(&mut self, mean: f64, weight: f64) {
-        let new_weight = self.weight + weight;
-        if new_weight > 0.0 {
-            // Identical bit patterns (including `-0.0`) keep the mean unchanged.
-            if mean.to_bits() != self.mean.to_bits() {
-                self.mean += weight * (mean - self.mean) / new_weight;
-            }
-            self.weight = new_weight;
+/// Median absolute deviation as OpenSearch computes it: a digest of the values, then a digest
+/// of the distances of its centroids to the approximate median.
+#[must_use]
+pub(crate) fn median_absolute_deviation(values: &[f64], compression: f64) -> Option<f64> {
+    let mut shard = TDigest::new(compression);
+    for &v in values {
+        shard.push(v);
+    }
+    if shard.is_empty() {
+        return None;
+    }
+    // The shard result already computes its own value, which compresses the digest once.
+    let _ = shard.quantile(50.0);
+    shard.compress();
+    let mut merged = shard.reduced();
+    let median = merged.quantile(50.0)?;
+    let mut deviations = TDigest::new(compression);
+    for c in merged.centroids() {
+        let deviation = (median - c.mean).abs();
+        // Whole counts only: a centroid weight is an integral observation count.
+        for _ in 0..(c.weight as u64) {
+            deviations.push(deviation);
         }
     }
-}
-
-/// Pure-Rust Merging T-Digest using the `k_1` scale function (`arcsin`).
-#[derive(Debug, Clone)]
-pub struct TDigest {
-    compression: f64,
-    centroids: Vec<Centroid>,
-    /// Reusable scratch buffer swapped with `centroids` on each `compress()` to avoid allocations.
-    merge_buf: Vec<Centroid>,
-    pending: Vec<Centroid>,
-    /// Flat unweighted observation buffer (8B/elem instead of 16B `Centroid`) flushed in batches.
-    unweighted_buf: Vec<f64>,
-    total_weight: f64,
-    pending_weight: f64,
-    min: f64,
-    max: f64,
-    buffer_capacity: usize,
-    raw_buffer_capacity: usize,
-}
-
-impl TDigest {
-    /// Creates a new empty [`TDigest`] with the given `compression` (default `100.0`).
-    #[must_use]
-    pub fn new(compression: f64) -> Self {
-        let comp = if compression.is_finite() && compression >= 1.0 {
-            compression
-        } else {
-            DEFAULT_TDIGEST_COMPRESSION
-        };
-        let buffer_capacity = (comp * 5.0).clamp(256.0, 2048.0) as usize;
-        let raw_buffer_capacity = (comp * 164.0).clamp(8_192.0, 16_384.0) as usize;
-        Self {
-            compression: comp,
-            centroids: Vec::new(),
-            merge_buf: Vec::new(),
-            pending: Vec::new(),
-            unweighted_buf: Vec::new(),
-            total_weight: 0.0,
-            pending_weight: 0.0,
-            min: f64::INFINITY,
-            max: f64::NEG_INFINITY,
-            buffer_capacity,
-            raw_buffer_capacity,
-        }
-    }
-
-    /// Returns the configured compression factor.
-    #[must_use]
-    pub const fn compression(&self) -> f64 {
-        self.compression
-    }
-
-    /// Returns the total weight (number of observations) recorded.
-    #[must_use]
-    pub const fn count(&self) -> f64 {
-        self.total_weight + self.pending_weight
-    }
-
-    /// Returns `true` if no observations have been added.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.count() == 0.0
-    }
-
-    /// Returns the exact minimum observed value, or `None` if empty.
-    #[must_use]
-    pub fn min(&self) -> Option<f64> {
-        (!self.is_empty()).then_some(self.min)
-    }
-
-    /// Returns the exact maximum observed value, or `None` if empty.
-    #[must_use]
-    pub fn max(&self) -> Option<f64> {
-        (!self.is_empty()).then_some(self.max)
-    }
-
-    /// Adds a single finite observation with weight `1.0`.
-    #[inline]
-    pub fn push(&mut self, value: f64) {
-        if !value.is_finite() {
-            return;
-        }
-        if value < self.min {
-            self.min = value;
-        }
-        if value > self.max {
-            self.max = value;
-        }
-        self.unweighted_buf.push(value);
-        self.pending_weight += 1.0;
-        if self.unweighted_buf.len() >= self.raw_buffer_capacity {
-            self.compress();
-        }
-    }
-
-    /// Adds a finite observation with an explicit positive `weight`.
-    #[inline]
-    pub fn push_weighted(&mut self, value: f64, weight: f64) {
-        if !value.is_finite() || !weight.is_finite() || weight <= 0.0 {
-            return;
-        }
-        if value < self.min {
-            self.min = value;
-        }
-        if value > self.max {
-            self.max = value;
-        }
-        self.pending.push(Centroid {
-            mean: value,
-            weight,
-        });
-        self.pending_weight += weight;
-        if self.pending.len() >= self.buffer_capacity {
-            self.compress();
-        }
-    }
-
-    /// Adds a dense slice of unweighted `f64` observations, using a single `extend_from_slice`
-    /// fast path when the buffer has capacity and all values are finite.
-    #[inline]
-    fn push_f64_slice(&mut self, values: &[f64]) {
-        if values.is_empty() {
-            return;
-        }
-        let raw_cap = self.raw_buffer_capacity;
-        let mut min = self.min;
-        let mut max = self.max;
-        if self.unweighted_buf.len() + values.len() < raw_cap {
-            let mut all_finite = true;
-            let mut lmin = min;
-            let mut lmax = max;
-            for &value in values {
-                if !value.is_finite() {
-                    all_finite = false;
-                    break;
-                }
-                if value < lmin {
-                    lmin = value;
-                }
-                if value > lmax {
-                    lmax = value;
-                }
-            }
-            if all_finite {
-                self.unweighted_buf.extend_from_slice(values);
-                self.pending_weight += values.len() as f64;
-                self.min = lmin;
-                self.max = lmax;
-                return;
-            }
-        }
-        let mut added_weight = 0.0_f64;
-        for &value in values {
-            if !value.is_finite() {
-                continue;
-            }
-            if value < min {
-                min = value;
-            }
-            if value > max {
-                max = value;
-            }
-            self.unweighted_buf.push(value);
-            added_weight += 1.0;
-            if self.unweighted_buf.len() >= raw_cap {
-                self.pending_weight += added_weight;
-                added_weight = 0.0;
-                self.compress();
-            }
-        }
-        self.pending_weight += added_weight;
-        self.min = min;
-        self.max = max;
-    }
-
-    /// Adds all finite `f64` observations selected by `presence` with weight `1.0`, copying
-    /// dense 64-element words directly into `unweighted_buf` when all elements are finite.
-    #[inline]
-    fn push_masked_f64_slice(
-        &mut self,
-        values: &[f64; MICRO_BATCH_DOCS],
-        presence: &[u64; MICRO_BATCH_WORDS],
-    ) {
-        let mut min = self.min;
-        let mut max = self.max;
-        let mut added_weight = 0.0_f64;
-        let raw_cap = self.raw_buffer_capacity;
-        for (wi, &bits) in presence.iter().enumerate() {
-            if bits == 0 {
-                continue;
-            }
-            let base = wi << 6;
-            if bits == u64::MAX {
-                let word_vals = &values[base..base + 64];
-                if self.unweighted_buf.len() + 64 < raw_cap {
-                    let mut all_finite = true;
-                    let mut lmin = min;
-                    let mut lmax = max;
-                    for &value in word_vals {
-                        if !value.is_finite() {
-                            all_finite = false;
-                            break;
-                        }
-                        if value < lmin {
-                            lmin = value;
-                        }
-                        if value > lmax {
-                            lmax = value;
-                        }
-                    }
-                    if all_finite {
-                        self.unweighted_buf.extend_from_slice(word_vals);
-                        added_weight += 64.0;
-                        min = lmin;
-                        max = lmax;
-                        continue;
-                    }
-                }
-                for &value in word_vals {
-                    if !value.is_finite() {
-                        continue;
-                    }
-                    if value < min {
-                        min = value;
-                    }
-                    if value > max {
-                        max = value;
-                    }
-                    self.unweighted_buf.push(value);
-                    added_weight += 1.0;
-                    if self.unweighted_buf.len() >= raw_cap {
-                        self.pending_weight += added_weight;
-                        added_weight = 0.0;
-                        self.compress();
-                    }
-                }
-            } else {
-                let mut w = bits;
-                while w != 0 {
-                    let bit = w.trailing_zeros() as usize;
-                    w &= w - 1;
-                    let value = values[base + bit];
-                    if !value.is_finite() {
-                        continue;
-                    }
-                    if value < min {
-                        min = value;
-                    }
-                    if value > max {
-                        max = value;
-                    }
-                    self.unweighted_buf.push(value);
-                    added_weight += 1.0;
-                    if self.unweighted_buf.len() >= raw_cap {
-                        self.pending_weight += added_weight;
-                        added_weight = 0.0;
-                        self.compress();
-                    }
-                }
-            }
-        }
-        self.pending_weight += added_weight;
-        self.min = min;
-        self.max = max;
-    }
-
-    /// Adds all finite observations selected by `presence` (bitset over `values` indices) with
-    /// weight `1.0`, batching raw `f64` values before sorting & merging into centroids.
-    #[inline]
-    fn push_masked_values<F: Fn(usize) -> f64>(&mut self, presence: &[u64], value_of: F) {
-        let mut min = self.min;
-        let mut max = self.max;
-        let mut added_weight = 0.0_f64;
-        let raw_cap = self.raw_buffer_capacity;
-        for (wi, &bits) in presence.iter().enumerate() {
-            if bits == 0 {
-                continue;
-            }
-            let base = wi << 6;
-            if bits == u64::MAX {
-                if self.unweighted_buf.len() + 64 < raw_cap {
-                    self.unweighted_buf.reserve(64);
-                    for off in 0..64 {
-                        let value = value_of(base + off);
-                        if !value.is_finite() {
-                            continue;
-                        }
-                        if value < min {
-                            min = value;
-                        }
-                        if value > max {
-                            max = value;
-                        }
-                        self.unweighted_buf.push(value);
-                        added_weight += 1.0;
-                    }
-                } else {
-                    for off in 0..64 {
-                        let value = value_of(base + off);
-                        if !value.is_finite() {
-                            continue;
-                        }
-                        if value < min {
-                            min = value;
-                        }
-                        if value > max {
-                            max = value;
-                        }
-                        self.unweighted_buf.push(value);
-                        added_weight += 1.0;
-                        if self.unweighted_buf.len() >= raw_cap {
-                            self.pending_weight += added_weight;
-                            added_weight = 0.0;
-                            self.compress();
-                        }
-                    }
-                }
-            } else {
-                let mut w = bits;
-                while w != 0 {
-                    let bit = w.trailing_zeros() as usize;
-                    w &= w - 1;
-                    let value = value_of(base + bit);
-                    if !value.is_finite() {
-                        continue;
-                    }
-                    if value < min {
-                        min = value;
-                    }
-                    if value > max {
-                        max = value;
-                    }
-                    self.unweighted_buf.push(value);
-                    added_weight += 1.0;
-                    if self.unweighted_buf.len() >= raw_cap {
-                        self.pending_weight += added_weight;
-                        added_weight = 0.0;
-                        self.compress();
-                    }
-                }
-            }
-        }
-        self.pending_weight += added_weight;
-        self.min = min;
-        self.max = max;
-    }
-
-    /// Flushes all pending observations and deterministically merges centroids using `k_1`.
-    pub fn compress(&mut self) {
-        if self.pending.is_empty() && self.unweighted_buf.is_empty() && self.centroids.len() <= 1 {
-            return;
-        }
-
-        let total = self.total_weight + self.pending_weight;
-        self.pending_weight = 0.0;
-        self.total_weight = total;
-
-        if (self.centroids.is_empty() && self.pending.is_empty() && self.unweighted_buf.is_empty())
-            || total <= 0.0
-        {
-            return;
-        }
-
-        let mut pending = core::mem::take(&mut self.pending);
-        let mut raw = core::mem::take(&mut self.unweighted_buf);
-        if pending.len() > 1 {
-            pending.sort_unstable_by(|a, b| a.mean.total_cmp(&b.mean));
-        }
-        if raw.len() > 1 {
-            raw.sort_unstable_by(f64::total_cmp);
-        }
-        let mut centroids = core::mem::take(&mut self.centroids);
-
-        // 3-way sorted merge across `centroids`, `pending`, and `unweighted_buf` without allocating
-        // 16-byte `Centroid` structs for buffered unweighted observations.
-        let mut ci = 0_usize;
-        let mut pi = 0_usize;
-        let mut ri = 0_usize;
-        let c_len = centroids.len();
-        let p_len = pending.len();
-        let r_len = raw.len();
-        let mut next_sorted =
-            |centroids: &[Centroid], pending: &[Centroid], raw: &[f64]| -> Option<Centroid> {
-                let mut best_src: u8 = 0; // 1=centroids, 2=pending, 3=raw
-                let mut best_mean = f64::INFINITY;
-                if ci < c_len {
-                    best_src = 1;
-                    best_mean = centroids[ci].mean;
-                }
-                if pi < p_len && (best_src == 0 || pending[pi].mean.total_cmp(&best_mean).is_lt()) {
-                    best_src = 2;
-                    best_mean = pending[pi].mean;
-                }
-                if ri < r_len && (best_src == 0 || raw[ri].total_cmp(&best_mean).is_lt()) {
-                    best_src = 3;
-                }
-                match best_src {
-                    1 => {
-                        let c = centroids[ci];
-                        ci += 1;
-                        Some(c)
-                    }
-                    2 => {
-                        let p = pending[pi];
-                        pi += 1;
-                        Some(p)
-                    }
-                    3 => {
-                        let mean = raw[ri];
-                        ri += 1;
-                        Some(Centroid { mean, weight: 1.0 })
-                    }
-                    _ => None,
-                }
-            };
-
-        let mut merged = core::mem::take(&mut self.merge_buf);
-        merged.clear();
-        let min_cap = (self.compression * 2.0) as usize + 4;
-        if merged.capacity() < min_cap {
-            merged.reserve(min_cap - merged.capacity());
-        }
-        let mut current = next_sorted(&centroids, &pending, &raw).expect("non-empty");
-        let mut weight_so_far = 0.0_f64;
-        let inv_total = 1.0 / total;
-        let mut k_limit = self.scale_k1(current.weight * inv_total) + 1.0;
-
-        while let Some(next) = next_sorted(&centroids, &pending, &raw) {
-            // `-0.0` and `+0.0` are distinct values and never share a centroid.
-            if next.mean.to_bits() == current.mean.to_bits() {
-                current.add(next.mean, next.weight);
-                continue;
-            }
-            let proposed_weight = current.weight + next.weight;
-            let q = (weight_so_far + proposed_weight) * inv_total;
-            let k_next = self.scale_k1(q);
-            if k_next <= k_limit {
-                current.add(next.mean, next.weight);
-            } else {
-                weight_so_far += current.weight;
-                merged.push(current);
-                current = next;
-                k_limit = self.scale_k1(weight_so_far * inv_total) + 1.0;
-            }
-        }
-        merged.push(current);
-        self.centroids = merged;
-        centroids.clear();
-        self.merge_buf = centroids;
-        pending.clear();
-        self.pending = pending;
-        raw.clear();
-        self.unweighted_buf = raw;
-    }
-
-    /// The `k_1` scale function: `(compression / (2 * PI)) * asin(2*q - 1)`.
-    #[inline]
-    fn scale_k1(&self, q: f64) -> f64 {
-        let clamped = (2.0 * q - 1.0).clamp(-1.0, 1.0);
-        (self.compression / (2.0 * PI)) * clamped.asin()
-    }
-
-    /// Merges another [`TDigest`] into `self` associatively.
-    pub fn merge(&mut self, other: &Self) {
-        if other.is_empty() {
-            return;
-        }
-        if other.min < self.min {
-            self.min = other.min;
-        }
-        if other.max > self.max {
-            self.max = other.max;
-        }
-        self.pending.extend_from_slice(&other.centroids);
-        self.pending.extend_from_slice(&other.pending);
-        self.unweighted_buf.extend_from_slice(&other.unweighted_buf);
-        self.pending_weight += other.total_weight + other.pending_weight;
-        self.compress();
-    }
-
-    /// Estimates the value at percentile `p ∈ 0.0..=100.0`, returning `None` if empty.
-    #[must_use]
-    pub fn quantile(&mut self, p: f64) -> Option<f64> {
-        self.compress();
-        if self.centroids.is_empty() || self.total_weight <= 0.0 {
-            return None;
-        }
-        if self.centroids.len() == 1 {
-            return Some(self.centroids[0].mean.clamp(self.min, self.max));
-        }
-        let q = (p / 100.0).clamp(0.0, 1.0);
-        if q == 0.0 {
-            return Some(self.min);
-        }
-        if q == 1.0 {
-            return Some(self.max);
-        }
-
-        let index = q * self.total_weight;
-        let first = &self.centroids[0];
-        if index < first.weight * 0.5 {
-            let frac = index / (first.weight * 0.5);
-            return Some(lerp(self.min, first.mean, frac).clamp(self.min, self.max));
-        }
-
-        let mut weight_so_far = first.weight * 0.5;
-        for pair in self.centroids.windows(2) {
-            let left = &pair[0];
-            let right = &pair[1];
-            let dw = (left.weight + right.weight) * 0.5;
-            if weight_so_far + dw > index {
-                // Match OpenSearch MergingDigest singleton handling so exact single-point
-                // centroids return exact sample values instead of interpolating between them.
-                let left_unit = if left.weight == 1.0 {
-                    if index - weight_so_far < 0.5 {
-                        return Some(left.mean.clamp(self.min, self.max));
-                    }
-                    0.5
-                } else {
-                    0.0
-                };
-                let right_unit = if right.weight == 1.0 {
-                    if weight_so_far + dw - index <= 0.5 {
-                        return Some(right.mean.clamp(self.min, self.max));
-                    }
-                    0.5
-                } else {
-                    0.0
-                };
-                let z1 = index - weight_so_far - left_unit;
-                let z2 = weight_so_far + dw - index - right_unit;
-                let denom = z1 + z2;
-                if denom <= 0.0 {
-                    return Some(left.mean.clamp(self.min, self.max));
-                }
-                return Some(
-                    ((left.mean * z2 + right.mean * z1) / denom).clamp(self.min, self.max),
-                );
-            }
-            weight_so_far += dw;
-        }
-
-        let last = self.centroids.last().expect("len >= 2");
-        if last.weight == 1.0 {
-            return Some(self.max);
-        }
-        let z = index - weight_so_far;
-        let half = last.weight * 0.5;
-        if half <= 0.0 {
-            return Some(self.max);
-        }
-        let frac = (z / half).clamp(0.0, 1.0);
-        Some(lerp(last.mean, self.max, frac).clamp(self.min, self.max))
-    }
-
-    /// Estimates the cumulative percentile rank (`0.0..=100.0`) of `value`, returning `None` if
-    /// empty.
-    #[must_use]
-    pub fn cdf_percent(&mut self, value: f64) -> Option<f64> {
-        self.compress();
-        if self.centroids.is_empty() || self.total_weight <= 0.0 {
-            return None;
-        }
-        if value < self.min {
-            return Some(0.0);
-        }
-        if value >= self.max {
-            return Some(100.0);
-        }
-        if self.centroids.len() == 1 {
-            return Some(if value >= self.centroids[0].mean {
-                100.0
-            } else {
-                0.0
-            });
-        }
-
-        let first = &self.centroids[0];
-        if value < first.mean {
-            if first.weight == 1.0 {
-                return Some(0.0);
-            }
-            let span = first.mean - self.min;
-            let frac = if span <= 0.0 {
-                1.0
-            } else {
-                (value - self.min) / span
-            };
-            let w = frac * (first.weight * 0.5);
-            return Some((100.0 * w / self.total_weight).clamp(0.0, 100.0));
-        }
-
-        let mut weight_so_far = first.weight * 0.5;
-        for pair in self.centroids.windows(2) {
-            let left = &pair[0];
-            let right = &pair[1];
-            let dw = (left.weight + right.weight) * 0.5;
-            if value < right.mean {
-                // Match OpenSearch MergingDigest singleton handling for exact step CDFs.
-                if left.weight == 1.0 && right.weight == 1.0 {
-                    return Some(
-                        (100.0 * (weight_so_far + 0.5) / self.total_weight).clamp(0.0, 100.0),
-                    );
-                }
-                let left_unit = if left.weight == 1.0 { 0.5 } else { 0.0 };
-                let right_unit = if right.weight == 1.0 { 0.5 } else { 0.0 };
-                let span = right.mean - left.mean;
-                let frac = if span <= 0.0 {
-                    1.0
-                } else {
-                    (value - left.mean) / span
-                };
-                let w = weight_so_far + left_unit + frac * (dw - left_unit - right_unit);
-                return Some((100.0 * w / self.total_weight).clamp(0.0, 100.0));
-            }
-            weight_so_far += dw;
-        }
-
-        let last = self.centroids.last().expect("len >= 2");
-        if last.weight == 1.0 {
-            return Some(100.0);
-        }
-        let span = self.max - last.mean;
-        let frac = if span <= 0.0 {
-            1.0
-        } else {
-            (value - last.mean) / span
-        };
-        let w = weight_so_far + frac * (last.weight * 0.5);
-        Some((100.0 * w / self.total_weight).clamp(0.0, 100.0))
-    }
-
-    /// Returns the estimated heap footprint of this digest in bytes.
-    #[must_use]
-    pub fn estimated_bytes(&self) -> u64 {
-        let base = core::mem::size_of::<Self>() as u64;
-        let c = self
-            .centroids
-            .capacity()
-            .saturating_mul(core::mem::size_of::<Centroid>());
-        let mb = self
-            .merge_buf
-            .capacity()
-            .saturating_mul(core::mem::size_of::<Centroid>());
-        let p = self
-            .pending
-            .capacity()
-            .saturating_mul(core::mem::size_of::<Centroid>());
-        let r = self
-            .unweighted_buf
-            .capacity()
-            .saturating_mul(core::mem::size_of::<f64>());
-        base.saturating_add((c + mb + p + r) as u64)
-    }
-}
-
-#[inline]
-fn lerp(a: f64, b: f64, t: f64) -> f64 {
-    if a.to_bits() == b.to_bits() {
-        return a;
-    }
-    a + (b - a) * t
+    deviations.quantile(50.0)
 }
 
 /// Computes the number of IEEE-754 mantissa sub-bucket bits for HDR `sig_digits ∈ 1..=5`.
@@ -1085,7 +428,7 @@ impl PercentileSketch {
             return;
         }
         match self {
-            Self::TDigest(td) => td.push_weighted(value, repeat as f64),
+            Self::TDigest(td) => td.push_repeated(value, repeat),
             Self::Hdr(hdr) => {
                 for _ in 0..repeat {
                     hdr.record(value);
@@ -1210,6 +553,15 @@ impl PercentileSketch {
         }
     }
 
+    /// The sketch a final reduce of this one gives, which results are read from.
+    #[must_use]
+    pub(crate) fn reduced(&self) -> Self {
+        match self {
+            Self::TDigest(td) => Self::TDigest(td.reduced()),
+            Self::Hdr(h) => Self::Hdr(h.clone()),
+        }
+    }
+
     /// Computes the quantile at `p ∈ 0.0..=100.0`.
     #[must_use]
     pub fn quantile(&mut self, p: f64) -> Option<f64> {
@@ -1310,7 +662,7 @@ impl MetricAccumulator for PercentilesAccumulator {
     }
 
     fn finalize(&self) -> Self::Output {
-        let mut sketch = self.sketch.clone();
+        let mut sketch = self.sketch.reduced();
         let result = if self.spec.keyed {
             let mut map = BTreeMap::new();
             for &p in &self.spec.percents {
@@ -1410,7 +762,7 @@ impl MetricAccumulator for PercentileRanksAccumulator {
     }
 
     fn finalize(&self) -> Self::Output {
-        let mut sketch = self.sketch.clone();
+        let mut sketch = self.sketch.reduced();
         let result = if self.spec.keyed {
             let mut map = BTreeMap::new();
             for &v in &self.spec.values {

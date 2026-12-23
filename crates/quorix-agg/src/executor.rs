@@ -924,16 +924,13 @@ where
                 let mut global = PercentilesAccumulator::new(spec.clone());
                 tracker.reserve(global.estimated_bytes())?;
                 for (seg_idx, segment) in segments.iter().enumerate() {
-                    let mut seg_acc = PercentilesAccumulator::new(spec.clone());
-                    tracker.reserve(seg_acc.estimated_bytes())?;
-                    seg_acc.accumulate_segment(
+                    global.accumulate_segment(
                         seg_idx,
                         segment.as_ref(),
                         sec,
                         &mut tracker,
                         &mut fill_mask,
                     )?;
-                    global.merge(&seg_acc);
                     global.account_growth(&mut tracker)?;
                 }
                 out.insert(name.clone(), AggResult::Metric(global.finalize()));
@@ -942,16 +939,13 @@ where
                 let mut global = PercentileRanksAccumulator::new(spec.clone());
                 tracker.reserve(global.estimated_bytes())?;
                 for (seg_idx, segment) in segments.iter().enumerate() {
-                    let mut seg_acc = PercentileRanksAccumulator::new(spec.clone());
-                    tracker.reserve(seg_acc.estimated_bytes())?;
-                    seg_acc.accumulate_segment(
+                    global.accumulate_segment(
                         seg_idx,
                         segment.as_ref(),
                         sec,
                         &mut tracker,
                         &mut fill_mask,
                     )?;
-                    global.merge(&seg_acc);
                     global.account_growth(&mut tracker)?;
                 }
                 out.insert(name.clone(), AggResult::Metric(global.finalize()));
@@ -1870,37 +1864,14 @@ fn collect_numeric_values(
     Ok(values)
 }
 
-fn sorted_median(sorted: &[f64]) -> Option<f64> {
-    let n = sorted.len();
-    if n == 0 {
-        return None;
-    }
-    let mid = n / 2;
-    if n % 2 == 1 {
-        Some(sorted[mid])
-    } else {
-        Some(f64::midpoint(sorted[mid - 1], sorted[mid]))
-    }
-}
-
 fn execute_median_absolute_deviation(
     spec: &MedianAbsoluteDeviationSpec,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
     fill_mask: &mut dyn FnMut(usize, u32, &mut SelectionMask),
 ) -> QuorixResult<MetricResult> {
-    let mut values = collect_numeric_values(&spec.field, spec.missing, segments, sec, fill_mask)?;
-    if values.is_empty() {
-        return Ok(MetricResult::Single {
-            value: None,
-            value_as_string: None,
-        });
-    }
-    values.sort_unstable_by(f64::total_cmp);
-    let median = sorted_median(&values).unwrap_or(0.0);
-    let mut devs: Vec<f64> = values.iter().map(|&v| (v - median).abs()).collect();
-    devs.sort_unstable_by(f64::total_cmp);
-    let mad = sorted_median(&devs);
+    let values = collect_numeric_values(&spec.field, spec.missing, segments, sec, fill_mask)?;
+    let mad = crate::percentiles::median_absolute_deviation(&values, spec.compression);
     let value_as_string = format_optional_value(mad, spec.format.as_deref());
     Ok(MetricResult::Single {
         value: mad,
