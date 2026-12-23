@@ -9,6 +9,7 @@ pub mod bytecode;
 pub mod context;
 pub mod doc_values_bridge;
 pub mod error;
+mod ingest_processors;
 pub mod ir;
 pub mod jit;
 pub mod lexer;

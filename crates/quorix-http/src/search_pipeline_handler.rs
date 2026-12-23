@@ -42,7 +42,25 @@ fn op_put_pipeline(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> 
             reason: "missing search pipeline id path parameter".to_owned(),
         })?
         .to_owned();
-    let def = SearchPipelineDefinition::parse(&id, ctx.effective_body.as_ref())?;
+    let def = match SearchPipelineDefinition::parse(&id, ctx.effective_body.as_ref()) {
+        Ok(def) => def,
+        Err(QuorixError::Parsing { reason, .. }) => {
+            let cause = serde_json::json!({"type": "parse_exception", "reason": reason});
+            let body = serde_json::json!({
+                "error": {
+                    "root_cause": [cause.clone()],
+                    "type": "parse_exception",
+                    "reason": cause["reason"],
+                },
+                "status": 400
+            });
+            return Ok(json_response(
+                StatusCode::BAD_REQUEST,
+                Bytes::from(body.to_string()),
+            ));
+        }
+        Err(other) => return Err(other),
+    };
     engine.put_search_pipeline(def)?;
     Ok(json_response(
         StatusCode::OK,

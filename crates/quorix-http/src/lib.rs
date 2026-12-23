@@ -43,6 +43,7 @@ pub mod indices_ops;
 pub mod indices_ops_handler;
 pub mod ingest;
 pub mod ingest_handler;
+mod ingest_update;
 pub mod ingestion_handler;
 mod inner_hits;
 #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
@@ -82,6 +83,7 @@ pub mod security_gate;
 mod security_token_handler;
 pub mod segment_sink;
 pub mod server;
+pub mod snapshot_backend;
 pub mod snapshot_handler;
 mod sort_unmapped;
 pub mod sql_ppl_handler;

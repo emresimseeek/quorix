@@ -617,6 +617,8 @@ impl SmEngine {
             indices: policy.indices.clone(),
             include_global_state: true,
             wait_for_completion: true,
+            metadata_json: None,
+            ignore_unavailable: false,
         };
         snapshot_engine
             .create_snapshot(&policy.repository, &snap_name, &req, backend)

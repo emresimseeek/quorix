@@ -127,6 +127,16 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
+            let config_dir = args
+                .config_path
+                .as_deref()
+                .and_then(std::path::Path::parent)
+                .filter(|p| !p.as_os_str().is_empty())
+                .map_or_else(
+                    || std::path::PathBuf::from("config"),
+                    std::path::Path::to_path_buf,
+                );
+            quorix_http::ingest::geoip::set_database_dir(config_dir.join("ingest-geoip"));
             let runtime = match tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .thread_keep_alive(BLOCKING_THREAD_KEEP_ALIVE)

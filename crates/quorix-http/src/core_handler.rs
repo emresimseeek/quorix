@@ -574,6 +574,11 @@ impl<F> CoreHttpHandler<F> {
         let refresh = RefreshPolicy::parse(ctx.query.extra.get("refresh").map(String::as_str))?;
         let require_alias = param_bool(&ctx.query.extra, "require_alias", false)?;
         let wait_for_active_shards = ctx.query.extra.get("wait_for_active_shards").cloned();
+        if ctx.query.extra.contains_key("batch_size") {
+            return Err(QuorixError::IllegalArgument {
+                reason: "request [/_bulk] contains unrecognized parameter: [batch_size]".to_owned(),
+            });
+        }
         let payload = ctx.effective_body.clone();
         if payload.trim_ascii().is_empty() {
             return Err(QuorixError::Parsing {
@@ -1845,6 +1850,12 @@ fn active_search_pipeline(
     requested: Option<&str>,
     indices: &[String],
 ) -> QuorixResult<Option<Arc<quorix_search::SearchPipelineDefinition>>> {
+    if let Some(json) =
+        requested.and_then(|r| r.strip_prefix(crate::search_dsl::INLINE_PIPELINE_MARK))
+    {
+        return quorix_search::SearchPipelineDefinition::parse("_ad_hoc_pipeline", json.as_bytes())
+            .map(|p| Some(Arc::new(p)));
+    }
     let id = match requested {
         Some(id) => Some(id.to_owned()),
         None => engine.resolve_default_search_pipeline(indices),
@@ -3336,6 +3347,7 @@ fn execute_bulk(
     // A denied item never reaches a pipeline or a write path: it already has its result.
     let mut preprocessed: Vec<Option<PreprocessedBulkItem>> =
         denied.into_iter().map(|denied| denied.map(Err)).collect();
+    let mut ingest_started: Option<std::time::Instant> = None;
     {
         let mut groups: BTreeMap<(Option<String>, Option<String>), Vec<usize>> = BTreeMap::new();
         // Hoist pipeline resolution once per distinct `(index, override_pipeline)` per bulk.
@@ -3364,6 +3376,7 @@ fn execute_bulk(
             }
         }
         if !groups.is_empty() {
+            ingest_started = Some(std::time::Instant::now());
             let state = engine.metadata_store().current_state();
             let neural = engine.effective_neural_provider();
             for ((initial, final_p), idxs) in groups {
@@ -3421,6 +3434,8 @@ fn execute_bulk(
             }
         }
     }
+    let ingest_took =
+        ingest_started.map(|at| u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX));
 
     // Pass 2: execute with strict per-item partial-success semantics. Eligible `index`/`create`
     // items targeting one existing index run through the concurrent hoisted-target fast path;
@@ -3702,6 +3717,7 @@ fn execute_bulk(
                                 Some(id) => {
                                     parse_update_body(source).and_then(|(mut req, body_filter)| {
                                         req.retry_on_conflict = item.retry_on_conflict;
+                                        req.via_bulk = true;
                                         let filter = match &item.source_filter {
                                             Some(raw) => serde_json::from_str(raw)
                                                 .map_err(|err| QuorixError::Parsing {
@@ -3863,6 +3879,10 @@ fn execute_bulk(
     let mut out = Vec::with_capacity(results.len() + 64);
     out.extend_from_slice(b"{\"took\":");
     write_u64(&mut out, took);
+    if let Some(ms) = ingest_took {
+        out.extend_from_slice(b",\"ingest_took\":");
+        write_u64(&mut out, ms);
+    }
     out.extend_from_slice(b",\"errors\":");
     write_bool(&mut out, errors);
     out.extend_from_slice(b",\"items\":[");

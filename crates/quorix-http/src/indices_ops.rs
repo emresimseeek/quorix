@@ -574,8 +574,24 @@ fn copyable(key: &str) -> bool {
         || key.starts_with("index.analysis."))
 }
 
+/// Id, source and routing of a document that is copied to another index.
+pub(crate) type CopiedDoc = (String, Vec<u8>, Option<String>);
+
+/// The create body that makes an index like `meta` again, and its blocks, which are applied
+/// once the documents are written.
+pub(crate) fn snapshot_create_body(meta: &IndexMetadata) -> QuorixResult<ResizeBody> {
+    let request = ResizeRequest {
+        settings: BTreeMap::from([(
+            "index.number_of_replicas".to_owned(),
+            serde_json::Value::from(meta.settings.number_of_replicas),
+        )]),
+        aliases: None,
+    };
+    build_resize_create_body(meta, meta.settings.number_of_shards, &request)
+}
+
 /// Create body of a resize target and the blocks to apply once the documents are copied.
-type ResizeBody = (Vec<u8>, Vec<(String, String)>);
+pub(crate) type ResizeBody = (Vec<u8>, Vec<(String, String)>);
 
 /// The create body of the target of a resize: the mapping and settings of the source, changed by
 /// the request. The blocks of the final settings come back separately, because they are applied
@@ -779,8 +795,14 @@ impl SingleNodeEngine {
     /// Copies every live document from `source` to `target` (both flushed segments and buffered
     /// unrefreshed docs) and refreshes `target`.
     fn copy_index_docs(&self, source: &str, target: &str) -> QuorixResult<u64> {
+        let docs = self.collect_index_docs(source)?;
+        self.write_index_docs(target, docs)
+    }
+
+    /// Every live document of `source`, including buffered ones.
+    pub(crate) fn collect_index_docs(&self, source: &str) -> QuorixResult<Vec<CopiedDoc>> {
         let src_shard = self.shard(source)?;
-        let docs: Vec<(String, Vec<u8>, Option<String>)> = {
+        let docs: Vec<CopiedDoc> = {
             let mut state = Self::lock(&src_shard);
             let mut collected: BTreeMap<String, (Vec<u8>, Option<String>)> = BTreeMap::new();
             let sec = SecurityContext::unrestricted();
@@ -827,7 +849,11 @@ impl SingleNodeEngine {
                 .map(|(id, (src, routing))| (id, src, routing))
                 .collect()
         };
+        Ok(docs)
+    }
 
+    /// Indexes `docs` into `target` and refreshes it.
+    pub(crate) fn write_index_docs(&self, target: &str, docs: Vec<CopiedDoc>) -> QuorixResult<u64> {
         let count = docs.len() as u64;
         for (id, src, routing) in docs {
             let opts = WriteOptions {

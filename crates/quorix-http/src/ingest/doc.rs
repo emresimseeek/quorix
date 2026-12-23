@@ -123,9 +123,100 @@ pub struct IngestDoc {
     pub source: BTreeMap<String, IngestValue>,
     pub ingest_meta: BTreeMap<String, IngestValue>,
     pub dropped: bool,
+    /// `_version`, `_version_type`, `_if_seq_no` and `_if_primary_term` of the request.
+    pub version: Option<i64>,
+    pub version_type: Option<String>,
+    pub if_seq_no: Option<i64>,
+    pub if_primary_term: Option<i64>,
+    /// Ids of the pipelines that run on this document, innermost last.
+    pub executed: Vec<String>,
+}
+
+/// The current time as an ISO 8601 string with milliseconds in UTC.
+#[must_use]
+pub fn now_iso() -> String {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0));
+    let days = ms.div_euclid(86_400_000);
+    let rem = ms.rem_euclid(86_400_000);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z",
+        rem / 3_600_000,
+        rem / 60_000 % 60,
+        rem / 1000 % 60,
+        rem % 1000
+    )
 }
 
 impl IngestDoc {
+    /// The write options of the request with what the pipeline changed in the document metadata,
+    /// or `None` when it changed nothing.
+    #[must_use]
+    pub fn write_options(
+        &self,
+        base: &crate::engine::WriteOptions,
+    ) -> Option<crate::engine::WriteOptions> {
+        let version = self.version.and_then(|v| u64::try_from(v).ok());
+        if version == base.version
+            && self.version_type == base.version_type
+            && self.if_seq_no == base.if_seq_no
+            && self.routing == base.routing
+            && self.if_primary_term.and_then(|v| u64::try_from(v).ok()) == base.if_primary_term
+        {
+            return None;
+        }
+        let mut opts = base.clone();
+        opts.version = version;
+        opts.version_type.clone_from(&self.version_type);
+        opts.if_seq_no = self.if_seq_no;
+        opts.if_primary_term = self.if_primary_term.and_then(|v| u64::try_from(v).ok());
+        opts.routing.clone_from(&self.routing);
+        Some(opts)
+    }
+}
+
+impl IngestDoc {
+    /// Takes the version and concurrency settings of the request, so processors see them.
+    pub fn seed_write_options(&mut self, opts: &crate::engine::WriteOptions) {
+        self.version = opts.version.and_then(|v| i64::try_from(v).ok());
+        self.version_type.clone_from(&opts.version_type);
+        self.if_seq_no = opts.if_seq_no;
+        self.if_primary_term = opts.if_primary_term.and_then(|v| i64::try_from(v).ok());
+    }
+
+    /// A document with the given parts and the ingest timestamp.
+    #[must_use]
+    pub fn new(
+        index: String,
+        id: Option<String>,
+        routing: Option<String>,
+        source: BTreeMap<String, IngestValue>,
+    ) -> Self {
+        Self {
+            index,
+            id,
+            routing,
+            source,
+            ingest_meta: BTreeMap::from([("timestamp".to_owned(), IngestValue::Str(now_iso()))]),
+            dropped: false,
+            version: None,
+            version_type: None,
+            if_seq_no: None,
+            if_primary_term: None,
+            executed: Vec::new(),
+        }
+    }
+
     /// Creates an [`IngestDoc`] by streaming-parsing raw JSON `_source` bytes.
     pub fn from_json_source(
         index: impl Into<String>,
@@ -153,8 +244,13 @@ impl IngestDoc {
             id,
             routing,
             source,
-            ingest_meta: BTreeMap::new(),
+            ingest_meta: BTreeMap::from([("timestamp".to_owned(), IngestValue::Str(now_iso()))]),
             dropped: false,
+            version: None,
+            version_type: None,
+            if_seq_no: None,
+            if_primary_term: None,
+            executed: Vec::new(),
         })
     }
 
@@ -185,6 +281,10 @@ impl IngestDoc {
             "_index" => Some(IngestValue::Str(self.index.clone())),
             "_id" => self.id.clone().map(IngestValue::Str),
             "_routing" => self.routing.clone().map(IngestValue::Str),
+            "_version" => self.version.map(IngestValue::Int),
+            "_version_type" => self.version_type.clone().map(IngestValue::Str),
+            "_if_seq_no" => self.if_seq_no.map(IngestValue::Int),
+            "_if_primary_term" => self.if_primary_term.map(IngestValue::Int),
             _ => self.get_field(path).cloned(),
         }
     }
@@ -196,6 +296,10 @@ impl IngestDoc {
             "_index" => true,
             "_id" => self.id.is_some(),
             "_routing" => self.routing.is_some(),
+            "_version" => self.version.is_some(),
+            "_version_type" => self.version_type.is_some(),
+            "_if_seq_no" => self.if_seq_no.is_some(),
+            "_if_primary_term" => self.if_primary_term.is_some(),
             _ => self.get_field(path).is_some(),
         }
     }
@@ -221,6 +325,32 @@ impl IngestDoc {
                 };
                 Ok(())
             }
+            "_version" | "_if_seq_no" | "_if_primary_term" => {
+                let n = match &value {
+                    IngestValue::Int(i) => Some(*i),
+                    IngestValue::Null => None,
+                    other => Some(other.to_string_value().parse::<i64>().map_err(|_| {
+                        QuorixError::IllegalArgument {
+                            reason: format!(
+                                "Failed to parse parameter [{path}], only int or long is accepted"
+                            ),
+                        }
+                    })?),
+                };
+                match path {
+                    "_version" => self.version = n,
+                    "_if_seq_no" => self.if_seq_no = n,
+                    _ => self.if_primary_term = n,
+                }
+                Ok(())
+            }
+            "_version_type" => {
+                self.version_type = match value {
+                    IngestValue::Null => None,
+                    other => Some(other.to_string_value()),
+                };
+                Ok(())
+            }
             _ => {
                 if let Some(rest) = path.strip_prefix("_ingest.") {
                     set_dotted_map(&mut self.ingest_meta, rest, value)
@@ -236,6 +366,10 @@ impl IngestDoc {
         match path {
             "_id" => self.id.take().map(IngestValue::Str),
             "_routing" => self.routing.take().map(IngestValue::Str),
+            "_version" => self.version.take().map(IngestValue::Int),
+            "_version_type" => self.version_type.take().map(IngestValue::Str),
+            "_if_seq_no" => self.if_seq_no.take().map(IngestValue::Int),
+            "_if_primary_term" => self.if_primary_term.take().map(IngestValue::Int),
             _ => {
                 if let Some(rest) = path.strip_prefix("_ingest.") {
                     remove_dotted_map(&mut self.ingest_meta, rest)
@@ -294,6 +428,22 @@ impl IngestDoc {
             write_key(out, "_routing");
             write_json_str(out, routing);
         }
+        for (key, num) in [
+            ("_version", self.version),
+            ("_if_seq_no", self.if_seq_no),
+            ("_if_primary_term", self.if_primary_term),
+        ] {
+            if let Some(n) = num {
+                out.push(b',');
+                write_key(out, key);
+                write_json_str(out, &n.to_string());
+            }
+        }
+        if let Some(ref vt) = self.version_type {
+            out.push(b',');
+            write_key(out, "_version_type");
+            write_json_str(out, vt);
+        }
         out.extend_from_slice(b",\"_source\":");
         IngestValue::Object(self.source.clone()).write_json(out);
         if !self.ingest_meta.is_empty() {
@@ -304,22 +454,25 @@ impl IngestDoc {
     }
 }
 
+fn array_index(seg: &str, len: usize) -> Option<usize> {
+    let n: usize = seg.parse().ok()?;
+    (n < len).then_some(n)
+}
+
 fn get_dotted_map<'a>(
-    mut map: &'a BTreeMap<String, IngestValue>,
+    map: &'a BTreeMap<String, IngestValue>,
     path: &str,
 ) -> Option<&'a IngestValue> {
-    let mut parts = path.split('.').peekable();
-    while let Some(seg) = parts.next() {
-        let val = map.get(seg)?;
-        if parts.peek().is_none() {
-            return Some(val);
-        }
-        match val {
-            IngestValue::Object(inner) => map = inner,
+    let mut parts = path.split('.');
+    let mut cur = map.get(parts.next()?)?;
+    for seg in parts {
+        cur = match cur {
+            IngestValue::Object(inner) => inner.get(seg)?,
+            IngestValue::Array(items) => items.get(array_index(seg, items.len())?)?,
             _ => return None,
-        }
+        };
     }
-    None
+    Some(cur)
 }
 
 fn set_dotted_map(
@@ -333,38 +486,74 @@ fn set_dotted_map(
             reason: format!("invalid field path [{path}]"),
         });
     }
-    let mut cur = map;
-    for seg in &segments[..segments.len() - 1] {
-        let entry = cur
-            .entry((*seg).to_owned())
-            .or_insert_with(|| IngestValue::Object(BTreeMap::new()));
-        if !matches!(entry, IngestValue::Object(_)) {
-            return Err(QuorixError::IllegalArgument {
-                reason: format!("field [{seg}] in path [{path}] is not an object"),
-            });
-        }
-        match entry {
-            IngestValue::Object(inner) => cur = inner,
-            _ => unreachable!(),
-        }
+    let (last, parents) = segments.split_last().expect("non-empty");
+    let not_object = |seg: &str| QuorixError::IllegalArgument {
+        reason: format!(
+            "cannot set [{last}] with parent object of type [{seg}] as part of path [{path}]"
+        ),
+    };
+    let mut cur = map
+        .entry((*parents.first().unwrap_or(last)).to_owned())
+        .or_insert_with(|| IngestValue::Object(BTreeMap::new()));
+    if parents.is_empty() {
+        *cur = value;
+        return Ok(());
     }
-    cur.insert((*segments.last().unwrap()).to_owned(), value);
-    Ok(())
+    for (n, seg) in parents.iter().enumerate().skip(1) {
+        cur = match cur {
+            IngestValue::Object(inner) => inner
+                .entry((*seg).to_owned())
+                .or_insert_with(|| IngestValue::Object(BTreeMap::new())),
+            IngestValue::Array(items) => {
+                let idx = array_index(seg, items.len()).ok_or_else(|| QuorixError::IllegalArgument {
+                    reason: format!("[{seg}] is out of bounds for array with length [{}] as part of path [{path}]", items.len()),
+                })?;
+                &mut items[idx]
+            }
+            _ => return Err(not_object(parents[n - 1])),
+        };
+    }
+    match cur {
+        IngestValue::Object(inner) => {
+            inner.insert((*last).to_owned(), value);
+            Ok(())
+        }
+        IngestValue::Array(items) => {
+            let idx = array_index(last, items.len()).ok_or_else(|| QuorixError::IllegalArgument {
+                reason: format!("[{last}] is out of bounds for array with length [{}] as part of path [{path}]", items.len()),
+            })?;
+            items[idx] = value;
+            Ok(())
+        }
+        _ => Err(not_object(parents[parents.len() - 1])),
+    }
 }
 
 fn remove_dotted_map(map: &mut BTreeMap<String, IngestValue>, path: &str) -> Option<IngestValue> {
     let segments: Vec<&str> = path.split('.').collect();
-    if segments.is_empty() {
-        return None;
-    }
-    let mut cur = map;
-    for seg in &segments[..segments.len() - 1] {
-        match cur.get_mut(*seg) {
-            Some(IngestValue::Object(inner)) => cur = inner,
+    let (last, parents) = segments.split_last()?;
+    let Some((first, rest)) = parents.split_first() else {
+        return map.remove(*last);
+    };
+    let mut cur = map.get_mut(*first)?;
+    for seg in rest {
+        cur = match cur {
+            IngestValue::Object(inner) => inner.get_mut(*seg)?,
+            IngestValue::Array(items) => {
+                let idx = array_index(seg, items.len())?;
+                &mut items[idx]
+            }
             _ => return None,
-        }
+        };
     }
-    cur.remove(*segments.last()?)
+    match cur {
+        IngestValue::Object(inner) => inner.remove(*last),
+        IngestValue::Array(items) => {
+            let idx = array_index(last, items.len())?;
+            Some(items.remove(idx))
+        }
+        _ => None,
+    }
 }
 
 /// Streaming zero-DOM parser converting UTF-8 JSON bytes into an [`IngestValue`] via

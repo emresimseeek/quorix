@@ -435,6 +435,8 @@ pub struct NodeConfig {
     pub path_logs: Option<PathBuf>,
     /// Optional snapshot repository directory (`path.repo`).
     pub path_repo: Option<PathBuf>,
+    /// Patterns of `repositories.url.allowed_urls`.
+    pub repo_allowed_urls: Vec<String>,
     /// Workload memory budget profile (`node.memory.profile`).
     pub memory_profile: MemoryProfile,
     /// Optional explicit memory ceiling override (`quorix.memory.limit`).
@@ -506,6 +508,7 @@ impl Default for NodeConfig {
             path_data: vec![PathBuf::from("./data")],
             path_logs: None,
             path_repo: None,
+            repo_allowed_urls: Vec::new(),
             memory_profile: MemoryProfile::Balanced,
             memory_limit_bytes: None,
             index_buffer_size: None,
@@ -1444,6 +1447,17 @@ fn apply_setting(cfg: &mut NodeConfig, key: &str, value: YamlValue) -> QuorixRes
         "path.repo" => {
             cfg.path_repo = value.as_str().filter(|s| !s.is_empty()).map(PathBuf::from);
         }
+        "repositories.url.allowed_urls" => {
+            cfg.repo_allowed_urls = match value.as_str() {
+                Some(s) => s
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+                None => Vec::new(),
+            };
+        }
         "node.memory.profile" => {
             let s = value.as_str().unwrap_or_default();
             cfg.memory_profile = MemoryProfile::from_str(s)?;
@@ -1560,6 +1574,7 @@ fn classify_config_setting(key: &str, value: String) -> ConfigDiagnostic {
         "path.data",
         "path.logs",
         "path.repo",
+        "repositories.url.allowed_urls",
         "node.memory.profile",
         "quorix.memory.limit",
         "indices.memory.index_buffer_size",

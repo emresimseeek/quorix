@@ -1916,6 +1916,7 @@ impl<F> AdminHttpHandler<F> {
             "plugins",
             "ingest",
             "aggregations",
+            "search_pipelines",
             "_all",
         ];
 
@@ -2056,6 +2057,18 @@ impl<F> AdminHttpHandler<F> {
             }
             out.push(b']');
         }
+        if want_metric(metrics, "modules") {
+            out.extend_from_slice(b",\"modules\":");
+            out.extend_from_slice(&crate::ingest::node_info::modules_json());
+        }
+        if want_metric(metrics, "search_pipelines") {
+            out.extend_from_slice(b",\"search_pipelines\":");
+            out.extend_from_slice(&crate::ingest::node_info::search_pipelines_json());
+        }
+        if want_metric(metrics, "ingest") {
+            out.extend_from_slice(b",\"ingest\":");
+            out.extend_from_slice(&crate::ingest::node_info::ingest_json());
+        }
         out.push(b'}');
         out
     }
@@ -2164,6 +2177,9 @@ fn node_stats_json(
     }
     if want_metric(metrics, "http") {
         out.extend_from_slice(b",\"http\":{\"current_open\":1,\"total_opened\":1}");
+    }
+    if want_metric(metrics, "ingest") {
+        crate::ingest::node_info::write_ingest_stats(&mut out);
     }
     if want_metric(metrics, "breakers") {
         out.extend_from_slice(b",\"breakers\":{}");

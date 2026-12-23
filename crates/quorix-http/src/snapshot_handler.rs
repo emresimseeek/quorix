@@ -12,6 +12,8 @@ use hyper::header::{CONTENT_TYPE, HeaderValue};
 use hyper::{Response, StatusCode};
 use quorix_common::QuorixResult;
 use quorix_plugins::snapshot::json::escape_json;
+
+use crate::snapshot_backend::EngineSnapshotBackend;
 use quorix_plugins::{CreateSnapshotRequest, RestoreRequest, SnapshotError, SnapshotManifest};
 
 use crate::engine::SingleNodeEngine;
@@ -40,16 +42,48 @@ fn snap_err_resp(err: &SnapshotError) -> Resp {
     json_resp(status, body)
 }
 
-fn render_status_list(manifests: &[SnapshotManifest]) -> String {
-    let mut out = String::from("{\"snapshots\":[");
-    for (i, m) in manifests.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
+fn render_snapshot_list(manifests: &[SnapshotManifest], verbose: bool) -> String {
+    let items: Vec<String> = manifests
+        .iter()
+        .map(|m| {
+            if verbose {
+                m.to_opensearch_json()
+            } else {
+                m.to_opensearch_json_lite()
+            }
+        })
+        .collect();
+    format!("{{\"snapshots\":[{}]}}", items.join(","))
+}
+
+fn repo_glob(pattern: &str, name: &str) -> bool {
+    let (p, n): (Vec<char>, Vec<char>) = (pattern.chars().collect(), name.chars().collect());
+    let (mut pi, mut ni) = (0, 0);
+    let (mut star, mut mark) = (None, 0);
+    while ni < n.len() {
+        if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            mark = ni;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == n[ni] {
+            pi += 1;
+            ni += 1;
+        } else if let Some(sp) = star {
+            pi = sp + 1;
+            mark += 1;
+            ni = mark;
+        } else {
+            return false;
         }
-        out.push_str(&m.to_opensearch_json());
     }
-    out.push_str("]}");
-    out
+    p[pi..].iter().all(|c| *c == '*')
+}
+
+fn flag(ctx: &HttpRequestContext, key: &str, default: bool) -> bool {
+    ctx.query
+        .extra
+        .get(key)
+        .map_or(default, |v| v == "true" || v == "1")
 }
 
 fn param<'a>(ctx: &'a HttpRequestContext, key: &str) -> Option<&'a str> {
@@ -74,12 +108,34 @@ pub async fn dispatch_snapshot(
     }
 
     let snap_engine = engine.snapshot_engine();
-    let snap_cluster = engine.snapshot_cluster();
+    let snap_backend = EngineSnapshotBackend::new(Arc::clone(engine));
     let op = ctx.matched.route.operation_group;
 
     let resp = match op {
         "snapshot.get_repository" => {
-            if let Some(repo_name) = param(ctx, "repository") {
+            let requested = param(ctx, "repository").filter(|n| !matches!(*n, "_all" | "*" | ""));
+            if let Some(patterns) = requested
+                && patterns.contains(['*', ','])
+            {
+                let wanted: Vec<&str> = patterns.split(',').map(str::trim).collect();
+                let mut out = String::from("{");
+                let mut first = true;
+                for repo in snap_engine.repositories().list() {
+                    if wanted.iter().any(|w| repo_glob(w, &repo.name)) {
+                        if !first {
+                            out.push(',');
+                        }
+                        first = false;
+                        out.push_str(&format!(
+                            "\"{}\":{}",
+                            escape_json(&repo.name),
+                            repo.to_json()
+                        ));
+                    }
+                }
+                out.push('}');
+                json_resp(200, out)
+            } else if let Some(repo_name) = requested {
                 match snap_engine.repositories().get(repo_name) {
                     Ok(repo) => {
                         let body =
@@ -221,12 +277,15 @@ pub async fn dispatch_snapshot(
                 ))));
             };
             let wait = wait_for_completion(ctx);
-            let req = match CreateSnapshotRequest::from_json(&ctx.effective_body, wait) {
+            let mut req = match CreateSnapshotRequest::from_json(&ctx.effective_body, wait) {
                 Ok(r) => r,
                 Err(e) => return Some(Ok(snap_err_resp(&e))),
             };
+            if flag(ctx, "ignore_unavailable", false) {
+                req.ignore_unavailable = true;
+            }
             match snap_engine
-                .create_snapshot(repo_name, snap_name, &req, snap_cluster.as_ref())
+                .create_snapshot(repo_name, snap_name, &req, &snap_backend)
                 .await
             {
                 Ok(manifest) => {
@@ -248,8 +307,14 @@ pub async fn dispatch_snapshot(
                     "missing repository or snapshot parameter".to_owned(),
                 ))));
             };
+            let verbose = flag(ctx, "verbose", true);
             match snap_engine.get_snapshots(repo_name, snap_name).await {
-                Ok(snaps) => json_resp(200, render_status_list(&snaps)),
+                Ok(snaps) => json_resp(200, render_snapshot_list(&snaps, verbose)),
+                Err(SnapshotError::SnapshotMissing { .. })
+                    if flag(ctx, "ignore_unavailable", false) =>
+                {
+                    json_resp(200, "{\"snapshots\":[]}".to_owned())
+                }
                 Err(e) => snap_err_resp(&e),
             }
         }
@@ -284,10 +349,7 @@ pub async fn dispatch_snapshot(
                 .clone_snapshot(repo_name, snap_name, target_snap, &filter)
                 .await
             {
-                Ok(manifest) => {
-                    let body = format!("{{\"snapshot\":{}}}", manifest.to_opensearch_json());
-                    json_resp(200, body)
-                }
+                Ok(_) => json_resp(200, "{\"acknowledged\":true}".to_owned()),
                 Err(e) => snap_err_resp(&e),
             }
         }
@@ -299,21 +361,23 @@ pub async fn dispatch_snapshot(
                     "missing repository or snapshot parameter".to_owned(),
                 ))));
             };
-            let req = match RestoreRequest::from_json(&ctx.effective_body) {
+            let mut req = match RestoreRequest::from_json(&ctx.effective_body) {
                 Ok(r) => r,
                 Err(e) => return Some(Ok(snap_err_resp(&e))),
             };
+            req.wait_for_completion = wait_for_completion(ctx);
             match snap_engine
                 .restore_snapshot(
                     repo_name,
                     snap_name,
                     &req,
-                    snap_cluster.as_ref(),
+                    &snap_backend,
                     Some(engine.plugin_registry().as_ref()),
                 )
                 .await
             {
-                Ok(result) => json_resp(200, result.to_json()),
+                Ok(result) if req.wait_for_completion => json_resp(200, result.to_json()),
+                Ok(_) => json_resp(200, "{\"accepted\":true}".to_owned()),
                 Err(e) => snap_err_resp(&e),
             }
         }
@@ -321,7 +385,19 @@ pub async fn dispatch_snapshot(
             let repo_filter = param(ctx, "repository");
             let snap_filter = param(ctx, "snapshot");
             let snaps = snap_engine.list_status(repo_filter, snap_filter);
-            json_resp(200, render_status_list(&snaps))
+            let exact = snap_filter
+                .filter(|f| !f.is_empty() && *f != "_all" && !f.contains(['*', '?', ',']));
+            if let (Some(name), Some(repo)) = (exact, repo_filter)
+                && snaps.is_empty()
+                && !flag(ctx, "ignore_unavailable", false)
+            {
+                return Some(Ok(snap_err_resp(&SnapshotError::SnapshotMissing {
+                    repository: repo.to_owned(),
+                    snapshot: name.to_owned(),
+                })));
+            }
+            let items: Vec<String> = snaps.iter().map(|m| m.to_status_json()).collect();
+            json_resp(200, format!("{{\"snapshots\":[{}]}}", items.join(",")))
         }
         _ => return None,
     };

@@ -180,7 +180,15 @@ pub enum ResponseProcessor {
     /// Truncates `response.hits` to at most `size` documents.
     TruncateHits {
         common: ProcessorCommon,
-        size: usize,
+        /// `None` takes the size the request had before `oversample` enlarged it.
+        size: Option<usize>,
+    },
+    /// Sorts an array field of each hit's `_source`.
+    Sort {
+        common: ProcessorCommon,
+        field: String,
+        target_field: String,
+        descending: bool,
     },
     /// Collapses hits sharing the same field value, keeping the highest-scoring hit per group.
     Collapse {
@@ -211,6 +219,7 @@ impl ResponseProcessor {
         match self {
             Self::RenameField { .. } => "rename_field",
             Self::TruncateHits { .. } => "truncate_hits",
+            Self::Sort { .. } => "sort",
             Self::Collapse { .. } => "collapse",
             Self::Rerank { .. } => "rerank",
             Self::RetrievalAugmentedGeneration { .. } => "retrieval_augmented_generation",
@@ -223,6 +232,7 @@ impl ResponseProcessor {
         match self {
             Self::RenameField { common, .. }
             | Self::TruncateHits { common, .. }
+            | Self::Sort { common, .. }
             | Self::Collapse { common, .. }
             | Self::Rerank { common, .. }
             | Self::RetrievalAugmentedGeneration { common, .. } => common,
@@ -585,6 +595,8 @@ struct RawOversample {
     #[serde(default)]
     factor: Option<f64>,
     #[serde(default)]
+    sample_factor: Option<f64>,
+    #[serde(default)]
     size: Option<usize>,
 }
 
@@ -628,19 +640,20 @@ fn parse_request_processor(
         "oversample" => {
             let raw: RawOversample = sonic_rs::serde::from_str(cfg_json)
                 .map_err(|e| parse_err(format!("invalid [oversample] processor: {e}")))?;
-            if let Some(f) = raw.factor
+            let factor = raw.sample_factor.or(raw.factor);
+            if let Some(f) = factor
                 && (!f.is_finite() || f <= 0.0)
             {
                 return Err(illegal(format!(
-                    "[oversample.factor] must be finite and > 0.0, got [{f}]"
+                    "[oversample.sample_factor] must be finite and > 0.0, got [{f}]"
                 )));
             }
-            if raw.factor.is_none() && raw.size.is_none() {
-                return Err(illegal("[oversample] requires [factor] or [size]"));
+            if factor.is_none() && raw.size.is_none() {
+                return Err(illegal("[oversample] requires [sample_factor] or [size]"));
             }
             Ok(RequestProcessor::Oversample {
                 common: raw.common,
-                factor: raw.factor,
+                factor,
                 size: raw.size,
             })
         }
@@ -926,7 +939,20 @@ struct RawTruncateHits {
     #[serde(default)]
     size: Option<usize>,
     #[serde(default)]
+    target_size: Option<usize>,
+    #[serde(default)]
     max_hits: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct RawSortResponse {
+    #[serde(flatten)]
+    common: ProcessorCommon,
+    field: String,
+    #[serde(default)]
+    target_field: Option<String>,
+    #[serde(default)]
+    order: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -997,13 +1023,31 @@ fn parse_response_processor(
         "truncate_hits" => {
             let raw: RawTruncateHits = sonic_rs::serde::from_str(cfg_json)
                 .map_err(|e| parse_err(format!("invalid [truncate_hits] processor: {e}")))?;
-            let size = raw
-                .size
-                .or(raw.max_hits)
-                .ok_or_else(|| illegal("[truncate_hits] requires [size] or [max_hits]"))?;
             Ok(ResponseProcessor::TruncateHits {
                 common: raw.common,
-                size,
+                size: raw.target_size.or(raw.size).or(raw.max_hits),
+            })
+        }
+        "sort" => {
+            let raw: RawSortResponse = sonic_rs::serde::from_str(cfg_json)
+                .map_err(|e| parse_err(format!("invalid [sort] processor: {e}")))?;
+            if raw.field.is_empty() {
+                return Err(illegal("[sort] requires a non-empty [field]"));
+            }
+            let descending = match raw.order.as_deref().map(str::to_ascii_lowercase).as_deref() {
+                None | Some("asc") => false,
+                Some("desc") => true,
+                Some(other) => {
+                    return Err(illegal(format!(
+                        "Sort direction [{other}] not recognized. Please use [asc] or [desc]"
+                    )));
+                }
+            };
+            Ok(ResponseProcessor::Sort {
+                target_field: raw.target_field.unwrap_or_else(|| raw.field.clone()),
+                field: raw.field,
+                common: raw.common,
+                descending,
             })
         }
         "collapse" => {
@@ -1105,6 +1149,7 @@ fn apply_request_processor(
             Ok(())
         }
         RequestProcessor::Oversample { factor, size, .. } => {
+            request.pipeline_original_size.get_or_insert(request.size);
             let new_size = if let Some(s) = size {
                 *s
             } else if let Some(f) = factor {
@@ -1142,7 +1187,9 @@ fn apply_response_processor(
         } => {
             for hit in &mut response.hits {
                 let Some(ref src) = hit.source else {
-                    if !ignore_missing {
+                    if let Some(values) = hit.fields.remove(field.as_str()) {
+                        hit.fields.insert(target_field.clone(), values);
+                    } else if !ignore_missing {
                         return Err(illegal(format!(
                             "field [{field}] not present as part of path [{field}]"
                         )));
@@ -1162,8 +1209,30 @@ fn apply_response_processor(
             Ok(())
         }
         ResponseProcessor::TruncateHits { size, .. } => {
-            if response.hits.len() > *size {
-                response.hits.truncate(*size);
+            let target = size.or_else(|| request.and_then(|r| r.pipeline_original_size));
+            if let Some(target) = target
+                && response.hits.len() > target
+            {
+                response.hits.truncate(target);
+            }
+            Ok(())
+        }
+        ResponseProcessor::Sort {
+            field,
+            target_field,
+            descending,
+            ..
+        } => {
+            for hit in &mut response.hits {
+                let Some(ref src) = hit.source else {
+                    let Some(values) = hit.fields.get(field.as_str()) else {
+                        return Err(illegal(format!("field [{field}] doesn't exist")));
+                    };
+                    let sorted = sort_field_values(values, *descending, field)?;
+                    hit.fields.insert(target_field.clone(), sorted);
+                    continue;
+                };
+                hit.source = Some(sort_source_field(src, field, target_field, *descending)?);
             }
             Ok(())
         }
@@ -1367,6 +1436,102 @@ fn rename_top_level_json_field(
     Ok((Bytes::from(out), true))
 }
 
+/// Sorts the values of a stored or doc-value field.
+fn sort_field_values(
+    values: &[FieldValue],
+    descending: bool,
+    field: &str,
+) -> QuorixResult<Vec<FieldValue>> {
+    fn num(v: &FieldValue) -> Option<f64> {
+        match v {
+            FieldValue::I64(n) => Some(*n as f64),
+            FieldValue::U64(n) => Some(*n as f64),
+            FieldValue::F64(n) => Some(*n),
+            _ => None,
+        }
+    }
+    let mut out = values.to_vec();
+    let mut mixed = false;
+    out.sort_by(|a, b| {
+        let ord = match (num(a), num(b)) {
+            (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
+            _ => match (a, b) {
+                (FieldValue::Keyword(x), FieldValue::Keyword(y)) => x.cmp(y),
+                _ => {
+                    mixed = true;
+                    std::cmp::Ordering::Equal
+                }
+            },
+        };
+        if descending { ord.reverse() } else { ord }
+    });
+    if mixed {
+        return Err(illegal(format!(
+            "field [{field}] contains values that cannot be compared"
+        )));
+    }
+    Ok(out)
+}
+
+/// Sorts the array `field` of a `_source` object into `target_field`.
+fn sort_source_field(
+    source: &Bytes,
+    field: &str,
+    target_field: &str,
+    descending: bool,
+) -> QuorixResult<Bytes> {
+    use sonic_rs::JsonValueTrait;
+    let mut entries: Vec<(String, String)> = Vec::new();
+    for item in sonic_rs::to_object_iter(source.as_ref()) {
+        let (k, v) = item.map_err(|e| parse_err(format!("invalid hit _source JSON: {e}")))?;
+        entries.push((k.as_ref().to_owned(), v.as_raw_str().to_owned()));
+    }
+    let raw = entries
+        .iter()
+        .find(|(k, _)| k == field)
+        .map(|(_, v)| v.as_str())
+        .ok_or_else(|| illegal(format!("field [{field}] doesn't exist")))?;
+    let mut items: Vec<sonic_rs::Value> =
+        sonic_rs::from_str(raw).map_err(|_| illegal(format!("field [{field}] is not a list")))?;
+    let mut mixed = false;
+    items.sort_by(|a, b| {
+        let ord = match (a.as_f64(), b.as_f64()) {
+            (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
+            _ => match (a.as_str(), b.as_str()) {
+                (Some(x), Some(y)) => x.cmp(y),
+                _ => {
+                    mixed = true;
+                    std::cmp::Ordering::Equal
+                }
+            },
+        };
+        if descending { ord.reverse() } else { ord }
+    });
+    if mixed {
+        return Err(illegal(format!(
+            "field [{field}] contains values that cannot be compared"
+        )));
+    }
+    let sorted = sonic_rs::to_string(&items)
+        .map_err(|e| parse_err(format!("cannot write the sorted list: {e}")))?;
+    match entries.iter_mut().find(|(k, _)| k == target_field) {
+        Some(slot) => slot.1 = sorted,
+        None => entries.push((target_field.to_owned(), sorted)),
+    }
+    let mut out = Vec::with_capacity(source.len() + 16);
+    out.push(b'{');
+    for (i, (k, v)) in entries.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        write_escaped_json_string(&mut out, k);
+        out.push(b':');
+        out.extend_from_slice(v.as_bytes());
+    }
+    out.push(b'}');
+    Ok(Bytes::from(out))
+}
+
 fn extract_collapse_key(hit: &SearchHitDocument, field: &str) -> Option<String> {
     if let Some(vals) = hit.fields.get(field)
         && let Some(first) = vals.first()
@@ -1432,4 +1597,21 @@ fn write_escaped_json_string(out: &mut Vec<u8>, s: &str) {
         }
     }
     out.push(b'"');
+}
+
+#[cfg(test)]
+mod sort_tests {
+    use super::*;
+
+    #[test]
+    fn sorting_a_source_list_writes_the_target_field() {
+        let src = Bytes::from_static(br#"{"a":[3,1,4]}"#);
+        let asc = sort_source_field(&src, "a", "b", false).unwrap();
+        assert_eq!(asc.as_ref(), br#"{"a":[3,1,4],"b":[1,3,4]}"#);
+        let desc = sort_source_field(&src, "a", "a", true).unwrap();
+        assert_eq!(desc.as_ref(), br#"{"a":[4,3,1]}"#);
+        assert!(sort_source_field(&src, "missing", "b", false).is_err());
+        let text = Bytes::from_static(br#"{"a":"x"}"#);
+        assert!(sort_source_field(&text, "a", "b", false).is_err());
+    }
 }

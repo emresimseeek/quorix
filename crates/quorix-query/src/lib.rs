@@ -190,8 +190,8 @@ pub use source_hydrate::{
     write_def_value_json, write_json_string,
 };
 pub use source_mutate::{
-    ByQueryDoc, ByQueryMutation, CompiledSourceMutator, CtxOp, SourceMutationInput,
-    SourceMutationOutcome,
+    ByQueryDoc, ByQueryMutation, CompiledSourceMutator, CtxOp, IngestScriptDoc, IngestScriptResult,
+    SourceMutationInput, SourceMutationOutcome,
 };
 pub use span::{
     ContainingSpanIterator, FirstSpanIterator, NearSpanIterator, NotSpanIterator, OrSpanIterator,

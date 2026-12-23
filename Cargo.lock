@@ -4529,6 +4529,7 @@ dependencies = [
  "bumpalo",
  "ciborium",
  "criterion",
+ "fancy-regex 0.21.0",
  "flate2",
  "hashbrown 0.17.2",
  "hyper",
@@ -4633,6 +4634,7 @@ dependencies = [
  "quorix-security",
  "quorix-sql-ppl",
  "quorix-storage",
+ "regex",
  "serde_json",
  "wasmtime",
 ]

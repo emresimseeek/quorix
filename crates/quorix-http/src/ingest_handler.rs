@@ -50,7 +50,10 @@ async fn op_put_pipeline(
         })?
         .to_owned();
     let body = ctx.effective_body.as_ref();
-    let def = PipelineDef::parse(&id, body)?;
+    let def = match PipelineDef::parse_config(&id, body) {
+        Ok(def) => def,
+        Err(err) => return Ok(config_error_response(&err)),
+    };
     let definition_json = String::from_utf8(body.to_vec()).map_err(|_| QuorixError::Parsing {
         reason: "pipeline body must be valid UTF-8".to_owned(),
         line: None,
@@ -145,6 +148,24 @@ async fn op_delete_pipeline(
     ))
 }
 
+fn config_error_response(err: &crate::ingest::config::ConfigError) -> Resp {
+    json_response(StatusCode::BAD_REQUEST, Bytes::from(err.to_error_json()))
+}
+
+fn error_object_json(err: &QuorixError) -> Vec<u8> {
+    serde_json::to_vec(&err.to_envelope().error).unwrap_or_else(|_| b"{}".to_vec())
+}
+
+fn parse_long_param(map: &BTreeMap<String, IngestValue>, key: &str) -> QuorixResult<Option<i64>> {
+    match map.get(key) {
+        None | Some(IngestValue::Null) => Ok(None),
+        Some(IngestValue::Int(i)) => Ok(Some(*i)),
+        Some(_) => Err(QuorixError::IllegalArgument {
+            reason: format!("Failed to parse parameter [{key}], only int or long is accepted"),
+        }),
+    }
+}
+
 fn op_simulate(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
     let verbose = ctx
         .query
@@ -162,8 +183,11 @@ fn op_simulate(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> Quor
     let pipeline = if let Some(inline_val) = map.get("pipeline") {
         let mut buf = Vec::with_capacity(128);
         inline_val.write_json(&mut buf);
-        let id = ctx.matched.param("id").unwrap_or("_simulate");
-        PipelineDef::parse(id, &buf)?
+        let id = ctx.matched.param("id").unwrap_or("_simulate_pipeline");
+        match PipelineDef::parse_config(id, &buf) {
+            Ok(def) => def,
+            Err(err) => return Ok(config_error_response(&err)),
+        }
     } else if let Some(id) = ctx.matched.param("id") {
         let meta = state
             .ingest_pipeline(id)
@@ -174,57 +198,69 @@ fn op_simulate(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> Quor
             })?;
         PipelineDef::parse(&meta.id, meta.definition_json.as_bytes())?
     } else {
-        return Err(QuorixError::IllegalArgument {
-            reason: "simulate requires either a pipeline id or inline [pipeline] body".to_owned(),
-        });
+        return Ok(config_error_response(
+            &crate::ingest::config::ConfigError::property(
+                "",
+                None,
+                "pipeline",
+                "required property is missing",
+            ),
+        ));
     };
 
     let mut docs = Vec::new();
-    if let Some(IngestValue::Array(items)) = map.get("docs") {
-        for item in items {
-            let IngestValue::Object(doc_obj) = item else {
-                return Err(QuorixError::IllegalArgument {
-                    reason: "each item in simulate [docs] must be an object".to_owned(),
-                });
-            };
-            let index = doc_obj
-                .get("_index")
-                .and_then(IngestValue::as_str)
-                .unwrap_or("_index")
-                .to_owned();
-            let id = doc_obj
-                .get("_id")
-                .and_then(IngestValue::as_str)
-                .map(str::to_owned);
-            let routing = doc_obj
-                .get("_routing")
-                .and_then(IngestValue::as_str)
-                .map(str::to_owned);
-            let source = match doc_obj.get("_source") {
-                Some(IngestValue::Object(src)) => src.clone(),
-                Some(_) => {
+    match map.get("docs") {
+        Some(IngestValue::Array(items)) => {
+            for item in items {
+                let IngestValue::Object(doc_obj) = item else {
                     return Err(QuorixError::IllegalArgument {
-                        reason: "simulate doc [_source] must be an object".to_owned(),
+                        reason: "each item in simulate [docs] must be an object".to_owned(),
                     });
-                }
-                None => BTreeMap::new(),
-            };
-            let ingest_meta = match doc_obj.get("_ingest") {
-                Some(IngestValue::Object(m)) => m.clone(),
-                _ => BTreeMap::new(),
-            };
-            docs.push(IngestDoc {
-                index,
-                id,
-                routing,
-                source,
-                ingest_meta,
-                dropped: false,
+                };
+                let text = |key: &str| doc_obj.get(key).map(IngestValue::to_string_value);
+                let source = match doc_obj.get("_source") {
+                    Some(IngestValue::Object(src)) => src.clone(),
+                    Some(_) | None => {
+                        return Err(QuorixError::IllegalArgument {
+                            reason: "[_source] required property is missing".to_owned(),
+                        });
+                    }
+                };
+                let mut doc = IngestDoc::new(
+                    text("_index").unwrap_or_else(|| "_index".to_owned()),
+                    Some(text("_id").unwrap_or_else(|| "_id".to_owned())),
+                    text("_routing"),
+                    source,
+                );
+                doc.version = parse_long_param(doc_obj, "_version")?;
+                doc.version_type = text("_version_type");
+                doc.if_seq_no = parse_long_param(doc_obj, "_if_seq_no")?;
+                doc.if_primary_term = parse_long_param(doc_obj, "_if_primary_term")?;
+                docs.push(doc);
+            }
+        }
+        _ => {
+            return Err(QuorixError::IllegalArgument {
+                reason: "[docs] required property is missing".to_owned(),
             });
         }
     }
 
     let outcomes = PipelineExecutor::simulate(&state, &pipeline, docs, verbose);
+    for outcome in &outcomes {
+        let missing = outcome
+            .processor_results
+            .iter()
+            .filter_map(|r| r.error.as_ref())
+            .chain(outcome.error.as_ref())
+            .find(|e| {
+                matches!(e, QuorixError::IllegalArgument { reason }
+                    if reason.starts_with("Pipeline processor configured for non-existent"))
+            });
+        if let Some(e) = missing {
+            return Err(e.clone());
+        }
+    }
     let mut out = Vec::with_capacity(outcomes.len() * 192 + 32);
     out.extend_from_slice(b"{\"docs\":[");
     for (i, outcome) in outcomes.iter().enumerate() {
@@ -248,46 +284,51 @@ fn write_simulate_outcome(out: &mut Vec<u8>, outcome: &SimulateDocOutcome, verbo
             out.push(b'{');
             write_key(out, "processor_type");
             write_json_str(out, &tr.processor_type);
-            if let Some(ref tag) = tr.tag {
-                out.push(b',');
-                write_key(out, "tag");
-                write_json_str(out, tag);
-            }
+            out.push(b',');
+            write_key(out, "status");
+            write_json_str(out, tr.status);
             if let Some(ref desc) = tr.description {
                 out.push(b',');
                 write_key(out, "description");
                 write_json_str(out, desc);
             }
-            out.push(b',');
-            write_key(out, "status");
-            write_json_str(out, tr.status);
+            if let Some(ref tag) = tr.tag {
+                out.push(b',');
+                write_key(out, "tag");
+                write_json_str(out, tag);
+            }
+            if let Some((ref src, held)) = tr.condition {
+                out.extend_from_slice(b",\"if\":{\"condition\":");
+                write_json_str(out, src);
+                out.extend_from_slice(b",\"result\":");
+                write_bool(out, held);
+                out.push(b'}');
+            }
+            if let Some(ref err) = tr.error {
+                if tr.doc.is_some() {
+                    out.extend_from_slice(b",\"ignored_error\":{\"error\":");
+                    out.extend_from_slice(&error_object_json(err));
+                    out.push(b'}');
+                } else {
+                    out.extend_from_slice(b",\"error\":");
+                    out.extend_from_slice(&error_object_json(err));
+                }
+            }
             if let Some(ref doc) = tr.doc {
                 out.extend_from_slice(b",\"doc\":");
                 doc.write_envelope_json(out);
             }
-            if let Some(ref err) = tr.error {
-                out.extend_from_slice(b",\"error\":{\"type\":\"exception\",\"reason\":");
-                write_json_str(out, err);
-                out.push(b'}');
-            }
             out.push(b'}');
         }
         out.push(b']');
-        if let Some(ref err) = outcome.error {
-            out.extend_from_slice(b",\"error\":{\"type\":\"exception\",\"reason\":");
-            write_json_str(out, err);
-            out.push(b'}');
-        }
     } else if let Some(ref err) = outcome.error {
-        out.extend_from_slice(b"\"error\":{\"type\":\"exception\",\"reason\":");
-        write_json_str(out, err);
-        out.push(b'}');
+        out.extend_from_slice(b"\"error\":");
+        out.extend_from_slice(&error_object_json(err));
     } else if let Some(ref doc) = outcome.doc {
         out.extend_from_slice(b"\"doc\":");
         doc.write_envelope_json(out);
     } else {
-        out.extend_from_slice(b"\"doc\":null,\"dropped\":");
-        write_bool(out, true);
+        out.extend_from_slice(b"\"doc\":null");
     }
     out.push(b'}');
 }

@@ -448,3 +448,152 @@ fn map_script_err(err: impl std::fmt::Display) -> QuorixError {
         reason: format!("painless runtime error: {err}"),
     }
 }
+
+/// Document as an ingest `script` processor sees it: `ctx` is the source map itself with the
+/// metadata fields next to the source fields.
+#[derive(Debug, Clone, Copy)]
+pub struct IngestScriptDoc<'a> {
+    /// Raw JSON object of the document source.
+    pub source_json: &'a [u8],
+    /// `ctx._index`.
+    pub index: &'a str,
+    /// `ctx._id`.
+    pub id: Option<&'a str>,
+    /// `ctx._routing`.
+    pub routing: Option<&'a str>,
+    /// `ctx._version`.
+    pub version: Option<i64>,
+    /// `ctx._version_type`.
+    pub version_type: Option<&'a str>,
+    /// Raw JSON object of `ctx._ingest`.
+    pub ingest_json: &'a [u8],
+}
+
+/// Document after an ingest script ran.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IngestScriptResult {
+    /// JSON object of the source fields.
+    pub source: Vec<u8>,
+    /// `ctx._index`.
+    pub index: Option<String>,
+    /// `ctx._id`.
+    pub id: Option<String>,
+    /// `ctx._routing`.
+    pub routing: Option<String>,
+    /// `ctx._version`.
+    pub version: Option<i64>,
+    /// `ctx._version_type`.
+    pub version_type: Option<String>,
+}
+
+const INGEST_META_KEYS: [&str; 6] = [
+    "_index",
+    "_id",
+    "_routing",
+    "_version",
+    "_version_type",
+    "_ingest",
+];
+
+impl CompiledSourceMutator {
+    /// Runs the script with the source fields directly on `ctx`; `ctx._source` is the same map.
+    pub fn apply_ingest(&mut self, doc: &IngestScriptDoc<'_>) -> QuorixResult<IngestScriptResult> {
+        self.arena.reset();
+        let params_dv = self.arena.alloc_map().map_err(map_script_err)?;
+        let params_handle = params_dv
+            .as_chunk_ref()
+            .ok_or_else(|| internal("allocated params map missing chunk handle"))?;
+        for (k, v) in &self.params {
+            let key_dv = self.arena.alloc_str(k).map_err(map_script_err)?;
+            let val_dv = v.to_def_value(&mut self.arena)?;
+            self.arena
+                .map_insert(params_handle, key_dv, val_dv)
+                .map_err(map_script_err)?;
+        }
+        let ctx_dv = hydrate_json_bytes_unrestricted(doc.source_json, &mut self.arena)?;
+        if ctx_dv.tag() != ValueTag::Map {
+            return Err(internal("the ingest source is not an object"));
+        }
+        let ctx = ctx_dv
+            .as_chunk_ref()
+            .ok_or_else(|| internal("ctx map missing chunk handle"))?;
+        let mut keys = Vec::with_capacity(INGEST_META_KEYS.len() + 1);
+        for name in INGEST_META_KEYS {
+            keys.push(self.arena.alloc_str(name).map_err(map_script_err)?);
+        }
+        let k_source = self.arena.alloc_str("_source").map_err(map_script_err)?;
+        let text = |this: &mut Self, v: Option<&str>| -> QuorixResult<DefValue> {
+            match v {
+                Some(s) => this.arena.alloc_str(s).map_err(map_script_err),
+                None => Ok(DefValue::null()),
+            }
+        };
+        let values = [
+            text(self, Some(doc.index))?,
+            text(self, doc.id)?,
+            text(self, doc.routing)?,
+            doc.version.map_or_else(DefValue::null, DefValue::from_i64),
+            text(self, doc.version_type)?,
+            hydrate_json_bytes_unrestricted(doc.ingest_json, &mut self.arena)?,
+        ];
+        for (key, value) in keys.iter().zip(values) {
+            self.arena
+                .map_insert(ctx, *key, value)
+                .map_err(map_script_err)?;
+        }
+        self.arena
+            .map_insert(ctx, k_source, ctx_dv)
+            .map_err(map_script_err)?;
+        let inputs = Tier0Inputs::new().with_params(params_dv).with_ctx(ctx_dv);
+        self.vm
+            .execute(&self.bytecode, &mut self.arena, &inputs)
+            .map_err(map_script_err)?;
+        self.arena.map_remove(ctx, &k_source);
+
+        let mut out = Vec::with_capacity(INGEST_META_KEYS.len());
+        for key in &keys {
+            out.push(self.arena.map_remove(ctx, key));
+        }
+        let as_string = |dv: &Option<DefValue>, arena: &ScriptArena| -> Option<String> {
+            let dv = dv.as_ref()?;
+            if dv.tag() == ValueTag::Str {
+                dv.as_chunk_ref()
+                    .and_then(|h| arena.get_str(h))
+                    .map(str::to_owned)
+            } else {
+                None
+            }
+        };
+        let version = out[3].as_ref().and_then(|dv| match dv.tag() {
+            ValueTag::I32 | ValueTag::I64 => dv.as_i64(),
+            _ => None,
+        });
+        let result_meta = (
+            as_string(&out[0], &self.arena),
+            as_string(&out[1], &self.arena),
+            as_string(&out[2], &self.arena),
+            version,
+            as_string(&out[4], &self.arena),
+        );
+        self.arena
+            .check_walkable(ctx_dv)
+            .map_err(|err| QuorixError::IllegalArgument {
+                reason: match err.to_string().as_str() {
+                    m if m.starts_with("Iterable object is self-referencing itself") => {
+                        format!("{m} (ingest script)")
+                    }
+                    m => m.to_owned(),
+                },
+            })?;
+        let mut source = Vec::with_capacity(doc.source_json.len() + 32);
+        write_def_value_json(ctx_dv, &self.arena, &mut source);
+        Ok(IngestScriptResult {
+            source,
+            index: result_meta.0,
+            id: result_meta.1,
+            routing: result_meta.2,
+            version: result_meta.3,
+            version_type: result_meta.4,
+        })
+    }
+}

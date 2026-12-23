@@ -428,6 +428,8 @@ pub struct SearchRequest {
     pub timeout: Option<Duration>,
     /// Maximum permitted `from + size` (default `10_000`).
     pub max_result_window: usize,
+    /// Size the caller asked for before a request processor enlarged it.
+    pub pipeline_original_size: Option<usize>,
     /// Optional fusion strategy (`MinMax`/`L2`/`ZScore` + combination, or `RRF`) for `hybrid`
     /// queries. When `None`, defaults to `MinMax` + equal-weight `ArithmeticMean`.
     pub hybrid_fusion: Option<HybridFusionConfig>,
@@ -520,6 +522,7 @@ impl SearchRequest {
             enable_cbo: true,
             timeout: None,
             max_result_window: DEFAULT_MAX_RESULT_WINDOW,
+            pipeline_original_size: None,
             hybrid_fusion: None,
             index_name: index_name.into(),
             keep_full_source: false,

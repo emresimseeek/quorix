@@ -28,6 +28,9 @@ use crate::json_out::{
 };
 use crate::sax::{ArenaValue, DedupObject, DocArenaPool, parse_document_dedup};
 
+/// Prefix of a `search_pipeline` value that carries an inline pipeline definition.
+pub(crate) const INLINE_PIPELINE_MARK: &str = "\u{0}inline:";
+
 /// Result of parsing a `_search` request.
 #[derive(Debug, Clone)]
 pub struct ParsedSearch {
@@ -1652,10 +1655,22 @@ fn apply_body(
                 request.timeout = parse_timeout(raw)?;
             }
             "search_pipeline" => {
-                let raw = value
-                    .as_str()
-                    .ok_or_else(|| parse_err("[search_pipeline] must be a string"))?;
-                *search_pipeline = Some(raw.to_owned());
+                if let ArenaValue::Object(_) = value {
+                    let mut buf = Vec::with_capacity(128);
+                    write_arena_value(&mut buf, value);
+                    let json = String::from_utf8(buf)
+                        .map_err(|_| parse_err("[search_pipeline] must be valid UTF-8"))?;
+                    quorix_search::SearchPipelineDefinition::parse(
+                        "_ad_hoc_pipeline",
+                        json.as_bytes(),
+                    )?;
+                    *search_pipeline = Some(format!("{INLINE_PIPELINE_MARK}{json}"));
+                } else {
+                    let raw = value.as_str().ok_or_else(|| {
+                        parse_err("[search_pipeline] must be a string or an object")
+                    })?;
+                    *search_pipeline = Some(raw.to_owned());
+                }
             }
             "profile" => {
                 *profile = value

@@ -86,6 +86,8 @@ fn incremental_xxh3_dedup_clone_and_fresh_cluster_restore() {
             indices: Vec::new(),
             include_global_state: true,
             wait_for_completion: true,
+            metadata_json: None,
+            ignore_unavailable: false,
         };
         let snap1 = engine
             .create_snapshot("sim-repo", "snap-1", &req, &cluster)
@@ -149,6 +151,7 @@ fn incremental_xxh3_dedup_clone_and_fresh_cluster_restore() {
             rename_replacement: Some("restored-logs-$1".to_owned()),
             include_global_state: true,
             ignore_unavailable: false,
+            ..RestoreRequest::default()
         };
         let restored = fresh_engine
             .restore_snapshot("sim-repo", "snap-2", &restore_req, &fresh_cluster, None)
@@ -225,6 +228,8 @@ fn post_restore_hooks_reactivate_alerting_ism_and_ad() {
             indices: Vec::new(),
             include_global_state: true,
             wait_for_completion: true,
+            metadata_json: None,
+            ignore_unavailable: false,
         };
         snap_engine
             .create_snapshot("hooks-repo", "sys-snap", &req, &cluster)
