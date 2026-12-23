@@ -1320,8 +1320,11 @@ fn prepare(engine: &SingleNodeEngine, sec: &SecurityContext, plan: &Plan) -> Quo
     if plan.kind == Kind::Delete {
         request.source_filter = SourceFilter::None;
     }
-    crate::core_handler::apply_index_limits(engine, &scope.indices, &parsed, true, &mut request)?;
-    crate::core_handler::validate_search_fields(engine, &scope.indices, &parsed, &request)?;
+    crate::core_handler::apply_index_limits(engine, &scope.indices, &parsed, true, &mut request)
+        .and_then(|()| {
+            crate::core_handler::validate_search_fields(engine, &scope.indices, &parsed, &request)
+        })
+        .map_err(|err| crate::search_phase::as_shard_failure(engine, &scope.indices, err))?;
 
     let slices = match plan.slices {
         SlicesRequest::Count(n) => n,
@@ -1372,18 +1375,7 @@ fn fetch_page(
     request.search_after = search_after;
     let result = engine
         .search_scope(&view.scope, &request, &view.sec, true)
-        .map_err(|err| {
-            if !crate::engine::is_shard_error(&err) {
-                return err;
-            }
-            let failures = view
-                .scope
-                .indices
-                .iter()
-                .map(|index| engine.shard_failure(index, err.clone()))
-                .collect();
-            crate::engine::failed_phase(view.scope.indices.len(), failures)
-        })?;
+        .map_err(|err| crate::search_phase::as_shard_failure(engine, &view.scope.indices, err))?;
     let total = result.response.total_hits.value;
     let last_sort = result.response.hits.last().map(|h| h.sort.clone());
     let mut docs = Vec::with_capacity(result.response.hits.len());

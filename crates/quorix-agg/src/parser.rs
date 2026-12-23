@@ -320,12 +320,10 @@ impl<'a> AggParser<'a> {
         Ok(out)
     }
 
-    /// A date `format` of a bucket aggregation, refused when OpenSearch builds no formatter for it.
+    /// A date `format` of a bucket aggregation. OpenSearch builds the formatter on the shards, so
+    /// a format that it refuses is checked there, see [`check_date_format`].
     fn read_date_format(&mut self) -> QuorixResult<String> {
-        let format = self.read_string()?;
-        quorix_index::mapping::date_format_check::validate_date_format(&format)
-            .map_err(|reason| QuorixError::IllegalArgument { reason })?;
-        Ok(format)
+        self.read_string()
     }
 
     /// `Unexpected token` error of the bucket metrics pipelines for a parameter they do not know.
@@ -2738,18 +2736,11 @@ impl<'a> AggParser<'a> {
         }
 
         let field = self.field_or_script(field, 0)?;
-        match (fixed_interval, calendar_interval) {
-            (Some(_), Some(_)) => {
-                return Err(self.error_at_prev(
-                    "[date_histogram] cannot specify both [fixed_interval] and [calendar_interval]",
-                ));
-            }
-            (None, None) => {
-                return Err(QuorixError::IllegalArgument {
-                    reason: "Invalid interval specified, must be non-null and non-empty".to_owned(),
-                });
-            }
-            _ => {}
+        // A missing interval is refused on the shards, see `check_date_formats`.
+        if fixed_interval.is_some() && calendar_interval.is_some() {
+            return Err(self.error_at_prev(
+                "[date_histogram] cannot specify both [fixed_interval] and [calendar_interval]",
+            ));
         }
 
         Ok(DateHistogramSpec {
@@ -5377,6 +5368,11 @@ impl<'a> AggParser<'a> {
                     ));
                 }
             }
+        }
+        if filters.is_empty() {
+            return Err(QuorixError::IllegalState {
+                reason: format!("[{}] is missing : filters parameter", self.agg_name),
+            });
         }
         if filters.len() > MAX_ADJACENCY_MATRIX_FILTERS {
             return Err(QuorixError::IllegalArgument {

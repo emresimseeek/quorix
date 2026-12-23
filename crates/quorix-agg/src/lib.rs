@@ -7,6 +7,7 @@ pub mod advanced_buckets;
 pub mod ast;
 pub mod cardinality;
 pub mod composite;
+pub mod date_formats;
 pub(crate) mod decimal_format;
 pub mod executor;
 pub(crate) mod field_names;
@@ -87,6 +88,7 @@ pub use cardinality::{
     precision_for_threshold,
 };
 pub use composite::execute_composite_agg;
+pub use date_formats::check_date_formats;
 pub use executor::{
     execute_aggs, execute_aggs_async, execute_aggs_per_index, execute_aggs_with_masks,
     execute_aggs_with_masks_and_scores, execute_aggs_with_masks_async, execute_aggs_with_matches,

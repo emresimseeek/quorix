@@ -237,6 +237,19 @@ pub fn execute_date_range_agg(
     } else {
         Vec::new()
     };
+    // Without sub-aggregations OpenSearch answers from the index with bounds in milliseconds
+    // against the nanoseconds of a `date_nanos` field.
+    let scale: i128 = if !has_sub_aggs
+        && segments.iter().find_map(|s| {
+            let fid = s.field_id_by_name(&spec.field, sec)?;
+            s.field_info(fid, sec)
+                .map(|info| info.field_type == "date_nanos")
+        }) == Some(true)
+    {
+        1_000_000
+    } else {
+        1
+    };
 
     for (seg_idx, segment) in segments.iter().enumerate() {
         for_each_segment_i64(
@@ -247,9 +260,10 @@ pub fn execute_date_range_agg(
             missing_ms,
             fill_mask,
             |doc_id, ts| {
+                let ts = i128::from(ts) * scale;
                 for (i, r) in compiled.iter().enumerate() {
-                    let ge_from = r.from.is_none_or(|f| ts >= f);
-                    let lt_to = r.to.is_none_or(|t| ts < t);
+                    let ge_from = r.from.is_none_or(|f| ts >= i128::from(f));
+                    let lt_to = r.to.is_none_or(|t| ts < i128::from(t));
                     if ge_from && lt_to {
                         counts[i] += 1;
                         if has_sub_aggs {

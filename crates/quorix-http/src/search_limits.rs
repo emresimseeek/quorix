@@ -369,6 +369,11 @@ fn check_pattern(filter: Option<&TermsFilter>, limits: &Limits) -> QuorixResult<
 /// Rejects aggregations that go over the inner result window, the regex length or the number
 /// of adjacency matrix filters.
 pub(crate) fn check_aggs(tree: &AggTree, limits: &Limits) -> QuorixResult<()> {
+    quorix_agg::check_date_formats(tree)?;
+    check_agg_limits(tree, limits)
+}
+
+fn check_agg_limits(tree: &AggTree, limits: &Limits) -> QuorixResult<()> {
     for (name, spec) in &tree.aggs {
         match &spec.kind {
             AggKind::Metric(quorix_agg::MetricAggSpec::TopHits(t)) => inner_hits_window(
@@ -423,7 +428,7 @@ pub(crate) fn check_aggs(tree: &AggTree, limits: &Limits) -> QuorixResult<()> {
             }
             _ => {}
         }
-        check_aggs(&spec.sub_aggs, limits)?;
+        check_agg_limits(&spec.sub_aggs, limits)?;
     }
     Ok(())
 }
