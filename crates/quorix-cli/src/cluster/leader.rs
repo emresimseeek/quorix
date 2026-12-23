@@ -30,15 +30,16 @@ pub fn spawn(core: Arc<ClusterCore>, mut shutdown: watch::Receiver<bool>) -> Joi
                 // A running cluster has a leader already: its transient settings stay.
                 core.drop_transient.store(false, Ordering::Relaxed);
             }
-            if leading && core.drop_transient.swap(false, Ordering::Relaxed) {
-                drop_transient_settings(&core).await;
-            }
             if leading && running.as_ref().is_none_or(JoinHandle::is_finished) {
                 core.logger.info("cluster", "leader_tasks_started", &[]);
                 running = Some(tokio::spawn(follower_checks(Arc::clone(&core))));
             } else if !leading && let Some(task) = running.take() {
                 task.abort();
                 core.logger.info("cluster", "leader_tasks_stopped", &[]);
+            }
+            // After the leader tasks started: the commit can wait for a quorum.
+            if leading && core.drop_transient.swap(false, Ordering::Relaxed) {
+                drop_transient_settings(&core).await;
             }
             tokio::select! {
                 () = tokio::time::sleep(LEADERSHIP_POLL) => {}
