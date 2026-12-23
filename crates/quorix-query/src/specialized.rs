@@ -992,6 +992,32 @@ fn live_doc_freq(
     Ok(total)
 }
 
+fn collect_source_tokens(
+    source: &[u8],
+    fields: &[String],
+    field_analyzers: &HashMap<String, String>,
+    analyzers: &AnalyzerRegistry,
+    out: &mut HashMap<String, HashMap<String, u32>>,
+) -> QuorixResult<()> {
+    let extracted = parse_source_fields(source, fields)?;
+    for field in fields {
+        let Some(values) = extracted.get(field) else {
+            continue;
+        };
+        let analyzer = field_analyzers
+            .get(field)
+            .map(String::as_str)
+            .unwrap_or("standard");
+        for value in values {
+            let entry = out.entry(field.clone()).or_default();
+            for tok in analyze_tokens(analyzers, analyzer, value)? {
+                *entry.entry(tok).or_insert(0) += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn collect_mlt_tokens(
     items: &[MoreLikeThisLike],
     fields: &[String],
@@ -1015,6 +1041,20 @@ fn collect_mlt_tokens(
                     for tok in tokens {
                         *entry.entry(tok).or_insert(0) += 1;
                     }
+                }
+            }
+            MoreLikeThisLike::Fetched { id, source } => {
+                if let Some(ids) = referenced_ids.as_deref_mut() {
+                    ids.push(id.clone());
+                }
+                if let Some(source) = source {
+                    collect_source_tokens(
+                        source.as_bytes(),
+                        fields,
+                        field_analyzers,
+                        analyzers,
+                        &mut out,
+                    )?;
                 }
             }
             MoreLikeThisLike::Artificial(source) => {
@@ -1132,14 +1172,25 @@ pub fn rewrite_more_like_this(
         analyzers,
         Some(&mut referenced_ids),
     )?;
+    // Without a document among the `like` sources, the documents of `unlike` are not read.
+    let like_has_items = q
+        .like
+        .iter()
+        .any(|item| !matches!(item, MoreLikeThisLike::Text(_)));
+    let unlike: Vec<MoreLikeThisLike> = q
+        .unlike
+        .iter()
+        .filter(|item| like_has_items || matches!(item, MoreLikeThisLike::Text(_)))
+        .cloned()
+        .collect();
     let unlike_map = collect_mlt_tokens(
-        &q.unlike,
+        &unlike,
         &q.fields,
         &field_analyzers,
         segments,
         sec,
         analyzers,
-        Some(&mut referenced_ids),
+        None,
     )?;
 
     let num_docs = shard_stats.max_doc().max(1);
@@ -1183,8 +1234,13 @@ pub fn rewrite_more_like_this(
     let should: Vec<Query> = candidates
         .into_iter()
         .map(|(field, term, _selection_weight, term_boost)| {
+            // The terms are plain Lucene term queries, which score a keyword field with BM25
+            // as well; a document frequency makes the term query do that.
+            let doc_freq = crate::typed_lower::field_type_of(&field, segments, sec)
+                .filter(|kind| crate::exec::is_constant_score_field_type(kind))
+                .and_then(|_| live_doc_freq(segments, sec, &field, term.as_bytes()).ok());
             Query::Term(TermQuery {
-                doc_freq: None,
+                doc_freq,
                 field,
                 value: TermValue::String(term),
                 boost: term_boost,
