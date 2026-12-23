@@ -5,9 +5,9 @@ use std::time::{Duration, Instant};
 
 use super::http;
 use super::load::{INDEX, Load};
-use super::verify;
 use super::nodes::{Cluster, FROZEN, RUNNING};
 use super::rng::Rng;
+use super::verify;
 
 pub struct Journal {
     start: Instant,
@@ -67,10 +67,16 @@ fn roles(cluster: &Cluster) -> (Option<usize>, Option<usize>) {
             continue;
         }
         let limit = Duration::from_secs(3);
-        let leader = http::request(cluster.addr(i), "GET", "/_cat/master?format=json", "", limit)
-            .ok()
-            .and_then(|r| r.json())
-            .and_then(|j| j[0]["node"].as_str().and_then(by_name));
+        let leader = http::request(
+            cluster.addr(i),
+            "GET",
+            "/_cat/master?format=json",
+            "",
+            limit,
+        )
+        .ok()
+        .and_then(|r| r.json())
+        .and_then(|j| j[0]["node"].as_str().and_then(by_name));
         let primary = http::request(
             cluster.addr(i),
             "GET",
@@ -240,7 +246,11 @@ pub fn run(
         }
         if rng.chance(40) {
             let ok = wait_green(cluster, Duration::from_secs(60));
-            journal.note(if ok { "green again" } else { "not green after 60s" });
+            journal.note(if ok {
+                "green again"
+            } else {
+                "not green after 60s"
+            });
             if ok {
                 probe(cluster, journal, failures, load);
             }

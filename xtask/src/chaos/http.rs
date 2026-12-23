@@ -46,7 +46,9 @@ pub fn request(
         "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: {kind}\r\nAccept: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
         body.len()
     );
-    stream.set_write_timeout(Some(limit)).map_err(|_| Failure::Unknown)?;
+    stream
+        .set_write_timeout(Some(limit))
+        .map_err(|_| Failure::Unknown)?;
     stream
         .write_all(head.as_bytes())
         .and_then(|()| stream.write_all(body.as_bytes()))
@@ -54,11 +56,15 @@ pub fn request(
     let mut raw = Vec::new();
     let mut chunk = [0u8; 16384];
     loop {
-        let left = limit.checked_sub(started.elapsed()).filter(|d| !d.is_zero());
+        let left = limit
+            .checked_sub(started.elapsed())
+            .filter(|d| !d.is_zero());
         let Some(left) = left else {
             return Err(Failure::TimedOut);
         };
-        stream.set_read_timeout(Some(left)).map_err(|_| Failure::Unknown)?;
+        stream
+            .set_read_timeout(Some(left))
+            .map_err(|_| Failure::Unknown)?;
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => raw.extend_from_slice(&chunk[..n]),
@@ -97,7 +103,11 @@ fn unchunk(mut rest: &[u8]) -> Option<Vec<u8>> {
     loop {
         let line_end = rest.windows(2).position(|w| w == b"\r\n")?;
         let size = usize::from_str_radix(
-            std::str::from_utf8(&rest[..line_end]).ok()?.split(';').next()?.trim(),
+            std::str::from_utf8(&rest[..line_end])
+                .ok()?
+                .split(';')
+                .next()?
+                .trim(),
             16,
         )
         .ok()?;

@@ -33,7 +33,11 @@ fn listing(cluster: &Cluster, i: usize) -> Result<BTreeSet<String>, String> {
 
 /// Reads every written id on every node; the copies must be equal and each must be a state
 /// that the acknowledged writes allow. Returns the failures and the ids that exist.
-pub fn compare_copies(cluster: &Cluster, load: &Load, limit: Duration) -> (Vec<String>, BTreeSet<String>) {
+pub fn compare_copies(
+    cluster: &Cluster,
+    load: &Load,
+    limit: Duration,
+) -> (Vec<String>, BTreeSet<String>) {
     let mut failures = Vec::new();
     let n = cluster.len();
     let ids = load.ledger().ids();
@@ -93,7 +97,11 @@ pub fn check(cluster: &Cluster, load: &Load) -> Vec<String> {
         );
         if !r.as_ref().is_ok_and(|r| r.status == 200) {
             let why = match &r {
-                Ok(r) => format!("status {}: {}", r.status, r.body.chars().take(300).collect::<String>()),
+                Ok(r) => format!(
+                    "status {}: {}",
+                    r.status,
+                    r.body.chars().take(300).collect::<String>()
+                ),
                 Err(e) => format!("{e:?}"),
             };
             failures.push(format!("refresh on {} failed: {why}", cluster.name(i)));
@@ -130,10 +138,7 @@ pub fn check(cluster: &Cluster, load: &Load) -> Vec<String> {
         if let Ok(log) = std::fs::read_to_string(cluster.log_path(i)) {
             let panics = log.lines().filter(|l| l.contains("panicked at")).count();
             if panics > 0 {
-                failures.push(format!(
-                    "{} logged {panics} panic(s)",
-                    cluster.name(i)
-                ));
+                failures.push(format!("{} logged {panics} panic(s)", cluster.name(i)));
             }
         }
     }

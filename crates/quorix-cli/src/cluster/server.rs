@@ -188,7 +188,8 @@ async fn raft_message(core: &Arc<ClusterCore>, call: NodeCallContext) -> Result<
     match core.rpc.handle(kind, &body).await {
         Ok(answer) => {
             if kind == RaftRpcKind::AppendEntries {
-                core.heard_leader.store(true, std::sync::atomic::Ordering::Release);
+                core.heard_leader
+                    .store(true, std::sync::atomic::Ordering::Release);
             }
             respond_bytes(&respond, &answer).await
         }

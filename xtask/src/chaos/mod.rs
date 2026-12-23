@@ -63,7 +63,10 @@ fn parse(args: Vec<String>) -> Result<Options, String> {
     };
     let mut it = args.into_iter();
     while let Some(flag) = it.next() {
-        let mut value = || it.next().ok_or_else(|| format!("{flag} needs a value\n{USAGE}"));
+        let mut value = || {
+            it.next()
+                .ok_or_else(|| format!("{flag} needs a value\n{USAGE}"))
+        };
         let bad = |e: &dyn std::fmt::Display| format!("{flag}: {e}");
         match flag.as_str() {
             "--minutes" => o.minutes = value()?.parse().map_err(|e| bad(&e))?,
@@ -156,7 +159,9 @@ fn drive(
     for r in 0..o.readers {
         let l = Arc::clone(&load);
         let (seed, writers) = (o.seed, o.writers);
-        threads.push(std::thread::spawn(move || load::reader(&l, seed, r, writers)));
+        threads.push(std::thread::spawn(move || {
+            load::reader(&l, seed, r, writers)
+        }));
     }
 
     let end = started + Duration::from_secs_f64(o.minutes * 60.0);
@@ -171,7 +176,11 @@ fn drive(
     cluster.watch();
     plan::heal(cluster, journal, &mut failures);
     let green = wait_green(cluster, Duration::from_secs(180));
-    journal.note(if green { "green" } else { "no green within 180s" });
+    journal.note(if green {
+        "green"
+    } else {
+        "no green within 180s"
+    });
     if !green {
         failures.push("the cluster was not green within 180s with all nodes running".to_owned());
         dump(cluster, out);
@@ -203,9 +212,17 @@ fn drive(
             println!("FAILED: {f}");
         }
         if failures.len() > 25 {
-            println!("... {} more in {}", failures.len() - 25, out.join("failures.txt").display());
+            println!(
+                "... {} more in {}",
+                failures.len() - 25,
+                out.join("failures.txt").display()
+            );
         }
-        Err(format!("seed {}: {} check(s) failed", o.seed, failures.len()))
+        Err(format!(
+            "seed {}: {} check(s) failed",
+            o.seed,
+            failures.len()
+        ))
     }
 }
 

@@ -56,7 +56,13 @@ impl Load {
 
     /// One request to `view` with the limit of the run, shorter for a node that is not
     /// running. A request that outlives the limit on an undisturbed node is noted as hung.
-    fn send(&self, view: &NodeView, method: &str, path: &str, body: &str) -> Result<Reply, Failure> {
+    fn send(
+        &self,
+        view: &NodeView,
+        method: &str,
+        path: &str,
+        body: &str,
+    ) -> Result<Reply, Failure> {
         let start = view.now_ms();
         let limit = if view.life() == RUNNING {
             self.hang_limit
@@ -298,7 +304,9 @@ pub struct Seen {
 pub fn read_doc(addr: SocketAddr, id: &str, limit: Duration) -> Result<Seen, String> {
     let reply = http::request(addr, "GET", &format!("/{INDEX}/_doc/{id}"), "", limit)
         .map_err(|f| format!("{f:?}"))?;
-    let json = reply.json().ok_or_else(|| format!("status {}", reply.status))?;
+    let json = reply
+        .json()
+        .ok_or_else(|| format!("status {}", reply.status))?;
     match reply.status {
         200 if json["found"] == true => Ok(Seen {
             state: State::Present(json["_source"]["op"].as_u64().unwrap_or(u64::MAX)),

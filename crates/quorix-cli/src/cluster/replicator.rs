@@ -218,16 +218,16 @@ impl Replicator {
             {
                 Ok(version) => version,
                 Err(err) => {
-                tracker.suspend();
-                self.core.logger.warn(
-                    "replication",
-                    "copy_failure_not_committed",
-                    &[("index", &index), ("error", &err.to_string())],
-                );
-                return Err(unconfirmed(
-                    &index,
-                    "the failure of a copy could not be recorded, so this node stops acting as the primary",
-                ));
+                    tracker.suspend();
+                    self.core.logger.warn(
+                        "replication",
+                        "copy_failure_not_committed",
+                        &[("index", &index), ("error", &err.to_string())],
+                    );
+                    return Err(unconfirmed(
+                        &index,
+                        "the failure of a copy could not be recorded, so this node stops acting as the primary",
+                    ));
                 }
             };
             tracker.mark_failed(&node, version);

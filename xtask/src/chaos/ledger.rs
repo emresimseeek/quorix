@@ -32,7 +32,11 @@ impl Kind {
 /// What came of one request for one document.
 #[derive(Clone, Debug)]
 pub enum Outcome {
-    Acked { seq_no: i64, term: u64, version: u64 },
+    Acked {
+        seq_no: i64,
+        term: u64,
+        version: u64,
+    },
     /// Refused or never sent: the document is as before.
     NoEffect,
     /// May or may not have been applied; `timed_out` when the client gave up waiting.

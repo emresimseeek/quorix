@@ -227,7 +227,10 @@ impl FieldIdRegistry {
         let mut taken: BTreeMap<u32, &str> = BTreeMap::new();
         let mut names: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
         for (id, name) in stored {
-            if *id < MAX_STORED_FIELD_ID && !taken.contains_key(id) && !names.contains(name.as_str()) {
+            if *id < MAX_STORED_FIELD_ID
+                && !taken.contains_key(id)
+                && !names.contains(name.as_str())
+            {
                 taken.insert(*id, name);
                 names.insert(name);
             }
