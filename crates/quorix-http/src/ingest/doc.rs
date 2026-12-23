@@ -399,7 +399,7 @@ impl IngestDoc {
             if let Some(n) = num {
                 out.push(b',');
                 write_key(out, key);
-                write_i64(out, n);
+                write_json_str(out, &n.to_string());
             }
         }
         if let Some(ref vt) = self.version_type {

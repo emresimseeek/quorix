@@ -8,6 +8,7 @@ pub mod ast;
 pub mod bytecode;
 pub mod context;
 pub mod doc_values_bridge;
+mod ingest_processors;
 pub mod error;
 pub mod ir;
 pub mod jit;

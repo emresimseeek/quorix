@@ -188,6 +188,8 @@ pub struct SnapshotManifest {
     pub failed_shards: usize,
     /// Failure reasons (empty on `SUCCESS`).
     pub failures: Vec<String>,
+    /// User metadata of the create request, as a JSON object.
+    pub metadata_json: Option<String>,
 }
 
 impl SnapshotManifest {
@@ -255,7 +257,13 @@ impl SnapshotManifest {
             out.push_str(&escape_json(f));
             out.push('"');
         }
-        out.push_str("],\"indices\":[");
+        out.push_str("],");
+        if let Some(meta) = &self.metadata_json {
+            out.push_str("\"metadata_json\":\"");
+            out.push_str(&escape_json(meta));
+            out.push_str("\",");
+        }
+        out.push_str("\"indices\":[");
         for (i, idx) in self.indices.iter().enumerate() {
             if i > 0 {
                 out.push(',');
@@ -299,6 +307,52 @@ impl SnapshotManifest {
         out
     }
 
+    /// The short form of a snapshot, as returned by `GET /_snapshot/{repo}/{snap}?verbose=false`.
+    #[must_use]
+    pub fn to_opensearch_json_lite(&self) -> String {
+        let names: Vec<String> = self
+            .indices
+            .iter()
+            .map(|i| format!("\"{}\"", escape_json(&i.name)))
+            .collect();
+        format!(
+            "{{\"snapshot\":\"{}\",\"uuid\":\"{}\",\"indices\":[{}],\"state\":\"{}\"}}",
+            escape_json(&self.snapshot),
+            escape_json(&self.uuid),
+            names.join(","),
+            self.state.as_str()
+        )
+    }
+
+    /// The `_status` shape of a snapshot.
+    #[must_use]
+    pub fn to_status_json(&self) -> String {
+        let done = self.state != SnapshotState::InProgress;
+        let (done_shards, started) = if done {
+            (self.successful_shards, 0)
+        } else {
+            (0, self.total_shards)
+        };
+        let time = self
+            .end_time_in_millis
+            .saturating_sub(self.start_time_in_millis);
+        let incr_files = self.stats.uploaded_blobs;
+        let incr_bytes = self.stats.uploaded_bytes;
+        format!(
+            "{{\"snapshot\":\"{}\",\"repository\":\"{}\",\"uuid\":\"{}\",\"state\":\"{}\",\"include_global_state\":{},\"shards_stats\":{{\"initializing\":0,\"started\":{started},\"finalizing\":0,\"done\":{done_shards},\"failed\":{},\"total\":{}}},\"stats\":{{\"incremental\":{{\"file_count\":{incr_files},\"size_in_bytes\":{incr_bytes}}},\"total\":{{\"file_count\":{},\"size_in_bytes\":{}}},\"start_time_in_millis\":{},\"time_in_millis\":{time}}},\"indices\":{{}}}}",
+            escape_json(&self.snapshot),
+            escape_json(&self.repository),
+            escape_json(&self.uuid),
+            self.state.as_str(),
+            self.include_global_state,
+            self.failed_shards,
+            self.total_shards,
+            self.stats.total_blobs,
+            self.stats.total_bytes,
+            self.start_time_in_millis,
+        )
+    }
+
     /// Serializes this manifest into the OpenSearch `GET /_snapshot/{repo}/{snap}` item shape.
     #[must_use]
     pub fn to_opensearch_json(&self) -> String {
@@ -327,6 +381,10 @@ impl SnapshotManifest {
         } else {
             "false"
         });
+        if let Some(meta) = &self.metadata_json {
+            out.push_str(",\"metadata\":");
+            out.push_str(meta);
+        }
         out.push_str(",\"state\":\"");
         out.push_str(self.state.as_str());
         out.push_str("\",\"start_time_in_millis\":");
@@ -535,12 +593,16 @@ impl SnapshotManifest {
             successful_shards,
             failed_shards,
             failures,
+            metadata_json: val
+                .get("metadata_json")
+                .and_then(SnapJson::as_str)
+                .map(str::to_owned),
         })
     }
 }
 
 /// Request options for `POST /_snapshot/{repository}/{snapshot}/_restore`.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoreRequest {
     /// Comma-separated or glob index filter (`None` or empty restores all indices in snapshot).
     pub indices: Vec<String>,
@@ -552,6 +614,30 @@ pub struct RestoreRequest {
     pub include_global_state: bool,
     /// If `true`, missing indices in `indices` do not fail the restore.
     pub ignore_unavailable: bool,
+    /// Whether the aliases of the snapshot are restored (default `true`).
+    pub include_aliases: bool,
+    /// Whether the restore waits for completion.
+    pub wait_for_completion: bool,
+    /// Index settings that replace those of the snapshot, as a JSON object.
+    pub index_settings_json: Option<String>,
+    /// Index settings of the snapshot that are not restored.
+    pub ignore_index_settings: Vec<String>,
+}
+
+impl Default for RestoreRequest {
+    fn default() -> Self {
+        Self {
+            indices: Vec::new(),
+            rename_pattern: None,
+            rename_replacement: None,
+            include_global_state: false,
+            ignore_unavailable: false,
+            include_aliases: true,
+            wait_for_completion: false,
+            index_settings_json: None,
+            ignore_index_settings: Vec::new(),
+        }
+    }
 }
 
 impl RestoreRequest {
@@ -597,12 +683,41 @@ impl RestoreRequest {
             .get("ignore_unavailable")
             .and_then(SnapJson::as_bool)
             .unwrap_or(false);
+        let include_aliases = val
+            .get("include_aliases")
+            .and_then(SnapJson::as_bool)
+            .unwrap_or(true);
+        let index_settings_json = match serde_json::from_slice::<serde_json::Value>(trimmed) {
+            Ok(serde_json::Value::Object(o)) => match o.get("index_settings") {
+                Some(m @ serde_json::Value::Object(_)) => Some(m.to_string()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let ignore_index_settings = match val.get("ignore_index_settings") {
+            Some(SnapJson::String(s)) => s
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            Some(SnapJson::Array(arr)) => arr
+                .iter()
+                .filter_map(SnapJson::as_str)
+                .map(str::to_owned)
+                .collect(),
+            _ => Vec::new(),
+        };
         Ok(Self {
             indices,
             rename_pattern,
             rename_replacement,
             include_global_state,
             ignore_unavailable,
+            include_aliases,
+            wait_for_completion: false,
+            index_settings_json,
+            ignore_index_settings,
         })
     }
 
@@ -614,23 +729,12 @@ impl RestoreRequest {
         else {
             return original.to_owned();
         };
-        if let Some((prefix, suffix)) = pattern.split_once("(.+)") {
-            if let Some(rest) = original.strip_prefix(prefix)
-                && let Some(captured) = rest.strip_suffix(suffix)
-            {
-                return replacement.replace("$1", captured);
-            }
-            return original.to_owned();
+        match regex::Regex::new(pattern) {
+            Ok(re) => re
+                .replace_all(original, java_replacement(replacement).as_str())
+                .into_owned(),
+            Err(_) => original.replace(pattern, replacement),
         }
-        if let Some((prefix, suffix)) = pattern.split_once("(.*)") {
-            if let Some(rest) = original.strip_prefix(prefix)
-                && let Some(captured) = rest.strip_suffix(suffix)
-            {
-                return replacement.replace("$1", captured);
-            }
-            return original.to_owned();
-        }
-        original.replace(pattern, replacement)
     }
 }
 
@@ -695,6 +799,119 @@ impl RestoreResult {
     }
 }
 
+/// Turns a Java replacement string (`$1`, `\$`) into the syntax of the `regex` crate.
+fn java_replacement(replacement: &str) -> String {
+    let mut out = String::with_capacity(replacement.len() + 4);
+    let mut chars = replacement.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some('$') => out.push_str("$$"),
+                Some(other) => out.push(other),
+                None => {}
+            },
+            '$' if chars.peek().is_some_and(char::is_ascii_digit) => {
+                out.push_str("${");
+                while let Some(d) = chars.next_if(char::is_ascii_digit) {
+                    out.push(d);
+                }
+                out.push('}');
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Applies the settings options of a restore request to the stored index definition
+/// (`{"settings":{...},"aliases":{...}}`).
+fn adjust_restored_settings(stored: &str, req: &RestoreRequest) -> String {
+    let Ok(serde_json::Value::Object(mut def)) = serde_json::from_str::<serde_json::Value>(stored)
+    else {
+        return stored.to_owned();
+    };
+    if !req.include_aliases {
+        def.remove("aliases");
+    }
+    let mut settings = match def.remove("settings") {
+        Some(serde_json::Value::Object(o)) => o,
+        _ => serde_json::Map::new(),
+    };
+    // Flat keys (`index.number_of_replicas`) and nested objects both address the same setting.
+    fn flatten(prefix: &str, v: &serde_json::Value, out: &mut Vec<(String, serde_json::Value)>) {
+        match v {
+            serde_json::Value::Object(o) => {
+                for (k, v) in o {
+                    let key = if prefix.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{prefix}.{k}")
+                    };
+                    flatten(&key, v, out);
+                }
+            }
+            other => out.push((prefix.to_owned(), other.clone())),
+        }
+    }
+    let mut flat = Vec::new();
+    flatten("", &serde_json::Value::Object(std::mem::take(&mut settings)), &mut flat);
+    let normalize = |k: &str| -> String {
+        if k.starts_with("index.") {
+            k.to_owned()
+        } else {
+            format!("index.{k}")
+        }
+    };
+    let mut merged: std::collections::BTreeMap<String, serde_json::Value> = flat
+        .into_iter()
+        .map(|(k, v)| (normalize(&k), v))
+        .collect();
+    if let Some(over) = &req.index_settings_json
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(over)
+    {
+        let mut over_flat = Vec::new();
+        flatten("", &v, &mut over_flat);
+        for (k, v) in over_flat {
+            merged.insert(normalize(&k), v);
+        }
+    }
+    for pat in &req.ignore_index_settings {
+        let pat = normalize(pat);
+        if let Some(prefix) = pat.strip_suffix('*') {
+            merged.retain(|k, _| !k.starts_with(prefix));
+        } else {
+            merged.remove(&pat);
+        }
+    }
+    let mut obj = serde_json::Map::new();
+    for (k, v) in merged {
+        obj.insert(k, v);
+    }
+    def.insert("settings".to_owned(), serde_json::Value::Object(obj));
+    serde_json::Value::Object(def).to_string()
+}
+
+/// Number of primary shards in an index settings document (default 1).
+fn shard_count_of(settings_json: &str) -> usize {
+    fn find(v: &serde_json::Value) -> Option<usize> {
+        let serde_json::Value::Object(o) = v else {
+            return None;
+        };
+        if let Some(n) = o.get("number_of_shards") {
+            return match n {
+                serde_json::Value::String(t) => t.parse().ok(),
+                other => other.as_u64().and_then(|n| usize::try_from(n).ok()),
+            };
+        }
+        o.values().find_map(find)
+    }
+    serde_json::from_str::<serde_json::Value>(settings_json)
+        .ok()
+        .and_then(|v| find(&v))
+        .unwrap_or(1)
+        .max(1)
+}
+
 /// Errors returned by [`SnapshotEngine`] operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SnapshotError {
@@ -716,6 +933,8 @@ pub enum SnapshotError {
     },
     /// Requested index missing during restore (`404 snapshot_restore_exception`).
     IndexMissing(String),
+    /// A named index of a create request does not exist (`404 index_not_found_exception`).
+    IndexNotFound(String),
     /// Validation / JSON error (`400 illegal_argument_exception`).
     Invalid(String),
     /// Integrity checksum mismatch on restored blob (`500 snapshot_exception`).
@@ -737,7 +956,7 @@ impl SnapshotError {
     pub const fn status_code(&self) -> u16 {
         match self {
             Self::Repository(e) => e.status_code(),
-            Self::SnapshotMissing { .. } | Self::IndexMissing(_) => 404,
+            Self::SnapshotMissing { .. } | Self::IndexMissing(_) | Self::IndexNotFound(_) => 404,
             Self::AlreadyExists { .. } | Self::Invalid(_) => 400,
             Self::IntegrityMismatch { .. } | Self::Store(_) | Self::Hook(_) => 500,
         }
@@ -751,6 +970,7 @@ impl SnapshotError {
             Self::SnapshotMissing { .. } => "snapshot_missing_exception",
             Self::AlreadyExists { .. } => "invalid_snapshot_name_exception",
             Self::IndexMissing(_) => "snapshot_restore_exception",
+            Self::IndexNotFound(_) => "index_not_found_exception",
             Self::Invalid(_) => "illegal_argument_exception",
             Self::IntegrityMismatch { .. } | Self::Store(_) | Self::Hook(_) => "snapshot_exception",
         }
@@ -773,6 +993,7 @@ impl fmt::Display for SnapshotError {
                 "snapshot with the same name [{repository}:{snapshot}] already exists"
             ),
             Self::IndexMissing(name) => write!(f, "index [{name}] not found in snapshot"),
+            Self::IndexNotFound(name) => write!(f, "no such index [{name}]"),
             Self::Invalid(msg) | Self::Store(msg) | Self::Hook(msg) => f.write_str(msg),
             Self::IntegrityMismatch { expected, actual } => {
                 write!(
@@ -900,6 +1121,10 @@ pub struct CreateSnapshotRequest {
     pub include_global_state: bool,
     /// Whether the API should wait until snapshot finishes.
     pub wait_for_completion: bool,
+    /// User metadata object, as JSON text.
+    pub metadata_json: Option<String>,
+    /// Skip indices named in the request that do not exist.
+    pub ignore_unavailable: bool,
 }
 
 impl CreateSnapshotRequest {
@@ -915,6 +1140,8 @@ impl CreateSnapshotRequest {
                 indices: Vec::new(),
                 include_global_state: true,
                 wait_for_completion: wait_for_completion_query,
+                metadata_json: None,
+                ignore_unavailable: false,
             });
         }
         let val = parse_snap_json(trimmed).map_err(SnapshotError::Invalid)?;
@@ -936,10 +1163,28 @@ impl CreateSnapshotRequest {
             .get("include_global_state")
             .and_then(SnapJson::as_bool)
             .unwrap_or(true);
+        let metadata_json = match serde_json::from_slice::<serde_json::Value>(trimmed) {
+            Ok(serde_json::Value::Object(o)) => match o.get("metadata") {
+                Some(m @ serde_json::Value::Object(_)) => Some(m.to_string()),
+                Some(serde_json::Value::Null) | None => None,
+                Some(_) => {
+                    return Err(SnapshotError::Invalid(
+                        "Failed to parse snapshot metadata: expected an object".to_owned(),
+                    ));
+                }
+            },
+            _ => None,
+        };
+        let ignore_unavailable = val
+            .get("ignore_unavailable")
+            .and_then(SnapJson::as_bool)
+            .unwrap_or(false);
         Ok(Self {
             indices,
             include_global_state,
             wait_for_completion: wait_for_completion_query,
+            metadata_json,
+            ignore_unavailable,
         })
     }
 }
@@ -1092,6 +1337,26 @@ impl SnapshotEngine {
         let seq = self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let uuid = format!("snap-{start_ms:x}-{seq:04x}");
         let indices_input = backend.capture_indices(&req.indices);
+        if !req.ignore_unavailable {
+            for pat in &req.indices {
+                let p = pat.trim();
+                if p.is_empty()
+                    || p == "_all"
+                    || p.starts_with('-')
+                    || p.contains('*')
+                    || p.contains('?')
+                {
+                    continue;
+                }
+                if !indices_input.iter().any(|i| i.name == p) {
+                    return Err(SnapshotError::IndexNotFound(p.to_owned()));
+                }
+            }
+        }
+        let shard_total: usize = indices_input
+            .iter()
+            .map(|i| shard_count_of(&i.settings_json))
+            .sum();
 
         // Insert IN_PROGRESS marker so concurrent _status sees it.
         let in_progress = SnapshotManifest {
@@ -1104,10 +1369,11 @@ impl SnapshotEngine {
             include_global_state: req.include_global_state,
             indices: Vec::new(),
             stats: SnapshotStats::default(),
-            total_shards: indices_input.len(),
+            total_shards: shard_total,
             successful_shards: 0,
             failed_shards: 0,
             failures: Vec::new(),
+            metadata_json: req.metadata_json.clone(),
         };
         self.manifests
             .write()
@@ -1170,7 +1436,10 @@ impl SnapshotEngine {
         }
 
         let end_ms = self.clock.now_unix_ms();
-        let shard_count = recorded_indices.len();
+        let shard_count = recorded_indices
+            .iter()
+            .map(|i| shard_count_of(&i.settings_json))
+            .sum();
         let manifest = SnapshotManifest {
             repository: repo_name.to_owned(),
             snapshot: snap_name.to_owned(),
@@ -1185,6 +1454,7 @@ impl SnapshotEngine {
             successful_shards: shard_count,
             failed_shards: 0,
             failures: Vec::new(),
+            metadata_json: req.metadata_json.clone(),
         };
 
         let manifest_key = repo.object_key(&format!("manifests/{snap_name}.json"));
@@ -1393,10 +1663,11 @@ impl SnapshotEngine {
                 total_blobs,
                 total_bytes,
             },
-            total_shards: indices.len(),
-            successful_shards: indices.len(),
+            total_shards: indices.iter().map(|i| shard_count_of(&i.settings_json)).sum(),
+            successful_shards: indices.iter().map(|i| shard_count_of(&i.settings_json)).sum(),
             failed_shards: 0,
             failures: Vec::new(),
+            metadata_json: None,
             indices,
         };
         let manifest_key = repo.object_key(&format!("manifests/{target_snap}.json"));
@@ -1461,7 +1732,9 @@ impl SnapshotEngine {
         };
 
         let mut restored_names = Vec::with_capacity(selected.len());
+        let mut restored_shards = 0usize;
         for idx in selected {
+            restored_shards += shard_count_of(&idx.settings_json);
             let mut segments = Vec::with_capacity(idx.segments.len());
             for seg_ref in &idx.segments {
                 let key = repo.object_key(&format!("blobs/{}", seg_ref.xxh3_128));
@@ -1500,7 +1773,7 @@ impl SnapshotEngine {
                     target_name: target_name.clone(),
                     source_name: idx.name.clone(),
                     mappings_json: idx.mappings_json.clone(),
-                    settings_json: idx.settings_json.clone(),
+                    settings_json: adjust_restored_settings(&idx.settings_json, req),
                     documents_json: idx.documents_json.clone(),
                     segments,
                     vectors,
@@ -1513,7 +1786,7 @@ impl SnapshotEngine {
             restored_names.push(target_name);
         }
 
-        let count = restored_names.len();
+        let count = restored_shards;
         Ok(RestoreResult {
             snapshot: manifest.snapshot,
             indices: restored_names,

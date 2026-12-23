@@ -247,6 +247,20 @@ fn op_simulate(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> Quor
     }
 
     let outcomes = PipelineExecutor::simulate(&state, &pipeline, docs, verbose);
+    for outcome in &outcomes {
+        let missing = outcome
+            .processor_results
+            .iter()
+            .filter_map(|r| r.error.as_ref())
+            .chain(outcome.error.as_ref())
+            .find(|e| {
+                matches!(e, QuorixError::IllegalArgument { reason }
+                    if reason.starts_with("Pipeline processor configured for non-existent"))
+            });
+        if let Some(e) = missing {
+            return Err(e.clone());
+        }
+    }
     let mut out = Vec::with_capacity(outcomes.len() * 192 + 32);
     out.extend_from_slice(b"{\"docs\":[");
     for (i, outcome) in outcomes.iter().enumerate() {

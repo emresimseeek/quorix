@@ -861,6 +861,20 @@ const CHARSEQUENCE_METHODS: &[MethodSig] = &[
     im("toString", 0, TypeDesc::String, &[]),
 ];
 
+const PROCESSORS_METHODS: &[MethodSig] = &[
+    sm("bytes", 1, TypeDesc::Long, &[TypeDesc::String]),
+    sm("lowercase", 1, TypeDesc::String, &[TypeDesc::String]),
+    sm("uppercase", 1, TypeDesc::String, &[TypeDesc::String]),
+    sm("urlDecode", 1, TypeDesc::String, &[TypeDesc::String]),
+    sm("json", 1, TypeDesc::Def, &[TypeDesc::Def]),
+    sm(
+        "json",
+        2,
+        TypeDesc::Void,
+        &[TypeDesc::Object("Map"), TypeDesc::String],
+    ),
+];
+
 const INTEGER_METHODS: &[MethodSig] = &[
     sm("parseInt", 1, TypeDesc::Int, &[TypeDesc::String]),
     sm(
@@ -2433,6 +2447,12 @@ pub static ALLOWLIST_CLASSES: &[ClassSpec] = &[
         methods: OBJECT_METHODS,
     },
     ClassSpec {
+        name: "Processors",
+        constructors: &[],
+        fields: &[],
+        methods: PROCESSORS_METHODS,
+    },
+    ClassSpec {
         name: "Script",
         constructors: &[],
         fields: &[],
@@ -2545,6 +2565,7 @@ pub fn global_type(name: &str, context: ScriptContext) -> Option<PainlessType> {
         "params" => PainlessType::Def,
         "doc" => PainlessType::Object("Doc".to_owned()),
         "_score" => PainlessType::Float,
+        "ctx" if context == ScriptContext::Ingest => PainlessType::Object("Map".to_owned()),
         "ctx" => PainlessType::Object("Ctx".to_owned()),
         "state" => PainlessType::Def,
         "emit" => PainlessType::Function,

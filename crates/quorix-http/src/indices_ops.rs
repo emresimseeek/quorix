@@ -476,7 +476,7 @@ fn parse_u32_arena(val: &ArenaValue<'_>, name: &str) -> QuorixResult<u32> {
 
 /// Builds a create-index JSON body containing the source settings (with blocks cleared and
 /// optional shard count override) and source mappings using zero DOM allocations.
-fn build_transformed_create_body(
+pub(crate) fn build_transformed_create_body(
     source_meta: &IndexMetadata,
     target_shards: u32,
     extra_body: &[u8],
@@ -624,6 +624,12 @@ impl SingleNodeEngine {
     /// Copies every live document from `source` to `target` (both flushed segments and buffered
     /// unrefreshed docs) and refreshes `target`.
     fn copy_index_docs(&self, source: &str, target: &str) -> QuorixResult<u64> {
+        let docs = self.collect_index_docs(source)?;
+        self.write_index_docs(target, docs)
+    }
+
+    /// Every live document of `source` as `(id, source bytes)`, including buffered ones.
+    pub(crate) fn collect_index_docs(&self, source: &str) -> QuorixResult<Vec<(String, Vec<u8>)>> {
         let src_shard = self.shard(source)?;
         let docs: Vec<(String, Vec<u8>)> = {
             let mut state = Self::lock(&src_shard);
@@ -665,7 +671,15 @@ impl SingleNodeEngine {
             let _ = &mut state.arena;
             collected.into_iter().collect()
         };
+        Ok(docs)
+    }
 
+    /// Indexes `docs` into `target` and refreshes it.
+    pub(crate) fn write_index_docs(
+        &self,
+        target: &str,
+        docs: Vec<(String, Vec<u8>)>,
+    ) -> QuorixResult<u64> {
         let opts = WriteOptions {
             refresh: RefreshPolicy::None,
             ..WriteOptions::default()

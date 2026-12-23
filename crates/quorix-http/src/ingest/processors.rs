@@ -364,15 +364,15 @@ fn validate_processor_params(
         "fingerprint" => {
             let fields = string_list_opt(params.get("fields"));
             let exclude = string_list_opt(params.get("exclude_fields"));
+            if list_has_blank(params.get("fields")) {
+                return Err(prop("fields", "field name cannot be null nor empty"));
+            }
             if !fields.is_empty() {
-                if list_has_blank(params.get("fields")) {
-                    return Err(prop("fields", "field name cannot be null nor empty"));
-                }
                 if !exclude.is_empty() {
                     return Err(prop("fields", "either fields or exclude_fields can be set"));
                 }
             }
-            if !exclude.is_empty() && list_has_blank(params.get("exclude_fields")) {
+            if list_has_blank(params.get("exclude_fields")) {
                 return Err(prop("exclude_fields", "field name cannot be null nor empty"));
             }
             let method = opt_str(params, "hash_method").unwrap_or("SHA-1@2.16.0");
@@ -882,6 +882,22 @@ impl Exec<'_> {
                 reason: format!("Cycle detected for pipeline: {}", sub.id),
             };
             return Err((err, true));
+        }
+        if self.verbose {
+            // Dry run on a copy, so a cycle is reported before any entry is recorded.
+            let mut copy = doc.clone();
+            let mut dry = Exec {
+                lookup: self.lookup,
+                neural: None,
+                verbose: false,
+                traces: Vec::new(),
+            };
+            if let Err(f) = dry.run_pipeline(&sub, &mut copy, depth + 1)
+                && let QuorixError::IllegalState { reason } = &f.err
+                && reason.starts_with("Cycle detected")
+            {
+                return Err((f.err, true));
+            }
         }
         self.trace(cfg, condition, "success", None, None);
         match self.run_pipeline(&sub, doc, depth + 1) {
@@ -1691,32 +1707,29 @@ fn proc_script(p: &BTreeMap<String, IngestValue>, doc: &mut IngestDoc) -> Quorix
     };
     let mut mutator = quorix_query::CompiledSourceMutator::compile_ingest(&spec)?;
     let source_bytes = doc.source_to_json_bytes();
-    let id = doc.id.as_deref().unwrap_or("");
-    let now_millis = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis().min(i64::MAX as u128) as i64);
-    let mutation = mutator.apply(&quorix_query::SourceMutationInput {
+    let mut ingest_json = Vec::new();
+    IngestValue::Object(doc.ingest_meta.clone()).write_json(&mut ingest_json);
+    let result = mutator.apply_ingest(&quorix_query::IngestScriptDoc {
         source_json: &source_bytes,
-        id,
         index: &doc.index,
-        now_millis,
+        id: doc.id.as_deref(),
+        routing: doc.routing.as_deref(),
+        version: doc.version,
+        version_type: doc.version_type.as_deref(),
+        ingest_json: &ingest_json,
     })?;
-    match mutation.op {
-        quorix_query::CtxOp::Noop => Ok(()),
-        quorix_query::CtxOp::Delete => {
-            doc.dropped = true;
-            Ok(())
-        }
-        quorix_query::CtxOp::Index => {
-            if let Some(updated_bytes) = mutation.updated_source
-                && let IngestValue::Object(map) =
-                    crate::ingest::doc::parse_ingest_value(&updated_bytes, true)?
-            {
-                doc.source = map;
-            }
-            Ok(())
-        }
+    if let IngestValue::Object(map) = crate::ingest::doc::parse_ingest_value(&result.source, true)?
+    {
+        doc.source = map;
     }
+    if let Some(index) = result.index {
+        doc.index = index;
+    }
+    doc.id = result.id;
+    doc.routing = result.routing;
+    doc.version = result.version;
+    doc.version_type = result.version_type;
+    Ok(())
 }
 
 fn proc_set(p: &BTreeMap<String, IngestValue>, doc: &mut IngestDoc) -> QuorixResult<()> {
@@ -1759,14 +1772,14 @@ fn proc_remove(p: &BTreeMap<String, IngestValue>, doc: &mut IngestDoc) -> Quorix
     if has_field {
         for raw in string_list(p.get("field")) {
             let path = doc.render_template(&raw);
+            if matches!(path.as_str(), "_index" | "_version" | "_version_type") {
+                return Err(illegal(format!("cannot remove metadata field [{path}]")));
+            }
             if path.is_empty() || !doc.has_field(&path) {
                 if ignore_missing {
                     continue;
                 }
                 return Err(extra::missing_field(&path));
-            }
-            if matches!(path.as_str(), "_index" | "_version" | "_version_type") {
-                return Err(illegal(format!("cannot remove metadata field [{path}]")));
             }
             if path == "_id"
                 && let Some(vt) = doc.version_type.as_deref()

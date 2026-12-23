@@ -61,6 +61,7 @@ pub mod security_gate;
 mod security_token_handler;
 pub mod segment_sink;
 pub mod server;
+pub mod snapshot_backend;
 pub mod snapshot_handler;
 pub mod sql_ppl_handler;
 mod suggest_parse;
