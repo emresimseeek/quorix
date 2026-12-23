@@ -104,6 +104,24 @@ impl ClusterService for CoreClusterService {
         self.core.leader_id()
     }
 
+    fn coordination(&self) -> Option<quorix_http::cluster_service::Coordination> {
+        let state = self.core.state();
+        let mut voters: Vec<NodeId> = self
+            .core
+            .voters()
+            .iter()
+            .filter_map(|raft_id| state.node_by_raft_id(*raft_id).map(|node| node.id.clone()))
+            .collect();
+        if self.core.voters().contains(&self.core.raft_id) && !voters.contains(&self.core.node_id) {
+            voters.push(self.core.node_id.clone());
+        }
+        voters.sort();
+        Some(quorix_http::cluster_service::Coordination {
+            term: self.core.metrics().current_term,
+            voters,
+        })
+    }
+
     fn is_clustered(&self) -> bool {
         true
     }

@@ -13,7 +13,6 @@ use quorix_cluster::{
     FollowerReplication, QueryGroup, QueryGroupStats, ResiliencyMode, ResourceLimits, WlmNodeStats,
 };
 use quorix_common::{QuorixError, QuorixResult};
-use serde::{Deserialize, Serialize};
 
 use crate::engine::SingleNodeEngine;
 use crate::handshake::NodeHandshakeInfo;
@@ -129,17 +128,8 @@ pub fn match_cluster_extra_route(method: HttpMethod, path: &str) -> Option<Match
 }
 
 // ---------------------------------------------------------------------------------------------
-// Cluster admin auxiliary state (voting exclusions, decommission awareness, weighted routing)
+// Cluster admin auxiliary state (decommission awareness, weighted routing)
 // ---------------------------------------------------------------------------------------------
-
-/// One voting configuration exclusion entry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VotingConfigExclusion {
-    /// Excluded node id, when supplied.
-    pub node_id: Option<String>,
-    /// Excluded node name, when supplied.
-    pub node_name: Option<String>,
-}
 
 /// Result of a decommission awareness status query.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,7 +145,6 @@ pub struct DecommissionAwarenessStatus {
 /// Thread-safe auxiliary cluster admin state shared by the HTTP handlers.
 #[derive(Debug, Default)]
 pub struct ClusterAdminState {
-    voting_exclusions: RwLock<Vec<VotingConfigExclusion>>,
     decommission: RwLock<BTreeMap<String, BTreeSet<String>>>,
     weighted_routing: RwLock<BTreeMap<String, BTreeMap<String, f64>>>,
 }
@@ -165,67 +154,6 @@ impl ClusterAdminState {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Adds voting configuration exclusions from node ids and/or node names.
-    pub fn add_voting_exclusions(
-        &self,
-        node_ids: &[String],
-        node_names: &[String],
-    ) -> QuorixResult<()> {
-        if node_ids.is_empty() && node_names.is_empty() {
-            return Err(QuorixError::IllegalArgument {
-                reason: "must specify at least one of [node_ids] or [node_names]".to_owned(),
-            });
-        }
-        let mut guard = self
-            .voting_exclusions
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut push_unique = |entry: VotingConfigExclusion| {
-            if !guard.contains(&entry) {
-                guard.push(entry);
-            }
-        };
-        for node_id in node_ids {
-            let node_id = node_id.trim();
-            if !node_id.is_empty() {
-                push_unique(VotingConfigExclusion {
-                    node_id: Some(node_id.to_owned()),
-                    node_name: None,
-                });
-            }
-        }
-        for node_name in node_names {
-            let node_name = node_name.trim();
-            if !node_name.is_empty() {
-                push_unique(VotingConfigExclusion {
-                    node_id: None,
-                    node_name: Some(node_name.to_owned()),
-                });
-            }
-        }
-        Ok(())
-    }
-
-    /// Returns all current voting configuration exclusions.
-    #[must_use]
-    pub fn voting_config_exclusions(&self) -> Vec<VotingConfigExclusion> {
-        self.voting_exclusions
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    /// Clears voting configuration exclusions, returning how many were removed.
-    pub fn clear_voting_config_exclusions(&self) -> usize {
-        let mut guard = self
-            .voting_exclusions
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        let count = guard.len();
-        guard.clear();
-        count
     }
 
     /// Marks an awareness attribute value as decommissioned.
@@ -493,7 +421,7 @@ fn op_cluster_state(
     out.extend_from_slice(b",\"version\":");
     write_u64(&mut out, state.state_version);
     out.extend_from_slice(b",\"state_uuid\":");
-    write_json_str(&mut out, &uuid);
+    write_json_str(&mut out, &state_uuid(&uuid, state.state_version));
 
     let manager_json = |out: &mut Vec<u8>| match view.manager_node() {
         Some(node) => write_json_str(out, node.id.as_str()),
@@ -518,23 +446,9 @@ fn op_cluster_state(
     if want("metadata") {
         out.extend_from_slice(b",\"metadata\":{\"cluster_uuid\":");
         write_json_str(&mut out, &uuid);
-        out.extend_from_slice(b",\"cluster_coordination\":{\"term\":1,\"last_committed_config\":[],\"last_accepted_config\":[],\"voting_config_exclusions\":[");
-        for (i, entry) in engine
-            .cluster_admin()
-            .voting_config_exclusions()
-            .iter()
-            .enumerate()
-        {
-            if i > 0 {
-                out.push(b',');
-            }
-            out.extend_from_slice(b"{\"node_id\":");
-            write_json_str(&mut out, entry.node_id.as_deref().unwrap_or("_absent_"));
-            out.extend_from_slice(b",\"node_name\":");
-            write_json_str(&mut out, entry.node_name.as_deref().unwrap_or("_absent_"));
-            out.push(b'}');
-        }
-        out.extend_from_slice(b"]},\"templates\":{},\"indices\":{");
+        out.extend_from_slice(b",\"cluster_uuid_committed\":true,");
+        write_cluster_coordination(&mut out, engine, &view);
+        out.extend_from_slice(b",\"templates\":{},\"indices\":{");
         for (i, (name, meta)) in selected_indices.iter().enumerate() {
             if i > 0 {
                 out.push(b',');
@@ -615,6 +529,54 @@ fn routing_num_shards(settings: &quorix_common::IndexSettings) -> u32 {
     shards.saturating_mul(1u32 << 10u32.saturating_sub(log2_shards).max(1))
 }
 
+/// Identifier of one version of the state: the same on every node that holds it.
+fn state_uuid(cluster_uuid: &str, version: u64) -> String {
+    let mut digits: Vec<char> = cluster_uuid.chars().collect();
+    let tail = format!("{version:012x}");
+    let start = digits.len().saturating_sub(tail.len());
+    for (slot, digit) in digits[start..].iter_mut().zip(tail.chars()) {
+        *slot = digit;
+    }
+    digits.into_iter().collect()
+}
+
+/// `"cluster_coordination":{...}`: term, voters and exclusions.
+fn write_cluster_coordination(
+    out: &mut Vec<u8>,
+    engine: &SingleNodeEngine,
+    view: &crate::cluster_view::ClusterView,
+) {
+    let (term, voters) = match engine.cluster().coordination() {
+        Some(c) => (c.term, c.voters),
+        None => (1, vec![engine.cluster().local_node_id()]),
+    };
+    out.extend_from_slice(b"\"cluster_coordination\":{\"term\":");
+    write_u64(out, term);
+    for key in ["last_committed_config", "last_accepted_config"] {
+        out.extend_from_slice(b",\"");
+        out.extend_from_slice(key.as_bytes());
+        out.extend_from_slice(b"\":[");
+        for (i, voter) in voters.iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            write_json_str(out, voter.as_str());
+        }
+        out.push(b']');
+    }
+    out.extend_from_slice(b",\"voting_config_exclusions\":[");
+    for (i, entry) in crate::voting_exclusions::of_state(&view.state)
+        .iter()
+        .enumerate()
+    {
+        if i > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(entry.to_json().to_string().as_bytes());
+    }
+    out.extend_from_slice(b"]}");
+}
+
 fn op_pending_tasks(info: &NodeHandshakeInfo) -> QuorixResult<Resp> {
     let mut out = Vec::with_capacity(96);
     out.push(b'{');
@@ -644,6 +606,9 @@ fn op_post_voting_config_exclusions(
     let node_ids = split("node_ids");
     let mut node_names = split("node_names");
     node_names.extend(split("node_name"));
+    if let Some(name) = ctx.matched.param("node_name").filter(|n| !n.is_empty()) {
+        node_names.push(name.to_owned());
+    }
     let given = [!node_ids.is_empty(), !node_names.is_empty()];
     let singular = ctx.query.extra.contains_key("node_name");
     let plural = ctx.query.extra.contains_key("node_names");
@@ -652,18 +617,35 @@ fn op_post_voting_config_exclusions(
             reason: "Please set node identifiers correctly. One and only one of [node_name], [node_names] and [node_ids] has to be set".to_owned(),
         });
     }
-    engine
-        .cluster_admin()
-        .add_voting_exclusions(&node_ids, &node_names)?;
+    let state = engine.metadata_store().current_state();
+    let added = crate::voting_exclusions::resolve(&state, &node_ids, &node_names)?;
+    let mut all = crate::voting_exclusions::of_state(&state);
+    all.extend(added);
+    engine.persist_custom(
+        crate::durable_state::KIND_VOTING_EXCLUSIONS,
+        crate::voting_exclusions::DOCUMENT_ID,
+        crate::voting_exclusions::to_document(&all),
+    )?;
     Ok(ack_json())
 }
 
 fn op_delete_voting_config_exclusions(
     engine: &SingleNodeEngine,
-    info: &NodeHandshakeInfo,
+    _info: &NodeHandshakeInfo,
 ) -> QuorixResult<Resp> {
-    engine.cluster_admin().clear_voting_config_exclusions();
-    let _ = info;
+    let state = engine.metadata_store().current_state();
+    if state
+        .custom_value(
+            crate::durable_state::KIND_VOTING_EXCLUSIONS,
+            crate::voting_exclusions::DOCUMENT_ID,
+        )
+        .is_some()
+    {
+        engine.remove_custom(
+            crate::durable_state::KIND_VOTING_EXCLUSIONS,
+            crate::voting_exclusions::DOCUMENT_ID,
+        )?;
+    }
     Ok(ack_json())
 }
 

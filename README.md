@@ -8,8 +8,8 @@
   <img alt="Rust 1.100.1" src="https://img.shields.io/badge/rust-1.100.1-orange">
 </p>
 
-> **Early stage, not for production.** Quorix runs as a **single node** today: clustering code exists in the
-> workspace but the server does not use it yet. APIs, settings and the on-disk format may still change.
+> **Early stage, not for production.** Quorix runs alone or as a [cluster](deploy/README.md) of several nodes.
+> APIs, settings and the on-disk format may still change.
 
 Quorix is a from-scratch Rust implementation of the OpenSearch 3.10.1 REST API. It runs as one native binary
 without a JVM, stores data in its own segment format, and aims to work with existing OpenSearch clients.
@@ -18,6 +18,8 @@ without a JVM, stores data in its own segment format, and aims to work with exis
 - k-NN vector search (HNSW, on-disk DiskANN) and hybrid BM25 + vector fusion
 - Painless scripting, plus SQL and PPL on Apache DataFusion
 - Direct-I/O write-ahead log, immutable segments and low memory use
+- Clusters of three or more nodes: every index has replicas on other nodes, a failed node is replaced by a
+  copy, and nodes can be added or removed while it runs (Docker Compose, Helm, or plain processes)
 - TLS, roles, document/field-level security, audit log, snapshots, Prometheus and OTLP metrics
 - `quorix migrate` subcommands for moving data from an existing OpenSearch 3.x cluster
 
@@ -36,6 +38,7 @@ curl -s localhost:9200/books/_search -H 'Content-Type: application/json' -d '{"q
 Security is off by default: publish on `127.0.0.1` only. To require login add `-e plugins.security.disabled=false
 -e QUORIX_INITIAL_ADMIN_PASSWORD=<password>` plus TLS (`http.tls.cert`, `http.tls.key`); the first user is `admin`.
 Also: `docker compose -f docker/compose.yml up -d`, or `cargo run --release -p quorix-cli -- -E path.data=./data`.
+Three nodes: `docker compose -f docker/compose.cluster.yml up -d --wait`; see [deploy/README.md](deploy/README.md).
 
 ## Configuration
 
@@ -59,8 +62,8 @@ variables such as `-e node.name=a` do not. A node without security refuses to li
 
 Answers are compared with a real OpenSearch 3.10.1 node; most requests match, some still differ. Known gaps:
 
-- no multi-node clusters or replicas; index files are Quorix segments, and JVM plugins do not load
-- `_seq_no` cannot be used as a field in queries, sorting, aggregations or scripts
+- an index is not split over nodes: each copy is complete, so one node must hold the whole index
+- index files are Quorix segments, and JVM plugins do not load
 
 Please report differences with the [compatibility label](https://github.com/emresimseeek/quorix/issues?q=label%3Acompatibility).
 

@@ -27,24 +27,34 @@ use crate::engine::{
 };
 use crate::server::HttpRequestContext;
 
-/// The node that runs the tasks of this process, once the cluster told who it is.
-static LOCAL_NODE: OnceLock<Arc<quorix_common::ClusterNode>> = OnceLock::new();
+/// Id of the node that runs the tasks of this process; it never changes once it is known.
+static LOCAL_ID: OnceLock<String> = OnceLock::new();
+/// The node that runs the tasks of this process, as the cluster state describes it now.
+static LOCAL_NODE: std::sync::RwLock<Option<Arc<quorix_common::ClusterNode>>> =
+    std::sync::RwLock::new(None);
 
-/// Names the node that owns the tasks. The first call wins; it must come before the first task.
+/// Names the node that owns the tasks. The id of the first call stays; the description is
+/// replaced when the cluster state tells more (name and address are known only after the join).
 pub(crate) fn register_local_node(node: &Arc<quorix_common::ClusterNode>) {
-    let _ = LOCAL_NODE.set(Arc::clone(node));
+    let _ = LOCAL_ID.set(node.id.as_str().to_owned());
+    let mut held = LOCAL_NODE.write().unwrap_or_else(|p| p.into_inner());
+    if !held.as_ref().is_some_and(|have| Arc::ptr_eq(have, node)) {
+        *held = Some(Arc::clone(node));
+    }
+}
+
+fn local_node() -> Option<Arc<quorix_common::ClusterNode>> {
+    LOCAL_NODE.read().unwrap_or_else(|p| p.into_inner()).clone()
 }
 
 /// Id of the node that runs every task of this process.
 pub(crate) fn node_id() -> &'static str {
-    LOCAL_NODE
-        .get()
-        .map_or("quorix-node-1", |node| node.id.as_str())
+    LOCAL_ID.get().map_or("quorix-node-1", String::as_str)
 }
 
 /// Address, host and roles of the owner of the tasks, as `_tasks` prints them.
 pub(crate) fn node_json() -> Value {
-    match LOCAL_NODE.get() {
+    match local_node() {
         Some(node) => json!({
             "name": node.name,
             "transport_address": node.data_addr,
@@ -98,7 +108,7 @@ impl Kind {
 /// Registry of the tasks of this node.
 pub(crate) fn registry() -> &'static Arc<TaskRegistry> {
     static REGISTRY: OnceLock<Arc<TaskRegistry>> = OnceLock::new();
-    REGISTRY.get_or_init(|| Arc::new(registry_of(LOCAL_NODE.get().map(AsRef::as_ref))))
+    REGISTRY.get_or_init(|| Arc::new(registry_of(local_node().as_deref())))
 }
 
 fn registry_of(node: Option<&quorix_common::ClusterNode>) -> TaskRegistry {

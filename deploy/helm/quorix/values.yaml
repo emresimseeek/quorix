@@ -1,7 +1,12 @@
-# Values for the single-node Quorix chart.
+# Values for the Quorix chart.
 #
-# One StatefulSet pod runs one node. The `quorix` binary does not form multi-node clusters yet, so
-# the chart has no replica count and no per-role pools: scaling it would create independent nodes.
+# Every pod of the StatefulSet runs one node that is cluster manager, data and ingest node at once.
+# replicaCount is 1 (a single node, the default) or at least 3 (a cluster). Two nodes are refused:
+# a cluster of two has no majority when one of them is down. A cluster needs persistent volumes.
+# An index is not split over nodes: every copy of an index is complete, so each node needs the
+# memory and disk for every index it holds a copy of (see deploy/README.md).
+
+replicaCount: 1
 
 nameOverride: ""
 fullnameOverride: ""
@@ -62,15 +67,37 @@ persistence:
 
 security:
   # false: no authentication or TLS (plugins.security.disabled=true, the default of the binary).
-  # true: enforce security; needs a TLS secret and the first admin password.
+  # true: enforce security; needs a TLS secret and the first admin password. With replicaCount of
+  # 3 or more it also needs transportTlsSecretName.
   enabled: false
   # Secret of type kubernetes.io/tls (tls.crt, tls.key) for the HTTP listener.
   tlsSecretName: ""
+  # Cluster only: secret with tls.crt, tls.key and ca.crt for the traffic between the nodes. Every
+  # node presents this certificate, so it must carry the name serverName as a subject alternative
+  # name, and the CA signs it. Nodes accept only peers whose certificate this CA signed.
+  transportTlsSecretName: ""
+  transportServerName: quorix-transport
   # Secret holding the password of the first admin user ("admin"), read as
   # QUORIX_INITIAL_ADMIN_PASSWORD.
   adminPasswordSecret:
     name: ""
     key: password
+
+# Cluster only (replicaCount of 3 or more).
+cluster:
+  # Port of the bulk and search traffic between nodes and port of the control traffic (voting,
+  # state, joining). They are open on the headless service only.
+  transportPort: 9300
+  controlPort: 9301
+  # hard: never two nodes on one Kubernetes node (a pod stays pending when no node is free).
+  # soft: prefer different nodes. none: no rule.
+  podAntiAffinity: hard
+  topologyKey: kubernetes.io/hostname
+  # One node may be down at a time: with one replica per index two copies hold its data.
+  podDisruptionBudget:
+    enabled: true
+  # StatefulSet partition for staged upgrades (see deploy/README.md); 0 updates every pod.
+  updatePartition: 0
 
 service:
   type: ClusterIP
@@ -81,7 +108,10 @@ headlessService:
   annotations: {}
 
 probes:
-  # Both probes run `quorix health`: it exits 0 when the node answers 200 (or 401 with security).
+  # Single node: both probes run `quorix health`; it exits 0 when the node answers 200 (or 401 with
+  # security). Cluster: liveness is the same, so a node that waits for a cluster manager is not
+  # restarted. Readiness adds --joined: the node must also know its cluster manager (with security
+  # it asks as "admin" with the password of the first admin secret).
   readiness:
     initialDelaySeconds: 10
     periodSeconds: 10

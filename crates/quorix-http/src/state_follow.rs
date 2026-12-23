@@ -17,8 +17,9 @@ use serde_json::{Value, json};
 
 use crate::durable_state::{
     CLUSTER_SETTINGS_PERSISTENT_ID, CLUSTER_SETTINGS_TRANSIENT_ID, KIND_CLUSTER_SETTINGS,
-    KIND_KNN_MODEL, KIND_ML_STATE, KIND_PLUGIN_STATE, KIND_SEARCH_PIPELINE, KIND_SECURITY,
-    KIND_SNAPSHOT_REPOSITORY, KIND_SQL_SETTINGS, KIND_STORED_SCRIPT, SQL_SETTINGS_ID,
+    KIND_DATASOURCE, KIND_KNN_MODEL, KIND_ML_STATE, KIND_PLUGIN_STATE, KIND_SEARCH_PIPELINE,
+    KIND_SECURITY, KIND_SNAPSHOT_REPOSITORY, KIND_SQL_SETTINGS, KIND_STORED_SCRIPT,
+    SQL_SETTINGS_ID,
 };
 use crate::engine::{IndexShard, SingleNodeEngine};
 use crate::knn_handler::KnnModelRecord;
@@ -184,6 +185,9 @@ impl SingleNodeEngine {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let state = self.store.current_state();
+        if let Some(node) = state.node(&self.cluster().local_node_id()) {
+            crate::by_query::register_local_node(node);
+        }
         let indices_same = applied
             .indices
             .as_ref()
@@ -404,6 +408,7 @@ impl SingleNodeEngine {
         keep(self.follow_security(of(KIND_SECURITY), state.security_epoch));
         keep(self.follow_plugins(of(KIND_PLUGIN_STATE)));
         keep(self.follow_sql_settings(of(KIND_SQL_SETTINGS)));
+        keep(self.follow_datasources(of(KIND_DATASOURCE)));
         keep(self.follow_snapshot_repositories(of(KIND_SNAPSHOT_REPOSITORY)));
         first_error.map_or(Ok(()), Err)
     }
@@ -550,6 +555,43 @@ impl SingleNodeEngine {
                     caused_by: None,
                 })?;
             let _ = self.sql_ppl_service.update_settings(&value);
+        }
+        Ok(())
+    }
+
+    /// Installs the query datasources of `state`, at start.
+    pub(crate) fn follow_datasources_of(&self, state: &ClusterState) -> QuorixResult<()> {
+        let changes = custom_changes(state, None);
+        let empty = Changes::default();
+        self.follow_datasources(changes.get(KIND_DATASOURCE).unwrap_or(&empty))
+    }
+
+    fn follow_datasources(&self, sources: &Changes<'_>) -> QuorixResult<()> {
+        let store = &self.sql_ppl_service.datasources;
+        for name in &sources.removed {
+            if !self
+                .follow
+                .own
+                .consume(&custom_key(KIND_DATASOURCE, name), None)
+            {
+                store.delete(name);
+            }
+        }
+        for (name, raw) in &sources.upserts {
+            let own = self
+                .follow
+                .own
+                .consume(&custom_key(KIND_DATASOURCE, name), Some(raw));
+            if own {
+                continue;
+            }
+            let value: Value =
+                serde_json::from_str(raw).map_err(|_| QuorixError::StorageCorruption {
+                    reason: format!("the replicated query datasource [{name}] is not valid JSON"),
+                    caused_by: None,
+                })?;
+            let record = crate::sql_ppl_handler::parse_datasource_record(&value)?;
+            store.upsert(record);
         }
         Ok(())
     }

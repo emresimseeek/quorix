@@ -38,7 +38,7 @@ pub async fn open(
     let settings = ClusterSettings::from_config(config)?;
     if config.security_enabled && config.transport_tls.is_none() {
         return Err(QuorixError::IllegalArgument {
-            reason: "a cluster with security enabled needs transport TLS (transport.ssl.*): nodes \
+            reason: "a cluster with security enabled needs transport TLS (transport.tls.*): nodes \
                      would otherwise accept any peer"
                 .to_owned(),
         });

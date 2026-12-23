@@ -75,6 +75,15 @@ fn copy_call_timeout(check: &crate::config::FollowerCheckConfig) -> Duration {
         .clamp(SHORTEST, LONGEST)
 }
 
+/// Time for one call to a copy: the request's own `timeout` when it is shorter than the limit
+/// of the node, but never below one second, so that a short timeout does not fail healthy copies.
+fn within_request(limit: Duration, request: Option<Duration>) -> Duration {
+    match request {
+        Some(wanted) => wanted.max(Duration::from_secs(1)).min(limit),
+        None => limit,
+    }
+}
+
 /// The error of a write that ran on this node and could not be confirmed. It must not look
 /// like a refusal before the write, or the sender would run it again.
 #[must_use]
@@ -163,6 +172,7 @@ impl Replicator {
             refresh: batch.refresh,
             sender: self.core.node_id.to_string(),
         });
+        let call_timeout = within_request(self.settings.copy_call_timeout, batch.timeout);
         let mut set = JoinSet::new();
         let copies = targets
             .in_sync
@@ -172,7 +182,7 @@ impl Replicator {
         for (node, in_sync) in copies {
             let network = Arc::clone(&self.core.network);
             let (node, head, frames) = (node.clone(), Arc::clone(&head), Arc::clone(&frames));
-            let timeout = self.settings.copy_call_timeout;
+            let timeout = call_timeout;
             set.spawn_on(
                 async move {
                     let result = send_frames(&network, &node, &head, &frames, timeout).await;
@@ -212,7 +222,7 @@ impl Replicator {
         let all_confirmed = verdict.failed.is_empty()
             && usize::try_from(verdict.confirmed).is_ok_and(|n| n == targets.in_sync.len());
         let mut failures = Vec::new();
-        let deadline = Instant::now() + self.settings.write_timeout;
+        let deadline = Instant::now() + batch.timeout.unwrap_or(self.settings.write_timeout);
         for (node, error) in verdict.failed {
             self.core.logger.warn(
                 "replication",
@@ -303,6 +313,7 @@ impl Replicator {
         tracker: &ShardTracker,
         index: &str,
         wanted: ActiveShards,
+        wait: Duration,
     ) -> QuorixResult<()> {
         let uuid = tracker.uuid();
         let active = |t: &ShardTracker| 1 + t.in_sync_copies().len() as u64;
@@ -312,9 +323,7 @@ impl Replicator {
                 |meta| (meta.allocation.in_sync.len() + meta.allocation.recovering.len()) as u64,
             )
         };
-        let met = tracker.wait_until(self.settings.write_timeout, |t| {
-            active_enough(wanted, active(t), total(t))
-        });
+        let met = tracker.wait_until(wait, |t| active_enough(wanted, active(t), total(t)));
         if met {
             return Ok(());
         }
@@ -330,7 +339,7 @@ impl Replicator {
                 },
                 active(tracker),
                 wanted.needed(total(tracker)),
-                self.settings.write_timeout
+                wait
             ),
         })
     }
@@ -356,6 +365,17 @@ impl ReplicationHook for Replicator {
         index: &str,
         wait_for_active_shards: Option<&str>,
     ) -> QuorixResult<WritePermit> {
+        self.begin_write_within(uuid, index, wait_for_active_shards, None)
+    }
+
+    fn begin_write_within(
+        &self,
+        uuid: &IndexUuid,
+        index: &str,
+        wait_for_active_shards: Option<&str>,
+        timeout: Option<Duration>,
+    ) -> QuorixResult<WritePermit> {
+        let wait = timeout.unwrap_or(self.settings.write_timeout);
         let Some(tracker) = self.trackers.get(uuid) else {
             return Err(not_primary(index));
         };
@@ -369,16 +389,14 @@ impl ReplicationHook for Replicator {
         // wait for a promotion or a block does so without holding a worker of the runtime.
         let guard = match tracker.begin_write(Duration::ZERO) {
             Ok(guard) => guard,
-            Err(TrackerRefusal::NotActive(_)) => {
-                in_place(|| tracker.begin_write(self.settings.write_timeout))
-                    .map_err(|refusal| refusal.into_error(index))?
-            }
+            Err(TrackerRefusal::NotActive(_)) => in_place(|| tracker.begin_write(wait))
+                .map_err(|refusal| refusal.into_error(index))?,
             Err(refusal) => return Err(refusal.into_error(index)),
         };
         // The lease is read after the wait: a promotion can take long.
         check_lease(&self.core, self.settings.lease)?;
         if let Some(wanted) = wanted {
-            in_place(|| self.wait_for_active(&tracker, index, wanted))?;
+            in_place(|| self.wait_for_active(&tracker, index, wanted, wait))?;
         }
         Ok(WritePermit {
             term: guard.term(),

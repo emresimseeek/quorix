@@ -102,14 +102,14 @@ pub mod templates_handler;
 pub mod tls_handler;
 mod total_hits;
 mod user_scope;
+mod voting_exclusions;
 pub mod xcontent;
 
 pub use admin_handler::{
     AdminHttpHandler, CORE_IMPLEMENTED_GROUPS, EXTENDED_IMPLEMENTED_GROUPS, UnifiedHttpHandler,
 };
 pub use cluster_extra_handler::{
-    ClusterAdminState, DecommissionAwarenessStatus, VotingConfigExclusion,
-    match_cluster_extra_route,
+    ClusterAdminState, DecommissionAwarenessStatus, match_cluster_extra_route,
 };
 pub use compression::{
     CompressionError, ContentEncoding, append_vary_header, compress_response_body,

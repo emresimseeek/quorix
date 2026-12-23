@@ -33,6 +33,15 @@ pub struct NodeHttpResponse {
     pub body: Bytes,
 }
 
+/// What the voting of the cluster looks like now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Coordination {
+    /// Current term of the metadata group.
+    pub term: u64,
+    /// Nodes that vote.
+    pub voters: Vec<NodeId>,
+}
+
 /// Header that marks a request as sent by a node of the cluster; its value is a secret of the
 /// receiving process.
 pub const NODE_CALL_HEADER: &str = "x-quorix-forwarded";
@@ -47,6 +56,11 @@ pub trait ClusterService: Send + Sync {
 
     /// The elected cluster manager, `None` while there is none.
     fn cluster_manager(&self) -> Option<NodeId>;
+
+    /// Term and voters of the metadata group, `None` for a node that runs alone.
+    fn coordination(&self) -> Option<Coordination> {
+        None
+    }
 
     /// Whether other nodes can exist. `false` for a node that runs alone.
     fn is_clustered(&self) -> bool;

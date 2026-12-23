@@ -1231,8 +1231,33 @@ fn ppl_node_to_json(plan: &PplLogicalPlan) -> Value {
 // Query Datasources CRUD Store
 // ---------------------------------------------------------------------------------------------
 
+/// Property names that end with one of these hold credentials: no answer and no log shows them.
+const CONFIDENTIAL_PROPERTY_SUFFIXES: [&str; 4] = [
+    "auth.username",
+    "auth.password",
+    "auth.access_key",
+    "auth.secret_key",
+];
+
+/// The properties of a datasource without its credentials.
+fn without_credentials(properties: &Value) -> Value {
+    match properties {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(key, _)| {
+                    !CONFIDENTIAL_PROPERTY_SUFFIXES
+                        .iter()
+                        .any(|suffix| key.ends_with(suffix))
+                })
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 /// Stored query datasource definition (`/_plugins/_query/_datasources`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DatasourceRecord {
     /// Datasource name (unique key).
     pub name: String,
@@ -1248,10 +1273,34 @@ pub struct DatasourceRecord {
     pub status: String,
 }
 
+impl std::fmt::Debug for DatasourceRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DatasourceRecord")
+            .field("name", &self.name)
+            .field("connector", &self.connector)
+            .field("status", &self.status)
+            .field("properties", &without_credentials(&self.properties))
+            .finish_non_exhaustive()
+    }
+}
+
 impl DatasourceRecord {
-    /// Serializes this record to OpenSearch datasource JSON format.
+    /// Serializes this record the way an answer shows it: without credentials.
     #[must_use]
     pub fn to_json(&self) -> Value {
+        json!({
+            "name": self.name,
+            "connector": self.connector,
+            "description": self.description,
+            "allowedRoles": self.allowed_roles,
+            "properties": without_credentials(&self.properties),
+            "status": self.status,
+        })
+    }
+
+    /// Serializes this record with everything, credentials included, for the stored state.
+    #[must_use]
+    pub fn to_stored_json(&self) -> Value {
         json!({
             "name": self.name,
             "connector": self.connector,
@@ -1291,6 +1340,12 @@ impl DatasourceStore {
         }
         map.insert(record.name.clone(), record);
         Ok(())
+    }
+
+    /// Stores `record`, replacing a datasource of the same name.
+    pub fn upsert(&self, record: DatasourceRecord) {
+        let mut map = self.items.write().unwrap_or_else(|p| p.into_inner());
+        map.insert(record.name.clone(), record);
     }
 
     /// Lists all registered datasources in deterministic name order.
@@ -1527,6 +1582,35 @@ mod tests {
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
 
     use super::*;
+
+    #[test]
+    fn a_datasource_answer_and_debug_text_show_no_credentials() {
+        let record = DatasourceRecord {
+            name: "prom".to_owned(),
+            connector: "PROMETHEUS".to_owned(),
+            description: None,
+            allowed_roles: Vec::new(),
+            properties: json!({
+                "prometheus.uri": "http://example.invalid",
+                "prometheus.auth.username": "user-secret",
+                "prometheus.auth.password": "pw-secret",
+                "glue.auth.secret_key": "key-secret"
+            }),
+            status: "ACTIVE".to_owned(),
+        };
+        let shown = record.to_json().to_string();
+        let debug = format!("{record:?}");
+        for text in [shown, debug] {
+            assert!(text.contains("prometheus.uri"));
+            assert!(!text.contains("secret"));
+        }
+        // The stored form keeps them, so that a restart and the other nodes get them.
+        assert!(record.to_stored_json().to_string().contains("pw-secret"));
+        let store = DatasourceStore::new();
+        store.upsert(record.clone());
+        store.upsert(record);
+        assert_eq!(store.list().len(), 1);
+    }
 
     fn sample_batch() -> RecordBatch {
         let schema = Arc::new(Schema::new(vec![

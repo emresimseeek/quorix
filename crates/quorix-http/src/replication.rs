@@ -84,6 +84,8 @@ pub struct OpBatch {
     pub ops: Vec<ReplicatedOp>,
     /// Refresh the copies before they answer.
     pub refresh: bool,
+    /// `timeout` of the request that wrote the operations, `None` when it had none.
+    pub timeout: Option<std::time::Duration>,
 }
 
 /// A copy that did not confirm an operation.
@@ -153,6 +155,18 @@ pub trait ReplicationHook: Send + Sync {
         index: &str,
         wait_for_active_shards: Option<&str>,
     ) -> QuorixResult<WritePermit>;
+
+    /// [`Self::begin_write`] for a request that has its own `timeout`: the wait for the primary
+    /// and for the active copies ends then. A hook without waits ignores it.
+    fn begin_write_within(
+        &self,
+        uuid: &IndexUuid,
+        index: &str,
+        wait_for_active_shards: Option<&str>,
+        _timeout: Option<std::time::Duration>,
+    ) -> QuorixResult<WritePermit> {
+        self.begin_write(uuid, index, wait_for_active_shards)
+    }
 
     /// Sends the operations to the other copies and waits for them. Called outside all engine
     /// locks, after the local write is durable and before the answer.

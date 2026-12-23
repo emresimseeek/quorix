@@ -37,5 +37,15 @@ spec:
       port: {{ .Values.network.httpPort }}
       targetPort: http
       protocol: TCP
+    {{- if ge (int .Values.replicaCount) 3 }}
+    - name: transport
+      port: {{ .Values.cluster.transportPort }}
+      targetPort: transport
+      protocol: TCP
+    - name: control
+      port: {{ .Values.cluster.controlPort }}
+      targetPort: control
+      protocol: TCP
+    {{- end }}
   selector:
     {{- include "quorix.selectorLabels" . | nindent 4 }}

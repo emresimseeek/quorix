@@ -1,0 +1,59 @@
+# Adds login and TLS to docker/compose.cluster.yml: an admin user, HTTPS on every node, and mutual
+# TLS between the nodes. Use it as a second file:
+#
+#   export QUORIX_ADMIN_PASSWORD='<choose a password>'
+#   docker compose -f docker/compose.cluster.yml -f docker/compose.cluster.security.yml up -d --wait
+#   curl -s --cacert docker/certs/ca.crt -u "admin:$QUORIX_ADMIN_PASSWORD" https://localhost:9200/_cluster/health
+#
+# The certificates are not part of the repository. Make them with the openssl commands in
+# deploy/README.md; they go to docker/certs/ (ca.crt, quorix-1.crt, quorix-1.key, and the same for
+# nodes 2 and 3). The first start needs QUORIX_ADMIN_PASSWORD: it is the password of the user "admin".
+
+x-quorix-secure: &quorix-secure
+  plugins.security.disabled: "false"
+  QUORIX_INITIAL_ADMIN_PASSWORD: ${QUORIX_ADMIN_PASSWORD:?set QUORIX_ADMIN_PASSWORD to the password of the user admin}
+  http.tls.cert: /etc/quorix/tls/node.crt
+  http.tls.key: /etc/quorix/tls/node.key
+  transport.tls.cert: /etc/quorix/tls/node.crt
+  transport.tls.key: /etc/quorix/tls/node.key
+  transport.tls.ca: /etc/quorix/tls/ca.crt
+  transport.tls.server_name: quorix-transport
+
+x-quorix-secure-health: &quorix-secure-health
+  test:
+    - CMD
+    - /usr/local/bin/quorix
+    - health
+    - --url
+    - https://127.0.0.1:9200
+    - --insecure
+    - --joined
+    - --user
+    - admin
+    - --password-env
+    - QUORIX_INITIAL_ADMIN_PASSWORD
+
+services:
+  quorix-1:
+    environment: *quorix-secure
+    healthcheck: *quorix-secure-health
+    volumes:
+      - ./certs/ca.crt:/etc/quorix/tls/ca.crt:ro
+      - ./certs/quorix-1.crt:/etc/quorix/tls/node.crt:ro
+      - ./certs/quorix-1.key:/etc/quorix/tls/node.key:ro
+
+  quorix-2:
+    environment: *quorix-secure
+    healthcheck: *quorix-secure-health
+    volumes:
+      - ./certs/ca.crt:/etc/quorix/tls/ca.crt:ro
+      - ./certs/quorix-2.crt:/etc/quorix/tls/node.crt:ro
+      - ./certs/quorix-2.key:/etc/quorix/tls/node.key:ro
+
+  quorix-3:
+    environment: *quorix-secure
+    healthcheck: *quorix-secure-health
+    volumes:
+      - ./certs/ca.crt:/etc/quorix/tls/ca.crt:ro
+      - ./certs/quorix-3.crt:/etc/quorix/tls/node.crt:ro
+      - ./certs/quorix-3.key:/etc/quorix/tls/node.key:ro

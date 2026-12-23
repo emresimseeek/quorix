@@ -214,12 +214,14 @@ impl SingleNodeEngine {
         if batch.permits.contains_key(&shard.name) {
             return Ok(());
         }
-        let permit = hook.begin_write(
+        batch.timeout = opts.timeout.or(batch.timeout);
+        let permit = hook.begin_write_within(
             &shard.uuid,
             &shard.name,
             opts.wait_for_active_shards
                 .as_deref()
                 .or(batch.wait_for_active_shards.as_deref()),
+            batch.timeout,
         )?;
         // A copy that was asked by a newer primary has a higher term: this node is deposed and
         // nothing was executed yet.
@@ -365,6 +367,7 @@ impl SingleNodeEngine {
             mut ops,
             permits,
             refresh,
+            timeout,
             ..
         } = batch;
         if self.pending_noops.load(Ordering::Acquire) > 0 {
@@ -402,6 +405,7 @@ impl SingleNodeEngine {
                     primary_term,
                     ops: list,
                     refresh,
+                    timeout,
                 }),
             );
         }

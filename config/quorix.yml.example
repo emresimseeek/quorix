@@ -16,35 +16,48 @@ node.memory.profile: balanced
 network.host: 127.0.0.1
 http.port: 9200
 
-# Plane 1/2 bulk & search QUIC (+ TCP/TLS fallback) and isolated Plane 0 control port
+# Bulk and search traffic between nodes, and the control port (voting, cluster state, joining).
+# Only nodes of a cluster use them; open them between the nodes, not to clients.
 transport.port: 9300
 transport.control_port: 9301
 
 # Cluster. A node runs alone unless discovery.seed_hosts or
 # cluster.initial_cluster_manager_nodes is set (and discovery.type is not single-node).
+# See deploy/README.md for how to start, grow and repair a cluster.
+#
 # A seed host is host or host:port; the port is the transport.control_port of that node
 # (default 9301). Names are resolved at every try, the node's own address is ignored.
 # discovery.seed_hosts:
 #   - node-a.example.net:9301
 #   - node-b.example.net
-# The node named first in the sorted list founds a new cluster; use the same list on every node
-# and only for the first start of a cluster.
+#   - node-c.example.net
+# Only for the first start of a new cluster: the node names (node.name) that found it. The node
+# whose name sorts first founds the cluster once all of them answer; use the same list on each
+# of them. A node that joins a running cluster later leaves it out.
 # cluster.initial_cluster_manager_nodes:
 #   - node-a
 #   - node-b
 #   - node-c
 # Address other nodes use to reach this one (default: the bind address, else the address that
-# leads to the first seed host).
+# leads to the first seed host). Set a name that other nodes can resolve when addresses change.
 # transport.publish_host: node-a.example.net
+# The transport binds to network.host unless transport.bind_host is set.
 # transport.bind_host: 0.0.0.0
-# Failure detection by the cluster manager and the time a missing node keeps its place before
-# its copies are placed elsewhere.
+# The cluster manager pings every node. A node that stays silent for retry_count tries of
+# timeout (or refuses the connection) leaves the cluster; after delayed_timeout without it, its
+# copies are placed on other nodes and it is removed from the voters.
 # cluster.fault_detection.follower_check.interval: 1s
 # cluster.fault_detection.follower_check.timeout: 10s
 # cluster.fault_detection.follower_check.retry_count: 3
 # index.unassigned.node_left.delayed_timeout: 60s
-# Between nodes: set transport.ssl.* for mutual TLS. Without it the traffic is encrypted but
-# peers are not authenticated, which is refused when security is enabled.
+# Between nodes: mutual TLS from PEM files. Every node needs a certificate signed by the CA;
+# server_name is the name that all node certificates carry as a subject alternative name.
+# Without these settings the traffic is encrypted but peers are not authenticated, which is
+# refused when security is enabled.
+# transport.tls.cert: /etc/quorix/tls/node.crt
+# transport.tls.key: /etc/quorix/tls/node.key
+# transport.tls.ca: /etc/quorix/tls/ca.crt
+# transport.tls.server_name: quorix-transport
 
 path.data:
   - /var/lib/quorix/data

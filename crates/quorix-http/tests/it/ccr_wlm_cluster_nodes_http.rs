@@ -512,9 +512,13 @@ async fn cluster_and_nodes_remaining_http_endpoints() {
         .await;
     assert_eq!(resp.status, StatusCode::OK);
     assert_eq!(resp.json()["acknowledged"], true);
+    let state = node.get("/_cluster/state/metadata").await.json();
     assert_eq!(
-        node.engine.cluster_admin().voting_config_exclusions().len(),
-        2
+        state["metadata"]["cluster_coordination"]["voting_config_exclusions"],
+        serde_json::json!([
+            {"node_id": "_absent_", "node_name": "node-a"},
+            {"node_id": "_absent_", "node_name": "node-b"}
+        ])
     );
     let resp = node
         .delete(
@@ -523,11 +527,10 @@ async fn cluster_and_nodes_remaining_http_endpoints() {
         )
         .await;
     assert_eq!(resp.status, StatusCode::OK);
-    assert!(
-        node.engine
-            .cluster_admin()
-            .voting_config_exclusions()
-            .is_empty()
+    let state = node.get("/_cluster/state/metadata").await.json();
+    assert_eq!(
+        state["metadata"]["cluster_coordination"]["voting_config_exclusions"],
+        serde_json::json!([])
     );
 
     // PUT / GET / DELETE /_cluster/decommission/awareness/...

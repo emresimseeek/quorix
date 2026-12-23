@@ -52,7 +52,7 @@ As cross-crate dependencies grow across the workspace, `cargo-hakari` (`workspac
 
 ### Layer 3: Distributed Cluster & Remote Storage
 
-These crates are exercised by tests; the `quorix` server binary runs as a single node and does not use them to form a cluster yet.
+The `quorix` server forms its cluster with `quorix-transport` and `quorix-raft`, and its own cluster module in `quorix-cli` for discovery, replication and recovery (see `deploy/README.md`). `quorix-cluster` is not used by the server yet.
 
 - `quorix-transport` — 3-plane QUIC (`quinn`) + TCP+TLS fallback, ALPN, Protobuf + version-pinned `rkyv`, 24B wire header + W3C Trace TLV, `QuorixNetwork` trait.
 - `quorix-raft` — `OpenRaftMetadataStore`, `ArcSwap<ClusterState>`, atomic partial-apply `PutMappingDelta`, 64–256 virtual bucket leases.

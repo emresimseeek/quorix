@@ -2,6 +2,7 @@
 //! primary of the index (by-query, reindex, a single write of the engine).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use quorix_common::{QuorixError, QuorixResult, ReplicationFault};
 use quorix_http::{
@@ -108,6 +109,7 @@ pub fn options_of(request: &WriteOpsRequest, kind: WriteKind) -> QuorixResult<Wr
         pipeline: None,
         user: None,
         wait_for_active_shards: request.wait_for_active_shards.clone(),
+        timeout: (request.timeout_ms > 0).then(|| Duration::from_millis(request.timeout_ms)),
     })
 }
 
