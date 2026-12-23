@@ -148,7 +148,7 @@ impl RcfConfig {
             time_decay: 0.01,
             seed: 0x51C0_FFEE_A011_0002,
             imputation: ImputationMethod::ForwardFill,
-            warmup_samples: 12,
+            warmup_samples: 32,
         }
     }
 
@@ -916,9 +916,8 @@ impl RandomCutForest {
             }
         }
 
-        let post_shingle = self
-            .observations
-            .saturating_sub(self.config.shingle_size as u64);
+        // The model gives no grades until it has taken in `warmup_samples` points.
+        let post_shingle = self.observations;
         let warmup = self.config.warmup_samples.max(8) as u64;
         let confidence = (post_shingle as f64 / warmup as f64).clamp(0.0, 1.0);
 

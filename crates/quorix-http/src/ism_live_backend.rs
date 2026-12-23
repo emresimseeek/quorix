@@ -268,7 +268,8 @@ impl IsmClusterBackend for SingleNodeIsmBackend {
                 .data_stream_owning_backing_index(&target)
                 .map(|stream| stream.name.clone()),
             created_at_ms: shard.created_at_ms,
-            rollover_age_ms: None,
+            rollover_age_ms: crate::rollover_info::rolled_over_at_ms(&meta)
+                .map(|at| self.clock.now_unix_ms().saturating_sub(at)),
         })
     }
 

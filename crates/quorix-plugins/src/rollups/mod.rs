@@ -6,8 +6,10 @@
 
 pub mod backend;
 pub mod json;
+pub mod layout;
 pub mod rollup;
 pub mod router;
+pub mod search;
 pub mod transform;
 
 pub use backend::{

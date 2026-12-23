@@ -4,7 +4,7 @@
 #![deny(unsafe_code)]
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, RwLock};
 
 use quorix_common::{
@@ -489,6 +489,16 @@ impl MultiEntityCache {
         self.checkpoints.len()
     }
 
+    /// Observations that the most trained hot entity has taken in.
+    #[must_use]
+    pub fn max_observations(&self) -> u64 {
+        self.entries
+            .values()
+            .map(|entry| entry.forest.observations())
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Current tracked RAM footprint of all hot entity forests in bytes.
     #[must_use]
     pub const fn tracked_bytes(&self) -> usize {
@@ -642,6 +652,17 @@ pub trait AdResultStore: Send + Sync {
         result_index: Option<&str>,
         size: usize,
     ) -> Option<Vec<AnomalyResultRecord>>;
+
+    /// Runs `body` as a search over the result indices `expression` with the rights of `sec` and
+    /// returns the answer of the node as JSON text; `None` when the store cannot search.
+    fn search_raw(
+        &self,
+        _expression: &str,
+        _body: &str,
+        _sec: &SecurityContext,
+    ) -> Option<Result<String, (u16, String)>> {
+        None
+    }
 }
 
 /// A real-time detector that the node has to run, with the end of its last window.
@@ -911,7 +932,7 @@ impl AdEngine {
             ));
         }
         let id = if detector.detector_id.is_empty() {
-            format!("ad-{}", self.next_id.fetch_add(1, Ordering::Relaxed))
+            random_id()
         } else {
             detector.detector_id.clone()
         };
@@ -1025,7 +1046,7 @@ impl AdEngine {
 
         let effective_range = date_range.or(state.detector.detection_date_range);
         let is_historical = effective_range.is_some();
-        let task_id = format!("task-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+        let task_id = random_id();
         let task_type = match (is_historical, !state.detector.category_field.is_empty()) {
             (false, false) => "REALTIME_SINGLE_ENTITY",
             (false, true) => "REALTIME_HC_DETECTOR",
@@ -1411,6 +1432,28 @@ impl AdEngine {
         Ok(())
     }
 
+    /// Model updates that the most trained entity of a detector has taken in.
+    #[must_use]
+    pub fn detector_total_updates(&self, detector_id: &str) -> Option<u64> {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .detectors
+            .get(detector_id)
+            .map(|s| s.cache.max_observations())
+    }
+
+    /// Runs a search over result indices with the rights of the caller, when a store is wired.
+    #[must_use]
+    pub fn search_results_raw(
+        &self,
+        expression: &str,
+        body: &str,
+        sec: &SecurityContext,
+    ) -> Option<Result<String, (u16, String)>> {
+        self.result_store()?.search_raw(expression, body, sec)
+    }
+
     /// Returns tracked RAM bytes for a single detector's multi-entity cache.
     #[must_use]
     pub fn detector_tracked_bytes(&self, detector_id: &str) -> Option<usize> {
@@ -1529,6 +1572,13 @@ pub fn validate_detector(detector: &AnomalyDetector) -> Result<(), String> {
         return Err("detection_date_range.end_time must be > start_time".to_owned());
     }
     Ok(())
+}
+
+/// A random identifier of 20 URL-safe characters, as OpenSearch makes for documents.
+fn random_id() -> String {
+    quorix_index::id_index::FlakeIdGenerator::system()
+        .next_id()
+        .to_base64_url_string()
 }
 
 /// Returns the deterministic virtual-bucket scheduler job ID for a detector.

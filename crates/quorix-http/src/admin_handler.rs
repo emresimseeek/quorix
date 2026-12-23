@@ -3029,6 +3029,14 @@ impl UnifiedHttpHandler {
         Self { inner }
     }
 
+    /// Lets the jobs of the node send requests to this handler.
+    pub fn bind_jobs(self: &Arc<Self>) {
+        #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
+        self.engine().job_hooks().bind_handler(Arc::downgrade(self));
+        #[cfg(not(any(feature = "all-plugins", feature = "plugin-ism")))]
+        let _ = self;
+    }
+
     /// Returns the backing [`SingleNodeEngine`].
     #[must_use]
     pub const fn engine(&self) -> &Arc<SingleNodeEngine> {

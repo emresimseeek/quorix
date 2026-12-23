@@ -119,7 +119,7 @@ async fn rollup_and_transform_created_over_http_fill_their_target_indices() {
         addr,
         Method::PUT,
         "/_plugins/_rollup/jobs/by_host",
-        r#"{"rollup":{"source_index":"sensors","target_index":"sensors_rollup",
+        r#"{"rollup":{"description":"d","source_index":"sensors","target_index":"sensors_rollup",
             "schedule":{"interval":{"period":1,"unit":"Minutes","start_time":1}},
             "enabled":true,"page_size":100,"delay":"0s","continuous":false,
             "dimensions":[{"date_histogram":{"source_field":"ts","fixed_interval":"1h"}},
@@ -132,7 +132,7 @@ async fn rollup_and_transform_created_over_http_fill_their_target_indices() {
         addr,
         Method::PUT,
         "/_plugins/_transform/per_host",
-        r#"{"transform":{"source_index":"sensors","target_index":"sensors_by_host",
+        r#"{"transform":{"description":"d","source_index":"sensors","target_index":"sensors_by_host",
             "schedule":{"interval":{"period":1,"unit":"Minutes"}},
             "enabled":true,"continuous":false,"page_size":100,
             "data_selection_query":{"match_all":{}},
@@ -144,8 +144,25 @@ async fn rollup_and_transform_created_over_http_fill_their_target_indices() {
 
     run_jobs(&engine, now_ms()).await;
 
-    let (_, rollup) = send(addr, Method::GET, "/sensors_rollup/_search", "").await;
-    assert_eq!(rollup["hits"]["total"]["value"], 2, "{rollup}");
+    // A rollup index answers searches that ask for aggregations only.
+    let (status, refused) = send(addr, Method::GET, "/sensors_rollup/_search", "").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    let (status, rollup) = send(
+        addr,
+        Method::POST,
+        "/sensors_rollup/_search",
+        r#"{"size":0,"aggs":{"hosts":{"terms":{"field":"host"},"aggs":{"total":{"sum":{"field":"v"}}}}}}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rollup}");
+    let mut sums: Vec<f64> = rollup["aggregations"]["hosts"]["buckets"]
+        .as_array()
+        .expect("buckets")
+        .iter()
+        .filter_map(|b| b["total"]["value"].as_f64())
+        .collect();
+    sums.sort_by(f64::total_cmp);
+    assert_eq!(sums, vec![5.0, 30.0], "{rollup}");
     let (_, per_host) = send(addr, Method::GET, "/sensors_by_host/_search", "").await;
     assert_eq!(per_host["hits"]["total"]["value"], 2, "{per_host}");
     let mut totals: Vec<f64> = per_host["hits"]["hits"]

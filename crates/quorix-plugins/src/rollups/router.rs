@@ -21,9 +21,11 @@ use crate::router::{
 };
 use crate::scheduler::{InMemoryJobLockStore, JobLockStore};
 
-/// Exact `(METHOD, PATH)` table of all 12 OpenSearch 3.10.1 Rollup endpoints, including
+/// Exact `(METHOD, PATH)` table of the OpenSearch 3.10.1 Rollup endpoints, including
 /// canonical `/_plugins/_rollup/*` routes and legacy `/_opendistro/_rollup/*` aliases.
 pub const ROLLUP_API_OPERATIONS: &[(&str, &str)] = &[
+    ("GET", "/_plugins/_rollup/jobs"),
+    ("GET", "/_opendistro/_rollup/jobs"),
     ("GET", "/_plugins/_rollup/jobs/{id}"),
     ("PUT", "/_plugins/_rollup/jobs/{id}"),
     ("DELETE", "/_plugins/_rollup/jobs/{id}"),
@@ -219,6 +221,7 @@ impl PluginRouter for RollupsTransformsPluginRouter {
 
 #[allow(clippy::enum_variant_names)]
 enum RollupOp {
+    ListJobs,
     GetJob(String),
     PutJob(String),
     DeleteJob(String),
@@ -263,6 +266,7 @@ impl RollupsTransformsPluginRouter {
                 Err(response) => return response,
             };
             match op {
+                RollupOp::ListJobs => self.handle_list_rollups(&req),
                 RollupOp::PutJob(id) => self.handle_put_rollup(&id, &req, sec),
                 RollupOp::GetJob(id) => self.handle_get_rollup(&id),
                 RollupOp::DeleteJob(id) => self.handle_delete_rollup(&id, &req, sec),
@@ -276,7 +280,7 @@ impl RollupsTransformsPluginRouter {
                 Err(response) => return response,
             };
             match op {
-                TransformOp::ListTransforms => self.handle_list_transforms(),
+                TransformOp::ListTransforms => self.handle_list_transforms(&req),
                 TransformOp::Preview => self.handle_preview_transform(&req, sec),
                 TransformOp::PutTransform(id) => self.handle_put_transform(&id, &req, sec),
                 TransformOp::GetTransform(id) => self.handle_get_transform(&id),
@@ -315,7 +319,7 @@ impl RollupsTransformsPluginRouter {
         let now = self.rollup_engine.clock_now_ms();
         let job = match RollupJob::from_json_with_id(&body, Some(id), sec, now) {
             Ok(job) => job,
-            Err(reason) => return error_response(400, "parsing_exception", &reason),
+            Err(reason) => return error_response(400, "illegal_argument_exception", &reason),
         };
         match self
             .rollup_engine
@@ -323,22 +327,42 @@ impl RollupsTransformsPluginRouter {
         {
             Ok(result) => {
                 let status = if result.created { 201 } else { 200 };
-                let mut envelope = result.job.to_envelope_json();
-                envelope.insert("acknowledged", JsonValue::Bool(true));
-                json_response(status, &envelope)
+                json_response(status, &result.job.to_envelope_json())
             }
             Err(err) => quorix_error(&err),
         }
     }
 
+    fn handle_list_rollups(&self, req: &PluginRequest) -> PluginResponse {
+        let mut jobs = self.rollup_engine.list_jobs();
+        let page = ListPage::of(req, "rollup.rollup_id.keyword");
+        jobs.retain(|job| page.matches(&job.id));
+        jobs.sort_by(|a, b| {
+            let key = |job: &RollupJob| match page.sort_field.as_str() {
+                "rollup.source_index.keyword" => job.source_index.clone(),
+                "rollup.target_index.keyword" => job.target_index.clone(),
+                "rollup.description.keyword" => job.description.clone(),
+                "rollup.last_updated_time" => format!("{:020}", job.last_updated_time_ms),
+                _ => job.id.clone(),
+            };
+            page.order(key(a).cmp(&key(b)))
+        });
+        let total = jobs.len() as u64;
+        let entries = page
+            .slice(&jobs)
+            .iter()
+            .map(RollupJob::to_list_entry_json)
+            .collect();
+        let mut body = JsonValue::object();
+        body.insert("total_rollups", JsonValue::u64(total));
+        body.insert("rollups", JsonValue::Array(entries));
+        json_response(200, &body)
+    }
+
     fn handle_get_rollup(&self, id: &str) -> PluginResponse {
         match self.rollup_engine.get_job(id) {
             Some(job) => json_response(200, &job.to_envelope_json()),
-            None => error_response(
-                404,
-                "resource_not_found_exception",
-                &format!("rollup job [{id}] not found"),
-            ),
+            None => error_response(404, "status_exception", "Rollup not found"),
         }
     }
 
@@ -349,11 +373,7 @@ impl RollupsTransformsPluginRouter {
         sec: &SecurityContext,
     ) -> PluginResponse {
         let Some(existing) = self.rollup_engine.get_job(id) else {
-            return error_response(
-                404,
-                "resource_not_found_exception",
-                &format!("rollup job [{id}] not found"),
-            );
+            return error_response(404, "status_exception", "Rollup not found");
         };
         if let Err(reason) =
             ensure_owner(sec, &existing.creator.principal.username, "rollup job", id)
@@ -372,16 +392,7 @@ impl RollupsTransformsPluginRouter {
             .rollup_engine
             .delete_job(id, if_seq_no, if_primary_term)
         {
-            Ok(job) => {
-                let mut body = JsonValue::object();
-                body.insert("acknowledged", JsonValue::Bool(true));
-                body.insert("_id", JsonValue::string(&job.id));
-                body.insert("_version", JsonValue::u64(job.seq_no.saturating_add(1)));
-                body.insert("_seq_no", JsonValue::u64(job.seq_no));
-                body.insert("_primary_term", JsonValue::u64(job.primary_term));
-                body.insert("result", JsonValue::string("deleted"));
-                json_response(200, &body)
-            }
+            Ok(job) => json_response(200, &deleted_body(&job.id, job.seq_no, job.primary_term)),
             Err(err) => quorix_error(&err),
         }
     }
@@ -389,21 +400,13 @@ impl RollupsTransformsPluginRouter {
     fn handle_explain_rollup(&self, id: &str) -> PluginResponse {
         match self.rollup_engine.explain_json(id) {
             Some(value) => json_response(200, &value),
-            None => error_response(
-                404,
-                "resource_not_found_exception",
-                &format!("rollup job [{id}] not found"),
-            ),
+            None => error_response(404, "status_exception", "Rollup not found"),
         }
     }
 
     fn handle_start_rollup(&self, id: &str, sec: &SecurityContext) -> PluginResponse {
         let Some(existing) = self.rollup_engine.get_job(id) else {
-            return error_response(
-                404,
-                "resource_not_found_exception",
-                &format!("rollup job [{id}] not found"),
-            );
+            return error_response(404, "status_exception", "Rollup not found");
         };
         if let Err(reason) =
             ensure_owner(sec, &existing.creator.principal.username, "rollup job", id)
@@ -422,11 +425,7 @@ impl RollupsTransformsPluginRouter {
 
     fn handle_stop_rollup(&self, id: &str, sec: &SecurityContext) -> PluginResponse {
         let Some(existing) = self.rollup_engine.get_job(id) else {
-            return error_response(
-                404,
-                "resource_not_found_exception",
-                &format!("rollup job [{id}] not found"),
-            );
+            return error_response(404, "status_exception", "Rollup not found");
         };
         if let Err(reason) =
             ensure_owner(sec, &existing.creator.principal.username, "rollup job", id)
@@ -443,14 +442,29 @@ impl RollupsTransformsPluginRouter {
         }
     }
 
-    fn handle_list_transforms(&self) -> PluginResponse {
-        let jobs = self.transform_engine.list_jobs();
+    fn handle_list_transforms(&self, req: &PluginRequest) -> PluginResponse {
+        let mut jobs = self.transform_engine.list_jobs();
+        let page = ListPage::of(req, "transform.transform_id.keyword");
+        jobs.retain(|job| page.matches(&job.id));
+        jobs.sort_by(|a, b| {
+            let key = |job: &TransformJob| match page.sort_field.as_str() {
+                "transform.source_index.keyword" => job.source_index.clone(),
+                "transform.target_index.keyword" => job.target_index.clone(),
+                "transform.description.keyword" => job.description.clone(),
+                "transform.updated_at" => format!("{:020}", job.last_updated_time_ms),
+                _ => job.id.clone(),
+            };
+            page.order(key(a).cmp(&key(b)))
+        });
+        let total = jobs.len() as u64;
+        let entries = page
+            .slice(&jobs)
+            .iter()
+            .map(TransformJob::to_list_entry_json)
+            .collect();
         let mut body = JsonValue::object();
-        body.insert(
-            "transforms",
-            JsonValue::Array(jobs.iter().map(TransformJob::to_envelope_json).collect()),
-        );
-        body.insert("total_transforms", JsonValue::u64(jobs.len() as u64));
+        body.insert("total_transforms", JsonValue::u64(total));
+        body.insert("transforms", JsonValue::Array(entries));
         json_response(200, &body)
     }
 
@@ -509,7 +523,7 @@ impl RollupsTransformsPluginRouter {
         let now = self.transform_engine.clock_now_ms();
         let job = match TransformJob::from_json_with_id(&body, Some(id), sec, now) {
             Ok(job) => job,
-            Err(reason) => return error_response(400, "parsing_exception", &reason),
+            Err(reason) => return error_response(400, "illegal_argument_exception", &reason),
         };
         match self
             .transform_engine
@@ -517,9 +531,7 @@ impl RollupsTransformsPluginRouter {
         {
             Ok(result) => {
                 let status = if result.created { 201 } else { 200 };
-                let mut envelope = result.job.to_envelope_json();
-                envelope.insert("acknowledged", JsonValue::Bool(true));
-                json_response(status, &envelope)
+                json_response(status, &result.job.to_envelope_json())
             }
             Err(err) => quorix_error(&err),
         }
@@ -528,11 +540,7 @@ impl RollupsTransformsPluginRouter {
     fn handle_get_transform(&self, id: &str) -> PluginResponse {
         match self.transform_engine.get_job(id) {
             Some(job) => json_response(200, &job.to_envelope_json()),
-            None => error_response(
-                404,
-                "resource_not_found_exception",
-                &format!("transform [{id}] not found"),
-            ),
+            None => error_response(404, "status_exception", "Transform not found"),
         }
     }
 
@@ -543,11 +551,7 @@ impl RollupsTransformsPluginRouter {
         sec: &SecurityContext,
     ) -> PluginResponse {
         let Some(existing) = self.transform_engine.get_job(id) else {
-            return error_response(
-                404,
-                "resource_not_found_exception",
-                &format!("transform [{id}] not found"),
-            );
+            return error_response(404, "status_exception", "Transform not found");
         };
         if let Err(reason) =
             ensure_owner(sec, &existing.creator.principal.username, "transform", id)
@@ -567,13 +571,20 @@ impl RollupsTransformsPluginRouter {
             .delete_job(id, if_seq_no, if_primary_term)
         {
             Ok(job) => {
+                let mut item = JsonValue::object();
+                item.insert(
+                    "delete",
+                    deleted_body(&job.id, job.seq_no, job.primary_term),
+                );
+                if let JsonValue::Object(map) = &mut item
+                    && let Some(inner) = map.get_mut("delete")
+                {
+                    inner.insert("status", JsonValue::u64(200));
+                }
                 let mut body = JsonValue::object();
-                body.insert("acknowledged", JsonValue::Bool(true));
-                body.insert("_id", JsonValue::string(&job.id));
-                body.insert("_version", JsonValue::u64(job.seq_no.saturating_add(1)));
-                body.insert("_seq_no", JsonValue::u64(job.seq_no));
-                body.insert("_primary_term", JsonValue::u64(job.primary_term));
-                body.insert("result", JsonValue::string("deleted"));
+                body.insert("took", JsonValue::u64(1));
+                body.insert("errors", JsonValue::Bool(false));
+                body.insert("items", JsonValue::Array(vec![item]));
                 json_response(200, &body)
             }
             Err(err) => quorix_error(&err),
@@ -583,21 +594,13 @@ impl RollupsTransformsPluginRouter {
     fn handle_explain_transform(&self, id: &str) -> PluginResponse {
         match self.transform_engine.explain_json(id) {
             Some(value) => json_response(200, &value),
-            None => error_response(
-                404,
-                "resource_not_found_exception",
-                &format!("transform [{id}] not found"),
-            ),
+            None => error_response(404, "status_exception", "Transform not found"),
         }
     }
 
     fn handle_start_transform(&self, id: &str, sec: &SecurityContext) -> PluginResponse {
         let Some(existing) = self.transform_engine.get_job(id) else {
-            return error_response(
-                404,
-                "resource_not_found_exception",
-                &format!("transform [{id}] not found"),
-            );
+            return error_response(404, "status_exception", "Transform not found");
         };
         if let Err(reason) =
             ensure_owner(sec, &existing.creator.principal.username, "transform", id)
@@ -616,11 +619,7 @@ impl RollupsTransformsPluginRouter {
 
     fn handle_stop_transform(&self, id: &str, sec: &SecurityContext) -> PluginResponse {
         let Some(existing) = self.transform_engine.get_job(id) else {
-            return error_response(
-                404,
-                "resource_not_found_exception",
-                &format!("transform [{id}] not found"),
-            );
+            return error_response(404, "status_exception", "Transform not found");
         };
         if let Err(reason) =
             ensure_owner(sec, &existing.creator.principal.username, "transform", id)
@@ -654,6 +653,9 @@ fn parse_rollup_operation(
         .split('/')
         .filter(|segment| !segment.is_empty())
         .collect();
+    if method == "GET" && segments.as_slice() == ["jobs"] {
+        return Ok(RollupOp::ListJobs);
+    }
     let id = path_params
         .get("id")
         .cloned()
@@ -733,6 +735,76 @@ fn parse_transform_operation(
             &format!("unsupported transform operation {method} {path}"),
         )),
     }
+}
+
+/// Paging, search and sort parameters of the list endpoints.
+struct ListPage {
+    from: usize,
+    size: usize,
+    search: String,
+    sort_field: String,
+    descending: bool,
+}
+
+impl ListPage {
+    fn of(req: &PluginRequest, default_sort: &str) -> Self {
+        let number = |key: &str, default: usize| {
+            req.query
+                .get(key)
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(default)
+        };
+        Self {
+            from: number("from", 0),
+            size: number("size", 20).min(10_000),
+            search: req.query.get("search").cloned().unwrap_or_default(),
+            sort_field: req
+                .query
+                .get("sortField")
+                .cloned()
+                .unwrap_or_else(|| default_sort.to_owned()),
+            descending: req
+                .query
+                .get("sortDirection")
+                .is_some_and(|dir| dir.eq_ignore_ascii_case("desc")),
+        }
+    }
+
+    fn matches(&self, id: &str) -> bool {
+        self.search.is_empty() || id.contains(&self.search)
+    }
+
+    fn order(&self, ordering: std::cmp::Ordering) -> std::cmp::Ordering {
+        if self.descending {
+            ordering.reverse()
+        } else {
+            ordering
+        }
+    }
+
+    fn slice<'a, T>(&self, items: &'a [T]) -> &'a [T] {
+        let start = self.from.min(items.len());
+        let end = start.saturating_add(self.size).min(items.len());
+        &items[start..end]
+    }
+}
+
+/// The answer to deleting a job: the delete of its document in the config index.
+fn deleted_body(id: &str, seq_no: u64, primary_term: u64) -> JsonValue {
+    let mut shards = JsonValue::object();
+    shards.insert("total", JsonValue::u64(2));
+    shards.insert("successful", JsonValue::u64(1));
+    shards.insert("failed", JsonValue::u64(0));
+    let mut body = JsonValue::object();
+    body.insert("_index", JsonValue::string(".opendistro-ism-config"));
+    body.insert("_id", JsonValue::string(id));
+    body.insert("_version", JsonValue::u64(seq_no.saturating_add(2)));
+    body.insert("result", JsonValue::string("deleted"));
+    body.insert("forced_refresh", JsonValue::Bool(true));
+    body.insert("_shards", shards);
+    body.insert("_seq_no", JsonValue::u64(seq_no.saturating_add(1)));
+    body.insert("_primary_term", JsonValue::u64(primary_term));
+    body
 }
 
 fn optional_query_u64(req: &PluginRequest, key: &str) -> Result<Option<u64>, String> {

@@ -379,6 +379,52 @@ pub struct HttpRequestContext {
 }
 
 impl HttpRequestContext {
+    /// A body-less `GET` of the node to itself, as `security_context` may do it; the route is the
+    /// one that a request from outside would match.
+    pub(crate) fn internal_get(
+        target: &str,
+        security_context: SecurityContext,
+    ) -> Result<Self, String> {
+        let uri: Uri = target
+            .parse()
+            .map_err(|_| "invalid request path".to_owned())?;
+        let path = uri.path().to_owned();
+        let matched = crate::cluster_extra_handler::match_priority_route(HttpMethod::Get, &path)
+            .map_or_else(
+                || {
+                    PriorityDfaRouter::new()
+                        .match_route(HttpMethod::Get, &path)
+                        .map(MatchedRoute::from_route_match)
+                        .map_err(|_| format!("no API at [{path}]"))
+                },
+                Ok,
+            )?;
+        let headers = HeaderMap::new();
+        let query =
+            GlobalQueryParams::parse(uri.query(), &headers).map_err(|err| err.to_string())?;
+        let security_mode = if security_context.access.is_some() {
+            crate::security_gate::HttpSecurityMode::Enforced
+        } else {
+            crate::security_gate::HttpSecurityMode::Disabled
+        };
+        Ok(Self {
+            method: Method::GET,
+            uri,
+            version: Version::HTTP_11,
+            headers,
+            matched,
+            query,
+            body: Bytes::new(),
+            effective_body: Bytes::new(),
+            content_encoding: ContentEncoding::Identity,
+            content_type: None,
+            security_epoch: None,
+            security_context,
+            security_mode,
+            _in_flight_reservation: None,
+        })
+    }
+
     /// Returns the number of bytes currently held by this request's in-flight breaker guard.
     #[must_use]
     pub fn reserved_bytes(&self) -> u64 {

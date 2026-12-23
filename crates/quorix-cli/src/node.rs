@@ -314,10 +314,12 @@ impl QuorixNode {
             .with_security_mode(security_mode)
             .with_handshake(handshake.clone());
 
-        let unified: Arc<dyn HttpHandler> = Arc::new(UnifiedHttpHandler::new(
+        let unified_handler = Arc::new(UnifiedHttpHandler::new(
             Arc::clone(&engine),
             handshake.clone(),
         ));
+        unified_handler.bind_jobs();
+        let unified: Arc<dyn HttpHandler> = unified_handler;
         let handler: Arc<dyn HttpHandler> = match &cluster_core {
             Some(core) => ForwardingHandler::new(unified, Arc::clone(core)),
             None => unified,

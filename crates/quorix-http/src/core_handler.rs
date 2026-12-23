@@ -2576,7 +2576,19 @@ pub(crate) fn run_search(
             .get_stored_script(id)
             .map(|record| (record.lang, record.source))
     })?;
-    let effective_body = rewritten_body.as_deref().unwrap_or(body);
+    let rollup = crate::rollup_search::prepare(
+        engine,
+        expr,
+        rewritten_body.as_deref().unwrap_or(body),
+        params,
+        ignore,
+        allow,
+    )?;
+    let effective_body = rollup
+        .body
+        .as_deref()
+        .or(rewritten_body.as_deref())
+        .unwrap_or(body);
     let resolved_body = engine.resolve_terms_lookups_in_body(effective_body, sec)?;
     let effective_body = resolved_body.as_deref().unwrap_or(effective_body);
     let mut parsed =
@@ -2843,6 +2855,7 @@ pub(crate) fn run_search(
             result.terminated_early = true;
         }
     }
+    crate::rollup_search::finish(&rollup, &mut result.aggregations_json);
 
     let scroll_id = match scroll {
         Some(keep_alive) => {
