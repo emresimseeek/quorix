@@ -3,17 +3,23 @@
 
 #![deny(unsafe_code)]
 
+pub mod data;
 pub mod engine;
 pub mod json;
+pub mod manifest;
 pub mod repo;
 pub mod sm;
 
-pub use engine::{
-    CreateSnapshotRequest, InMemorySnapshotCluster, RestoreRequest, RestoreResult,
-    RestoredIndexData, SnapshotBlobRef, SnapshotClusterBackend, SnapshotEngine, SnapshotError,
-    SnapshotIndexInput, SnapshotIndexRecord, SnapshotManifest, SnapshotSegmentInput, SnapshotState,
-    SnapshotStats, xxh3_128_digest, xxh3_128_hex,
+pub use data::{
+    CHUNK_BYTES, ChunkRef, RestoreSink, ShardFile, SnapshotFileRef, SnapshotShardSource,
+    UploadedIndex, restore_files, upload_shard,
 };
+pub use engine::{
+    CreateSnapshotRequest, InMemoryIndex, InMemorySnapshotCluster, RestoreRequest, RestoreResult,
+    RestoredIndexData, SnapshotClusterBackend, SnapshotEngine, SnapshotError, SnapshotIndexMeta,
+    SnapshotState, xxh3_128_digest, xxh3_128_hex,
+};
+pub use manifest::{SnapshotFailure, SnapshotIndexRecord, SnapshotManifest, SnapshotStats};
 pub use repo::{
     RepositoryCleanupResult, RepositoryError, RepositoryRegistry, RepositoryType,
     RepositoryVerifyResult, SnapshotRepository, VerifiedNode,

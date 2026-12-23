@@ -1,8 +1,8 @@
-//! XXH3-128 content-addressed incremental Snapshot/Restore engine.
+//! Content-addressed incremental Snapshot/Restore engine.
 //!
-//! Stores immutable `.qseg`, `.qvec`, and `.del` segment blobs at `blobs/<xxh3_128_hex>` using
-//! `PutCasMode::CreateOnly` so incremental snapshots upload only new/changed segment blobs and
-//! reuse all previously stored blobs with zero redundant uploads.
+//! The committed files of an index are cut into chunks stored at `blobs/<hash>`; a chunk the
+//! repository holds already is not written again. The manifest at `manifests/<name>.json` is
+//! written last, in one step, and lists the files of each index, never documents.
 //!
 //! Strictly 100% safe Rust (`#![deny(unsafe_code)]`).
 
@@ -11,13 +11,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
-use quorix_common::{QuorixClock, QuorixError, SystemClock};
+use quorix_common::{BoxFuture, QuorixClock, QuorixError, SystemClock};
 use quorix_storage::{ObjectStoreError, PutCasMode, WAL_FRAME_HEADER_LEN, frame_xxh3_64};
 
 use crate::router::PluginRegistry;
+use crate::snapshot::data::{
+    RestoreSink, ShardFile, SnapshotFileRef, SnapshotShardSource, UploadedIndex, restore_files,
+    upload_shard,
+};
 use crate::snapshot::json::{SnapJson, escape_json, glob_match, parse_snap_json};
+use crate::snapshot::manifest::{SnapshotFailure, SnapshotIndexRecord, SnapshotManifest};
 use crate::snapshot::repo::{
     RepositoryCleanupResult, RepositoryError, RepositoryRegistry, RepositoryVerifyResult,
     SnapshotRepository,
@@ -87,520 +92,6 @@ impl fmt::Display for SnapshotState {
         f.write_str(self.as_str())
     }
 }
-
-/// Immutable segment file payload supplied when taking a snapshot.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SnapshotSegmentInput {
-    /// Segment file name (e.g., `"_0.qseg"`, `"_0.qvec"`, `"_0_1.del"`).
-    pub name: String,
-    /// Raw immutable bytes of the segment file.
-    pub bytes: Vec<u8>,
-}
-
-/// Full index snapshot payload supplied by a cluster/shard source.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SnapshotIndexInput {
-    /// Index name.
-    pub name: String,
-    /// Serialized index mappings JSON (e.g. `{"properties":{...}}`).
-    pub mappings_json: String,
-    /// Serialized index settings JSON (e.g. `{"number_of_shards":1}`).
-    pub settings_json: String,
-    /// Serialized documents JSON array (e.g. `[{"_id":"1","_source":{...}}]`).
-    pub documents_json: String,
-    /// Immutable segment files (`.qseg`, `.qvec`, `.del`).
-    pub segments: Vec<SnapshotSegmentInput>,
-    /// Optional raw vector index payload stored as a content-addressed blob.
-    pub vectors: Vec<u8>,
-}
-
-/// Content-addressed blob reference stored in a snapshot manifest.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SnapshotBlobRef {
-    /// Original logical file name (e.g., `"_0.qseg"` or `"_vectors.qvec"`).
-    pub name: String,
-    /// 32-character lowercase XXH3-128 hex hash identifying `blobs/<hash>`.
-    pub xxh3_128: String,
-    /// Uncompressed blob length in bytes.
-    pub size_bytes: u64,
-}
-
-/// Per-index metadata recorded inside a [`SnapshotManifest`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SnapshotIndexRecord {
-    /// Index name at snapshot time.
-    pub name: String,
-    /// Index mappings JSON.
-    pub mappings_json: String,
-    /// Index settings JSON.
-    pub settings_json: String,
-    /// Index documents JSON array (also stored inline for lightweight restore).
-    pub documents_json: String,
-    /// Content-addressed segment blob references.
-    pub segments: Vec<SnapshotBlobRef>,
-    /// Optional content-addressed vector blob reference.
-    pub vector_blob: Option<SnapshotBlobRef>,
-}
-
-/// Upload & deduplication telemetry captured during snapshot creation or cloning.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct SnapshotStats {
-    /// Number of new content-addressed blobs uploaded to object storage.
-    pub uploaded_blobs: usize,
-    /// Number of segment/vector blobs reused without re-uploading.
-    pub deduplicated_blobs: usize,
-    /// Total bytes uploaded.
-    pub uploaded_bytes: u64,
-    /// Total bytes avoided via deduplication.
-    pub deduplicated_bytes: u64,
-    /// Total blob references in the snapshot manifest.
-    pub total_blobs: usize,
-    /// Total logical bytes represented by the snapshot manifest.
-    pub total_bytes: u64,
-}
-
-/// Persisted snapshot manifest stored at `manifests/<snapshot_name>.json`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SnapshotManifest {
-    /// Repository name.
-    pub repository: String,
-    /// Snapshot name.
-    pub snapshot: String,
-    /// Unique snapshot identifier.
-    pub uuid: String,
-    /// Lifecycle state.
-    pub state: SnapshotState,
-    /// Start timestamp in Unix epoch milliseconds.
-    pub start_time_in_millis: u64,
-    /// Completion timestamp in Unix epoch milliseconds.
-    pub end_time_in_millis: u64,
-    /// Whether global cluster state was captured.
-    pub include_global_state: bool,
-    /// Captured indices.
-    pub indices: Vec<SnapshotIndexRecord>,
-    /// Deduplication & upload stats.
-    pub stats: SnapshotStats,
-    /// Total shard count.
-    pub total_shards: usize,
-    /// Successful shard count.
-    pub successful_shards: usize,
-    /// Failed shard count.
-    pub failed_shards: usize,
-    /// Failure reasons (empty on `SUCCESS`).
-    pub failures: Vec<String>,
-    /// User metadata of the create request, as a JSON object.
-    pub metadata_json: Option<String>,
-}
-
-impl SnapshotManifest {
-    /// Returns the set of all XXH3-128 blob hashes referenced by this manifest.
-    #[must_use]
-    pub fn referenced_blob_hashes(&self) -> BTreeSet<String> {
-        let mut set = BTreeSet::new();
-        for idx in &self.indices {
-            for seg in &idx.segments {
-                set.insert(seg.xxh3_128.clone());
-            }
-            if let Some(vb) = &idx.vector_blob {
-                set.insert(vb.xxh3_128.clone());
-            }
-        }
-        set
-    }
-
-    /// Serializes this manifest to JSON for object storage persistence and REST responses.
-    #[must_use]
-    pub fn to_manifest_json(&self) -> String {
-        let mut out = String::new();
-        out.push_str("{\"repository\":\"");
-        out.push_str(&escape_json(&self.repository));
-        out.push_str("\",\"snapshot\":\"");
-        out.push_str(&escape_json(&self.snapshot));
-        out.push_str("\",\"uuid\":\"");
-        out.push_str(&escape_json(&self.uuid));
-        out.push_str("\",\"state\":\"");
-        out.push_str(self.state.as_str());
-        out.push_str("\",\"start_time_in_millis\":");
-        out.push_str(&self.start_time_in_millis.to_string());
-        out.push_str(",\"end_time_in_millis\":");
-        out.push_str(&self.end_time_in_millis.to_string());
-        out.push_str(",\"include_global_state\":");
-        out.push_str(if self.include_global_state {
-            "true"
-        } else {
-            "false"
-        });
-        out.push_str(",\"stats\":{\"uploaded_blobs\":");
-        out.push_str(&self.stats.uploaded_blobs.to_string());
-        out.push_str(",\"deduplicated_blobs\":");
-        out.push_str(&self.stats.deduplicated_blobs.to_string());
-        out.push_str(",\"uploaded_bytes\":");
-        out.push_str(&self.stats.uploaded_bytes.to_string());
-        out.push_str(",\"deduplicated_bytes\":");
-        out.push_str(&self.stats.deduplicated_bytes.to_string());
-        out.push_str(",\"total_blobs\":");
-        out.push_str(&self.stats.total_blobs.to_string());
-        out.push_str(",\"total_bytes\":");
-        out.push_str(&self.stats.total_bytes.to_string());
-        out.push_str("},\"shards\":{\"total\":");
-        out.push_str(&self.total_shards.to_string());
-        out.push_str(",\"successful\":");
-        out.push_str(&self.successful_shards.to_string());
-        out.push_str(",\"failed\":");
-        out.push_str(&self.failed_shards.to_string());
-        out.push_str("},\"failures\":[");
-        for (i, f) in self.failures.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            out.push('"');
-            out.push_str(&escape_json(f));
-            out.push('"');
-        }
-        out.push_str("],");
-        if let Some(meta) = &self.metadata_json {
-            out.push_str("\"metadata_json\":\"");
-            out.push_str(&escape_json(meta));
-            out.push_str("\",");
-        }
-        out.push_str("\"indices\":[");
-        for (i, idx) in self.indices.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            out.push_str("{\"name\":\"");
-            out.push_str(&escape_json(&idx.name));
-            out.push_str("\",\"mappings_json\":\"");
-            out.push_str(&escape_json(&idx.mappings_json));
-            out.push_str("\",\"settings_json\":\"");
-            out.push_str(&escape_json(&idx.settings_json));
-            out.push_str("\",\"documents_json\":\"");
-            out.push_str(&escape_json(&idx.documents_json));
-            out.push_str("\",\"segments\":[");
-            for (j, seg) in idx.segments.iter().enumerate() {
-                if j > 0 {
-                    out.push(',');
-                }
-                out.push_str("{\"name\":\"");
-                out.push_str(&escape_json(&seg.name));
-                out.push_str("\",\"xxh3_128\":\"");
-                out.push_str(&escape_json(&seg.xxh3_128));
-                out.push_str("\",\"size_bytes\":");
-                out.push_str(&seg.size_bytes.to_string());
-                out.push('}');
-            }
-            out.push_str("],\"vector_blob\":");
-            if let Some(vb) = &idx.vector_blob {
-                out.push_str("{\"name\":\"");
-                out.push_str(&escape_json(&vb.name));
-                out.push_str("\",\"xxh3_128\":\"");
-                out.push_str(&escape_json(&vb.xxh3_128));
-                out.push_str("\",\"size_bytes\":");
-                out.push_str(&vb.size_bytes.to_string());
-                out.push('}');
-            } else {
-                out.push_str("null");
-            }
-            out.push('}');
-        }
-        out.push_str("]}");
-        out
-    }
-
-    /// The short form of a snapshot, as returned by `GET /_snapshot/{repo}/{snap}?verbose=false`.
-    #[must_use]
-    pub fn to_opensearch_json_lite(&self) -> String {
-        let names: Vec<String> = self
-            .indices
-            .iter()
-            .map(|i| format!("\"{}\"", escape_json(&i.name)))
-            .collect();
-        format!(
-            "{{\"snapshot\":\"{}\",\"uuid\":\"{}\",\"indices\":[{}],\"state\":\"{}\"}}",
-            escape_json(&self.snapshot),
-            escape_json(&self.uuid),
-            names.join(","),
-            self.state.as_str()
-        )
-    }
-
-    /// The `_status` shape of a snapshot.
-    #[must_use]
-    pub fn to_status_json(&self) -> String {
-        let done = self.state != SnapshotState::InProgress;
-        let (done_shards, started) = if done {
-            (self.successful_shards, 0)
-        } else {
-            (0, self.total_shards)
-        };
-        let time = self
-            .end_time_in_millis
-            .saturating_sub(self.start_time_in_millis);
-        let incr_files = self.stats.uploaded_blobs;
-        let incr_bytes = self.stats.uploaded_bytes;
-        format!(
-            "{{\"snapshot\":\"{}\",\"repository\":\"{}\",\"uuid\":\"{}\",\"state\":\"{}\",\"include_global_state\":{},\"shards_stats\":{{\"initializing\":0,\"started\":{started},\"finalizing\":0,\"done\":{done_shards},\"failed\":{},\"total\":{}}},\"stats\":{{\"incremental\":{{\"file_count\":{incr_files},\"size_in_bytes\":{incr_bytes}}},\"total\":{{\"file_count\":{},\"size_in_bytes\":{}}},\"start_time_in_millis\":{},\"time_in_millis\":{time}}},\"indices\":{{}}}}",
-            escape_json(&self.snapshot),
-            escape_json(&self.repository),
-            escape_json(&self.uuid),
-            self.state.as_str(),
-            self.include_global_state,
-            self.failed_shards,
-            self.total_shards,
-            self.stats.total_blobs,
-            self.stats.total_bytes,
-            self.start_time_in_millis,
-        )
-    }
-
-    /// Serializes this manifest into the OpenSearch `GET /_snapshot/{repo}/{snap}` item shape.
-    #[must_use]
-    pub fn to_opensearch_json(&self) -> String {
-        let mut out = String::new();
-        let duration_ms = self
-            .end_time_in_millis
-            .saturating_sub(self.start_time_in_millis);
-        out.push_str("{\"snapshot\":\"");
-        out.push_str(&escape_json(&self.snapshot));
-        out.push_str("\",\"uuid\":\"");
-        out.push_str(&escape_json(&self.uuid));
-        out.push_str("\",\"repository\":\"");
-        out.push_str(&escape_json(&self.repository));
-        out.push_str("\",\"version_id\":137317927,\"version\":\"3.10.1\",\"indices\":[");
-        for (i, idx) in self.indices.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            out.push('"');
-            out.push_str(&escape_json(&idx.name));
-            out.push('"');
-        }
-        out.push_str("],\"include_global_state\":");
-        out.push_str(if self.include_global_state {
-            "true"
-        } else {
-            "false"
-        });
-        if let Some(meta) = &self.metadata_json {
-            out.push_str(",\"metadata\":");
-            out.push_str(meta);
-        }
-        out.push_str(",\"state\":\"");
-        out.push_str(self.state.as_str());
-        out.push_str("\",\"start_time_in_millis\":");
-        out.push_str(&self.start_time_in_millis.to_string());
-        out.push_str(",\"end_time_in_millis\":");
-        out.push_str(&self.end_time_in_millis.to_string());
-        out.push_str(",\"duration_in_millis\":");
-        out.push_str(&duration_ms.to_string());
-        out.push_str(",\"failures\":[");
-        for (i, f) in self.failures.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            out.push('"');
-            out.push_str(&escape_json(f));
-            out.push('"');
-        }
-        out.push_str("],\"shards\":{\"total\":");
-        out.push_str(&self.total_shards.to_string());
-        out.push_str(",\"failed\":");
-        out.push_str(&self.failed_shards.to_string());
-        out.push_str(",\"successful\":");
-        out.push_str(&self.successful_shards.to_string());
-        out.push_str("},\"stats\":{\"uploaded_blobs\":");
-        out.push_str(&self.stats.uploaded_blobs.to_string());
-        out.push_str(",\"deduplicated_blobs\":");
-        out.push_str(&self.stats.deduplicated_blobs.to_string());
-        out.push_str(",\"uploaded_bytes\":");
-        out.push_str(&self.stats.uploaded_bytes.to_string());
-        out.push_str(",\"deduplicated_bytes\":");
-        out.push_str(&self.stats.deduplicated_bytes.to_string());
-        out.push_str(",\"total_blobs\":");
-        out.push_str(&self.stats.total_blobs.to_string());
-        out.push_str(",\"total_bytes\":");
-        out.push_str(&self.stats.total_bytes.to_string());
-        out.push_str("}}");
-        out
-    }
-
-    /// Parses a persisted manifest JSON document.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SnapshotError::Invalid`] if the JSON is malformed.
-    pub fn from_manifest_json(bytes: &[u8]) -> Result<Self, SnapshotError> {
-        let val = parse_snap_json(bytes).map_err(SnapshotError::Invalid)?;
-        let repository = val
-            .get("repository")
-            .and_then(SnapJson::as_str)
-            .ok_or_else(|| SnapshotError::Invalid("manifest missing repository".to_owned()))?
-            .to_owned();
-        let snapshot = val
-            .get("snapshot")
-            .and_then(SnapJson::as_str)
-            .ok_or_else(|| SnapshotError::Invalid("manifest missing snapshot".to_owned()))?
-            .to_owned();
-        let uuid = val
-            .get("uuid")
-            .and_then(SnapJson::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        let state = val
-            .get("state")
-            .and_then(SnapJson::as_str)
-            .map(SnapshotState::parse)
-            .unwrap_or(SnapshotState::Success);
-        let start_time_in_millis = val
-            .get("start_time_in_millis")
-            .and_then(SnapJson::as_u64)
-            .unwrap_or(0);
-        let end_time_in_millis = val
-            .get("end_time_in_millis")
-            .and_then(SnapJson::as_u64)
-            .unwrap_or(0);
-        let include_global_state = val
-            .get("include_global_state")
-            .and_then(SnapJson::as_bool)
-            .unwrap_or(true);
-
-        let stats_obj = val.get("stats");
-        let stats = SnapshotStats {
-            uploaded_blobs: stats_obj
-                .and_then(|s| s.get("uploaded_blobs"))
-                .and_then(SnapJson::as_u64)
-                .unwrap_or(0) as usize,
-            deduplicated_blobs: stats_obj
-                .and_then(|s| s.get("deduplicated_blobs"))
-                .and_then(SnapJson::as_u64)
-                .unwrap_or(0) as usize,
-            uploaded_bytes: stats_obj
-                .and_then(|s| s.get("uploaded_bytes"))
-                .and_then(SnapJson::as_u64)
-                .unwrap_or(0),
-            deduplicated_bytes: stats_obj
-                .and_then(|s| s.get("deduplicated_bytes"))
-                .and_then(SnapJson::as_u64)
-                .unwrap_or(0),
-            total_blobs: stats_obj
-                .and_then(|s| s.get("total_blobs"))
-                .and_then(SnapJson::as_u64)
-                .unwrap_or(0) as usize,
-            total_bytes: stats_obj
-                .and_then(|s| s.get("total_bytes"))
-                .and_then(SnapJson::as_u64)
-                .unwrap_or(0),
-        };
-
-        let shards_obj = val.get("shards");
-        let total_shards = shards_obj
-            .and_then(|s| s.get("total"))
-            .and_then(SnapJson::as_u64)
-            .unwrap_or(0) as usize;
-        let successful_shards = shards_obj
-            .and_then(|s| s.get("successful"))
-            .and_then(SnapJson::as_u64)
-            .unwrap_or(0) as usize;
-        let failed_shards = shards_obj
-            .and_then(|s| s.get("failed"))
-            .and_then(SnapJson::as_u64)
-            .unwrap_or(0) as usize;
-
-        let failures = val
-            .get("failures")
-            .and_then(SnapJson::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(SnapJson::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let mut indices = Vec::new();
-        if let Some(arr) = val.get("indices").and_then(SnapJson::as_array) {
-            for item in arr {
-                let name = item
-                    .get("name")
-                    .and_then(SnapJson::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let mappings_json = item
-                    .get("mappings_json")
-                    .and_then(SnapJson::as_str)
-                    .unwrap_or("{}")
-                    .to_owned();
-                let settings_json = item
-                    .get("settings_json")
-                    .and_then(SnapJson::as_str)
-                    .unwrap_or("{}")
-                    .to_owned();
-                let documents_json = item
-                    .get("documents_json")
-                    .and_then(SnapJson::as_str)
-                    .unwrap_or("[]")
-                    .to_owned();
-                let mut segments = Vec::new();
-                if let Some(segs) = item.get("segments").and_then(SnapJson::as_array) {
-                    for s in segs {
-                        segments.push(SnapshotBlobRef {
-                            name: s
-                                .get("name")
-                                .and_then(SnapJson::as_str)
-                                .unwrap_or_default()
-                                .to_owned(),
-                            xxh3_128: s
-                                .get("xxh3_128")
-                                .and_then(SnapJson::as_str)
-                                .unwrap_or_default()
-                                .to_owned(),
-                            size_bytes: s.get("size_bytes").and_then(SnapJson::as_u64).unwrap_or(0),
-                        });
-                    }
-                }
-                let vector_blob = item.get("vector_blob").and_then(|vb| {
-                    let name = vb.get("name")?.as_str()?.to_owned();
-                    let xxh3_128 = vb.get("xxh3_128")?.as_str()?.to_owned();
-                    let size_bytes = vb.get("size_bytes").and_then(SnapJson::as_u64).unwrap_or(0);
-                    Some(SnapshotBlobRef {
-                        name,
-                        xxh3_128,
-                        size_bytes,
-                    })
-                });
-                indices.push(SnapshotIndexRecord {
-                    name,
-                    mappings_json,
-                    settings_json,
-                    documents_json,
-                    segments,
-                    vector_blob,
-                });
-            }
-        }
-
-        Ok(Self {
-            repository,
-            snapshot,
-            uuid,
-            state,
-            start_time_in_millis,
-            end_time_in_millis,
-            include_global_state,
-            indices,
-            stats,
-            total_shards,
-            successful_shards,
-            failed_shards,
-            failures,
-            metadata_json: val
-                .get("metadata_json")
-                .and_then(SnapJson::as_str)
-                .map(str::to_owned),
-        })
-    }
-}
-
 /// Request options for `POST /_snapshot/{repository}/{snapshot}/_restore`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoreRequest {
@@ -622,6 +113,8 @@ pub struct RestoreRequest {
     pub index_settings_json: Option<String>,
     /// Index settings of the snapshot that are not restored.
     pub ignore_index_settings: Vec<String>,
+    /// Whether indices that were not fully snapshotted are skipped instead of refused.
+    pub partial: bool,
 }
 
 impl Default for RestoreRequest {
@@ -636,6 +129,7 @@ impl Default for RestoreRequest {
             wait_for_completion: false,
             index_settings_json: None,
             ignore_index_settings: Vec::new(),
+            partial: false,
         }
     }
 }
@@ -715,6 +209,10 @@ impl RestoreRequest {
                 .collect(),
             _ => Vec::new(),
         };
+        let partial = val
+            .get("partial")
+            .and_then(SnapJson::as_bool)
+            .unwrap_or(false);
         Ok(Self {
             indices,
             rename_pattern,
@@ -725,6 +223,7 @@ impl RestoreRequest {
             wait_for_completion: false,
             index_settings_json,
             ignore_index_settings,
+            partial,
         })
     }
 
@@ -743,25 +242,6 @@ impl RestoreRequest {
             Err(_) => original.replace(pattern, replacement),
         }
     }
-}
-
-/// Restored index data materialized from content-addressed blobs during `_restore`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RestoredIndexData {
-    /// Target index name (after optional rename).
-    pub target_name: String,
-    /// Original index name inside the snapshot manifest.
-    pub source_name: String,
-    /// Restored mappings JSON.
-    pub mappings_json: String,
-    /// Restored settings JSON.
-    pub settings_json: String,
-    /// Restored documents JSON array.
-    pub documents_json: String,
-    /// Restored segment files verified against their XXH3-128 hashes.
-    pub segments: Vec<SnapshotSegmentInput>,
-    /// Restored vector payload verified against its XXH3-128 hash.
-    pub vectors: Vec<u8>,
 }
 
 /// Result returned by `POST /_snapshot/{repository}/{snapshot}/_restore`.
@@ -957,6 +437,14 @@ pub enum SnapshotError {
     Store(String),
     /// Post-restore plugin hook error (`500`).
     Hook(String),
+    /// The name of a snapshot is not valid (`400 invalid_snapshot_name_exception`).
+    InvalidName(String),
+    /// Another snapshot operation runs in the repository (`503`).
+    Concurrent(String),
+    /// A restore cannot be done as asked (`500 snapshot_restore_exception`).
+    Restore(String),
+    /// The index has no copy that can be read; holds the index name (`500`).
+    NoPrimary(String),
 }
 
 impl SnapshotError {
@@ -966,8 +454,13 @@ impl SnapshotError {
         match self {
             Self::Repository(e) => e.status_code(),
             Self::SnapshotMissing { .. } | Self::IndexMissing(_) | Self::IndexNotFound(_) => 404,
-            Self::AlreadyExists { .. } | Self::Invalid(_) => 400,
-            Self::IntegrityMismatch { .. } | Self::Store(_) | Self::Hook(_) => 500,
+            Self::AlreadyExists { .. } | Self::Invalid(_) | Self::InvalidName(_) => 400,
+            Self::Concurrent(_) => 503,
+            Self::IntegrityMismatch { .. }
+            | Self::Store(_)
+            | Self::Hook(_)
+            | Self::Restore(_)
+            | Self::NoPrimary(_) => 500,
         }
     }
 
@@ -977,11 +470,16 @@ impl SnapshotError {
         match self {
             Self::Repository(e) => e.error_type(),
             Self::SnapshotMissing { .. } => "snapshot_missing_exception",
-            Self::AlreadyExists { .. } => "invalid_snapshot_name_exception",
+            Self::AlreadyExists { .. } | Self::InvalidName(_) => "invalid_snapshot_name_exception",
+            Self::Concurrent(_) => "concurrent_snapshot_execution_exception",
+            Self::Restore(_) => "snapshot_restore_exception",
             Self::IndexMissing(_) => "snapshot_restore_exception",
             Self::IndexNotFound(_) => "index_not_found_exception",
             Self::Invalid(_) => "illegal_argument_exception",
-            Self::IntegrityMismatch { .. } | Self::Store(_) | Self::Hook(_) => "snapshot_exception",
+            Self::IntegrityMismatch { .. }
+            | Self::Store(_)
+            | Self::Hook(_)
+            | Self::NoPrimary(_) => "snapshot_exception",
         }
     }
 }
@@ -1003,7 +501,13 @@ impl fmt::Display for SnapshotError {
             ),
             Self::IndexMissing(name) => write!(f, "index [{name}] not found in snapshot"),
             Self::IndexNotFound(name) => write!(f, "no such index [{name}]"),
-            Self::Invalid(msg) | Self::Store(msg) | Self::Hook(msg) => f.write_str(msg),
+            Self::Invalid(msg)
+            | Self::Store(msg)
+            | Self::Hook(msg)
+            | Self::InvalidName(msg)
+            | Self::Concurrent(msg)
+            | Self::Restore(msg) => f.write_str(msg),
+            Self::NoPrimary(_) => f.write_str("primary shard is not allocated"),
             Self::IntegrityMismatch { expected, actual } => {
                 write!(
                     f,
@@ -1033,19 +537,62 @@ impl From<QuorixError> for SnapshotError {
         Self::Hook(err.to_string())
     }
 }
+/// What a backend knows of an index it can snapshot, without reading any file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotIndexMeta {
+    /// Index name.
+    pub name: String,
+    /// Index uuid.
+    pub uuid: String,
+    /// Serialized index mappings JSON (e.g. `{"properties":{...}}`).
+    pub mappings_json: String,
+    /// Stored definition JSON: settings, blocks, aliases.
+    pub settings_json: String,
+    /// Number of primary shards.
+    pub shard_count: usize,
+}
 
-/// Optional source/sink abstraction for reading live indices during snapshot and applying
-/// restored indices during `_restore`.
+/// Everything a backend needs to restore one index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoredIndexData {
+    /// Target index name (after optional rename).
+    pub target_name: String,
+    /// Original index name inside the snapshot manifest.
+    pub source_name: String,
+    /// Restored mappings JSON.
+    pub mappings_json: String,
+    /// Restored definition JSON (settings, blocks, aliases) after the request options.
+    pub settings_json: String,
+    /// Content of the commit file.
+    pub commit: Vec<u8>,
+    /// The files of the commit; the backend reads them with [`restore_files`].
+    pub files: Vec<SnapshotFileRef>,
+}
+
+/// Source and sink of the data of the indices of a snapshot.
 pub trait SnapshotClusterBackend: Send + Sync {
-    /// Captures the live indices matching `patterns` (empty = all indices).
-    fn capture_indices(&self, patterns: &[String]) -> Vec<SnapshotIndexInput>;
+    /// The live indices matching `patterns` (empty = all indices).
+    fn select_indices(&self, patterns: &[String]) -> Vec<SnapshotIndexMeta>;
 
-    /// Applies a single restored index into the target cluster/node.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error message if restoring the index fails.
-    fn restore_index(&self, data: RestoredIndexData) -> Result<(), String>;
+    /// Copies the files of the committed state of `index` into `repo` (see [`upload_shard`]).
+    /// The copy runs on a node that holds a good copy of the index.
+    fn snapshot_index<'a>(
+        &'a self,
+        repo: &'a SnapshotRepository,
+        index: &'a SnapshotIndexMeta,
+    ) -> BoxFuture<'a, Result<UploadedIndex, SnapshotError>>;
+
+    /// Creates the index `data.target_name` from the files of a snapshot. A failure leaves no
+    /// partly restored index behind.
+    fn restore_index<'a>(
+        &'a self,
+        repo: &'a SnapshotRepository,
+        data: RestoredIndexData,
+    ) -> BoxFuture<'a, Result<(), SnapshotError>>;
+
+    /// Removes an index that a restore created, when a later step of the restore failed. Never
+    /// called for an index that this restore did not create.
+    fn discard_restored(&self, _target: &str) {}
 
     /// Checks that `target` can be restored before any index is touched.
     ///
@@ -1083,10 +630,85 @@ fn invalid_target_name(name: &str) -> Option<String> {
     None
 }
 
+/// An index of an [`InMemorySnapshotCluster`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InMemoryIndex {
+    /// What a snapshot records of the index.
+    pub meta: SnapshotIndexMeta,
+    /// Content of the commit file.
+    pub commit: Vec<u8>,
+    /// Files of the commit by name.
+    pub files: BTreeMap<String, Vec<u8>>,
+}
+
+struct MemorySource {
+    commit: Vec<u8>,
+    files: Vec<ShardFile>,
+    data: BTreeMap<String, Vec<u8>>,
+}
+
+impl SnapshotShardSource for MemorySource {
+    fn commit(&self) -> &[u8] {
+        &self.commit
+    }
+
+    fn files(&self) -> &[ShardFile] {
+        &self.files
+    }
+
+    fn read(&self, name: &str, offset: u64, len: usize) -> Result<Vec<u8>, String> {
+        let data = self.data.get(name).ok_or("no such file")?;
+        let start = usize::try_from(offset)
+            .map_err(|e| e.to_string())?
+            .min(data.len());
+        let end = start.saturating_add(len).min(data.len());
+        Ok(data[start..end].to_vec())
+    }
+}
+
+struct MemorySink<'a> {
+    cluster: &'a InMemorySnapshotCluster,
+    data: &'a RestoredIndexData,
+    files: BTreeMap<String, Vec<u8>>,
+}
+
+impl RestoreSink for MemorySink<'_> {
+    fn write(&mut self, name: &str, offset: u64, data: &[u8]) -> Result<(), String> {
+        let file = self.files.entry(name.to_owned()).or_default();
+        if file.len() as u64 != offset {
+            return Err(format!("[{name}] was written out of order"));
+        }
+        file.extend_from_slice(data);
+        Ok(())
+    }
+
+    fn finish(&mut self, commit: &[u8], files: &[ShardFile]) -> Result<(), String> {
+        for f in files {
+            let got = self.files.get(&f.name).map_or(0, Vec::len) as u64;
+            if got != f.len {
+                return Err(format!("[{}] has {got} of {} bytes", f.name, f.len));
+            }
+        }
+        self.cluster.put_index(InMemoryIndex {
+            meta: SnapshotIndexMeta {
+                name: self.data.target_name.clone(),
+                uuid: format!("restored-{}", self.data.target_name),
+                mappings_json: self.data.mappings_json.clone(),
+                settings_json: self.data.settings_json.clone(),
+                shard_count: shard_count_of(&self.data.settings_json),
+            },
+            commit: commit.to_vec(),
+            files: std::mem::take(&mut self.files),
+        });
+        Ok(())
+    }
+}
+
 /// Default in-memory [`SnapshotClusterBackend`] for standalone engines and tests.
 #[derive(Debug, Default)]
 pub struct InMemorySnapshotCluster {
-    indices: RwLock<BTreeMap<String, SnapshotIndexInput>>,
+    indices: RwLock<BTreeMap<String, InMemoryIndex>>,
+    unreadable: RwLock<BTreeSet<String>>,
 }
 
 impl InMemorySnapshotCluster {
@@ -1096,17 +718,17 @@ impl InMemorySnapshotCluster {
         Self::default()
     }
 
-    /// Inserts or replaces an index with its segments, mappings, settings, docs, and vectors.
-    pub fn put_index(&self, input: SnapshotIndexInput) {
+    /// Inserts or replaces an index.
+    pub fn put_index(&self, input: InMemoryIndex) {
         self.indices
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(input.name.clone(), input);
+            .insert(input.meta.name.clone(), input);
     }
 
     /// Returns a cloned copy of an index if present.
     #[must_use]
-    pub fn get_index(&self, name: &str) -> Option<SnapshotIndexInput> {
+    pub fn get_index(&self, name: &str) -> Option<InMemoryIndex> {
         self.indices
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1124,35 +746,91 @@ impl InMemorySnapshotCluster {
             .cloned()
             .collect()
     }
+
+    /// Makes the files of `name` unreadable (or readable again).
+    pub fn set_unreadable(&self, name: &str, unreadable: bool) {
+        let mut set = self
+            .unreadable
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if unreadable {
+            set.insert(name.to_owned());
+        } else {
+            set.remove(name);
+        }
+    }
 }
 
 impl SnapshotClusterBackend for InMemorySnapshotCluster {
-    fn capture_indices(&self, patterns: &[String]) -> Vec<SnapshotIndexInput> {
+    fn select_indices(&self, patterns: &[String]) -> Vec<SnapshotIndexMeta> {
         let guard = self
             .indices
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if patterns.is_empty() {
-            return guard.values().cloned().collect();
-        }
         guard
             .values()
-            .filter(|idx| patterns.iter().any(|p| glob_match(p, &idx.name)))
-            .cloned()
+            .filter(|idx| {
+                patterns.is_empty() || patterns.iter().any(|p| glob_match(p, &idx.meta.name))
+            })
+            .map(|idx| idx.meta.clone())
             .collect()
     }
 
-    fn restore_index(&self, data: RestoredIndexData) -> Result<(), String> {
-        let input = SnapshotIndexInput {
-            name: data.target_name,
-            mappings_json: data.mappings_json,
-            settings_json: data.settings_json,
-            documents_json: data.documents_json,
-            segments: data.segments,
-            vectors: data.vectors,
-        };
-        self.put_index(input);
-        Ok(())
+    fn snapshot_index<'a>(
+        &'a self,
+        repo: &'a SnapshotRepository,
+        index: &'a SnapshotIndexMeta,
+    ) -> BoxFuture<'a, Result<UploadedIndex, SnapshotError>> {
+        Box::pin(async move {
+            if self
+                .unreadable
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&index.name)
+            {
+                return Err(SnapshotError::NoPrimary(index.name.clone()));
+            }
+            let stored = self
+                .get_index(&index.name)
+                .ok_or_else(|| SnapshotError::NoPrimary(index.name.clone()))?;
+            let files = stored
+                .files
+                .iter()
+                .map(|(name, bytes)| ShardFile {
+                    name: name.clone(),
+                    len: bytes.len() as u64,
+                    xxh3: xxh3_128_digest(bytes),
+                })
+                .collect();
+            let source = MemorySource {
+                commit: stored.commit,
+                files,
+                data: stored.files,
+            };
+            upload_shard(repo, &source).await
+        })
+    }
+
+    fn restore_index<'a>(
+        &'a self,
+        repo: &'a SnapshotRepository,
+        data: RestoredIndexData,
+    ) -> BoxFuture<'a, Result<(), SnapshotError>> {
+        Box::pin(async move {
+            let mut sink = MemorySink {
+                cluster: self,
+                data: &data,
+                files: BTreeMap::new(),
+            };
+            restore_files(repo, &data.commit, &data.files, &mut sink).await
+        })
+    }
+
+    fn discard_restored(&self, target: &str) {
+        self.indices
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(target);
     }
 }
 
@@ -1169,6 +847,8 @@ pub struct CreateSnapshotRequest {
     pub metadata_json: Option<String>,
     /// Skip indices named in the request that do not exist.
     pub ignore_unavailable: bool,
+    /// Whether an index that cannot be taken leaves a `PARTIAL` snapshot instead of a failed one.
+    pub partial: bool,
 }
 
 impl CreateSnapshotRequest {
@@ -1186,6 +866,7 @@ impl CreateSnapshotRequest {
                 wait_for_completion: wait_for_completion_query,
                 metadata_json: None,
                 ignore_unavailable: false,
+                partial: false,
             });
         }
         let val = parse_snap_json(trimmed).map_err(SnapshotError::Invalid)?;
@@ -1223,14 +904,116 @@ impl CreateSnapshotRequest {
             .get("ignore_unavailable")
             .and_then(SnapJson::as_bool)
             .unwrap_or(false);
+        let partial = val
+            .get("partial")
+            .and_then(SnapJson::as_bool)
+            .unwrap_or(false);
         Ok(Self {
             indices,
             include_global_state,
             wait_for_completion: wait_for_completion_query,
             metadata_json,
             ignore_unavailable,
+            partial,
         })
     }
+}
+
+#[derive(Debug, Default)]
+struct Busy {
+    creates: usize,
+    exclusive: bool,
+}
+
+/// Holds the repository for the length of one operation.
+struct RepoGuard<'a> {
+    engine: &'a SnapshotEngine,
+    repo: String,
+    exclusive: bool,
+}
+
+impl Drop for RepoGuard<'_> {
+    fn drop(&mut self) {
+        let mut busy = self
+            .engine
+            .busy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = busy.get_mut(&self.repo) {
+            if self.exclusive {
+                entry.exclusive = false;
+            } else {
+                entry.creates = entry.creates.saturating_sub(1);
+            }
+            if entry.creates == 0 && !entry.exclusive {
+                busy.remove(&self.repo);
+            }
+        }
+    }
+}
+
+/// Removes the marker of a snapshot that did not finish (an error, or a dropped future).
+struct Marker<'a> {
+    engine: &'a SnapshotEngine,
+    key: (String, String),
+    uuid: String,
+}
+
+impl Drop for Marker<'_> {
+    fn drop(&mut self) {
+        let mut map = self
+            .engine
+            .manifests
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map
+            .get(&self.key)
+            .is_some_and(|m| m.state == SnapshotState::InProgress && m.uuid == self.uuid)
+        {
+            map.remove(&self.key);
+        }
+    }
+}
+
+/// Reasons a snapshot name is not valid.
+fn validate_snapshot_name(repo: &str, name: &str) -> Result<(), SnapshotError> {
+    let bad = |why: &str| {
+        Err(SnapshotError::InvalidName(format!(
+            "[{repo}:{name}] Invalid snapshot name [{name}], {why}"
+        )))
+    };
+    if name.is_empty() {
+        return bad("cannot be empty");
+    }
+    if name.contains(' ') {
+        return bad("must not contain whitespace");
+    }
+    if name.contains(',') {
+        return bad("must not contain ','");
+    }
+    if name.contains('#') {
+        return bad("must not contain '#'");
+    }
+    if name.starts_with('_') {
+        return bad("must not start with '_'");
+    }
+    if name.chars().any(char::is_uppercase) {
+        return bad("must be lowercase");
+    }
+    if let Some(c) = name
+        .chars()
+        .find(|c| matches!(c, '\\' | '/' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control())
+    {
+        return bad(&format!("must not contain the following characters [{c}]"));
+    }
+    if name == "." || name == ".." || name.len() > 255 {
+        return bad("is not a usable name");
+    }
+    Ok(())
+}
+
+fn manifest_object_key(repo: &SnapshotRepository, snap: &str) -> String {
+    repo.object_key(&format!("manifests/{snap}.json"))
 }
 
 /// Thread-safe XXH3-128 content-addressed incremental Snapshot/Restore engine.
@@ -1238,6 +1021,7 @@ pub struct SnapshotEngine {
     clock: Arc<dyn QuorixClock>,
     repos: RepositoryRegistry,
     manifests: RwLock<BTreeMap<(String, String), SnapshotManifest>>,
+    busy: Mutex<BTreeMap<String, Busy>>,
     seq: std::sync::atomic::AtomicU64,
 }
 
@@ -1270,6 +1054,7 @@ impl SnapshotEngine {
             clock,
             repos,
             manifests: RwLock::new(BTreeMap::new()),
+            busy: Mutex::new(BTreeMap::new()),
             seq: std::sync::atomic::AtomicU64::new(1),
         }
     }
@@ -1302,20 +1087,77 @@ impl SnapshotEngine {
         Ok(self.repos.verify(repo_name).await?)
     }
 
-    /// Garbage-collects unreferenced content-addressed blobs for `repo_name`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SnapshotError`] if repository lookup or object store deletion fails.
-    pub async fn cleanup_repository(
-        &self,
-        repo_name: &str,
-    ) -> Result<RepositoryCleanupResult, SnapshotError> {
-        let referenced = self.referenced_hashes_for_repo(repo_name);
-        Ok(self
-            .repos
-            .cleanup_unreferenced_blobs(repo_name, &referenced)
-            .await?)
+    /// Takes the repository for one operation. Snapshots may run side by side (the blobs they
+    /// write only ever add); a delete or a cleanup runs alone, because it removes blobs.
+    fn enter(&self, repo: &str, exclusive: bool) -> Result<RepoGuard<'_>, SnapshotError> {
+        let mut busy = self
+            .busy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = busy.entry(repo.to_owned()).or_default();
+        if entry.exclusive || (exclusive && entry.creates > 0) {
+            if entry.creates == 0 && !entry.exclusive {
+                busy.remove(repo);
+            }
+            return Err(SnapshotError::Concurrent(format!(
+                "[{repo}] cannot start the operation: another snapshot operation is running in the repository"
+            )));
+        }
+        if exclusive {
+            entry.exclusive = true;
+        } else {
+            entry.creates += 1;
+        }
+        Ok(RepoGuard {
+            engine: self,
+            repo: repo.to_owned(),
+            exclusive,
+        })
+    }
+
+    /// Makes the manifests held in memory equal to the ones in the repository (another node
+    /// may have written or deleted some); markers of running snapshots are kept.
+    async fn sync_repo(&self, repo: &SnapshotRepository) -> Result<(), SnapshotError> {
+        let listed = repo
+            .store
+            .list_prefix(&repo.object_key("manifests"))
+            .await?;
+        let mut names = BTreeSet::new();
+        for obj in &listed {
+            let file = obj.path.rsplit('/').next().unwrap_or(&obj.path);
+            if let Some(name) = file.strip_suffix(".json") {
+                names.insert(name.to_owned());
+            }
+        }
+        let known: BTreeSet<String> = self
+            .manifests
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|((r, _), _)| *r == repo.name)
+            .map(|((_, s), _)| s.clone())
+            .collect();
+        for name in names.difference(&known) {
+            let Ok((bytes, _)) = repo.store.get_bytes(&manifest_object_key(repo, name)).await
+            else {
+                continue;
+            };
+            // A manifest that cannot be read does not hide the others.
+            if let Ok(manifest) = SnapshotManifest::from_manifest_json(&bytes) {
+                self.manifests
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .entry((repo.name.clone(), name.clone()))
+                    .or_insert(manifest);
+            }
+        }
+        self.manifests
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(r, s), m| {
+                *r != repo.name || m.state == SnapshotState::InProgress || names.contains(s)
+            });
+        Ok(())
     }
 
     fn referenced_hashes_for_repo(&self, repo_name: &str) -> BTreeSet<String> {
@@ -1332,30 +1174,41 @@ impl SnapshotEngine {
         set
     }
 
-    async fn upload_blob_dedup(
-        repo: &SnapshotRepository,
-        bytes: &[u8],
-    ) -> Result<(String, bool), SnapshotError> {
-        let hash = xxh3_128_hex(bytes);
-        let key = repo.object_key(&format!("blobs/{hash}"));
-        match repo
-            .store
-            .put_bytes(&key, bytes.to_vec(), PutCasMode::CreateOnly)
-            .await
-        {
-            Ok(_) => Ok((hash, true)),
-            Err(ObjectStoreError::AlreadyExists { .. }) => Ok((hash, false)),
-            Err(err) => Err(SnapshotError::Store(err.to_string())),
-        }
+    /// Removes the blobs that no snapshot of `repo_name` refers to (left by an interrupted
+    /// create or delete).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SnapshotError`] if repository lookup or object store deletion fails, or a
+    /// snapshot operation is running.
+    pub async fn cleanup_repository(
+        &self,
+        repo_name: &str,
+    ) -> Result<RepositoryCleanupResult, SnapshotError> {
+        let repo = self.repos.get(repo_name)?;
+        let _guard = self.enter(repo_name, true)?;
+        self.sync_repo(&repo).await?;
+        let referenced = self.referenced_hashes_for_repo(repo_name);
+        Ok(self
+            .repos
+            .cleanup_unreferenced_blobs(repo_name, &referenced)
+            .await?)
     }
 
-    /// Creates a snapshot of the indices returned by `backend`, deduplicating segment and vector
-    /// blobs by their XXH3-128 content hash.
+    fn next_uuid(&self, now_ms: u64) -> String {
+        let seq = self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!("snap-{now_ms:x}-{seq:04x}")
+    }
+
+    /// Creates a snapshot of the indices of `backend`: the committed files of each index are
+    /// copied into the repository as content-addressed chunks, those it holds already are not
+    /// copied again. An index that cannot be taken is reported in the failures; the snapshot is
+    /// `PARTIAL` with `req.partial`, otherwise `FAILED`.
     ///
     /// # Errors
     ///
     /// Returns [`SnapshotError`] if the repository is missing, the snapshot name already exists,
-    /// or the backing object store fails.
+    /// another snapshot operation excludes this one, or the repository cannot be written.
     pub async fn create_snapshot(
         &self,
         repo_name: &str,
@@ -1363,34 +1216,57 @@ impl SnapshotEngine {
         req: &CreateSnapshotRequest,
         backend: &dyn SnapshotClusterBackend,
     ) -> Result<SnapshotManifest, SnapshotError> {
-        if snap_name.trim().is_empty() {
-            return Err(SnapshotError::Invalid(
-                "snapshot name must not be empty".to_owned(),
-            ));
-        }
+        validate_snapshot_name(repo_name, snap_name)?;
         let repo = self.repos.get(repo_name)?;
         if repo.read_only() {
             return Err(SnapshotError::Invalid(format!(
                 "[{repo_name}] cannot create snapshot in a readonly repository"
             )));
         }
-        {
-            let guard = self
+        let _guard = self.enter(repo_name, false)?;
+        self.sync_repo(&repo).await?;
+
+        let start_ms = self.clock.now_unix_ms();
+        let uuid = self.next_uuid(start_ms);
+        let key = (repo_name.to_owned(), snap_name.to_owned());
+        let marker = {
+            let mut map = self
                 .manifests
-                .read()
+                .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.contains_key(&(repo_name.to_owned(), snap_name.to_owned())) {
+            if map.contains_key(&key) {
                 return Err(SnapshotError::AlreadyExists {
                     repository: repo_name.to_owned(),
                     snapshot: snap_name.to_owned(),
                 });
             }
-        }
+            map.insert(
+                key.clone(),
+                SnapshotManifest {
+                    repository: repo_name.to_owned(),
+                    snapshot: snap_name.to_owned(),
+                    uuid: uuid.clone(),
+                    state: SnapshotState::InProgress,
+                    reason: None,
+                    start_time_in_millis: start_ms,
+                    end_time_in_millis: 0,
+                    include_global_state: req.include_global_state,
+                    indices: Vec::new(),
+                    total_shards: 0,
+                    successful_shards: 0,
+                    failed_shards: 0,
+                    failures: Vec::new(),
+                    metadata_json: req.metadata_json.clone(),
+                },
+            );
+            Marker {
+                engine: self,
+                key: key.clone(),
+                uuid: uuid.clone(),
+            }
+        };
 
-        let start_ms = self.clock.now_unix_ms();
-        let seq = self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let uuid = format!("snap-{start_ms:x}-{seq:04x}");
-        let indices_input = backend.capture_indices(&req.indices);
+        let metas = backend.select_indices(&req.indices);
         if !req.ignore_unavailable {
             for pat in &req.indices {
                 let p = pat.trim();
@@ -1402,132 +1278,127 @@ impl SnapshotEngine {
                 {
                     continue;
                 }
-                if !indices_input.iter().any(|i| i.name == p) {
+                if !metas.iter().any(|i| i.name == p) {
                     return Err(SnapshotError::IndexNotFound(p.to_owned()));
                 }
             }
         }
-        let shard_total: usize = indices_input
-            .iter()
-            .map(|i| shard_count_of(&i.settings_json))
-            .sum();
-
-        // Insert IN_PROGRESS marker so concurrent _status sees it.
-        let in_progress = SnapshotManifest {
-            repository: repo_name.to_owned(),
-            snapshot: snap_name.to_owned(),
-            uuid: uuid.clone(),
-            state: SnapshotState::InProgress,
-            start_time_in_millis: start_ms,
-            end_time_in_millis: 0,
-            include_global_state: req.include_global_state,
-            indices: Vec::new(),
-            stats: SnapshotStats::default(),
-            total_shards: shard_total,
-            successful_shards: 0,
-            failed_shards: 0,
-            failures: Vec::new(),
-            metadata_json: req.metadata_json.clone(),
-        };
-        self.manifests
+        let shard_total: usize = metas.iter().map(|m| m.shard_count).sum();
+        if let Some(m) = self
+            .manifests
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert((repo_name.to_owned(), snap_name.to_owned()), in_progress);
-
-        let mut stats = SnapshotStats::default();
-        let mut recorded_indices = Vec::with_capacity(indices_input.len());
-
-        for idx in indices_input {
-            let mut seg_refs = Vec::with_capacity(idx.segments.len());
-            for seg in idx.segments {
-                let size_bytes = seg.bytes.len() as u64;
-                let (hash, uploaded) = Self::upload_blob_dedup(&repo, &seg.bytes).await?;
-                if uploaded {
-                    stats.uploaded_blobs += 1;
-                    stats.uploaded_bytes = stats.uploaded_bytes.saturating_add(size_bytes);
-                } else {
-                    stats.deduplicated_blobs += 1;
-                    stats.deduplicated_bytes = stats.deduplicated_bytes.saturating_add(size_bytes);
-                }
-                stats.total_blobs += 1;
-                stats.total_bytes = stats.total_bytes.saturating_add(size_bytes);
-                seg_refs.push(SnapshotBlobRef {
-                    name: seg.name,
-                    xxh3_128: hash,
-                    size_bytes,
-                });
-            }
-
-            let vector_blob = if idx.vectors.is_empty() {
-                None
-            } else {
-                let size_bytes = idx.vectors.len() as u64;
-                let (hash, uploaded) = Self::upload_blob_dedup(&repo, &idx.vectors).await?;
-                if uploaded {
-                    stats.uploaded_blobs += 1;
-                    stats.uploaded_bytes = stats.uploaded_bytes.saturating_add(size_bytes);
-                } else {
-                    stats.deduplicated_blobs += 1;
-                    stats.deduplicated_bytes = stats.deduplicated_bytes.saturating_add(size_bytes);
-                }
-                stats.total_blobs += 1;
-                stats.total_bytes = stats.total_bytes.saturating_add(size_bytes);
-                Some(SnapshotBlobRef {
-                    name: "_vectors.qvec".to_owned(),
-                    xxh3_128: hash,
-                    size_bytes,
-                })
-            };
-
-            recorded_indices.push(SnapshotIndexRecord {
-                name: idx.name,
-                mappings_json: idx.mappings_json,
-                settings_json: idx.settings_json,
-                documents_json: idx.documents_json,
-                segments: seg_refs,
-                vector_blob,
-            });
+            .get_mut(&key)
+        {
+            m.total_shards = shard_total;
         }
 
-        let end_ms = self.clock.now_unix_ms();
-        let shard_count = recorded_indices
+        let mut records = Vec::with_capacity(metas.len());
+        let mut failures = Vec::new();
+        let mut without_primary = Vec::new();
+        for meta in &metas {
+            let began = self.clock.now_unix_ms();
+            let outcome = backend.snapshot_index(&repo, meta).await;
+            let took = self.clock.now_unix_ms().saturating_sub(began);
+            let mut record = SnapshotIndexRecord {
+                name: meta.name.clone(),
+                uuid: meta.uuid.clone(),
+                mappings_json: meta.mappings_json.clone(),
+                settings_json: meta.settings_json.clone(),
+                shard_count: meta.shard_count,
+                commit: Vec::new(),
+                files: Vec::new(),
+                failure: None,
+                start_time_in_millis: began,
+                time_in_millis: took,
+            };
+            match outcome {
+                Ok(up) => {
+                    record.commit = up.commit;
+                    record.files = up.files;
+                }
+                Err(err) => {
+                    if matches!(err, SnapshotError::NoPrimary(_)) {
+                        without_primary.push(meta.name.clone());
+                    }
+                    let reason = err.to_string();
+                    failures.push(SnapshotFailure {
+                        index: meta.name.clone(),
+                        index_uuid: meta.uuid.clone(),
+                        shard_id: 0,
+                        reason: reason.clone(),
+                        node_id: None,
+                    });
+                    record.failure = Some(reason);
+                }
+            }
+            records.push(record);
+        }
+
+        let failed_shards: usize = records
             .iter()
-            .map(|i| shard_count_of(&i.settings_json))
+            .filter(|r| r.failure.is_some())
+            .map(|r| r.shard_count)
             .sum();
+        let (state, reason) = if failures.is_empty() {
+            (SnapshotState::Success, None)
+        } else if req.partial {
+            (SnapshotState::Partial, None)
+        } else if without_primary.len() == failures.len() {
+            (
+                SnapshotState::Failed,
+                Some(format!(
+                    "Indices don't have primary shards [{}]",
+                    without_primary.join(", ")
+                )),
+            )
+        } else {
+            (
+                SnapshotState::Failed,
+                failures.first().map(|f| f.reason.clone()),
+            )
+        };
         let manifest = SnapshotManifest {
             repository: repo_name.to_owned(),
             snapshot: snap_name.to_owned(),
             uuid,
-            state: SnapshotState::Success,
+            state,
+            reason,
             start_time_in_millis: start_ms,
-            end_time_in_millis: end_ms,
+            end_time_in_millis: self.clock.now_unix_ms(),
             include_global_state: req.include_global_state,
-            indices: recorded_indices,
-            stats,
-            total_shards: shard_count,
-            successful_shards: shard_count,
-            failed_shards: 0,
-            failures: Vec::new(),
+            indices: records,
+            total_shards: shard_total,
+            successful_shards: shard_total.saturating_sub(failed_shards),
+            failed_shards,
+            failures,
             metadata_json: req.metadata_json.clone(),
         };
 
-        let manifest_key = repo.object_key(&format!("manifests/{snap_name}.json"));
-        repo.store
+        // The blobs are in place; the manifest makes the snapshot exist, in one step.
+        match repo
+            .store
             .put_bytes(
-                &manifest_key,
+                &manifest_object_key(&repo, snap_name),
                 manifest.to_manifest_json().into_bytes(),
-                PutCasMode::Overwrite,
+                PutCasMode::CreateOnly,
             )
-            .await?;
-
+            .await
+        {
+            Ok(_) => {}
+            Err(ObjectStoreError::AlreadyExists { .. }) => {
+                return Err(SnapshotError::AlreadyExists {
+                    repository: repo_name.to_owned(),
+                    snapshot: snap_name.to_owned(),
+                });
+            }
+            Err(err) => return Err(SnapshotError::Store(err.to_string())),
+        }
         self.manifests
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                (repo_name.to_owned(), snap_name.to_owned()),
-                manifest.clone(),
-            );
-
+            .insert(key, manifest.clone());
+        drop(marker);
         Ok(manifest)
     }
 
@@ -1542,36 +1413,45 @@ impl SnapshotEngine {
         repo_name: &str,
         snap_name: &str,
     ) -> Result<SnapshotManifest, SnapshotError> {
+        let missing = || SnapshotError::SnapshotMissing {
+            repository: repo_name.to_owned(),
+            snapshot: snap_name.to_owned(),
+        };
+        if validate_snapshot_name(repo_name, snap_name).is_err() {
+            // Cannot name a manifest, so it is not there; and the name never reaches a path.
+            return Err(missing());
+        }
+        let repo = self.repos.get(repo_name)?;
+        let key = (repo_name.to_owned(), snap_name.to_owned());
         if let Some(m) = self
             .manifests
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&(repo_name.to_owned(), snap_name.to_owned()))
+            .get(&key)
             .cloned()
+            && m.state == SnapshotState::InProgress
         {
             return Ok(m);
         }
-        let repo = self.repos.get(repo_name)?;
-        let manifest_key = repo.object_key(&format!("manifests/{snap_name}.json"));
         let (bytes, _meta) = repo
             .store
-            .get_bytes(&manifest_key)
+            .get_bytes(&manifest_object_key(&repo, snap_name))
             .await
             .map_err(|e| match e {
-                ObjectStoreError::NotFound { .. } => SnapshotError::SnapshotMissing {
-                    repository: repo_name.to_owned(),
-                    snapshot: snap_name.to_owned(),
-                },
+                ObjectStoreError::NotFound { .. } => {
+                    self.manifests
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&key);
+                    missing()
+                }
                 other => SnapshotError::Store(other.to_string()),
             })?;
         let manifest = SnapshotManifest::from_manifest_json(&bytes)?;
         self.manifests
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                (repo_name.to_owned(), snap_name.to_owned()),
-                manifest.clone(),
-            );
+            .insert(key, manifest.clone());
         Ok(manifest)
     }
 
@@ -1586,7 +1466,7 @@ impl SnapshotEngine {
         repo_name: &str,
         pattern: &str,
     ) -> Result<Vec<SnapshotManifest>, SnapshotError> {
-        let _repo = self.repos.get(repo_name)?;
+        let repo = self.repos.get(repo_name)?;
         let all_requested = pattern.is_empty() || pattern == "_all" || pattern == "*";
         let patterns: Vec<&str> = pattern
             .split(',')
@@ -1603,6 +1483,7 @@ impl SnapshotEngine {
             return Ok(vec![m]);
         }
 
+        self.sync_repo(&repo).await?;
         let guard = self
             .manifests
             .read()
@@ -1619,12 +1500,13 @@ impl SnapshotEngine {
         Ok(results)
     }
 
-    /// Deletes a snapshot manifest (leaving referenced segment blobs intact for other snapshots).
-    /// Unreferenced blobs are reclaimed via [`Self::cleanup_repository`].
+    /// Deletes a snapshot: its manifest first, then the blobs that no other snapshot uses.
+    /// A crash in between leaves unused blobs, which [`Self::cleanup_repository`] removes.
     ///
     /// # Errors
     ///
-    /// Returns [`SnapshotError`] if the repository or snapshot does not exist.
+    /// Returns [`SnapshotError`] if the repository or snapshot does not exist, or a snapshot
+    /// operation is running in the repository.
     pub async fn delete_snapshot(
         &self,
         repo_name: &str,
@@ -1636,27 +1518,29 @@ impl SnapshotEngine {
                 "[{repo_name}] cannot delete snapshot from a readonly repository"
             )));
         }
-        let removed = self
-            .manifests
+        let _guard = self.enter(repo_name, true)?;
+        self.sync_repo(&repo).await?;
+        let manifest = self.load_manifest(repo_name, snap_name).await?;
+        repo.store
+            .delete(&manifest_object_key(&repo, snap_name))
+            .await?;
+        self.manifests
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&(repo_name.to_owned(), snap_name.to_owned()));
-        let manifest_key = repo.object_key(&format!("manifests/{snap_name}.json"));
-        let exists_in_store = repo.store.head(&manifest_key).await.is_ok();
-        if removed.is_none() && !exists_in_store {
-            return Err(SnapshotError::SnapshotMissing {
-                repository: repo_name.to_owned(),
-                snapshot: snap_name.to_owned(),
-            });
-        }
-        if exists_in_store {
-            repo.store.delete(&manifest_key).await?;
+        let still_used = self.referenced_hashes_for_repo(repo_name);
+        for hash in manifest.referenced_blob_hashes() {
+            if !still_used.contains(&hash) {
+                repo.store
+                    .delete(&repo.object_key(&format!("blobs/{hash}")))
+                    .await?;
+            }
         }
         Ok(())
     }
 
     /// Server-side manifest clone (`PUT /_snapshot/{repo}/{source}/_clone/{target}`) without
-    /// re-uploading any segment blobs.
+    /// copying any data: the new snapshot refers to the same blobs.
     ///
     /// # Errors
     ///
@@ -1668,26 +1552,29 @@ impl SnapshotEngine {
         target_snap: &str,
         indices_filter: &[String],
     ) -> Result<SnapshotManifest, SnapshotError> {
+        validate_snapshot_name(repo_name, target_snap)?;
         let repo = self.repos.get(repo_name)?;
         if repo.read_only() {
             return Err(SnapshotError::Invalid(format!(
                 "[{repo_name}] cannot create snapshot in a readonly repository"
             )));
         }
+        let _guard = self.enter(repo_name, false)?;
+        self.sync_repo(&repo).await?;
+        let key = (repo_name.to_owned(), target_snap.to_owned());
+        if self
+            .manifests
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&key)
         {
-            let guard = self
-                .manifests
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.contains_key(&(repo_name.to_owned(), target_snap.to_owned())) {
-                return Err(SnapshotError::AlreadyExists {
-                    repository: repo_name.to_owned(),
-                    snapshot: target_snap.to_owned(),
-                });
-            }
+            return Err(SnapshotError::AlreadyExists {
+                repository: repo_name.to_owned(),
+                snapshot: target_snap.to_owned(),
+            });
         }
         let source = self.load_manifest(repo_name, source_snap).await?;
-        let indices: Vec<SnapshotIndexRecord> = if indices_filter.is_empty() {
+        let mut indices: Vec<SnapshotIndexRecord> = if indices_filter.is_empty() {
             source.indices.clone()
         } else {
             source
@@ -1697,70 +1584,72 @@ impl SnapshotEngine {
                 .cloned()
                 .collect()
         };
-        let mut total_blobs = 0usize;
-        let mut total_bytes = 0u64;
-        for idx in &indices {
-            for seg in &idx.segments {
-                total_blobs += 1;
-                total_bytes = total_bytes.saturating_add(seg.size_bytes);
-            }
-            if let Some(vb) = &idx.vector_blob {
-                total_blobs += 1;
-                total_bytes = total_bytes.saturating_add(vb.size_bytes);
+        for idx in &mut indices {
+            for file in &mut idx.files {
+                file.new_bytes = 0;
             }
         }
         let now = self.clock.now_unix_ms();
-        let seq = self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let failed: usize = indices
+            .iter()
+            .filter(|i| i.failure.is_some())
+            .map(|i| i.shard_count)
+            .sum();
+        let total: usize = indices.iter().map(|i| i.shard_count).sum();
         let cloned = SnapshotManifest {
             repository: repo_name.to_owned(),
             snapshot: target_snap.to_owned(),
-            uuid: format!("snap-{now:x}-{seq:04x}"),
-            state: SnapshotState::Success,
+            uuid: self.next_uuid(now),
+            state: if failed == 0 {
+                SnapshotState::Success
+            } else {
+                SnapshotState::Partial
+            },
+            reason: None,
             start_time_in_millis: now,
             end_time_in_millis: now,
             include_global_state: false,
-            stats: SnapshotStats {
-                uploaded_blobs: 0,
-                deduplicated_blobs: total_blobs,
-                uploaded_bytes: 0,
-                deduplicated_bytes: total_bytes,
-                total_blobs,
-                total_bytes,
-            },
-            total_shards: indices
+            failures: source
+                .failures
                 .iter()
-                .map(|i| shard_count_of(&i.settings_json))
-                .sum(),
-            successful_shards: indices
-                .iter()
-                .map(|i| shard_count_of(&i.settings_json))
-                .sum(),
-            failed_shards: 0,
-            failures: Vec::new(),
+                .filter(|f| indices.iter().any(|i| i.name == f.index))
+                .cloned()
+                .collect(),
+            total_shards: total,
+            successful_shards: total - failed,
+            failed_shards: failed,
             metadata_json: None,
             indices,
         };
-        let manifest_key = repo.object_key(&format!("manifests/{target_snap}.json"));
-        repo.store
+        match repo
+            .store
             .put_bytes(
-                &manifest_key,
+                &manifest_object_key(&repo, target_snap),
                 cloned.to_manifest_json().into_bytes(),
-                PutCasMode::Overwrite,
+                PutCasMode::CreateOnly,
             )
-            .await?;
+            .await
+        {
+            Ok(_) => {}
+            Err(ObjectStoreError::AlreadyExists { .. }) => {
+                return Err(SnapshotError::AlreadyExists {
+                    repository: repo_name.to_owned(),
+                    snapshot: target_snap.to_owned(),
+                });
+            }
+            Err(err) => return Err(SnapshotError::Store(err.to_string())),
+        }
         self.manifests
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                (repo_name.to_owned(), target_snap.to_owned()),
-                cloned.clone(),
-            );
+            .insert(key, cloned.clone());
         Ok(cloned)
     }
 
-    /// Restores a snapshot from `repo_name` into `backend`, verifying every segment/vector blob
-    /// against its XXH3-128 content hash, and invokes
-    /// [`PluginRegistry::run_post_restore_hooks`] for each restored index.
+    /// Restores a snapshot from `repo_name` into `backend`: every index is rebuilt from its
+    /// files, which are checked chunk by chunk and as a whole. A failure removes the indices
+    /// that this restore created. Invokes [`PluginRegistry::run_post_restore_hooks`] for each
+    /// restored index.
     ///
     /// # Errors
     ///
@@ -1776,20 +1665,23 @@ impl SnapshotEngine {
     ) -> Result<RestoreResult, SnapshotError> {
         let repo = self.repos.get(repo_name)?;
         let manifest = self.load_manifest(repo_name, snap_name).await?;
+        if manifest.state == SnapshotState::Failed || manifest.state == SnapshotState::InProgress {
+            return Err(SnapshotError::Restore(format!(
+                "[{repo_name}:{snap_name}] unsupported snapshot state [{}]",
+                manifest.state
+            )));
+        }
 
-        let selected: Vec<&SnapshotIndexRecord> = if req.indices.is_empty() {
-            manifest.indices.iter().collect()
+        let mut selected: Vec<&SnapshotIndexRecord> = Vec::new();
+        if req.indices.is_empty() {
+            selected.extend(manifest.indices.iter());
         } else {
-            let mut matched = Vec::new();
             for pat in &req.indices {
                 let mut found = false;
                 for idx in &manifest.indices {
                     if glob_match(pat, &idx.name) {
-                        if !matched
-                            .iter()
-                            .any(|m: &&SnapshotIndexRecord| m.name == idx.name)
-                        {
-                            matched.push(idx);
+                        if !selected.iter().any(|m| m.name == idx.name) {
+                            selected.push(idx);
                         }
                         found = true;
                     }
@@ -1798,8 +1690,16 @@ impl SnapshotEngine {
                     return Err(SnapshotError::IndexMissing(pat.clone()));
                 }
             }
-            matched
-        };
+        }
+        if !req.partial
+            && let Some(bad) = selected.iter().find(|i| i.failure.is_some())
+        {
+            return Err(SnapshotError::Restore(format!(
+                "[{repo_name}:{snap_name}] index [{}] wasn't fully snapshotted - cannot restore",
+                bad.name
+            )));
+        }
+        selected.retain(|i| i.failure.is_none());
 
         let mut targets: Vec<String> = Vec::with_capacity(selected.len());
         for idx in &selected {
@@ -1819,100 +1719,85 @@ impl SnapshotEngine {
             targets.push(target);
         }
 
-        let mut restored_names = Vec::with_capacity(selected.len());
+        let mut restored_names: Vec<String> = Vec::with_capacity(selected.len());
         let mut restored_shards = 0usize;
         for idx in selected {
-            restored_shards += shard_count_of(&idx.settings_json);
-            let mut segments = Vec::with_capacity(idx.segments.len());
-            for seg_ref in &idx.segments {
-                let key = repo.object_key(&format!("blobs/{}", seg_ref.xxh3_128));
-                let (bytes, _meta) = repo.store.get_bytes(&key).await?;
-                let actual = xxh3_128_hex(&bytes);
-                if actual != seg_ref.xxh3_128 {
-                    return Err(SnapshotError::IntegrityMismatch {
-                        expected: seg_ref.xxh3_128.clone(),
-                        actual,
-                    });
-                }
-                segments.push(SnapshotSegmentInput {
-                    name: seg_ref.name.clone(),
-                    bytes,
-                });
-            }
-
-            let vectors = if let Some(vb) = &idx.vector_blob {
-                let key = repo.object_key(&format!("blobs/{}", vb.xxh3_128));
-                let (bytes, _meta) = repo.store.get_bytes(&key).await?;
-                let actual = xxh3_128_hex(&bytes);
-                if actual != vb.xxh3_128 {
-                    return Err(SnapshotError::IntegrityMismatch {
-                        expected: vb.xxh3_128.clone(),
-                        actual,
-                    });
-                }
-                bytes
-            } else {
-                Vec::new()
-            };
-
             let target_name = req.apply_rename(&idx.name);
-            backend
-                .restore_index(RestoredIndexData {
-                    target_name: target_name.clone(),
-                    source_name: idx.name.clone(),
-                    mappings_json: idx.mappings_json.clone(),
-                    settings_json: adjust_restored_settings(&idx.settings_json, req),
-                    documents_json: idx.documents_json.clone(),
-                    segments,
-                    vectors,
-                })
-                .map_err(SnapshotError::Store)?;
-
-            if let Some(registry) = plugin_registry {
-                registry.run_post_restore_hooks(&target_name).await?;
+            let data = RestoredIndexData {
+                target_name: target_name.clone(),
+                source_name: idx.name.clone(),
+                mappings_json: idx.mappings_json.clone(),
+                settings_json: adjust_restored_settings(&idx.settings_json, req),
+                commit: idx.commit.clone(),
+                files: idx.files.clone(),
+            };
+            // A failed restore of one index removes that index itself; the ones that this
+            // restore finished before are removed here.
+            let mut failure = backend.restore_index(&repo, data).await.err();
+            if failure.is_none()
+                && let Some(registry) = plugin_registry
+                && let Err(err) = registry.run_post_restore_hooks(&target_name).await
+            {
+                backend.discard_restored(&target_name);
+                failure = Some(SnapshotError::from(err));
             }
+            if let Some(err) = failure {
+                for done in &restored_names {
+                    backend.discard_restored(done);
+                }
+                return Err(err);
+            }
+            restored_shards += idx.shard_count;
             restored_names.push(target_name);
         }
 
-        let count = restored_shards;
         Ok(RestoreResult {
             snapshot: manifest.snapshot,
             indices: restored_names,
-            total_shards: count,
-            successful_shards: count,
+            total_shards: restored_shards,
+            successful_shards: restored_shards,
             failed_shards: 0,
         })
     }
 
-    /// Returns status manifests filtered by optional repository and snapshot pattern.
-    #[must_use]
-    pub fn list_status(
+    /// Returns the manifests that `_status` reports: the running snapshots, or the ones named
+    /// by `snap_filter`, optionally of one repository.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SnapshotError`] if a named repository is missing or cannot be read.
+    pub async fn list_status(
         &self,
         repo_filter: Option<&str>,
         snap_filter: Option<&str>,
-    ) -> Vec<SnapshotManifest> {
+    ) -> Result<Vec<SnapshotManifest>, SnapshotError> {
+        let repos: Vec<SnapshotRepository> = match repo_filter {
+            Some(name) => vec![self.repos.get(name)?],
+            None => self.repos.list(),
+        };
+        for repo in &repos {
+            self.sync_repo(repo).await?;
+        }
+        let named = snap_filter.filter(|f| !f.is_empty() && *f != "_all");
         let guard = self
             .manifests
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
+        Ok(guard
             .iter()
-            .filter(|((r, s), _)| {
+            .filter(|((r, s), m)| {
                 if let Some(rf) = repo_filter
                     && rf != r
                 {
                     return false;
                 }
-                if let Some(sf) = snap_filter
-                    && sf != "_all"
-                    && !glob_match(sf, s)
-                {
-                    return false;
+                match named {
+                    Some(sf) => sf.split(',').any(|p| glob_match(p.trim(), s)),
+                    None => m.state == SnapshotState::InProgress,
                 }
-                true
             })
             .map(|(_, m)| m.clone())
-            .collect()
+            .collect())
     }
 }
 

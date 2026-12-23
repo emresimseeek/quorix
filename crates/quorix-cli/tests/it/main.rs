@@ -12,3 +12,4 @@ mod migrate_snapshot_shadow;
 mod periodic_refresh;
 mod security_and_tls_cli;
 mod server_process;
+mod snapshot_data;

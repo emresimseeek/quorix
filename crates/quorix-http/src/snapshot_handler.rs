@@ -21,7 +21,7 @@ use crate::server::{FullBytesBody, HttpRequestContext};
 
 type Resp = Response<FullBytesBody>;
 
-fn json_resp(status: u16, body: String) -> Resp {
+pub(crate) fn json_resp(status: u16, body: String) -> Resp {
     let code = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
     let mut resp = Response::new(FullBytesBody::new(Bytes::from(body)));
     *resp.status_mut() = code;
@@ -32,7 +32,7 @@ fn json_resp(status: u16, body: String) -> Resp {
     resp
 }
 
-fn snap_err_resp(err: &SnapshotError) -> Resp {
+pub(crate) fn snap_err_resp(err: &SnapshotError) -> Resp {
     let status = err.status_code();
     let ty = err.error_type();
     let reason = escape_json(&err.to_string());
@@ -107,8 +107,14 @@ pub async fn dispatch_snapshot(
         return None;
     }
 
+    if let Some(resp) = crate::snapshot_node::dispatch_node_call(engine, ctx).await {
+        return Some(Ok(resp));
+    }
     let snap_engine = engine.snapshot_engine();
-    let snap_backend = EngineSnapshotBackend::new(Arc::clone(engine));
+    let snap_backend = EngineSnapshotBackend::new(
+        Arc::clone(engine),
+        crate::node_fanout::forwarded_headers(&ctx.headers),
+    );
     let op = ctx.matched.route.operation_group;
 
     let resp = match op {
@@ -384,7 +390,10 @@ pub async fn dispatch_snapshot(
         "snapshot.status" => {
             let repo_filter = param(ctx, "repository");
             let snap_filter = param(ctx, "snapshot");
-            let snaps = snap_engine.list_status(repo_filter, snap_filter);
+            let snaps = match snap_engine.list_status(repo_filter, snap_filter).await {
+                Ok(snaps) => snaps,
+                Err(e) => return Some(Ok(snap_err_resp(&e))),
+            };
             let exact = snap_filter
                 .filter(|f| !f.is_empty() && *f != "_all" && !f.contains(['*', '?', ',']));
             if let (Some(name), Some(repo)) = (exact, repo_filter)

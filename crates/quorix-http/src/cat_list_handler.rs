@@ -15,9 +15,9 @@ use crate::cat_cluster;
 use crate::cat_list::{
     CAT_HELP_PATHS, COLS_CAT_ALIASES, COLS_CAT_COUNT, COLS_CAT_FIELDDATA, COLS_CAT_HELP,
     COLS_CAT_INDICES, COLS_CAT_PIT_SEGMENTS, COLS_CAT_REPOSITORIES, COLS_CAT_SEGMENT_REPLICATION,
-    COLS_CAT_SEGMENTS, COLS_CAT_SHARDS, COLS_CAT_SNAPSHOTS, COLS_CAT_TASKS, COLS_CAT_TEMPLATES,
-    LIST_HELP_PATHS, RenderedTable, TabularOptions, format_bytes, format_time_ms,
-    matches_any_pattern, paginate_cursor_rows, render_list_page, render_table,
+    COLS_CAT_SEGMENTS, COLS_CAT_SHARDS, COLS_CAT_TASKS, COLS_CAT_TEMPLATES, LIST_HELP_PATHS,
+    RenderedTable, TabularOptions, format_bytes, format_time_ms, matches_any_pattern,
+    paginate_cursor_rows, render_list_page, render_table,
 };
 use crate::engine::SingleNodeEngine;
 use crate::handshake::NodeHandshakeInfo;
@@ -126,7 +126,7 @@ pub async fn dispatch_cat_or_list_with_security(
         "cat.segment_replication" => op_cat_segment_replication(engine, ctx, &opts, sec).await,
         "cat.segments" => op_cat_segments(engine, ctx, &opts, sec).await,
         "cat.shards" => op_cat_shards(engine, ctx, &opts, sec).await,
-        "cat.snapshots" => render_table(COLS_CAT_SNAPSHOTS, Vec::new(), &opts, sec, None),
+        "cat.snapshots" => crate::cat_snapshots::cat_snapshots(engine, ctx, &opts, sec).await,
         "cat.tasks" => render_table(COLS_CAT_TASKS, Vec::new(), &opts, sec, None),
         "cat.templates" => op_cat_templates(engine, ctx, &opts, sec).await,
         "cat.thread_pool" => cat_cluster::cat_thread_pool(engine, ctx, &opts, sec).await,

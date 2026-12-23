@@ -28,7 +28,7 @@ pub(crate) struct NodeReply {
 
 /// Headers of the original request that a call to another node repeats: the credentials go
 /// along, so the other node decides about the user again.
-fn forwarded_headers(headers: &HeaderMap) -> Vec<(String, String)> {
+pub(crate) fn forwarded_headers(headers: &HeaderMap) -> Vec<(String, String)> {
     headers
         .iter()
         .filter(|(name, _)| {

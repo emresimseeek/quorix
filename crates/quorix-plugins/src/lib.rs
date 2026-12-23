@@ -166,13 +166,14 @@ pub use scheduler::{
     SlotAttemptOutcome, SlotFenceGuard, SlotLockRecord, TickReport,
 };
 pub use snapshot::{
-    CreateSnapshotRequest, InMemorySnapshotCluster, RepositoryCleanupResult, RepositoryError,
-    RepositoryRegistry, RepositoryType, RepositoryVerifyResult, RestoreRequest, RestoreResult,
-    RestoredIndexData, SM_API_OPERATIONS, SNAPSHOT_API_OPERATIONS, SmDeletionPolicy, SmEngine,
-    SmError, SmExplainEntry, SmPolicy, SmTickReport, SnapshotBlobRef, SnapshotClusterBackend,
-    SnapshotEngine, SnapshotError, SnapshotIndexInput, SnapshotIndexRecord, SnapshotManifest,
-    SnapshotRepository, SnapshotSegmentInput, SnapshotState, SnapshotStats, VerifiedNode,
-    sm_job_id, xxh3_128_digest, xxh3_128_hex,
+    CHUNK_BYTES, ChunkRef, CreateSnapshotRequest, InMemoryIndex, InMemorySnapshotCluster,
+    RepositoryCleanupResult, RepositoryError, RepositoryRegistry, RepositoryType,
+    RepositoryVerifyResult, RestoreRequest, RestoreResult, RestoreSink, RestoredIndexData,
+    SM_API_OPERATIONS, SNAPSHOT_API_OPERATIONS, ShardFile, SmDeletionPolicy, SmEngine, SmError,
+    SmExplainEntry, SmPolicy, SmTickReport, SnapshotClusterBackend, SnapshotEngine, SnapshotError,
+    SnapshotFailure, SnapshotFileRef, SnapshotIndexMeta, SnapshotIndexRecord, SnapshotManifest,
+    SnapshotRepository, SnapshotShardSource, SnapshotState, SnapshotStats, UploadedIndex,
+    VerifiedNode, restore_files, sm_job_id, upload_shard, xxh3_128_digest, xxh3_128_hex,
 };
 #[cfg(feature = "plugin-wasm")]
 pub use wasm::{

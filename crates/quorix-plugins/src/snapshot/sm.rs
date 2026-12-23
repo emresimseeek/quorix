@@ -619,6 +619,7 @@ impl SmEngine {
             wait_for_completion: true,
             metadata_json: None,
             ignore_unavailable: false,
+            partial: false,
         };
         snapshot_engine
             .create_snapshot(&policy.repository, &snap_name, &req, backend)
