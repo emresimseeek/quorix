@@ -250,11 +250,7 @@ async fn story_03_account(client: &ConformanceHttpClient) {
 
     let admin = get_ok(client, "/_plugins/_security/api/internalusers/admin").await;
     assert!(admin["admin"].get("password").is_none());
-    assert!(
-        admin["admin"]["hash"]
-            .as_str()
-            .is_some_and(|hash| hash.starts_with("$2"))
-    );
+    assert_eq!(admin["admin"]["hash"], "");
     assert!(!admin.to_string().contains("story-account-pass"));
 }
 
@@ -381,11 +377,7 @@ async fn story_06_internalusers_password_redaction(client: &ConformanceHttpClien
     .await;
     assert_eq!(status, 200);
     assert!(single["iu_secret"].get("password").is_none());
-    assert!(
-        single["iu_secret"]["hash"]
-            .as_str()
-            .is_some_and(|hash| hash.starts_with("$2"))
-    );
+    assert_eq!(single["iu_secret"]["hash"], "");
     assert!(!String::from_utf8_lossy(&raw).contains("rotated-secret-456"));
     assert!(!String::from_utf8_lossy(&raw).contains("top-secret-value-123"));
 
