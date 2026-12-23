@@ -27,10 +27,17 @@ async fn every_node_reports_the_uuid_of_the_cluster() {
         .to_hyphenated_string();
     for name in NAMES {
         let root = cluster.http(name, "GET", "/", "").await;
-        assert_eq!(uuid_of(&root.json().expect("json"), &["cluster_uuid"]), expected);
+        assert_eq!(
+            uuid_of(&root.json().expect("json"), &["cluster_uuid"]),
+            expected
+        );
         let state = cluster.http(name, "GET", "/_cluster/state", "").await;
         let state = state.json().expect("json");
-        assert_eq!(uuid_of(&state, &["cluster_uuid"]), expected, "state of {name}");
+        assert_eq!(
+            uuid_of(&state, &["cluster_uuid"]),
+            expected,
+            "state of {name}"
+        );
         assert_eq!(
             uuid_of(&state, &["metadata", "cluster_uuid"]),
             expected,
@@ -58,13 +65,21 @@ async fn a_closed_index_is_the_source_of_a_recovery() {
     cluster.create("a", "shut", 2).await;
     cluster.wait_in_sync("shut", 3).await;
     for i in 0..5 {
-        assert!(cluster.put("a", "shut", &format!("d{i}"), r#"{"n":1}"#).await);
+        assert!(
+            cluster
+                .put("a", "shut", &format!("d{i}"), r#"{"n":1}"#)
+                .await
+        );
     }
     let closed = cluster.http("a", "POST", "/shut/_close", "").await;
     assert_eq!(closed.status, 200, "{}", closed.body);
     // Every copy has to be recovered from the closed primary.
     let primary = cluster.agreed_primary("shut").expect("primary");
-    let other = NAMES.iter().copied().find(|n| *n != primary).expect("other");
+    let other = NAMES
+        .iter()
+        .copied()
+        .find(|n| *n != primary)
+        .expect("other");
     cluster.stop(other).await;
     cluster.restart(other).await;
     cluster.wait_formed().await;
@@ -113,9 +128,12 @@ async fn a_write_the_deposed_primary_could_not_confirm_does_not_make_the_copies_
     assert!(cluster.put(rest[0], "ledger", "before", "{}").await);
 
     for name in &rest {
-        cluster
-            .net
-            .set(&cluster.id(old), &cluster.id(name), PREFIX_REPLICA, Kind::Hold);
+        cluster.net.set(
+            &cluster.id(old),
+            &cluster.id(name),
+            PREFIX_REPLICA,
+            Kind::Hold,
+        );
     }
     let addr = cluster.node(old).local_addr();
     let write = tokio::spawn(async move {
@@ -180,7 +198,11 @@ async fn writes_to_another_index_work_on_a_node_that_is_not_its_primary() {
     vias.extend(neither);
     for via in vias {
         for i in 0..3 {
-            assert!(cluster.put(via, "src", &format!("{via}{i}"), r#"{"n":1}"#).await);
+            assert!(
+                cluster
+                    .put(via, "src", &format!("{via}{i}"), r#"{"n":1}"#)
+                    .await
+            );
         }
         let update = cluster
             .http(
@@ -275,7 +297,12 @@ async fn cluster_wide_answers_come_from_every_node() {
     cluster.wait_in_sync("s2", 1).await;
     for index in ["s1", "s2"] {
         let put = cluster
-            .http("a", "PUT", &format!("/{index}/_doc/1?refresh=true"), r#"{"n":1}"#)
+            .http(
+                "a",
+                "PUT",
+                &format!("/{index}/_doc/1?refresh=true"),
+                r#"{"n":1}"#,
+            )
             .await;
         assert!(put.status == 200 || put.status == 201, "{}", put.body);
     }

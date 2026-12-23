@@ -544,10 +544,11 @@ impl SingleNodeEngine {
             if own || *id != SQL_SETTINGS_ID {
                 continue;
             }
-            let value: Value = serde_json::from_str(raw).map_err(|err| QuorixError::StorageCorruption {
-                reason: format!("replicated sql settings are invalid: {err}"),
-                caused_by: None,
-            })?;
+            let value: Value =
+                serde_json::from_str(raw).map_err(|err| QuorixError::StorageCorruption {
+                    reason: format!("replicated sql settings are invalid: {err}"),
+                    caused_by: None,
+                })?;
             let _ = self.sql_ppl_service.update_settings(&value);
         }
         Ok(())
