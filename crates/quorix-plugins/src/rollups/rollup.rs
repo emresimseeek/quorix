@@ -42,8 +42,50 @@ pub fn parse_interval_ms_value(value: &JsonValue) -> Option<u64> {
     match value {
         JsonValue::Number(number) if number.is_finite() && *number > 0.0 => Some(*number as u64),
         JsonValue::String(text) => parse_interval_ms(text),
+        JsonValue::Object(_) => {
+            if let Some(interval) = value.get("interval") {
+                let period = interval.get_u64("period").filter(|p| *p > 0)?;
+                let unit_ms: u64 = match interval.get_str("unit")?.to_ascii_lowercase().as_str() {
+                    "milliseconds" => 1,
+                    "seconds" => 1_000,
+                    "minutes" => 60_000,
+                    "hours" => 3_600_000,
+                    "days" => 86_400_000,
+                    _ => return None,
+                };
+                return Some(period.saturating_mul(unit_ms));
+            }
+            let cron = value.get("cron")?;
+            parse_interval_ms(cron.get_str("expression")?)
+        }
         _ => None,
     }
+}
+
+/// The schedule as a job shows it: the object that was sent, or the plain string.
+pub(crate) fn schedule_json(text: &str) -> JsonValue {
+    if text.starts_with('{')
+        && let Ok(parsed) = parse_json(text)
+    {
+        return parsed;
+    }
+    JsonValue::string(text)
+}
+
+/// The cron expression and time zone of a schedule, when it is a cron schedule: the object
+/// `{"cron":{"expression":..,"timezone":..}}` or a plain five or six field expression.
+#[must_use]
+pub fn cron_of_schedule(schedule: &str) -> Option<(String, String)> {
+    let trimmed = schedule.trim();
+    if trimmed.starts_with('{') {
+        let parsed = parse_json(trimmed).ok()?;
+        let cron = parsed.get("cron")?;
+        let expression = cron.get_str("expression")?.to_owned();
+        let zone = cron.get_str("timezone").unwrap_or("UTC").to_owned();
+        return Some((expression, zone));
+    }
+    let fields = trimmed.split_whitespace().count();
+    (fields == 5 || fields == 6).then(|| (trimmed.to_owned(), "UTC".to_owned()))
 }
 
 /// Parses a duration/cron string into milliseconds.
@@ -354,7 +396,7 @@ impl RollupJob {
             creator: SecurityContext::unrestricted(),
             seq_no: 0,
             primary_term: 1,
-            started: false,
+            started: true,
             last_updated_time_ms: 0,
         }
     }
@@ -458,6 +500,7 @@ impl RollupJob {
         let schedule_interval_ms = obj
             .get("schedule_interval_ms")
             .and_then(parse_interval_ms_value)
+            .or_else(|| obj.get("schedule").and_then(parse_interval_ms_value))
             .or_else(|| parse_interval_ms(&schedule))
             .ok_or_else(|| format!("invalid rollup schedule `{schedule}`"))?;
         let page_size = obj
@@ -500,7 +543,7 @@ impl RollupJob {
             creator: creator.clone(),
             seq_no: 0,
             primary_term: 1,
-            started: obj.get_bool("started").unwrap_or(false),
+            started: obj.get_bool("started").unwrap_or(enabled),
             last_updated_time_ms: now_ms,
         };
         job.validate()?;
@@ -512,7 +555,7 @@ impl RollupJob {
     pub fn to_config_json(&self) -> JsonValue {
         let mut obj = JsonValue::object();
         obj.insert("enabled", JsonValue::Bool(self.enabled));
-        obj.insert("schedule", JsonValue::string(&self.schedule));
+        obj.insert("schedule", schedule_json(&self.schedule));
         obj.insert(
             "schedule_interval_ms",
             JsonValue::u64(self.schedule_interval_ms),
@@ -760,6 +803,10 @@ pub struct RollupCheckpoint {
     pub executions: u64,
     /// Last execution timestamp.
     pub last_run_ms: u64,
+    /// Whether a one-time job has processed everything it was to process.
+    pub finished: bool,
+    /// Why the last run failed; cleared by the next successful run.
+    pub failure_reason: Option<String>,
 }
 
 impl RollupCheckpoint {
@@ -789,6 +836,13 @@ impl RollupCheckpoint {
         obj.insert("buckets_written", JsonValue::u64(self.buckets_written));
         obj.insert("executions", JsonValue::u64(self.executions));
         obj.insert("last_run_ms", JsonValue::u64(self.last_run_ms));
+        obj.insert("finished", JsonValue::Bool(self.finished));
+        obj.insert(
+            "failure_reason",
+            self.failure_reason
+                .as_ref()
+                .map_or(JsonValue::Null, JsonValue::string),
+        );
         obj
     }
 
@@ -796,6 +850,8 @@ impl RollupCheckpoint {
     #[must_use]
     pub fn from_json(value: &JsonValue) -> Self {
         Self {
+            finished: value.get_bool("finished").unwrap_or(false),
+            failure_reason: value.get_str("failure_reason").map(str::to_owned),
             last_processed_timestamp_ms: value.get_u64("last_processed_timestamp_ms"),
             last_doc_id: value.get_str("last_doc_id").map(str::to_owned),
             last_composite_key: value.get_str("last_composite_key").map(str::to_owned),
@@ -848,6 +904,7 @@ impl RollupExecutionReport {
 
 /// Outcome of a fenced rollup job execution attempt.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum RollupRunOutcome {
     /// Execution fenced and completed.
     Executed(RollupExecutionReport),
@@ -1137,7 +1194,36 @@ impl RollupEngine {
             });
         };
         job.started = true;
-        Ok(job.clone())
+        job.enabled = true;
+        let started = job.clone();
+        if let Some(mut checkpoint) = state.checkpoints.get(job_id).cloned()
+            && checkpoint.finished
+        {
+            checkpoint.finished = false;
+            self.save_checkpoint(&mut state, job_id, checkpoint);
+        }
+        Ok(started)
+    }
+
+    /// Records that a run of `job_id` failed, so it is tried again after its interval.
+    pub fn record_failure(&self, job_id: &str, now_ms: u64, reason: &str) {
+        let mut state = self.lock_state();
+        let mut checkpoint = state.checkpoints.get(job_id).cloned().unwrap_or_default();
+        checkpoint.last_run_ms = now_ms;
+        checkpoint.executions = checkpoint.executions.saturating_add(1);
+        checkpoint.failure_reason = Some(reason.to_owned());
+        self.save_checkpoint(&mut state, job_id, checkpoint);
+    }
+
+    /// Records that a one-time rollup job has nothing left to process.
+    pub fn mark_finished(&self, job_id: &str) {
+        let mut state = self.lock_state();
+        let mut checkpoint = state.checkpoints.get(job_id).cloned().unwrap_or_default();
+        if checkpoint.finished {
+            return;
+        }
+        checkpoint.finished = true;
+        self.save_checkpoint(&mut state, job_id, checkpoint);
     }
 
     /// Marks a rollup job stopped.
@@ -1183,12 +1269,16 @@ impl RollupEngine {
     pub fn explain_json(&self, job_id: &str) -> Option<JsonValue> {
         let job = self.get_job(job_id)?;
         let checkpoint = self.checkpoint_of(job_id).unwrap_or_default();
-        let status = if !job.enabled {
-            "disabled"
-        } else if job.started {
-            "started"
-        } else {
+        let status = if checkpoint.finished {
+            "finished"
+        } else if checkpoint.failure_reason.is_some() && job.started {
+            "failed"
+        } else if !job.enabled || !job.started {
             "stopped"
+        } else if checkpoint.executions == 0 {
+            "init"
+        } else {
+            "started"
         };
         let mut stats = JsonValue::object();
         stats.insert("pages_processed", JsonValue::u64(checkpoint.executions));
@@ -1197,32 +1287,36 @@ impl RollupEngine {
             JsonValue::u64(checkpoint.docs_processed),
         );
         stats.insert(
-            "rollup_docs_indexed",
+            "rollups_indexed",
             JsonValue::u64(checkpoint.buckets_written),
         );
-        stats.insert("executions", JsonValue::u64(checkpoint.executions));
+        stats.insert("index_time_in_millis", JsonValue::u64(0));
+        stats.insert("search_time_in_millis", JsonValue::u64(0));
         let mut metadata = JsonValue::object();
         metadata.insert("rollup_id", JsonValue::string(&job.id));
+        metadata.insert(
+            "last_updated_time",
+            JsonValue::u64(if checkpoint.last_run_ms > 0 {
+                checkpoint.last_run_ms
+            } else {
+                job.last_updated_time_ms
+            }),
+        );
         metadata.insert("status", JsonValue::string(status));
         metadata.insert(
-            "status_upper",
-            JsonValue::string(status.to_ascii_uppercase()),
+            "failure_reason",
+            checkpoint
+                .failure_reason
+                .as_deref()
+                .map_or(JsonValue::Null, JsonValue::string),
         );
-        metadata.insert("enabled", JsonValue::Bool(job.enabled));
-        metadata.insert("started", JsonValue::Bool(job.started));
-        metadata.insert("continuous", JsonValue::Bool(job.continuous));
-        metadata.insert("checkpoint", checkpoint.to_json());
-        metadata.insert("stats", stats.clone());
-        let mut inner_meta = JsonValue::object();
-        inner_meta.insert("rollup_id", JsonValue::string(&job.id));
-        inner_meta.insert("status", JsonValue::string(status));
-        inner_meta.insert("continuous", JsonValue::Bool(job.continuous));
-        inner_meta.insert("stats", stats);
-        metadata.insert("rollup_metadata", inner_meta);
+        metadata.insert("stats", stats);
         let mut entry = JsonValue::object();
-        entry.insert("rollup", job.to_config_json());
-        entry.insert("metadata", metadata);
-        entry.insert("checkpoint", checkpoint.to_json());
+        entry.insert(
+            "metadata_id",
+            JsonValue::string(format!("{:016x}", stable_hash64(&job.id))),
+        );
+        entry.insert("rollup_metadata", metadata);
         let mut root = JsonValue::object();
         root.insert(job_id, entry);
         Some(root)
@@ -1453,6 +1547,7 @@ impl RollupEngine {
             .saturating_add(groups.len() as u64);
         checkpoint.executions = checkpoint.executions.saturating_add(1);
         checkpoint.last_run_ms = now;
+        checkpoint.failure_reason = None;
         {
             let mut state = self.lock_state();
             self.save_checkpoint(&mut state, &job.id, checkpoint.clone());

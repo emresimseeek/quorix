@@ -52,7 +52,17 @@ mod ingest_update;
 pub mod ingestion_handler;
 mod inner_hits;
 #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
+pub(crate) mod ism_jobs;
+#[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
 pub mod ism_live_backend;
+#[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
+pub(crate) mod ism_runner;
+#[cfg(all(
+    any(feature = "all-plugins", feature = "plugin-ism"),
+    any(feature = "all-plugins", feature = "plugin-rollups")
+))]
+pub(crate) mod job_bridge;
+pub mod job_runner;
 mod join_field;
 pub mod json_out;
 pub mod knn_handler;
@@ -71,6 +81,7 @@ mod nodes_report;
 mod operation_permits;
 pub mod otlp_tracer;
 pub mod params;
+mod plugin_index_settings;
 pub mod pprof_handler;
 mod range_strict;
 mod rank_eval;
@@ -78,6 +89,11 @@ pub mod recovery;
 pub mod remote_store_handler;
 pub mod remote_write;
 pub mod replication;
+#[cfg(all(
+    any(feature = "all-plugins", feature = "plugin-ism"),
+    any(feature = "all-plugins", feature = "plugin-rollups")
+))]
+pub(crate) mod rollup_runner;
 pub mod router;
 pub mod sax;
 pub mod scripts_handler;
@@ -90,6 +106,8 @@ pub mod security_gate;
 mod security_token_handler;
 pub mod segment_sink;
 pub mod server;
+#[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
+pub(crate) mod sm_runner;
 pub mod snapshot_backend;
 pub mod snapshot_handler;
 mod sort_unmapped;
@@ -102,6 +120,11 @@ mod tasks_api;
 pub mod templates_handler;
 pub mod tls_handler;
 mod total_hits;
+#[cfg(all(
+    any(feature = "all-plugins", feature = "plugin-ism"),
+    any(feature = "all-plugins", feature = "plugin-rollups")
+))]
+pub(crate) mod transform_runner;
 mod user_scope;
 mod voting_exclusions;
 pub mod xcontent;

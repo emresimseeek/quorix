@@ -21,6 +21,9 @@ use crate::snapshot::engine::{
 };
 use crate::snapshot::json::{SnapJson, escape_json, parse_duration_ms, parse_snap_json};
 
+mod run;
+pub use run::{SmHost, SmRunReport, SmSnapshotInfo, format_java_date};
+
 /// Exact 8 OpenSearch Snapshot Management (`sm`) REST operations matching `routes_table.rs`.
 pub const SM_API_OPERATIONS: &[(&str, &str)] = &[
     ("GET", "/_plugins/_sm/policies"),
@@ -50,9 +53,147 @@ pub struct SmDeletionPolicy {
     pub min_count: Option<usize>,
 }
 
+/// When a creation or deletion workflow fires.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SmSchedule {
+    /// Cron expression and its time zone.
+    pub cron: Option<(String, String)>,
+    /// Fixed interval in milliseconds.
+    pub interval_ms: Option<u64>,
+    /// Start of the interval grid in Unix epoch milliseconds.
+    pub start_ms: u64,
+}
+
+impl SmSchedule {
+    fn parse(value: Option<&SnapJson>, now_ms: u64) -> Result<Option<Self>, String> {
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        if let Some(cron) = value.get("cron") {
+            let expression = cron
+                .get("expression")
+                .and_then(SnapJson::as_str)
+                .ok_or_else(|| "cron.expression is required".to_owned())?;
+            crate::ism::cron_next_after_ms(expression, 0, &|_| 0)?;
+            let zone = cron
+                .get("timezone")
+                .and_then(SnapJson::as_str)
+                .unwrap_or("UTC");
+            return Ok(Some(Self {
+                cron: Some((expression.to_owned(), zone.to_owned())),
+                interval_ms: None,
+                start_ms: now_ms,
+            }));
+        }
+        let interval = value.get("interval").or_else(|| value.get("every"));
+        let Some(interval) = interval else {
+            return Ok(None);
+        };
+        let (period_ms, start_ms) = if let Some(text) = interval.as_str() {
+            (
+                parse_duration_ms(text).ok_or_else(|| format!("invalid interval [{text}]"))?,
+                now_ms,
+            )
+        } else {
+            let period = interval
+                .get("period")
+                .and_then(SnapJson::as_u64)
+                .ok_or_else(|| "interval.period is required".to_owned())?;
+            let unit = interval
+                .get("unit")
+                .and_then(SnapJson::as_str)
+                .unwrap_or("Minutes");
+            let unit_ms: u64 = match unit.to_ascii_lowercase().as_str() {
+                "seconds" => 1_000,
+                "minutes" => 60_000,
+                "hours" => 3_600_000,
+                "days" => 86_400_000,
+                other => return Err(format!("unknown interval unit [{other}]")),
+            };
+            (
+                period.saturating_mul(unit_ms),
+                interval
+                    .get("start_time")
+                    .and_then(SnapJson::as_u64)
+                    .unwrap_or(now_ms),
+            )
+        };
+        if period_ms == 0 {
+            return Err("interval.period must be positive".to_owned());
+        }
+        Ok(Some(Self {
+            cron: None,
+            interval_ms: Some(period_ms),
+            start_ms,
+        }))
+    }
+
+    fn render(&self) -> String {
+        if let Some((expression, zone)) = &self.cron {
+            return format!(
+                "{{\"cron\":{{\"expression\":\"{}\",\"timezone\":\"{}\"}}}}",
+                escape_json(expression),
+                escape_json(zone)
+            );
+        }
+        let ms = self.interval_ms.unwrap_or(3_600_000);
+        let (period, unit) = if ms.is_multiple_of(86_400_000) {
+            (ms / 86_400_000, "Days")
+        } else if ms.is_multiple_of(3_600_000) {
+            (ms / 3_600_000, "Hours")
+        } else if ms.is_multiple_of(60_000) {
+            (ms / 60_000, "Minutes")
+        } else {
+            (ms / 1_000, "Seconds")
+        };
+        format!(
+            "{{\"interval\":{{\"start_time\":{},\"period\":{period},\"unit\":\"{unit}\"}}}}",
+            self.start_ms
+        )
+    }
+
+    /// First fire time after `after_ms`.
+    #[must_use]
+    pub fn next_after(&self, after_ms: u64, offset_ms: &dyn Fn(u64) -> i64) -> Option<u64> {
+        if let Some((expression, _)) = &self.cron {
+            return crate::ism::cron_next_after_ms(expression, after_ms, offset_ms)
+                .ok()
+                .flatten();
+        }
+        let interval = self.interval_ms?.max(1);
+        if after_ms < self.start_ms {
+            return Some(self.start_ms);
+        }
+        Some(self.start_ms + ((after_ms - self.start_ms) / interval + 1) * interval)
+    }
+}
+
+/// Parts of an SM policy beyond what the first model kept.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SmExtra {
+    /// When creation fires; `None` means `interval_ms` of the policy.
+    pub creation: Option<SmSchedule>,
+    /// When deletion fires; `None` means as creation.
+    pub deletion: Option<SmSchedule>,
+    /// Whether the policy has a `deletion` section.
+    pub has_deletion: bool,
+    /// Java date pattern of the snapshot name.
+    pub date_format: Option<String>,
+    /// Time zone of the date in the snapshot name.
+    pub date_format_timezone: Option<String>,
+    /// Time the policy was last enabled.
+    pub enabled_time_ms: u64,
+    /// Index patterns as given.
+    pub indices_raw: String,
+    /// `snapshot_config.include_global_state` (default `true`).
+    pub include_global_state: Option<bool>,
+}
+
 /// Snapshot Management policy definition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SmPolicy {
+    /// Schedules and naming of the policy.
+    pub extra: SmExtra,
     /// Policy name / ID.
     pub name: String,
     /// Human-readable description.
@@ -123,13 +264,40 @@ impl SmPolicy {
             _ => Vec::new(),
         };
 
-        let interval_ms = val
-            .get("creation")
-            .and_then(|c| c.get("schedule"))
-            .and_then(|s| s.get("interval").or_else(|| s.get("every")))
-            .and_then(SnapJson::as_str)
-            .and_then(parse_duration_ms)
+        let creation_schedule =
+            SmSchedule::parse(val.get("creation").and_then(|c| c.get("schedule")), now_ms)?;
+        let interval_ms = creation_schedule
+            .as_ref()
+            .and_then(|s| s.interval_ms)
             .unwrap_or(3_600_000);
+        let deletion_schedule =
+            SmSchedule::parse(val.get("deletion").and_then(|c| c.get("schedule")), now_ms)?;
+        let extra = SmExtra {
+            creation: creation_schedule,
+            deletion: deletion_schedule,
+            has_deletion: val.get("deletion").is_some(),
+            date_format: snap_cfg
+                .and_then(|c| c.get("date_format"))
+                .and_then(SnapJson::as_str)
+                .map(str::to_owned),
+            date_format_timezone: snap_cfg
+                .and_then(|c| c.get("date_format_timezone"))
+                .and_then(SnapJson::as_str)
+                .map(str::to_owned),
+            enabled_time_ms: if enabled { now_ms } else { 0 },
+            indices_raw: match snap_cfg.and_then(|c| c.get("indices")) {
+                Some(SnapJson::String(s)) => s.clone(),
+                Some(SnapJson::Array(arr)) => arr
+                    .iter()
+                    .filter_map(SnapJson::as_str)
+                    .collect::<Vec<_>>()
+                    .join(","),
+                _ => String::new(),
+            },
+            include_global_state: snap_cfg
+                .and_then(|c| c.get("include_global_state"))
+                .and_then(SnapJson::as_bool),
+        };
 
         let del_cond = val.get("deletion").and_then(|d| d.get("condition"));
         let max_age_ms = del_cond
@@ -146,6 +314,7 @@ impl SmPolicy {
             .map(|n| n as usize);
 
         Ok(Self {
+            extra,
             name: name.to_owned(),
             description,
             repository,
@@ -167,59 +336,79 @@ impl SmPolicy {
     /// Serializes this policy into the OpenSearch `GET /_plugins/_sm/policies/{name}` shape.
     #[must_use]
     pub fn to_json(&self) -> String {
+        let creation = self.extra.creation.clone().unwrap_or(SmSchedule {
+            cron: None,
+            interval_ms: Some(self.interval_ms),
+            start_ms: self.last_updated_time_ms,
+        });
         let mut out = String::new();
-        out.push_str("{\"_id\":\"");
-        out.push_str(&escape_json(&self.name));
-        out.push_str("\",\"_seq_no\":");
-        out.push_str(&self.seq_no.to_string());
-        out.push_str(",\"_primary_term\":");
-        out.push_str(&self.primary_term.to_string());
-        out.push_str(",\"sm_policy\":{\"name\":\"");
-        out.push_str(&escape_json(&self.name));
-        out.push_str("\",\"description\":\"");
-        out.push_str(&escape_json(&self.description));
-        out.push_str("\",\"enabled\":");
-        out.push_str(if self.enabled { "true" } else { "false" });
-        out.push_str(",\"last_updated_time\":");
-        out.push_str(&self.last_updated_time_ms.to_string());
-        out.push_str(",\"snapshot_config\":{\"repository\":\"");
-        out.push_str(&escape_json(&self.repository));
-        out.push_str("\",\"date_format_prefix\":\"");
-        out.push_str(&escape_json(&self.snapshot_prefix));
-        out.push_str("\",\"indices\":[");
-        for (i, idx) in self.indices.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
+        out.push_str(&format!(
+            "{{\"_id\":\"{}-sm-policy\",\"_version\":{},\"_seq_no\":{},\"_primary_term\":{},\"sm_policy\":{{",
+            escape_json(&self.name),
+            self.seq_no.saturating_add(1),
+            self.seq_no,
+            self.primary_term
+        ));
+        out.push_str(&format!(
+            "\"name\":\"{}\",\"description\":\"{}\",\"schema_version\":18,",
+            escape_json(&self.name),
+            escape_json(&self.description)
+        ));
+        out.push_str(&format!(
+            "\"creation\":{{\"schedule\":{}}},",
+            creation.render()
+        ));
+        if self.extra.has_deletion {
+            let deletion = self.extra.deletion.clone().unwrap_or(creation);
+            out.push_str(&format!(
+                "\"deletion\":{{\"schedule\":{}",
+                deletion.render()
+            ));
+            out.push_str(",\"condition\":{");
+            let mut parts = Vec::new();
+            if let Some(max_age) = self.deletion.max_age_ms {
+                parts.push(format!(
+                    "\"max_age\":\"{}\"",
+                    crate::ism::format_duration_ms(max_age)
+                ));
             }
-            out.push('"');
-            out.push_str(&escape_json(idx));
-            out.push('"');
-        }
-        out.push_str("]},\"creation\":{\"interval_ms\":");
-        out.push_str(&self.interval_ms.to_string());
-        out.push_str("},\"deletion\":{\"condition\":{");
-        let mut first = true;
-        if let Some(max_age) = self.deletion.max_age_ms {
-            out.push_str("\"max_age_ms\":");
-            out.push_str(&max_age.to_string());
-            first = false;
-        }
-        if let Some(max_count) = self.deletion.max_count {
-            if !first {
-                out.push(',');
+            if let Some(max_count) = self.deletion.max_count {
+                parts.push(format!("\"max_count\":{max_count}"));
             }
-            out.push_str("\"max_count\":");
-            out.push_str(&max_count.to_string());
-            first = false;
+            parts.push(format!(
+                "\"min_count\":{}",
+                self.deletion.min_count.unwrap_or(1)
+            ));
+            out.push_str(&parts.join(","));
+            out.push_str("}},");
         }
-        if let Some(min_count) = self.deletion.min_count {
-            if !first {
-                out.push(',');
-            }
-            out.push_str("\"min_count\":");
-            out.push_str(&min_count.to_string());
+        out.push_str("\"snapshot_config\":{");
+        if let Some(format) = &self.extra.date_format {
+            out.push_str(&format!("\"date_format\":\"{}\",", escape_json(format)));
         }
-        out.push_str("}}}}");
+        if let Some(zone) = &self.extra.date_format_timezone {
+            out.push_str(&format!(
+                "\"date_format_timezone\":\"{}\",",
+                escape_json(zone)
+            ));
+        }
+        out.push_str(&format!(
+            "\"indices\":\"{}\",\"repository\":\"{}\"",
+            escape_json(&self.extra.indices_raw),
+            escape_json(&self.repository)
+        ));
+        if let Some(flag) = self.extra.include_global_state {
+            out.push_str(&format!(",\"include_global_state\":{flag}"));
+        }
+        out.push_str("},");
+        out.push_str(&format!(
+            "\"schedule\":{{\"interval\":{{\"start_time\":{},\"period\":1,\"unit\":\"Minutes\"}}}},\"enabled\":{},\"last_updated_time\":{}",
+            self.last_updated_time_ms, self.enabled, self.last_updated_time_ms
+        ));
+        if self.enabled && self.extra.enabled_time_ms > 0 {
+            out.push_str(&format!(",\"enabled_time\":{}", self.extra.enabled_time_ms));
+        }
+        out.push_str("}}");
         out
     }
 }
@@ -295,6 +484,7 @@ struct ManagedSmRecord {
     fence_rejections: usize,
     last_creation_status: String,
     last_deletion_status: String,
+    rt: run::SmRuntime,
 }
 
 /// Errors returned by [`SmEngine`] operations.
@@ -428,6 +618,7 @@ impl SmEngine {
                 fence_rejections: 0,
                 last_creation_status: status.to_owned(),
                 last_deletion_status: status.to_owned(),
+                rt: run::SmRuntime::default(),
             },
         );
         Ok(stored)
@@ -447,6 +638,7 @@ impl SmEngine {
             existing.policy = policy.clone();
             existing.last_creation_status = status.to_owned();
             existing.last_deletion_status = status.to_owned();
+            existing.rt = run::SmRuntime::default();
             return policy;
         }
         let stored = policy.clone();
@@ -459,6 +651,7 @@ impl SmEngine {
                 fence_rejections: 0,
                 last_creation_status: status.to_owned(),
                 last_deletion_status: status.to_owned(),
+                rt: run::SmRuntime::default(),
             },
         );
         stored
@@ -519,6 +712,8 @@ impl SmEngine {
         rec.policy.enabled = true;
         rec.policy.seq_no = rec.policy.seq_no.saturating_add(1);
         rec.policy.last_updated_time_ms = self.clock.now_unix_ms();
+        rec.policy.extra.enabled_time_ms = rec.policy.last_updated_time_ms;
+        rec.rt = run::SmRuntime::default();
         rec.last_creation_status = "IDLE".to_owned();
         rec.last_deletion_status = "IDLE".to_owned();
         Ok(rec.policy.clone())
@@ -709,8 +904,8 @@ impl SmEngine {
         if let Some(rest) = path.strip_prefix("/_plugins/_sm/policies/") {
             if let Some(name) = rest.strip_suffix("/_explain") {
                 if method == "GET" {
-                    return match self.explain_policy(name) {
-                        Ok(exp) => PluginResponse::json(200, exp.to_json().into_bytes()),
+                    return match self.explain_json(name) {
+                        Ok(body) => PluginResponse::json(200, body.into_bytes()),
                         Err(e) => sm_error_response(&e),
                     };
                 }

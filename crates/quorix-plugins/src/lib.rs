@@ -57,14 +57,15 @@ pub use alerting::{
 
 #[cfg(feature = "plugin-ism")]
 pub use ism::{
-    AllocationSettings, BatchResult, ChangePolicyRequest, CronCondition,
-    DEFAULT_ISM_SCHEMA_VERSION, FailedIndex, ISM_API_OPERATIONS, InMemoryIndexState,
+    ActionBackoff, ActionOptions, AliasOp, AllocationSettings, BatchResult, ChangePolicyRequest,
+    CronCondition, DEFAULT_ISM_SCHEMA_VERSION, FailedIndex, ISM_API_OPERATIONS, InMemoryIndexState,
     InMemoryIsmCluster, IncludeStateFilter, IndexMetrics, IsmAction, IsmClusterBackend,
-    IsmConditions, IsmEngine, IsmPluginRouter, IsmPolicy, IsmState, IsmTemplate, IsmTickReport,
-    IsmTransition, JsonValue, NotificationRecord, PutPolicyResult, RolloverCasConflict,
-    RolloverFenceOutcome, RolloverOutcome, ShrinkRequest, SnapshotRecord, cron_matches_utc,
-    format_duration_ms, format_size_bytes, glob_matches, parse_duration_ms, parse_json,
-    parse_json_body, parse_policy_json, parse_size_bytes, policy_ids, rollover_job_id,
+    IsmConditions, IsmEngine, IsmPluginRouter, IsmPolicy, IsmRunReport, IsmRunSettings, IsmState,
+    IsmTemplate, IsmTickReport, IsmTransition, JsonValue, NotificationRecord, PutPolicyResult,
+    RolloverCasConflict, RolloverFenceOutcome, RolloverOutcome, ShrinkRequest, SnapshotRecord,
+    cron_matches_utc, cron_next_after_ms, format_duration_ms, format_size_bytes, glob_matches,
+    parse_duration_ms, parse_json, parse_json_body, parse_policy_json, parse_size_bytes,
+    policy_ids, rollover_job_id,
 };
 
 #[cfg(feature = "plugin-alerting")]
@@ -104,8 +105,8 @@ pub use rollups::{
     RollupPutResult, RollupRunOutcome, RollupsTransformsPluginRouter, TRANSFORM_API_OPERATIONS,
     TransformAggregation, TransformCheckpoint, TransformEngine, TransformGroup, TransformJob,
     TransformPageOutcome, TransformPageReport, TransformPutResult, TransformRunOutcome,
-    TransformRunReport, parse_interval_ms, parse_rollup_json_body, parse_transform_json_body,
-    rewrite_rollup_query, stable_hash64,
+    TransformRunReport, cron_of_schedule, parse_interval_ms, parse_rollup_json_body,
+    parse_transform_json_body, rewrite_rollup_query, stable_hash64,
 };
 
 #[cfg(feature = "plugin-relevance")]
@@ -169,10 +170,11 @@ pub use snapshot::{
     CreateSnapshotRequest, InMemorySnapshotCluster, RepositoryCleanupResult, RepositoryError,
     RepositoryRegistry, RepositoryType, RepositoryVerifyResult, RestoreRequest, RestoreResult,
     RestoredIndexData, SM_API_OPERATIONS, SNAPSHOT_API_OPERATIONS, SmDeletionPolicy, SmEngine,
-    SmError, SmExplainEntry, SmPolicy, SmTickReport, SnapshotBlobRef, SnapshotClusterBackend,
-    SnapshotEngine, SnapshotError, SnapshotIndexInput, SnapshotIndexRecord, SnapshotManifest,
-    SnapshotRepository, SnapshotSegmentInput, SnapshotState, SnapshotStats, VerifiedNode,
-    sm_job_id, xxh3_128_digest, xxh3_128_hex,
+    SmError, SmExplainEntry, SmExtra, SmHost, SmPolicy, SmRunReport, SmSchedule, SmSnapshotInfo,
+    SmTickReport, SnapshotBlobRef, SnapshotClusterBackend, SnapshotEngine, SnapshotError,
+    SnapshotIndexInput, SnapshotIndexRecord, SnapshotManifest, SnapshotRepository,
+    SnapshotSegmentInput, SnapshotState, SnapshotStats, VerifiedNode, format_java_date, sm_job_id,
+    xxh3_128_digest, xxh3_128_hex,
 };
 #[cfg(feature = "plugin-wasm")]
 pub use wasm::{

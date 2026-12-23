@@ -10,8 +10,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use quorix_common::{NodeId, QuorixClock, QuorixError, QuorixResult, SystemClock};
 
 use super::json::{JsonValue, parse_json};
-use super::policy::{IsmAction, IsmPolicy};
+use super::policy::{AliasOp, IsmAction, IsmPolicy};
+
+mod runner;
 use crate::scheduler::{FenceRejected, InMemoryJobLockStore, JobLockStore, SlotFenceGuard};
+pub use runner::{IsmRunReport, IsmRunSettings};
 
 /// Snapshot record captured by the in-memory backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,6 +86,16 @@ pub struct IndexMetrics {
     pub snapshots: Vec<SnapshotRecord>,
     /// Notifications emitted for this index.
     pub notifications: Vec<NotificationRecord>,
+    /// Stable identifier of the index; empty when the backend has none.
+    pub index_uuid: String,
+    /// Alias the `rollover` action rolls over (`plugins.index_state_management.rollover_alias`).
+    pub rollover_alias: Option<String>,
+    /// Data stream the index is a backing index of.
+    pub data_stream: Option<String>,
+    /// Creation time of the index in Unix epoch milliseconds.
+    pub created_at_ms: u64,
+    /// Milliseconds since the index was rolled over, when known.
+    pub rollover_age_ms: Option<u64>,
 }
 
 impl IndexMetrics {
@@ -173,6 +186,11 @@ impl InMemoryIndexState {
             alias_count,
             snapshots: self.snapshots.clone(),
             notifications: self.notifications.clone(),
+            index_uuid: String::new(),
+            rollover_alias: None,
+            data_stream: None,
+            created_at_ms: 0,
+            rollover_age_ms: None,
         }
     }
 }
@@ -368,6 +386,30 @@ pub trait IsmClusterBackend: Send + Sync {
         _allocation: &AllocationSettings,
     ) -> Result<(), String> {
         Ok(())
+    }
+
+    /// Sets `index.priority` of `index`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error string when the update fails.
+    fn set_index_priority(&self, _index: &str, _priority: u32) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Applies the `add` and `remove` operations of an `alias` action to `index`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error string when an alias update fails.
+    fn apply_alias_ops(&self, _index: &str, _ops: &[AliasOp]) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Offset of the time zone `zone` from UTC in milliseconds at `epoch_ms`; `None` when the
+    /// zone is unknown (UTC is then used).
+    fn zone_offset_ms(&self, _zone: &str, _epoch_ms: u64) -> Option<i64> {
+        None
     }
 
     /// Copies non-write aliases from the old index to the rolled-over index.
@@ -1118,6 +1160,7 @@ struct ManagedIndex {
     step_start_time_ms: Option<u64>,
     rolled_over_to: Option<String>,
     rollover_expected_generation: Option<u64>,
+    rt: runner::RunMeta,
 }
 
 impl ManagedIndex {
@@ -1150,6 +1193,7 @@ impl ManagedIndex {
             "rollover_expected_generation",
             opt_u64(self.rollover_expected_generation),
         );
+        o.insert("rt", self.rt.to_json());
         o
     }
 
@@ -1177,6 +1221,10 @@ impl ManagedIndex {
             step_start_time_ms: v.get_u64("step_start_time_ms"),
             rolled_over_to: opt_str("rolled_over_to"),
             rollover_expected_generation: v.get_u64("rollover_expected_generation"),
+            rt: v
+                .get("rt")
+                .map(runner::RunMeta::from_json)
+                .unwrap_or_default(),
         })
     }
 
@@ -1204,6 +1252,7 @@ impl ManagedIndex {
             step_start_time_ms: None,
             rolled_over_to: None,
             rollover_expected_generation: None,
+            rt: runner::RunMeta::at_attach(now_ms),
         }
     }
 }
@@ -1213,6 +1262,9 @@ struct EngineState {
     policies: BTreeMap<String, IsmPolicy>,
     managed: BTreeMap<String, ManagedIndex>,
     analyzer_refresh_counts: BTreeMap<String, u64>,
+    /// Last job the runner served; the next round starts after it.
+    cursor: String,
+    last_scan_ms: u64,
 }
 
 enum ActionResult {
@@ -1231,6 +1283,7 @@ pub struct IsmEngine {
     clock: Arc<dyn QuorixClock>,
     bucket_epoch: AtomicU64,
     state: Mutex<EngineState>,
+    native: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for IsmEngine {
@@ -1260,6 +1313,7 @@ impl IsmEngine {
             clock,
             bucket_epoch: AtomicU64::new(0),
             state: Mutex::new(EngineState::default()),
+            native: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -1717,6 +1771,8 @@ impl IsmEngine {
                 updated.rollover_expected_generation = None;
                 updated.last_transition_time_ms = Some(now);
                 updated.state_entered_at_ms = now;
+                let restart_state = updated.current_state.clone();
+                updated.rt.restart(now, &restart_state);
                 state.managed.insert(index.clone(), updated);
                 result.updated_indices += 1;
             }
@@ -1730,6 +1786,7 @@ impl IsmEngine {
     /// Retries failed managed indices on their next scheduled tick.
     #[must_use]
     pub fn retry_indices(&self, indices: &[String]) -> BatchResult {
+        let native = self.is_native();
         let mut state = self.lock_state();
         let mut result = BatchResult::default();
         for index in indices {
@@ -1737,6 +1794,14 @@ impl IsmEngine {
                 result.push_failure(index.clone(), "index is not managed by a policy");
                 continue;
             };
+            if native {
+                if managed.rt.retry() {
+                    result.updated_indices += 1;
+                } else {
+                    result.push_failure(index.clone(), "index is not in a failed state");
+                }
+                continue;
+            }
             if !managed.failed {
                 result.push_failure(index.clone(), "index is not in a failed state");
                 continue;
@@ -2180,9 +2245,25 @@ impl IsmEngine {
                 Ok(()) => ActionResult::Completed { retarget: None },
                 Err(reason) => ActionResult::Failed(reason),
             },
+            IsmAction::IndexPriority { priority } => {
+                match self
+                    .backend
+                    .set_index_priority(&managed.target_index, *priority)
+                {
+                    Ok(()) => ActionResult::Completed { retarget: None },
+                    Err(reason) => ActionResult::Failed(reason),
+                }
+            }
+            IsmAction::Alias { actions } => {
+                match self.backend.apply_alias_ops(&managed.target_index, actions) {
+                    Ok(()) => ActionResult::Completed { retarget: None },
+                    Err(reason) => ActionResult::Failed(reason),
+                }
+            }
             IsmAction::Notification {
                 destination,
                 message_template,
+                ..
             } => {
                 let message = message_template
                     .replace("{{index}}", &managed.target_index)
@@ -2222,6 +2303,9 @@ impl IsmEngine {
     /// Returns OpenSearch-compatible explain JSON for a single index or all managed indices.
     #[must_use]
     pub fn explain_json(&self, index: Option<&str>) -> JsonValue {
+        if self.is_native() {
+            return self.native_explain(index);
+        }
         let state = self.lock_state();
         if let Some(index_name) = index {
             let mut root = JsonValue::object();

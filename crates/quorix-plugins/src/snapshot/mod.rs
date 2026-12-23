@@ -19,8 +19,8 @@ pub use repo::{
     RepositoryVerifyResult, SnapshotRepository, VerifiedNode,
 };
 pub use sm::{
-    SM_API_OPERATIONS, SmDeletionPolicy, SmEngine, SmError, SmExplainEntry, SmPolicy, SmTickReport,
-    sm_job_id,
+    SM_API_OPERATIONS, SmDeletionPolicy, SmEngine, SmError, SmExplainEntry, SmExtra, SmHost,
+    SmPolicy, SmRunReport, SmSchedule, SmSnapshotInfo, SmTickReport, format_java_date, sm_job_id,
 };
 
 /// Exact 16 OpenSearch `snapshot` REST operations matching `routes_table.rs`.

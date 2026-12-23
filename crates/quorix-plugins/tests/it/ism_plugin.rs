@@ -114,6 +114,7 @@ fn lifecycle_policy() -> IsmPolicy {
                         ..IsmConditions::default()
                     },
                 )],
+                ..IsmState::default()
             },
             IsmState {
                 name: "warm".to_owned(),
@@ -130,11 +131,13 @@ fn lifecycle_policy() -> IsmPolicy {
                         ..IsmConditions::default()
                     },
                 )],
+                ..IsmState::default()
             },
             IsmState {
                 name: "delete".to_owned(),
                 actions: vec![IsmAction::Delete],
                 transitions: Vec::new(),
+                ..IsmState::default()
             },
         ],
         ism_template: Vec::new(),
@@ -874,6 +877,7 @@ fn official_ism_stories_policy_crud_concurrency_add_explain_change_retry_remove_
                 max_num_segments: 1,
             }],
             transitions: Vec::new(),
+            ..IsmState::default()
         }],
         ism_template: Vec::new(),
         error_notification: None,

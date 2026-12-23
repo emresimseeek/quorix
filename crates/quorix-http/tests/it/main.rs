@@ -24,6 +24,7 @@ mod indices_ops_extended;
 mod ingest_pipelines;
 mod ingest_throughput_and_forcemerge;
 mod ism_live_http;
+mod job_runner_http;
 mod join_field_http;
 mod knn_plugin;
 mod mapping_types_http;

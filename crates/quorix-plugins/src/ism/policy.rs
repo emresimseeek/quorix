@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use super::json::JsonValue;
 
 /// OpenSearch 3.10.1 ISM policy schema version default.
-pub const DEFAULT_ISM_SCHEMA_VERSION: u32 = 21;
+pub const DEFAULT_ISM_SCHEMA_VERSION: u32 = 31;
 
 /// Index State Management policy document.
 #[derive(Debug, Clone, PartialEq)]
@@ -96,12 +96,6 @@ impl IsmPolicy {
                 if self.state(&transition.state_name).is_none() {
                     return Err(format!(
                         "state [{}] transitions to undefined state [{}]",
-                        state.name, transition.state_name
-                    ));
-                }
-                if !transition.conditions.has_any() {
-                    return Err(format!(
-                        "state [{}] transition to [{}] must define at least one condition",
                         state.name, transition.state_name
                     ));
                 }
@@ -227,13 +221,118 @@ impl IsmPolicy {
     }
 }
 
+/// Backoff strategy between retries of a failed action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionBackoff {
+    /// `2^(consumed - 1) * delay`.
+    Exponential,
+    /// Always `delay`.
+    Constant,
+    /// `consumed * delay`.
+    Linear,
+}
+
+impl ActionBackoff {
+    /// Lowercase wire name.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Exponential => "exponential",
+            Self::Constant => "constant",
+            Self::Linear => "linear",
+        }
+    }
+
+    /// Milliseconds to wait after `consumed` failed attempts.
+    #[must_use]
+    pub fn wait_ms(self, consumed: u32, delay_ms: u64) -> u64 {
+        match self {
+            Self::Exponential => {
+                let exp = consumed.saturating_sub(1).min(30);
+                delay_ms.saturating_mul(1u64 << exp)
+            }
+            Self::Constant => delay_ms,
+            Self::Linear => delay_ms.saturating_mul(u64::from(consumed)),
+        }
+    }
+}
+
+/// `retry` and `timeout` settings of one action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionOptions {
+    /// Number of retries after the first failure.
+    pub retry_count: u32,
+    /// Backoff between retries.
+    pub backoff: ActionBackoff,
+    /// Base delay between retries in milliseconds.
+    pub delay_ms: u64,
+    /// Time after which the action is failed, counted from its start.
+    pub timeout_ms: Option<u64>,
+}
+
+impl Default for ActionOptions {
+    fn default() -> Self {
+        Self {
+            retry_count: 3,
+            backoff: ActionBackoff::Exponential,
+            delay_ms: 60_000,
+            timeout_ms: None,
+        }
+    }
+}
+
+impl ActionOptions {
+    fn from_action_json(value: &JsonValue) -> Result<Self, String> {
+        let mut options = Self::default();
+        if let Some(timeout) = optional_duration(value, "timeout")? {
+            options.timeout_ms = Some(timeout);
+        }
+        if let Some(retry) = value.get("retry")
+            && !matches!(retry, JsonValue::Null)
+        {
+            options.retry_count = retry
+                .get_u64("count")
+                .ok_or_else(|| "retry.count is required".to_owned())?
+                .min(u64::from(u32::MAX)) as u32;
+            if let Some(backoff) = retry.get_str("backoff") {
+                options.backoff = match backoff.to_ascii_lowercase().as_str() {
+                    "exponential" => ActionBackoff::Exponential,
+                    "constant" => ActionBackoff::Constant,
+                    "linear" => ActionBackoff::Linear,
+                    other => return Err(format!("unknown retry backoff [{other}]")),
+                };
+            }
+            if let Some(delay) = optional_duration(retry, "delay")? {
+                options.delay_ms = delay;
+            }
+        }
+        Ok(options)
+    }
+
+    fn render_into(&self, obj: &mut JsonValue) {
+        if let Some(timeout) = self.timeout_ms {
+            obj.insert("timeout", JsonValue::string(format_duration_ms(timeout)));
+        }
+        let mut retry = JsonValue::object();
+        retry.insert("count", JsonValue::u64(u64::from(self.retry_count)));
+        retry.insert("backoff", JsonValue::string(self.backoff.name()));
+        retry.insert(
+            "delay",
+            JsonValue::string(format_duration_ms(self.delay_ms)),
+        );
+        obj.insert("retry", retry);
+    }
+}
+
 /// One ISM policy state.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct IsmState {
     /// State name (e.g., `"hot"`, `"warm"`).
     pub name: String,
     /// Ordered actions executed after entering this state.
     pub actions: Vec<IsmAction>,
+    /// `retry` and `timeout` of the actions; a missing entry means the defaults.
+    pub action_options: Vec<ActionOptions>,
     /// Ordered transition rules evaluated once actions complete.
     pub transitions: Vec<IsmTransition>,
 }
@@ -245,8 +344,15 @@ impl IsmState {
         Self {
             name: name.into(),
             actions: Vec::new(),
+            action_options: Vec::new(),
             transitions: Vec::new(),
         }
+    }
+
+    /// Returns the `retry` and `timeout` settings of the action at `index`.
+    #[must_use]
+    pub fn options_of(&self, index: usize) -> ActionOptions {
+        self.action_options.get(index).cloned().unwrap_or_default()
     }
 
     /// Serializes this state to JSON.
@@ -254,10 +360,17 @@ impl IsmState {
     pub fn to_json(&self) -> JsonValue {
         let mut obj = JsonValue::object();
         obj.insert("name", JsonValue::string(&self.name));
-        obj.insert(
-            "actions",
-            JsonValue::Array(self.actions.iter().map(IsmAction::to_json).collect()),
-        );
+        let rendered: Vec<JsonValue> = self
+            .actions
+            .iter()
+            .enumerate()
+            .map(|(index, action)| {
+                let mut entry = action.to_json();
+                self.options_of(index).render_into(&mut entry);
+                entry
+            })
+            .collect();
+        obj.insert("actions", JsonValue::Array(rendered));
         obj.insert(
             "transitions",
             JsonValue::Array(
@@ -275,10 +388,12 @@ impl IsmState {
             .get_str("name")
             .ok_or_else(|| "state.name is required".to_owned())?
             .to_owned();
+        let mut action_options = Vec::new();
         let actions = match value.get("actions") {
             Some(JsonValue::Array(items)) => {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
+                    action_options.push(ActionOptions::from_action_json(item)?);
                     out.push(IsmAction::from_json(item)?);
                 }
                 out
@@ -300,6 +415,7 @@ impl IsmState {
         Ok(Self {
             name,
             actions,
+            action_options,
             transitions,
         })
     }
@@ -378,7 +494,7 @@ impl IsmTemplate {
 /// Optional ISM error notification configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ErrorNotification {
-    /// Notification destination identifier.
+    /// Legacy destination identifier; empty when a channel is used.
     pub destination: String,
     /// Optional message template.
     pub message_template: Option<String>,
@@ -391,25 +507,45 @@ impl ErrorNotification {
     #[must_use]
     pub fn to_json(&self) -> JsonValue {
         let mut obj = JsonValue::object();
-        obj.insert("destination", JsonValue::string(&self.destination));
+        if !self.destination.is_empty() {
+            obj.insert("destination", JsonValue::string(&self.destination));
+        }
         if let Some(template) = &self.message_template {
-            obj.insert("message_template", JsonValue::string(template));
+            let mut body = JsonValue::object();
+            body.insert("source", JsonValue::string(template));
+            body.insert("lang", JsonValue::string("mustache"));
+            obj.insert("message_template", body);
         }
         if let Some(channel) = &self.channel {
-            obj.insert("channel", JsonValue::string(channel));
+            let mut id = JsonValue::object();
+            id.insert("id", JsonValue::string(channel));
+            obj.insert("channel", id);
         }
         obj
     }
 
     fn from_json(value: &JsonValue) -> Result<Self, String> {
-        let destination = value
-            .get_str("destination")
-            .ok_or_else(|| "error_notification.destination is required".to_owned())?
-            .to_owned();
+        let channel = value
+            .get("channel")
+            .and_then(|c| c.get_str("id").or_else(|| c.as_str()))
+            .map(str::to_owned);
+        let destination = match value.get("destination") {
+            Some(JsonValue::String(text)) => text.clone(),
+            Some(other @ JsonValue::Object(_)) => other.to_json_string(),
+            _ => String::new(),
+        };
+        if channel.is_none() && destination.is_empty() {
+            return Err("error_notification needs [channel] or [destination]".to_owned());
+        }
+        let message_template = match value.get("message_template") {
+            Some(JsonValue::String(text)) => Some(text.clone()),
+            Some(template) => template.get_str("source").map(str::to_owned),
+            None => None,
+        };
         Ok(Self {
             destination,
-            message_template: value.get_str("message_template").map(str::to_owned),
-            channel: value.get_str("channel").map(str::to_owned),
+            message_template,
+            channel,
         })
     }
 }
@@ -470,10 +606,22 @@ pub enum IsmAction {
     },
     /// Sends a notification for the index.
     Notification {
-        /// Notification destination.
+        /// Notification channel id, or the raw JSON of a legacy destination.
         destination: String,
+        /// Whether `destination` is a notification channel id.
+        channel: bool,
         /// Rendered message template.
         message_template: String,
+    },
+    /// Sets the priority of the index recovery (`index.priority`).
+    IndexPriority {
+        /// Priority to set.
+        priority: u32,
+    },
+    /// Adds or removes aliases of the index.
+    Alias {
+        /// Operations applied in order.
+        actions: Vec<AliasOp>,
     },
     /// Applies shard allocation filters.
     Allocation {
@@ -486,6 +634,17 @@ pub enum IsmAction {
         /// Optional allocation wait condition.
         wait_for: Option<String>,
     },
+}
+
+/// One `add` or `remove` of the `alias` action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AliasOp {
+    /// `true` for `add`, `false` for `remove`.
+    pub add: bool,
+    /// Alias names.
+    pub aliases: Vec<String>,
+    /// Whether the index becomes the write index of the alias.
+    pub is_write_index: Option<bool>,
 }
 
 impl IsmAction {
@@ -505,6 +664,8 @@ impl IsmAction {
             Self::Snapshot { .. } => "snapshot",
             Self::Notification { .. } => "notification",
             Self::Allocation { .. } => "allocation",
+            Self::IndexPriority { .. } => "index_priority",
+            Self::Alias { .. } => "alias",
         }
     }
 
@@ -595,11 +756,47 @@ impl IsmAction {
             }
             Self::Notification {
                 destination,
+                channel,
                 message_template,
             } => {
                 let mut obj = JsonValue::object();
-                obj.insert("destination", JsonValue::string(destination));
-                obj.insert("message_template", JsonValue::string(message_template));
+                if *channel {
+                    let mut id = JsonValue::object();
+                    id.insert("id", JsonValue::string(destination));
+                    obj.insert("channel", id);
+                } else if let Ok(raw) = super::json::parse_json(destination) {
+                    obj.insert("destination", raw);
+                } else {
+                    obj.insert("destination", JsonValue::string(destination));
+                }
+                let mut template = JsonValue::object();
+                template.insert("source", JsonValue::string(message_template));
+                template.insert("lang", JsonValue::string("mustache"));
+                obj.insert("message_template", template);
+                obj
+            }
+            Self::IndexPriority { priority } => {
+                let mut obj = JsonValue::object();
+                obj.insert("priority", JsonValue::u64(u64::from(*priority)));
+                obj
+            }
+            Self::Alias { actions } => {
+                let mut ops = Vec::with_capacity(actions.len());
+                for op in actions {
+                    let mut body = JsonValue::object();
+                    body.insert(
+                        "aliases",
+                        JsonValue::Array(op.aliases.iter().map(JsonValue::string).collect()),
+                    );
+                    if let Some(write) = op.is_write_index {
+                        body.insert("is_write_index", JsonValue::Bool(write));
+                    }
+                    let mut wrapper = JsonValue::object();
+                    wrapper.insert(if op.add { "add" } else { "remove" }, body);
+                    ops.push(wrapper);
+                }
+                let mut obj = JsonValue::object();
+                obj.insert("actions", JsonValue::Array(ops));
                 obj
             }
             Self::Allocation {
@@ -627,13 +824,12 @@ impl IsmAction {
         let map = value
             .as_object()
             .ok_or_else(|| "action entry must be an object".to_owned())?;
-        if map.len() != 1 {
-            return Err("action entry must contain exactly one action key".to_owned());
-        }
-        let (name, body) = map
+        let mut kinds = map
             .iter()
-            .next()
-            .ok_or_else(|| "action entry is empty".to_owned())?;
+            .filter(|(key, _)| key.as_str() != "retry" && key.as_str() != "timeout");
+        let (Some((name, body)), None) = (kinds.next(), kinds.next()) else {
+            return Err("action entry must contain exactly one action key".to_owned());
+        };
         match name.as_str() {
             "rollover" => Ok(Self::Rollover {
                 min_size_bytes: optional_size(body, "min_size")?,
@@ -677,16 +873,74 @@ impl IsmAction {
                     .ok_or_else(|| "snapshot.snapshot is required".to_owned())?
                     .to_owned(),
             }),
-            "notification" => Ok(Self::Notification {
-                destination: body
-                    .get_str("destination")
-                    .ok_or_else(|| "notification.destination is required".to_owned())?
-                    .to_owned(),
-                message_template: body
-                    .get_str("message_template")
-                    .unwrap_or_default()
-                    .to_owned(),
+            "notification" => {
+                let (destination, channel) = if let Some(id) = body
+                    .get("channel")
+                    .and_then(|c| c.get_str("id").or_else(|| c.as_str()))
+                {
+                    (id.to_owned(), true)
+                } else {
+                    match body.get("destination") {
+                        Some(JsonValue::String(text)) => (text.clone(), false),
+                        Some(other @ JsonValue::Object(_)) => (other.to_json_string(), false),
+                        _ => {
+                            return Err(
+                                "notification.channel or notification.destination is required"
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                };
+                let message_template = match body.get("message_template") {
+                    Some(JsonValue::String(text)) => text.clone(),
+                    Some(template) => template.get_str("source").unwrap_or_default().to_owned(),
+                    None => String::new(),
+                };
+                Ok(Self::Notification {
+                    destination,
+                    channel,
+                    message_template,
+                })
+            }
+            "index_priority" => Ok(Self::IndexPriority {
+                priority: body
+                    .get_u64("priority")
+                    .ok_or_else(|| "index_priority.priority is required".to_owned())?
+                    .min(u64::from(u32::MAX)) as u32,
             }),
+            "alias" => {
+                let items = body
+                    .get("actions")
+                    .and_then(JsonValue::as_array)
+                    .ok_or_else(|| "alias.actions must be an array".to_owned())?;
+                let mut actions = Vec::with_capacity(items.len());
+                for item in items {
+                    let (add, inner) = if let Some(inner) = item.get("add") {
+                        (true, inner)
+                    } else if let Some(inner) = item.get("remove") {
+                        (false, inner)
+                    } else {
+                        return Err("alias action entries must be [add] or [remove]".to_owned());
+                    };
+                    let mut aliases = Vec::new();
+                    if let Some(name) = inner.get_str("alias") {
+                        aliases.push(name.to_owned());
+                    }
+                    if let Some(list) = inner.get("aliases").and_then(JsonValue::as_array) {
+                        aliases
+                            .extend(list.iter().filter_map(JsonValue::as_str).map(str::to_owned));
+                    }
+                    if aliases.is_empty() {
+                        return Err("alias action needs [alias] or [aliases]".to_owned());
+                    }
+                    actions.push(AliasOp {
+                        add,
+                        aliases,
+                        is_write_index: inner.get_bool("is_write_index"),
+                    });
+                }
+                Ok(Self::Alias { actions })
+            }
             "allocation" => Ok(Self::Allocation {
                 require: parse_string_map(body.get("require"))?,
                 include: parse_string_map(body.get("include"))?,
@@ -722,7 +976,9 @@ impl IsmTransition {
     pub fn to_json(&self) -> JsonValue {
         let mut obj = JsonValue::object();
         obj.insert("state_name", JsonValue::string(&self.state_name));
-        obj.insert("conditions", self.conditions.to_json());
+        if self.conditions.has_any() {
+            obj.insert("conditions", self.conditions.to_json());
+        }
         obj
     }
 
@@ -731,12 +987,14 @@ impl IsmTransition {
             .get_str("state_name")
             .ok_or_else(|| "transition.state_name is required".to_owned())?
             .to_owned();
-        let conditions_json = value
-            .get("conditions")
-            .ok_or_else(|| "transition.conditions is required".to_owned())?;
+        // A transition without conditions fires at once.
+        let conditions = match value.get("conditions") {
+            Some(JsonValue::Null) | None => IsmConditions::default(),
+            Some(conditions_json) => IsmConditions::from_json(conditions_json)?,
+        };
         Ok(Self {
             state_name,
-            conditions: IsmConditions::from_json(conditions_json)?,
+            conditions,
         })
     }
 }
@@ -749,6 +1007,8 @@ pub struct IsmConditions {
     pub min_index_age_ms: Option<u64>,
     /// Minimum elapsed time in milliseconds since the managed index entered its current state.
     pub min_state_age: Option<u64>,
+    /// Minimum time in milliseconds since the index was rolled over.
+    pub min_rollover_age_ms: Option<u64>,
     /// Minimum document count.
     pub min_doc_count: Option<u64>,
     /// Minimum total index size in bytes.
@@ -767,6 +1027,7 @@ impl IsmConditions {
     pub fn has_any(&self) -> bool {
         self.min_index_age_ms.is_some()
             || self.min_state_age.is_some()
+            || self.min_rollover_age_ms.is_some()
             || self.min_doc_count.is_some()
             || self.min_size_bytes.is_some()
             || self.min_primary_shard_size_bytes.is_some()
@@ -799,6 +1060,11 @@ impl IsmConditions {
         }
         if let Some(min_state_age) = self.min_state_age
             && state_age_ms < min_state_age
+        {
+            return false;
+        }
+        if let Some(min_rollover) = self.min_rollover_age_ms
+            && metrics.rollover_age_ms.is_none_or(|age| age < min_rollover)
         {
             return false;
         }
@@ -836,6 +1102,12 @@ impl IsmConditions {
                 JsonValue::string(format_duration_ms(state_age)),
             );
         }
+        if let Some(rollover_age) = self.min_rollover_age_ms {
+            obj.insert(
+                "min_rollover_age",
+                JsonValue::string(format_duration_ms(rollover_age)),
+            );
+        }
         if let Some(count) = self.min_doc_count {
             obj.insert("min_doc_count", JsonValue::u64(count));
         }
@@ -851,11 +1123,10 @@ impl IsmConditions {
         if let Some(no_alias) = self.no_alias {
             obj.insert("no_alias", JsonValue::Bool(no_alias));
         }
-        if !self.cron.is_empty() {
-            obj.insert(
-                "cron",
-                JsonValue::Array(self.cron.iter().map(CronCondition::to_json).collect()),
-            );
+        if let Some(first) = self.cron.first() {
+            let mut inner = JsonValue::object();
+            inner.insert("cron", first.to_json());
+            obj.insert("cron", inner);
         }
         obj
     }
@@ -863,6 +1134,7 @@ impl IsmConditions {
     fn from_json(value: &JsonValue) -> Result<Self, String> {
         let min_index_age_ms = optional_duration_alias(value, "min_index_age", "min_index_age_ms")?;
         let min_state_age = optional_duration_alias(value, "min_state_age", "min_state_age_ms")?;
+        let min_rollover_age_ms = optional_duration(value, "min_rollover_age")?;
         let min_doc_count = optional_u64(value, "min_doc_count")?;
         let min_size_bytes = optional_size(value, "min_size")?;
         let min_primary_shard_size_bytes = optional_size_alias(
@@ -884,6 +1156,7 @@ impl IsmConditions {
         Ok(Self {
             min_index_age_ms,
             min_state_age,
+            min_rollover_age_ms,
             min_doc_count,
             min_size_bytes,
             min_primary_shard_size_bytes,
@@ -944,6 +1217,11 @@ impl CronCondition {
                 Ok(condition)
             }
             JsonValue::Object(_) => {
+                if let Some(inner) = value.get("cron")
+                    && value.get("expression").is_none()
+                {
+                    return Self::from_json(inner);
+                }
                 let expression = value
                     .get_str("expression")
                     .ok_or_else(|| "cron.expression is required".to_owned())?
@@ -1004,7 +1282,90 @@ pub fn cron_matches_utc(expression: &str, epoch_ms: u64) -> Result<bool, String>
         && dow[weekday as usize])
 }
 
+/// Replaces month and weekday names (`JAN`, `SAT`, ...) by their numbers.
+fn cron_names_to_numbers(expr: &str) -> String {
+    const NAMES: [(&str, &str); 19] = [
+        ("JAN", "1"),
+        ("FEB", "2"),
+        ("MAR", "3"),
+        ("APR", "4"),
+        ("MAY", "5"),
+        ("JUN", "6"),
+        ("JUL", "7"),
+        ("AUG", "8"),
+        ("SEP", "9"),
+        ("OCT", "10"),
+        ("NOV", "11"),
+        ("DEC", "12"),
+        ("SUN", "0"),
+        ("MON", "1"),
+        ("TUE", "2"),
+        ("WED", "3"),
+        ("THU", "4"),
+        ("FRI", "5"),
+        ("SAT", "6"),
+    ];
+    let mut out = expr.to_ascii_uppercase();
+    for (name, number) in NAMES {
+        out = out.replace(name, number);
+    }
+    out
+}
+
+/// First minute boundary strictly after `after_ms` at which `expression` fires, looking at most
+/// two years ahead. `offset_ms` gives the offset of the schedule's time zone from UTC at an
+/// instant.
+///
+/// # Errors
+///
+/// Returns an error when the expression is malformed.
+pub fn cron_next_after_ms(
+    expression: &str,
+    after_ms: u64,
+    offset_ms: &dyn Fn(u64) -> i64,
+) -> Result<Option<u64>, String> {
+    let fields: Vec<&str> = expression.split_whitespace().collect();
+    let (min_expr, hour_expr, dom_expr, month_expr, dow_expr) = match fields.as_slice() {
+        [min, hour, dom, month, dow] | [_, min, hour, dom, month, dow] => {
+            (*min, *hour, *dom, *month, *dow)
+        }
+        _ => {
+            return Err(format!(
+                "cron expression [{expression}] must have 5 or 6 fields"
+            ));
+        }
+    };
+    let min = parse_cron_field(min_expr, 0, 59)?;
+    let hour = parse_cron_field(hour_expr, 0, 23)?;
+    let dom = parse_cron_field(dom_expr, 1, 31)?;
+    let month = parse_cron_field(month_expr, 1, 12)?;
+    let dow = parse_cron_field_dow(dow_expr)?;
+    let mut t = (after_ms / 60_000 + 1) * 60_000;
+    let limit = after_ms.saturating_add(2 * 366 * 86_400_000);
+    while t <= limit {
+        let local = (i128::from(t) + i128::from(offset_ms(t))).max(0) as u64;
+        let local_mins = local / 60_000;
+        let minute = (local_mins % 60) as usize;
+        let hour_of_day = ((local_mins / 60) % 24) as usize;
+        let days = local_mins / 60 / 24;
+        let (_, month_of_year, day_of_month) = civil_from_days(days as i64);
+        let weekday = ((days % 7) + 4) % 7;
+        if !month[month_of_year as usize] || !dom[day_of_month as usize] || !dow[weekday as usize] {
+            t += ((days + 1) * 1440 - local_mins) * 60_000;
+        } else if !hour[hour_of_day] {
+            t += (60 - minute as u64) * 60_000;
+        } else if !min[minute] {
+            t += 60_000;
+        } else {
+            return Ok(Some(t));
+        }
+    }
+    Ok(None)
+}
+
 fn parse_cron_field(expr: &str, min: usize, max: usize) -> Result<Vec<bool>, String> {
+    let named = cron_names_to_numbers(expr);
+    let expr = named.as_str();
     let normalized = if expr == "?" { "*" } else { expr };
     let mut allowed = vec![false; max + 1];
     for part in normalized.split(',') {

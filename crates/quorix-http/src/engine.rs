@@ -3292,17 +3292,26 @@ impl SingleNodeEngine {
             let lock_store = crate::ism_live_backend::live_ism_lock_store(Arc::clone(&clock));
             let node_id =
                 quorix_common::NodeId::new("local-node").expect("static local node id is valid");
+            let sm_engine = Arc::new(quorix_plugins::SmEngine::new(
+                Arc::clone(&clock),
+                Arc::clone(&lock_store) as Arc<dyn quorix_plugins::scheduler::JobLockStore>,
+                node_id.clone(),
+            ));
             let ism_engine = Arc::new(quorix_plugins::IsmEngine::new(
                 Arc::clone(&ism_backend) as Arc<dyn quorix_plugins::IsmClusterBackend>,
                 lock_store,
                 node_id,
                 Arc::clone(&clock),
             ));
-            let ism_router: Arc<dyn quorix_plugins::PluginRouter> = Arc::new(
-                quorix_plugins::IsmPluginRouter::new(Arc::clone(&ism_engine)),
-            );
+            let ism_router: Arc<dyn quorix_plugins::PluginRouter> =
+                Arc::new(quorix_plugins::IsmPluginRouter::with_sm_engine(
+                    Arc::clone(&ism_engine),
+                    Arc::clone(&sm_engine),
+                ));
             let plugin_registry = Arc::new(crate::ism_live_backend::compiled_registry_with_ism(
                 ism_router,
+                &ism_backend,
+                sm_engine,
             ));
             (ism_clock, clock, ism_backend, ism_engine, plugin_registry)
         };
@@ -3918,6 +3927,10 @@ impl SingleNodeEngine {
         );
         crate::knn_handler::extract_knn_index_settings(&merged_body, &mut settings.extra)?;
         extract_translog_settings(&merged_body, &mut settings.extra)?;
+        crate::plugin_index_settings::extract_plugin_index_settings(
+            &merged_body,
+            &mut settings.extra,
+        );
         let registry = self.build_index_analyzer_registry(&settings.extra)?;
         self.validate_mapping_analyzers(name, &mapping, &registry)?;
         let metadata = self.create_index_with(name, mapping, settings)?;

@@ -6,6 +6,7 @@ mod durable_plugin_state;
 mod flow_framework_plugin;
 mod geo_obs_secana_plugin;
 mod ism_plugin;
+mod job_runners;
 mod ltr_plugin;
 mod notifications_plugin;
 mod plugin_router;

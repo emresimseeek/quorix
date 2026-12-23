@@ -76,6 +76,7 @@ pub struct SingleNodeIsmBackend {
     clock: Arc<dyn QuorixClock>,
     generations: Mutex<BTreeMap<String, u64>>,
     rollover_lock: Mutex<()>,
+    jobs: OnceLock<crate::ism_jobs::LiveJobs>,
 }
 
 impl std::fmt::Debug for SingleNodeIsmBackend {
@@ -95,7 +96,18 @@ impl SingleNodeIsmBackend {
             clock,
             generations: Mutex::new(BTreeMap::new()),
             rollover_lock: Mutex::new(()),
+            jobs: OnceLock::new(),
         }
+    }
+
+    /// Hands the backend the engines of the background jobs it needs.
+    pub(crate) fn set_jobs(&self, jobs: crate::ism_jobs::LiveJobs) {
+        let _ = self.jobs.set(jobs);
+    }
+
+    /// The engines of the background jobs, once the node has wired them.
+    pub(crate) fn jobs(&self) -> Option<&crate::ism_jobs::LiveJobs> {
+        self.jobs.get()
     }
 
     /// Binds this backend to the live engine without creating a strong reference cycle.
@@ -133,6 +145,13 @@ impl SingleNodeIsmBackend {
     pub fn set_replica_count(&self, index: &str, number_of_replicas: u32) -> Result<(), String> {
         <Self as IsmClusterBackend>::set_replicas(self, index, number_of_replicas)
     }
+}
+
+fn setting_of(meta: &quorix_common::IndexMetadata, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|key| meta.settings.extra.get(*key))
+        .filter(|value| !value.is_empty())
+        .cloned()
 }
 
 fn resolve_physical_index(engine: &SingleNodeEngine, name: &str) -> Option<String> {
@@ -208,6 +227,23 @@ impl IsmClusterBackend for SingleNodeIsmBackend {
         let index_age_ms = self.clock.now_unix_ms().saturating_sub(shard.created_at_ms);
         let size_bytes = stats.store_size_bytes;
         let primary_shards = u64::from(meta.settings.number_of_shards.max(1));
+        let rollover_alias = setting_of(
+            &meta,
+            &[
+                "index.plugins.index_state_management.rollover_alias",
+                "index.opendistro.index_state_management.rollover_alias",
+                "plugins.index_state_management.rollover_alias",
+            ],
+        );
+        // An index addressed by its own name is the write index of its rollover alias when the
+        // alias points at it.
+        let alias_write_index = alias_write_index.or_else(|| {
+            rollover_alias
+                .as_deref()
+                .and_then(|alias| state.write_index_for_alias(alias))
+                .filter(|write_index| *write_index == target)
+                .map(str::to_owned)
+        });
         let read_only = has_index_block(&meta, "write")
             || has_index_block(&meta, "read_only")
             || has_index_block(&meta, "read_only_allow_delete");
@@ -226,6 +262,13 @@ impl IsmClusterBackend for SingleNodeIsmBackend {
             alias_count,
             snapshots: Vec::new(),
             notifications: Vec::new(),
+            index_uuid: meta.uuid.to_string(),
+            rollover_alias,
+            data_stream: state
+                .data_stream_owning_backing_index(&target)
+                .map(|stream| stream.name.clone()),
+            created_at_ms: shard.created_at_ms,
+            rollover_age_ms: None,
         })
     }
 
@@ -378,8 +421,159 @@ impl IsmClusterBackend for SingleNodeIsmBackend {
             .map_err(|err| err.to_string())
     }
 
-    fn shrink(&self, index: &str, _request: &ShrinkRequest) -> Result<String, String> {
-        Ok(index.to_owned())
+    fn shrink(&self, index: &str, request: &ShrinkRequest) -> Result<String, String> {
+        let engine = self
+            .engine()
+            .ok_or_else(|| "ISM backend not bound".to_owned())?;
+        let target = resolve_physical_index(&engine, index)
+            .ok_or_else(|| format!("index [{index}] not found"))?;
+        let meta = engine
+            .metadata_store()
+            .current_state()
+            .index_by_name(&target)
+            .cloned()
+            .ok_or_else(|| format!("index [{index}] not found"))?;
+        let template = request
+            .target_index_name_template
+            .as_deref()
+            .unwrap_or("{{ctx.index}}_shrunken");
+        let new_name = template.replace("{{ctx.index}}", &target);
+        let source_shards = meta.settings.number_of_shards.max(1);
+        let wanted = if let Some(n) = request.num_new_shards {
+            n
+        } else if let Some(pct) = request.percentage_of_source_shards {
+            ((f64::from(source_shards) * pct).ceil() as u32).max(1)
+        } else if let Some(max_bytes) = request.max_shard_size_bytes.filter(|b| *b > 0) {
+            let size = engine
+                .index_stats(&target)
+                .map_or(0, |stats| stats.store_size_bytes);
+            u32::try_from(size.div_ceil(max_bytes))
+                .unwrap_or(source_shards)
+                .max(1)
+        } else {
+            1
+        };
+        // The new shard count has to divide the source shard count.
+        let shards = (1..=wanted.min(source_shards))
+            .rev()
+            .find(|candidate| source_shards % candidate == 0)
+            .unwrap_or(1);
+        if engine.exists_index(&new_name) {
+            return Ok(new_name);
+        }
+        engine
+            .update_settings(
+                &target,
+                IndexSettingsUpdate::default().set_extra("index.blocks.write", "true"),
+            )
+            .map_err(|err| err.to_string())?;
+        let body = format!(
+            "{{\"settings\":{{\"index.number_of_shards\":{shards},\"index.number_of_replicas\":{}}}}}",
+            meta.settings.number_of_replicas
+        );
+        engine
+            .shrink_index(&target, &new_name, body.as_bytes())
+            .map_err(|err| err.to_string())?;
+        Ok(new_name)
+    }
+
+    fn take_snapshot(&self, index: &str, repository: &str, snapshot: &str) -> Result<(), String> {
+        let engine = self
+            .engine()
+            .ok_or_else(|| "ISM backend not bound".to_owned())?;
+        crate::ism_jobs::create_snapshot(&engine, repository, snapshot, index, false)
+    }
+
+    fn send_notification(
+        &self,
+        _index: &str,
+        destination: &str,
+        message: &str,
+    ) -> Result<(), String> {
+        match self.jobs() {
+            Some(jobs) => jobs.notify(destination, message),
+            None => Ok(()),
+        }
+    }
+
+    fn apply_allocation(
+        &self,
+        index: &str,
+        allocation: &quorix_plugins::AllocationSettings,
+    ) -> Result<(), String> {
+        let engine = self
+            .engine()
+            .ok_or_else(|| "ISM backend not bound".to_owned())?;
+        let target = resolve_physical_index(&engine, index)
+            .ok_or_else(|| format!("index [{index}] not found"))?;
+        let mut update = IndexSettingsUpdate::default();
+        for (kind, values) in [
+            ("require", &allocation.require),
+            ("include", &allocation.include),
+            ("exclude", &allocation.exclude),
+        ] {
+            for (key, value) in values {
+                update = update.set_extra(format!("index.routing.allocation.{kind}.{key}"), value);
+            }
+        }
+        engine
+            .update_settings(&target, update)
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+
+    fn set_index_priority(&self, index: &str, priority: u32) -> Result<(), String> {
+        let engine = self
+            .engine()
+            .ok_or_else(|| "ISM backend not bound".to_owned())?;
+        let target = resolve_physical_index(&engine, index)
+            .ok_or_else(|| format!("index [{index}] not found"))?;
+        engine
+            .update_settings(
+                &target,
+                IndexSettingsUpdate::default().set_extra("index.priority", priority.to_string()),
+            )
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+
+    fn apply_alias_ops(&self, index: &str, ops: &[quorix_plugins::AliasOp]) -> Result<(), String> {
+        let engine = self
+            .engine()
+            .ok_or_else(|| "ISM backend not bound".to_owned())?;
+        let target = resolve_physical_index(&engine, index)
+            .ok_or_else(|| format!("index [{index}] not found"))?;
+        let mut actions = Vec::new();
+        for op in ops {
+            for alias in &op.aliases {
+                if op.add {
+                    let definition = quorix_common::AliasDefinition {
+                        is_write_index: op.is_write_index,
+                        ..Default::default()
+                    };
+                    actions.push(AliasAction::Add {
+                        index: target.clone(),
+                        alias: alias.clone(),
+                        definition,
+                    });
+                } else {
+                    actions.push(AliasAction::Remove {
+                        index: target.clone(),
+                        alias: alias.clone(),
+                    });
+                }
+            }
+        }
+        if actions.is_empty() {
+            return Ok(());
+        }
+        engine
+            .update_aliases(actions)
+            .map_err(|err| err.to_string())
+    }
+
+    fn zone_offset_ms(&self, zone: &str, epoch_ms: u64) -> Option<i64> {
+        crate::ism_jobs::zone_offset_ms(zone, epoch_ms)
     }
 
     fn open_index(&self, index: &str) -> Result<(), String> {
@@ -453,15 +647,28 @@ impl IsmClusterBackend for SingleNodeIsmBackend {
 }
 
 /// Builds a [`PluginRegistry`] with the live ISM router and all other compiled-in plugins.
-pub(crate) fn compiled_registry_with_ism(ism_router: Arc<dyn PluginRouter>) -> PluginRegistry {
+pub(crate) fn compiled_registry_with_ism(
+    ism_router: Arc<dyn PluginRouter>,
+    backend: &SingleNodeIsmBackend,
+    sm: Arc<quorix_plugins::SmEngine>,
+) -> PluginRegistry {
     let registry = PluginRegistry::new();
     registry.register(ism_router);
+    #[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
+    let notifications = Arc::new(quorix_plugins::NotificationsPluginRouter::default());
+    #[cfg(any(feature = "all-plugins", feature = "plugin-rollups"))]
+    let rollups = Arc::new(quorix_plugins::RollupsTransformsPluginRouter::in_memory_default());
+    backend.set_jobs(crate::ism_jobs::LiveJobs {
+        sm,
+        #[cfg(any(feature = "all-plugins", feature = "plugin-rollups"))]
+        rollups: Arc::clone(&rollups),
+        #[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
+        notifications: Arc::clone(&notifications),
+    });
 
     #[cfg(any(feature = "all-plugins", feature = "plugin-alerting"))]
     {
-        registry.register(Arc::new(
-            quorix_plugins::NotificationsPluginRouter::default(),
-        ));
+        registry.register(notifications);
         registry.register(Arc::new(quorix_plugins::AlertingPluginRouter::default()));
     }
 
@@ -469,9 +676,7 @@ pub(crate) fn compiled_registry_with_ism(ism_router: Arc<dyn PluginRouter>) -> P
     registry.register(Arc::new(quorix_plugins::AdPluginRouter::default()));
 
     #[cfg(any(feature = "all-plugins", feature = "plugin-rollups"))]
-    registry.register(Arc::new(
-        quorix_plugins::RollupsTransformsPluginRouter::in_memory_default(),
-    ));
+    registry.register(rollups);
 
     #[cfg(any(feature = "all-plugins", feature = "plugin-ltr"))]
     registry.register(Arc::new(quorix_plugins::LtrPluginRouter::default()));
