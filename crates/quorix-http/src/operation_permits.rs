@@ -113,7 +113,8 @@ impl OperationPermits {
             // Applies that waited behind this request may go on.
             self.changed.notify_all();
         }
-        acquired.then_some(ExclusivePermit { permits: self })
+        // Built only when it was acquired: dropping a permit takes the lock held here.
+        acquired.then(|| ExclusivePermit { permits: self })
     }
 
     /// Takes the exclusive permit if that needs no wait.
