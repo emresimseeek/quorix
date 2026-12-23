@@ -321,12 +321,10 @@ impl<'a> AggParser<'a> {
         Ok(out)
     }
 
-    /// A date `format` of a bucket aggregation, refused when OpenSearch builds no formatter for it.
+    /// A date `format` of a bucket aggregation. OpenSearch builds the formatter on the shards, so
+    /// a format that it refuses is checked there, see [`check_date_format`].
     fn read_date_format(&mut self) -> QuorixResult<String> {
-        let format = self.read_string()?;
-        quorix_index::mapping::date_format_check::validate_date_format(&format)
-            .map_err(|reason| QuorixError::IllegalArgument { reason })?;
-        Ok(format)
+        self.read_string()
     }
 
     /// `Unexpected token` error of the bucket metrics pipelines for a parameter they do not know.
@@ -2747,18 +2745,11 @@ impl<'a> AggParser<'a> {
         }
 
         let field = self.field_or_script(field, 0)?;
-        match (fixed_interval, calendar_interval) {
-            (Some(_), Some(_)) => {
-                return Err(self.error_at_prev(
-                    "[date_histogram] cannot specify both [fixed_interval] and [calendar_interval]",
-                ));
-            }
-            (None, None) => {
-                return Err(QuorixError::IllegalArgument {
-                    reason: "Invalid interval specified, must be non-null and non-empty".to_owned(),
-                });
-            }
-            _ => {}
+        // A missing interval is refused on the shards, see `check_date_formats`.
+        if fixed_interval.is_some() && calendar_interval.is_some() {
+            return Err(self.error_at_prev(
+                "[date_histogram] cannot specify both [fixed_interval] and [calendar_interval]",
+            ));
         }
 
         Ok(DateHistogramSpec {
@@ -2961,11 +2952,8 @@ impl<'a> AggParser<'a> {
         }
 
         let field = self.field_or_script(field, 0)?;
-        let ranges =
-            ranges.ok_or_else(|| self.error_at_prev("[range] aggregation requires [ranges]"))?;
-        if ranges.is_empty() {
-            return Err(self.error_at_prev("[range.ranges] must not be empty"));
-        }
+        // No ranges is refused when a shard builds the aggregation.
+        let ranges = ranges.unwrap_or_default();
         // OpenSearch sorts the ranges by (`from`, `to`) before building buckets; a missing `from`
         // sorts first and a missing `to` last. The sort is stable and uses the IEEE total order.
         let mut ranges = ranges;
@@ -3095,11 +3083,8 @@ impl<'a> AggParser<'a> {
         }
 
         let field = self.field_or_script(field, 0)?;
-        let ranges = ranges
-            .ok_or_else(|| self.error_at_prev("[date_range] aggregation requires [ranges]"))?;
-        if ranges.is_empty() {
-            return Err(self.error_at_prev("[date_range.ranges] must not be empty"));
-        }
+        // No ranges is refused when a shard builds the aggregation.
+        let ranges = ranges.unwrap_or_default();
         Ok(DateRangeSpec {
             field,
             ranges,
@@ -3221,11 +3206,8 @@ impl<'a> AggParser<'a> {
         }
 
         let field = self.field_or_script(field, 0)?;
-        let ranges =
-            ranges.ok_or_else(|| self.error_at_prev("[ip_range] aggregation requires [ranges]"))?;
-        if ranges.is_empty() {
-            return Err(self.error_at_prev("[ip_range.ranges] must not be empty"));
-        }
+        // No ranges is refused when a shard builds the aggregation.
+        let ranges = ranges.unwrap_or_default();
         Ok(IpRangeSpec {
             field,
             ranges,
@@ -5551,6 +5533,11 @@ impl<'a> AggParser<'a> {
                     ));
                 }
             }
+        }
+        if filters.is_empty() {
+            return Err(QuorixError::IllegalState {
+                reason: format!("[{}] is missing : filters parameter", self.agg_name),
+            });
         }
         if filters.len() > MAX_ADJACENCY_MATRIX_FILTERS {
             return Err(QuorixError::IllegalArgument {

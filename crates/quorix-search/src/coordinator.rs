@@ -73,7 +73,7 @@ fn compare_by_score(a: &SortCandidate, b: &SortCandidate) -> Ordering {
 }
 
 /// Error text for a page that ends behind `index.max_result_window`.
-pub(crate) fn result_window_message(limit: usize, end: usize) -> String {
+pub fn result_window_message(limit: usize, end: usize) -> String {
     format!(
         "Result window is too large, from + size must be less than or equal to: [{limit}] but was \
          [{end}]. See the scroll api for a more efficient way to request large data sets. This \

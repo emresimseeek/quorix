@@ -1563,34 +1563,7 @@ fn run_bulk_worker(
     out
 }
 
-/// Whether `err` is a failure of the shard that ran a request, which other shards can survive.
-/// Security, admission and cancellation errors fail the whole request.
-pub(crate) fn is_shard_error(err: &QuorixError) -> bool {
-    // Pipeline aggregations run when the answers of the shards are put together.
-    if let QuorixError::AggregationExecution { reason } = err
-        && reason.starts_with("buckets_path must reference")
-    {
-        return false;
-    }
-    !matches!(
-        err,
-        QuorixError::Unauthorized { .. }
-            | QuorixError::Forbidden { .. }
-            | QuorixError::CircuitBreaking { .. }
-            | QuorixError::TaskCancelled { .. }
-            | QuorixError::Timeout { .. }
-            | QuorixError::RejectedExecution { .. }
-            | QuorixError::ClusterBlock { .. }
-            | QuorixError::IndexNotFound { .. }
-            | QuorixError::UnavailableShards { .. }
-            | QuorixError::ClusterManagerNotDiscovered { .. }
-            | QuorixError::ServiceUnavailable { .. }
-            | QuorixError::ActionRequestValidation { .. }
-            | QuorixError::StaleWriteIndex { .. }
-            | QuorixError::ShardFailed { .. }
-            | QuorixError::SearchPhase { .. }
-    )
-}
+pub(crate) use crate::search_phase::is_shard_error;
 
 fn no_embedding_provider() -> QuorixError {
     QuorixError::IllegalArgument {
@@ -2235,6 +2208,7 @@ impl DiscoveredFields {
         group: &DocMappingGroup,
     ) -> QuorixResult<()> {
         let refused = |reason| mapping_rejection_error(index, &reason);
+        crate::mapping_limits::check_dynamic(&group.fields, &metadata.settings)?;
         let mapping = self.mapping.get_or_insert_with(|| metadata.mapping.clone());
         let (fields, _, _) = stage_mapping_group(
             group,
@@ -7998,6 +7972,7 @@ impl SingleNodeEngine {
             if matches!(mode, WriteMode::Replicated { replica: true, .. }) {
                 return Err(replica::mapping_missing_error(&shard.name));
             }
+            crate::mapping_limits::check_dynamic(&group.fields, &state.metadata.settings)?;
             return Ok(WriteStep::Mapping(group));
         }
 
@@ -10925,6 +10900,13 @@ impl SingleNodeEngine {
             let Some(ft) = self.field_type_for_targets(targets, &spec.field) else {
                 continue;
             };
+            if matches!(ft, FieldType::Date | FieldType::DateNanos)
+                && let Some(format) = spec.format.as_deref()
+                && format != "use_field_mapping"
+            {
+                quorix_index::mapping::date_format_check::validate_date_format(format)
+                    .map_err(|reason| QuorixError::IllegalArgument { reason })?;
+            }
             match ft {
                 FieldType::Text | FieldType::MatchOnlyText | FieldType::SearchAsYouType
                     if !self.fielddata_enabled_for_targets(targets, &spec.field) =>
@@ -11327,6 +11309,9 @@ impl SingleNodeEngine {
         for (position, shard) in scope.snapshot.shards.iter().enumerate() {
             shard.search_total.fetch_add(1, Ordering::Relaxed);
             let part = (|| {
+                let limits =
+                    crate::search_limits::Limits::of(self, std::slice::from_ref(&shard.name));
+                crate::search_limits::check_query(&request.query, &limits)?;
                 if !allow_expensive {
                     let index = std::slice::from_ref(&shard.name);
                     let string_field = |field: &str| self.field_is_string(index, field);

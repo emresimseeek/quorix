@@ -1317,8 +1317,11 @@ fn prepare(engine: &SingleNodeEngine, sec: &SecurityContext, plan: &Plan) -> Quo
     if plan.kind == Kind::Delete {
         request.source_filter = SourceFilter::None;
     }
-    crate::core_handler::apply_index_limits(engine, &scope.indices, &parsed, true, &mut request)?;
-    crate::core_handler::validate_search_fields(engine, &scope.indices, &parsed, &request)?;
+    crate::core_handler::apply_index_limits(engine, &scope.indices, &parsed, true, &mut request)
+        .and_then(|()| {
+            crate::core_handler::validate_search_fields(engine, &scope.indices, &parsed, &request)
+        })
+        .map_err(|err| crate::search_phase::as_shard_failure(engine, &scope.indices, err))?;
 
     let slices = match plan.slices {
         SlicesRequest::Count(n) => n,

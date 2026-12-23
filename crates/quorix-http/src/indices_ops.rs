@@ -1439,6 +1439,14 @@ impl SingleNodeEngine {
                 {
                     return Some(crate::validate_query::exception_text(&err));
                 }
+                // The limits of every index apply to the query as they do to a search.
+                let limits = crate::search_limits::Limits::of(self, std::slice::from_ref(idx));
+                if let Err(err) = crate::search_limits::check_query(&query, &limits) {
+                    return Some(match err {
+                        QuorixError::QueryShard { reason, .. } => reason,
+                        other => other.to_string(),
+                    });
+                }
                 if self.allow_expensive_queries() {
                     return None;
                 }

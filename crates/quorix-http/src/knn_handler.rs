@@ -131,12 +131,14 @@ pub fn validate_knn_index_setting(short_key: &str, value: &str) -> QuorixResult<
                 .parse::<u32>()
                 .map_err(|_| QuorixError::IllegalArgument {
                     reason: format!(
-                        "failed to parse value [{value}] as integer for [index.knn.algo_param.ef_search]"
+                        "Failed to parse value [{value}] for setting [index.knn.algo_param.ef_search]"
                     ),
                 })?;
-            if n == 0 {
+            if n < 2 {
                 return Err(QuorixError::IllegalArgument {
-                    reason: "index.knn.algo_param.ef_search must be >= 1".to_owned(),
+                    reason: format!(
+                        "Failed to parse value [{value}] for setting [index.knn.algo_param.ef_search] must be >= 2"
+                    ),
                 });
             }
         }

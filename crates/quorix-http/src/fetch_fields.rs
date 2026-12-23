@@ -252,36 +252,14 @@ fn no_format(format: Option<&str>, name: &str, ty: &str, short: bool) -> QuorixR
     }
 }
 
-/// The first letter of a custom date pattern that Java's pattern syntax does not know.
-fn unknown_pattern_letter(format: &str) -> Option<char> {
-    const LETTERS: &str = "GuyDMLdQqYwWEecFaBhKkHmsSAnNVvzOXxZp";
-    const WORDS: &[&str] = &["date", "year", "hour", "time"];
-    format
-        .split("||")
-        .map(str::trim)
-        .filter(|alt| !alt.contains('_') && !WORDS.contains(alt))
-        .find_map(|alt| {
-            let mut quoted = false;
-            alt.chars().find(|c| {
-                if *c == '\'' {
-                    quoted = !quoted;
-                    return false;
-                }
-                !quoted && c.is_ascii_alphabetic() && !LETTERS.contains(*c)
-            })
-        })
-}
-
 fn plan_for(name: &str, field: &FieldMapping, format: Option<&str>) -> QuorixResult<Plan> {
     if matches!(
         field.field_type,
         FieldType::Date | FieldType::DateNanos | FieldType::DateRange
     ) && let Some(fmt) = format
-        && let Some(letter) = unknown_pattern_letter(fmt)
     {
-        return Err(QuorixError::IllegalArgument {
-            reason: format!("Invalid format: [{fmt}]: Unknown pattern letter: {letter}"),
-        });
+        quorix_index::mapping::date_format_check::validate_date_format(fmt)
+            .map_err(|reason| QuorixError::IllegalArgument { reason })?;
     }
     let ty = field.field_type.as_str();
     let coerce = field.coerce.unwrap_or(true);

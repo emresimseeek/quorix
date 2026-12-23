@@ -418,7 +418,16 @@ pub fn parse_date_math_ms_with_format(
     {
         ms
     } else {
-        parse_iso_to_epoch_ms(anchor_str, tz)?
+        parse_iso_to_epoch_ms(anchor_str, tz).map_err(|_| {
+            let shown = format
+                .filter(|f| !f.trim().is_empty())
+                .unwrap_or("strict_date_optional_time||epoch_millis");
+            QuorixError::date_parse_failed(
+                anchor_str,
+                shown,
+                &quorix_index::date_text_failure(anchor_str, shown),
+            )
+        })?
     };
 
     if ops_str.is_empty() {
@@ -506,6 +515,10 @@ fn has_zone_suffix(text: &str) -> bool {
 }
 
 fn parse_iso_to_epoch_ms(s: &str, tz: &TimeZone) -> QuorixResult<i64> {
+    // Four digits are a year: `strict_date_optional_time` is tried before `epoch_millis`.
+    if s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()) {
+        return parse_iso_to_epoch_ms(&format!("{s}-01-01"), tz);
+    }
     if let Ok(ms) = s.parse::<i64>() {
         return Ok(ms);
     }

@@ -12,13 +12,14 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 
+use jiff::tz::TimeZone;
 use quorix_common::{QuorixError, QuorixResult, SecurityContext};
 use quorix_index::{ColumnKind, IpRange, SegmentReader, encode_ip_key};
 use quorix_query::{MICRO_BATCH_DOCS, MICRO_BATCH_WORDS, SelectionMask};
 
 use crate::ast::{
-    AggTree, DateRangeBucket, DateRangeResult, DateRangeSpec, IpRangeBucket, IpRangeResult,
-    IpRangeSpec, RangeBucket, RangeResult, RangeSpec, format_percentile_key,
+    AggTree, DateBound, DateRangeBucket, DateRangeResult, DateRangeSpec, IpRangeBucket,
+    IpRangeResult, IpRangeSpec, RangeBucket, RangeResult, RangeSpec, format_percentile_key,
 };
 use crate::histogram::{
     effective_date_format, effective_mask_1024, first_date_format, for_each_segment_f64,
@@ -175,6 +176,26 @@ struct CompiledDateRange {
     to_as_string: Option<String>,
 }
 
+/// Format a bound is read with when neither the aggregation nor the field names one.
+const DEFAULT_BOUND_FORMAT: &str = "strict_date_optional_time||epoch_millis";
+
+/// A `from` or `to` of a `date_range`. OpenSearch reads a number as the text of its whole part
+/// with the format, so `2021` is a year unless the format says otherwise.
+fn parse_range_bound_ms(
+    bound: &DateBound,
+    tz: &TimeZone,
+    now_ms: i64,
+    format: Option<&str>,
+) -> QuorixResult<i64> {
+    if let DateBound::EpochMillis(ms) = bound {
+        let format = format
+            .filter(|f| !f.trim().is_empty())
+            .unwrap_or(DEFAULT_BOUND_FORMAT);
+        return Ok(quorix_index::parse_date_with_format(&ms.to_string(), format).unwrap_or(*ms));
+    }
+    parse_date_bound_ms_with_format(bound, tz, now_ms, format)
+}
+
 /// Executes a `date_range` bucket aggregation across `segments`.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_date_range_agg(
@@ -201,12 +222,12 @@ pub fn execute_date_range_agg(
         let from = entry
             .from
             .as_ref()
-            .map(|b| parse_date_bound_ms_with_format(b, &tz, now_ms, fmt))
+            .map(|b| parse_range_bound_ms(b, &tz, now_ms, fmt))
             .transpose()?;
         let to = entry
             .to
             .as_ref()
-            .map(|b| parse_date_bound_ms_with_format(b, &tz, now_ms, fmt))
+            .map(|b| parse_range_bound_ms(b, &tz, now_ms, fmt))
             .transpose()?;
         let from_as_string =
             from.map(|ms| format_epoch_millis_with_format(ms, &tz, first_date_format(fmt)));
@@ -237,6 +258,25 @@ pub fn execute_date_range_agg(
     } else {
         Vec::new()
     };
+    // Without sub-aggregations OpenSearch answers from the index with bounds in milliseconds
+    // against the nanoseconds of a `date_nanos` field.
+    // The shortcut needs ranges that do not overlap and no `missing` value.
+    let disjoint = compiled
+        .windows(2)
+        .all(|w| w[0].to.is_some_and(|t| t <= w[1].from.unwrap_or(i64::MIN)));
+    let scale: i128 = if !has_sub_aggs
+        && disjoint
+        && missing_ms.is_none()
+        && segments.iter().find_map(|s| {
+            let fid = s.field_id_by_name(&spec.field, sec)?;
+            s.field_info(fid, sec)
+                .map(|info| info.field_type == "date_nanos")
+        }) == Some(true)
+    {
+        1_000_000
+    } else {
+        1
+    };
 
     for (seg_idx, segment) in segments.iter().enumerate() {
         for_each_segment_i64(
@@ -247,9 +287,10 @@ pub fn execute_date_range_agg(
             missing_ms,
             fill_mask,
             |doc_id, ts| {
+                let ts = i128::from(ts) * scale;
                 for (i, r) in compiled.iter().enumerate() {
-                    let ge_from = r.from.is_none_or(|f| ts >= f);
-                    let lt_to = r.to.is_none_or(|t| ts < t);
+                    let ge_from = r.from.is_none_or(|f| ts >= i128::from(f));
+                    let lt_to = r.to.is_none_or(|t| ts < i128::from(t));
                     if ge_from && lt_to {
                         counts[i] += 1;
                         if has_sub_aggs {

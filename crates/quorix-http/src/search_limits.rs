@@ -13,6 +13,35 @@ pub(crate) struct Limits {
     pub adjacency_filters: usize,
 }
 
+impl Limits {
+    /// The limits that hold on `indices`: the smallest of the ones they set.
+    pub(crate) fn of(engine: &crate::engine::SingleNodeEngine, indices: &[String]) -> Self {
+        use crate::index_settings as defaults;
+        Self {
+            terms_count: engine.index_limit(
+                indices,
+                "max_terms_count",
+                defaults::DEFAULT_MAX_TERMS_COUNT,
+            ),
+            regex_length: engine.index_limit(
+                indices,
+                "max_regex_length",
+                defaults::DEFAULT_MAX_REGEX_LENGTH,
+            ),
+            inner_result_window: engine.index_limit(
+                indices,
+                "max_inner_result_window",
+                defaults::DEFAULT_MAX_INNER_RESULT_WINDOW,
+            ),
+            adjacency_filters: engine.index_limit(
+                indices,
+                "max_adjacency_matrix_filters",
+                defaults::DEFAULT_MAX_ADJACENCY_MATRIX_FILTERS,
+            ),
+        }
+    }
+}
+
 fn illegal(reason: String) -> QuorixError {
     QuorixError::IllegalArgument { reason }
 }
@@ -369,6 +398,11 @@ fn check_pattern(filter: Option<&TermsFilter>, limits: &Limits) -> QuorixResult<
 /// Rejects aggregations that go over the inner result window, the regex length or the number
 /// of adjacency matrix filters.
 pub(crate) fn check_aggs(tree: &AggTree, limits: &Limits) -> QuorixResult<()> {
+    quorix_agg::check_date_formats(tree)?;
+    check_agg_limits(tree, limits)
+}
+
+fn check_agg_limits(tree: &AggTree, limits: &Limits) -> QuorixResult<()> {
     for (name, spec) in &tree.aggs {
         match &spec.kind {
             AggKind::Metric(quorix_agg::MetricAggSpec::TopHits(t)) => inner_hits_window(
@@ -423,7 +457,7 @@ pub(crate) fn check_aggs(tree: &AggTree, limits: &Limits) -> QuorixResult<()> {
             }
             _ => {}
         }
-        check_aggs(&spec.sub_aggs, limits)?;
+        check_agg_limits(&spec.sub_aggs, limits)?;
     }
     Ok(())
 }

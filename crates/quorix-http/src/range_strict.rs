@@ -80,14 +80,24 @@ fn read_agg_spec(spec: &DedupObject<'_>) -> Option<RangeCheck> {
     let ArenaValue::Str(field) = spec.get("field")? else {
         return None;
     };
-    let mut check = read_spec(field, spec);
-    // Number bounds of an aggregation are doubles, which the readers accept.
-    check.float_bounds.clear();
+    let mut check = read_spec(field, spec, false);
     if let Some(ArenaValue::Array(ranges)) = spec.get("ranges") {
         for range in ranges.iter() {
             if let ArenaValue::Object(range) = range {
-                let one = read_spec(field, range);
+                let one = read_spec(field, range, false);
                 check.bounds.extend(one.bounds);
+                // A number is read as the text of its whole part, with the format.
+                for key in ["from", "to"] {
+                    if let Some(ArenaValue::Number(n)) = range.get(key) {
+                        let raw = n.as_raw_str();
+                        let whole = if raw.contains(['.', 'e', 'E']) {
+                            raw.parse::<f64>().ok().map(|v| (v as i64).to_string())
+                        } else {
+                            Some(raw.to_owned())
+                        };
+                        check.bounds.extend(whole);
+                    }
+                }
             }
         }
     }
@@ -101,7 +111,7 @@ fn walk_object(obj: &DedupObject<'_>, found: &mut Vec<RangeCheck>) {
         {
             for entry in fields.iter() {
                 if let ArenaValue::Object(spec) = &entry.value {
-                    found.push(read_spec(entry.key, spec));
+                    found.push(read_spec(entry.key, spec, true));
                 }
             }
             continue;
@@ -143,7 +153,7 @@ fn walk_value(value: &ArenaValue<'_>, found: &mut Vec<RangeCheck>) {
     }
 }
 
-fn read_spec(field: &str, spec: &DedupObject<'_>) -> RangeCheck {
+fn read_spec(field: &str, spec: &DedupObject<'_>, numbers: bool) -> RangeCheck {
     let format = match spec.get("format") {
         Some(ArenaValue::Str(f)) => Some((*f).to_owned()),
         _ => None,
@@ -153,7 +163,7 @@ fn read_spec(field: &str, spec: &DedupObject<'_>) -> RangeCheck {
     for key in ["gt", "gte", "lt", "lte", "from", "to"] {
         match spec.get(key) {
             Some(ArenaValue::Str(s)) => bounds.push((*s).to_owned()),
-            Some(ArenaValue::Number(n)) => {
+            Some(ArenaValue::Number(n)) if numbers => {
                 let raw = n.as_raw_str();
                 if raw.contains(['.', 'e', 'E']) {
                     float_bounds.push(raw.to_owned());
@@ -208,22 +218,66 @@ pub fn check(meta: &IndexMetadata, checks: &[RangeCheck]) -> QuorixResult<()> {
         }
         for bound in check.bounds.iter().chain(&check.float_bounds) {
             let float = check.float_bounds.contains(bound);
-            // Dates of `date_nanos` start in 1970.
-            let before_epoch = mapping.field_type == FieldType::DateNanos
-                && bound
-                    .strip_prefix('-')
-                    .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
-            if float || before_epoch || !bound_fits(bound, format) {
-                return Err(QuorixError::IllegalArgument {
-                    reason: format!(
-                        "failed to parse date field [{bound}] with format [{format}]: \
-                         [failed to parse date field [{bound}] with format [{format}]]"
-                    ),
-                });
+            if float || !bound_fits(bound, format) {
+                let anchor = bound.split_once("||").map_or(bound.as_str(), |(a, _)| a);
+                return Err(QuorixError::date_parse_failed(
+                    bound,
+                    format,
+                    &quorix_index::date_text_failure(anchor, format),
+                ));
+            }
+            if mapping.field_type == FieldType::DateNanos
+                && let Some(reason) = nanos_range(bound, format)
+            {
+                return Err(QuorixError::IllegalArgument { reason });
             }
         }
     }
     Ok(())
+}
+
+/// The refusal of a `date_nanos` bound outside the instants that nanoseconds since 1970 can hold,
+/// from 1970 to 2262-04-11T23:47:16.854775807Z.
+fn nanos_range(bound: &str, format: &str) -> Option<String> {
+    if bound.contains("||") || bound.starts_with("now") {
+        return None;
+    }
+    let (low, _) = quorix_index::parse_date_format_bounds(bound, format)?;
+    if (0..=i128::from(i64::MAX)).contains(&low) {
+        return None;
+    }
+    let seconds = i64::try_from(low.div_euclid(1_000_000_000)).ok()?;
+    let nanos = u32::try_from(low.rem_euclid(1_000_000_000)).ok()?;
+    let days = seconds.div_euclid(86_400);
+    let second_of_day = seconds.rem_euclid(86_400);
+    let (year, month, day) = quorix_index::civil_from_days(days);
+    let sign = if year > 9999 { "+" } else { "" };
+    let mut text = format!(
+        "{sign}{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}",
+        second_of_day / 3600,
+        second_of_day / 60 % 60,
+        second_of_day % 60
+    );
+    if nanos != 0 {
+        let fraction = format!("{nanos:09}");
+        let digits = if nanos % 1_000_000 == 0 {
+            3
+        } else if nanos % 1_000 == 0 {
+            6
+        } else {
+            9
+        };
+        text.push('.');
+        text.push_str(&fraction[..digits]);
+    }
+    let side = if low < 0 {
+        "before the epoch in 1970"
+    } else {
+        "after 2262-04-11T23:47:16.854775807"
+    };
+    Some(format!(
+        "date[{text}Z] is {side} and cannot be stored in nanosecond resolution"
+    ))
 }
 
 fn lookup<'a>(meta: &'a IndexMetadata, path: &str) -> Option<&'a quorix_common::FieldMapping> {
@@ -309,5 +363,30 @@ mod term_tests {
         assert!(found.iter().all(|c| c.from_term));
         assert_eq!(found[0].bounds, vec!["foo".to_owned()]);
         assert_eq!(found[1].bounds, vec!["bar".to_owned()]);
+    }
+}
+
+#[cfg(test)]
+mod nanos_tests {
+    use super::nanos_range;
+
+    #[test]
+    fn bounds_outside_the_nanosecond_range_are_refused_with_their_instant() {
+        assert_eq!(
+            nanos_range("1615075200000", "epoch_second").as_deref(),
+            Some(
+                "date[+53149-09-12T00:00:00Z] is after 2262-04-11T23:47:16.854775807 and cannot \
+                 be stored in nanosecond resolution"
+            )
+        );
+        assert_eq!(
+            nanos_range("-5", "strict_date_optional_time||epoch_millis").as_deref(),
+            Some(
+                "date[1969-12-31T23:59:59.995Z] is before the epoch in 1970 and cannot be stored \
+                 in nanosecond resolution"
+            )
+        );
+        assert_eq!(nanos_range("2021-03-07", "strict_date_optional_time"), None);
+        assert_eq!(nanos_range("now-1d", "strict_date_optional_time"), None);
     }
 }

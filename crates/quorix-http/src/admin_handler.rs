@@ -534,7 +534,7 @@ pub(crate) fn index_settings_to_dotted(meta: &IndexMetadata) -> BTreeMap<String,
         } else {
             format!("index.{k}")
         };
-        if crate::index_settings::is_list(&full_key) {
+        if crate::index_settings::is_list(&full_key) && v.trim_start().starts_with('[') {
             map.insert(full_key, v.clone());
         } else {
             map.insert(full_key, quote(v));
@@ -642,6 +642,14 @@ fn default_index_settings_dotted() -> BTreeMap<String, String> {
         map.insert(key.to_owned(), format!("\"{value}\""));
     }
     map.insert("index.query.default_field".to_owned(), "[\"*\"]".to_owned());
+    for key in [
+        "index.sort.field",
+        "index.sort.order",
+        "index.sort.missing",
+        "index.sort.mode",
+    ] {
+        map.insert(key.to_owned(), "[]".to_owned());
+    }
     map.insert("index.gc_deletes".to_owned(), "\"60s\"".to_owned());
     map
 }
@@ -724,8 +732,9 @@ fn parse_index_settings_update(body: &[u8]) -> QuorixResult<IndexSettingsUpdate>
     let mut update = IndexSettingsUpdate::default();
     for (key, value) in flat {
         let short = key.strip_prefix("index.").unwrap_or(&key);
-        if !crate::index_settings::is_known(short) {
-            return Err(crate::index_settings::unknown_setting(short));
+        // `index.index.x` is a setting named `index.x` below the index prefix.
+        if !crate::index_settings::is_known(short) || short.starts_with("index.") {
+            return Err(crate::index_settings::unknown_setting(&key));
         }
         if crate::index_settings::is_private(short) {
             return Err(QuorixError::IllegalArgument {
@@ -764,6 +773,7 @@ fn parse_index_settings_update(body: &[u8]) -> QuorixResult<IndexSettingsUpdate>
             }
             ("mapping.total_fields.limit", Some(raw)) => {
                 let s = unquote_json_scalar(&raw);
+                crate::index_settings::validate_value("index.mapping.total_fields.limit", &s)?;
                 let n = s
                     .parse::<usize>()
                     .map_err(|_| QuorixError::IllegalArgument {

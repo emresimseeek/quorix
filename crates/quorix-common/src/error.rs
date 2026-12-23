@@ -252,6 +252,13 @@ pub struct FailedShard {
     pub reason: CausedBy,
 }
 
+/// The cause OpenSearch reports below an `Invalid format: [..]: <cause>` refusal of a date format.
+fn invalid_format_cause(reason: &str) -> Option<Box<CausedBy>> {
+    let rest = reason.strip_prefix("Invalid format: [")?;
+    let (_, cause) = rest.split_once("]: ")?;
+    Some(Box::new(CausedBy::new("illegal_argument_exception", cause)))
+}
+
 /// A failure while one shard ran a search request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShardSearchFailure {
@@ -411,6 +418,14 @@ pub enum QuorixError {
         /// Optional 1-based column number.
         col: Option<u32>,
         /// Optional inner cause.
+        caused_by: Option<Box<CausedBy>>,
+    },
+    /// A text that cannot be read as the value it should be, such as a date that does not fit its
+    /// format (`400`, `parse_exception`).
+    ParseException {
+        /// What cannot be read.
+        reason: String,
+        /// Why it cannot be read.
         caused_by: Option<Box<CausedBy>>,
     },
     /// Field mapping / coercion failure (`400`, `mapper_parsing_exception`).
@@ -716,6 +731,7 @@ impl QuorixError {
         match self {
             Self::IllegalArgument { .. }
             | Self::Parsing { .. }
+            | Self::ParseException { .. }
             | Self::MapperParsing { .. }
             | Self::StrictDynamicMapping { .. }
             | Self::ActionRequestValidation { .. }
@@ -775,6 +791,7 @@ impl QuorixError {
         match self {
             Self::IllegalArgument { .. } => "illegal_argument_exception",
             Self::Parsing { .. } => "parsing_exception",
+            Self::ParseException { .. } => "parse_exception",
             Self::MapperParsing { .. } => "mapper_parsing_exception",
             Self::StrictDynamicMapping { .. } => "strict_dynamic_mapping_exception",
             Self::ActionRequestValidation { .. } => "action_request_validation_exception",
@@ -828,6 +845,7 @@ impl QuorixError {
         match self {
             Self::IllegalArgument { reason }
             | Self::Parsing { reason, .. }
+            | Self::ParseException { reason, .. }
             | Self::MapperParsing { reason, .. }
             | Self::StrictDynamicMapping { reason, .. }
             | Self::ActionRequestValidation { reason }
@@ -907,6 +925,21 @@ impl QuorixError {
                 node: None,
                 cause: Box::new(cause),
             }),
+        }
+    }
+
+    /// A date text that its format cannot read: `parse_exception` around the explanation of the
+    /// formatter, the way OpenSearch reports it.
+    #[must_use]
+    pub fn date_parse_failed(text: &str, format: &str, detail: &str) -> Self {
+        let line = format!("failed to parse date field [{text}] with format [{format}]");
+        let mut formatter = CausedBy::new("date_time_parse_exception", detail);
+        formatter.caused_by = None;
+        let mut argument = CausedBy::new("illegal_argument_exception", line.clone());
+        argument.caused_by = Some(Box::new(formatter));
+        Self::ParseException {
+            reason: format!("{line}: [{line}]"),
+            caused_by: Some(Box::new(argument)),
         }
     }
 
@@ -991,8 +1024,10 @@ impl QuorixError {
         let mut parser_root: Option<RootCause> = None;
 
         match self {
-            Self::IllegalArgument { .. }
-            | Self::ActionRequestValidation { .. }
+            Self::IllegalArgument { reason } => {
+                outer_cause = invalid_format_cause(reason);
+            }
+            Self::ActionRequestValidation { .. }
             | Self::IndexRuleViolation { .. }
             | Self::Unauthorized { .. }
             | Self::Forbidden { .. }
@@ -1026,6 +1061,9 @@ impl QuorixError {
             } => {
                 root_cause.line = *line;
                 root_cause.col = *col;
+                outer_cause = caused_by.clone();
+            }
+            Self::ParseException { caused_by, .. } => {
                 outer_cause = caused_by.clone();
             }
             Self::MapperParsing {

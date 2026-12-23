@@ -743,10 +743,13 @@ impl<F> CoreHttpHandler<F> {
             let allow = param_bool(&params, "allow_no_indices", true)?;
             let mut resolved = engine.resolve_search_targets(expr.as_deref(), ignore, allow)?;
             engine.restrict_search_routing(&mut resolved, expr.as_deref(), &params)?;
-            let parsed =
+            let mut parsed =
                 parse_count_request_with_limit(&payload, &params, engine.bool_max_clause_count())?;
             let scope = Arc::new(engine.open_search_scope(resolved)?);
             let (scope, sec) = engine.scope_for_user(scope, &sec)?;
+            if let Some(fields) = engine.index_default_fields(&scope.indices) {
+                crate::search_limits::fill_default_fields(&mut parsed.request.query, &fields);
+            }
             let allow_partial = allow_partial_results(&engine, &params)?;
             let mut result =
                 engine.count_scope_partial(&scope, &parsed.request, &sec, allow_partial)?;
@@ -1102,13 +1105,6 @@ pub(crate) fn validate_query_against_meta(
                                 },
                             ));
                         }
-                        if matches!(mapping.field_type, FieldType::Date | FieldType::DateNanos)
-                            && !raw.chars().any(|c| c.is_ascii_digit())
-                        {
-                            return Err(QuorixError::IllegalArgument {
-                                reason: format!("failed to parse date field [{raw}]"),
-                            });
-                        }
                     }
                 }
             }
@@ -1425,6 +1421,11 @@ fn validate_search_options(
             "`search_after` cannot be used in a scroll context.",
         ));
     }
+    if request.search_after.is_some() && request.from > 0 {
+        return Err(search_exception(
+            "`from` parameter must be set to 0 when `search_after` is used.",
+        ));
+    }
     if parsed.slice.is_some() && !scroll && !pit {
         return Err(search_exception(
             "`slice` cannot be used outside of a scroll context or PIT context",
@@ -1510,28 +1511,7 @@ pub(crate) fn apply_index_limits(
             "max_docvalue_fields_search",
         ));
     }
-    let limits = crate::search_limits::Limits {
-        terms_count: engine.index_limit(
-            indices,
-            "max_terms_count",
-            crate::index_settings::DEFAULT_MAX_TERMS_COUNT,
-        ),
-        regex_length: engine.index_limit(
-            indices,
-            "max_regex_length",
-            crate::index_settings::DEFAULT_MAX_REGEX_LENGTH,
-        ),
-        inner_result_window: engine.index_limit(
-            indices,
-            "max_inner_result_window",
-            crate::index_settings::DEFAULT_MAX_INNER_RESULT_WINDOW,
-        ),
-        adjacency_filters: engine.index_limit(
-            indices,
-            "max_adjacency_matrix_filters",
-            crate::index_settings::DEFAULT_MAX_ADJACENCY_MATRIX_FILTERS,
-        ),
-    };
+    let limits = crate::search_limits::Limits::of(engine, indices);
     crate::search_limits::check_query(&request.query, &limits)?;
     if let Some(post_filter) = &parsed.post_filter {
         crate::search_limits::check_query(post_filter, &limits)?;
@@ -1555,19 +1535,17 @@ pub(crate) fn apply_index_limits(
     if let Some(aggs) = &parsed.aggs {
         crate::search_limits::check_aggs(aggs, &limits)?;
     }
-    if let Some(collapse) = &parsed.collapse {
-        for (name, inner) in &collapse.inner_hits {
-            let window = inner.request.from.saturating_add(inner.request.size);
-            if window > limits.inner_result_window {
-                return Err(too_large(
-                    format!(
-                        "Inner result window is too large, the inner hit definition's [{name}]'s \
-                         from + size must be less than or equal to: [{}] but was [{window}].",
-                        limits.inner_result_window
-                    ),
-                    "max_inner_result_window",
-                ));
-            }
+    if let Some(highlight) = &parsed.highlight {
+        let invalid = highlight.invalid_max_analyzer_offset.or_else(|| {
+            highlight
+                .fields
+                .values()
+                .find_map(|field| field.invalid_max_analyzer_offset)
+        });
+        if let Some(value) = invalid {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("the value [{value}] of max_analyzer_offset is invalid"),
+            });
         }
     }
     if let Some(fields) = engine.index_default_fields(indices) {
@@ -1576,6 +1554,15 @@ pub(crate) fn apply_index_limits(
     request.max_result_window =
         engine.index_limit(indices, "max_result_window", request.max_result_window);
     let window = request.from.saturating_add(request.size);
+    // Every index checks the page against its own window.
+    if !scroll && window > request.max_result_window {
+        return Err(QuorixError::IllegalArgument {
+            reason: quorix_search::coordinator::result_window_message(
+                request.max_result_window,
+                window,
+            ),
+        });
+    }
     if scroll && window > request.max_result_window {
         return Err(QuorixError::IllegalArgument {
             reason: format!(
@@ -1644,6 +1631,7 @@ pub(crate) fn validate_search_fields(
 ) -> QuorixResult<()> {
     if let Some(aggs) = parsed.aggs.as_ref() {
         engine.validate_agg_fielddata(indices, aggs)?;
+        crate::agg_formats::check_value_formats(engine, indices, aggs)?;
     }
     validate_query_field_types(engine, indices, &request.query)?;
     if !parsed.range_checks.is_empty() {
@@ -1698,7 +1686,11 @@ pub(crate) fn check_indices(
     for (position, index) in indices.iter().enumerate() {
         let one = std::slice::from_ref(index);
         let mut probe = request.clone();
-        let checked = validate_search_fields(engine, one, parsed, request)
+        // Queries without fields search the default fields of the index, which are checked too.
+        if let Some(fields) = engine.index_default_fields(one) {
+            crate::search_limits::fill_default_fields(&mut probe.query, &fields);
+        }
+        let checked = validate_search_fields(engine, one, parsed, &probe)
             .and_then(|()| apply_index_limits(engine, one, parsed, scroll, &mut probe));
         match checked {
             Ok(()) => kept.push(position),
@@ -1970,8 +1962,14 @@ impl SearchRun<'_> {
             [only] => only.as_str(),
             _ => "",
         };
+        // A search over one shard fetches in the same request as it queries.
+        let phase = if self.engine.shard_total_of(&self.scope.resolved) == 1 {
+            "query"
+        } else {
+            "fetch"
+        };
         QuorixError::ShardFailed {
-            phase: "fetch".to_owned(),
+            phase: phase.to_owned(),
             failure: Box::new(self.engine.shard_failure(index, err)),
         }
     }

@@ -1761,11 +1761,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                             &self.raw_str[span.start as usize..(span.start + span.len) as usize];
                         let parsed = if let Some(fmt) = explicit_format {
                             // Numbers are read as text: `20210203` fits `yyyyMMdd`.
-                            if is_float_lexical(raw) {
-                                None
-                            } else {
-                                parse_date_with_format(raw, fmt)
-                            }
+                            parse_date_with_format(raw, fmt)
                         } else if !is_float_lexical(raw) {
                             // Four digits are a year.
                             if raw.trim_start_matches('-').len() == 4 {
@@ -1774,7 +1770,8 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                                 parse_explicit_date_epoch_millis(raw)
                             }
                         } else {
-                            None
+                            // A fraction is read by `epoch_millis`.
+                            parse_date_with_format(raw, "strict_date_optional_time||epoch_millis")
                         };
                         match parsed {
                             Some(ms) => Ok(Some(MappedValue::DateEpochMillis(ms))),
@@ -1943,14 +1940,21 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                 }
                 SaxNode::Number(span) => {
                     let raw = &self.raw_str[span.start as usize..(span.start + span.len) as usize];
-                    let parsed = (!is_float_lexical(raw))
-                        .then(|| read_date_nanos(raw, field_date_format(field)))
-                        .flatten();
+                    let parsed = read_date_nanos(raw, field_date_format(field));
                     match parsed {
                         Some(ns) => Ok(Some(MappedValue::Long(ns))),
-                        None => fail_or_skip(format!(
-                            "failed to parse field [{full_path}] of type [date_nanos] from number [{raw}]"
-                        )),
+                        None => match nanos_out_of_range(raw, field_date_format(field)) {
+                            Some(cause) if !ignore_malformed => Err(date_nanos_failed(
+                                self.index_name,
+                                format!(
+                                    "failed to parse field [{full_path}] of type [date_nanos] from number [{raw}]"
+                                ),
+                                cause,
+                            )),
+                            _ => fail_or_skip(format!(
+                                "failed to parse field [{full_path}] of type [date_nanos] from number [{raw}]"
+                            )),
+                        },
                     }
                 }
                 _ => fail_or_skip(format!(
@@ -4427,6 +4431,58 @@ fn parse_finite_f32_str(s: &str) -> Option<f32> {
 
 /// Epoch nanoseconds of a `date_nanos` value read with the mapped `format`. Numbers are epoch
 /// milliseconds by default, and instants before 1970 cannot be stored.
+/// The reason of a text that reads as a date but lies outside the nanosecond range.
+fn nanos_out_of_range(text: &str, format: Option<&str>) -> Option<String> {
+    let format = format.unwrap_or("strict_date_optional_time_nanos||epoch_millis");
+    let (low, _) = parse_date_format_bounds(text, format)?;
+    if (0..=i128::from(i64::MAX)).contains(&low) {
+        return None;
+    }
+    let seconds = i64::try_from(low.div_euclid(1_000_000_000)).ok()?;
+    let nanos = low.rem_euclid(1_000_000_000);
+    let days = seconds.div_euclid(86_400);
+    let day_seconds = seconds.rem_euclid(86_400);
+    let (year, month, day) = crate::star_tree::format::civil_from_days(days);
+    let sign = if year > 9999 { "+" } else { "" };
+    let mut when = format!(
+        "{sign}{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}",
+        day_seconds / 3600,
+        day_seconds / 60 % 60,
+        day_seconds % 60
+    );
+    if nanos != 0 {
+        let fraction = format!("{nanos:09}");
+        let digits = if nanos % 1_000_000 == 0 {
+            3
+        } else if nanos % 1_000 == 0 {
+            6
+        } else {
+            9
+        };
+        when.push('.');
+        when.push_str(&fraction[..digits]);
+    }
+    let side = if low < 0 {
+        "before the epoch in 1970"
+    } else {
+        "after 2262-04-11T23:47:16.854775807"
+    };
+    Some(format!(
+        "date[{when}Z] is {side} and cannot be stored in nanosecond resolution"
+    ))
+}
+
+fn date_nanos_failed(index_name: &str, reason: String, cause: String) -> QuorixError {
+    QuorixError::MapperParsing {
+        reason,
+        index: Some(index_name.to_owned()),
+        caused_by: Some(Box::new(quorix_common::CausedBy::new(
+            "illegal_argument_exception",
+            cause,
+        ))),
+    }
+}
+
 fn read_date_nanos(text: &str, format: Option<&str>) -> Option<i64> {
     read_date_nanos_checked(text, format).ok()
 }

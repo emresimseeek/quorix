@@ -182,6 +182,8 @@ pub struct HighlightFieldConfig {
     pub matched_fields: Option<Vec<String>>,
     /// Limit of characters analyzed for this field; longer text is cut.
     pub max_analyzer_offset: Option<usize>,
+    /// A `max_analyzer_offset` that is not positive, which a shard refuses.
+    pub invalid_max_analyzer_offset: Option<i64>,
 }
 
 /// Top-level OpenSearch 3.10.1 `highlight` request configuration.
@@ -213,6 +215,8 @@ pub struct HighlightRequest {
     pub tags_schema: Option<String>,
     /// Limit of characters analyzed per field; longer text is cut.
     pub max_analyzer_offset: Option<usize>,
+    /// A `max_analyzer_offset` that is not positive, which a shard refuses.
+    pub invalid_max_analyzer_offset: Option<i64>,
     /// Per-field highlight overrides keyed by field name.
     pub fields: BTreeMap<String, HighlightFieldConfig>,
 }
@@ -233,6 +237,7 @@ impl Default for HighlightRequest {
             fragmenter: Fragmenter::Span,
             tags_schema: None,
             max_analyzer_offset: None,
+            invalid_max_analyzer_offset: None,
             fields: BTreeMap::new(),
         }
     }
@@ -494,6 +499,20 @@ impl<'a> HighlightParser<'a> {
         }
     }
 
+    /// A `max_analyzer_offset`: the limit when it is positive, else the value that a shard refuses.
+    fn parse_analyzer_offset(&mut self) -> QuorixResult<(Option<usize>, Option<i64>)> {
+        let negative = self.skip_ws() == Some(b'-');
+        if negative {
+            self.pos += 1;
+        }
+        let value = self.parse_usize()?;
+        if negative || value == 0 {
+            let shown = i64::try_from(value).unwrap_or(i64::MAX);
+            return Ok((None, Some(if negative { -shown } else { shown })));
+        }
+        Ok((Some(value), None))
+    }
+
     fn parse_usize(&mut self) -> QuorixResult<usize> {
         let start = match self.skip_ws() {
             Some(_) => self.pos,
@@ -622,7 +641,11 @@ impl<'a> HighlightParser<'a> {
                 }
                 "order" => req.order = HighlightOrder::parse(&self.parse_string()?)?,
                 "fragmenter" => req.fragmenter = Fragmenter::parse(&self.parse_string()?)?,
-                "max_analyzer_offset" => req.max_analyzer_offset = Some(self.parse_usize()?),
+                "max_analyzer_offset" => {
+                    let (offset, invalid) = self.parse_analyzer_offset()?;
+                    req.max_analyzer_offset = offset;
+                    req.invalid_max_analyzer_offset = invalid;
+                }
                 "fields" => self.parse_fields_map(&mut req.fields)?,
                 "encoder" => self.skip_json_value()?,
                 other if IGNORED_OPTIONS.contains(&other) => self.skip_json_value()?,
@@ -712,7 +735,11 @@ impl<'a> HighlightParser<'a> {
                 "fragmenter" => cfg.fragmenter = Some(Fragmenter::parse(&self.parse_string()?)?),
                 "analyzer" => cfg.analyzer = Some(self.parse_string()?),
                 "matched_fields" => cfg.matched_fields = Some(self.parse_string_array()?),
-                "max_analyzer_offset" => cfg.max_analyzer_offset = Some(self.parse_usize()?),
+                "max_analyzer_offset" => {
+                    let (offset, invalid) = self.parse_analyzer_offset()?;
+                    cfg.max_analyzer_offset = offset;
+                    cfg.invalid_max_analyzer_offset = invalid;
+                }
                 "fragment_offset" => self.skip_json_value()?,
                 other if IGNORED_OPTIONS.contains(&other) => self.skip_json_value()?,
                 other => return Err(self.err(format!("unknown field [{other}]"))),
@@ -739,3 +766,23 @@ const IGNORED_OPTIONS: &[&str] = &[
     "phrase_limit",
     "options",
 ];
+
+#[cfg(test)]
+mod offset_tests {
+    use super::parse_highlight_request_bytes;
+
+    #[test]
+    fn offsets_that_are_not_positive_are_kept_for_the_shard_to_refuse() {
+        let request = parse_highlight_request_bytes(
+            br#"{"max_analyzer_offset":-5,"fields":{"t":{"max_analyzer_offset":0}}}"#,
+        )
+        .expect("the request reads");
+        assert_eq!(request.max_analyzer_offset, None);
+        assert_eq!(request.invalid_max_analyzer_offset, Some(-5));
+        assert_eq!(request.fields["t"].invalid_max_analyzer_offset, Some(0));
+        let valid =
+            parse_highlight_request_bytes(br#"{"max_analyzer_offset":7}"#).expect("it reads");
+        assert_eq!(valid.max_analyzer_offset, Some(7));
+        assert_eq!(valid.invalid_max_analyzer_offset, None);
+    }
+}

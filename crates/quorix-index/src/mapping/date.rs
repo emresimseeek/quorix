@@ -267,6 +267,7 @@ fn parse_time_part_flexible(bytes: &[u8], start: usize) -> Option<(i64, usize)> 
 /// (`||`-separated alternatives supported).
 #[must_use]
 pub fn parse_date_with_format(input: &str, format: &str) -> Option<i64> {
+    let format = super::date_format_check::canonical_date_format(format);
     for fmt in format.split("||") {
         let fmt = fmt.trim();
         if let Some(ms) = parse_single_date_format(input, fmt) {
@@ -286,7 +287,7 @@ pub fn format_epoch_millis_with_format(ms: i64, format: &str) -> Option<String> 
 /// Returns `true` when the explicit format list includes `epoch_second`.
 #[must_use]
 pub fn format_has_epoch_second(format: &str) -> bool {
-    format
+    super::date_format_check::canonical_date_format(format)
         .split("||")
         .any(|f| f.trim().eq_ignore_ascii_case("epoch_second"))
 }
@@ -294,7 +295,7 @@ pub fn format_has_epoch_second(format: &str) -> bool {
 /// Returns `true` when the explicit format list includes `epoch_millis`.
 #[must_use]
 pub fn format_has_epoch_millis(format: &str) -> bool {
-    format
+    super::date_format_check::canonical_date_format(format)
         .split("||")
         .any(|f| f.trim().eq_ignore_ascii_case("epoch_millis"))
 }
@@ -304,6 +305,7 @@ pub fn format_has_epoch_millis(format: &str) -> bool {
 #[must_use]
 pub fn parse_dynamic_date_with_formats(input: &str, formats: &[String]) -> Option<i64> {
     for raw_fmt in formats {
+        let raw_fmt = super::date_format_check::canonical_date_format(raw_fmt);
         for fmt in raw_fmt.split("||") {
             let fmt = fmt.trim();
             if let Some(ms) = parse_single_date_format(input, fmt) {
@@ -316,7 +318,11 @@ pub fn parse_dynamic_date_with_formats(input: &str, formats: &[String]) -> Optio
 
 fn parse_single_date_format(input: &str, fmt: &str) -> Option<i64> {
     match fmt {
-        "strict_date_optional_time" | "date_optional_time" => parse_strict_iso_date(input),
+        "strict_date_optional_time" => parse_strict_iso_date(input),
+        "date_optional_time" => parse_strict_iso_date(input).or_else(|| {
+            super::date_pattern::parse_date_format_bounds(input, fmt)
+                .and_then(|(lo, _)| i64::try_from(lo.div_euclid(1_000_000)).ok())
+        }),
         "strict_date_optional_time_nanos" => parse_strict_iso_date(input),
         "strict_date" => {
             if input.len() != 10 {

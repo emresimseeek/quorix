@@ -13,7 +13,12 @@ const DEFAULT_NAME_LENGTH: usize = usize::MAX;
 const DEFAULT_NESTED_FIELDS: usize = 50;
 
 /// Metadata field names OpenSearch counts against the name length limit, longest last.
-const METADATA_NAMES: [&str; 2] = ["_routing", "_data_stream_timestamp"];
+const METADATA_NAMES: [&str; 4] = [
+    "_routing",
+    "_ignored",
+    "_doc_count",
+    "_data_stream_timestamp",
+];
 
 struct Limits {
     depth: usize,
@@ -90,9 +95,11 @@ pub(crate) fn check_new_mapping(
 ) -> QuorixResult<()> {
     let (extra, default_total) = (&settings.extra, settings.total_fields_limit);
     let limits = Limits::of(extra, settings.mapping_depth_limit);
-    if let Some(name) = METADATA_NAMES
-        .iter()
-        .find(|name| name.len() > limits.name_length)
+    // An index created without a mapping merges none, so the metadata fields are not checked.
+    if !mapping.fields.is_empty()
+        && let Some(name) = METADATA_NAMES
+            .iter()
+            .find(|name| name.len() > limits.name_length)
     {
         return Err(illegal(format!(
             "Field name [{name}] is longer than the limit of [{}] characters",
@@ -123,6 +130,26 @@ pub(crate) fn check_update(added: &[FieldMapping], settings: &IndexSettings) -> 
     let (mut nested, mut total) = (0, 0);
     let fields: Vec<(&String, &FieldMapping)> = added.iter().map(|f| (&f.name, f)).collect();
     walk(fields.into_iter(), "", &limits, &mut nested, &mut total)
+}
+
+/// Checks the fields a document adds to the mapping: their depth and name length, and the
+/// metadata field names that every mapping update merges.
+pub(crate) fn check_dynamic(added: &[FieldMapping], settings: &IndexSettings) -> QuorixResult<()> {
+    if added.is_empty() {
+        return Ok(());
+    }
+    check_update(added, settings)?;
+    let limits = Limits::of(&settings.extra, settings.mapping_depth_limit);
+    match METADATA_NAMES
+        .iter()
+        .find(|name| name.len() > limits.name_length)
+    {
+        Some(name) => Err(illegal(format!(
+            "Field name [{name}] is longer than the limit of [{}] characters",
+            limits.name_length
+        ))),
+        None => Ok(()),
+    }
 }
 
 fn count_nested<'a>(
