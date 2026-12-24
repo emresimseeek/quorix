@@ -713,14 +713,14 @@ impl DocValuesSectionHeader {
         }
         let dir_bytes = (field_count as usize)
             .checked_mul(FIELD_COLUMN_DIR_ENTRY_LEN)
-            .ok_or(DocValuesError::InvalidHeaderBounds {
+            .ok_or_else(|| DocValuesError::InvalidHeaderBounds {
                 reason: "directory byte length overflow".to_owned(),
             })?;
-        let dir_end = DOC_VALUES_HEADER_LEN.checked_add(dir_bytes).ok_or(
-            DocValuesError::InvalidHeaderBounds {
+        let dir_end = DOC_VALUES_HEADER_LEN
+            .checked_add(dir_bytes)
+            .ok_or_else(|| DocValuesError::InvalidHeaderBounds {
                 reason: "directory end offset overflow".to_owned(),
-            },
-        )?;
+            })?;
         if dir_end > section_len {
             return Err(DocValuesError::SectionTooShort {
                 actual_len: section_len,
@@ -854,11 +854,11 @@ pub(crate) fn validate_directory(
         .checked_add(
             (header.field_count as usize)
                 .checked_mul(FIELD_COLUMN_DIR_ENTRY_LEN)
-                .ok_or(DocValuesError::InvalidHeaderBounds {
+                .ok_or_else(|| DocValuesError::InvalidHeaderBounds {
                     reason: "directory byte length overflow".to_owned(),
                 })?,
         )
-        .ok_or(DocValuesError::InvalidHeaderBounds {
+        .ok_or_else(|| DocValuesError::InvalidHeaderBounds {
             reason: "directory end offset overflow".to_owned(),
         })? as u64;
 
@@ -929,12 +929,13 @@ pub(crate) fn validate_directory(
                 ),
             });
         }
-        let end = entry.data_offset.checked_add(entry.data_len).ok_or(
-            DocValuesError::InvalidDirectory {
+        let end = entry
+            .data_offset
+            .checked_add(entry.data_len)
+            .ok_or_else(|| DocValuesError::InvalidDirectory {
                 entry_idx,
                 reason: "column end offset overflow".to_owned(),
-            },
-        )?;
+            })?;
         if end > section_len as u64 {
             return Err(DocValuesError::InvalidDirectory {
                 entry_idx,
@@ -1072,12 +1073,13 @@ impl NumericBlockHeader {
             });
         }
 
-        let elem_bytes = column_kind
-            .raw_elem_bytes()
-            .ok_or(DocValuesError::CorruptBlock {
-                block_idx,
-                reason: format!("numeric block header invalid for column kind {column_kind}"),
-            })?;
+        let elem_bytes =
+            column_kind
+                .raw_elem_bytes()
+                .ok_or_else(|| DocValuesError::CorruptBlock {
+                    block_idx,
+                    reason: format!("numeric block header invalid for column kind {column_kind}"),
+                })?;
 
         if presence == PresenceKind::AllMissing {
             if encoding != NumericEncoding::Const
@@ -1202,13 +1204,12 @@ impl NumericBlockHeader {
                     block_idx,
                 )?;
                 let dict_padded = (usize::from(dict_len) * 8).next_multiple_of(DOC_VALUES_ALIGN);
-                let expected_payload =
-                    dict_padded
-                        .checked_add(bp_bytes)
-                        .ok_or(DocValuesError::CorruptBlock {
-                            block_idx,
-                            reason: "TABLE_DICT payload size overflow".to_owned(),
-                        })?;
+                let expected_payload = dict_padded.checked_add(bp_bytes).ok_or_else(|| {
+                    DocValuesError::CorruptBlock {
+                        block_idx,
+                        reason: "TABLE_DICT payload size overflow".to_owned(),
+                    }
+                })?;
                 if payload_len as usize != expected_payload {
                     return Err(DocValuesError::CorruptBlock {
                         block_idx,
@@ -1230,12 +1231,13 @@ impl NumericBlockHeader {
                         reason: "RAW_64B block must have zero bit_width, dict_len, gcd, min_val, and chunk_bit_widths".to_owned(),
                     });
                 }
-                let expected_payload = (value_count as usize).checked_mul(elem_bytes).ok_or(
-                    DocValuesError::CorruptBlock {
-                        block_idx,
-                        reason: "RAW_64B payload size overflow".to_owned(),
-                    },
-                )?;
+                let expected_payload =
+                    (value_count as usize)
+                        .checked_mul(elem_bytes)
+                        .ok_or_else(|| DocValuesError::CorruptBlock {
+                            block_idx,
+                            reason: "RAW_64B payload size overflow".to_owned(),
+                        })?;
                 if payload_len as usize != expected_payload {
                     return Err(DocValuesError::CorruptBlock {
                         block_idx,

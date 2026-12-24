@@ -165,7 +165,7 @@ impl<'a> BkdSectionReader<'a> {
     /// Looks up `field_id` by binary search, verifies `field_xxh3_64`, and validates its inner
     /// tree structure.
     pub fn field(&self, field_id: FieldId) -> Result<Option<BkdFieldReader<'a>>, BkdError> {
-        self.open_field_internal(field_id, true)
+        self.open_field_internal(field_id, Verify::Everything)
     }
 
     /// Looks up `field_id` by binary search and validates its inner tree structure without
@@ -174,13 +174,30 @@ impl<'a> BkdSectionReader<'a> {
         &self,
         field_id: FieldId,
     ) -> Result<Option<BkdFieldReader<'a>>, BkdError> {
-        self.open_field_internal(field_id, false)
+        self.open_field_internal(field_id, Verify::Structure)
+    }
+
+    /// Looks up a field that [`Self::field`] has verified when the segment was opened. Queries
+    /// call this for every segment, so it does not walk the inner tree again.
+    pub(crate) fn field_verified_before(
+        &self,
+        field_id: FieldId,
+    ) -> Result<Option<BkdFieldReader<'a>>, BkdError> {
+        self.open_field_internal(field_id, Verify::Lengths)
+    }
+
+    /// Like [`Self::field_verified_before`], for a field that [`Self::nd_field`] has verified.
+    pub(crate) fn nd_field_verified_before(
+        &self,
+        field_id: FieldId,
+    ) -> Result<Option<BkdNdFieldReader<'a>>, BkdError> {
+        self.open_nd_field_internal(field_id, Verify::Lengths)
     }
 
     /// Looks up a multi-dimensional (`2D`/`4D`) or 16-byte (`ip`) field by binary search,
     /// verifies `field_xxh3_64`, and validates its inner tree structure.
     pub fn nd_field(&self, field_id: FieldId) -> Result<Option<BkdNdFieldReader<'a>>, BkdError> {
-        self.open_nd_field_internal(field_id, true)
+        self.open_nd_field_internal(field_id, Verify::Everything)
     }
 
     /// Looks up a multi-dimensional (`2D`/`4D`) or 16-byte (`ip`) field without verifying
@@ -189,13 +206,13 @@ impl<'a> BkdSectionReader<'a> {
         &self,
         field_id: FieldId,
     ) -> Result<Option<BkdNdFieldReader<'a>>, BkdError> {
-        self.open_nd_field_internal(field_id, false)
+        self.open_nd_field_internal(field_id, Verify::Structure)
     }
 
     fn open_nd_field_internal(
         &self,
         field_id: FieldId,
-        verify_checksum: bool,
+        verify: Verify,
     ) -> Result<Option<BkdNdFieldReader<'a>>, BkdError> {
         let Ok(idx) = self
             .entries
@@ -216,15 +233,14 @@ impl<'a> BkdSectionReader<'a> {
                 &self.bytes[leaves_start..leaves_end],
             )
         };
-        let reader =
-            BkdNdFieldReader::open_parts(entry, inner_bytes, leaves_bytes, verify_checksum)?;
+        let reader = BkdNdFieldReader::open_parts(entry, inner_bytes, leaves_bytes, verify)?;
         Ok(Some(reader))
     }
 
     fn open_field_internal(
         &self,
         field_id: FieldId,
-        verify_checksum: bool,
+        verify: Verify,
     ) -> Result<Option<BkdFieldReader<'a>>, BkdError> {
         let Ok(idx) = self
             .entries
@@ -245,7 +261,7 @@ impl<'a> BkdSectionReader<'a> {
                 &self.bytes[leaves_start..leaves_end],
             )
         };
-        let reader = BkdFieldReader::open_parts(entry, inner_bytes, leaves_bytes, verify_checksum)?;
+        let reader = BkdFieldReader::open_parts(entry, inner_bytes, leaves_bytes, verify)?;
         Ok(Some(reader))
     }
 }
@@ -266,10 +282,10 @@ impl<'a> BkdFieldReader<'a> {
         entry: BkdFieldDirEntry,
         inner_bytes: &'a [u8],
         leaves_bytes: &'a [u8],
-        verify_checksum: bool,
+        verify: Verify,
     ) -> Result<Self, BkdError> {
         let key_kind = entry.key_kind()?;
-        if verify_checksum {
+        if verify == Verify::Everything {
             let actual = compute_field_xxh3_64(inner_bytes, leaves_bytes);
             if actual != entry.field_xxh3_64 {
                 return Err(BkdError::FieldChecksumMismatch {
@@ -289,7 +305,7 @@ impl<'a> BkdFieldReader<'a> {
             }
             0
         } else {
-            validate_inner_tree(&entry, inner_bytes, leaves_bytes)?
+            validate_inner_tree(&entry, inner_bytes, leaves_bytes, verify)?
         };
 
         Ok(Self {
@@ -787,9 +803,11 @@ impl<'a> BkdFieldReader<'a> {
         for _ in 0..rem {
             let (delta, used) = decode_varint_u32(&packed_bytes[pos..])?;
             pos += used;
-            let doc_id = prev_doc.checked_add(delta).ok_or(BkdError::CorruptLeaf {
-                reason: "varint tail doc_id overflow".to_owned(),
-            })?;
+            let doc_id = prev_doc
+                .checked_add(delta)
+                .ok_or_else(|| BkdError::CorruptLeaf {
+                    reason: "varint tail doc_id overflow".to_owned(),
+                })?;
             out_docs.push(doc_id);
             prev_doc = doc_id;
         }
@@ -993,9 +1011,11 @@ impl<const CLEAR: bool> BitsetVisitor<'_, CLEAR> {
         for slot in tail.iter_mut().take(rem) {
             let (delta, used) = decode_varint_u32(&packed_bytes[pos..])?;
             pos += used;
-            let doc_id = prev_doc.checked_add(delta).ok_or(BkdError::CorruptLeaf {
-                reason: "varint tail doc_id overflow".to_owned(),
-            })?;
+            let doc_id = prev_doc
+                .checked_add(delta)
+                .ok_or_else(|| BkdError::CorruptLeaf {
+                    reason: "varint tail doc_id overflow".to_owned(),
+                })?;
             if first_doc.is_none() {
                 first_doc = Some(doc_id);
             }
@@ -1178,9 +1198,11 @@ impl WindowVisitor<'_> {
         for _ in 0..rem {
             let (delta, used) = decode_varint_u32(&packed_bytes[pos..])?;
             pos += used;
-            let doc_id = prev_doc.checked_add(delta).ok_or(BkdError::CorruptLeaf {
-                reason: "varint tail doc_id overflow".to_owned(),
-            })?;
+            let doc_id = prev_doc
+                .checked_add(delta)
+                .ok_or_else(|| BkdError::CorruptLeaf {
+                    reason: "varint tail doc_id overflow".to_owned(),
+                })?;
             if first_doc.is_none() {
                 first_doc = Some(doc_id);
             }
@@ -1439,10 +1461,22 @@ fn validate_entry_spans(
     Ok(())
 }
 
+/// What is checked when a field is opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Verify {
+    /// The checksum and the inner tree.
+    Everything,
+    /// The inner tree.
+    Structure,
+    /// Only the lengths, because the same bytes were verified before.
+    Lengths,
+}
+
 fn validate_inner_tree(
     entry: &BkdFieldDirEntry,
     inner_bytes: &[u8],
     leaves_bytes: &[u8],
+    verify: Verify,
 ) -> Result<usize, BkdError> {
     let field_id = entry.field_id();
     if !leaves_bytes.len().is_multiple_of(BKD_LEAF_ALIGN) || leaves_bytes.is_empty() {
@@ -1470,14 +1504,16 @@ fn validate_inner_tree(
         });
     }
     let expected_inner_len = BKD_INNER_HEADER_LEN
-        .checked_add((leaf_count - 1).checked_mul(BKD_INNER_NODE_LEN).ok_or(
-            BkdError::CorruptInnerTree {
-                field_id,
-                reason: "inner node table size overflow".to_owned(),
-            },
-        )?)
+        .checked_add(
+            (leaf_count - 1)
+                .checked_mul(BKD_INNER_NODE_LEN)
+                .ok_or_else(|| BkdError::CorruptInnerTree {
+                    field_id,
+                    reason: "inner node table size overflow".to_owned(),
+                })?,
+        )
         .and_then(|v| v.checked_add(leaf_count.checked_mul(4)?))
-        .ok_or(BkdError::CorruptInnerTree {
+        .ok_or_else(|| BkdError::CorruptInnerTree {
             field_id,
             reason: "inner index length overflow".to_owned(),
         })?;
@@ -1489,6 +1525,10 @@ fn validate_inner_tree(
                 inner_bytes.len()
             ),
         });
+    }
+
+    if verify == Verify::Lengths {
+        return Ok(leaf_count);
     }
 
     // Validate inner node split_dim and monotonic split_value bounds within [min_packed, max_packed].

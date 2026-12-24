@@ -20,7 +20,7 @@ use crate::bkd::geo::{
 use crate::bkd::geometry::{Geometry, encode_geometry_4d};
 use crate::bkd::ip::{IpRange, encode_ip_key};
 use crate::bkd::keys::{BKD_KEY_BYTES_1D, BKD_KEY_BYTES_16, BKD_KEY_BYTES_ND_MAX, BkdNdKeyKind};
-use crate::bkd::reader::BkdQueryStats;
+use crate::bkd::reader::{BkdQueryStats, Verify};
 use crate::bkd::writer::split_leaf_counts;
 use crate::postings::{
     BLOCK_LEN, Bp128Codec, MAX_ENCODED_BYTES, decode_varint_u32, encode_varint_u32,
@@ -709,7 +709,7 @@ impl<'a> BkdNdFieldReader<'a> {
         entry: BkdFieldDirEntry,
         inner_bytes: &'a [u8],
         leaves_bytes: &'a [u8],
-        verify_checksum: bool,
+        verify: Verify,
     ) -> Result<Self, BkdError> {
         let key_kind = BkdNdKeyKind::try_from_u8(entry.key_kind)?;
         let num_dims = usize::from(entry.num_dims);
@@ -717,7 +717,7 @@ impl<'a> BkdNdFieldReader<'a> {
         let key_bytes = num_dims * bpd;
         let node_len = 1 + bpd;
 
-        if verify_checksum {
+        if verify == Verify::Everything {
             let actual = compute_field_xxh3_64(inner_bytes, leaves_bytes);
             if actual != entry.field_xxh3_64 {
                 return Err(BkdError::FieldChecksumMismatch {
@@ -743,6 +743,7 @@ impl<'a> BkdNdFieldReader<'a> {
                 &entry,
                 inner_bytes,
                 leaves_bytes,
+                verify,
                 num_dims,
                 bpd,
                 key_bytes,
@@ -1797,9 +1798,11 @@ impl<'a> BkdNdFieldReader<'a> {
         for _ in 0..rem {
             let (delta, used) = decode_varint_u32(&packed_bytes[pos..])?;
             pos += used;
-            let doc_id = prev_doc.checked_add(delta).ok_or(BkdError::CorruptLeaf {
-                reason: "varint tail doc_id overflow".to_owned(),
-            })?;
+            let doc_id = prev_doc
+                .checked_add(delta)
+                .ok_or_else(|| BkdError::CorruptLeaf {
+                    reason: "varint tail doc_id overflow".to_owned(),
+                })?;
             out_docs.push(doc_id);
             prev_doc = doc_id;
         }
@@ -1826,6 +1829,7 @@ fn validate_nd_inner_tree(
     entry: &BkdFieldDirEntry,
     inner_bytes: &[u8],
     leaves_bytes: &[u8],
+    verify: Verify,
     num_dims: usize,
     bpd: usize,
     key_bytes: usize,
@@ -1874,19 +1878,18 @@ fn validate_nd_inner_tree(
             });
         }
     }
-    let expected_inner_len =
-        header_len
-            .checked_add((leaf_count - 1).checked_mul(node_len).ok_or(
-                BkdError::CorruptInnerTree {
-                    field_id,
-                    reason: "ND inner node table overflow".to_owned(),
-                },
-            )?)
-            .and_then(|v| v.checked_add(leaf_count.checked_mul(4)?))
-            .ok_or(BkdError::CorruptInnerTree {
+    let expected_inner_len = header_len
+        .checked_add((leaf_count - 1).checked_mul(node_len).ok_or_else(|| {
+            BkdError::CorruptInnerTree {
                 field_id,
-                reason: "ND inner index length overflow".to_owned(),
-            })?;
+                reason: "ND inner node table overflow".to_owned(),
+            }
+        })?)
+        .and_then(|v| v.checked_add(leaf_count.checked_mul(4)?))
+        .ok_or_else(|| BkdError::CorruptInnerTree {
+            field_id,
+            reason: "ND inner index length overflow".to_owned(),
+        })?;
     if inner_bytes.len() != expected_inner_len {
         return Err(BkdError::CorruptInnerTree {
             field_id,
@@ -1895,6 +1898,10 @@ fn validate_nd_inner_tree(
                 inner_bytes.len()
             ),
         });
+    }
+
+    if verify == Verify::Lengths {
+        return Ok(leaf_count);
     }
 
     // Validate split_dim and leaf offsets.

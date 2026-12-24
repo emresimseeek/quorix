@@ -1137,7 +1137,7 @@ impl<'a> IdPrimaryIndexReader<'a> {
 
         let bloom_bytes_len = u64::from(header.bloom_block_count)
             .checked_mul(BLOOM_BLOCK_BYTES as u64)
-            .ok_or(IdIndexError::CorruptSection {
+            .ok_or_else(|| IdIndexError::CorruptSection {
                 reason: "bloom byte length overflow".to_owned(),
             })?;
         let expected_offsets_offset = header

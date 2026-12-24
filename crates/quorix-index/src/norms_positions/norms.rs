@@ -751,7 +751,7 @@ impl<'a> NormsReader<'a> {
         let dir_len = u64::from(header.field_count)
             .checked_mul(NORMS_FIELD_ENTRY_LEN as u64)
             .and_then(|len| header.dir_offset.checked_add(len))
-            .ok_or(NormsError::InvalidHeaderBounds {
+            .ok_or_else(|| NormsError::InvalidHeaderBounds {
                 reason: "NORMS directory end offset overflow".to_owned(),
             })?;
         let dir_end = usize::try_from(dir_len).map_err(|_| NormsError::InvalidHeaderBounds {
