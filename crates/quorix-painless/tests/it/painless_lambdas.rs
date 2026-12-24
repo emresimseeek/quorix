@@ -37,7 +37,11 @@ fn run_with_list(source: &str, items: &[i64]) -> Result<Vec<i64>, ScriptError> {
     let mut res = Vec::with_capacity(len as usize);
     for i in 0..len {
         let v = arena.list_get(out_h, i).expect("get");
-        res.push(v.as_i64().or_else(|| v.as_i32().map(i64::from)).expect("int"));
+        res.push(
+            v.as_i64()
+                .or_else(|| v.as_i32().map(i64::from))
+                .expect("int"),
+        );
     }
     Ok(res)
 }
@@ -158,7 +162,9 @@ fn contradictory_and_throwing_comparators_are_safe() {
     let res = run("def l = [1, 2, 3, 4, 5]; l.sort((a, b) -> 1); return l.size();");
     assert_eq!(res.unwrap().value.as_i32(), Some(5));
 
-    let thrown = run("def l = [1, 2, 3]; l.sort((a, b) -> { throw new IllegalArgumentException('boom'); }); return l;");
+    let thrown = run(
+        "def l = [1, 2, 3]; l.sort((a, b) -> { throw new IllegalArgumentException('boom'); }); return l;",
+    );
     assert!(thrown.is_err());
 
     let caught = run(
@@ -172,13 +178,16 @@ fn mutating_list_during_sort_or_walk_is_rejected() {
     let err_foreach = run("def l = [1, 2, 3]; l.forEach(x -> l.add(9)); return l;");
     assert!(err_foreach.is_err());
 
-    let err_sort = run("def l = [1, 2, 3]; l.sort((a, b) -> { l.add(9); return a - b; }); return l;");
+    let err_sort =
+        run("def l = [1, 2, 3]; l.sort((a, b) -> { l.add(9); return a - b; }); return l;");
     assert!(err_sort.is_err());
 
-    let err_replace = run("def l = [1, 2, 3]; l.replaceAll(x -> { l.add(9); return x; }); return l;");
+    let err_replace =
+        run("def l = [1, 2, 3]; l.replaceAll(x -> { l.add(9); return x; }); return l;");
     assert!(err_replace.is_err());
 
-    let err_remove_if = run("def l = [1, 2, 3]; l.removeIf(x -> { l.add(9); return false; }); return l;");
+    let err_remove_if =
+        run("def l = [1, 2, 3]; l.removeIf(x -> { l.add(9); return false; }); return l;");
     assert!(err_remove_if.is_err());
 }
 
@@ -195,7 +204,11 @@ fn returning_function_or_putting_in_params_is_rejected() {
     let mut arena = ScriptArena::with_default_limits();
     let params = arena.alloc_map().expect("map");
     let inputs = Tier0Inputs::new().with_params(params);
-    assert!(Tier0Vm::new().execute(&bytecode, &mut arena, &inputs).is_err());
+    assert!(
+        Tier0Vm::new()
+            .execute(&bytecode, &mut arena, &inputs)
+            .is_err()
+    );
 }
 
 #[test]
@@ -237,7 +250,7 @@ fn hot_lambda_script_stays_in_vm_after_jit_refusal() {
 #[test]
 fn comparator_and_collector_nesting_is_bounded() {
     let err = run(
-        "def c = Comparator.naturalOrder(); for (int i = 0; i < 40; i++) { c = c.reversed(); } return 1;",
+        "def c = Comparator.naturalOrder(); for (int i = 0; i < 70; i++) { c = c.reversed(); } return 1;",
     )
     .expect_err("must cap comparator nesting");
     assert!(matches!(err.0, ScriptError::IllegalArgumentMessage(_)));
@@ -257,10 +270,9 @@ fn comparator_and_collector_nesting_is_bounded() {
 
 #[test]
 fn method_ref_chain_hits_call_depth_limit() {
-    let err = run(
-        "def g = x -> x; for (int i = 0; i < 200; i++) { g = g::apply; } return g.apply(1);",
-    )
-    .expect_err("must enforce call depth on chained method references");
+    let err =
+        run("def g = x -> x; for (int i = 0; i < 200; i++) { g = g::apply; } return g.apply(1);")
+            .expect_err("must enforce call depth on chained method references");
     assert!(matches!(err.0, ScriptError::CallDepthExceeded));
 }
 
@@ -336,4 +348,13 @@ fn score_global_works_in_aggs_context() {
         .execute(&bytecode, &mut arena, &inputs)
         .expect("exec");
     assert_eq!(out.value.as_f64(), Some(7.0));
+}
+
+#[test]
+fn a_comparator_chained_to_itself_does_not_double_without_end() {
+    let err = run(
+        "def c = Comparator.naturalOrder(); for (int i = 0; i < 30; i++) { c = c.thenComparing(c); } return 1;",
+    )
+    .expect_err("the parts of a comparator are limited");
+    assert!(matches!(err.0, ScriptError::IllegalArgumentMessage(_)));
 }

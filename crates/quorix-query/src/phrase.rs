@@ -1382,26 +1382,25 @@ fn compute_phrase_scoring<'a>(
                         let (df, ttf) = term_stat_cache
                             .get(&(field.to_owned(), term_str.as_bytes().to_vec()))
                             .filter(|(_, df)| *df > 0)
-                            .map_or((u64::from(meta.doc_freq), meta.total_term_freq), |(fs, df)| {
-                                (*df, fs.term_total_freq)
-                            });
+                            .map_or(
+                                (u64::from(meta.doc_freq), meta.total_term_freq),
+                                |(fs, df)| (*df, fs.term_total_freq),
+                            );
                         if is_bool {
                             scorers.push(SingleSlotTerm::Boolean);
                             total_idf += 1.0;
                         } else if let Some(model) = sim_model {
                             let pm = PhraseModel::new(model, &field_stats, &[(df, ttf)]);
                             scorers.push(SingleSlotTerm::Model(pm));
-                            total_idf += f64::from(
-                                compute_idf(eff_doc_count, df.min(eff_doc_count)) as f32,
-                            );
+                            total_idf +=
+                                f64::from(compute_idf(eff_doc_count, df.min(eff_doc_count)) as f32);
                         } else {
-                            let idf = f64::from(
-                                compute_idf(eff_doc_count, df.min(eff_doc_count)) as f32,
-                            ) * boost_factor;
+                            let idf =
+                                f64::from(compute_idf(eff_doc_count, df.min(eff_doc_count)) as f32)
+                                    * boost_factor;
                             scorers.push(SingleSlotTerm::Bm25(idf));
-                            total_idf += f64::from(
-                                compute_idf(eff_doc_count, df.min(eff_doc_count)) as f32,
-                            );
+                            total_idf +=
+                                f64::from(compute_idf(eff_doc_count, df.min(eff_doc_count)) as f32);
                         }
                     }
                     single_slot_term_idfs = Some(scorers);
@@ -3503,8 +3502,11 @@ mod tests {
             &lm_cache,
             Bm25Params::default(),
         );
-        let expected_pm =
-            PhraseModel::new(lm_fs.similarity.model().expect("model"), &lm_fs, &[(10, 20)]);
+        let expected_pm = PhraseModel::new(
+            lm_fs.similarity.model().expect("model"),
+            &lm_fs,
+            &[(10, 20)],
+        );
         assert_eq!(
             lm_scorers.expect("lm")[0].score(1.5, 2.0, &lm_lut, 20),
             expected_pm.score(1.5, 2.0, 20),

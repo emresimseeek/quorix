@@ -2602,17 +2602,13 @@ impl<'a, 'p> Lowering<'a, 'p> {
         }
         for param in parameters {
             let reg = child.alloc_reg(param.span)?;
-            child
-                .scopes
-                .last_mut()
-                .expect("root scope exists")
-                .insert(
-                    param.name.clone(),
-                    VarBinding {
-                        reg,
-                        ty: param.ty.clone(),
-                    },
-                );
+            child.scopes.last_mut().expect("root scope exists").insert(
+                param.name.clone(),
+                VarBinding {
+                    reg,
+                    ty: param.ty.clone(),
+                },
+            );
         }
         match body {
             TypedLambdaBody::Expr(inner) => {

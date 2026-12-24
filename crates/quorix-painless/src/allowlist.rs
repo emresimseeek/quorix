@@ -643,7 +643,12 @@ const STREAM_METHODS: &[MethodSig] = &[
         &[TypeDesc::Function],
     ),
     im("map", 1, TypeDesc::Object("Stream"), &[TypeDesc::Function]),
-    im("flatMap", 1, TypeDesc::Object("Stream"), &[TypeDesc::Function]),
+    im(
+        "flatMap",
+        1,
+        TypeDesc::Object("Stream"),
+        &[TypeDesc::Function],
+    ),
     im(
         "mapToInt",
         1,
@@ -724,12 +729,7 @@ const COMPARATOR_METHODS: &[MethodSig] = &[
     im("reversed", 0, TypeDesc::Def, &[]),
     im("thenComparing", 1, TypeDesc::Def, &[TypeDesc::Def]),
     im("thenComparingInt", 1, TypeDesc::Def, &[TypeDesc::Function]),
-    im(
-        "thenComparingLong",
-        1,
-        TypeDesc::Def,
-        &[TypeDesc::Function],
-    ),
+    im("thenComparingLong", 1, TypeDesc::Def, &[TypeDesc::Function]),
     im(
         "thenComparingDouble",
         1,

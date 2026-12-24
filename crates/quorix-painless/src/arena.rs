@@ -999,11 +999,14 @@ impl ScriptArena {
     /// script's arena memory limit before the allocation grows.
     pub fn charge_native(&mut self, bytes: usize) -> Result<(), ScriptError> {
         let limit = self.limit_bytes();
-        let next = self.used_bytes.checked_add(bytes).ok_or(ScriptError::MemoryLimitExceeded {
-            requested: bytes,
-            limit,
-            used: self.used_bytes,
-        })?;
+        let next = self
+            .used_bytes
+            .checked_add(bytes)
+            .ok_or(ScriptError::MemoryLimitExceeded {
+                requested: bytes,
+                limit,
+                used: self.used_bytes,
+            })?;
         if next > limit {
             return Err(ScriptError::MemoryLimitExceeded {
                 requested: bytes,

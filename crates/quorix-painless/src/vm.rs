@@ -278,7 +278,9 @@ struct MatcherState {
     groups: Vec<Option<String>>,
 }
 
-const MAX_COMPARATOR_DEPTH: u32 = 32;
+/// Comparators one comparator may consist of. The parts are counted, not the levels: a comparator
+/// that is chained to itself doubles with every step.
+const MAX_COMPARATOR_PARTS: u32 = 64;
 const MAX_COLLECTOR_DEPTH: u32 = 32;
 const MAX_NATIVE_CALL_DEPTH: u32 = 8;
 
@@ -301,11 +303,11 @@ enum ComparatorState {
 }
 
 impl ComparatorState {
-    fn depth(&self) -> u32 {
+    fn parts(&self) -> u32 {
         match self {
             Self::Natural | Self::KeyExtractor(_) | Self::Function(_) => 1,
-            Self::Reversed(inner) => inner.depth().saturating_add(1),
-            Self::ThenComparing(a, b) => a.depth().max(b.depth()).saturating_add(1),
+            Self::Reversed(inner) => inner.parts().saturating_add(1),
+            Self::ThenComparing(a, b) => a.parts().saturating_add(b.parts()).saturating_add(1),
         }
     }
 }
@@ -3048,7 +3050,8 @@ impl<'a, 'i> Executor<'a, 'i> {
                         .saturating_add(if i > 0 { sep.len() } else { 0 })
                         .saturating_add(size_of::<String>());
                     self.arena.charge_native(add)?;
-                    total_bytes = total_bytes.saturating_add(text.len() + if i > 0 { sep.len() } else { 0 });
+                    total_bytes =
+                        total_bytes.saturating_add(text.len() + if i > 0 { sep.len() } else { 0 });
                     parts.push(text);
                 }
                 self.arena.charge_native(total_bytes)?;
@@ -3880,9 +3883,7 @@ impl<'a, 'i> Executor<'a, 'i> {
             RegValue::Builder(_) => self.invoke_builder_method(&receiver, &site.method, args),
             RegValue::Iter(_) => self.invoke_iterator_method(&receiver, &site.method, args),
             RegValue::Stream(_) => self.invoke_stream_method(&receiver, &site.method, args),
-            RegValue::Comparator(cmp) => {
-                self.invoke_comparator_method(&cmp, &site.method, args)
-            }
+            RegValue::Comparator(cmp) => self.invoke_comparator_method(&cmp, &site.method, args),
             RegValue::Optional(opt) => self.invoke_optional_method(opt, &site.method, args),
             RegValue::Time(_) => self.invoke_time_method(&receiver, &site.method, args),
             RegValue::UnsignedLong(value) => self.invoke_unsigned_method(value, &site.method, args),
@@ -4983,7 +4984,8 @@ impl<'a, 'i> Executor<'a, 'i> {
                 if existing.is_null() {
                     return Ok(RegValue::Null);
                 }
-                let computed = self.invoke_closure(remapper, &[from_def(key), from_def(existing)])?;
+                let computed =
+                    self.invoke_closure(remapper, &[from_def(key), from_def(existing)])?;
                 let boxed = box_value(computed)?;
                 if boxed.is_null() {
                     let _ = self.arena.map_remove(handle, &key);
@@ -4999,8 +5001,12 @@ impl<'a, 'i> Executor<'a, 'i> {
                 }
                 let key = box_value(arg_at(args, 0)?.clone())?;
                 let remapper = box_value(arg_at(args, 1)?.clone())?;
-                let existing = self.arena.map_get(handle, &key).unwrap_or_else(DefValue::null);
-                let computed = self.invoke_closure(remapper, &[from_def(key), from_def(existing)])?;
+                let existing = self
+                    .arena
+                    .map_get(handle, &key)
+                    .unwrap_or_else(DefValue::null);
+                let computed =
+                    self.invoke_closure(remapper, &[from_def(key), from_def(existing)])?;
                 let boxed = box_value(computed)?;
                 if boxed.is_null() {
                     let _ = self.arena.map_remove(handle, &key);
@@ -6431,9 +6437,9 @@ impl<'a, 'i> Executor<'a, 'i> {
                 Ok(RegValue::I32(ord as i32))
             }
             "reversed" => {
-                if cmp.depth() >= MAX_COMPARATOR_DEPTH {
+                if cmp.parts() >= MAX_COMPARATOR_PARTS {
                     return Err(ScriptError::IllegalArgumentMessage(format!(
-                        "comparator nesting exceeds limit of {MAX_COMPARATOR_DEPTH}"
+                        "comparator consists of more than {MAX_COMPARATOR_PARTS} parts"
                     )));
                 }
                 Ok(RegValue::Comparator(Box::new(ComparatorState::Reversed(
@@ -6448,9 +6454,9 @@ impl<'a, 'i> Executor<'a, 'i> {
                     }
                     _ => return Err(ScriptError::TypeError),
                 };
-                if cmp.depth().max(second.depth()) >= MAX_COMPARATOR_DEPTH {
+                if cmp.parts().saturating_add(second.parts()) >= MAX_COMPARATOR_PARTS {
                     return Err(ScriptError::IllegalArgumentMessage(format!(
-                        "comparator nesting exceeds limit of {MAX_COMPARATOR_DEPTH}"
+                        "comparator consists of more than {MAX_COMPARATOR_PARTS} parts"
                     )));
                 }
                 Ok(RegValue::Comparator(Box::new(
@@ -6611,8 +6617,11 @@ impl<'a, 'i> Executor<'a, 'i> {
                         self.arena.charge_native(size_of::<DefValue>())?;
                         groups[idx].1.push(*item);
                     } else {
-                        self.arena
-                            .charge_native(size_of::<(DefValue, Vec<DefValue>)>() + size_of::<DefValue>() + size_of::<usize>())?;
+                        self.arena.charge_native(
+                            size_of::<(DefValue, Vec<DefValue>)>()
+                                + size_of::<DefValue>()
+                                + size_of::<usize>(),
+                        )?;
                         let idx = groups.len();
                         groups.push((key, vec![*item]));
                         bucket_indices.push(idx);
@@ -6639,9 +6648,9 @@ impl<'a, 'i> Executor<'a, 'i> {
         match method {
             "isPresent" => Ok(RegValue::Bool(opt.is_some())),
             "isEmpty" => Ok(RegValue::Bool(opt.is_none())),
-            "get" => opt
-                .map(from_def)
-                .ok_or_else(|| ScriptError::IllegalStateMessage("NoSuchElementException".to_owned())),
+            "get" => opt.map(from_def).ok_or_else(|| {
+                ScriptError::IllegalStateMessage("NoSuchElementException".to_owned())
+            }),
             "orElse" => match opt {
                 Some(v) => Ok(from_def(v)),
                 None => Ok(arg_at(args, 0)?.clone()),
