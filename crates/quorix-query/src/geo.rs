@@ -1504,6 +1504,12 @@ fn eval_shape_window(
         }
         // Legacy 1.0.0 segments store only whole-shape 4D bboxes; fall back to doc values text.
         (BkdNdKeyKind::GeoShape, false) | (BkdNdKeyKind::XyShape, true) => {
+            let dv = segment.doc_values(fid, sec);
+            let exact = if rel == Relation::Disjoint {
+                Relation::Intersects
+            } else {
+                rel
+            };
             let mut cand = [0u64; MICRO_BATCH_WORDS];
             nd.intersect_query_window_1024(
                 base_doc,
@@ -1519,53 +1525,60 @@ fn eval_shape_window(
                 |key| {
                     let (min0, min1) = (read_u32_be(key, 0), read_u32_be(key, 4));
                     let (max0, max1) = (read_u32_be(key, 8), read_u32_be(key, 12));
-                    max0 >= qb.min0 && min0 <= qb.max0 && max1 >= qb.min1 && min1 <= qb.max1
+                    match (&dv, exact) {
+                        // Without the text of the shape its bounding box answers, as in 1.0.0.
+                        (None, Relation::Within) => {
+                            min0 >= qb.min0 && max0 <= qb.max0 && min1 >= qb.min1 && max1 <= qb.max1
+                        }
+                        (None, Relation::Contains) => {
+                            min0 <= qb.min0 && max0 >= qb.max0 && min1 <= qb.min1 && max1 >= qb.max1
+                        }
+                        _ => {
+                            max0 >= qb.min0 && min0 <= qb.max0 && max1 >= qb.min1 && min1 <= qb.max1
+                        }
+                    }
                 },
                 &mut cand,
             )
             .map_err(storage_err)?;
-            let Some(dv) = segment.doc_values(fid, sec) else {
-                return Ok(());
-            };
-            let exact = if rel == Relation::Disjoint {
-                Relation::Intersects
-            } else {
-                rel
-            };
             let mut hits = [0u64; MICRO_BATCH_WORDS];
-            let (mut ords, mut text) = (Vec::new(), Vec::new());
-            for (w, &word) in cand.iter().enumerate() {
-                let mut bits = word;
-                while bits != 0 {
-                    let b = bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    let doc = base_doc + (w * 64 + b) as u32;
-                    ords.clear();
-                    if dv.doc_ordinals(doc, &mut ords).is_err() {
-                        continue;
-                    }
-                    let mut tris = Vec::new();
-                    for &ord in &ords {
-                        text.clear();
-                        if !dv.decode_ord_into(ord, &mut text).unwrap_or(false) {
+            if let Some(dv) = dv {
+                let (mut ords, mut text) = (Vec::new(), Vec::new());
+                for (w, &word) in cand.iter().enumerate() {
+                    let mut bits = word;
+                    while bits != 0 {
+                        let b = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let doc = base_doc + (w * 64 + b) as u32;
+                        ords.clear();
+                        if dv.doc_ordinals(doc, &mut ords).is_err() {
                             continue;
                         }
-                        let Ok(s) = std::str::from_utf8(&text) else {
-                            continue;
-                        };
-                        if let Some(parts) = parts_of_stored(s, cartesian)
-                            && let Ok(t) = triangles_of(&parts, coder)
+                        let mut tris = Vec::new();
+                        for &ord in &ords {
+                            text.clear();
+                            if !dv.decode_ord_into(ord, &mut text).unwrap_or(false) {
+                                continue;
+                            }
+                            let Ok(s) = std::str::from_utf8(&text) else {
+                                continue;
+                            };
+                            if let Some(parts) = parts_of_stored(s, cartesian)
+                                && let Ok(t) = triangles_of(&parts, coder)
+                            {
+                                tris.extend(t);
+                            }
+                        }
+                        if shape
+                            .matches(&tris, exact)
+                            .map_err(|reason| QuorixError::IllegalArgument { reason })?
                         {
-                            tris.extend(t);
+                            hits[w] |= 1 << b;
                         }
-                    }
-                    if shape
-                        .matches(&tris, exact)
-                        .map_err(|reason| QuorixError::IllegalArgument { reason })?
-                    {
-                        hits[w] |= 1 << b;
                     }
                 }
+            } else {
+                hits = cand;
             }
             if rel == Relation::Disjoint {
                 let mut exists = [0u64; MICRO_BATCH_WORDS];
