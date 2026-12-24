@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A write that reaches a node while it shuts down is sent to another node instead of failing with status 500
   ([#68](https://github.com/emresimseeek/quorix/issues/68)).
+- `geo_shape` and `xy_shape` fields are now tessellated, quantized with Lucene-compatible edge flags, and queried across
+  all triangles of a document for `intersects`, `disjoint`, `within`, and `contains` (including holes, touching edges,
+  the date line, `orientation`, `coerce`, `ignore_malformed`, `ignore_z_value`, and `indexed_shape`). Legacy 1.0.0
+  segments remain readable and can be merged with new segments ([#60](https://github.com/emresimseeek/quorix/issues/60)).
 
 ## [1.0.1] - 2026-12-24
 
@@ -71,10 +75,6 @@ the other. Use `disable_objects` only when every node runs 1.0.1.
 - `_render/template` passes valid JSON verbatim and returns non-JSON output as text.
 - Indexing a stored `percolator` query that references an unmapped field now returns `400` unless
   `index.percolator.map_unmapped_fields_as_text` is `true` ([#42](https://github.com/emresimseeek/quorix/issues/42)).
-- `geo_shape` and `xy_shape` fields are now tessellated, quantized with Lucene-compatible edge flags, and queried across
-  all triangles of a document for `intersects`, `disjoint`, `within`, and `contains` (including holes, touching edges,
-  the date line, `orientation`, `coerce`, `ignore_malformed`, `ignore_z_value`, and `indexed_shape`). Legacy 1.0.0
-  segments remain readable and can be merged with new segments ([#60](https://github.com/emresimseeek/quorix/issues/60)).
 - A search over many indices leaves out those that cannot match, decided from the smallest and largest value of a date
   field and from `constant_keyword` values. Before, every index was searched, and counted once more to report
   `_shards.skipped` ([#44](https://github.com/emresimseeek/quorix/issues/44)).
