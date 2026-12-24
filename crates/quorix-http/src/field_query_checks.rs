@@ -186,6 +186,34 @@ pub(crate) fn check_field_queries(meta: &IndexMetadata, query: &Query) -> Quorix
                     && let Some(field) = rs.field.as_deref()
                 {
                     check_field(meta, field)?;
+                } else if let Some(ScoreFunctionKind::Decay(decay)) = &func.kind
+                    && let Some(f) = meta.mapping.get_field_path(&decay.field)
+                    && !matches!(
+                        f.field_type,
+                        FieldType::Byte
+                            | FieldType::Short
+                            | FieldType::Integer
+                            | FieldType::Long
+                            | FieldType::UnsignedLong
+                            | FieldType::Float
+                            | FieldType::Double
+                            | FieldType::HalfFloat
+                            | FieldType::ScaledFloat
+                            | FieldType::Date
+                            | FieldType::DateNanos
+                            | FieldType::GeoPoint
+                    )
+                {
+                    return Err(QuorixError::Parsing {
+                        reason: format!(
+                            "field [{}] is of type [{}], but only numeric types are supported.",
+                            decay.field,
+                            f.field_type.as_str()
+                        ),
+                        line: Some(1),
+                        col: Some(1),
+                        caused_by: None,
+                    });
                 }
             }
         }
@@ -384,6 +412,35 @@ pub(crate) fn check_field_queries(meta: &IndexMetadata, query: &Query) -> Quorix
         Query::Fuzzy(q) => check_field_query(meta, "fuzzy", &q.field)?,
         Query::MatchPhrasePrefix(q) => check_field_query(meta, "phrase prefix", &q.field)?,
         Query::Intervals(q) => check_intervals_text_only(meta, &q.field)?,
+        Query::MoreLikeThis(q) => {
+            for field_spec in &q.fields {
+                let field = strip_field_boost(field_spec);
+                if !field.contains('*')
+                    && let Some(f) = meta.mapping.get_field_path(field)
+                    && !matches!(
+                        f.field_type,
+                        FieldType::Text | FieldType::Keyword | FieldType::MatchOnlyText
+                    )
+                {
+                    return Err(query_shard(format!(
+                        "failed to create query: more_like_this only supports text/keyword fields: [{field}]"
+                    )));
+                }
+            }
+        }
+        Query::DistanceFeature(q) => {
+            if let Some(f) = meta.mapping.get_field_path(&q.field)
+                && !matches!(
+                    f.field_type,
+                    FieldType::Date | FieldType::DateNanos | FieldType::GeoPoint
+                )
+            {
+                return Err(query_shard(format!(
+                    "failed to create query: Illegal data type of [{}]![distance_feature] query can only be run on a date, date_nanos or geo_point field type!",
+                    f.field_type.as_str()
+                )));
+            }
+        }
         _ => {}
     }
     Ok(())

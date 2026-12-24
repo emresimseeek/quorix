@@ -444,7 +444,10 @@ impl<'de> QueryParser<'de> {
         self.expect_byte(b'{', "query object `{`")?;
         if self.peek_ws() == Some(b'}') {
             self.parser.read.eat(1);
-            return Err(self.error_at_prev("query object must not be empty"));
+            let (line, col) = line_col_at(self.input, self.parser.offset().saturating_sub(1));
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("query malformed, empty clause found at [{line}:{col}]"),
+            });
         }
 
         let query_name = self.read_string()?;
@@ -2533,8 +2536,10 @@ impl<'de> QueryParser<'de> {
 
     fn parse_more_like_this(&mut self, _depth: usize) -> QuorixResult<Query> {
         let mut q = MoreLikeThisQuery::default();
+        let mut fields_given = false;
         self.for_each_object_field(|this, key| match key {
             "fields" => {
+                fields_given = true;
                 q.fields = this.parse_string_array_or_single("more_like_this", "fields")?;
                 Ok(())
             }
@@ -2612,6 +2617,11 @@ impl<'de> QueryParser<'de> {
             ))),
         })?;
         if q.fields.is_empty() {
+            if fields_given {
+                return Err(
+                    self.error_at_prev("more_like_this requires 'fields' to be non-empty")
+                );
+            }
             // Without `fields` the query reads every field, as OpenSearch does.
             q.fields.push("*".to_owned());
         }

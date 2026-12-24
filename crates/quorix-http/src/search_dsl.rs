@@ -1223,9 +1223,12 @@ const IGNORED_KEYS: &[&str] = &[
 ];
 
 fn query_bytes_from_value(value: &ArenaValue<'_>) -> QuorixResult<Vec<u8>> {
-    let ArenaValue::Object(_) = value else {
+    let ArenaValue::Object(obj) = value else {
         return Err(parse_err("[query] must be an object"));
     };
+    if obj.is_empty() {
+        return Err(illegal("query malformed, empty clause found"));
+    }
     let mut out = Vec::with_capacity(128);
     write_arena_value(&mut out, value);
     Ok(out)
