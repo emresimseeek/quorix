@@ -189,10 +189,7 @@ pub fn expand_query_string_fields(
         for (name, field_type, indexed) in list_permitted_fields(segments, sec) {
             if is_searchable_field_type(&field_type, indexed) {
                 if field_type == "text" && has_prefix_field(&name) {
-                    insert_field(
-                        format!("{name}{}", quorix_index::INDEX_PREFIX_SUFFIX),
-                        1.0,
-                    );
+                    insert_field(format!("{name}{}", quorix_index::INDEX_PREFIX_SUFFIX), 1.0);
                 }
                 insert_field(name, 1.0);
             }

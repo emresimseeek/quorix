@@ -788,8 +788,13 @@ mod tests {
         assert_eq!(took, 0);
         assert_eq!(items.len(), 1);
         let text = std::str::from_utf8(items[0]).expect("utf8");
-        assert!(text.contains(r#"\"quoted\""#), "escaped quotes lost: {text}");
-        assert!(text.find("\"b\":1").unwrap() < text.find("\"a\":2").unwrap());
-        assert!(text.find("\"z\":1").unwrap() < text.find("\"a\":2").unwrap());
+        assert!(
+            text.contains(r#"\"quoted\""#),
+            "escaped quotes lost: {text}"
+        );
+        let buckets = &text[text.find("\"buckets\"").unwrap()..];
+        assert!(buckets.find("\"b\":1").unwrap() < buckets.find("\"a\":2").unwrap());
+        let grid = &text[text.find("\"grid\"").unwrap()..];
+        assert!(grid.find("\"z\":1").unwrap() < grid.find("\"a\":2").unwrap());
     }
 }

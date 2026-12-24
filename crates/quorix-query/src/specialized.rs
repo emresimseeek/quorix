@@ -1149,17 +1149,11 @@ pub fn rewrite_more_like_this(
 ) -> QuorixResult<Query> {
     let expanded_fields: Vec<String>;
     let q = if q.fields.iter().any(|f| f.contains(['*', '?'])) {
-        let include_hidden_prefix = !matches!(
-            q.match_type,
-            MultiMatchType::Phrase | MultiMatchType::PhrasePrefix | MultiMatchType::BoolPrefix
-        );
         expanded_fields =
             crate::query_string::expand_query_string_fields(&q.fields, None, segments, sec)?
                 .into_iter()
                 .map(|f| f.name)
-                .filter(|name| {
-                    include_hidden_prefix || !quorix_index::is_hidden_text_subfield(name)
-                })
+                .filter(|name| !quorix_index::is_hidden_text_subfield(name))
                 .collect();
         let mut owned = q.clone();
         owned.fields = expanded_fields;

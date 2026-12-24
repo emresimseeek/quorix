@@ -1074,24 +1074,24 @@ fn prepare_phrase_state<'a>(
         && group_phrase_slots(&tokens).len() >= 2
         && !tokens_have_gaps(&tokens)
     {
-            let candidate = format!("{field}{}", quorix_index::FAST_PHRASE_SUFFIX);
-            if let Some(pfid) = segment.field_id_by_name(&candidate, sec)
-                && segment
-                    .field_info(pfid, sec)
-                    .is_some_and(|fi| fi.indexed && fi.has_positions)
-            {
-                phrase_field_name = candidate;
-                (
-                    pfid,
-                    phrase_field_name.as_str(),
-                    build_query_shingles(&tokens),
-                )
-            } else {
-                (fid, field, tokens)
-            }
+        let candidate = format!("{field}{}", quorix_index::FAST_PHRASE_SUFFIX);
+        if let Some(pfid) = segment.field_id_by_name(&candidate, sec)
+            && segment
+                .field_info(pfid, sec)
+                .is_some_and(|fi| fi.indexed && fi.has_positions)
+        {
+            phrase_field_name = candidate;
+            (
+                pfid,
+                phrase_field_name.as_str(),
+                build_query_shingles(&tokens),
+            )
         } else {
             (fid, field, tokens)
-        };
+        }
+    } else {
+        (fid, field, tokens)
+    };
 
     let (Some(dict), Some(postings)) = (segment.term_dict(fid, sec), segment.postings(fid, sec))
     else {
