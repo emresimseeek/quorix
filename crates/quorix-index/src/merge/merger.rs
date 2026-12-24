@@ -24,8 +24,9 @@ use tokio::sync::oneshot;
 
 use crate::bkd::{
     BKD_INNER_HEADER_LEN, BKD_INNER_NODE_LEN, BKD_KEY_BYTES_1D, BKD_LEAF_ALIGN,
-    BKD_LEAF_HEADER_LEN, BkdFieldBuilder, BkdKeyKind, BkdLeafHeader, BkdSectionReader,
-    BkdSectionWriter, decode_date_millis_key, decode_f64_key, decode_i64_key, decode_u64_key,
+    BKD_LEAF_HEADER_LEN, BkdError, BkdFieldBuilder, BkdKeyKind, BkdLeafHeader, BkdNdFieldBuilder,
+    BkdNdKeyKind, BkdSectionReader, BkdSectionWriter, decode_date_millis_key, decode_f64_key,
+    decode_i64_key, decode_u64_key,
 };
 use crate::block_join::{BlockJoinReader, BlockJoinWriter};
 use crate::doc_values::{
@@ -1978,6 +1979,7 @@ fn merge_bkd_section(
     let mut section_bytes_per_seg: Vec<Option<&[u8]>> = Vec::with_capacity(inputs.len());
     let mut readers: Vec<Option<BkdSectionReader<'_>>> = Vec::with_capacity(inputs.len());
     let mut field_kinds: BTreeMap<u32, BkdKeyKind> = BTreeMap::new();
+    let mut nd_kinds: BTreeMap<u32, u8> = BTreeMap::new();
 
     for input in inputs {
         if input.qseg.section_entry(SectionKind::BkdPoints).is_none() {
@@ -1988,6 +1990,19 @@ fn merge_bkd_section(
         let payload = input.qseg.verify_section(SectionKind::BkdPoints)?;
         let reader = BkdSectionReader::open(payload)?;
         for entry in reader.field_entries() {
+            if BkdNdKeyKind::try_from_u8(entry.key_kind).is_ok() {
+                let existing = *nd_kinds.entry(entry.field_id).or_insert(entry.key_kind);
+                if existing != entry.key_kind {
+                    return Err(QuorixError::StorageCorruption {
+                        reason: format!(
+                            "incompatible BKD key_kind for field_id {}: {existing} vs {}",
+                            entry.field_id, entry.key_kind
+                        ),
+                        caused_by: None,
+                    });
+                }
+                continue;
+            }
             let kind = entry.key_kind()?;
             if let Some(&existing_kind) = field_kinds.get(&entry.field_id) {
                 if existing_kind != kind {
@@ -2007,7 +2022,7 @@ fn merge_bkd_section(
         readers.push(Some(reader));
     }
 
-    if field_kinds.is_empty() {
+    if field_kinds.is_empty() && nd_kinds.is_empty() {
         return Ok(());
     }
 
@@ -2063,10 +2078,63 @@ fn merge_bkd_section(
         }
         bkd_writer.add_field_builder(field.builder)?;
     }
+    for (&field_id, &kind) in &nd_kinds {
+        let builder = merge_bkd_nd_field(field_id, kind, &readers, per_seg_remaps)?;
+        if !builder.is_empty() {
+            bkd_writer.add_nd_field_builder(builder)?;
+        }
+    }
 
     let bkd_payload = bkd_writer.finish()?;
     qseg_writer.add_section(SectionKind::BkdPoints, bkd_payload)?;
     Ok(())
+}
+
+/// Merges every live point of a multi-dimensional field (`geo_point`, `geo_shape`, `ip`, ...).
+fn merge_bkd_nd_field(
+    field_id_raw: u32,
+    kind: u8,
+    readers: &[Option<BkdSectionReader<'_>>],
+    per_seg_remaps: &[Vec<u32>],
+) -> QuorixResult<BkdNdFieldBuilder> {
+    let field_id = FieldId::new(field_id_raw);
+    let mut builder = BkdNdFieldBuilder::new(field_id, BkdNdKeyKind::try_from_u8(kind)?)?;
+    for (seg_idx, reader) in readers.iter().enumerate() {
+        let Some(reader) = reader else {
+            continue;
+        };
+        if !reader
+            .field_entries()
+            .iter()
+            .any(|e| e.field_id == field_id_raw)
+        {
+            continue;
+        }
+        let Some(nd) = reader.nd_field_unverified(field_id)? else {
+            continue;
+        };
+        let remap = &per_seg_remaps[seg_idx];
+        nd.for_each_point(|old_doc, key| {
+            let new_doc = *remap
+                .get(old_doc as usize)
+                .ok_or_else(|| BkdError::CorruptLeaf {
+                    reason: format!("BKD leaf doc_id {old_doc} out of range"),
+                })?;
+            if new_doc == DELETED_DOC_ID {
+                return Ok(());
+            }
+            match <[u8; 8]>::try_from(key) {
+                Ok(key8) => builder.add_raw_key_8(new_doc, key8),
+                Err(_) => {
+                    let key16 = <[u8; 16]>::try_from(key).map_err(|_| BkdError::CorruptLeaf {
+                        reason: "unexpected ND key width".to_owned(),
+                    })?;
+                    builder.add_raw_key_16(new_doc, key16)
+                }
+            }
+        })?;
+    }
+    Ok(builder)
 }
 
 /// Live points of one input's BKD field, read leaf by leaf in `(key, new doc)` order.

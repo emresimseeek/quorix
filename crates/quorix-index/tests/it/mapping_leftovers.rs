@@ -277,8 +277,7 @@ fn disable_objects_survives_template_merges() {
 
     let leg_resolved = resolve_template(&state, "leg-1").expect("resolve legacy");
     let leg_body = merge_create_index_body(&leg_resolved, b"{}").expect("merge legacy body");
-    let leg_mapping =
-        parse_create_index_mapping("leg-1", &leg_body).expect("parse legacy mapping");
+    let leg_mapping = parse_create_index_mapping("leg-1", &leg_body).expect("parse legacy mapping");
     assert!(leg_mapping.disable_objects);
     assert!(leg_mapping.fields.contains_key("x.y"));
     assert!(leg_mapping.fields.contains_key("z.w"));

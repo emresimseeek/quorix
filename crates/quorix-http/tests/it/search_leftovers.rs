@@ -693,3 +693,192 @@ async fn sort_numeric_type_missing_precision_and_search_after() {
 
     n.shutdown().await;
 }
+
+/// Segments of every field type merge, and queries find the same documents afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn segments_with_every_field_type_merge() {
+    let n = node().await;
+    let range = |gte: Value, lte: Value| json!({"gte": gte, "lte": lte});
+    // Type, extra mapping parameters, the values of two documents, a query that finds the first.
+    let cases: Vec<(&str, Value, Value, Value, Value)> = vec![
+        (
+            "ip",
+            json!({}),
+            json!("10.0.0.1"),
+            json!("192.168.1.9"),
+            json!({"term": {"f": "10.0.0.0/8"}}),
+        ),
+        (
+            "ip",
+            json!({}),
+            json!("2001:db8::1"),
+            json!("10.0.0.1"),
+            json!({"term": {"f": "2001:db8::/32"}}),
+        ),
+        (
+            "geo_point",
+            json!({}),
+            json!({"lat": 41.0, "lon": 29.0}),
+            json!({"lat": -33.0, "lon": 151.0}),
+            json!({"geo_distance": {"distance": "10km", "f": {"lat": 41.0, "lon": 29.0}}}),
+        ),
+        (
+            "geo_shape",
+            json!({}),
+            json!("POINT (10 10)"),
+            json!("POLYGON ((50 50, 52 50, 52 52, 50 52, 50 50))"),
+            json!({"geo_shape": {"f": {"shape": {"type": "envelope", "coordinates": [[9.0, 11.0], [11.0, 9.0]]}}}}),
+        ),
+        (
+            "text",
+            json!({}),
+            json!("red fox"),
+            json!("blue bird"),
+            json!({"match": {"f": "fox"}}),
+        ),
+        (
+            "keyword",
+            json!({}),
+            json!("a"),
+            json!("b"),
+            json!({"term": {"f": "a"}}),
+        ),
+        (
+            "wildcard",
+            json!({}),
+            json!("alpha"),
+            json!("beta"),
+            json!({"wildcard": {"f": "al*"}}),
+        ),
+        (
+            "long",
+            json!({}),
+            json!(1),
+            json!(100),
+            json!({"range": {"f": {"lt": 5}}}),
+        ),
+        (
+            "unsigned_long",
+            json!({}),
+            json!(1),
+            json!(100),
+            json!({"range": {"f": {"lt": 5}}}),
+        ),
+        (
+            "double",
+            json!({}),
+            json!(1.5),
+            json!(100.5),
+            json!({"range": {"f": {"lt": 5}}}),
+        ),
+        (
+            "half_float",
+            json!({}),
+            json!(1.5),
+            json!(100.5),
+            json!({"range": {"f": {"lt": 5}}}),
+        ),
+        (
+            "scaled_float",
+            json!({"scaling_factor": 100}),
+            json!(1.5),
+            json!(100.5),
+            json!({"range": {"f": {"lt": 5}}}),
+        ),
+        (
+            "boolean",
+            json!({}),
+            json!(true),
+            json!(false),
+            json!({"term": {"f": true}}),
+        ),
+        (
+            "date",
+            json!({}),
+            json!("2026-01-01"),
+            json!("2027-01-01"),
+            json!({"range": {"f": {"lt": "2026-06-01"}}}),
+        ),
+        (
+            "date_nanos",
+            json!({}),
+            json!("2026-01-01T00:00:00.000000001Z"),
+            json!("2027-01-01T00:00:00Z"),
+            json!({"range": {"f": {"lt": "2026-06-01"}}}),
+        ),
+        (
+            "integer_range",
+            json!({}),
+            range(json!(1), json!(5)),
+            range(json!(50), json!(60)),
+            json!({"term": {"f": 3}}),
+        ),
+        (
+            "date_range",
+            json!({}),
+            range(json!("2026-01-01"), json!("2026-02-01")),
+            range(json!("2027-01-01"), json!("2027-02-01")),
+            json!({"range": {"f": {"lt": "2026-06-01"}}}),
+        ),
+        (
+            "ip_range",
+            json!({}),
+            json!("10.0.0.0/8"),
+            json!("192.168.0.0/16"),
+            json!({"term": {"f": "10.1.1.1"}}),
+        ),
+        (
+            "flat_object",
+            json!({}),
+            json!({"k": "x"}),
+            json!({"k": "y"}),
+            json!({"term": {"f.k": "x"}}),
+        ),
+        (
+            "knn_vector",
+            json!({"dimension": 2}),
+            json!([1.0, 1.0]),
+            json!([90.0, 90.0]),
+            json!({"knn": {"f": {"vector": [1.0, 1.0], "k": 1}}}),
+        ),
+    ];
+    for (i, (kind, extra, first, second, query)) in cases.into_iter().enumerate() {
+        let index = format!("m{i}");
+        let mut field = json!({"type": kind});
+        for (key, value) in extra.as_object().expect("parameters") {
+            field[key] = value.clone();
+        }
+        put(
+            &n,
+            &index,
+            json!({
+                "settings": {"number_of_shards": 1, "number_of_replicas": 0, "index.knn": kind == "knn_vector"},
+                "mappings": {"properties": {"f": field}}
+            }),
+        )
+        .await;
+        // Every bulk request is one segment; document 1 is written twice, so one copy is deleted.
+        bulk(&n, &index, &[("1", json!({"f": second.clone()}))]).await;
+        bulk(&n, &index, &[("1", json!({"f": first}))]).await;
+        bulk(&n, &index, &[("2", json!({"f": second})), ("3", json!({}))]).await;
+
+        let path = format!("/{index}/_forcemerge?max_num_segments=1");
+        let (status, reply) = n.call("POST", &path, "").await;
+        assert_eq!(status, StatusCode::OK, "{kind}: {reply}");
+        let (_, rows) = n
+            .call("GET", &format!("/_cat/segments/{index}?format=json"), "")
+            .await;
+        assert_eq!(rows.as_array().map(Vec::len), Some(1), "{kind}: {rows}");
+        let body = json!({"query": query}).to_string();
+        let (status, reply) = n.call("POST", &format!("/{index}/_search"), &body).await;
+        assert_eq!(status, StatusCode::OK, "{kind}: {reply}");
+        let ids: Vec<&str> = reply["hits"]["hits"]
+            .as_array()
+            .expect("hits")
+            .iter()
+            .filter_map(|h| h["_id"].as_str())
+            .collect();
+        assert_eq!(ids, ["1"], "{kind}: {reply}");
+    }
+    n.shutdown().await;
+}

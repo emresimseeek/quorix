@@ -782,6 +782,35 @@ impl<'a> BkdNdFieldReader<'a> {
         self.leaf_count
     }
 
+    /// Calls `visit(doc_id, key)` for every indexed point, leaf by leaf.
+    pub fn for_each_point<F>(&self, mut visit: F) -> Result<(), BkdError>
+    where
+        F: FnMut(u32, &[u8]) -> Result<(), BkdError>,
+    {
+        let mut stack_blocks = [[0u32; BLOCK_LEN]; STACK_BP128_BLOCKS];
+        let mut docs = Vec::new();
+        for leaf_idx in 0..self.leaf_count {
+            let leaf_bytes = self.leaf_slice(leaf_idx)?;
+            let header = self.decode_leaf_header(leaf_bytes)?;
+            self.decode_leaf_docs_into(header, leaf_bytes, &mut stack_blocks, &mut docs)?;
+            let cpl = usize::from(header.common_prefix_len);
+            let suffix_len = self.key_bytes - cpl;
+            let doc_end = BKD_LEAF_HEADER_LEN + header.doc_stream_len as usize;
+            let prefix = &leaf_bytes[doc_end..doc_end + cpl];
+            let suffixes = &leaf_bytes[doc_end + cpl..doc_end + cpl + docs.len() * suffix_len];
+            let mut key = [0u8; BKD_KEY_BYTES_16];
+            key[..cpl].copy_from_slice(prefix);
+            for (idx, &doc_id) in docs.iter().enumerate() {
+                if suffix_len > 0 {
+                    key[cpl..self.key_bytes]
+                        .copy_from_slice(&suffixes[idx * suffix_len..(idx + 1) * suffix_len]);
+                }
+                visit(doc_id, &key[..self.key_bytes])?;
+            }
+        }
+        Ok(())
+    }
+
     /// Returns the root minimum packed bytes (`&[..key_bytes]`).
     #[must_use]
     pub fn root_min_packed(&self) -> &[u8] {
