@@ -7,8 +7,9 @@ use std::sync::Arc;
 
 use quorix_common::{FieldId, SegmentUlid};
 use quorix_index::lucene_shape::{
-    Coder, Part, QueryShape, Relation, ShapeOptions, parse_for_index, parse_query_shape,
-    triangles_of, Tri, TriKind,
+    Coder, Part, QueryShape, Relation, ShapeOptions, Tri, TriKind, decode_triangle,
+    decode_tris_payload, encode_triangle, encode_tris_payload, parse_for_index, parse_query_shape,
+    tessellate_polygon, triangles_of,
 };
 use quorix_index::{
     BkdNdFieldBuilder, BkdNdKeyKind, BkdSectionReader, BkdSectionWriter, CompactionOptions,
@@ -168,13 +169,11 @@ fn shape_options_and_malformed_inputs_never_panic() {
     let _ = parse_for_index(r#"{"type":"Polygon","coordinates":[]}"#, &strict);
     assert!(parse_for_index("POINT (NaN 0)", &strict).is_err());
     assert!(parse_for_index("POINT (Infinity 0)", &strict).is_err());
-    let deep = format!(
-        "{}{}{}",
-        "[".repeat(20),
-        "0,0",
-        "]".repeat(20)
+    let deep = format!("{}{}{}", "[".repeat(20), "0,0", "]".repeat(20));
+    let _ = parse_for_index(
+        &format!(r#"{{"type":"Polygon","coordinates":{deep}}}"#),
+        &strict,
     );
-    let _ = parse_for_index(&format!(r#"{{"type":"Polygon","coordinates":{deep}}}"#), &strict);
     // Circle near pole never produces NaN bbox.
     let polar_circle = QueryShape::new(
         &[Part::Circle {
@@ -189,96 +188,269 @@ fn shape_options_and_malformed_inputs_never_panic() {
 }
 
 #[test]
-fn old_1_0_0_shape_segment_reads_and_merges_with_new_marker() {
+fn merge_copies_encoded_triangles_without_recomputing() {
     let fid_geo = FieldId::new(40);
     let fid_xy = FieldId::new(41);
-    let ulid_old = SegmentUlid::from_bytes([1u8; 16]);
-    let ulid_new = SegmentUlid::from_bytes([2u8; 16]);
+    let ulid_a = SegmentUlid::from_bytes([1u8; 16]);
+    let ulid_b = SegmentUlid::from_bytes([2u8; 16]);
     let ulid_merged = SegmentUlid::from_bytes([3u8; 16]);
 
-    // Build an old-format (1.0.0) segment using BkdNdKeyKind::GeoShape (7) and XyShape (8).
-    let old_qseg = {
-        let mut bkd = BkdSectionWriter::new();
-        let mut g = BkdNdFieldBuilder::new(fid_geo, BkdNdKeyKind::GeoShape).unwrap();
-        g.add_geo_shape(
-            0,
-            &Geometry::Point(Coord2D::new(28.9, 41.0)),
-        )
-        .unwrap();
-        bkd.add_nd_field_builder(g).unwrap();
+    let tri_geo = Tri::new((10, 20), (30, 20), (20, 40), [true, false, true]);
+    let tri_xy = Tri::new((0, 0), (100, 0), (50, 80), [true, true, false]);
+    let enc_geo = encode_triangle(&tri_geo);
+    let enc_xy = encode_triangle(&tri_xy);
 
-        let mut x = BkdNdFieldBuilder::new(fid_xy, BkdNdKeyKind::XyShape).unwrap();
-        x.add_xy_shape(0, &Geometry::Point(Coord2D::new(5.0, 5.0)))
-            .unwrap();
-        bkd.add_nd_field_builder(x).unwrap();
-
-        let mut w = QsegWriter::new(ulid_old, 1).unwrap();
-        w.add_section(SectionKind::BkdPoints, bkd.finish().unwrap())
-            .unwrap();
-        Arc::new(QsegReader::open_owned(w.into_bytes().unwrap().0).unwrap())
-    };
-
-    // Build a new-format segment using BkdNdKeyKind::GeoShapeTri (9) and XyShapeTri (10).
-    let new_qseg = {
+    let make_seg = |ulid: SegmentUlid| {
         let mut bkd = BkdSectionWriter::new();
         let mut g = BkdNdFieldBuilder::new(fid_geo, BkdNdKeyKind::GeoShapeTri).unwrap();
-        g.add_raw_key_16(0, [1u8; 16]).unwrap();
+        g.add_raw_key_28(0, enc_geo).unwrap();
         bkd.add_nd_field_builder(g).unwrap();
 
         let mut x = BkdNdFieldBuilder::new(fid_xy, BkdNdKeyKind::XyShapeTri).unwrap();
-        x.add_raw_key_16(0, [2u8; 16]).unwrap();
+        x.add_raw_key_28(0, enc_xy).unwrap();
         bkd.add_nd_field_builder(x).unwrap();
 
-        let mut w = QsegWriter::new(ulid_new, 1).unwrap();
+        let mut w = QsegWriter::new(ulid, 1).unwrap();
         w.add_section(SectionKind::BkdPoints, bkd.finish().unwrap())
             .unwrap();
         Arc::new(QsegReader::open_owned(w.into_bytes().unwrap().0).unwrap())
     };
 
-    // Old segment keeps legacy discriminants.
-    let old_bkd = BkdSectionReader::open(old_qseg.verify_section(SectionKind::BkdPoints).unwrap())
-        .unwrap();
-    assert_eq!(
-        old_bkd.nd_field_unverified(fid_geo).unwrap().unwrap().key_kind(),
-        BkdNdKeyKind::GeoShape
-    );
-    assert_eq!(
-        old_bkd.nd_field_unverified(fid_xy).unwrap().unwrap().key_kind(),
-        BkdNdKeyKind::XyShape
-    );
-
-    // Merge old + new; merged segment must carry the new triangle markers and both docs.
     let inputs = vec![
-        MergeSegmentInput::new(old_qseg, LiveDocs::new_all_live(ulid_old, 1).unwrap()).unwrap(),
-        MergeSegmentInput::new(new_qseg, LiveDocs::new_all_live(ulid_new, 1).unwrap()).unwrap(),
+        MergeSegmentInput::new(make_seg(ulid_a), LiveDocs::new_all_live(ulid_a, 1).unwrap())
+            .unwrap(),
+        MergeSegmentInput::new(make_seg(ulid_b), LiveDocs::new_all_live(ulid_b, 1).unwrap())
+            .unwrap(),
     ];
-    let merged_writer = match compact_segments(&inputs, ulid_merged, &CompactionOptions::default())
-        .unwrap()
-    {
-        CompactionResult::Merged { writer, .. } => writer,
-        _ => panic!("expected merged segment"),
-    };
+    let merged_writer =
+        match compact_segments(&inputs, ulid_merged, &CompactionOptions::default()).unwrap() {
+            CompactionResult::Merged { writer, .. } => writer,
+            _ => panic!("expected merged segment"),
+        };
     let merged = QsegReader::open_owned(merged_writer.into_bytes().unwrap().0).unwrap();
     let merged_bkd =
         BkdSectionReader::open(merged.verify_section(SectionKind::BkdPoints).unwrap()).unwrap();
 
     let g_nd = merged_bkd.nd_field_unverified(fid_geo).unwrap().unwrap();
     assert_eq!(g_nd.key_kind(), BkdNdKeyKind::GeoShapeTri);
+    let mut g_keys = Vec::new();
+    g_nd.for_each_point(|_, k| {
+        g_keys.push(k.to_vec());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(g_keys.len(), 2);
+    assert!(g_keys.iter().all(|k| k.as_slice() == enc_geo));
+
+    let x_nd = merged_bkd.nd_field_unverified(fid_xy).unwrap().unwrap();
+    assert_eq!(x_nd.key_kind(), BkdNdKeyKind::XyShapeTri);
+    let mut x_keys = Vec::new();
+    x_nd.for_each_point(|_, k| {
+        x_keys.push(k.to_vec());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(x_keys.len(), 2);
+    assert!(x_keys.iter().all(|k| k.as_slice() == enc_xy));
+}
+
+#[test]
+fn legacy_shape_segments_keep_16_byte_key_kind_on_merge() {
+    let fid_geo = FieldId::new(40);
+    let ulid_a = SegmentUlid::from_bytes([11u8; 16]);
+    let ulid_b = SegmentUlid::from_bytes([12u8; 16]);
+    let ulid_merged = SegmentUlid::from_bytes([13u8; 16]);
+
+    let make_legacy = |ulid: SegmentUlid| {
+        let mut bkd = BkdSectionWriter::new();
+        let mut g = BkdNdFieldBuilder::new(fid_geo, BkdNdKeyKind::GeoShape).unwrap();
+        g.add_geo_shape(0, &Geometry::Point(Coord2D::new(28.9, 41.0)))
+            .unwrap();
+        bkd.add_nd_field_builder(g).unwrap();
+        let mut w = QsegWriter::new(ulid, 1).unwrap();
+        w.add_section(SectionKind::BkdPoints, bkd.finish().unwrap())
+            .unwrap();
+        Arc::new(QsegReader::open_owned(w.into_bytes().unwrap().0).unwrap())
+    };
+    let inputs = vec![
+        MergeSegmentInput::new(
+            make_legacy(ulid_a),
+            LiveDocs::new_all_live(ulid_a, 1).unwrap(),
+        )
+        .unwrap(),
+        MergeSegmentInput::new(
+            make_legacy(ulid_b),
+            LiveDocs::new_all_live(ulid_b, 1).unwrap(),
+        )
+        .unwrap(),
+    ];
+    let merged_writer =
+        match compact_segments(&inputs, ulid_merged, &CompactionOptions::default()).unwrap() {
+            CompactionResult::Merged { writer, .. } => writer,
+            _ => panic!("expected merged segment"),
+        };
+    let merged = QsegReader::open_owned(merged_writer.into_bytes().unwrap().0).unwrap();
+    let merged_bkd =
+        BkdSectionReader::open(merged.verify_section(SectionKind::BkdPoints).unwrap()).unwrap();
+    let g_nd = merged_bkd.nd_field_unverified(fid_geo).unwrap().unwrap();
+    assert_eq!(g_nd.key_kind(), BkdNdKeyKind::GeoShape);
     let mut g_count = 0usize;
-    g_nd.for_each_point(|_, _| {
+    g_nd.for_each_point(|_, k| {
+        assert_eq!(k.len(), 16);
         g_count += 1;
         Ok(())
     })
     .unwrap();
     assert_eq!(g_count, 2);
+}
 
-    let x_nd = merged_bkd.nd_field_unverified(fid_xy).unwrap().unwrap();
-    assert_eq!(x_nd.key_kind(), BkdNdKeyKind::XyShapeTri);
-    let mut x_count = 0usize;
-    x_nd.for_each_point(|_, _| {
-        x_count += 1;
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(x_count, 2);
+#[test]
+fn encode_decode_triangle_roundtrip_and_payload() {
+    let tris = vec![
+        Tri::new((0, 0), (100, 0), (50, 80), [true, false, true]),
+        Tri::new(
+            (-1000, -500),
+            (-1000, 500),
+            (200, -100),
+            [false, true, true],
+        ),
+        Tri::new((42, -7), (42, -7), (42, -7), [true, true, true]),
+        Tri::new((10, 10), (20, 20), (10, 10), [true, false, true]),
+    ];
+    for t in &tris {
+        let bytes = encode_triangle(t);
+        let decoded = decode_triangle(&bytes).expect("decode triangle");
+        assert_eq!(decoded.kind, t.kind);
+    }
+    let payload = encode_tris_payload(&tris);
+    let raw = decode_tris_payload(&payload).expect("decode payload");
+    assert_eq!(raw.len(), tris.len());
+}
+
+#[test]
+fn tessellator_lucene_bug_regressions() {
+    // LUCENE-8559
+    let shell_8559 = vec![
+        (-0.1348674, 51.7458255),
+        (-0.1345884, 51.7455067),
+        (-0.1329898, 51.745314),
+        (-0.1326358, 51.745314),
+        (-0.1324105, 51.744404),
+        (-0.131981, 51.7444423),
+        (-0.1312196, 51.7445102),
+        (-0.1310908, 51.7456794),
+        (-0.1319706, 51.7460713),
+        (-0.1343095, 51.7465828),
+        (-0.1348674, 51.7458255),
+    ];
+    let hole_8559 = vec![
+        (-0.1322388, 51.7447959),
+        (-0.1322388, 51.7454336),
+        (-0.1318633, 51.7457126),
+        (-0.1313912, 51.7456262),
+        (-0.1318985, 51.7448032),
+        (-0.1322388, 51.7447959),
+    ];
+    let tris =
+        tessellate_polygon(&shell_8559, &[hole_8559], Coder::GEO, true).expect("LUCENE-8559");
+    assert!(!tris.is_empty());
+
+    // Self-intersecting bowtie
+    let bowtie = vec![(0.0, 0.0), (1.0, 1.0), (0.0, 1.0), (1.0, 0.0), (0.0, 0.0)];
+    let err = tessellate_polygon(&bowtie, &[], Coder::GEO, true).unwrap_err();
+    assert_eq!(err, "Polygon self-intersection at lat=0.5 lon=0.5");
+    let err2 = tessellate_polygon(&bowtie, &[], Coder::GEO, false).unwrap_err();
+    assert_eq!(
+        err2,
+        "Unable to Tessellate shape. Possible malformed shape detected."
+    );
+
+    // Collinear polygon
+    let col = vec![
+        (18.9401790919516, -33.9681188869036),
+        (18.9401790919516, -33.9681188869036),
+        (18.9401790919517, -33.9681188869036),
+        (18.9401790919517, -33.9681188869036),
+        (18.9401790919516, -33.9681188869036),
+    ];
+    let err3 = tessellate_polygon(&col, &[], Coder::GEO, true).unwrap_err();
+    assert_eq!(err3, "at least three non-collinear points required");
+
+    // Disjoint hole
+    let shell_d = vec![
+        (172.42, 51.3),
+        (180.0, 51.3),
+        (180.0, 71.4),
+        (172.42, 71.4),
+        (172.42, 51.3),
+    ];
+    let hole_d = vec![
+        (-180.0, 51.3),
+        (-129.99, 51.3),
+        (-129.99, 71.4),
+        (-180.0, 71.4),
+        (-180.0, 51.3),
+    ];
+    assert!(tessellate_polygon(&shell_d, &[hole_d], Coder::GEO, true).is_err());
+
+    // Large polygon (> 20,000 vertices) succeeds without artificial vertex limit.
+    let n = 22_000usize;
+    let mut big = Vec::with_capacity(n + 1);
+    for i in 0..n {
+        let ang = std::f64::consts::TAU * (i as f64) / (n as f64);
+        big.push((ang.cos() * 10.0, ang.sin() * 10.0));
+    }
+    big.push(big[0]);
+    let big_tris = tessellate_polygon(&big, &[], Coder::GEO, false).expect("22k vertex polygon");
+    assert_eq!(big_tris.len(), n - 2);
+}
+
+#[test]
+fn tessellator_area_and_original_edges_property() {
+    let poly_area = |ring: &[(f64, f64)]| -> f64 {
+        let mut s = 0.0;
+        for w in ring.windows(2) {
+            s += w[0].0 * w[1].1 - w[1].0 * w[0].1;
+        }
+        (s / 2.0).abs()
+    };
+    let tri_area = |t: &Tri| -> f64 {
+        let c = Coder::GEO;
+        let p = |i: usize| (c.dec_x(t.v[i].0), c.dec_y(t.v[i].1));
+        let (a, b, cc) = (p(0), p(1), p(2));
+        ((b.0 - a.0) * (cc.1 - a.1) - (cc.0 - a.0) * (b.1 - a.1)).abs() / 2.0
+    };
+    // Deterministic xorshift PRNG for star-shaped polygons.
+    let mut seed = 0x5EED_1234_u64;
+    let mut next_f64 = || -> f64 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed as f64) / (u64::MAX as f64)
+    };
+    for case in 0..25 {
+        let n = 6 + (case % 15);
+        let mut shell = Vec::with_capacity(n + 1);
+        for i in 0..n {
+            let ang = std::f64::consts::TAU * (i as f64) / (n as f64);
+            let r = 2.0 + next_f64() * 8.0;
+            shell.push((r * ang.cos(), r * ang.sin()));
+        }
+        shell.push(shell[0]);
+        let tris = tessellate_polygon(&shell, &[], Coder::GEO, true).expect("valid star polygon");
+        let sum_a: f64 = tris.iter().map(tri_area).sum();
+        let expected_a = poly_area(&shell);
+        assert!(
+            (sum_a - expected_a).abs() < 1e-3,
+            "case {case}: sum_a={sum_a} expected_a={expected_a}"
+        );
+        let orig_edges = tris
+            .iter()
+            .map(|t| t.edge.iter().filter(|&&f| f).count())
+            .sum::<usize>();
+        assert_eq!(
+            orig_edges, n,
+            "case {case}: expected {n} original edges, got {orig_edges}"
+        );
+    }
 }
