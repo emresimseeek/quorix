@@ -7,9 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-24
+
+Repairs and closer answers. Data and clusters of 1.0.0 are used as they are; the nodes of a cluster can be updated one after
+the other. Use `disable_objects` only when every node runs 1.0.1.
+
+### Added
+
+- The immutable mapping parameter `disable_objects`, at the root and on `object` and `nested` fields
+  ([#43](https://github.com/emresimseeek/quorix/issues/43)).
+
 ### Changed
 
-- The Docker Compose files and the Helm chart use the released image `ghcr.io/emresimseeek/quorix:1.0.0` by default.
+- The Docker Compose files and the Helm chart use the released image by default.
 - Quorix is licensed under Apache-2.0 only. Version 1.0.0 stays available under MIT or Apache-2.0.
 
 ### Fixed
@@ -54,8 +64,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Painless now supports the `Character` static fields and methods and casts one-character string constants to `char`.
 - The default Painless loop limit is now `1000000` (shared across nested loops), matching OpenSearch.
 - `_render/template` passes valid JSON verbatim and returns non-JSON output as text.
-- Added the immutable `disable_objects` mapping parameter at the root and on `object`/`nested` fields
-  ([#43](https://github.com/emresimseeek/quorix/issues/43)).
 - Indexing a stored `percolator` query that references an unmapped field now returns `400` unless
   `index.percolator.map_unmapped_fields_as_text` is `true` ([#42](https://github.com/emresimseeek/quorix/issues/42)).
 - A search over many indices leaves out those that cannot match, decided from the smallest and largest value of a date
@@ -148,5 +156,6 @@ Answers were compared with OpenSearch 3.10.1; what still differs is listed in th
   ([#47](https://github.com/emresimseeek/quorix/issues/47)).
 - Side cases of finished features are collected in [#38](https://github.com/emresimseeek/quorix/issues/38).
 
-[Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/emresimseeek/quorix/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/emresimseeek/quorix/releases/tag/v1.0.0

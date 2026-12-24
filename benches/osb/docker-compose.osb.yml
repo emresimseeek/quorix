@@ -21,7 +21,7 @@ services:
       - os_data:/usr/share/opensearch/data
 
   quorix:
-    image: ${QUORIX_IMAGE:-quorix:1.0.0}
+    image: ${QUORIX_IMAGE:-quorix:1.0.1}
     container_name: quorix-osb-quorix
     mem_limit: ${OSB_MEM_LIMIT:-8g}
     ulimits:
