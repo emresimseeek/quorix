@@ -75,20 +75,30 @@ fn constant_score(mut clauses: Vec<Query>, boost: f32) -> Query {
     }
 }
 
+fn has_constant_keyword(fields: &std::collections::BTreeMap<String, FieldMapping>) -> bool {
+    fields.values().any(|field| {
+        field.field_type == FieldType::ConstantKeyword || has_constant_keyword(&field.sub_fields)
+    })
+}
+
 /// The query that `q` stands for when its field is a pattern, or an object with a
 /// `constant_keyword` below it; `None` when `q` runs as it is.
 pub(crate) fn expand(q: &ExistsQuery, mapping: &IndexMapping) -> QuorixResult<Option<Query>> {
     let mut all = Vec::new();
     leaves("", &mapping.fields, &mut all);
     if !q.field.contains('*') {
-        let prefix = format!("{}.", q.field);
-        let is_object = mapping
-            .get_field_path(&q.field)
-            .is_some_and(|f| f.field_type == FieldType::Object);
-        let holds_constant = is_object
-            && all.iter().any(|(path, field)| {
-                field.field_type == FieldType::ConstantKeyword && path.starts_with(&prefix)
+        if let Some(error) = refused(&q.field) {
+            return Err(error);
+        }
+        if q.field == "_source" {
+            return Err(QuorixError::IllegalArgument {
+                reason: "The _source field is not searchable".to_owned(),
             });
+        }
+        let holds_constant = mapping.get_field_path(&q.field).is_some_and(|f| {
+            matches!(f.field_type, FieldType::Object | FieldType::Nested)
+                && has_constant_keyword(&f.sub_fields)
+        });
         return Ok(holds_constant.then(|| constant_score(vec![Query::match_all()], q.boost)));
     }
     let underscore = q.field.starts_with('_');

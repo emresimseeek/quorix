@@ -487,7 +487,7 @@ async fn multi_match_slop_max_score_and_rank_feature() {
     let (status, reply) = search(&n, "/rf1/_search", json!({"sort": ["rank"]})).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
     assert!(
-        reply["error"]["reason"]
+        reply["error"]["root_cause"][0]["reason"]
             .as_str()
             .is_some_and(|r| r.contains("do not support sorting, scripting or aggregating")),
         "{reply}"
@@ -687,7 +687,7 @@ async fn sort_numeric_type_missing_precision_and_search_after() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
     assert_eq!(
-        reply["error"]["reason"],
+        reply["error"]["root_cause"][0]["reason"],
         "trying to convert a known date time formatter to a nanosecond one, wrong field used?"
     );
 

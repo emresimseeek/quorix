@@ -14,7 +14,15 @@ pub(crate) fn convert_date_search_after(request: &mut SearchRequest, mapping: &I
         let (SortField::Field(name), SortValue::Keyword(text)) = (&spec.field, &*value) else {
             continue;
         };
-        let Some(field) = mapping.get_field_path(name) else {
+        let Some(field) = mapping.get_field_path(name).and_then(|f| {
+            if f.field_type == FieldType::Alias {
+                f.alias_path
+                    .as_deref()
+                    .and_then(|target| mapping.get_field_path(target))
+            } else {
+                Some(f)
+            }
+        }) else {
             continue;
         };
         let custom = quorix_index::field_date_format(field);
