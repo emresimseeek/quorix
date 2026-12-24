@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   all triangles of a document for `intersects`, `disjoint`, `within`, and `contains` (including holes, touching edges,
   the date line, `orientation`, `coerce`, `ignore_malformed`, `ignore_z_value`, and `indexed_shape`). Legacy 1.0.0
   segments remain readable and can be merged with new segments ([#60](https://github.com/emresimseeek/quorix/issues/60)).
+- Shape queries on `xy_shape` fields found nothing, because the shapes were not indexed. New documents are found; index
+  documents written by 1.0.0 or 1.0.1 again, for example with `_reindex`
+  ([#60](https://github.com/emresimseeek/quorix/issues/60)).
 
 ## [1.0.1] - 2026-12-24
 
