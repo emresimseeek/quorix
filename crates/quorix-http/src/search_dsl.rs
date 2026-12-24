@@ -3388,7 +3388,10 @@ mod tests {
         extras.insert("_node".to_owned(), serde_json::json!("n1"));
         extras.insert("_version".to_owned(), serde_json::json!(2));
         extras.insert("_routing".to_owned(), serde_json::json!("r1"));
-        extras.insert("highlight".to_owned(), serde_json::json!({"t": ["<b>x</b>"]}));
+        extras.insert(
+            "highlight".to_owned(),
+            serde_json::json!({"t": ["<b>x</b>"]}),
+        );
         extras.insert("matched_queries".to_owned(), serde_json::json!(["q1"]));
 
         let result = EngineSearchResult {
@@ -3447,7 +3450,10 @@ mod tests {
         ];
         let positions: Vec<usize> = order
             .iter()
-            .map(|k| text.find(k).unwrap_or_else(|| panic!("missing {k} in {text}")))
+            .map(|k| {
+                text.find(k)
+                    .unwrap_or_else(|| panic!("missing {k} in {text}"))
+            })
             .collect();
         for pair in positions.windows(2) {
             assert!(pair[0] < pair[1], "out of order in {text}");

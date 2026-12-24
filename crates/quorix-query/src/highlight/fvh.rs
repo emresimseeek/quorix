@@ -856,10 +856,12 @@ mod tests {
             .expect(name);
             let query = parse_query_dsl(query_json).expect(name);
             let result =
-                highlight_document_values(|_| Some(vec![TEXT.to_owned()]), &query, &req, &ctx)
-                    .expect(name);
+                highlight_document_values(|_| Some(vec![TEXT]), &query, &req, &ctx).expect(name);
             assert_eq!(
-                result.get(field).map(<[String]>::to_vec).unwrap_or_default(),
+                result
+                    .get(field)
+                    .map(<[String]>::to_vec)
+                    .unwrap_or_default(),
                 expected,
                 "{name}"
             );
