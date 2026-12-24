@@ -20,6 +20,12 @@ pub const SCRIPT_ARENA_MAX_CHUNKS: usize = 256;
 /// Default hard memory cap (`script.painless.memory.limit`): 16 MiB.
 pub const SCRIPT_ARENA_DEFAULT_BYTES: usize = SCRIPT_ARENA_CHUNK_BYTES * SCRIPT_ARENA_MAX_CHUNKS;
 
+/// Closure header byte count (`func_idx: u32` + `capture_count: u32`).
+const CLOSURE_HEADER_BYTES: usize = 8;
+/// Maximum captured values stored inline in a single closure record.
+pub const SCRIPT_ARENA_MAX_CAPTURES: usize =
+    (SCRIPT_ARENA_CHUNK_BYTES - CLOSURE_HEADER_BYTES) / DEF_VALUE_BYTES;
+
 /// String header byte count (`len: u32` + `is_ascii: u8`).
 const STRING_HEADER_BYTES: usize = 5;
 /// Maximum UTF-8 payload bytes that fit in one chunk-backed string object.
@@ -991,7 +997,55 @@ impl ScriptArena {
 
     /// Checks that `value` can be walked by a recursive function: it does not contain itself,
     /// is not nested deeper than [`MAX_VALUE_DEPTH`], and does not unfold (values that are
-    /// shared count each time) to more than [`MAX_VALUE_COST`]. A script can build all three
+    /// Allocates a closure record (`func_idx` + captured [`DefValue`]s) in the arena.
+    pub fn alloc_function(
+        &mut self,
+        func_idx: u32,
+        captures: &[DefValue],
+    ) -> Result<DefValue, ScriptError> {
+        if captures.len() > SCRIPT_ARENA_MAX_CAPTURES {
+            return Err(ScriptError::MemoryLimitExceeded {
+                requested: CLOSURE_HEADER_BYTES + captures.len() * DEF_VALUE_BYTES,
+                limit: self.limit_bytes(),
+                used: self.used_bytes,
+            });
+        }
+        let total_bytes = CLOSURE_HEADER_BYTES + captures.len() * DEF_VALUE_BYTES;
+        let handle = self.bump_alloc(total_bytes)?;
+        let chunk = &mut self.chunks[handle.chunk_idx as usize];
+        let start = handle.offset as usize;
+        chunk[start..start + 4].copy_from_slice(&func_idx.to_le_bytes());
+        chunk[start + 4..start + 8].copy_from_slice(&(captures.len() as u32).to_le_bytes());
+        for (i, cap) in captures.iter().enumerate() {
+            let slot = start + CLOSURE_HEADER_BYTES + i * DEF_VALUE_BYTES;
+            write_def_value(&mut chunk[slot..slot + DEF_VALUE_BYTES], *cap);
+        }
+        Ok(DefValue::from_function(handle))
+    }
+
+    /// Reads `(func_idx, captures)` for a closure handle allocated in this arena.
+    #[must_use]
+    pub fn get_function(&self, handle: ChunkHandle) -> Option<(u32, Vec<DefValue>)> {
+        let chunk = self.chunks.get(handle.chunk_idx as usize)?;
+        let start = handle.offset as usize;
+        let header_end = start.checked_add(CLOSURE_HEADER_BYTES)?;
+        if header_end > chunk.len() {
+            return None;
+        }
+        let func_idx = u32::from_le_bytes(chunk[start..start + 4].try_into().ok()?);
+        let count = u32::from_le_bytes(chunk[start + 4..start + 8].try_into().ok()?) as usize;
+        let body_end = header_end.checked_add(count.checked_mul(DEF_VALUE_BYTES)?)?;
+        if body_end > chunk.len() {
+            return None;
+        }
+        let mut captures = Vec::with_capacity(count);
+        for i in 0..count {
+            let slot = header_end + i * DEF_VALUE_BYTES;
+            captures.push(read_def_value(&chunk[slot..slot + DEF_VALUE_BYTES])?);
+        }
+        Some((func_idx, captures))
+    }
+
     /// with a few operations, and the walk would overflow the stack or never end.
     pub fn check_walkable(&self, value: DefValue) -> Result<(), ScriptError> {
         enum Items {
@@ -1021,6 +1075,11 @@ impl ScriptArena {
             if let Some(value) = current.take() {
                 cost += 1;
                 match (value.tag(), value.as_chunk_ref()) {
+                    (ValueTag::Function, _) => {
+                        return Err(ScriptError::IllegalArgumentMessage(
+                            "cannot return or export a function value".to_owned(),
+                        ));
+                    }
                     (ValueTag::Str, Some(handle)) => {
                         cost += self.str_byte_len(handle).unwrap_or(0) / DEF_VALUE_BYTES;
                     }

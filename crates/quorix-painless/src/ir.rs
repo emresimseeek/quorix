@@ -685,6 +685,8 @@ pub enum TypedExprKind {
         parameters: Vec<TypedLambdaParameter>,
         /// Typed body.
         body: TypedLambdaBody,
+        /// Outer local variable names captured by value.
+        captures: Vec<String>,
     },
     /// Object construction.
     NewObject {

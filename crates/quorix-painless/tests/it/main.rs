@@ -3,6 +3,7 @@
 mod painless_arena_abi;
 mod painless_codeslab;
 mod painless_date_doc_values;
+mod painless_lambdas;
 mod painless_parser;
 mod painless_stdlib_docvalues;
 mod painless_tier0;

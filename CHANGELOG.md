@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Painless scripts now run lambdas and method references in the Tier-0 VM with `List`, `Map`, `Stream`,
+  `Comparator.comparing`, and `Collectors` support ([#41](https://github.com/emresimseeek/quorix/issues/41)).
+
 ### Fixed
 
 - `match_phrase` on `text` fields with `index_phrases` and synonyms now scores like OpenSearch

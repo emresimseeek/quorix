@@ -18,7 +18,7 @@ use crate::context::ScriptContext;
 use crate::error::{CompileError, CompileResult};
 use crate::ir::{
     PainlessType, TypedBlock, TypedCatchClause, TypedExpr, TypedExprKind, TypedFunctionDecl,
-    TypedScript, TypedStmt,
+    TypedLambdaBody, TypedLambdaParameter, TypedScript, TypedStmt,
 };
 use crate::token::Span;
 use crate::typecheck::{IntoScript, compile_to_ir};
@@ -558,6 +558,45 @@ pub enum Instruction {
         /// Exception register to convert back into a thrown value if needed.
         value: u16,
     },
+    /// Allocate a closure or method reference value in the script arena.
+    MakeClosure {
+        /// Destination register receiving the function value.
+        dst: u16,
+        /// Target chunk index, or `METHOD_REF_FLAG | method_ref_index` for a method reference.
+        function: u32,
+        /// Captured outer local registers (or receiver register for bound method references).
+        captures: Vec<u16>,
+    },
+}
+
+/// High bit set on [`Instruction::MakeClosure::function`] when it indexes [`CompiledBytecode::method_refs`].
+pub const METHOD_REF_FLAG: u32 = 0x8000_0000;
+
+/// Target descriptor for a compiled method reference (`::`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MethodRefTarget {
+    /// `Type::method`: static call or unbound instance call (receiver is arg 0).
+    TypeMethod {
+        /// Canonical allowlisted class name.
+        class: String,
+        /// Method name.
+        method: String,
+    },
+    /// `expr::method`: bound instance call (receiver is `captures[0]`).
+    Instance {
+        /// Method name.
+        method: String,
+    },
+    /// `Type::new`: constructor call.
+    Constructor {
+        /// Canonical allowlisted class name.
+        class: String,
+    },
+    /// `this::function`: declared script helper function.
+    ScriptFunction {
+        /// Helper function name.
+        name: String,
+    },
 }
 
 /// A compiled function chunk (index 0 is the script main body).
@@ -590,6 +629,8 @@ pub struct CompiledBytecode {
     pub constants: Vec<Constant>,
     /// Shared resolved method call-site pool.
     pub call_sites: Vec<CallSite>,
+    /// Compiled method reference targets referenced via [`METHOD_REF_FLAG`].
+    pub method_refs: Vec<MethodRefTarget>,
     /// Script context used to type-check the program.
     pub context: ScriptContext,
     /// Inferred script result type, when statically known.
@@ -655,9 +696,32 @@ struct Pool {
     constants: Vec<Constant>,
     string_ids: HashMap<String, u32>,
     call_sites: Vec<CallSite>,
+    base_extra_chunk_id: u32,
+    extra_chunks: Vec<FunctionChunk>,
+    method_refs: Vec<MethodRefTarget>,
 }
 
 impl Pool {
+    fn reserve_extra_chunk(&mut self) -> (u32, usize) {
+        let idx = self.extra_chunks.len();
+        self.extra_chunks.push(FunctionChunk {
+            name: String::new(),
+            arity: 0,
+            register_count: 0,
+            instructions: Vec::new(),
+            positions: Vec::new(),
+        });
+        let chunk_id = self
+            .base_extra_chunk_id
+            .saturating_add(u32::try_from(idx).unwrap_or(u32::MAX));
+        (chunk_id, idx)
+    }
+
+    fn add_method_ref(&mut self, target: MethodRefTarget) -> u32 {
+        let idx = u32::try_from(self.method_refs.len()).unwrap_or(u32::MAX);
+        self.method_refs.push(target);
+        METHOD_REF_FLAG | idx
+    }
     fn intern_str(&mut self, value: &str) -> u32 {
         if let Some(id) = self.string_ids.get(value) {
             return *id;
@@ -733,6 +797,8 @@ impl<'a> Compiler<'a> {
             }
         }
 
+        self.pool.base_extra_chunk_id = 1 + u32::try_from(self.planned.len()).unwrap_or(0);
+
         let main_ty = ir.result_type.clone().unwrap_or(PainlessType::Def);
         let main_chunk = {
             let mut lowering = Lowering::new(&mut self.pool, &self.functions, main_ty, true)?;
@@ -758,10 +824,13 @@ impl<'a> Compiler<'a> {
             self.chunks.push(chunk);
         }
 
+        self.chunks.append(&mut self.pool.extra_chunks);
+
         Ok(CompiledBytecode {
             chunks: self.chunks,
             constants: self.pool.constants,
             call_sites: self.pool.call_sites,
+            method_refs: self.pool.method_refs,
             context: ir.context,
             result_type: ir.result_type.clone(),
         })
@@ -1574,16 +1643,14 @@ impl<'a, 'p> Lowering<'a, 'p> {
                 index,
                 null_safe,
             } => self.compile_index(object, index, *null_safe, expr),
-            TypedExprKind::MethodRef { .. } => Err(CompileError::from_span(
-                expr.span,
-                "method references are not supported by the Tier-0 bytecode compiler",
-                "::",
-            )),
-            TypedExprKind::Lambda { .. } => Err(CompileError::from_span(
-                expr.span,
-                "lambdas are not supported by the Tier-0 bytecode compiler",
-                "->",
-            )),
+            TypedExprKind::MethodRef { receiver, method } => {
+                self.compile_method_ref(receiver, method, expr.span)
+            }
+            TypedExprKind::Lambda {
+                parameters,
+                body,
+                captures,
+            } => self.compile_lambda(parameters, body, captures, expr.span),
             TypedExprKind::NewObject {
                 type_ref,
                 arguments,
@@ -2498,6 +2565,124 @@ impl<'a, 'p> Lowering<'a, 'p> {
             dst,
             function: function.chunk_id,
             args,
+        });
+        Ok(dst)
+    }
+
+    fn compile_lambda(
+        &mut self,
+        parameters: &[TypedLambdaParameter],
+        body: &TypedLambdaBody,
+        captures: &[String],
+        span: Span,
+    ) -> CompileResult<u16> {
+        let mut cap_regs = Vec::with_capacity(captures.len());
+        let mut cap_bindings = Vec::with_capacity(captures.len());
+        for cap_name in captures {
+            let Some(binding) = self.lookup_local(cap_name) else {
+                return Err(CompileError::from_span(
+                    span,
+                    format!("captured variable '{cap_name}' is not in scope"),
+                    cap_name,
+                ));
+            };
+            cap_regs.push(binding.reg);
+            cap_bindings.push((cap_name.clone(), binding.ty));
+        }
+
+        let (chunk_id, slot_idx) = self.pool.reserve_extra_chunk();
+        let mut child = Lowering::new(self.pool, self.functions, PainlessType::Def, false)?;
+        for (name, ty) in cap_bindings {
+            let reg = child.alloc_reg(span)?;
+            child
+                .scopes
+                .last_mut()
+                .expect("root scope exists")
+                .insert(name, VarBinding { reg, ty });
+        }
+        for param in parameters {
+            let reg = child.alloc_reg(param.span)?;
+            child
+                .scopes
+                .last_mut()
+                .expect("root scope exists")
+                .insert(
+                    param.name.clone(),
+                    VarBinding {
+                        reg,
+                        ty: param.ty.clone(),
+                    },
+                );
+        }
+        match body {
+            TypedLambdaBody::Expr(inner) => {
+                let value = child.compile_expr(inner)?;
+                child.emit(Instruction::Return { value: Some(value) });
+            }
+            TypedLambdaBody::Block(block) => {
+                child.compile_typed_block(block)?;
+                child.emit(Instruction::Return { value: None });
+            }
+        }
+        let arity = captures.len() + parameters.len();
+        let chunk = child.finish("<lambda>", arity, span)?;
+        self.pool.extra_chunks[slot_idx] = chunk;
+
+        let dst = self.alloc_reg(span)?;
+        self.emit(Instruction::MakeClosure {
+            dst,
+            function: chunk_id,
+            captures: cap_regs,
+        });
+        Ok(dst)
+    }
+
+    fn compile_method_ref(
+        &mut self,
+        receiver: &TypedExpr,
+        method: &str,
+        span: Span,
+    ) -> CompileResult<u16> {
+        let (target, captures) = match &receiver.kind {
+            TypedExprKind::This => (
+                MethodRefTarget::ScriptFunction {
+                    name: method.to_owned(),
+                },
+                Vec::new(),
+            ),
+            TypedExprKind::Ident { name }
+                if self.lookup_local(name).is_none()
+                    && allowlist::canonical_class_name(name).is_some() =>
+            {
+                let canonical = allowlist::canonical_class_name(name)
+                    .expect("checked above")
+                    .to_owned();
+                let target = if method == "new" {
+                    MethodRefTarget::Constructor { class: canonical }
+                } else {
+                    MethodRefTarget::TypeMethod {
+                        class: canonical,
+                        method: method.to_owned(),
+                    }
+                };
+                (target, Vec::new())
+            }
+            _ => {
+                let recv_reg = self.compile_expr(receiver)?;
+                (
+                    MethodRefTarget::Instance {
+                        method: method.to_owned(),
+                    },
+                    vec![recv_reg],
+                )
+            }
+        };
+        let function = self.pool.add_method_ref(target);
+        let dst = self.alloc_reg(span)?;
+        self.emit(Instruction::MakeClosure {
+            dst,
+            function,
+            captures,
         });
         Ok(dst)
     }
