@@ -100,8 +100,18 @@ cluster without persistent volumes, and a cluster with security but without tran
 - a 60 second grace period, in which the node tells the cluster that it leaves.
 
 Readiness means "joined", not "green": after a restart the node is ready before its copies are rebuilt.
-Every pod is a voter; use 3 or 5. A single-node release can be raised to three: the first pod keeps its
-data. Render and check the chart with `sh deploy/helm/check.sh` (needs only Docker).
+Every pod is a voter; use 3 or 5. A single-node release can be raised to three, and the first pod keeps its
+data. Kubernetes does not restart that pod by itself: the new pods are not ready before they have found it,
+and it does not listen for them before it is restarted. So delete it once after the upgrade:
+
+```bash
+helm upgrade quorix deploy/helm/quorix --reuse-values --set replicaCount=3
+kubectl delete pod quorix-0
+kubectl rollout status statefulset/quorix
+```
+
+Render and check the chart with `sh deploy/helm/check.sh` (needs only Docker).
+`bash deploy/helm/test-k8s.sh` installs it on a throwaway Kubernetes cluster in Docker.
 
 ## Security and TLS
 

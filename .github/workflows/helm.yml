@@ -1,0 +1,44 @@
+name: Helm chart
+
+# Renders the chart and installs it on a throwaway Kubernetes cluster. Runs only when the chart changes; the
+# images are the published ones, so nothing is built.
+on:
+  push:
+    branches: [main]
+    paths: ["deploy/helm/**", ".github/workflows/helm.yml"]
+  pull_request:
+    paths: ["deploy/helm/**", ".github/workflows/helm.yml"]
+  workflow_dispatch:
+
+concurrency:
+  group: helm-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  kubernetes:
+    name: Kubernetes
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Render the chart
+        run: sh deploy/helm/check.sh
+      - name: Install kind and helm
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin" && cd "$RUNNER_TEMP"
+          curl -fsSL -o bin/kind https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
+          curl -fsSL -o helm.tar.gz https://get.helm.sh/helm-v4.3.3-linux-amd64.tar.gz
+          sha256sum -c - <<'SUMS'
+          aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  bin/kind
+          6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656  helm.tar.gz
+          SUMS
+          tar -xzf helm.tar.gz --strip-components=1 -C bin linux-amd64/helm
+          chmod +x bin/kind
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Install the chart on Kubernetes
+        run: bash deploy/helm/test-k8s.sh

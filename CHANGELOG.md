@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A document without an id is still stored only once. Updates with a script are not repeated. When no primary is found in
   time, the answer is `503` with `unavailable_shards_exception`
   ([#50](https://github.com/emresimseeek/quorix/issues/50)).
+- The documentation of the Helm chart names the step that raising one node to three needs: the first pod has to be
+  deleted once, else the new pods wait for it forever ([#47](https://github.com/emresimseeek/quorix/issues/47)).
 
 ## [1.0.2] - 2026-12-24
 
@@ -204,6 +206,7 @@ Answers were compared with OpenSearch 3.10.1; what still differs is listed in th
   ([#47](https://github.com/emresimseeek/quorix/issues/47)).
 - Side cases of finished features are collected in [#38](https://github.com/emresimseeek/quorix/issues/38).
 
-[Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.0.1...HEAD
+[Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.0.2...HEAD
+[1.0.2]: https://github.com/emresimseeek/quorix/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/emresimseeek/quorix/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/emresimseeek/quorix/releases/tag/v1.0.0

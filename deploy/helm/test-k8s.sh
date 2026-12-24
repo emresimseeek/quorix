@@ -5,7 +5,7 @@
 #   bash deploy/helm/test-k8s.sh [--old IMAGE] [--image IMAGE]
 #
 # --image is the version under test (default: the one in values.yaml), --old the one the upgrade starts from.
-# Images are taken from the local Docker, or pulled. Needs docker, kind, kubectl, helm and openssl, and about 6 GB of
+# Images are taken from the local Docker, or pulled. Needs docker, kind, kubectl, helm, curl and openssl, and about 6 GB of
 # memory. The cluster has its own name and kubeconfig, so no other cluster is touched; it is deleted at the end.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -25,13 +25,15 @@ old=${old:-$image}
 work=$(mktemp -d)
 export KUBECONFIG="$work/kubeconfig"
 writer=""
+proxy=""
 finish() {
   code=$?
+  [ -z "$proxy" ] || kill "$proxy" 2>/dev/null || true
   [ -z "$writer" ] || kill "$writer" 2>/dev/null || true
   if [ $code -ne 0 ]; then
     echo "== failed; state of the cluster" >&2
     kubectl get pods,pvc -o wide >&2 || true
-    kubectl describe pods >&2 | tail -60 || true
+    { kubectl get events --sort-by=.lastTimestamp | tail -30; } >&2 || true
     for pod in $(kubectl get pods -o name 2>/dev/null); do echo "-- $pod" >&2; kubectl logs --tail=30 "$pod" >&2 || true; done
   fi
   kind delete cluster --name "$CLUSTER" >/dev/null 2>&1 || true
@@ -48,7 +50,9 @@ sed "s|\${SHARED}|$work/shared|" "$here/kind.yaml" > "$work/kind.yaml"
 kind create cluster --name "$CLUSTER" --image "$NODE_IMAGE" --config "$work/kind.yaml" --wait 120s
 for i in $(printf '%s\n%s\n' "$old" "$image" | sort -u); do
   docker image inspect "$i" >/dev/null 2>&1 || docker pull -q "$i"
-  kind load docker-image --name "$CLUSTER" "$i"
+  # Only this platform: `kind load docker-image` fails when the other ones of an image are not here.
+  docker save --platform "linux/$(docker version --format '{{.Server.Arch}}')" -o "$work/image.tar" "$i"
+  kind load image-archive --name "$CLUSTER" "$work/image.tar"
 done
 
 small="--set resources.requests.cpu=100m --set resources.requests.memory=512Mi --set resources.limits.memory=1Gi --set persistence.size=1Gi"
@@ -58,13 +62,28 @@ chart() { # chart <release> <image> <args...>
   helm upgrade --install "$name" "$here/quorix" $small --set image.repository="${img%:*}" --set-string image.tag="${img##*:}" "$@" >/dev/null
 }
 ready() { kubectl rollout status "statefulset/$1" --timeout=300s; }
-pod() { echo "/api/v1/namespaces/default/pods/$1:9200/proxy"; }
-svc=/api/v1/namespaces/default/services/quorix:9200/proxy
-get() { kubectl get --raw "$1"; }
-post() { kubectl create --raw "$1" -f -; }
-put() { kubectl replace --raw "$1" -f -; }
+# Requests go through the API server, so they survive the restart of a pod. Prints the port of 127.0.0.1.
+listening() { # listening <log>
+  for _ in $(seq 100); do
+    port=$(sed -nE 's/^(Starting to serve on|Forwarding from) 127.0.0.1:([0-9]+).*/\2/p' "$1")
+    [ -z "$port" ] || { echo "$port"; return; }
+    sleep 0.1
+  done
+  cat "$1" >&2; return 1
+}
+kubectl proxy --port=0 > "$work/proxy.log" 2>&1 &
+proxy=$!
+api="http://127.0.0.1:$(listening "$work/proxy.log")/api/v1/namespaces/default"
+pod() { echo "$api/pods/$1:9200/proxy"; }
+svc=$api/services/quorix:9200/proxy
+get() { curl -sS -m 150 "$1"; }
+post() { curl -sS -m 150 -H 'content-type: application/json' -X POST --data-binary @- "$1"; }
+put() { curl -sS -m 150 -H 'content-type: application/json' -X PUT --data-binary @- "$1"; }
 green() { get "$svc/_cluster/health?wait_for_status=green&wait_for_nodes=$1&timeout=120s" | grep -q '"status":"green"'; }
-must() { grep -q "$1" || { echo "expected: $1" >&2; exit 1; }; }
+must() { # reads an answer that has to contain the text
+  answer=$(cat)
+  case $answer in *"$1"*) ;; *) echo "expected $1, got: $answer" >&2; exit 1 ;; esac
+}
 
 echo "== one node"
 chart quorix "$old"
@@ -93,6 +112,7 @@ spec:
   resources: { requests: { storage: 1Gi } }
 YAML
 chart quorix "$old" --set replicaCount=3 --set snapshot.existingClaim=snapshots
+kubectl delete pod quorix-0 >/dev/null # the new pods wait for it, see deploy/README.md
 ready quorix
 green 3
 echo '{"index":{"number_of_replicas":2}}' | put "$svc/books/_settings" | must '"acknowledged":true'
@@ -163,10 +183,7 @@ workload=$(kubectl get statefulset -l app.kubernetes.io/instance=secure -o jsonp
 ready "$workload"
 kubectl port-forward "pod/$workload-0" :9200 > forward.log 2>&1 &
 writer=$!
-port=""
-for _ in $(seq 100); do
-  port=$(sed -n 's/^Forwarding from 127.0.0.1:\([0-9]*\).*/\1/p' forward.log); [ -n "$port" ] && break; sleep 0.1
-done
+port=$(listening forward.log)
 status() { curl -s -o /dev/null -w '%{http_code}' --cacert ca.crt "$@" "https://localhost:$port/_cluster/health?wait_for_nodes=3&timeout=60s"; }
 [ "$(status)" = 401 ]
 [ "$(status -u "admin:$password")" = 200 ]
