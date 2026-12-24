@@ -124,6 +124,69 @@ fn check_field_query(meta: &IndexMetadata, kind: &str, field: &str) -> QuorixRes
     }
 }
 
+fn check_field_value(meta: &IndexMetadata, field: &str, text: &str) -> QuorixResult<()> {
+    let Some(ft) = meta.mapping.get_field_path(field).map(|f| f.field_type) else {
+        return Ok(());
+    };
+    use quorix_common::FieldType;
+    let trimmed = text.trim();
+    match ft {
+        FieldType::Integer
+        | FieldType::Long
+        | FieldType::Short
+        | FieldType::Byte
+        | FieldType::IntegerRange
+        | FieldType::LongRange => {
+            if trimmed.parse::<i64>().is_err() {
+                return Err(QuorixError::query_creation_failed(
+                    QuorixError::IllegalArgument {
+                        reason: format!("For input string: \"{text}\""),
+                    },
+                ));
+            }
+        }
+        FieldType::Float
+        | FieldType::Double
+        | FieldType::HalfFloat
+        | FieldType::ScaledFloat
+        | FieldType::FloatRange
+        | FieldType::DoubleRange => {
+            if trimmed.parse::<f64>().is_err() {
+                return Err(QuorixError::query_creation_failed(
+                    QuorixError::IllegalArgument {
+                        reason: format!("For input string: \"{text}\""),
+                    },
+                ));
+            }
+        }
+        FieldType::Boolean
+            if !matches!(trimmed.to_ascii_lowercase().as_str(), "true" | "false") =>
+        {
+            return Err(QuorixError::query_creation_failed(
+                QuorixError::IllegalArgument {
+                    reason: format!(
+                        "Can't parse boolean value [{text}], expected [true] or [false]"
+                    ),
+                },
+            ));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn is_range_field_type(meta: &IndexMetadata, field: &str) -> bool {
+    meta.mapping.get_field_path(field).is_some_and(|f| {
+        matches!(
+            f.field_type,
+            quorix_common::FieldType::IntegerRange
+                | quorix_common::FieldType::LongRange
+                | quorix_common::FieldType::FloatRange
+                | quorix_common::FieldType::DoubleRange
+        )
+    })
+}
+
 /// Strips optional field boost suffix (`^2.0`) when checking a multi-field spec.
 fn strip_field_boost(spec: &str) -> &str {
     spec.split_once('^').map_or(spec, |(name, _)| name)
@@ -230,10 +293,26 @@ pub(crate) fn check_field_queries(meta: &IndexMetadata, query: &Query) -> Quorix
                         }
                     }
                 }
+            } else if is_range_field_type(meta, &q.field)
+                || meta
+                    .mapping
+                    .get_field_path(&q.field)
+                    .is_some_and(|f| f.field_type == quorix_common::FieldType::Boolean)
+            {
+                for bound in [&q.lower, &q.upper] {
+                    if let RangeBound::Included(RangeValue::Keyword(text))
+                    | RangeBound::Excluded(RangeValue::Keyword(text)) = bound
+                    {
+                        check_field_value(meta, &q.field, text)?;
+                    }
+                }
             }
         }
         Query::Term(q) => {
             check_field_query(meta, "term", &q.field)?;
+            if is_range_field_type(meta, &q.field) {
+                check_field_value(meta, &q.field, q.value.as_term_string().as_ref())?;
+            }
             if is_unsigned_long(meta, &q.field) {
                 check_unsigned_term(&q.value)?;
             } else if q.field == "_seq_no" {
@@ -242,6 +321,11 @@ pub(crate) fn check_field_queries(meta: &IndexMetadata, query: &Query) -> Quorix
         }
         Query::Terms(q) => {
             check_field_query(meta, "terms", &q.field)?;
+            if is_range_field_type(meta, &q.field) {
+                for value in &q.values {
+                    check_field_value(meta, &q.field, value.as_term_string().as_ref())?;
+                }
+            }
             if is_unsigned_long(meta, &q.field) {
                 // OpenSearch reads a negative whole number of a `terms` list as its two's complement
                 // and does not refuse it.
@@ -259,28 +343,72 @@ pub(crate) fn check_field_queries(meta: &IndexMetadata, query: &Query) -> Quorix
             }
         }
         Query::Match(q) => {
-            check_field_query(meta, "match", &q.field)?;
+            if !q.lenient {
+                check_field_query(meta, "match", &q.field)?;
+                if is_range_field_type(meta, &q.field) {
+                    check_field_value(meta, &q.field, &q.query)?;
+                }
+            }
             if q.field == "_seq_no" {
                 check_seq_no_text(&q.query)?;
             }
         }
         Query::MatchPhrase(q) => {
             check_field_query(meta, "match_phrase", &q.field)?;
+            if is_range_field_type(meta, &q.field) {
+                check_field_value(meta, &q.field, &q.query)?;
+            }
         }
         Query::MatchBoolPrefix(q) => {
             check_field_query(meta, "match_bool_prefix", &q.field)?;
+            check_field_value(meta, &q.field, &q.query)?;
         }
         Query::MultiMatch(q) => {
-            let kind = match q.query_type {
-                quorix_query::MultiMatchType::Phrase => "match_phrase",
-                quorix_query::MultiMatchType::PhrasePrefix => "phrase prefix",
-                quorix_query::MultiMatchType::BoolPrefix => "match_bool_prefix",
-                _ => "match",
-            };
-            for field_spec in &q.fields {
-                let field = strip_field_boost(field_spec);
-                if !field.contains('*') {
-                    check_field_query(meta, kind, field)?;
+            if q.lenient != Some(true) {
+                let kind = match q.query_type {
+                    quorix_query::MultiMatchType::Phrase => "match_phrase",
+                    quorix_query::MultiMatchType::PhrasePrefix => "phrase prefix",
+                    quorix_query::MultiMatchType::BoolPrefix => "match_bool_prefix",
+                    _ => "match",
+                };
+                for field_spec in &q.fields {
+                    let field = strip_field_boost(field_spec);
+                    if !field.contains('*') {
+                        check_field_query(meta, kind, field)?;
+                        if is_range_field_type(meta, field) {
+                            check_field_value(meta, field, &q.query)?;
+                        }
+                    }
+                }
+            }
+        }
+        Query::QueryString(q) => {
+            if q.lenient != Some(true) {
+                if let Some(df) = q.default_field.as_deref()
+                    && !df.contains('*')
+                {
+                    check_field_query(meta, "term", df)?;
+                }
+                for field_spec in &q.fields {
+                    let field = strip_field_boost(field_spec);
+                    if !field.contains('*') {
+                        check_field_query(meta, "term", field)?;
+                    }
+                }
+            }
+        }
+        Query::SimpleQueryString(q) => {
+            if q.lenient != Some(true) {
+                let kind = if q.query.contains('*') {
+                    "prefix"
+                } else {
+                    "term"
+                };
+                for field_spec in &q.fields {
+                    let field = strip_field_boost(field_spec);
+                    if !field.contains('*') {
+                        check_field_query(meta, kind, field)?;
+                    }
                 }
             }
         }
