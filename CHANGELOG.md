@@ -32,6 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `variable_width_histogram` dropped its sub-aggregations and formed other clusters than OpenSearch. Its parameters are
   now checked like in OpenSearch, and it is refused below an aggregation with several buckets.
 - `moving_avg` accepts the model `holt_winters`; `moving_fn` can call `MovingFunctions.holtWinters`.
+- `has_child` and `has_parent` inside `filter`, `filters` and `adjacency_matrix` aggregations, in a `post_filter`, and in the
+  query of a request with aggregations only joined documents of the same segment.
 
 ## [1.0.0] - 2026-12-23
 

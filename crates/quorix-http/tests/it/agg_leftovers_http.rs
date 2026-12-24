@@ -169,3 +169,48 @@ async fn value_count_and_cardinality_take_every_range_as_a_value() {
     assert_eq!(out["aggregations"]["distinct"]["value"], 2);
     n.shutdown().await;
 }
+
+#[tokio::test]
+async fn joins_in_filters_reach_relatives_in_other_segments() {
+    let n = node().await;
+    index(
+        &n,
+        json!({"j": {"type": "join", "relations": {"q": "a"}}, "t": {"type": "keyword"}}),
+        &[
+            &[("1", json!({"j": "q", "t": "parent"}))],
+            &[(
+                "2",
+                json!({"j": {"name": "a", "parent": "1"}, "t": "child"}),
+            )],
+        ],
+    )
+    .await;
+    let parents = json!({"has_child": {"type": "a", "query": {"match_all": {}}}});
+    let children = json!({"has_parent": {"parent_type": "q", "query": {"match_all": {}}}});
+    let out = search(
+        &n,
+        json!({"size": 0, "aggs": {
+            "one": {"filter": parents},
+            "named": {"filters": {"filters": {"p": parents, "c": children}}},
+            "matrix": {"adjacency_matrix": {"filters": {"p": parents}}}
+        }}),
+    )
+    .await;
+    let aggs = &out["aggregations"];
+    assert_eq!(aggs["one"]["doc_count"], 1);
+    assert_eq!(aggs["named"]["buckets"]["p"]["doc_count"], 1);
+    assert_eq!(aggs["named"]["buckets"]["c"]["doc_count"], 1);
+    assert_eq!(aggs["matrix"]["buckets"][0]["doc_count"], 1);
+
+    let out = search(
+        &n,
+        json!({"query": parents, "size": 0, "aggs": {"all": {"value_count": {"field": "t"}}}}),
+    )
+    .await;
+    assert_eq!(out["hits"]["total"]["value"], 1);
+    assert_eq!(out["aggregations"]["all"]["value"], 1);
+
+    let out = search(&n, json!({"post_filter": children})).await;
+    assert_eq!(out["hits"]["total"]["value"], 1);
+    n.shutdown().await;
+}
