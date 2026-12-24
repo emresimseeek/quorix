@@ -1702,7 +1702,16 @@ impl DwptBuffer {
         }
 
         let parent_opts = self.fields[slot].text_opts.clone();
-        let sub_opts = TextFieldOptions {
+        let phrase_opts = TextFieldOptions {
+            fielddata: None,
+            phrase_field: None,
+            prefix_field: None,
+            ..parent_opts.clone()
+        };
+        // TextFieldMapper.buildPrefixMapper omits norms and drops freqs when positions are off.
+        let prefix_opts = TextFieldOptions {
+            norms: false,
+            freqs: parent_opts.freqs && parent_opts.positions,
             fielddata: None,
             phrase_field: None,
             prefix_field: None,
@@ -1727,7 +1736,7 @@ impl DwptBuffer {
         }
 
         if let Some(phrase_fid) = phrase_field {
-            self.set_field_text_options(phrase_fid, sub_opts.clone());
+            self.set_field_text_options(phrase_fid, phrase_opts);
             let phrase_name = format!("{name}._index_phrase");
             let (p_slot, created) =
                 self.get_or_create_field_slot(phrase_fid, &phrase_name, DwptFieldKind::Text)?;
@@ -1739,7 +1748,7 @@ impl DwptBuffer {
         }
 
         if let Some((prefix_fid, min_chars, max_chars)) = prefix_field {
-            self.set_field_text_options(prefix_fid, sub_opts);
+            self.set_field_text_options(prefix_fid, prefix_opts);
             let prefix_name = format!("{name}._index_prefix");
             let (p_slot, created) =
                 self.get_or_create_field_slot(prefix_fid, &prefix_name, DwptFieldKind::Text)?;
@@ -1755,25 +1764,54 @@ impl DwptBuffer {
 }
 
 /// Builds 2-token shingles matching Lucene 10.6.0 `FixedShingleFilter(stream, 2)`.
+///
+/// Groups tokens by position so stacked tokens (`pos_inc == 0`) pair across adjacent positions
+/// rather than with each other, and fills position gaps (`pos_inc > 1`) with `"_"`.
 fn build_fixed_shingles(tokens: &[(String, u32, u32, u32)]) -> Vec<(String, u32, u32, u32)> {
+    type PosSlot<'a> = (u32, Vec<(&'a str, u32, u32)>);
+    let mut slots: Vec<PosSlot<'_>> = Vec::new();
+    let mut abs_pos = 0u32;
+    for (idx, (tok_text, pos_inc, start, end)) in tokens.iter().enumerate() {
+        if idx > 0 {
+            abs_pos = abs_pos.saturating_add(*pos_inc);
+        }
+        if let Some((last_pos, terms)) = slots.last_mut()
+            && *last_pos == abs_pos
+        {
+            terms.push((tok_text.as_str(), *start, *end));
+        } else {
+            slots.push((abs_pos, vec![(tok_text.as_str(), *start, *end)]));
+        }
+    }
+
     let mut out = Vec::with_capacity(tokens.len());
-    let mut prev: Option<(&str, u32, u32)> = None;
-    for (tok_text, pos_inc, start, end) in tokens {
-        if let Some((p_text, p_start, p_end)) = prev {
-            let first = out.is_empty();
-            if *pos_inc > 1 {
-                out.push((format!("{p_text} _"), 1, p_start, p_end));
-                out.push((format!("_ {tok_text}"), pos_inc - 1, *start, *end));
-            } else {
-                out.push((
-                    format!("{p_text} {tok_text}"),
-                    if first { 1 } else { *pos_inc },
-                    p_start,
-                    *end,
-                ));
+    let mut last_emitted_pos: Option<u32> = None;
+    let mut emit = |text: String, pos: u32, start: u32, end: u32| {
+        let inc = match last_emitted_pos {
+            None => 1,
+            Some(prev) => pos.saturating_sub(prev),
+        };
+        last_emitted_pos = Some(pos);
+        out.push((text, inc, start, end));
+    };
+
+    for pair in slots.windows(2) {
+        let (p0, ref terms0) = pair[0];
+        let (p1, ref terms1) = pair[1];
+        let gap = p1.saturating_sub(p0);
+        if gap == 1 {
+            for &(t0, s0, _) in terms0 {
+                for &(t1, _, e1) in terms1 {
+                    emit(format!("{t0} {t1}"), p0, s0, e1);
+                }
+            }
+        } else if gap > 1 {
+            // Lucene FixedShingleFilter only starts shingles at real base tokens; it fills gaps
+            // within a shingle with "_" but never starts a shingle on a filler token.
+            for &(t0, s0, e0) in terms0 {
+                emit(format!("{t0} _"), p0, s0, e0);
             }
         }
-        prev = Some((tok_text.as_str(), *start, *end));
     }
     out
 }
@@ -2471,6 +2509,8 @@ mod tests {
 
         let prefix = dwpt.field(FieldId::new(2)).expect("prefix subfield");
         assert_eq!(prefix.name(), "t._index_prefix");
+        assert!(!prefix.to_field_info().norms);
+        assert!(prefix.norms().is_empty());
         assert!(
             !prefix
                 .term_dict()
@@ -2519,6 +2559,97 @@ mod tests {
         let tokens = vec![("quick".to_owned(), 1, 0, 5), ("fox".to_owned(), 2, 9, 12)];
         let shingles = build_fixed_shingles(&tokens);
         let texts: Vec<&str> = shingles.iter().map(|t| t.0.as_str()).collect();
-        assert_eq!(texts, vec!["quick _", "_ fox"]);
+        assert_eq!(texts, vec!["quick _"]);
+
+        let gap3 = vec![("quick".to_owned(), 1, 0, 5), ("fox".to_owned(), 3, 12, 15)];
+        let texts3: Vec<String> = build_fixed_shingles(&gap3)
+            .into_iter()
+            .map(|t| t.0)
+            .collect();
+        assert_eq!(texts3, vec!["quick _"]);
+    }
+
+    #[test]
+    fn fixed_shingles_pair_stacked_tokens_across_adjacent_positions() {
+        // Position 0: ["a", "syn"], Position 1: ["next", "alt"]
+        let tokens = vec![
+            ("a".to_owned(), 1, 0, 1),
+            ("syn".to_owned(), 0, 0, 1),
+            ("next".to_owned(), 1, 2, 6),
+            ("alt".to_owned(), 0, 2, 6),
+        ];
+        let shingles = build_fixed_shingles(&tokens);
+        let texts: Vec<&str> = shingles.iter().map(|t| t.0.as_str()).collect();
+        assert_eq!(texts, vec!["a next", "a alt", "syn next", "syn alt"]);
+        assert_eq!(shingles[0].1, 1);
+        assert_eq!(shingles[1].1, 0);
+        assert_eq!(shingles[2].1, 0);
+        assert_eq!(shingles[3].1, 0);
+    }
+
+    #[test]
+    fn fixed_shingles_exact_phrase_matches_parent_on_random_stacked_streams() {
+        // Deterministic LCG over stacked tokens and gaps.
+        let vocab = ["a", "b", "c", "d"];
+        let mut seed = 0x5EED_CAFE_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) as usize
+        };
+        for _ in 0..50 {
+            let len = 2 + (next() % 6);
+            let mut tokens = Vec::new();
+            let mut pos_terms: Vec<(u32, Vec<String>)> = Vec::new();
+            let mut abs_pos = 0u32;
+            for i in 0..len {
+                let inc = if i == 0 {
+                    1
+                } else {
+                    match next() % 5 {
+                        0 | 1 => 0, // stacked synonym
+                        2 => 2,     // gap of 1
+                        _ => 1,
+                    }
+                };
+                if i > 0 {
+                    abs_pos += inc;
+                }
+                let word = vocab[next() % vocab.len()].to_owned();
+                tokens.push((word.clone(), inc, i as u32, i as u32 + 1));
+                if let Some((p, v)) = pos_terms.last_mut()
+                    && *p == abs_pos
+                {
+                    v.push(word);
+                } else {
+                    pos_terms.push((abs_pos, vec![word]));
+                }
+            }
+            let shingles = build_fixed_shingles(&tokens);
+            let mut shingle_pos: std::collections::BTreeMap<String, Vec<u32>> =
+                std::collections::BTreeMap::new();
+            let mut cur = 0u32;
+            for (idx, (text, inc, _, _)) in shingles.iter().enumerate() {
+                if idx > 0 {
+                    cur += inc;
+                }
+                shingle_pos.entry(text.clone()).or_default().push(cur);
+            }
+            // Check every adjacent gap-1 pair matches on both parent and shingle index.
+            for w in pos_terms.windows(2) {
+                if w[1].0 - w[0].0 != 1 {
+                    continue;
+                }
+                for a in &w[0].1 {
+                    for b in &w[1].1 {
+                        let key = format!("{a} {b}");
+                        assert!(
+                            shingle_pos.get(&key).is_some_and(|ps| ps.contains(&w[0].0)),
+                            "missing shingle {key:?} at pos {} for {tokens:?}",
+                            w[0].0
+                        );
+                    }
+                }
+            }
+        }
     }
 }

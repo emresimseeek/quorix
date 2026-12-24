@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Keyed `histogram` and `date_histogram` aggregations keep the requested bucket order when results are merged across nodes ([#57](https://github.com/emresimseeek/quorix/issues/57)).
 - `POST /_snapshot/{repository}/_verify` verifies every cluster manager and data node with its real id and name, skips dedicated voting-only nodes, supports read-only repositories, removes the test directory even after a failure, and reports nodes that do not support verification ([#51](https://github.com/emresimseeek/quorix/issues/51)).
-- `text` fields with `index_phrases` or `index_prefixes` now index hidden `._index_phrase` and `._index_prefix` subfields; `match_phrase` uses `._index_phrase` per segment when `slop` is 0 and the query has no gaps (falling back to the parent field on 1.0.0 segments), and `span_near` on fields without positions fails as in OpenSearch even when the term is absent ([#25](https://github.com/emresimseeek/quorix/issues/25)).
+- `text` fields with `index_phrases` or `index_prefixes` now index hidden `._index_phrase` and `._index_prefix` subfields; `match_phrase` uses `._index_phrase` per segment when `slop` is 0 and the query has no gaps (falling back to the parent field on 1.0.0 segments and dropping incomplete hidden fields on merge), and `span_near` fails on `keyword` and other non-position fields when the term is present, as in OpenSearch ([#25](https://github.com/emresimseeek/quorix/issues/25)).
 
 ## [1.0.1] - 2026-12-24
 

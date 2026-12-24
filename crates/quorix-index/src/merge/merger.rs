@@ -1025,7 +1025,9 @@ fn compact_segments_with_remaps(
     }
 
     // Section 0: FIELD_INFOS (merged now, written after DOC_VALUES in case multi_valued promotes).
-    let merged_field_infos = merge_field_infos(inputs)?;
+    let mut merged_field_infos = merge_field_infos(inputs)?;
+    let dropped_hidden_fields =
+        drop_incomplete_hidden_fields(inputs, &per_seg_remaps, &mut merged_field_infos)?;
 
     let parallelism = options.merge_parallelism.max(1);
     let budget = Arc::new(ThreadBudget::from_parallelism(parallelism));
@@ -1043,6 +1045,7 @@ fn compact_segments_with_remaps(
     let mut ids_slot: Option<QuorixResult<(IdsOutput, Duration)>> = None;
     {
         let (failed, budget_ref, field_infos) = (&failed, &*budget, &merged_field_infos);
+        let dropped_hidden_ref = &dropped_hidden_fields;
         let legacy_shape_fields = collect_legacy_shape_fields(inputs)?;
         let jobs: Vec<Box<dyn FnOnce() + Send + '_>> = vec![
             Box::new(|| {
@@ -1065,14 +1068,20 @@ fn compact_segments_with_remaps(
                     options.check_cancelled()?;
                     let mut writer = QsegWriter::new(output_ulid, live_doc_count)?;
                     let norms_started = Instant::now();
-                    let norms_by_field =
-                        merge_norms_section(inputs, per_seg_remaps, live_doc_count, &mut writer)?;
+                    let norms_by_field = merge_norms_section(
+                        inputs,
+                        per_seg_remaps,
+                        live_doc_count,
+                        dropped_hidden_ref,
+                        &mut writer,
+                    )?;
                     let norms_elapsed = norms_started.elapsed();
                     let bm25_stats = merge_inverted_sections(
                         inputs,
                         per_seg_remaps,
                         live_doc_count,
                         &norms_by_field,
+                        dropped_hidden_ref,
                         options,
                         &mut writer,
                     )?;
@@ -1285,6 +1294,66 @@ fn compact_segments_with_remaps(
     })
 }
 
+/// Drops hidden text subfields (`._index_phrase`, `._index_prefix`) when any input segment
+/// with live documents contains the parent field but lacks the hidden subfield. Without this,
+/// merging a 1.0.0 segment with a newer segment would hide old documents from phrase queries.
+fn drop_incomplete_hidden_fields(
+    inputs: &[MergeSegmentInput],
+    per_seg_remaps: &[Vec<u32>],
+    merged_field_infos: &mut Option<FieldInfosProto>,
+) -> QuorixResult<BTreeSet<u32>> {
+    let mut dropped = BTreeSet::new();
+    let Some(proto) = merged_field_infos.as_mut() else {
+        return Ok(dropped);
+    };
+    let hidden: Vec<(u32, String, String)> = proto
+        .fields
+        .iter()
+        .filter_map(|f| {
+            let parent = f
+                .name
+                .strip_suffix(crate::mapping::FAST_PHRASE_SUFFIX)
+                .or_else(|| f.name.strip_suffix(crate::mapping::INDEX_PREFIX_SUFFIX))?;
+            Some((f.field_id, f.name.clone(), parent.to_owned()))
+        })
+        .collect();
+    if hidden.is_empty() {
+        return Ok(dropped);
+    }
+
+    let input_names: Vec<Option<BTreeSet<String>>> = inputs
+        .iter()
+        .enumerate()
+        .map(|(idx, input)| {
+            let has_live = per_seg_remaps
+                .get(idx)
+                .is_some_and(|r| r.iter().any(|&d| d != DELETED_DOC_ID));
+            if !has_live {
+                return Ok(None);
+            }
+            let names = input
+                .qseg
+                .read_field_infos()?
+                .map(|p| p.fields.into_iter().map(|f| f.name).collect());
+            Ok(names)
+        })
+        .collect::<QuorixResult<_>>()?;
+
+    for (fid, hidden_name, parent_name) in hidden {
+        let incomplete = input_names.iter().any(|opt| {
+            opt.as_ref()
+                .is_some_and(|names| names.contains(&parent_name) && !names.contains(&hidden_name))
+        });
+        if incomplete {
+            dropped.insert(fid);
+        }
+    }
+    if !dropped.is_empty() {
+        proto.fields.retain(|f| !dropped.contains(&f.field_id));
+    }
+    Ok(dropped)
+}
+
 fn merge_field_infos(inputs: &[MergeSegmentInput]) -> QuorixResult<Option<FieldInfosProto>> {
     let mut any_present = false;
     let mut max_schema_version = 0u32;
@@ -1423,6 +1492,7 @@ fn merge_norms_section(
     inputs: &[MergeSegmentInput],
     per_seg_remaps: &[Vec<u32>],
     live_doc_count: u32,
+    dropped_fields: &BTreeSet<u32>,
     qseg_writer: &mut QsegWriter,
 ) -> QuorixResult<BTreeMap<u32, Vec<u8>>> {
     let mut raw_payloads: Vec<Option<std::borrow::Cow<'_, [u8]>>> =
@@ -1447,7 +1517,9 @@ fn merge_norms_section(
         };
         let compat = CompatNorms::open(payload, input.qseg.doc_count())?;
         for fid in compat.field_ids() {
-            all_fields.insert(fid);
+            if !dropped_fields.contains(&fid) {
+                all_fields.insert(fid);
+            }
         }
         readers.push(Some(compat));
         any_present = true;
@@ -1512,6 +1584,7 @@ fn merge_inverted_sections(
     per_seg_remaps: &[Vec<u32>],
     live_doc_count: u32,
     merged_norms_by_field: &BTreeMap<u32, Vec<u8>>,
+    dropped_fields: &BTreeSet<u32>,
     options: &CompactionOptions,
     qseg_writer: &mut QsegWriter,
 ) -> QuorixResult<Option<Vec<FieldBm25Stats>>> {
@@ -1550,7 +1623,9 @@ fn merge_inverted_sections(
         let dict_bytes = input.qseg.verify_section(SectionKind::TermDictFst)?;
         let dict_reader = TermDictSectionReader::open(dict_bytes)?;
         for entry in dict_reader.directory() {
-            all_fields.insert(entry.field_id);
+            if !dropped_fields.contains(&entry.field_id) {
+                all_fields.insert(entry.field_id);
+            }
         }
 
         let postings_bytes = input.qseg.verify_section(SectionKind::Postings)?;

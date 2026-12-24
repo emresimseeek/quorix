@@ -1069,8 +1069,11 @@ fn prepare_phrase_state<'a>(
     // Use the hidden `._index_phrase` shingle field when present in this segment (1.0.0 segments
     // fall back to the parent field). FLS was already checked on the parent field above.
     let phrase_field_name;
-    let (fid, field, tokens) =
-        if !expand_last_prefix && slop == 0 && tokens.len() >= 2 && !tokens_have_gaps(&tokens) {
+    let (fid, field, tokens) = if !expand_last_prefix
+        && slop == 0
+        && group_phrase_slots(&tokens).len() >= 2
+        && !tokens_have_gaps(&tokens)
+    {
             let candidate = format!("{field}{}", quorix_index::FAST_PHRASE_SUFFIX);
             if let Some(pfid) = segment.field_id_by_name(&candidate, sec)
                 && segment
@@ -2329,7 +2332,7 @@ pub(crate) fn collect_phrase_stats(
     }
 
     // Collect BM25 stats for the hidden `._index_phrase` field when any segment has it.
-    if !expand_last_prefix && tokens.len() >= 2 && !tokens_have_gaps(&tokens) {
+    if !expand_last_prefix && slots.len() >= 2 && !tokens_have_gaps(&tokens) {
         let phrase_field = format!("{field}{}", quorix_index::FAST_PHRASE_SUFFIX);
         let has_phrase_field = segments.iter().any(|seg| {
             seg.field_id_by_name(&phrase_field, sec).is_some_and(|fid| {
