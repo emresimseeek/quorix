@@ -555,7 +555,7 @@ impl PercentileSketch {
     pub(crate) fn is_empty(&self) -> bool {
         match self {
             Self::TDigest(td) => td.is_empty(),
-            Self::Hdr(_) => false,
+            Self::Hdr(hdr) => hdr.is_empty(),
         }
     }
 
@@ -565,17 +565,30 @@ impl PercentileSketch {
     pub(crate) fn reduced_shards(done: &[Self], current: &Self) -> Self {
         let mut parts: Vec<&TDigest> = Vec::new();
         let mut requested = None;
+        let mut hdr: Option<HdrHistogram> = None;
         for sketch in done.iter().chain(std::iter::once(current)) {
-            if let Self::TDigest(td) = sketch {
-                requested.get_or_insert(td.compression());
-                if !td.is_empty() {
-                    parts.push(td);
+            match sketch {
+                Self::TDigest(td) => {
+                    requested.get_or_insert(td.compression());
+                    if !td.is_empty() {
+                        parts.push(td);
+                    }
+                }
+                Self::Hdr(h) => {
+                    if let Some(merged) = &mut hdr {
+                        merged.merge(h);
+                    } else if !h.is_empty() {
+                        hdr = Some(h.clone());
+                    }
                 }
             }
         }
-        match requested {
-            Some(c) => Self::TDigest(TDigest::reduced_many(&parts, c)),
-            None => current.reduced(),
+        if let Some(c) = requested {
+            Self::TDigest(TDigest::reduced_many(&parts, c))
+        } else if let Some(merged) = hdr {
+            Self::Hdr(merged)
+        } else {
+            current.reduced()
         }
     }
 
@@ -1116,4 +1129,137 @@ fn effective_mask_1024(
         active += dst.count_ones();
     }
     (eff, active)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hdr_percentiles_acc(percents: Vec<f64>, digits: u8) -> PercentilesAccumulator {
+        PercentilesAccumulator::new(PercentilesSpec {
+            field: "n".to_owned(),
+            percents,
+            keyed: true,
+            missing: None,
+            method: PercentileMethod::Hdr {
+                number_of_significant_value_digits: digits,
+            },
+        })
+    }
+
+    fn hdr_ranks_acc(values: Vec<f64>, digits: u8) -> PercentileRanksAccumulator {
+        PercentileRanksAccumulator::new(PercentileRanksSpec {
+            field: "n".to_owned(),
+            values,
+            keyed: true,
+            missing: None,
+            method: PercentileMethod::Hdr {
+                number_of_significant_value_digits: digits,
+            },
+        })
+    }
+
+    fn keyed_values(result: MetricResult) -> BTreeMap<String, Option<f64>> {
+        match result {
+            MetricResult::Percentiles(PercentilesResult::Keyed { values, .. }) => values,
+            other => panic!("expected keyed percentiles result, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn hdr_percentiles_merge_across_indices() {
+        let mut acc = hdr_percentiles_acc(vec![1.0, 5.0, 25.0, 50.0, 75.0, 95.0, 99.0], 2);
+        for v in 0..=7 {
+            acc.sketch_mut().push(f64::from(v));
+        }
+        acc.next_shard();
+        for v in 100..=103 {
+            acc.sketch_mut().push(f64::from(v));
+        }
+        let values = keyed_values(acc.finalize());
+        assert_eq!(values["1.0"], Some(0.0));
+        assert_eq!(values["5.0"], Some(0.0));
+        assert_eq!(values["25.0"], Some(2.0078125));
+        assert_eq!(values["50.0"], Some(5.0234375));
+        assert_eq!(values["75.0"], Some(100.4921875));
+        assert_eq!(values["95.0"], Some(103.4921875));
+        assert_eq!(values["99.0"], Some(103.4921875));
+    }
+
+    #[test]
+    fn hdr_percentile_ranks_merge_across_indices() {
+        let mut acc = hdr_ranks_acc(vec![-1.0, 5.0, 100.0, 103.0], 2);
+        for v in 0..=7 {
+            acc.sketch_mut().push(f64::from(v));
+        }
+        acc.next_shard();
+        for v in 100..=103 {
+            acc.sketch_mut().push(f64::from(v));
+        }
+        let values = keyed_values(acc.finalize());
+        assert_eq!(values["-1.0"], Some(0.0));
+        assert_eq!(values["5.0"], Some(100.0 * 5.0 / 12.0));
+        assert_eq!(values["100.0"], Some(100.0 * 8.0 / 12.0));
+        assert_eq!(values["103.0"], Some(100.0));
+    }
+
+    #[test]
+    fn hdr_empty_first_last_and_all_indices() {
+        // Last index empty.
+        let mut last_empty = hdr_percentiles_acc(vec![1.0, 50.0, 99.0], 2);
+        for v in 0..=7 {
+            last_empty.sketch_mut().push(f64::from(v));
+        }
+        last_empty.next_shard();
+        let last_values = keyed_values(last_empty.finalize());
+        assert_eq!(last_values["1.0"], Some(0.0));
+        assert_eq!(last_values["50.0"], Some(3.0078125));
+        assert_eq!(last_values["99.0"], Some(7.0234375));
+
+        // First index empty.
+        let mut first_empty = hdr_percentiles_acc(vec![1.0, 50.0, 99.0], 2);
+        first_empty.next_shard();
+        assert!(first_empty.shards.is_empty());
+        for v in 100..=103 {
+            first_empty.sketch_mut().push(f64::from(v));
+        }
+        let first_values = keyed_values(first_empty.finalize());
+        assert_eq!(first_values["1.0"], Some(100.0));
+        assert_eq!(first_values["50.0"], Some(101.0));
+        assert_eq!(first_values["99.0"], Some(103.0));
+
+        // All indices empty.
+        let mut all_empty = hdr_percentiles_acc(vec![1.0, 50.0, 99.0], 2);
+        all_empty.next_shard();
+        all_empty.next_shard();
+        let all_values = keyed_values(all_empty.finalize());
+        assert_eq!(all_values["1.0"], None);
+        assert_eq!(all_values["50.0"], None);
+        assert_eq!(all_values["99.0"], None);
+    }
+
+    #[test]
+    fn hdr_percentiles_merge_three_indices_and_empty_self_shards() {
+        let mut first = hdr_percentiles_acc(vec![1.0, 50.0, 75.0, 99.0], 2);
+        for v in 0..=3 {
+            first.sketch_mut().push(f64::from(v));
+        }
+
+        let mut rest = hdr_percentiles_acc(vec![1.0, 50.0, 75.0, 99.0], 2);
+        for v in 4..=7 {
+            rest.sketch_mut().push(f64::from(v));
+        }
+        rest.next_shard();
+        for v in 100..=103 {
+            rest.sketch_mut().push(f64::from(v));
+        }
+
+        // self.shards is empty while other.shards is non-empty.
+        first.merge(&rest);
+        let values = keyed_values(first.finalize());
+        assert_eq!(values["1.0"], Some(0.0));
+        assert_eq!(values["50.0"], Some(5.0234375));
+        assert_eq!(values["75.0"], Some(100.4921875));
+        assert_eq!(values["99.0"], Some(103.4921875));
+    }
 }
