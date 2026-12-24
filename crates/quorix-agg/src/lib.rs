@@ -18,6 +18,7 @@ pub mod geo_matrix;
 pub mod histogram;
 pub mod joining;
 pub(crate) mod key_format;
+mod key_order;
 pub mod match_source;
 pub mod metrics;
 pub(crate) mod parallel;
@@ -115,6 +116,7 @@ pub use histogram::{
 pub use joining::{
     execute_children_agg, execute_nested_agg, execute_parent_agg, execute_reverse_nested_agg,
 };
+pub use key_order::write_in_order_of;
 pub use match_source::{MatchCursor, MatchSource, SegmentMatches};
 pub use metrics::{
     AnyMetricAccumulator, AvgAccumulator, ExtendedStatsAccumulator, MaxAccumulator, MinAccumulator,

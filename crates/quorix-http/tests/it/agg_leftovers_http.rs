@@ -316,9 +316,17 @@ async fn keyed_histograms_keep_the_order_of_the_request() {
     // The text is read, since a parsed object has no order of its own.
     let keyed = json!({"field": "n", "interval": 2, "keyed": true, "order": {"_key": "desc"}});
     // `top_hits` makes the answer be read and written again.
-    for aggs in [json!({}), json!({"t": {"top_hits": {"size": 1}}})] {
-        let body = json!({"size": 0, "aggs": {"h": {"histogram": keyed, "aggs": aggs}}});
-        let reply = n.send("POST", "/idx/_search", &body.to_string()).await;
+    let top = json!({"t": {"top_hits": {"size": 1}}});
+    // `typed_keys` renames the aggregations and `meta` adds to them after they were written.
+    for (query, histogram) in [
+        ("", json!({"histogram": keyed})),
+        ("", json!({"histogram": keyed, "aggs": top})),
+        ("?typed_keys=true", json!({"histogram": keyed, "aggs": top})),
+        ("", json!({"histogram": keyed, "meta": {"m": 1}})),
+    ] {
+        let body = json!({"size": 0, "aggs": {"h": histogram}});
+        let path = format!("/idx/_search{query}");
+        let reply = n.send("POST", &path, &body.to_string()).await;
         let text = String::from_utf8_lossy(&reply.body).into_owned();
         let at = |key: &str| text.find(&format!("\"{key}\":{{")).expect("bucket");
         assert!(at("4.0") < at("2.0") && at("2.0") < at("0.0"), "{text}");

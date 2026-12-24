@@ -72,8 +72,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `variable_width_histogram` refuses `date` and `boolean` fields and `children`, `parent`, `sampler` and
   `diversified_sampler` above it.
 - Nested hits of `top_hits` showed `_seq_no` and `_primary_term`, which OpenSearch leaves out.
-- `histogram` and `date_histogram` with `keyed: true` return their buckets in the requested order. Together with `meta` or
-  `typed_keys`, and over several nodes, they are still sorted as text
+- `histogram` and `date_histogram` with `keyed: true` return their buckets in the requested order, also with `meta` and
+  `typed_keys`. Searches whose indices live on different nodes still sort them as text
   ([#57](https://github.com/emresimseeek/quorix/issues/57)).
 
 ## [1.0.0] - 2026-12-23

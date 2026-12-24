@@ -10299,7 +10299,7 @@ impl SingleNodeEngine {
                         obj.insert(agg_name.clone(), rep);
                     }
                 }
-                json = serde_json::to_string(&val).unwrap_or(json);
+                json = quorix_agg::write_in_order_of(&json, &val).unwrap_or(json);
             }
             result.aggregations_json = Some(json);
         }

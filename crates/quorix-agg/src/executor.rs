@@ -1724,12 +1724,13 @@ pub fn format_aggregations_json_with_meta(
     results: &BTreeMap<String, AggResult>,
     tree: &AggTree,
 ) -> Result<String, serde_json::Error> {
+    let text = serde_json::to_string(results)?;
     if !has_meta(tree) {
-        return serde_json::to_string(results);
+        return Ok(text);
     }
     let mut value = serde_json::to_value(results)?;
     attach_meta(tree, &mut value);
-    serde_json::to_string(&value)
+    crate::key_order::write_in_order_of(&text, &value)
 }
 
 fn has_meta(tree: &AggTree) -> bool {
