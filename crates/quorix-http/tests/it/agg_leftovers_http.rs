@@ -287,7 +287,7 @@ async fn date_statistics_refuse_a_number_format() {
         &[&[("1", json!({"d": "2024-01-01"}))]],
     )
     .await;
-    for kind in ["stats", "cardinality", "percentiles"] {
+    for kind in ["stats", "percentiles"] {
         let mut stat = serde_json::Map::new();
         stat.insert(kind.to_owned(), json!({"field": "d", "format": "#.00"}));
         let body = json!({"size": 0, "aggs": {"s": stat}}).to_string();

@@ -84,7 +84,6 @@ fn collect_value_formats(tree: &AggTree, out: &mut Vec<(String, String)>) {
                         (&s.field_spec.field, s.field_spec.format.clone())
                     }
                     MetricAggSpec::MedianAbsoluteDeviation(s) => (&s.field, s.format.clone()),
-                    MetricAggSpec::Cardinality(s) => (&s.field, own),
                     MetricAggSpec::Percentiles(s) => (&s.field, own),
                     MetricAggSpec::PercentileRanks(s) => (&s.field, own),
                     _ => (&String::new(), None),
@@ -154,7 +153,7 @@ mod tests {
             super::value_formats(&tree),
             vec![("d".to_owned(), "yyyy".to_owned())]
         );
-        for kind in ["cardinality", "percentiles", "median_absolute_deviation"] {
+        for kind in ["percentiles", "median_absolute_deviation"] {
             let tree = parse_aggs(&format!(
                 r#"{{"a":{{"{kind}":{{"field":"d","format":"yyyy"}}}}}}"#
             ))
