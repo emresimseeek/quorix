@@ -1392,6 +1392,11 @@ impl<'de> QueryParser<'de> {
             }
             None => return Err(self.error(format!("unexpected EOF while parsing {what}"))),
         };
+        if what == "slop" && v > i32::MAX as u32 {
+            return Err(self.error_at_prev(format!(
+                "invalid {what} integer [{v}]: exceeds maximum 32-bit integer value"
+            )));
+        }
         Ok(v)
     }
 

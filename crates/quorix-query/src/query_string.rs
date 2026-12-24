@@ -1464,6 +1464,7 @@ impl<'a> QsParser<'a> {
                 tie_breaker: self.opts.tie_breaker,
                 operator: self.opts.default_operator,
                 analyzer: self.opts.analyzer.clone(),
+                lenient: Some(self.opts.lenient),
                 boost,
                 mapping_boosts: self.opts.mapping_boosts.clone(),
                 ..MultiMatchQuery::new(
