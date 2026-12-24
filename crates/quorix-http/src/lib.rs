@@ -54,6 +54,7 @@ pub use durable_state::{CLUSTER_SETTINGS_TRANSIENT_ID, KIND_CLUSTER_SETTINGS};
 ))]
 pub(crate) mod bucket_jobs;
 mod can_match;
+mod exists_expand;
 pub mod engine;
 mod fetch_fields;
 mod field_defaults;

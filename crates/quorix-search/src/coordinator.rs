@@ -2609,6 +2609,7 @@ fn eval_single_segment_sorted_primitive(
         || search_after.is_some()
         || min_score.is_some()
         || sort_specs[0].nested.is_some()
+        || sort_specs[0].numeric_type.is_some()
         || !matches!(
             sort_specs[0].missing,
             SortMissing::First | SortMissing::Last
@@ -3008,7 +3009,10 @@ fn lead_bound_doc_values<'s>(
     spec: &SortSpec,
     sec: &SecurityContext,
 ) -> Option<(quorix_index::ScopedDocValues<'s>, ColumnKind)> {
-    if spec.nested.is_some() || !matches!(spec.missing, SortMissing::First | SortMissing::Last) {
+    if spec.nested.is_some()
+        || spec.numeric_type.is_some()
+        || !matches!(spec.missing, SortMissing::First | SortMissing::Last)
+    {
         return None;
     }
     let SortField::Field(name) = &spec.field else {

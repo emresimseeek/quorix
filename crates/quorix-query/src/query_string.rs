@@ -1959,10 +1959,10 @@ impl<'a> SqsParser<'a> {
         let Some(&c) = self.chars.get(index) else {
             return true;
         };
-        (self.flags.contains(SimpleQueryStringFlags::WHITESPACE) && c.is_whitespace())
+        (self.flags.contains(SimpleQueryStringFlags::WHITESPACE)
+            && matches!(c, ' ' | '\t' | '\n' | '\r'))
             || (self.flags.contains(SimpleQueryStringFlags::AND) && c == '+')
             || (self.flags.contains(SimpleQueryStringFlags::OR) && c == '|')
-            || (self.flags.contains(SimpleQueryStringFlags::NOT) && c == '-')
             || (self.flags.contains(SimpleQueryStringFlags::PHRASE) && c == '"')
             || (self.flags.contains(SimpleQueryStringFlags::PRECEDENCE) && matches!(c, '(' | ')'))
     }
@@ -1974,7 +1974,9 @@ impl<'a> SqsParser<'a> {
 
         while self.pos < self.chars.len() {
             let c = self.chars[self.pos];
-            if self.flags.contains(SimpleQueryStringFlags::WHITESPACE) && c.is_whitespace() {
+            if self.flags.contains(SimpleQueryStringFlags::WHITESPACE)
+                && matches!(c, ' ' | '\t' | '\n' | '\r')
+            {
                 break;
             }
             if self.flags.contains(SimpleQueryStringFlags::ESCAPE) && c == '\\' {
@@ -1988,7 +1990,6 @@ impl<'a> SqsParser<'a> {
             }
             if (self.flags.contains(SimpleQueryStringFlags::AND) && c == '+')
                 || (self.flags.contains(SimpleQueryStringFlags::OR) && c == '|')
-                || (self.flags.contains(SimpleQueryStringFlags::NOT) && c == '-')
                 || (self.flags.contains(SimpleQueryStringFlags::PHRASE) && c == '"')
                 || (self.flags.contains(SimpleQueryStringFlags::PRECEDENCE)
                     && matches!(c, '(' | ')'))

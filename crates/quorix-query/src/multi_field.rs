@@ -482,11 +482,19 @@ fn rewrite_multi_match_leaves(
                     })
                 })
                 .collect();
-            Query::Bool(BoolQuery {
-                should,
-                boost: q.boost,
-                ..BoolQuery::default()
-            })
+            if (q.tie_breaker - 1.0).abs() > f32::EPSILON {
+                Query::DisMax(DisMaxQuery {
+                    queries: should,
+                    tie_breaker: q.tie_breaker,
+                    boost: q.boost,
+                })
+            } else {
+                Query::Bool(BoolQuery {
+                    should,
+                    boost: q.boost,
+                    ..BoolQuery::default()
+                })
+            }
         }
         MultiMatchType::Phrase => {
             let queries = fields
