@@ -86,7 +86,7 @@ impl ReadParams {
     }
 }
 
-fn check_version_type(raw: Option<&str>) -> QuorixResult<()> {
+pub(crate) fn check_version_type(raw: Option<&str>) -> QuorixResult<()> {
     match raw {
         None | Some("internal" | "external" | "external_gt" | "external_gte") => Ok(()),
         Some(other) => Err(QuorixError::IllegalArgument {

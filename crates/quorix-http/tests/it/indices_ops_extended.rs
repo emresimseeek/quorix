@@ -25,7 +25,7 @@ use hyper::header::{CONTENT_TYPE, HeaderValue};
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use quorix_common::{BreakerLimits, CircuitBreakerRegistry, FlsPolicy, SecurityContext};
-use quorix_http::indices_ops::TermVectorsRequest;
+use quorix_http::term_vectors::TermVectorsRequest;
 use quorix_http::{
     FullBytesBody, HttpServerConfig, QuorixHttpServer, ServerHandle, SingleNodeEngine,
     UnifiedHttpHandler,
@@ -590,7 +590,9 @@ async fn validate_query_explain_and_termvectors_with_fls() {
         node.send(
             Method::PUT,
             "/art",
-            r#"{"mappings":{"properties":{"body":{"type":"text"},"secret":{"type":"text"}}}}"#
+            r#"{"mappings":{"properties":{
+                "body":{"type":"text","term_vector":"with_positions_offsets"},
+                "secret":{"type":"text","term_vector":"with_positions_offsets"}}}}"#
         )
         .await
         .status,
@@ -695,17 +697,9 @@ async fn validate_query_explain_and_termvectors_with_fls() {
         .engine
         .term_vectors(
             &TermVectorsRequest {
-                index: "art".to_owned(),
+                index: Some("art".to_owned()),
                 id: Some("1".to_owned()),
-                routing: None,
-                inline_doc: None,
-                fields: None,
-                positions: true,
-                offsets: true,
-                payloads: true,
-                field_statistics: true,
-                term_statistics: false,
-                realtime: true,
+                ..TermVectorsRequest::default()
             },
             &fls_sec,
         )

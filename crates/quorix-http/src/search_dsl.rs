@@ -1140,6 +1140,7 @@ fn parse_suggest_value(value: &ArenaValue<'_>) -> QuorixResult<quorix_search::Su
                 let mut json: serde_json::Value = serde_json::from_slice(&bytes)
                     .map_err(|e| parse_err(format!("[suggest] [{name}] is malformed: {e}")))?;
                 let mut completion = None;
+                let mut term = None;
                 let phrase = match json.as_object_mut() {
                     Some(map) => {
                         for (key, value) in map.iter() {
@@ -1154,6 +1155,10 @@ fn parse_suggest_value(value: &ArenaValue<'_>) -> QuorixResult<quorix_search::Su
                             .remove("completion")
                             .map(|v| crate::suggest_parse::parse_completion_suggester(&v))
                             .transpose()?;
+                        term = map
+                            .remove("term")
+                            .map(|v| crate::suggest_parse::parse_term_suggester(&v))
+                            .transpose()?;
                         map.remove("phrase")
                             .map(|v| crate::suggest_parse::parse_phrase_suggester(&v))
                             .transpose()?
@@ -1164,6 +1169,7 @@ fn parse_suggest_value(value: &ArenaValue<'_>) -> QuorixResult<quorix_search::Su
                     .map_err(|e| parse_err(format!("[suggest] [{name}] is malformed: {e}")))?;
                 clause.phrase = phrase;
                 clause.completion = completion;
+                clause.term = term;
                 if quorix_search::suggester_kind(&clause).is_none() {
                     return Err(illegal(format!(
                         "suggester [{name}] must specify one of [completion], [term], or [phrase]"
@@ -1198,9 +1204,14 @@ fn add_url_term_suggester(
     if let Some(size) = params.get("suggest_size") {
         term["size"] = serde_json::Value::from(parse_usize_param("suggest_size", size)?);
     }
-    let clause: quorix_search::SuggestClause =
-        serde_json::from_value(serde_json::json!({ "text": text, "term": term }))
-            .map_err(|e| illegal(format!("invalid suggest URL parameters: {e}")))?;
+    let clause = quorix_search::SuggestClause {
+        text: Some(text.clone()),
+        prefix: None,
+        regex: None,
+        completion: None,
+        term: Some(crate::suggest_parse::parse_term_suggester(&term)?),
+        phrase: None,
+    };
     suggest
         .get_or_insert_with(Default::default)
         .suggest

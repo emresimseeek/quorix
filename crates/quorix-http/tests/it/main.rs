@@ -61,5 +61,6 @@ mod snapshot_http;
 mod sql_ppl_api_25_ops;
 mod sql_ppl_float_values;
 mod templates_and_filtered_aliases;
+mod term_vectors;
 mod typed_leaf_queries;
 mod xcontent_codecs;
