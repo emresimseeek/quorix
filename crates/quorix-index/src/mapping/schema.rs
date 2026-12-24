@@ -83,7 +83,11 @@ pub const FIELD_META_SHAPE_PRECISION: &str = "__quorix_shape_precision";
 pub const FIELD_META_SHAPE_POINTS_ONLY: &str = "__quorix_shape_points_only";
 
 fn meta_str<'a>(field: &'a FieldMapping, key: &str) -> Option<&'a str> {
-    field.meta.as_ref().and_then(|m| m.get(key)).map(String::as_str)
+    field
+        .meta
+        .as_ref()
+        .and_then(|m| m.get(key))
+        .map(String::as_str)
 }
 
 /// Whether the shapes of `field` are right-handed (the default) rather than left-handed.
@@ -2122,7 +2126,11 @@ fn build_field_mapping(
             field.field_type,
             FieldType::GeoShape | FieldType::XyShape | FieldType::XyPoint
         ) {
-            set_meta_value(&mut field, FIELD_META_DOC_VALUES_OFF, (!doc_values).then_some("true"));
+            set_meta_value(
+                &mut field,
+                FIELD_META_DOC_VALUES_OFF,
+                (!doc_values).then_some("true"),
+            );
         }
     }
 
@@ -2303,7 +2311,11 @@ fn build_field_mapping(
         FieldType::GeoShape | FieldType::XyShape | FieldType::XyPoint | FieldType::GeoPoint
     ) {
         let orientation = raw.orientation.as_deref().map(|o| {
-            if matches!(o.to_ascii_lowercase().as_str(), "left" | "cw" | "clockwise") { "LEFT" } else { "RIGHT" }
+            if matches!(o.to_ascii_lowercase().as_str(), "left" | "cw" | "clockwise") {
+                "LEFT"
+            } else {
+                "RIGHT"
+            }
         });
         set_meta_value(&mut field, FIELD_META_ORIENTATION, orientation);
         set_meta_value(
@@ -2315,7 +2327,11 @@ fn build_field_mapping(
             || raw.tree.is_some()
             || raw.precision.is_some()
             || raw.points_only.is_some();
-        set_meta_value(&mut field, FIELD_META_SHAPE_STRATEGY, legacy.then_some("recursive"));
+        set_meta_value(
+            &mut field,
+            FIELD_META_SHAPE_STRATEGY,
+            legacy.then_some("recursive"),
+        );
         let precision = raw.precision.as_deref().map(legacy_precision);
         set_meta_value(&mut field, FIELD_META_SHAPE_PRECISION, precision.as_deref());
         set_meta_value(
@@ -3163,7 +3179,10 @@ fn validate_field_parameters(
             matches!(field_type, FieldType::GeoShape | FieldType::XyShape),
         ),
         (
-            raw.strategy.is_some() || raw.tree.is_some() || raw.precision.is_some() || raw.points_only.is_some(),
+            raw.strategy.is_some()
+                || raw.tree.is_some()
+                || raw.precision.is_some()
+                || raw.points_only.is_some(),
             "strategy",
             field_type == FieldType::GeoShape,
         ),
@@ -3181,9 +3200,16 @@ fn validate_field_parameters(
             if shape_family {
                 let shown = match name {
                     "orientation" => raw.orientation.clone().unwrap_or_default(),
-                    "null_value" => raw.null_value.as_ref().map(|n| n.text.clone()).unwrap_or_default(),
+                    "null_value" => raw
+                        .null_value
+                        .as_ref()
+                        .map(|n| n.text.clone())
+                        .unwrap_or_default(),
                     "coerce" => raw.coerce.map(|b| b.to_string()).unwrap_or_default(),
-                    "ignore_z_value" => raw.ignore_z_value.map(|b| b.to_string()).unwrap_or_default(),
+                    "ignore_z_value" => raw
+                        .ignore_z_value
+                        .map(|b| b.to_string())
+                        .unwrap_or_default(),
                     _ => raw.strategy.clone().unwrap_or_default(),
                 };
                 return Err(mapper_err(
@@ -3284,7 +3310,9 @@ fn validate_field_parameters(
 
 /// A legacy `precision` like `1m`, shown with a decimal part like OpenSearch (`1.0m`).
 fn legacy_precision(raw: &str) -> String {
-    let split = raw.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(raw.len());
+    let split = raw
+        .find(|c: char| c.is_ascii_alphabetic())
+        .unwrap_or(raw.len());
     let (num, unit) = raw.split_at(split);
     match num.trim().parse::<f64>() {
         Ok(v) => format!("{v:?}{unit}"),

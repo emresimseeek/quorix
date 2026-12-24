@@ -6820,14 +6820,15 @@ impl<'de> QueryParser<'de> {
                         match sk.as_str() {
                             "relation" => {
                                 let s = self.read_string()?;
-                                relation = crate::geo::SpatialRelation::parse(&s).map_err(|_| {
-                                    QuorixError::Parsing {
-                                        reason: format!("Unknown shape operation [{s} ]"),
-                                        line: None,
-                                        col: None,
-                                        caused_by: None,
-                                    }
-                                })?;
+                                relation =
+                                    crate::geo::SpatialRelation::parse(&s).map_err(|_| {
+                                        QuorixError::Parsing {
+                                            reason: format!("Unknown shape operation [{s} ]"),
+                                            line: None,
+                                            col: None,
+                                            caused_by: None,
+                                        }
+                                    })?;
                             }
                             "shape" => {
                                 let text = match self.peek_ws() {
@@ -6839,17 +6840,20 @@ impl<'de> QueryParser<'de> {
                                         ));
                                     }
                                 };
-                                let parts =
-                                    match quorix_index::lucene_shape::parse_query_shape(&text, is_xy) {
-                                        Ok(parts) => parts,
-                                        Err(e) if e.starts_with("invalid latitude")
+                                let parts = match quorix_index::lucene_shape::parse_query_shape(
+                                    &text, is_xy,
+                                ) {
+                                    Ok(parts) => parts,
+                                    Err(e)
+                                        if e.starts_with("invalid latitude")
                                             || e.starts_with("invalid longitude") =>
-                                        {
-                                            shape = Some(quorix_index::lucene_shape::ShapeSpec::invalid(e));
-                                            continue;
-                                        }
-                                        Err(e) => return Err(shape_query_error(e)),
-                                    };
+                                    {
+                                        shape =
+                                            Some(quorix_index::lucene_shape::ShapeSpec::invalid(e));
+                                        continue;
+                                    }
+                                    Err(e) => return Err(shape_query_error(e)),
+                                };
                                 if parts.is_empty() {
                                     return Err(QuorixError::IllegalArgument {
                                         reason: "either shape or indexedShapeId is required"
@@ -6882,10 +6886,8 @@ impl<'de> QueryParser<'de> {
         }
 
         let field = field.ok_or_else(|| self.error("shape query requires a field"))?;
-        let shape = shape.ok_or_else(|| {
-            QuorixError::IllegalArgument {
-                reason: "either shape or indexedShapeId is required".to_owned(),
-            }
+        let shape = shape.ok_or_else(|| QuorixError::IllegalArgument {
+            reason: "either shape or indexedShapeId is required".to_owned(),
         })?;
         if is_xy {
             Ok(Query::XyShape(crate::geo::XyShapeQuery {

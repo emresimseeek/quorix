@@ -2502,7 +2502,11 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                     let numbers: Vec<Option<f64>> =
                         items.iter().map(|&i| self.node_as_f64(i)).collect();
                     if (2..=3).contains(&numbers.len()) && numbers.iter().all(Option::is_some) {
-                        let text = format!("{},{}", numbers[0].unwrap_or(0.0), numbers[1].unwrap_or(0.0));
+                        let text = format!(
+                            "{},{}",
+                            numbers[0].unwrap_or(0.0),
+                            numbers[1].unwrap_or(0.0)
+                        );
                         return self.emit_shape_text(full_path, field, &text);
                     }
                     for item in items {

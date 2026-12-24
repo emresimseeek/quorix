@@ -93,7 +93,9 @@ fn node_of(v: &Value, opts: &ShapeOptions, depth: usize) -> R<Node> {
                     z_check(opts, z)?;
                 }
                 if items.len() > 3 {
-                    return Err("geo coordinates greater than 3 dimensions are not supported".to_owned());
+                    return Err(
+                        "geo coordinates greater than 3 dimensions are not supported".to_owned(),
+                    );
                 }
                 return Ok(Node::Coord((x, y)));
             }
@@ -120,7 +122,9 @@ fn point_of(n: &Node) -> R<P> {
             "invalid number of points (0) provided when expecting a single coordinate ([lat, lng])"
                 .to_owned(),
         ),
-        Node::List(_) => Err("multipoint data provided when single point data expected.".to_owned()),
+        Node::List(_) => {
+            Err("multipoint data provided when single point data expected.".to_owned())
+        }
     }
 }
 
@@ -152,7 +156,9 @@ fn ring_of(n: &Node, opts: &ShapeOptions) -> R<Vec<P>> {
         Node::Coord(_) => {
             return Err("Invalid LinearRing found. Found a single coordinate when expecting a coordinate array".to_owned());
         }
-        Node::List(_) => return Err("Invalid LinearRing found. No coordinate array provided".to_owned()),
+        Node::List(_) => {
+            return Err("Invalid LinearRing found. No coordinate array provided".to_owned());
+        }
     };
     let need = if opts.coerce { 3 } else { 4 };
     if l.len() < need {
@@ -192,9 +198,14 @@ fn polygon_of(n: &Node, opts: &ShapeOptions) -> R<Vec<Vec<P>>> {
 
 fn parse_distance(text: &str) -> R<f64> {
     let t = text.trim();
-    let split = t.find(|c: char| c.is_ascii_alphabetic() && c != 'e' && c != 'E').unwrap_or(t.len());
+    let split = t
+        .find(|c: char| c.is_ascii_alphabetic() && c != 'e' && c != 'E')
+        .unwrap_or(t.len());
     let (num, unit) = t.split_at(split);
-    let value: f64 = num.trim().parse().map_err(|_| format!("For input string: \"{num}\""))?;
+    let value: f64 = num
+        .trim()
+        .parse()
+        .map_err(|_| format!("For input string: \"{num}\""))?;
     let factor = match unit.trim() {
         "" | "m" | "meters" => 1.0,
         "mi" | "miles" => 1609.344,
@@ -242,7 +253,10 @@ fn geo_from_json(v: &Value, opts: &ShapeOptions, depth: usize) -> R<Geo> {
             "type" => {
                 let t = geo_type(val.as_str().unwrap_or(""))?;
                 if ty.is_some_and(|old| old != t) {
-                    malformed = Some(format!("type already parsed as [{}] cannot redefine as [{t}]", ty.unwrap_or("")));
+                    malformed = Some(format!(
+                        "type already parsed as [{}] cannot redefine as [{t}]",
+                        ty.unwrap_or("")
+                    ));
                 } else {
                     ty = Some(t);
                 }
@@ -252,18 +266,27 @@ fn geo_from_json(v: &Value, opts: &ShapeOptions, depth: usize) -> R<Geo> {
                 match ty {
                     None => ty = Some("geometrycollection"),
                     Some("geometrycollection") => {}
-                    Some(t) => malformed = Some(format!("cannot have [geometries] with type set to [{t}]")),
+                    Some(t) => {
+                        malformed = Some(format!("cannot have [geometries] with type set to [{t}]"))
+                    }
                 }
                 let Value::Array(items) = val else {
                     return Err("geometries must be an array of geojson objects".to_owned());
                 };
-                geoms = Some(items.iter().map(|g| geo_from_json(g, opts, depth + 1)).collect::<R<_>>()?);
+                geoms = Some(
+                    items
+                        .iter()
+                        .map(|g| geo_from_json(g, opts, depth + 1))
+                        .collect::<R<_>>()?,
+                );
             }
             "radius" => {
                 match ty {
                     None => ty = Some("circle"),
                     Some("circle") => {}
-                    Some(t) => malformed = Some(format!("cannot have [radius] with type set to [{t}]")),
+                    Some(t) => {
+                        malformed = Some(format!("cannot have [radius] with type set to [{t}]"))
+                    }
                 }
                 radius = Some(match val {
                     Value::String(s) => parse_distance(s)?,
@@ -272,7 +295,10 @@ fn geo_from_json(v: &Value, opts: &ShapeOptions, depth: usize) -> R<Geo> {
                 });
             }
             "orientation" if ty.is_some_and(|t| t != "polygon" && t != "multipolygon") => {
-                malformed = Some(format!("cannot have [orientation] with type set to [{}]", ty.unwrap_or("")));
+                malformed = Some(format!(
+                    "cannot have [orientation] with type set to [{}]",
+                    ty.unwrap_or("")
+                ));
             }
             _ => {}
         }
@@ -314,12 +340,20 @@ fn build(ty: &str, n: &Node, radius: Option<f64>, opts: &ShapeOptions) -> R<Geo>
         "multilinestring" => {
             let l = list_of(n)?;
             if l.is_empty() {
-                return Err("invalid number of lines in MultiLineString (found [0] - must be >= 1)".to_owned());
+                return Err(
+                    "invalid number of lines in MultiLineString (found [0] - must be >= 1)"
+                        .to_owned(),
+                );
             }
             Geo::MultiLine(l.iter().map(line_of).collect::<R<_>>()?)
         }
         "polygon" => Geo::Polygon(polygon_of(n, opts)?),
-        "multipolygon" => Geo::MultiPolygon(list_of(n)?.iter().map(|p| polygon_of(p, opts)).collect::<R<_>>()?),
+        "multipolygon" => Geo::MultiPolygon(
+            list_of(n)?
+                .iter()
+                .map(|p| polygon_of(p, opts))
+                .collect::<R<_>>()?,
+        ),
         "envelope" => {
             let l = list_of(n)?;
             if l.len() != 2 {
@@ -363,7 +397,9 @@ fn wkt_tokens(s: &str) -> R<Vec<&str>> {
             i += 1;
         } else if c.is_ascii_alphanumeric() || matches!(c, b'-' | b'+' | b'.') {
             let start = i;
-            while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'-' | b'+' | b'.')) {
+            while i < b.len()
+                && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'-' | b'+' | b'.'))
+            {
                 i += 1;
             }
             out.push(&s[start..i]);
@@ -386,7 +422,8 @@ impl<'a> Wkt<'a> {
     }
 
     fn word(&mut self) -> R<&'a str> {
-        self.next().ok_or_else(|| "expected word but found: END-OF-STREAM".to_owned())
+        self.next()
+            .ok_or_else(|| "expected word but found: END-OF-STREAM".to_owned())
     }
 
     fn empty_or_open(&mut self) -> R<bool> {
@@ -402,12 +439,20 @@ impl<'a> Wkt<'a> {
 
     fn closer(&mut self) -> R<()> {
         let w = self.word()?;
-        if w == ")" { Ok(()) } else { Err(format!("expected ) but found: {w}")) }
+        if w == ")" {
+            Ok(())
+        } else {
+            Err(format!("expected ) but found: {w}"))
+        }
     }
 
     fn comma(&mut self) -> R<()> {
         let w = self.word()?;
-        if w == "," { Ok(()) } else { Err(format!("expected , but found: {w}")) }
+        if w == "," {
+            Ok(())
+        } else {
+            Err(format!("expected , but found: {w}"))
+        }
     }
 
     fn closer_or_comma(&mut self) -> R<bool> {
@@ -424,7 +469,8 @@ impl<'a> Wkt<'a> {
         if w.eq_ignore_ascii_case("nan") {
             return Ok(f64::NAN);
         }
-        w.parse::<f64>().map_err(|_| format!("invalid number found: {w}"))
+        w.parse::<f64>()
+            .map_err(|_| format!("invalid number found: {w}"))
     }
 
     fn number_next(&self) -> bool {
@@ -477,7 +523,10 @@ impl<'a> Wkt<'a> {
             }
         }
         if pts.len() < 4 {
-            return Err(format!("invalid number of points in LinearRing (found [{}] - must be >= 4)", pts.len()));
+            return Err(format!(
+                "invalid number of points in LinearRing (found [{}] - must be >= 4)",
+                pts.len()
+            ));
         }
         Ok(Some(pts))
     }
@@ -596,7 +645,9 @@ fn geo_from_wkt(text: &str, opts: &ShapeOptions) -> R<Geo> {
     };
     let g = w.geometry(0)?;
     if let Some(extra) = w.peek() {
-        return Err(format!("expected end of WKT string but found additional text: {extra}"));
+        return Err(format!(
+            "expected end of WKT string but found additional text: {extra}"
+        ));
     }
     Ok(g)
 }
@@ -605,14 +656,18 @@ fn geo_from_wkt(text: &str, opts: &ShapeOptions) -> R<Geo> {
 
 fn check_lat(y: f64) -> R<()> {
     if y.is_nan() || !(-90.0..=90.0).contains(&y) {
-        return Err(format!("invalid latitude {y:?}; must be between -90.0 and 90.0"));
+        return Err(format!(
+            "invalid latitude {y:?}; must be between -90.0 and 90.0"
+        ));
     }
     Ok(())
 }
 
 fn check_lon(x: f64) -> R<()> {
     if x.is_nan() || !(-180.0..=180.0).contains(&x) {
-        return Err(format!("invalid longitude {x:?}; must be between -180.0 and 180.0"));
+        return Err(format!(
+            "invalid longitude {x:?}; must be between -180.0 and 180.0"
+        ));
     }
     Ok(())
 }
@@ -629,7 +684,11 @@ fn centered_modulus(v: f64, divisor: f64) -> f64 {
 }
 
 fn normalize_lon(x: f64) -> f64 {
-    if !(-180.0..=180.0).contains(&x) { centered_modulus(x, 360.0) + 0.0 } else { x }
+    if !(-180.0..=180.0).contains(&x) {
+        centered_modulus(x, 360.0) + 0.0
+    } else {
+        x
+    }
 }
 
 fn normalize_point(mut x: f64, mut y: f64) -> P {
@@ -662,7 +721,9 @@ fn finite(p: P, cartesian: bool) -> R<P> {
     if cartesian {
         let (x, y) = (p.0 as f32, p.1 as f32);
         if !x.is_finite() || !y.is_finite() {
-            return Err("invalid value; must be between -Float.MAX_VALUE and Float.MAX_VALUE".to_owned());
+            return Err(
+                "invalid value; must be between -Float.MAX_VALUE and Float.MAX_VALUE".to_owned(),
+            );
         }
         return Ok((f64::from(x), f64::from(y)));
     }
@@ -696,12 +757,19 @@ fn split_line(points: &[P]) -> Vec<Vec<P>> {
 fn add_polygon(rings: Vec<Vec<P>>, opts: &ShapeOptions, out: &mut Vec<Part>) -> R<()> {
     let mut rings: Vec<Vec<P>> = rings
         .into_iter()
-        .map(|r| r.into_iter().map(|p| finite(p, opts.cartesian)).collect::<R<Vec<P>>>())
+        .map(|r| {
+            r.into_iter()
+                .map(|p| finite(p, opts.cartesian))
+                .collect::<R<Vec<P>>>()
+        })
         .collect::<R<_>>()?;
     if opts.lenient {
         let mut it = rings.into_iter();
         if let Some(shell) = it.next() {
-            out.push(Part::Polygon { shell, holes: it.collect() });
+            out.push(Part::Polygon {
+                shell,
+                holes: it.collect(),
+            });
         }
         return Ok(());
     }
@@ -717,7 +785,10 @@ fn add_polygon(rings: Vec<Vec<P>>, opts: &ShapeOptions, out: &mut Vec<Part>) -> 
     for ring in &rings {
         if ring_self_intersects(ring) {
             let p = ring[0];
-            return Err(format!("Self-intersection at or near point [{},{}]", p.0, p.1));
+            return Err(format!(
+                "Self-intersection at or near point [{},{}]",
+                p.0, p.1
+            ));
         }
     }
     let mut it = rings.into_iter();
@@ -732,7 +803,10 @@ fn add_polygon(rings: Vec<Vec<P>>, opts: &ShapeOptions, out: &mut Vec<Part>) -> 
     if crosses {
         let poly = Polygon {
             exterior: shell.iter().map(|p| Coord2D::new(p.0, p.1)).collect(),
-            holes: holes.iter().map(|h| h.iter().map(|p| Coord2D::new(p.0, p.1)).collect()).collect(),
+            holes: holes
+                .iter()
+                .map(|h| h.iter().map(|p| Coord2D::new(p.0, p.1)).collect())
+                .collect(),
         };
         for piece in split_polygon_dateline(&poly) {
             let conv = |r: &Vec<Coord2D>| r.iter().map(|c| (c.x, c.y)).collect::<Vec<P>>();
@@ -771,7 +845,10 @@ fn flatten(g: Geo, opts: &ShapeOptions, out: &mut Vec<Part>) -> R<()> {
             }
         }
         Geo::Line(points) => {
-            let points: Vec<P> = points.into_iter().map(|p| finite(p, opts.cartesian)).collect::<R<_>>()?;
+            let points: Vec<P> = points
+                .into_iter()
+                .map(|p| finite(p, opts.cartesian))
+                .collect::<R<_>>()?;
             if opts.cartesian || opts.lenient {
                 out.push(Part::Line(points));
                 return Ok(());
@@ -779,7 +856,10 @@ fn flatten(g: Geo, opts: &ShapeOptions, out: &mut Vec<Part>) -> R<()> {
             for p in &points {
                 check_lat(p.1)?;
             }
-            let points: Vec<P> = points.into_iter().map(|p| (normalize_lon(p.0), p.1)).collect();
+            let points: Vec<P> = points
+                .into_iter()
+                .map(|p| (normalize_lon(p.0), p.1))
+                .collect();
             for p in &points {
                 check_lon(p.0)?;
             }
@@ -846,7 +926,8 @@ fn flatten(g: Geo, opts: &ShapeOptions, out: &mut Vec<Part>) -> R<()> {
 pub fn parse_shape(text: &str, opts: &ShapeOptions) -> Result<Vec<Part>, String> {
     let trimmed = text.trim_start();
     let geo = if trimmed.starts_with('{') {
-        let v: Value = serde_json::from_str(trimmed).map_err(|e| format!("invalid GeoJSON: {e}"))?;
+        let v: Value =
+            serde_json::from_str(trimmed).map_err(|e| format!("invalid GeoJSON: {e}"))?;
         geo_from_json(&v, opts, 0)?
     } else {
         geo_from_wkt(trimmed, opts)?
@@ -866,7 +947,8 @@ pub fn parse_query_shape(text: &str, cartesian: bool) -> Result<Vec<Part>, Strin
     // A circle is parsed as a circle first; the index preparation refuses it.
     let trimmed = text.trim_start();
     let geo = if trimmed.starts_with('{') {
-        let v: Value = serde_json::from_str(trimmed).map_err(|e| format!("invalid GeoJSON: {e}"))?;
+        let v: Value =
+            serde_json::from_str(trimmed).map_err(|e| format!("invalid GeoJSON: {e}"))?;
         geo_from_json(&v, &opts, 0)?
     } else {
         geo_from_wkt(trimmed, &opts)?
@@ -955,7 +1037,12 @@ pub fn canonical_text(parts: &[Part]) -> String {
                 }
                 s.push(')');
             }
-            Part::Rect { min_x, max_x, min_y, max_y } => {
+            Part::Rect {
+                min_x,
+                max_x,
+                min_y,
+                max_y,
+            } => {
                 let _ = write!(s, "BBOX ({min_x}, {max_x}, {max_y}, {min_y})");
             }
             Part::Circle { .. } => {}

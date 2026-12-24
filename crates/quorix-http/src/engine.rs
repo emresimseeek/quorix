@@ -13640,7 +13640,9 @@ fn check_geo_field(
         }
         if field == "_id" && matches!(query_name, "geo_shape" | "xy_shape") {
             return Err(QuorixError::QueryShard {
-                reason: format!("Field [_id] is of unsupported type [_id] for [{query_name}] query"),
+                reason: format!(
+                    "Field [_id] is of unsupported type [_id] for [{query_name}] query"
+                ),
                 cause: None,
             });
         }
