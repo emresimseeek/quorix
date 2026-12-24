@@ -1046,10 +1046,26 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                                     );
                                 }
                             }
-                            FieldType::XyPoint
-                            | FieldType::XyShape
-                            | FieldType::Percolator
-                            | FieldType::Join => {
+                            FieldType::Percolator => {
+                                let mut json = String::new();
+                                self.node_json(SaxNode::Object { head }, &mut json, 0);
+                                if let Some(name) = super::percolator_fields::first_unmapped_field(
+                                    &json,
+                                    |name| self.mapping.get_field_path(name).is_some(),
+                                ) {
+                                    return Err(super::percolator_fields::unmapped_error(
+                                        self.index_name,
+                                        &name,
+                                    ));
+                                }
+                                if existing.indexed || existing.doc_values {
+                                    self.record_emitted(
+                                        full_path,
+                                        MappedValue::Keyword(Cow::Borrowed("{}")),
+                                    );
+                                }
+                            }
+                            FieldType::XyPoint | FieldType::XyShape | FieldType::Join => {
                                 if existing.indexed || existing.doc_values {
                                     self.record_emitted(
                                         full_path,

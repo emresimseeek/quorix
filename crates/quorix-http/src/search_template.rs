@@ -436,15 +436,17 @@ pub(crate) fn op_render_search_template(
         Ok(rendered) => rendered,
         Err(err) => return err.into_response(),
     };
-    // Output that is not JSON is returned as plain text.
-    let output: Value =
-        serde_json::from_str(&rendered).unwrap_or_else(|_| Value::String(rendered.clone()));
-    let body = serde_json::to_vec(&json!({"template_output": output})).map_err(|err| {
-        QuorixError::Internal {
-            reason: format!("failed to serialize response JSON: {err}"),
-            caused_by: None,
-        }
-    })?;
+    // Output that is JSON is passed on as it was rendered; other output is returned as text.
+    let body = if serde_json::from_str::<Value>(&rendered).is_ok() {
+        format!("{{\"template_output\":{rendered}}}").into_bytes()
+    } else {
+        serde_json::to_vec(&json!({"template_output": rendered})).map_err(|err| {
+            QuorixError::Internal {
+                reason: format!("failed to serialize response JSON: {err}"),
+                caused_by: None,
+            }
+        })?
+    };
     Ok(json_response(StatusCode::OK, body))
 }
 

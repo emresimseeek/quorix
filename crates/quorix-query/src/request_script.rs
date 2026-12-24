@@ -109,13 +109,11 @@ impl CompiledRequestScript {
     }
 
     fn runtime_failure(&self, err: &ScriptError) -> QuorixError {
-        let (kind, reason) = err.java_cause();
-        script_failure(
-            "runtime error",
+        crate::script_exec::runtime_failure(
+            err,
             &self.spec.source,
             &self.spec.lang,
-            None,
-            Some(CausedBy::new(kind, reason)),
+            self.arena.error_offset(),
         )
     }
 }

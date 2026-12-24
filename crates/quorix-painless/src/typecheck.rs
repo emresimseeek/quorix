@@ -1061,7 +1061,20 @@ impl TypeChecker {
                 span,
             } => {
                 let target = self.resolve_type_ref(type_ref)?;
-                let checked = self.check_expr(expr)?;
+                let mut checked = self.check_expr(expr)?;
+                // A one-character string constant casts to `char` at compile time.
+                if target.ty == PainlessType::Char
+                    && let TypedExprKind::Literal(Literal::String(text)) = &checked.expr.kind
+                {
+                    let mut units = text.encode_utf16();
+                    if let (Some(unit), None) = (units.next(), units.next()) {
+                        checked = ExprResult::new(
+                            TypedExprKind::Literal(Literal::Int(i64::from(unit))),
+                            ValueMeta::simple(PainlessType::Int),
+                            checked.expr.span,
+                        );
+                    }
+                }
                 if !is_castable(&target.ty, &checked.meta.ty) {
                     return Err(self.error(
                         *span,

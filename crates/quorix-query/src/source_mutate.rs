@@ -193,13 +193,11 @@ impl CompiledSourceMutator {
         self.vm
             .execute(&self.bytecode, &mut self.arena, &inputs)
             .map_err(|err| {
-                let (kind, reason) = err.java_cause();
-                failed_to_execute(quorix_painless::script_failure(
-                    "runtime error",
+                failed_to_execute(crate::script_exec::runtime_failure(
+                    &err,
                     &self.source,
                     &self.lang,
-                    None,
-                    Some(quorix_common::CausedBy::new(kind, reason)),
+                    self.arena.error_offset(),
                 ))
             })?;
 
@@ -341,13 +339,11 @@ impl CompiledSourceMutator {
         self.vm
             .execute(&self.bytecode, &mut self.arena, &inputs)
             .map_err(|err| {
-                let (kind, reason) = err.java_cause();
-                quorix_painless::script_failure(
-                    "runtime error",
+                crate::script_exec::runtime_failure(
+                    &err,
                     &self.source,
                     &self.lang,
-                    None,
-                    Some(quorix_common::CausedBy::new(kind, reason)),
+                    self.arena.error_offset(),
                 )
             })?;
 

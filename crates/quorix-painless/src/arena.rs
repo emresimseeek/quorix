@@ -118,6 +118,7 @@ pub struct ScriptArena {
     max_chunks: usize,
     frozen_maps: Vec<ChunkHandle>,
     freeze_enabled: bool,
+    error_offset: Option<u32>,
 }
 
 impl fmt::Debug for ScriptArena {
@@ -142,6 +143,7 @@ impl Default for ScriptArena {
             max_chunks: SCRIPT_ARENA_MAX_CHUNKS,
             frozen_maps: Vec::new(),
             freeze_enabled: false,
+            error_offset: None,
         }
     }
 }
@@ -163,6 +165,7 @@ impl ScriptArena {
             max_chunks,
             frozen_maps: Vec::new(),
             freeze_enabled: false,
+            error_offset: None,
         })
     }
 
@@ -211,9 +214,21 @@ impl ScriptArena {
     /// Resets the arena between documents in O(1), retaining allocated chunk
     /// slabs for zero-allocation reuse on the next document.
     pub fn reset(&mut self) {
+        self.error_offset = None;
         self.frozen_maps.clear();
         self.active_chunks = 0;
         self.used_bytes = 0;
+    }
+
+    /// Source offset of the instruction at which the last run failed, when it is known.
+    #[must_use]
+    pub const fn error_offset(&self) -> Option<u32> {
+        self.error_offset
+    }
+
+    /// Records the source offset of a failing instruction.
+    pub fn set_error_offset(&mut self, offset: Option<u32>) {
+        self.error_offset = offset;
     }
 
     /// Releases all backing chunk slabs and resets the arena.
