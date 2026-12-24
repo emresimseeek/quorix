@@ -129,6 +129,7 @@ pub struct ScriptArena {
     frozen_maps: Vec<ChunkHandle>,
     freeze_enabled: bool,
     error_offset: Option<u32>,
+    pub(crate) scratch: Option<Box<crate::vm::Scratch>>,
 }
 
 impl fmt::Debug for ScriptArena {
@@ -154,6 +155,7 @@ impl Default for ScriptArena {
             frozen_maps: Vec::new(),
             freeze_enabled: false,
             error_offset: None,
+            scratch: None,
         }
     }
 }
@@ -176,6 +178,7 @@ impl ScriptArena {
             frozen_maps: Vec::new(),
             freeze_enabled: false,
             error_offset: None,
+            scratch: None,
         })
     }
 

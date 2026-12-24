@@ -1589,14 +1589,6 @@ impl SingleNodeEngine {
             &analyzers,
             QueryExecOptions::default(),
         )?;
-        let explanation = explain_hit(
-            &plan,
-            readers[seg_idx].as_ref(),
-            doc_id,
-            0.0,
-            sec,
-            &analyzers,
-        );
         // Whether the document matches comes from running the query on it, not from the score.
         let scored = self.coordinator.score_docs(
             readers,
@@ -1606,6 +1598,14 @@ impl SingleNodeEngine {
             sec,
             quorix_common::CancellationToken::new(),
         )?;
+        let explanation = explain_hit(
+            &plan,
+            readers[seg_idx].as_ref(),
+            doc_id,
+            scored.first().copied().flatten().unwrap_or(0.0),
+            sec,
+            &analyzers,
+        );
         let matched = scored.first().is_some_and(Option::is_some);
         Ok(ExplainDocResult {
             index: meta.name.clone(),

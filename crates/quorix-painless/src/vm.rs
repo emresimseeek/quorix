@@ -11,8 +11,8 @@
 #![deny(unsafe_code)]
 
 use std::cmp::Ordering;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, LazyLock};
 
 use quorix_common::SecurityContext;
 
@@ -25,7 +25,7 @@ use crate::bytecode::{
 use crate::doc_values_bridge::{
     DocValue, DocValuesProvider, EMPTY_FIELD_MESSAGE, GeoPoint, ScriptDocValues,
 };
-use crate::regex_engine::{CompiledPattern, RegexConfig};
+use crate::regex_engine::{CompiledPattern, cached_pattern};
 use crate::runtime_error::ScriptError;
 use crate::score_helpers;
 use crate::stdlib_math::{
@@ -214,15 +214,19 @@ impl Tier0Vm {
         let vtable = ScriptHelperVtable::default_vtable();
         let mut ctx = ScriptVmCtx::new(arena, &vtable, self.fuel);
         ctx.max_call_depth = self.max_call_depth;
+        let mut scratch = arena.scratch.take().unwrap_or_default();
+        scratch.strings.clear();
+        scratch.strings.resize(program.constants.len(), None);
+        scratch.patterns.clear();
+        scratch.patterns.resize(program.constants.len(), None);
+        scratch.frames.clear();
         let mut executor = Executor {
             program,
             arena,
             inputs,
-            security_default: SecurityContext::unrestricted(),
+            security_default: &UNRESTRICTED,
             ctx,
-            frames: Vec::new(),
-            string_cache: vec![None; program.constants.len()],
-            pattern_cache: vec![None; program.constants.len()],
+            scratch,
             builders: Vec::new(),
             emitted: Vec::new(),
             pending_thrown: None,
@@ -242,6 +246,7 @@ impl Tier0Vm {
             Err(err @ ScriptError::IllegalArgumentMessage(_)) => return Err(err),
             Err(_) => DefValue::null(),
         };
+        executor.arena.scratch = Some(executor.scratch);
         Ok(ExecutionOutput {
             value,
             emitted,
@@ -350,7 +355,7 @@ enum RegValue {
     F64(f64),
     Def(DefValue),
     DocRoot,
-    DocField(String),
+    DocField(Arc<str>),
     Pattern(Arc<CompiledPattern>),
     Matcher(Box<MatcherState>),
     Iter(IterState),
@@ -393,15 +398,46 @@ struct Frame {
     is_closure_root: bool,
 }
 
+/// Buffers of a run that the next run on the same arena uses again. A script runs once per
+/// document, so their allocations would be a large part of its time.
+#[derive(Default)]
+pub(crate) struct Scratch {
+    frames: Vec<Frame>,
+    strings: Vec<Option<DefValue>>,
+    patterns: Vec<Option<Arc<CompiledPattern>>>,
+    spare: Vec<Vec<RegValue>>,
+    /// Names of the fields that the script read last.
+    fields: Vec<Arc<str>>,
+}
+
+/// Register sets and field names kept for later calls.
+const MAX_SPARE_REGISTERS: usize = 8;
+const MAX_KEPT_FIELDS: usize = 16;
+
+impl Scratch {
+    fn registers(&mut self, count: usize) -> Vec<RegValue> {
+        let mut regs = self.spare.pop().unwrap_or_default();
+        regs.resize(count, RegValue::Null);
+        regs
+    }
+
+    fn recycle(&mut self, mut regs: Vec<RegValue>) {
+        if self.spare.len() < MAX_SPARE_REGISTERS {
+            regs.clear();
+            self.spare.push(regs);
+        }
+    }
+}
+
+static UNRESTRICTED: LazyLock<SecurityContext> = LazyLock::new(SecurityContext::unrestricted);
+
 struct Executor<'a, 'i> {
     program: &'a CompiledBytecode,
     arena: &'a mut ScriptArena,
     inputs: &'i Tier0Inputs<'i>,
-    security_default: SecurityContext,
+    security_default: &'static SecurityContext,
     ctx: ScriptVmCtx,
-    frames: Vec<Frame>,
-    string_cache: Vec<Option<DefValue>>,
-    pattern_cache: Vec<Option<Arc<CompiledPattern>>>,
+    scratch: Box<Scratch>,
     builders: Vec<String>,
     emitted: Vec<DefValue>,
     pending_thrown: Option<RegValue>,
@@ -426,8 +462,8 @@ impl<'a, 'i> Executor<'a, 'i> {
     fn run(&mut self) -> Result<RegValue, ScriptError> {
         let program = self.program;
         let main = program.chunks.first().ok_or(ScriptError::IllegalState)?;
-        let registers = vec![RegValue::Null; usize::from(main.register_count)];
-        self.frames.push(Frame {
+        let registers = self.scratch.registers(usize::from(main.register_count));
+        self.scratch.frames.push(Frame {
             chunk_id: 0,
             pc: 0,
             regs: registers,
@@ -443,7 +479,11 @@ impl<'a, 'i> Executor<'a, 'i> {
         let program = self.program;
         loop {
             let (chunk_id, pc) = {
-                let frame = self.frames.last().ok_or(ScriptError::IllegalState)?;
+                let frame = self
+                    .scratch
+                    .frames
+                    .last()
+                    .ok_or(ScriptError::IllegalState)?;
                 (frame.chunk_id, frame.pc)
             };
             let chunk = program
@@ -465,7 +505,7 @@ impl<'a, 'i> Executor<'a, 'i> {
                 .instructions
                 .get(pc)
                 .ok_or(ScriptError::IllegalState)?;
-            if let Some(frame) = self.frames.last_mut() {
+            if let Some(frame) = self.scratch.frames.last_mut() {
                 frame.pc = pc + 1;
             }
             self.steps = self.steps.saturating_add(1);
@@ -497,12 +537,13 @@ impl<'a, 'i> Executor<'a, 'i> {
         self.pending_error = Some(err.clone());
         loop {
             let handler = self
+                .scratch
                 .frames
                 .last_mut()
                 .and_then(|frame| frame.handlers.pop());
             if let Some(handler) = handler {
                 let exception_value = self.take_exception_value(&err);
-                let Some(frame) = self.frames.last_mut() else {
+                let Some(frame) = self.scratch.frames.last_mut() else {
                     if stop_depth == 0 {
                         self.ctx.set_error(err);
                     }
@@ -526,7 +567,7 @@ impl<'a, 'i> Executor<'a, 'i> {
                 }
                 continue;
             }
-            if self.frames.len() <= stop_depth {
+            if self.scratch.frames.len() <= stop_depth {
                 if stop_depth == 0 {
                     let err = self.surface_thrown(err);
                     self.ctx.set_error(err.clone());
@@ -534,11 +575,11 @@ impl<'a, 'i> Executor<'a, 'i> {
                 }
                 return Err(err);
             }
-            let popped = self.frames.pop().ok_or(ScriptError::IllegalState)?;
+            let popped = self.scratch.frames.pop().ok_or(ScriptError::IllegalState)?;
             if !popped.is_main {
                 self.ctx.exit_call();
             }
-            if self.frames.len() <= stop_depth {
+            if self.scratch.frames.len() <= stop_depth {
                 if stop_depth == 0 {
                     let err = self.surface_thrown(err);
                     self.ctx.set_error(err.clone());
@@ -575,8 +616,8 @@ impl<'a, 'i> Executor<'a, 'i> {
     }
 
     fn unwind_to_depth(&mut self, stop_depth: usize) {
-        while self.frames.len() > stop_depth {
-            if let Some(frame) = self.frames.pop()
+        while self.scratch.frames.len() > stop_depth {
+            if let Some(frame) = self.scratch.frames.pop()
                 && !frame.is_main
             {
                 self.ctx.exit_call();
@@ -585,7 +626,8 @@ impl<'a, 'i> Executor<'a, 'i> {
     }
 
     fn do_return(&mut self, value: RegValue) -> Result<Option<RegValue>, ScriptError> {
-        let frame = self.frames.pop().ok_or(ScriptError::IllegalState)?;
+        let mut frame = self.scratch.frames.pop().ok_or(ScriptError::IllegalState)?;
+        self.scratch.recycle(std::mem::take(&mut frame.regs));
         if frame.is_main {
             return Ok(Some(value));
         }
@@ -593,7 +635,11 @@ impl<'a, 'i> Executor<'a, 'i> {
         if frame.is_closure_root {
             return Ok(Some(value));
         }
-        let caller = self.frames.last_mut().ok_or(ScriptError::IllegalState)?;
+        let caller = self
+            .scratch
+            .frames
+            .last_mut()
+            .ok_or(ScriptError::IllegalState)?;
         if let Some(dst) = frame.return_dst {
             let slot = caller
                 .regs
@@ -605,7 +651,11 @@ impl<'a, 'i> Executor<'a, 'i> {
     }
 
     fn reg(&self, idx: u16) -> Result<RegValue, ScriptError> {
-        let frame = self.frames.last().ok_or(ScriptError::IllegalState)?;
+        let frame = self
+            .scratch
+            .frames
+            .last()
+            .ok_or(ScriptError::IllegalState)?;
         let value = frame
             .regs
             .get(usize::from(idx))
@@ -620,7 +670,11 @@ impl<'a, 'i> Executor<'a, 'i> {
     }
 
     fn set_reg(&mut self, idx: u16, value: RegValue) -> Result<(), ScriptError> {
-        let frame = self.frames.last_mut().ok_or(ScriptError::IllegalState)?;
+        let frame = self
+            .scratch
+            .frames
+            .last_mut()
+            .ok_or(ScriptError::IllegalState)?;
         let slot = frame
             .regs
             .get_mut(usize::from(idx))
@@ -630,7 +684,7 @@ impl<'a, 'i> Executor<'a, 'i> {
     }
 
     fn load_string_constant(&mut self, index: u32) -> Result<DefValue, ScriptError> {
-        if let Some(Some(cached)) = self.string_cache.get(index as usize) {
+        if let Some(Some(cached)) = self.scratch.strings.get(index as usize) {
             return Ok(*cached);
         }
         let text = match self.program.constants.get(index as usize) {
@@ -638,33 +692,29 @@ impl<'a, 'i> Executor<'a, 'i> {
             _ => return Err(ScriptError::IllegalState),
         };
         let value = self.arena.alloc_str(&text)?;
-        if let Some(slot) = self.string_cache.get_mut(index as usize) {
+        if let Some(slot) = self.scratch.strings.get_mut(index as usize) {
             *slot = Some(value);
         }
         Ok(value)
     }
 
     fn load_pattern_constant(&mut self, index: u32) -> Result<Arc<CompiledPattern>, ScriptError> {
-        if let Some(Some(cached)) = self.pattern_cache.get(index as usize) {
+        if let Some(Some(cached)) = self.scratch.patterns.get(index as usize) {
             return Ok(Arc::clone(cached));
         }
         let (source, flags) = match self.program.constants.get(index as usize) {
             Some(Constant::Pattern { source, flags }) => (source.clone(), *flags),
             _ => return Err(ScriptError::IllegalState),
         };
-        let compiled = Arc::new(CompiledPattern::compile(
-            &source,
-            flags,
-            RegexConfig::default(),
-        )?);
-        if let Some(slot) = self.pattern_cache.get_mut(index as usize) {
+        let compiled = cached_pattern(&source, flags)?;
+        if let Some(slot) = self.scratch.patterns.get_mut(index as usize) {
             *slot = Some(Arc::clone(&compiled));
         }
         Ok(compiled)
     }
 
     fn security(&self) -> &SecurityContext {
-        self.inputs.security.unwrap_or(&self.security_default)
+        self.inputs.security.unwrap_or(self.security_default)
     }
 
     fn step(&mut self, instruction: &Instruction) -> Result<StepOutcome, ScriptError> {
@@ -1020,7 +1070,11 @@ impl<'a, 'i> Executor<'a, 'i> {
                 done_target,
             } => {
                 let (next, done) = {
-                    let frame = self.frames.last_mut().ok_or(ScriptError::IllegalState)?;
+                    let frame = self
+                        .scratch
+                        .frames
+                        .last_mut()
+                        .ok_or(ScriptError::IllegalState)?;
                     let slot = frame
                         .regs
                         .get_mut(usize::from(iter))
@@ -1066,7 +1120,11 @@ impl<'a, 'i> Executor<'a, 'i> {
                 finally_target,
                 exception_reg,
             } => {
-                let frame = self.frames.last_mut().ok_or(ScriptError::IllegalState)?;
+                let frame = self
+                    .scratch
+                    .frames
+                    .last_mut()
+                    .ok_or(ScriptError::IllegalState)?;
                 frame.handlers.push(ActiveHandler {
                     catch_target,
                     finally_target,
@@ -1074,7 +1132,11 @@ impl<'a, 'i> Executor<'a, 'i> {
                 });
             }
             Instruction::PopHandler => {
-                let frame = self.frames.last_mut().ok_or(ScriptError::IllegalState)?;
+                let frame = self
+                    .scratch
+                    .frames
+                    .last_mut()
+                    .ok_or(ScriptError::IllegalState)?;
                 frame.handlers.pop();
             }
             Instruction::Rethrow { value } => {
@@ -1091,6 +1153,7 @@ impl<'a, 'i> Executor<'a, 'i> {
 
     fn jump(&mut self, target: u32) -> Result<(), ScriptError> {
         let frame_id = self
+            .scratch
             .frames
             .last()
             .ok_or(ScriptError::IllegalState)?
@@ -1103,7 +1166,11 @@ impl<'a, 'i> Executor<'a, 'i> {
         if target as usize >= chunk_len {
             return Err(ScriptError::IllegalState);
         }
-        let frame = self.frames.last_mut().ok_or(ScriptError::IllegalState)?;
+        let frame = self
+            .scratch
+            .frames
+            .last_mut()
+            .ok_or(ScriptError::IllegalState)?;
         frame.pc = target as usize;
         Ok(())
     }
@@ -1130,13 +1197,13 @@ impl<'a, 'i> Executor<'a, 'i> {
                 .unwrap_or(ScriptError::CallDepthExceeded);
             return Err(err);
         }
-        let mut regs = vec![RegValue::Null; register_count];
+        let mut regs = self.scratch.registers(register_count);
         for (index, value) in arg_values.into_iter().enumerate() {
             if let Some(slot) = regs.get_mut(index) {
                 *slot = value;
             }
         }
-        self.frames.push(Frame {
+        self.scratch.frames.push(Frame {
             chunk_id: function as usize,
             pc: 0,
             regs,
@@ -1796,7 +1863,7 @@ impl<'a, 'i> Executor<'a, 'i> {
             }
             RegValue::Def(d) if d.tag() == ValueTag::Str => {
                 let pattern_text = self.def_string(*d)?;
-                let pattern = CompiledPattern::compile(&pattern_text, 0, RegexConfig::default())?;
+                let pattern = cached_pattern(&pattern_text, 0)?;
                 let mut matcher = pattern.matcher(&text);
                 match op {
                     CompareOp::FullMatch => matcher.matches(),
@@ -1819,6 +1886,25 @@ impl<'a, 'i> Executor<'a, 'i> {
                 .ok_or(ScriptError::IllegalState)?),
             _ => Err(ScriptError::TypeError),
         }
+    }
+
+    /// The name in `doc[name]`, shared with the last documents.
+    fn doc_field_name(&mut self, value: &RegValue) -> Result<Arc<str>, ScriptError> {
+        if let RegValue::Def(def) = value
+            && def.tag() == ValueTag::Str
+            && let Some(text) = def.as_chunk_ref().and_then(|h| self.arena.get_str(h))
+        {
+            let fields = &mut self.scratch.fields;
+            if let Some(known) = fields.iter().find(|known| known.as_ref() == text) {
+                return Ok(Arc::clone(known));
+            }
+            let name: Arc<str> = Arc::from(text);
+            if fields.len() < MAX_KEPT_FIELDS {
+                fields.push(Arc::clone(&name));
+            }
+            return Ok(name);
+        }
+        self.exact_string(value).map(Arc::from)
     }
 
     fn def_string(&self, def: DefValue) -> Result<String, ScriptError> {
@@ -1948,7 +2034,7 @@ impl<'a, 'i> Executor<'a, 'i> {
         match object {
             RegValue::Null => Err(ScriptError::NullPointer),
             RegValue::DocRoot => {
-                let field = self.exact_string(&index)?;
+                let field = self.doc_field_name(&index)?;
                 Ok(RegValue::DocField(field))
             }
             RegValue::DocField(field) => self.invoke_doc_method(&field, "get", &[index]),
@@ -2243,7 +2329,7 @@ impl<'a, 'i> Executor<'a, 'i> {
             RegValue::DocField(field) => {
                 let values: Vec<OwnedDocValue> = match self.inputs.doc_values {
                     Some(provider) => {
-                        let security = self.inputs.security.unwrap_or(&self.security_default);
+                        let security = self.inputs.security.unwrap_or(self.security_default);
                         let view = ScriptDocValues::new(provider, &field, security)?;
                         view.to_vec().into_iter().map(to_owned_doc_value).collect()
                     }
@@ -2276,7 +2362,7 @@ impl<'a, 'i> Executor<'a, 'i> {
     }
 
     fn doc_field_value(&mut self, field: &str) -> Result<RegValue, ScriptError> {
-        let security = self.security();
+        let security = self.inputs.security.unwrap_or(self.security_default);
         let value: DocValue<'_> = match self.inputs.doc_values {
             Some(provider) => {
                 let view = ScriptDocValues::new(provider, field, security)?;
@@ -2297,11 +2383,7 @@ impl<'a, 'i> Executor<'a, 'i> {
             DocValue::DateNanos(v) => Ok(zoned_from_nanos(v)?),
             DocValue::UnsignedLong(v) => Ok(unsigned_to_reg(v)),
             DocValue::Boolean(v) => Ok(RegValue::Bool(v)),
-            DocValue::Keyword(text) => {
-                let owned = text.to_owned();
-                let allocated = self.arena.alloc_str(&owned)?;
-                Ok(from_def(allocated))
-            }
+            DocValue::Keyword(text) => Ok(from_def(self.arena.alloc_str(text)?)),
             DocValue::GeoPoint(point) => Ok(RegValue::GeoPoint(point)),
         }
     }
@@ -2309,7 +2391,7 @@ impl<'a, 'i> Executor<'a, 'i> {
     fn doc_field_values(&mut self, field: &str) -> Result<RegValue, ScriptError> {
         let values: Vec<OwnedDocValue> = match self.inputs.doc_values {
             Some(provider) => {
-                let security = self.inputs.security.unwrap_or(&self.security_default);
+                let security = self.inputs.security.unwrap_or(self.security_default);
                 let view = ScriptDocValues::new(provider, field, security)?;
                 view.to_vec().into_iter().map(to_owned_doc_value).collect()
             }
@@ -2825,7 +2907,7 @@ impl<'a, 'i> Executor<'a, 'i> {
                 })?;
                 let seed_value = if args.len() > 1 {
                     let field = self.exact_string(arg_at(args, 1)?)?;
-                    let security = self.inputs.security.unwrap_or(&self.security_default);
+                    let security = self.inputs.security.unwrap_or(self.security_default);
                     let view = ScriptDocValues::new(provider, &field, security)?;
                     match to_owned_doc_value(view.get(0)?) {
                         OwnedDocValue::Int(v) => v.to_string(),
@@ -3803,11 +3885,7 @@ impl<'a, 'i> Executor<'a, 'i> {
                 } else {
                     0
                 };
-                let pattern = Arc::new(CompiledPattern::compile(
-                    &source,
-                    flags,
-                    RegexConfig::default(),
-                )?);
+                let pattern = cached_pattern(&source, flags)?;
                 Ok(RegValue::Pattern(pattern))
             }
             "quote" => {
@@ -3818,7 +3896,7 @@ impl<'a, 'i> Executor<'a, 'i> {
             "matches" => {
                 let source = self.exact_string(arg_at(args, 0)?)?;
                 let input = self.exact_string(arg_at(args, 1)?)?;
-                let pattern = CompiledPattern::compile(&source, 0, RegexConfig::default())?;
+                let pattern = cached_pattern(&source, 0)?;
                 let mut matcher = pattern.matcher(&input);
                 Ok(RegValue::Bool(matcher.matches()?))
             }
@@ -3853,23 +3931,23 @@ impl<'a, 'i> Executor<'a, 'i> {
             }
             _ => {}
         }
-        match receiver.clone() {
+        match &receiver {
             RegValue::Def(def) => match def.tag() {
                 ValueTag::Str => self.invoke_string_method(site, &receiver, args),
                 ValueTag::List => {
                     let owner = canonical_name(&site.owner);
                     if matches!(owner, "Set" | "HashSet") {
-                        self.invoke_set_method(site, def, args)
+                        self.invoke_set_method(site, *def, args)
                     } else {
-                        self.invoke_list_method(site, def, args)
+                        self.invoke_list_method(site, *def, args)
                     }
                 }
-                ValueTag::Map => self.invoke_map_method(site, def, args),
+                ValueTag::Map => self.invoke_map_method(site, *def, args),
                 ValueTag::I32 | ValueTag::I64 | ValueTag::F64 | ValueTag::Bool => {
                     self.invoke_number_method(site, &receiver, args)
                 }
                 ValueTag::Pattern => self.invoke_pattern_method(&receiver, &site.method, args),
-                ValueTag::Function => self.invoke_function_method(def, &site.method, args),
+                ValueTag::Function => self.invoke_function_method(*def, &site.method, args),
                 _ => Err(ScriptError::TypeError),
             },
             RegValue::I32(_)
@@ -3877,20 +3955,22 @@ impl<'a, 'i> Executor<'a, 'i> {
             | RegValue::F32(_)
             | RegValue::F64(_)
             | RegValue::Bool(_) => self.invoke_number_method(site, &receiver, args),
-            RegValue::DocField(field) => self.invoke_doc_method(&field, &site.method, args),
-            RegValue::GeoPoint(point) => self.invoke_geo_method(point, &site.method, args),
+            RegValue::DocField(field) => self.invoke_doc_method(field, &site.method, args),
+            RegValue::GeoPoint(point) => self.invoke_geo_method(*point, &site.method, args),
             RegValue::Exception { kind, message } => {
-                self.invoke_exception_method(&kind, &message, &site.method, args)
+                self.invoke_exception_method(kind, message, &site.method, args)
             }
             RegValue::Pattern(_) => self.invoke_pattern_method(&receiver, &site.method, args),
             RegValue::Matcher(_) => self.invoke_matcher_method(&receiver, &site.method, args),
             RegValue::Builder(_) => self.invoke_builder_method(&receiver, &site.method, args),
             RegValue::Iter(_) => self.invoke_iterator_method(&receiver, &site.method, args),
             RegValue::Stream(_) => self.invoke_stream_method(&receiver, &site.method, args),
-            RegValue::Comparator(cmp) => self.invoke_comparator_method(&cmp, &site.method, args),
-            RegValue::Optional(opt) => self.invoke_optional_method(opt, &site.method, args),
+            RegValue::Comparator(cmp) => self.invoke_comparator_method(cmp, &site.method, args),
+            RegValue::Optional(opt) => self.invoke_optional_method(*opt, &site.method, args),
             RegValue::Time(_) => self.invoke_time_method(&receiver, &site.method, args),
-            RegValue::UnsignedLong(value) => self.invoke_unsigned_method(value, &site.method, args),
+            RegValue::UnsignedLong(value) => {
+                self.invoke_unsigned_method(*value, &site.method, args)
+            }
             _ => Err(ScriptError::TypeError),
         }
     }
@@ -4270,7 +4350,7 @@ impl<'a, 'i> Executor<'a, 'i> {
             "replaceAll" | "replaceFirst" => {
                 let pattern_text = self.exact_string(arg_at(args, 0)?)?;
                 let replacement = self.exact_string(arg_at(args, 1)?)?;
-                let pattern = CompiledPattern::compile(&pattern_text, 0, RegexConfig::default())?;
+                let pattern = cached_pattern(&pattern_text, 0)?;
                 let out = if site.method == "replaceAll" {
                     s.replace_all(&pattern, &replacement)?
                 } else {
@@ -4280,7 +4360,7 @@ impl<'a, 'i> Executor<'a, 'i> {
             }
             "split" => {
                 let pattern_text = self.exact_string(arg_at(args, 0)?)?;
-                let pattern = CompiledPattern::compile(&pattern_text, 0, RegexConfig::default())?;
+                let pattern = cached_pattern(&pattern_text, 0)?;
                 let limit = if args.len() == 2 {
                     self.to_i32(arg_at(args, 1)?)?
                 } else {
@@ -4302,7 +4382,7 @@ impl<'a, 'i> Executor<'a, 'i> {
             }
             "matches" => {
                 let pattern_text = self.exact_string(arg_at(args, 0)?)?;
-                let pattern = CompiledPattern::compile(&pattern_text, 0, RegexConfig::default())?;
+                let pattern = cached_pattern(&pattern_text, 0)?;
                 let mut matcher = pattern.matcher(&text);
                 Ok(RegValue::Bool(matcher.matches()?))
             }
@@ -5084,7 +5164,7 @@ impl<'a, 'i> Executor<'a, 'i> {
             Some(provider) => {
                 let security = match security {
                     Some(security) => security,
-                    None => &self.security_default,
+                    None => self.security_default,
                 };
                 let view = ScriptDocValues::new(provider, &owned_field, security)?;
                 match method {
@@ -5386,11 +5466,7 @@ impl<'a, 'i> Executor<'a, 'i> {
                     .get_str(handle)
                     .ok_or(ScriptError::IllegalState)?
                     .to_owned();
-                Arc::new(CompiledPattern::compile(
-                    &source,
-                    0,
-                    RegexConfig::default(),
-                )?)
+                cached_pattern(&source, 0)?
             }
             _ => return Err(ScriptError::TypeError),
         };
@@ -5476,7 +5552,7 @@ impl<'a, 'i> Executor<'a, 'i> {
                     state.groups.clear();
                 }
                 let result = RegValue::Bool(found);
-                if let Some(frame) = self.frames.last_mut() {
+                if let Some(frame) = self.scratch.frames.last_mut() {
                     // The receiver register still holds the previous state; the
                     // compiler's MOVE semantics make matcher chains mutate a
                     // copy, so callers typically re-bind via reset().
@@ -6073,7 +6149,7 @@ impl<'a, 'i> Executor<'a, 'i> {
                 .unwrap_or(ScriptError::CallDepthExceeded);
             return Err(err);
         }
-        let mut regs = vec![RegValue::Null; register_count];
+        let mut regs = self.scratch.registers(register_count);
         for (idx, cap) in captures.into_iter().enumerate() {
             if let Some(slot) = regs.get_mut(idx) {
                 *slot = from_def(cap);
@@ -6085,7 +6161,7 @@ impl<'a, 'i> Executor<'a, 'i> {
                 *slot = arg.clone();
             }
         }
-        self.frames.push(Frame {
+        self.scratch.frames.push(Frame {
             chunk_id,
             pc: 0,
             regs,
@@ -6199,7 +6275,7 @@ impl<'a, 'i> Executor<'a, 'i> {
         if self.native_call_depth >= MAX_NATIVE_CALL_DEPTH {
             return Err(ScriptError::CallDepthExceeded);
         }
-        let caller_depth = self.frames.len();
+        let caller_depth = self.scratch.frames.len();
         self.push_closure_frame(func_idx as usize, captures, args, None, true)?;
         self.native_call_depth += 1;
         let result = self.run_until_depth(caller_depth);
@@ -6219,7 +6295,7 @@ impl<'a, 'i> Executor<'a, 'i> {
         match target {
             MethodRefTarget::ScriptFunction { name } => {
                 let chunk_id = self.find_script_function(name, args.len())?;
-                let caller_depth = self.frames.len();
+                let caller_depth = self.scratch.frames.len();
                 self.push_closure_frame(chunk_id, Vec::new(), args, None, true)?;
                 self.native_call_depth += 1;
                 let result = self.run_until_depth(caller_depth);
@@ -7010,9 +7086,8 @@ mod time_methods {
         method: &str,
         args: &[RegValue],
     ) -> Result<RegValue, ScriptError> {
-        let time = match receiver {
-            RegValue::Time(time) => time.clone(),
-            _ => return Err(ScriptError::TypeError),
+        let RegValue::Time(time) = receiver else {
+            return Err(ScriptError::TypeError);
         };
         match time {
             TimeValue::Instant(value) => match method {

@@ -8,6 +8,7 @@
 
 #![deny(unsafe_code)]
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fmt;
 
@@ -828,7 +829,7 @@ impl Instant {
     pub fn at_zone(self, zone: &ZoneId) -> ZonedDateTime {
         ZonedDateTime {
             inner: self.inner.to_zoned_datetime(zone.tz.clone()),
-            zone_id: Some(zone.id.clone()),
+            zone_id: Some(Cow::Owned(zone.id.clone())),
         }
     }
 
@@ -1838,7 +1839,7 @@ impl LocalDateTime {
             .to_zoned_datetime(zone.tz.clone())
             .map(|inner| ZonedDateTime {
                 inner,
-                zone_id: Some(zone.id.clone()),
+                zone_id: Some(Cow::Owned(zone.id.clone())),
             })
             .map_err(|err| illegal_argument(format!("Invalid zoned date-time: {err}")))
     }
@@ -1868,7 +1869,8 @@ impl fmt::Display for LocalDateTime {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZonedDateTime {
     inner: JiffZoned,
-    zone_id: Option<String>,
+    /// Borrowed for the zone of `doc['date'].value`, which is made for every document.
+    zone_id: Option<Cow<'static, str>>,
 }
 
 impl ZonedDateTime {
@@ -1876,7 +1878,10 @@ impl ZonedDateTime {
     #[must_use]
     pub fn now() -> Self {
         let inner = JiffZoned::now();
-        let zone_id = inner.time_zone().iana_name().map(str::to_owned);
+        let zone_id = inner
+            .time_zone()
+            .iana_name()
+            .map(|name| Cow::Owned(name.to_owned()));
         Self { inner, zone_id }
     }
 
@@ -1920,7 +1925,7 @@ impl ZonedDateTime {
             .map_err(|_| illegal_argument("instant exceeds supported range"))?;
         Ok(Self {
             inner: stamp.to_zoned_datetime(TimeZone::UTC),
-            zone_id: Some("Z".to_owned()),
+            zone_id: Some(Cow::Borrowed("Z")),
         })
     }
 
@@ -1931,14 +1936,17 @@ impl ZonedDateTime {
             .map_err(|_| illegal_argument("instant exceeds supported range"))?;
         Ok(Self {
             inner: stamp.to_zoned_datetime(TimeZone::UTC),
-            zone_id: Some("Z".to_owned()),
+            zone_id: Some(Cow::Borrowed("Z")),
         })
     }
 
     /// Creates from a jiff zoned date-time.
     #[must_use]
     pub fn from_jiff(inner: JiffZoned) -> Self {
-        let zone_id = inner.time_zone().iana_name().map(str::to_owned);
+        let zone_id = inner
+            .time_zone()
+            .iana_name()
+            .map(|name| Cow::Owned(name.to_owned()));
         Self { inner, zone_id }
     }
 
@@ -1951,7 +1959,10 @@ impl ZonedDateTime {
     /// Java `ZonedDateTime.parse(CharSequence)`.
     pub fn parse(text: &str) -> Result<Self, ScriptError> {
         if let Ok(inner) = text.parse::<JiffZoned>() {
-            let zone_id = inner.time_zone().iana_name().map(str::to_owned);
+            let zone_id = inner
+                .time_zone()
+                .iana_name()
+                .map(|name| Cow::Owned(name.to_owned()));
             return Ok(Self { inner, zone_id });
         }
         if let Some((prefix, zone_name)) = split_iana_suffix(text)
@@ -1970,13 +1981,13 @@ impl ZonedDateTime {
             };
             return Ok(Self {
                 inner: parsed,
-                zone_id: Some(zone.id),
+                zone_id: Some(Cow::Owned(zone.id)),
             });
         }
         if let Ok(timestamp) = text.parse::<Timestamp>() {
             return Ok(Self {
                 inner: timestamp.to_zoned_datetime(TimeZone::UTC),
-                zone_id: Some("UTC".to_owned()),
+                zone_id: Some(Cow::Borrowed("UTC")),
             });
         }
         if let Ok(datetime) = text.parse::<DateTime>() {
@@ -1984,7 +1995,7 @@ impl ZonedDateTime {
                 .to_zoned_datetime(TimeZone::UTC)
                 .map(|inner| Self {
                     inner,
-                    zone_id: Some("UTC".to_owned()),
+                    zone_id: Some(Cow::Borrowed("UTC")),
                 })
                 .map_err(|_| parse_error(format!("Text '{text}' could not be parsed")));
         }
@@ -2124,7 +2135,10 @@ impl ZonedDateTime {
     pub fn get_zone(&self) -> ZoneId {
         let tz = self.inner.time_zone().clone();
         if let Some(id) = &self.zone_id {
-            return ZoneId { id: id.clone(), tz };
+            return ZoneId {
+                id: id.to_string(),
+                tz,
+            };
         }
         if let Some(name) = tz.iana_name() {
             return ZoneId {
@@ -2156,7 +2170,7 @@ impl ZonedDateTime {
     pub fn with_zone_same_instant(&self, zone: &ZoneId) -> Self {
         Self {
             inner: self.inner.with_time_zone(zone.tz.clone()),
-            zone_id: Some(zone.id.clone()),
+            zone_id: Some(Cow::Owned(zone.id.clone())),
         }
     }
 
@@ -3332,7 +3346,10 @@ impl DateTimeFormatter {
         let parsed = self.parse_broken_down(input)?;
         match parsed.to_zoned_datetime() {
             Ok(inner) => {
-                let zone_id = inner.time_zone().iana_name().map(str::to_owned);
+                let zone_id = inner
+                    .time_zone()
+                    .iana_name()
+                    .map(|name| Cow::Owned(name.to_owned()));
                 Ok(ZonedDateTime { inner, zone_id })
             }
             Err(_) => {
@@ -3350,7 +3367,7 @@ impl DateTimeFormatter {
                     let inner = timestamp.to_zoned_datetime(zone.tz.clone());
                     return Ok(ZonedDateTime {
                         inner,
-                        zone_id: Some(zone.id),
+                        zone_id: Some(Cow::Owned(zone.id)),
                     });
                 }
                 let datetime = parsed
@@ -3360,7 +3377,7 @@ impl DateTimeFormatter {
                     .to_zoned_datetime(TimeZone::UTC)
                     .map(|inner| ZonedDateTime {
                         inner,
-                        zone_id: Some("UTC".to_owned()),
+                        zone_id: Some(Cow::Borrowed("UTC")),
                     })
                     .map_err(|err| parse_error(format!("Unable to parse ZonedDateTime: {err}")))
             }
