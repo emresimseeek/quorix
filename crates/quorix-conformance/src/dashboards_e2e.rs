@@ -1179,7 +1179,7 @@ async fn workflow_discover(client: &ConformanceHttpClient) -> Result<String, Str
         "/_search/point_in_time",
         &[],
         &[],
-        Some(json!({ "id": pit_id })),
+        Some(json!({ "pit_id": pit_id })),
     )
     .await?;
     let _ = require_status(&del_pit, &[200], "DELETE /_search/point_in_time")?;

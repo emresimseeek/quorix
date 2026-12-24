@@ -58,9 +58,10 @@ pub fn decode_yaml_docs_to_ndjson(input: &[u8]) -> QuorixResult<Vec<u8>> {
     Ok(out)
 }
 
-/// Encodes canonical UTF-8 JSON bytes into clean YAML 1.2 text.
+/// Encodes canonical UTF-8 JSON bytes into YAML 1.2 text that starts a document with `---`.
 pub fn encode_json_to_yaml(json: &[u8]) -> QuorixResult<Vec<u8>> {
     let mut emitter = YamlEmitter::new();
+    emitter.out.push_str("---\n");
     walk_json(json, &mut emitter)?;
     Ok(emitter.finish())
 }

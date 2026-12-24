@@ -148,7 +148,7 @@ fn number_cause(field_type: FieldType, token: Token, text: &str, coerce: bool) -
         argument(format!("Value [{text}] is out of range for {name}"))
     } else if field_type == FieldType::RankFeature && number.is_finite() {
         argument(format!(
-            "featureValue must be a positive normal float, got: {text}"
+            "featureValue must be a positive normal float, got: {number:?}"
         ))
     } else {
         argument(format!(

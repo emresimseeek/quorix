@@ -639,7 +639,12 @@ fn strip_markers_in_caused_by(cause: &mut quorix_common::CausedBy) {
 
 pub(crate) fn strip_envelope_markers(envelope: &mut OpenSearchErrorEnvelope) {
     retype_parser_cause(&mut envelope.error.error_type, &mut envelope.error.reason);
-    if let Some(inner) = envelope.error.caused_by.as_deref_mut() {
+    // The value of a document fails with the types that its field mapper raised.
+    let is_field_value = envelope.error.error_type == "mapper_parsing_exception"
+        && envelope.error.reason.starts_with("failed to parse field [");
+    if let Some(inner) = envelope.error.caused_by.as_deref_mut()
+        && !is_field_value
+    {
         strip_markers_in_caused_by(inner);
     }
     for rc in &mut envelope.error.root_cause {
