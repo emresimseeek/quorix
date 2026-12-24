@@ -685,6 +685,9 @@ pub struct ExistsQuery {
     pub field: String,
     /// Constant score assigned to matching documents (default `1.0`).
     pub boost: f32,
+    /// The mapping has a value field with this name: fields below it are its multi-fields and do not
+    /// count, also where no document of a segment has a value.
+    pub is_leaf: bool,
 }
 
 /// `prefix` query.

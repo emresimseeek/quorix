@@ -1244,6 +1244,7 @@ impl<'a> QsParser<'a> {
             return Ok(Query::Exists(ExistsQuery {
                 field: value.clone(),
                 boost,
+                is_leaf: false,
             }));
         }
 
@@ -1415,6 +1416,7 @@ impl<'a> QsParser<'a> {
                                 Query::Exists(ExistsQuery {
                                     field: f.to_owned(),
                                     boost: fb,
+                                    is_leaf: false,
                                 })
                             },
                         ))

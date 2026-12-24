@@ -261,6 +261,7 @@ fn derived_mapping_parser_and_evaluator_emit_and_match_queries() {
         &Query::Exists(ExistsQuery {
             field: "price_tier".to_owned(),
             boost: 1.0,
+            is_leaf: false,
         })
     ));
     assert!(emitted_values_match_query(

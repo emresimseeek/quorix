@@ -37,22 +37,27 @@ pub struct Points {
     /// Latitude and longitude of every point.
     pub points: Vec<(f64, f64)>,
     /// The first value that is no point.
-    pub failure: Option<CausedBy>,
+    pub failure: Option<Box<CausedBy>>,
 }
 
 const BASE32: &[u8; 32] = b"0123456789bcdefghjkmnpqrstuvwxyz";
 /// More characters of a geohash are not read.
 const GEOHASH_LEVELS: usize = 12;
 
-fn cause(error_type: &str, reason: impl Into<String>) -> CausedBy {
-    CausedBy::new(error_type, reason)
+fn cause(error_type: &str, reason: impl Into<String>) -> Box<CausedBy> {
+    Box::new(CausedBy::new(error_type, reason))
 }
 
-fn parse_failure(reason: impl Into<String>) -> CausedBy {
+/// `failure` with what caused it.
+fn because_of(failure: Box<CausedBy>, inner: Box<CausedBy>) -> Box<CausedBy> {
+    Box::new(failure.with_cause(*inner))
+}
+
+fn parse_failure(reason: impl Into<String>) -> Box<CausedBy> {
     cause("parse_exception", reason)
 }
 
-fn argument(reason: impl Into<String>) -> CausedBy {
+fn argument(reason: impl Into<String>) -> Box<CausedBy> {
     cause("illegal_argument_exception", reason)
 }
 
@@ -70,7 +75,7 @@ fn number_text(value: f64) -> String {
 }
 
 /// `Double.parseDouble`: blanks around the number and a type letter behind it are allowed.
-fn parse_double(text: &str) -> Result<f64, CausedBy> {
+fn parse_double(text: &str) -> Result<f64, Box<CausedBy>> {
     let trimmed = text.trim_matches(|c: char| c <= ' ');
     let unsigned = trimmed.trim_start_matches(['+', '-']);
     let digits = trimmed
@@ -98,8 +103,8 @@ fn parse_double(text: &str) -> Result<f64, CausedBy> {
 
 /// The lower left corner of a geohash cell, which is where OpenSearch puts a point that is given as
 /// a geohash.
-pub fn geohash_corner(hash: &str) -> Result<(f64, f64), CausedBy> {
-    let refuse = |reason: String| Err(parse_failure(reason.clone()).with_cause(argument(reason)));
+pub fn geohash_corner(hash: &str) -> Result<(f64, f64), Box<CausedBy>> {
+    let refuse = |reason: String| Err(because_of(parse_failure(reason.clone()), argument(reason)));
     if hash.is_empty() {
         return refuse("empty geohash".to_owned());
     }
@@ -127,7 +132,7 @@ pub fn geohash_corner(hash: &str) -> Result<(f64, f64), CausedBy> {
 }
 
 /// Refuses a third coordinate unless the field ignores it.
-fn check_altitude(z: f64, ignore_z: bool) -> Result<(), CausedBy> {
+fn check_altitude(z: f64, ignore_z: bool) -> Result<(), Box<CausedBy>> {
     if ignore_z {
         return Ok(());
     }
@@ -138,7 +143,7 @@ fn check_altitude(z: f64, ignore_z: bool) -> Result<(), CausedBy> {
 }
 
 /// Reads `"lat,lon"`, `"POINT (lon lat)"` and geohashes.
-pub fn parse_point_text(text: &str, ignore_z: bool) -> Result<(f64, f64), CausedBy> {
+pub fn parse_point_text(text: &str, ignore_z: bool) -> Result<(f64, f64), Box<CausedBy>> {
     if text.len() >= 5
         && text
             .as_bytes()
@@ -213,7 +218,7 @@ fn next_token<'a>(rest: &mut &'a str) -> Token<'a> {
     Token::Word(word)
 }
 
-fn next_number(rest: &mut &str) -> Result<f64, CausedBy> {
+fn next_number(rest: &mut &str) -> Result<f64, Box<CausedBy>> {
     match next_token(rest) {
         Token::Word(word) => {
             parse_double(word).map_err(|_| parse_failure(format!("invalid number found: {word}")))
@@ -222,8 +227,8 @@ fn next_number(rest: &mut &str) -> Result<f64, CausedBy> {
     }
 }
 
-fn well_known_text(text: &str, ignore_z: bool) -> Result<(f64, f64), CausedBy> {
-    let invalid = |inner| parse_failure("Invalid WKT format").with_cause(inner);
+fn well_known_text(text: &str, ignore_z: bool) -> Result<(f64, f64), Box<CausedBy>> {
+    let invalid = |inner| because_of(parse_failure("Invalid WKT format"), inner);
     let mut rest = text;
     let kind = match next_token(&mut rest) {
         Token::Word(word) => word.to_ascii_lowercase(),
@@ -282,7 +287,7 @@ fn well_known_text(text: &str, ignore_z: bool) -> Result<(f64, f64), CausedBy> {
     Ok((lat, lon))
 }
 
-fn in_range(lat: f64, lon: f64) -> Result<(), CausedBy> {
+fn in_range(lat: f64, lon: f64) -> Result<(), Box<CausedBy>> {
     if !(-90.0..=90.0).contains(&lat) {
         return Err(argument(format!(
             "invalid latitude {}; must be between -90.0 and 90.0",
@@ -335,7 +340,7 @@ fn wrap_around(mut lat: f64, mut lon: f64) -> (f64, f64) {
 }
 
 /// Checks the range of a point, or brings it into the range.
-fn finish(field: &str, point: (f64, f64), rules: PointRules) -> Result<(f64, f64), CausedBy> {
+fn finish(field: &str, point: (f64, f64), rules: PointRules) -> Result<(f64, f64), Box<CausedBy>> {
     let (lat, lon) = point;
     if rules.ignore_malformed && lat.is_finite() && lon.is_finite() {
         return Ok(wrap_around(lat, lon));
@@ -357,7 +362,7 @@ fn finish(field: &str, point: (f64, f64), rules: PointRules) -> Result<(f64, f64
 }
 
 /// Reads one object, list or string that stands for one point.
-fn one_point(value: &PointValue<'_>, rules: PointRules) -> Result<(f64, f64), CausedBy> {
+fn one_point(value: &PointValue<'_>, rules: PointRules) -> Result<(f64, f64), Box<CausedBy>> {
     match value {
         PointValue::Text(text) if rules.lenient => parse_point_text(text, rules.ignore_z)
             .or_else(|_| parse_point_text(&text.trim().to_ascii_lowercase(), rules.ignore_z)),
@@ -373,7 +378,7 @@ fn one_point(value: &PointValue<'_>, rules: PointRules) -> Result<(f64, f64), Ca
 fn geo_json_coordinates(
     items: &[PointValue<'_>],
     rules: PointRules,
-) -> Result<(f64, f64), CausedBy> {
+) -> Result<(f64, f64), Box<CausedBy>> {
     let mut numbers = [0.0_f64; 3];
     for (at, item) in items.iter().enumerate() {
         let PointValue::Number(number) = item else {
@@ -394,14 +399,14 @@ fn geo_json_coordinates(
     Ok((numbers[1], numbers[0]))
 }
 
-fn missing(key: &str) -> CausedBy {
+fn missing(key: &str) -> Box<CausedBy> {
     parse_failure(format!("field [{key}] missing"))
 }
 
 fn point_object(
     entries: &[(&str, PointValue<'_>)],
     rules: PointRules,
-) -> Result<(f64, f64), CausedBy> {
+) -> Result<(f64, f64), Box<CausedBy>> {
     let unknown =
         || parse_failure("field must be either [lon|lat], [type|coordinates], or [geohash]");
     let mut known = entries.iter().filter(|(key, _)| {
@@ -464,7 +469,10 @@ fn point_object(
         Ok(())
     })?;
     if let Some(number) = bad_number {
-        return Err(parse_failure("[lon] and [lat] must be valid double values").with_cause(number));
+        return Err(because_of(
+            parse_failure("[lon] and [lat] must be valid double values"),
+            number,
+        ));
     }
     match form[0] {
         "geohash" => geohash_corner(hash.unwrap_or_default()),
@@ -478,7 +486,7 @@ fn point_object(
 }
 
 /// What `XContentParser.doubleValue` reads from the value at `at` of a list of coordinates.
-fn coordinate(items: &[PointValue<'_>], at: usize) -> Result<f64, CausedBy> {
+fn coordinate(items: &[PointValue<'_>], at: usize) -> Result<f64, Box<CausedBy>> {
     let token = match items.get(at) {
         Some(PointValue::Number(number)) => return Ok(*number),
         Some(PointValue::Text(text)) => return parse_double(text),
@@ -499,7 +507,7 @@ fn coordinate(items: &[PointValue<'_>], at: usize) -> Result<f64, CausedBy> {
 fn flat_coordinates(
     items: &[PointValue<'_>],
     rules: PointRules,
-) -> Result<((f64, f64), usize), CausedBy> {
+) -> Result<((f64, f64), usize), Box<CausedBy>> {
     let lon = coordinate(items, 0)?;
     let lat = coordinate(items, 1)?;
     match items.get(2) {

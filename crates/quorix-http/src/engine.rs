@@ -14325,6 +14325,12 @@ fn rewrite_query_aliases(
             }
             let mut out = q.clone();
             out.field = resolve(&q.field)?;
+            out.is_leaf = mapping.get_field_path(&out.field).is_some_and(|field| {
+                !matches!(
+                    field.field_type,
+                    FieldType::Object | FieldType::Nested | FieldType::FlatObject
+                )
+            });
             Query::Exists(out)
         }
         Query::Prefix(q) => {

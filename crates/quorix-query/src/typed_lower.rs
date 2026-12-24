@@ -1211,6 +1211,7 @@ mod tests {
         let exists = Query::Exists(ExistsQuery {
             field: "ck".to_owned(),
             boost: 2.0,
+            is_leaf: false,
         });
         let answer = constant_keyword_answer(&exists, "cc").unwrap();
         assert_eq!(answer, Query::match_all().with_boost_multiplied(2.0));

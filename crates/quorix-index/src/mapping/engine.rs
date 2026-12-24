@@ -2269,7 +2269,10 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                             return Ok(None);
                         }
                         let cause = cause.unwrap_or_else(|| {
-                            quorix_common::CausedBy::new("parse_exception", "geo_point expected")
+                            Box::new(quorix_common::CausedBy::new(
+                                "parse_exception",
+                                "geo_point expected",
+                            ))
                         });
                         Err(geo_point_failed(self.index_name, full_path, cause))
                     }
@@ -4509,12 +4512,12 @@ fn sonic_parsing_error(input: &[u8], err: &sonic_rs::Error) -> QuorixError {
 fn geo_point_failed(
     index_name: &str,
     full_path: &str,
-    cause: quorix_common::CausedBy,
+    cause: Box<quorix_common::CausedBy>,
 ) -> QuorixError {
     QuorixError::MapperParsing {
         reason: format!("failed to parse field [{full_path}] of type [geo_point]"),
         index: Some(index_name.to_owned()),
-        caused_by: Some(Box::new(cause)),
+        caused_by: Some(cause),
     }
 }
 

@@ -55,6 +55,7 @@ fn exists_clause(path: &str, field: &FieldMapping) -> Query {
     Query::Exists(ExistsQuery {
         field: field.alias_path.clone().unwrap_or_else(|| path.to_owned()),
         boost: 1.0,
+        is_leaf: true,
     })
 }
 

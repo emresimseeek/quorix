@@ -7002,7 +7002,7 @@ fn eval_exists_window(
         ctx.sec,
     ) {
         eval_exists_single_field_window(fid, base_doc, active_mask, out_mask, ctx)?;
-    } else if !below_flat_object(ctx, &q.field) {
+    } else if !q.is_leaf && !below_flat_object(ctx, &q.field) {
         // Object field fallback: match any document that has a value in any FLS-visible
         // subfield with prefix `"{field}."`.
         let prefix = format!("{}.", q.field);

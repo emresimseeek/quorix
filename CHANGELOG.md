@@ -33,7 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of wrong mappings have the text and the keys of OpenSearch. `index.blocks.read_only_allow_delete` answers `429`, and
   `_shard_stores` lists green shards only when they are asked for
   ([#84](https://github.com/emresimseeek/quorix/issues/84)).
-- YAML answers start with `---`.
+- YAML answers start with `---`, and a list or object on the line of the marker is read.
+- `exists` on a field without values no longer finds documents through its multi-fields.
 - `geo_point`: a geohash stands for the lower left corner of its cell instead of the center; `{"geohash": …}`, longer
   geohashes and a third coordinate are accepted, unknown keys are refused, and `ignore_malformed` wraps coordinates outside
   of the range around. `docvalue_fields` returns `"lat, lon"`, and errors name the cause. Documents that are indexed already

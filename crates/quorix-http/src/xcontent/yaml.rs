@@ -85,8 +85,15 @@ fn split_yaml_documents(text: &str) -> Vec<&str> {
                 docs.push(&text[start..pos]);
                 has_content = false;
             }
+            // The value may start on the line of the marker: `--- []`.
+            let inline = is_doc_start && !line[3..].trim_ascii().is_empty();
+            has_content = inline;
+            start = if inline {
+                pos + 3
+            } else {
+                pos + raw_line.len()
+            };
             pos += raw_line.len();
-            start = pos;
             continue;
         }
         let trimmed = line.trim_ascii();
@@ -1092,6 +1099,9 @@ impl JsonEventSink for YamlEmitter {
         {
             if self.pending_key {
                 self.pending_key = false;
+                self.out.push(' ');
+            } else if self.stack.is_empty() && self.out.ends_with('\n') {
+                self.out.pop();
                 self.out.push(' ');
             }
             self.out.push_str("{}");

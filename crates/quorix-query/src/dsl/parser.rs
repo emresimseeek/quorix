@@ -985,7 +985,11 @@ impl<'de> QueryParser<'de> {
 
         let field =
             field.ok_or_else(|| self.error_at_prev("[exists] query requires [field] parameter"))?;
-        Ok(Query::Exists(ExistsQuery { field, boost }))
+        Ok(Query::Exists(ExistsQuery {
+            field,
+            boost,
+            is_leaf: false,
+        }))
     }
 
     fn parse_prefix(&mut self, _depth: usize) -> QuorixResult<Query> {

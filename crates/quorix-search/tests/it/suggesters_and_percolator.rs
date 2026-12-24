@@ -649,6 +649,7 @@ fn percolator_parity_against_brute_force_across_query_types() {
             Query::Exists(ExistsQuery {
                 field: "in_stock".to_owned(),
                 boost: 1.0,
+                is_leaf: false,
             }),
         ),
         (

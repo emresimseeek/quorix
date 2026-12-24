@@ -319,11 +319,17 @@ fn ignore_malformed_coerce_ignore_above_and_null_value() {
         .iter()
         .filter(|f| f.field_name != "_ignored")
         .collect();
-    assert_eq!(non_ignored.len(), 1);
-    assert_eq!(non_ignored[0].field_name, "ok");
+    // A latitude outside of the range wraps around instead of being left out.
+    let kept: Vec<_> = non_ignored
+        .iter()
+        .map(|f| (f.field_name.as_str(), f.value.clone()))
+        .collect();
     assert_eq!(
-        non_ignored[0].value,
-        MappedValue::Keyword(Cow::Borrowed("kept"))
+        kept,
+        [
+            ("geo", MappedValue::Keyword(Cow::Borrowed("85,-170"))),
+            ("ok", MappedValue::Keyword(Cow::Borrowed("kept"))),
+        ]
     );
     let mut ignored: Vec<_> = prep
         .fields
@@ -335,10 +341,7 @@ fn ignore_malformed_coerce_ignore_above_and_null_value() {
         })
         .collect();
     ignored.sort_unstable();
-    assert_eq!(
-        ignored,
-        vec!["blob", "count", "flag", "geo", "ip", "strict_count", "when"]
-    );
+    assert_eq!(ignored, vec!["count", "flag", "ip", "strict_count", "when"]);
 
     // Index default coerce: false rejects "42" -> long when ignore_malformed is false.
     let mut strict_coerce = IndexSettings::new(1, 0);
