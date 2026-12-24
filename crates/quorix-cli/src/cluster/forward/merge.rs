@@ -521,14 +521,28 @@ fn path_value(bucket: &Value, subs: &Value, path: &str) -> f64 {
     let (name, key) = last_step(path);
     let kind = subs.get(name).and_then(agg_type);
     let field = match kind {
-        Some("filter" | "global" | "missing") => "doc_count",
+        Some(
+            "filter"
+            | "global"
+            | "missing"
+            | "sampler"
+            | "diversified_sampler"
+            | "nested"
+            | "reverse_nested"
+            | "children"
+            | "parent",
+        ) => "doc_count",
         _ => key.unwrap_or("value"),
     };
-    let value = bucket.get(name).and_then(|result| result.get(field));
+    let Some(result) = bucket.get(name) else {
+        return f64::NAN;
+    };
+    let value = result.get(field);
     value.and_then(Value::as_f64).unwrap_or_else(|| {
         match if field == "value" { kind } else { Some(field) } {
             Some("min") => f64::INFINITY,
             Some("max") => f64::NEG_INFINITY,
+            Some("sum_of_squares") if kind == Some("extended_stats") => 0.0,
             _ => f64::NAN,
         }
     })
@@ -933,9 +947,11 @@ mod tests {
                 "f": {"doc_count": count, "s": {"value": sum}}})
         };
         // Together: key 1 has 3 documents with the sum 12, key 2 has 2 with 20, key 3 has none
-        // and key 4 has 1 with 3.
+        // and key 4 has 1 with 3. Node one holds an empty bucket for key 4 that merges with node
+        // two's filled bucket.
         let one = json!({"h": {"buckets": [bucket(1.0, 1, 2.0, Some(2.0)),
-            bucket(2.0, 2, 20.0, Some(15.0)), bucket(3.0, 0, 0.0, None)]}});
+            bucket(2.0, 2, 20.0, Some(15.0)), bucket(3.0, 0, 0.0, None),
+            bucket(4.0, 0, 0.0, None)]}});
         let two = json!({"h": {"buckets": [bucket(1.0, 2, 10.0, Some(9.0)),
             bucket(4.0, 1, 3.0, Some(3.0))]}});
         for (order, keys) in [
@@ -945,6 +961,7 @@ mod tests {
             (json!({"a.value": "asc"}), [4.0, 1.0, 2.0, 3.0]),
             (json!({"hi": "asc"}), [3.0, 4.0, 1.0, 2.0]),
             (json!({"f>s": "desc"}), [2.0, 1.0, 4.0, 3.0]),
+            (json!({"f>s": "asc"}), [3.0, 4.0, 1.0, 2.0]),
             (json!({"f": "asc"}), [3.0, 4.0, 2.0, 1.0]),
             (
                 json!([{"f.doc_count": "desc"}, {"_key": "desc"}]),
@@ -960,6 +977,12 @@ mod tests {
                 .collect();
             assert_eq!(found, keys, "{order}");
         }
+        let merged = merge_aggs(&spec(json!({"_key": "asc"})), &[&one, &two]).expect("merged");
+        let k4 = &merged["h"]["buckets"][3];
+        assert_eq!(k4["doc_count"], 1);
+        assert_eq!(k4["hi"]["value"], 3.0);
+        assert_eq!(k4["f"]["doc_count"], 1);
+        assert_eq!(k4["f"]["s"]["value"], 3.0);
 
         for (order, sent) in [
             (json!({"a": "desc"}), json!({"a.avg": "desc"})),

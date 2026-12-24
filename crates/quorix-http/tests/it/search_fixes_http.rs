@@ -458,7 +458,7 @@ fn ordered_histogram(kind: &str, order: &Value) -> Value {
         "st": {"stats": {"field": "n"}},
         "es": {"extended_stats": {"field": "n"}},
         "p": {"percentiles": {"field": "n", "percents": [50]}},
-        "big": {"filter": {"range": {"n": {"gte": 4}}}, "aggs": {"s": {"sum": {"field": "n"}}}},
+        "big": {"filter": {"range": {"n": {"gte": 4}}}, "aggs": {"s": {"sum": {"field": "n"}}, "in": {"avg": {"field": "n"}}}},
         "t": {"terms": {"field": "n"}},
         "c": {"cumulative_sum": {"buckets_path": "s"}}
     }}}})
@@ -480,8 +480,13 @@ async fn histograms_are_ordered_by_a_sub_aggregation() {
             (json!({"a": "asc"}), [2, 4, 1, 3, 5]),
             (json!({"a.value": "desc"}), [1, 4, 2, 3, 5]),
             (json!({"es.sum_of_squares": "desc"}), [4, 1, 2, 3, 5]),
+            // An empty extended_stats bucket keeps null in the response but sorts sum_of_squares as 0.
+            (json!({"es.sum_of_squares": "asc"}), [3, 5, 2, 1, 4]),
             (json!({"p[50]": "desc"}), [1, 4, 2, 3, 5]),
             (json!({"big>s": "desc"}), [4, 1, 2, 3, 5]),
+            (json!({"big>s": "asc"}), [2, 3, 5, 1, 4]),
+            (json!({"big>in": "desc"}), [1, 4, 2, 3, 5]),
+            (json!({"big>in": "asc"}), [4, 1, 2, 3, 5]),
             (json!({"big": "asc"}), [2, 3, 5, 1, 4]),
             (
                 json!([{"st.count": "desc"}, {"_key": "desc"}]),
@@ -554,6 +559,90 @@ async fn an_order_path_of_a_histogram_must_lead_to_a_number() {
             assert_eq!(cause["caused_by"]["type"], "illegal_argument_exception");
             assert_eq!(cause["caused_by"]["reason"], why);
         }
+        for bad in [".max", "s[", "s[max"] {
+            let body = ordered_histogram(kind, &json!({bad: "desc"}));
+            let (status, v) = search(&n, "h1,h2", body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{kind} {bad}: {v}");
+            let error = &v["error"];
+            assert_eq!(error["type"], "x_content_parse_exception", "{v}");
+            assert!(
+                error["reason"].as_str().is_some_and(
+                    |r| r.ends_with(&format!("[{kind}] failed to parse field [order]"))
+                ),
+                "{v}"
+            );
+            assert_eq!(
+                error["caused_by"]["type"], "aggregation_execution_exception",
+                "{v}"
+            );
+            assert_eq!(
+                error["caused_by"]["reason"],
+                format!("Invalid path element [{bad}] in path [{bad}]"),
+                "{v}"
+            );
+        }
     }
+    n.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_single_buckets_return_their_sub_aggregations() {
+    let n = node().await;
+    put(
+        &n,
+        "e1",
+        json!({"settings": {"number_of_replicas": 0},
+               "mappings": {"properties": {
+                   "n": {"type": "integer"},
+                   "k": {"type": "keyword"},
+                   "d": {"type": "date", "format": "yyyy-MM-dd"},
+                   "items": {"type": "nested", "properties": {"p": {"type": "integer"}}}}}}),
+    )
+    .await;
+    bulk(
+        &n,
+        "e1",
+        &[("1".into(), r#"{"n":5,"k":"x","d":"2026-01-02"}"#.into())],
+    )
+    .await;
+    let subs = json!({
+        "s": {"sum": {"field": "n"}},
+        "a": {"avg": {"field": "n"}},
+        "hi": {"max": {"field": "n"}}
+    });
+    let nested_subs = json!({
+        "s": {"sum": {"field": "items.p"}},
+        "a": {"avg": {"field": "items.p"}},
+        "hi": {"max": {"field": "items.p"}}
+    });
+    let (status, v) = search(
+        &n,
+        "e1",
+        json!({"size": 0, "aggs": {
+            "f": {"filter": {"range": {"n": {"gte": 10}}}, "aggs": subs},
+            "m": {"missing": {"field": "n"}, "aggs": subs},
+            "n": {"nested": {"path": "items"}, "aggs": nested_subs},
+            // Terms and formats come from the index, also when no document matches.
+            "index": {"filter": {"range": {"n": {"gte": 10}}}, "aggs": {
+                "t": {"terms": {"field": "k", "min_doc_count": 0}},
+                "d": {"sum": {"field": "d"}}}}
+        }}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    for name in ["f", "m", "n"] {
+        let bucket = &v["aggregations"][name];
+        assert_eq!(bucket["doc_count"], 0, "{name}: {v}");
+        assert_eq!(bucket["s"]["value"], 0.0, "{name}: {v}");
+        assert!(bucket["a"]["value"].is_null(), "{name}: {v}");
+        assert!(bucket["hi"]["value"].is_null(), "{name}: {v}");
+    }
+    let index = &v["aggregations"]["index"];
+    assert_eq!(
+        index["t"]["buckets"],
+        json!([{"key": "x", "doc_count": 0}]),
+        "{v}"
+    );
+    assert_eq!(index["d"]["value_as_string"], "1970-01-01", "{v}");
     n.shutdown().await;
 }

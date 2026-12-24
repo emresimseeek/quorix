@@ -362,7 +362,7 @@ fn named_value(metric: &MetricResult, key: &str) -> f64 {
         MetricResult::ExtendedStats(ext) => {
             let bounds = &ext.std_deviation_bounds;
             stats(ext.count, ext.sum, ext.min, ext.max, ext.avg).or(match key {
-                "sum_of_squares" => ext.sum_of_squares,
+                "sum_of_squares" => Some(ext.sum_of_squares.unwrap_or(0.0)),
                 "variance" => ext.variance,
                 "variance_population" => ext.variance_population,
                 "variance_sampling" => ext.variance_sampling,
@@ -411,7 +411,21 @@ const fn is_single_bucket(kind: &AggKind) -> bool {
     )
 }
 
+/// Checks the syntax of an order path; the error is the reason to report.
+pub(crate) fn check_path(path: &str) -> Result<(), String> {
+    parse_steps_raw(path).map(|_| ())
+}
+
 fn parse_steps(path: &str) -> QuorixResult<Vec<Step<'_>>> {
+    parse_steps_raw(path).map_err(|reason| QuorixError::Typed {
+        status: 400,
+        error_type: "aggregation_execution_exception".to_owned(),
+        reason,
+        caused_by: None,
+    })
+}
+
+fn parse_steps_raw(path: &str) -> Result<Vec<Step<'_>>, String> {
     let texts: Vec<&str> = path
         .split('>')
         .map(str::trim)
@@ -422,12 +436,8 @@ fn parse_steps(path: &str) -> QuorixResult<Vec<Step<'_>>> {
         .iter()
         .enumerate()
         .map(|(position, text)| {
-            parse_step(text, position == last).ok_or_else(|| QuorixError::Typed {
-                status: 500,
-                error_type: "aggregation_execution_exception".to_owned(),
-                reason: format!("Invalid path element [{text}] in path [{path}]"),
-                caused_by: None,
-            })
+            parse_step(text, position == last)
+                .ok_or_else(|| format!("Invalid path element [{text}] in path [{path}]"))
         })
         .collect()
 }

@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Single-bucket aggregations (`filter`, `missing`, `global`, `sampler`, `nested`, `reverse_nested`, `children`,
+  `parent`) and `filters` buckets without matching documents now return the results of their sub-aggregations.
+- A malformed aggregation `order` path now returns `400` (`x_content_parse_exception`) while parsing the request
+  instead of `500`.
 - `histogram` and `date_histogram` ignored an `order` by a sub-aggregation, and every `order` when their indices live on
   different nodes. Both are now sorted by it, and a path that leads to no number is an error
   ([#39](https://github.com/emresimseeek/quorix/issues/39)).

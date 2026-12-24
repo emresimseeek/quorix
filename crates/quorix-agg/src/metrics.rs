@@ -1068,6 +1068,15 @@ impl AnyMetricAccumulator {
         }
     }
 
+    /// The field of a sum that no document has given a rendering yet. Its 0 is still rendered
+    /// like the field; the other metrics have no value without documents.
+    pub(crate) fn unrendered_zero_sum(&self) -> Option<&str> {
+        match self {
+            Self::Sum(a) if a.sum == 0.0 && a.is_date == Render::Plain => Some(&a.spec.field),
+            _ => None,
+        }
+    }
+
     pub(crate) fn mark_render(&mut self, render: &Render) {
         match self {
             Self::Avg(a) => a.is_date.absorb(render),

@@ -936,7 +936,20 @@ where
         }
     }
 
-    for (name, acc) in global_accs {
+    for (name, mut acc) in global_accs {
+        let render = acc.unrendered_zero_sum().and_then(|field| {
+            segments.iter().find_map(|segment| {
+                let fid = segment.field_id_by_name(field, sec)?;
+                let kind = segment.agg_doc_values(fid, sec)?.column_kind();
+                let format = (kind == ColumnKind::DateMillis)
+                    .then(|| segment.date_format(fid, sec))
+                    .flatten();
+                Some(crate::metrics::Render::for_column(kind, format.as_deref()))
+            })
+        });
+        if let Some(render) = render {
+            acc.mark_render(&render);
+        }
         out.insert(name, AggResult::Metric(acc.finalize()));
     }
     for (name, acc) in fused_globals {
