@@ -1276,11 +1276,16 @@ mod tests {
             None,
         )
         .expect("actions");
-        let err = NodeCallError::new(500, "node_disconnected_exception", "gone", true);
+        let err = NodeCallError::new(500, "forwarded_request_failed_exception", "boom", true);
         match settle_group(&actions, &[0, 1], Err(err)) {
             Settled::Failed(list) => assert_eq!(list.len(), 2),
             _ => panic!("expected failed items"),
         }
+        let disconnected = NodeCallError::new(500, "node_disconnected_exception", "gone", true);
+        assert!(matches!(
+            settle_group(&actions, &[0, 1], Err(disconnected)),
+            Settled::Unclear(_)
+        ));
         let unreachable = NodeCallError::new(503, "node_not_connected_exception", "down", false);
         assert!(matches!(
             settle_group(&actions, &[0], Err(unreachable)),
