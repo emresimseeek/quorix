@@ -14,7 +14,7 @@ use quorix_query::{
 use serde_json::Value;
 
 /// Hidden keyword field that holds the routing a document of a join index was written with.
-pub(crate) const ROUTING_FIELD: &str = "_quorix_routing";
+pub(crate) const ROUTING_FIELD: &str = quorix_agg::ROUTING_COLUMN;
 
 /// The routing the document `doc` of `segment` was written with.
 pub(crate) fn routing_of(

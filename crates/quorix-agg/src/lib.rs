@@ -145,7 +145,7 @@ pub use terms::{
     SortedTermStream, StreamingKWayMergeStats, execute_terms_agg, should_use_breadth_first,
     streaming_kway_merge_streams,
 };
-pub use top_hits::{TopHitsCollector, TopMetricsCollector, filter_source_json};
+pub use top_hits::{ROUTING_COLUMN, TopHitsCollector, TopMetricsCollector, filter_source_json};
 pub use traits::{
     AggContext, AggMemoryTracker, MetricAccumulator, ScoreSource, SegmentAggregator, ShardReduce,
     TOO_MANY_BUCKETS_MARKER, too_many_buckets_error,

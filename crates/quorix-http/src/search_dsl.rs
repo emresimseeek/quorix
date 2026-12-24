@@ -2547,12 +2547,17 @@ fn inject_top_hits_index_in_object(
                 for hit in hits {
                     if let serde_json::Value::Object(hit_obj) = hit {
                         // A nested document has no sequence number of its own.
-                        if hit_obj.contains_key("_nested") {
+                        let nested = hit_obj.contains_key("_nested");
+                        if nested {
                             hit_obj.remove("_seq_no");
                             hit_obj.remove("_primary_term");
                         }
                         if none {
-                            hit_obj.remove("_id");
+                            // A nested hit keeps the id of its root document.
+                            if !nested {
+                                hit_obj.remove("_id");
+                                hit_obj.remove("_routing");
+                            }
                             hit_obj.remove("_source");
                         }
                         hit_obj
@@ -2650,22 +2655,33 @@ fn visit_top_hits(
     }
 }
 
-/// Names one hit: its document id, and for a nested hit its `_nested` place after a zero byte.
-pub(crate) fn top_hit_key(hit: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
-    let id = hit.get("_id")?.as_str()?;
-    Some(match hit.get("_nested") {
-        Some(nested) => format!("{id}\0{nested}"),
-        None => id.to_owned(),
+/// Names one hit: its index, its document id and, for a nested hit, its `_nested` place.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TopHitKey {
+    /// Index of the document; empty when the hit does not name one.
+    pub index: String,
+    /// `_id` of the document, or of the root of a nested document.
+    pub id: String,
+    /// `_nested` of a nested hit, as JSON text.
+    pub nested: Option<String>,
+}
+
+pub(crate) fn top_hit_key(hit: &serde_json::Map<String, serde_json::Value>) -> Option<TopHitKey> {
+    let text = |name: &str| hit.get(name).and_then(serde_json::Value::as_str);
+    Some(TopHitKey {
+        index: text("_index").unwrap_or_default().to_owned(),
+        id: text("_id")?.to_owned(),
+        nested: hit.get("_nested").map(ToString::to_string),
     })
 }
 
-/// Hit data the search layer computed for one `top_hits` aggregation, by [`top_hit_key`].
+/// Hit data the search layer computed for one `top_hits` aggregation, by [`TopHitKey`].
 pub type TopHitsExtras =
-    std::collections::HashMap<String, serde_json::Map<String, serde_json::Value>>;
+    std::collections::HashMap<TopHitKey, serde_json::Map<String, serde_json::Value>>;
 
 /// Looks up the extras of the hits of one `top_hits` aggregation.
 pub type TopHitsResolver<'a> =
-    dyn FnMut(&str, &TopHitsSpec, &[String]) -> QuorixResult<TopHitsExtras> + 'a;
+    dyn FnMut(&str, &TopHitsSpec, &[TopHitKey]) -> QuorixResult<TopHitsExtras> + 'a;
 
 /// Adds what only the search layer can compute (highlights, explanations, script fields,
 /// formatted fields, versions) to the hits of every `top_hits` aggregation. `resolve` gets the
@@ -2688,7 +2704,7 @@ pub fn enrich_top_hits_in_aggregations(
     let serde_json::Value::Object(obj) = &mut value else {
         return Ok(json.to_owned());
     };
-    let mut wanted: std::collections::BTreeMap<String, (TopHitsSpec, Vec<String>)> =
+    let mut wanted: std::collections::BTreeMap<String, (TopHitsSpec, Vec<TopHitKey>)> =
         std::collections::BTreeMap::new();
     visit_top_hits(obj, tree, "", &mut |path, spec, agg| {
         if !inner_hits && !spec.needs_search_layer() {
@@ -2715,8 +2731,8 @@ pub fn enrich_top_hits_in_aggregations(
     }
     let mut extras: std::collections::BTreeMap<String, TopHitsExtras> =
         std::collections::BTreeMap::new();
-    for (path, (spec, ids)) in &wanted {
-        extras.insert(path.clone(), resolve(path, spec, ids)?);
+    for (path, (spec, keys)) in &wanted {
+        extras.insert(path.clone(), resolve(path, spec, keys)?);
     }
     visit_top_hits(obj, tree, "", &mut |path, spec, agg| {
         let Some(found) = extras.get(path) else {

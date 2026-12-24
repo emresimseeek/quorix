@@ -22,6 +22,9 @@ use crate::ast::{
 };
 use crate::traits::{AggContext, AggMemoryTracker};
 
+/// Hidden keyword column that holds the routing a document was written with.
+pub const ROUTING_COLUMN: &str = "_quorix_routing";
+
 /// Comparable sort key extracted from a document's Doc Values or metadata.
 #[derive(Debug, Clone)]
 enum SortKey {
@@ -511,6 +514,8 @@ pub struct TopHitsCollector {
     reserved_bytes: u64,
     /// Path of the nested documents the hits are, when the aggregation sits below `nested`.
     nested_path: Option<String>,
+    /// Index of every scanned segment, by segment position.
+    index_names: BTreeMap<usize, String>,
 }
 
 /// Whether the hits of a `top_hits` are ordered by their score alone, which is also the meaning
@@ -555,6 +560,7 @@ impl TopHitsCollector {
             heap: BinaryHeap::with_capacity(cap.min(1024)),
             reserved_bytes: base_reserve,
             nested_path: None,
+            index_names: BTreeMap::new(),
         })
     }
 
@@ -573,6 +579,9 @@ impl TopHitsCollector {
     {
         if self.nested_path.is_none() {
             self.nested_path = ctx.nested_path().map(str::to_owned);
+        }
+        if let Some(name) = ctx.index_name(ctx.owner(seg_idx)) {
+            self.index_names.insert(seg_idx, name.to_owned());
         }
         let live = segment.effective_live_docs(sec);
         let max_doc = live.max_doc();
@@ -696,6 +705,13 @@ impl TopHitsCollector {
         (totals, self.spec, winners)
     }
 
+    fn origin(&self) -> HitOrigin {
+        HitOrigin {
+            nested_path: self.nested_path.clone(),
+            index_names: self.index_names.clone(),
+        }
+    }
+
     /// Finalizes `top_hits` synchronously, fetching `_source` **only** for winning `from..from+size`
     /// hits by polling the ready `BoxFuture` returned by `SegmentReader::fetch_stored_sources`
     /// with [`Waker::noop`].
@@ -704,7 +720,7 @@ impl TopHitsCollector {
         segments: &[Arc<dyn SegmentReader>],
         sec: &SecurityContext,
     ) -> QuorixResult<TopHitsResult> {
-        let nested_path = self.nested_path.clone();
+        let origin = self.origin();
         let (totals, spec, winners) = self.select_winners();
         let fetched_sources =
             if matches!(spec.source, TopHitsSourceSpec::None) || winners.is_empty() {
@@ -719,7 +735,7 @@ impl TopHitsCollector {
             fetched_sources,
             segments,
             sec,
-            nested_path.as_deref(),
+            &origin,
         )
     }
 
@@ -730,7 +746,7 @@ impl TopHitsCollector {
         segments: &[Arc<dyn SegmentReader>],
         sec: &SecurityContext,
     ) -> QuorixResult<TopHitsResult> {
-        let nested_path = self.nested_path.clone();
+        let origin = self.origin();
         let (totals, spec, winners) = self.select_winners();
         let fetched_sources =
             if matches!(spec.source, TopHitsSourceSpec::None) || winners.is_empty() {
@@ -745,7 +761,7 @@ impl TopHitsCollector {
             fetched_sources,
             segments,
             sec,
-            nested_path.as_deref(),
+            &origin,
         )
     }
 }
@@ -847,6 +863,12 @@ async fn fetch_winning_sources_async(
     Ok(out)
 }
 
+/// Where the documents of a `top_hits` come from.
+struct HitOrigin {
+    nested_path: Option<String>,
+    index_names: BTreeMap<usize, String>,
+}
+
 /// Number and best score of all documents a `top_hits` has seen.
 #[derive(Clone, Copy)]
 struct HitTotals {
@@ -854,7 +876,6 @@ struct HitTotals {
     max_score: f32,
 }
 
-/// `_id` of the root document of a nested document and its `_nested` place in it.
 /// The score of `doc`; a nested child takes the score of its root document.
 fn scored_doc(
     ctx: &AggContext<'_>,
@@ -874,6 +895,7 @@ fn scored_doc(
     ctx.score(seg_idx, target)
 }
 
+/// `_id` of the root document of a nested document and its `_nested` place in it.
 fn nested_identity(
     segment: &dyn SegmentReader,
     doc: u32,
@@ -908,7 +930,7 @@ fn build_top_hits_result(
     fetched_sources: Vec<Option<Vec<u8>>>,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
-    nested_path: Option<&str>,
+    origin: &HitOrigin,
 ) -> QuorixResult<TopHitsResult> {
     let ranked_by_score = ranks_by_score(&spec.sort);
     let show_scores = ranked_by_score || spec.track_scores;
@@ -917,10 +939,18 @@ fn build_top_hits_result(
 
     for (cand, raw_src) in winners.into_iter().zip(fetched_sources) {
         let segment = &segments[cand.seg_idx];
-        let (id, nested) = match nested_path {
+        let (id, nested) = match origin.nested_path.as_deref() {
             Some(path) => nested_identity(segment.as_ref(), cand.doc_id, path, sec),
             None => (resolve_doc_id(segment.as_ref(), cand.doc_id, sec), None),
         };
+        // Only the hit of a whole document names its routing.
+        let routing = segment
+            .field_id_by_name(ROUTING_COLUMN, sec)
+            .filter(|_| nested.is_none())
+            .and_then(|fid| segment.doc_values(fid, sec))
+            .and_then(|dv| dv.doc_terms(cand.doc_id).ok())
+            .and_then(|terms| terms.into_iter().next())
+            .and_then(|term| String::from_utf8(term).ok());
         let source = raw_src.and_then(|bytes| project_source_bytes(&bytes, &spec.source));
 
         let mut fields = BTreeMap::new();
@@ -959,11 +989,13 @@ fn build_top_hits_result(
         };
 
         hits.push(TopHitEntry {
+            index: origin.index_names.get(&cand.seg_idx).cloned(),
             id,
             score: show_scores.then(|| shortest_f64(cand.score)),
             version: spec.version.then_some(1),
             seq_no: spec.seq_no_primary_term.then_some(u64::from(cand.doc_id)),
             primary_term: spec.seq_no_primary_term.then_some(1),
+            routing,
             source,
             fields,
             sort,

@@ -354,11 +354,13 @@ where
     )
 }
 
-/// Whether some aggregation of `tree` needs the names of the indices (`terms` on `_index`).
+/// Whether some aggregation of `tree` needs the names of the indices: `terms` on `_index`, and
+/// `top_hits`, whose hits name their index.
 #[must_use]
 pub fn needs_index_names(tree: &AggTree) -> bool {
     tree.iter().any(|(_, spec)| {
         matches!(&spec.kind, AggKind::Terms(terms) if terms.field == "_index")
+            || matches!(&spec.kind, AggKind::Metric(MetricAggSpec::TopHits(_)))
             || needs_index_names(&spec.sub_aggs)
     })
 }
