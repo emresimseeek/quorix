@@ -1441,18 +1441,31 @@ impl<'a> AggParser<'a> {
                 "buckets" => {
                     let b = self.read_u64_value("buckets")?;
                     if b == 0 {
-                        return Err(self.error_at_prev(
-                            "[variable_width_histogram] [buckets] must be positive",
-                        ));
+                        return Err(self.error_at_prev(format!(
+                            "buckets must be greater than [0] for [{}]",
+                            self.agg_name
+                        )));
                     }
                     buckets = usize::try_from(b).unwrap_or(usize::MAX);
                 }
                 "initial_buffer" => {
                     let v = self.read_u64_value("initial_buffer")?;
+                    if v == 0 {
+                        return Err(self.error_at_prev(format!(
+                            "initial_buffer must be greater than [0] for [{}]",
+                            self.agg_name
+                        )));
+                    }
                     initial_buffer = Some(usize::try_from(v).unwrap_or(usize::MAX));
                 }
                 "shard_size" => {
                     let v = self.read_u64_value("shard_size")?;
+                    if v <= 1 {
+                        return Err(self.error_at_prev(format!(
+                            "shard_size must be greater than [1] for [{}]",
+                            self.agg_name
+                        )));
+                    }
                     shard_size = Some(usize::try_from(v).unwrap_or(usize::MAX));
                 }
                 "missing" => missing = self.read_missing_number()?,

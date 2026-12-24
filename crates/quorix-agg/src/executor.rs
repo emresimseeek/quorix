@@ -25,7 +25,7 @@ use crate::advanced_buckets::{
 };
 use crate::ast::{
     AggKind, AggResult, AggTree, MedianAbsoluteDeviationSpec, MetricAggSpec, MetricResult,
-    VariableWidthHistogramBucket, VariableWidthHistogramResult, VariableWidthHistogramSpec,
+    
     format_optional_value,
 };
 use crate::cardinality::CardinalityAccumulator;
@@ -423,6 +423,7 @@ fn execute_aggs_inner<F>(
 where
     F: FnMut(usize, u32, &mut SelectionMask),
 {
+    crate::vwh::check_nesting(tree)?;
     let _load_scope = crate::parallel::LoadScope::enter();
     let mut tracker = AggMemoryTracker::new(ctx.breaker());
     let prepared = crate::value_source::prepare(tree, segments, sec, &mut tracker, &mut fill_mask)?;
@@ -1148,7 +1149,7 @@ where
                 out.insert(name.clone(), AggResult::Metric(res));
             }
             MetricAggSpec::VariableWidthHistogram(spec) => {
-                let res = execute_variable_width_histogram(
+                let res = crate::vwh::execute_variable_width_histogram(
                     name,
                     spec,
                     own_sub_aggs,
@@ -1950,151 +1951,4 @@ fn execute_median_absolute_deviation(
         value: mad,
         value_as_string,
     })
-}
-
-#[derive(Debug, Clone, Copy)]
-struct HistogramCluster {
-    sum: f64,
-    count: u64,
-    min: f64,
-    max: f64,
-}
-
-impl HistogramCluster {
-    #[inline]
-    fn key(self) -> f64 {
-        self.sum / self.count as f64
-    }
-}
-
-fn execute_variable_width_histogram(
-    name: &str,
-    spec: &VariableWidthHistogramSpec,
-    sub_aggs: &AggTree,
-    segments: &[Arc<dyn SegmentReader>],
-    sec: &SecurityContext,
-    ctx: AggContext<'_>,
-    fill_mask: &mut dyn FnMut(usize, u32, &mut SelectionMask),
-) -> QuorixResult<MetricResult> {
-    let max_buckets = ctx.max_buckets();
-    if spec.buckets as u64 > max_buckets {
-        return Err(QuorixError::IllegalArgument {
-            reason: format!("buckets must be less than {max_buckets}"),
-        });
-    }
-    let shard_size = spec
-        .shard_size
-        .unwrap_or_else(|| spec.buckets.saturating_mul(50));
-    let initial_buffer = spec
-        .initial_buffer
-        .unwrap_or_else(|| shard_size.saturating_mul(10).min(50_000));
-    if initial_buffer < spec.buckets {
-        return Err(QuorixError::IllegalArgument {
-            reason: format!(
-                "initial_buffer must be at least buckets but was [{initial_buffer}<{}] for [{name}]",
-                spec.buckets
-            ),
-        });
-    }
-    let merge_init = (shard_size as u128 * 3 / 4) as usize;
-    if merge_init < spec.buckets {
-        return Err(QuorixError::IllegalArgument {
-            reason: format!(
-                "3/4 of shard_size must be at least buckets but was [{merge_init}<{}] for [{name}]",
-                spec.buckets
-            ),
-        });
-    }
-    let mut values = collect_numeric_values(&spec.field, spec.missing, segments, sec, fill_mask)?;
-    if values.is_empty() {
-        return Ok(MetricResult::VariableWidthHistogram(
-            VariableWidthHistogramResult {
-                buckets: Vec::new(),
-            },
-        ));
-    }
-    values.sort_unstable_by(f64::total_cmp);
-
-    let mut clusters: Vec<HistogramCluster> = Vec::new();
-    for v in values {
-        if let Some(last) = clusters.last_mut()
-            && last.min == v
-            && last.max == v
-        {
-            last.sum += v;
-            last.count += 1;
-        } else {
-            clusters.push(HistogramCluster {
-                sum: v,
-                count: 1,
-                min: v,
-                max: v,
-            });
-        }
-    }
-
-    let target = spec.buckets.max(1);
-    while clusters.len() > target {
-        let mut best_idx = 0usize;
-        let mut best_gap = f64::INFINITY;
-        for i in 0..clusters.len() - 1 {
-            let gap = clusters[i + 1].key() - clusters[i].key();
-            if gap < best_gap {
-                best_gap = gap;
-                best_idx = i;
-            }
-        }
-        let right = clusters.remove(best_idx + 1);
-        let left = &mut clusters[best_idx];
-        left.sum += right.sum;
-        left.count += right.count;
-        left.min = left.min.min(right.min);
-        left.max = left.max.max(right.max);
-    }
-
-    // Clusters do not overlap, so the documents of a bucket are those with a value in its range.
-    let mut bucket_docs: Vec<Vec<Vec<u32>>> = Vec::new();
-    if !sub_aggs.is_empty() {
-        bucket_docs = vec![vec![Vec::new(); segments.len()]; clusters.len()];
-        let mut dedup = crate::histogram::DocBucketDedup::default();
-        for (seg_idx, segment) in segments.iter().enumerate() {
-            dedup.start_segment(segment.as_ref(), &spec.field, sec);
-            crate::histogram::for_each_segment_f64(
-                seg_idx,
-                segment.as_ref(),
-                &spec.field,
-                sec,
-                spec.missing,
-                fill_mask,
-                |doc, v| {
-                    let i = clusters.partition_point(|c| c.max < v);
-                    if i < clusters.len()
-                        && clusters[i].min <= v
-                        && dedup.first_time(doc, i as i64)
-                    {
-                        bucket_docs[i][seg_idx].push(doc);
-                    }
-                },
-            )?;
-        }
-    }
-    let mut buckets = Vec::with_capacity(clusters.len());
-    for (i, c) in clusters.into_iter().enumerate() {
-        let sub = if sub_aggs.is_empty() {
-            BTreeMap::new()
-        } else {
-            crate::histogram::run_sub_aggs_for_bucket(sub_aggs, segments, &bucket_docs[i], sec, ctx)?
-        };
-        buckets.push(VariableWidthHistogramBucket {
-            key: c.key(),
-            min: c.min,
-            max: c.max,
-            doc_count: c.count,
-            sub_aggs: sub,
-        });
-    }
-
-    Ok(MetricResult::VariableWidthHistogram(
-        VariableWidthHistogramResult { buckets },
-    ))
 }

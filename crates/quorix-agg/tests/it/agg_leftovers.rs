@@ -89,3 +89,41 @@ fn several_values_of_one_document_count_it_once_in_a_bucket() {
     assert_eq!(counts("calendar"), [2]);
     assert_eq!(counts("local"), [2, 1]);
 }
+
+#[test]
+fn variable_width_histogram_runs_sub_aggregations_on_the_documents_of_a_bucket() {
+    let seg = multi_segment(&[&[1.0], &[100.0], &[2.0]], &[&[0], &[1], &[2]]);
+    let out = run(
+        std::slice::from_ref(&seg),
+        r#"{"v": {"variable_width_histogram": {"field": "n", "buckets": 2},
+                  "aggs": {"s": {"sum": {"field": "n"}}}}}"#,
+    );
+    let out: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+    assert_eq!(out["v"]["buckets"][0]["s"]["value"], 3.0);
+    assert_eq!(out["v"]["buckets"][1]["s"]["value"], 100.0);
+}
+
+#[test]
+fn variable_width_histogram_is_refused_below_several_buckets() {
+    let seg = multi_segment(&[&[1.0]], &[&[0]]);
+    let vwh = r#"{"v": {"variable_width_histogram": {"field": "n"}}}"#;
+    let below = |parent: &str| {
+        let tree = parse_aggs(&format!(r#"{{"p": {{{parent}, "aggs": {vwh}}}}}"#)).expect("parse");
+        execute_aggs(
+            &tree,
+            std::slice::from_ref(&seg),
+            &SecurityContext::unrestricted(),
+            None,
+        )
+        .map(drop)
+    };
+    assert!(below(r#""filter": {"match_all": {}}"#).is_ok());
+    assert!(below(r#""range": {"field": "n", "ranges": [{"to": 5}]}"#).is_ok());
+    let refused = below(r#""histogram": {"field": "n", "interval": 1}"#)
+        .expect_err("refused")
+        .to_string();
+    assert!(
+        refused.contains("collects more than a single bucket"),
+        "{refused}"
+    );
+}

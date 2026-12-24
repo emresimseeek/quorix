@@ -1024,6 +1024,17 @@ fn visit_dv_f64(
                             }
                         })?;
                     }
+                    ColumnKind::Boolean => {
+                        dv.for_each_batch_1024_bool(base_doc, &eff_mask, |doc_id, vals| {
+                            if missing.is_some() {
+                                let rel = (doc_id - base_doc) as usize;
+                                present_mask[rel >> 6] |= 1_u64 << (rel & 63);
+                            }
+                            for &v in vals {
+                                on_value(doc_id, f64::from(u8::from(v)));
+                            }
+                        })?;
+                    }
                     _ => {
                         return Err(parse_err(format!(
                             "field column kind {kind:?} is not numeric"
