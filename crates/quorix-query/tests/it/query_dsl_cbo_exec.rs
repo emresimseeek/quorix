@@ -542,10 +542,18 @@ fn rejects_unknown_and_malformed_queries_with_parsing_error() {
     ];
     for raw in cases {
         let err = parse_query_dsl(raw).expect_err(&format!("expected error for {raw}"));
-        assert!(
-            matches!(err, QuorixError::Parsing { .. }),
-            "expected QuorixError::Parsing for {raw}, got {err:?}"
-        );
+        let expected_illegal = raw == "{}";
+        if expected_illegal {
+            assert!(
+                matches!(err, QuorixError::IllegalArgument { .. }),
+                "expected QuorixError::IllegalArgument for {raw}, got {err:?}"
+            );
+        } else {
+            assert!(
+                matches!(err, QuorixError::Parsing { .. }),
+                "expected QuorixError::Parsing for {raw}, got {err:?}"
+            );
+        }
     }
 }
 

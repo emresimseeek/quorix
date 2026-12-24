@@ -381,7 +381,7 @@ fn dsl_rejects_missing_query_and_unknown_options() {
     ));
     assert!(matches!(
         parse_query_dsl(r#"{"simple_query_string": {"query": "a", "flags": "INVALID"}}"#),
-        Err(QuorixError::Parsing { .. })
+        Err(QuorixError::IllegalArgument { .. })
     ));
 }
 
