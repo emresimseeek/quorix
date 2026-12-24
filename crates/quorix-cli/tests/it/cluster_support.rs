@@ -245,6 +245,8 @@ pub enum Kind {
     Cut,
     /// The receiver keeps the call until the rule is lifted or the caller's deadline ends it.
     Hold,
+    /// The next call fails as if the connection broke in the middle; then the rule is gone.
+    BreakOnce,
 }
 
 struct Rule {
@@ -329,6 +331,18 @@ impl Net {
             .map(|r| r.kind)
     }
 
+    /// Takes away a [`Kind::BreakOnce`] rule; `false` when another call was faster.
+    fn take_break(&self, from: &NodeId, to: &NodeId, method: &str) -> bool {
+        let mut state = self.lock();
+        let at = state.rules.iter().position(|r| {
+            matches!(r.kind, Kind::BreakOnce)
+                && r.from == *from
+                && r.to == *to
+                && method.starts_with(&r.prefix)
+        });
+        at.map(|at| state.rules.remove(at)).is_some()
+    }
+
     fn enter_hold(self: &Arc<Self>, from: &NodeId, to: &NodeId, method: &str) -> HoldGuard {
         let entry = (from.clone(), to.clone(), method.to_owned());
         self.lock().held.push(entry.clone());
@@ -401,6 +415,12 @@ impl CallGate for NodeGate {
                             "the link is cut by the test",
                             false,
                         ));
+                    }
+                    Some(Kind::BreakOnce) => {
+                        if self.net.take_break(from, &self.me, method) {
+                            return Err(NodeCallError::cut("the test broke the connection"));
+                        }
+                        continue;
                     }
                     Some(Kind::Hold) => {
                         if hold.is_none() {

@@ -5,6 +5,7 @@ mod cluster_jobs;
 mod cluster_jobs_secure;
 mod cluster_nodes;
 mod cluster_replication;
+mod cluster_retry;
 mod cluster_safety;
 mod cluster_snapshot;
 mod cluster_support;

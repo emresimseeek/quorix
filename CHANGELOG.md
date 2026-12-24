@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `path.repo` allows every directory of a list, not only the first
   ([#67](https://github.com/emresimseeek/quorix/issues/67)).
+- A write is repeated when the connection to the primary breaks before the answer, for example because its node was killed.
+  A document without an id is still stored only once. Updates with a script are not repeated. When no primary is found in
+  time, the answer is `503` with `unavailable_shards_exception`
+  ([#50](https://github.com/emresimseeek/quorix/issues/50)).
 
 ## [1.0.2] - 2026-12-24
 
