@@ -2,17 +2,23 @@
 //! rules of the `geo_shape` and `xy_shape` mappers, quantized triangles with edge flags, and the
 //! relations of `Component2D` evaluated on the decoded triangles of a document.
 
+mod codec;
 mod component;
 mod parse;
 mod quant;
 mod tess;
 
+pub use codec::{
+    TRI_BYTES, TRI_PAYLOAD_PREFIX, decode_triangle, decode_tris_payload, encode_triangle,
+    encode_tris_payload,
+};
 pub use component::{QueryShape, Relation};
 pub use parse::{
-    ShapeOptions, canonical_text, parse_for_index, parse_lookup, parse_query_shape, parse_shape, parts_of_stored,
+    ShapeOptions, canonical_text, parse_for_index, parse_lookup, parse_query_shape, parse_shape,
+    parts_of_stored,
 };
 pub use quant::Coder;
-pub use tess::{Tri, TriKind, triangles_of};
+pub use tess::{Tri, TriKind, tessellate_polygon, triangles_of};
 
 /// One coordinate pair: `(x, y)`, longitude and latitude for geographic shapes.
 pub type P = (f64, f64);
@@ -128,6 +134,8 @@ impl ShapeSpec {
     /// The query component of the parts, built on first use.
     #[must_use]
     pub fn component(&self, coder: Coder) -> &Result<QueryShape, String> {
-        self.prepared.0.get_or_init(|| QueryShape::new(&self.parts, coder))
+        self.prepared
+            .0
+            .get_or_init(|| QueryShape::new(&self.parts, coder))
     }
 }
