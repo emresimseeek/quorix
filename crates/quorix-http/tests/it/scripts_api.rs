@@ -20,7 +20,7 @@ use quorix_http::{
     FullBytesBody, HttpServerConfig, QuorixHttpServer, ServerHandle, SingleNodeEngine,
     UnifiedHttpHandler,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
 async fn read_response_bytes(body: Incoming) -> Bytes {
@@ -472,5 +472,229 @@ async fn script_cache_max_size_is_a_static_setting() {
         quorix_search::quorix_painless::DEFAULT_SCRIPT_CACHE_MAX_SIZE
     );
 
+    node.shutdown().await;
+}
+
+/// Scripts that are a plain calculation run without the interpreter. A loop around nothing in
+/// front of the same script sends it to the interpreter, and both have to answer the same.
+#[tokio::test]
+async fn plain_scripts_answer_like_the_interpreter() {
+    let node = Node::start().await;
+    let mapping = json!({
+        "settings": {"number_of_shards": 1, "number_of_replicas": 0},
+        "mappings": {"properties": {
+            "i": {"type": "integer"}, "l": {"type": "long"}, "u": {"type": "unsigned_long"},
+            "f": {"type": "float"}, "d": {"type": "double"}, "b": {"type": "boolean"},
+            "k": {"type": "keyword"}, "t": {"type": "date"}, "n": {"type": "date_nanos"},
+            "ip": {"type": "ip"}, "g": {"type": "geo_point"},
+        }}
+    });
+    let documents = [
+        json!({"i": 7, "l": 9_007_199_254_740_993_i64, "u": 18_446_744_073_709_551_615_u64, "f": 0.1,
+               "d": 2.5, "b": true, "k": "blue", "t": "2024-02-29T13:14:15.678Z",
+               "n": "2024-02-29T13:14:15.123456789Z", "ip": "10.0.0.1", "g": "41.1,29.0"}),
+        json!({"i": -3, "l": -5, "u": 3, "f": -2.75, "d": 0.0, "b": false, "k": "çğ😀",
+               "t": "1969-12-31T23:59:59.999Z", "n": "1970-01-01T00:00:00Z", "ip": "::1", "g": "0,0"}),
+        json!({"i": 0, "l": i64::MAX, "u": 0, "f": 3.0e10, "d": -1.0e300, "b": true, "k": "",
+               "t": "2000-01-01", "n": "2000-01-01", "ip": "10.0.0.2", "g": "-10,-20"}),
+    ];
+    // Every document has one value per field in `whole`; `gaps` has missing and several values.
+    for index in ["whole", "gaps"] {
+        let (status, body) = node
+            .send(Method::PUT, &format!("/{index}"), &mapping.to_string())
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for (id, document) in documents.iter().enumerate() {
+            node.send(
+                Method::PUT,
+                &format!("/{index}/_doc/{id}"),
+                &document.to_string(),
+            )
+            .await;
+        }
+    }
+    for (id, document) in [
+        json!({}),
+        json!({"i": [5, 2, 5], "l": [2, 1], "f": [1.5, 0.5], "d": [4.0, 3.0], "b": [true, false],
+               "k": ["red", "blue", "red"], "t": ["2024-01-02", "2023-01-01"]}),
+    ]
+    .iter()
+    .enumerate()
+    {
+        node.send(
+            Method::PUT,
+            &format!("/gaps/_doc/x{id}"),
+            &document.to_string(),
+        )
+        .await;
+    }
+    node.send(Method::POST, "/_refresh", "").await;
+
+    let mut sources: Vec<String> = Vec::new();
+    let numbers = [
+        "doc['i'].value",
+        "doc['l'].value",
+        "doc['f'].value",
+        "doc['d'].value",
+        "params.w",
+        "params.x",
+        "3",
+        "7L",
+        "0.1f",
+        "2.5",
+        "0",
+        "0.0",
+        "-1",
+    ];
+    for (at, left) in numbers.iter().enumerate() {
+        for (step, op) in ["+", "-", "*", "/", "%", "<", "<=", ">", ">=", "==", "!="]
+            .iter()
+            .enumerate()
+        {
+            let right = numbers[(at + step * 5 + 1) % numbers.len()];
+            sources.push(format!("{left} {op} {right}"));
+        }
+        for call in [
+            "abs", "sqrt", "log", "log10", "log1p", "exp", "floor", "ceil",
+        ] {
+            sources.push(format!("Math.{call}({left})"));
+        }
+        let right = numbers[(at + 4) % numbers.len()];
+        for call in ["max", "min", "pow"] {
+            sources.push(format!("Math.{call}({left}, {right})"));
+        }
+        sources.push(format!("-({left})"));
+        sources.push(format!("(int) ({left})"));
+        sources.push(format!("(long) ({left})"));
+        sources.push(format!("(float) ({left})"));
+        sources.push(format!("(double) ({left})"));
+        sources.push(format!("{left} > 1 ? {left} : {right}"));
+    }
+    for field in [
+        "i", "l", "u", "f", "d", "b", "k", "t", "n", "ip", "g", "none",
+    ] {
+        for tail in ["value", "size()", "empty", "isEmpty()", "length"] {
+            sources.push(format!("doc['{field}'].{tail}"));
+        }
+        sources.push(format!("doc['{field}'].size() == 0 ? 1 : 2"));
+        sources.push(format!("doc['{field}'].value == doc['{field}'].value"));
+        sources.push(format!("doc['{field}'].value == 'blue'"));
+        sources.push(format!("doc['{field}'].value > 2"));
+    }
+    for date in ["doc['t'].value", "doc['n'].value"] {
+        for tail in [
+            "getYear()",
+            "getMonthValue()",
+            "getDayOfMonth()",
+            "getDayOfYear()",
+            "getHour()",
+            "getMinute()",
+            "getSecond()",
+            "year",
+            "monthValue",
+            "dayOfMonth",
+            "hour",
+            "minute",
+            "second",
+            "dayOfYear",
+            "toInstant().toEpochMilli()",
+            "getDayOfWeek()",
+            "nano",
+        ] {
+            sources.push(format!("{date}.{tail}"));
+        }
+    }
+    sources.extend(
+        [
+            "doc['b'].value && doc['i'].value > 1",
+            "doc['b'].value || doc['i'].value > 1",
+            "!doc['b'].value",
+            "doc['b'].value == params.y",
+            "doc[params.name].value * 2",
+            "doc['k'].value.length()",
+            "doc['k'].value == params.s",
+            "doc['k'].value != 'blue'",
+            "doc['k'].value + 'x'",
+            "doc.containsKey('i')",
+            "params.missing",
+            "params.w + params.missing",
+            "doc['i'].size() == 0 || doc['d'].size() == 0 ? 0 : doc['i'].value * doc['d'].value",
+            "int a = 5; long b = a * 2; return b + doc['i'].value",
+            "int a = 2147483647; return a + 1",
+            "long a = 9223372036854775807L; return a + 1",
+            "float a = 0.1f; double b = a; return b + a",
+            "double a = doc['d'].value; if (a > 1) { return a * 2 } else { return -a }",
+            "def a = doc['i'].value; return a / 2",
+            "def a = doc['i'].value; a = a + 1; return a",
+            "if (doc['i'].value > 0) { return 1 } return 2.5",
+            "if (doc['i'].value > 0) { return 1 }",
+            "int a = 1; { int b = a + 1; a = b; } return a",
+            "1 / 0",
+            "1 % 0",
+            "1.0 / 0",
+            "5 / 2",
+            "-5 / 2",
+            "-5 % 3",
+            "5 / 2.0",
+            "1 == 1.0",
+            "0.1f == 0.1",
+            "0.1f + 0.2",
+            "true == false",
+            "'a' == 'a'",
+            "null == null",
+            "Math.max(1, 2)",
+            "Math.max(1L, 2)",
+            "Math.max(1, 2.0)",
+            "Math.max(1f, 2)",
+            "Math.min(0.0, -0.0)",
+            "Math.abs(-2147483648)",
+            "Math.abs(-1.5f)",
+            "Math.pow(2, 0.5)",
+            "Math.round(2.5)",
+            "doc['i'].values.length",
+            "doc['i'].get(0)",
+        ]
+        .map(str::to_owned),
+    );
+
+    let params = json!({"w": 3, "x": 1.5, "y": true, "s": "blue", "name": "i"});
+    let script = |source: &str| json!({"source": source, "params": params});
+    for source in &sources {
+        let slow = format!("for (int zz = 0; zz < 1; zz++) {{ }} {source}");
+        for index in ["whole", "gaps"] {
+            let mut answers = Vec::new();
+            for source in [source, &slow] {
+                let score = json!({"script_score": {"query": {"match_all": {}},
+                                   "script": script(source)}});
+                let filter = json!({"bool": {"filter": {"script": {"script": script(source)}}}});
+                let field = json!({"v": {"script": script(source)}});
+                for body in [
+                    json!({"sort": ["_doc"], "script_fields": field}),
+                    json!({"sort": ["_doc"], "track_scores": true, "query": score}),
+                    json!({"sort": ["_doc"], "query": filter}),
+                ] {
+                    let (status, body) = node
+                        .send(
+                            Method::POST,
+                            &format!("/{index}/_search"),
+                            &body.to_string(),
+                        )
+                        .await;
+                    let mut cause = &body["error"]["root_cause"][0];
+                    if cause.is_null() {
+                        cause = &body["error"];
+                    }
+                    answers.push((
+                        status,
+                        body["hits"]["hits"].clone(),
+                        body["_shards"]["failures"][0]["reason"]["caused_by"]["reason"].clone(),
+                        cause["type"].clone(),
+                    ));
+                }
+            }
+            let (plain, looped) = answers.split_at(3);
+            assert_eq!(plain, looped, "{source} on {index}");
+        }
+    }
     node.shutdown().await;
 }

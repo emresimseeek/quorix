@@ -35,6 +35,7 @@ pub mod request_script;
 pub mod scaled;
 mod score_fold;
 pub mod scorer;
+mod script_direct;
 pub mod script_exec;
 mod slice;
 pub mod source_hydrate;

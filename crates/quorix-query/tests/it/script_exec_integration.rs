@@ -310,7 +310,10 @@ fn tier1_cranelift_auto_promotion_over_1000_docs_matches_tier0() {
         .collect();
     let seg = build_segment(&rows);
     let sec = SecurityContext::unrestricted();
-    let spec = ScriptSpec::painless("_score * doc['weight'].value + params.offset")
+    let spec = ScriptSpec::painless(
+        // A plain calculation needs no compilation; the loop does.
+        "double sum = params.offset; for (int i = 0; i < 2; i++) { sum += _score * doc['weight'].value } return sum",
+    )
         .with_param("offset", ScriptParam::Float(2.5));
 
     let mut tier0 = CompiledSearchScript::compile(&spec, ScriptContext::Score).expect("t0");
