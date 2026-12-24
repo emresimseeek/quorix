@@ -18,6 +18,7 @@ pub mod geo;
 pub mod graph_match;
 pub mod highlight;
 pub mod hybrid;
+mod interval_source;
 pub mod intervals;
 pub mod join_scope;
 pub mod joining;
@@ -143,12 +144,7 @@ pub use hybrid::{
     HybridFusionConfig, NormalizationTechnique, RrfParams, combine_scores, fuse_subquery_hits,
     normalize_scores,
 };
-pub use intervals::{
-    DEFAULT_INTERVAL_K1, DisjunctionIntervalIterator, EmptyIntervalIterator, FilterRelation,
-    FilteringIntervalIterator, Interval, IntervalIterator, MaxGapsIntervalIterator,
-    OrderedIntervalIterator, TermIntervalIterator, UnorderedIntervalIterator,
-    accumulate_interval_freq, score_interval_freq,
-};
+pub use intervals::{DEFAULT_INTERVAL_K1, score_interval_freq};
 pub use joining::{
     InnerHitDef, InnerHitKind, JOIN_RELATION_SEPARATOR, JoinFieldValue, JoinInnerHits,
     JoinRelationMap, NESTED_PATH_FIELD, PreparedInnerHit, extract_inner_hit_defs, nested_offsets,

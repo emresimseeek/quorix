@@ -36,6 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([#38](https://github.com/emresimseeek/quorix/issues/38)).
 - Aggregations refuse a field type they cannot read with `400`, also on an index without documents, and statistics of a
   boolean field show their values as booleans ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- Nested `bool` queries add their scores in the order of Lucene, which changed the last digit of some scores, and a score
+  halfway between two decimals is printed with the even digit ([#38](https://github.com/emresimseeek/quorix/issues/38)).
 - The `fvh` highlighter marks phrases as one, cuts its fragments like OpenSearch does, and follows `boundary_chars`,
   `boundary_max_scan`, `fragment_offset`, `phrase_limit` and `matched_fields`. `encoder: html` escapes the text of all
   highlighters ([#38](https://github.com/emresimseeek/quorix/issues/38)).
@@ -49,6 +51,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([#38](https://github.com/emresimseeek/quorix/issues/38)).
 - The scores of `span_near`, `span_or`, `span_containing` and `span_within` count overlapping and repeated matches like
   OpenSearch does ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- `intervals` queries with nested rules, `max_gaps` or filters score like OpenSearch, a hole of a removed word counts as a
+  gap, and a synonym of several words is matched as a phrase ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- `quote_field_suffix` is ignored for a field that has no such sub-field
+  ([#38](https://github.com/emresimseeek/quorix/issues/38)).
 - The score of `span_not` no longer counts the words of `exclude`, and `_explain` shows the score of span and `intervals`
   queries instead of 0 ([#38](https://github.com/emresimseeek/quorix/issues/38)).
 - `percentiles` lists its values from the lowest to the highest percent, `geotile_grid` orders cells with equal counts
@@ -78,6 +84,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Deleting a document that does not exist now counts as an operation with its own `_seq_no` and incrementing `_version`
   while its tombstone is kept, matching OpenSearch
   ([#69](https://github.com/emresimseeek/quorix/issues/69)).
+- With `search_type=dfs_query_then_fetch` an index that maps a field as `keyword` no longer changes the scores of the
+  indices that map it as `text`.
 
 ## [1.0.2] - 2026-12-24
 

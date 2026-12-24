@@ -521,6 +521,22 @@ fn query_string_ranges_and_comparisons() {
 }
 
 #[test]
+fn quoted_phrases_search_the_suffixed_field_when_it_exists() {
+    let mut opts = default_qs_opts();
+    opts.quote_field_suffix = Some(".exact".to_owned());
+    opts.visible_fields.push("title.exact".to_owned());
+    for (text, field) in [
+        ("title:\"quick brown\"", "title.exact"),
+        ("status:\"quick brown\"", "status"),
+    ] {
+        match parse_query_string_expr(text, &opts).expect(text) {
+            Query::MatchPhrase(phrase) => assert_eq!(phrase.field, field, "{text}"),
+            other => panic!("expected MatchPhrase for {text}, got {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn query_string_phrase_regex_wildcard_fuzzy_exists_escapes() {
     let mut opts = default_qs_opts();
     opts.quote_field_suffix = Some(".exact".to_owned());
@@ -528,7 +544,7 @@ fn query_string_phrase_regex_wildcard_fuzzy_exists_escapes() {
     let phrase = parse_query_string_expr(r#"title:"quick brown"~2^1.5"#, &opts).expect("phrase");
     match phrase {
         Query::MatchPhrase(p) => {
-            assert_eq!(p.field, "title.exact");
+            assert_eq!(p.field, "title");
             assert_eq!(p.query, "quick brown");
             assert_eq!(p.slop, 2);
             assert!((p.boost - 1.5).abs() < 1e-6);
