@@ -456,8 +456,8 @@ pub struct NodeConfig {
     pub path_data: Vec<PathBuf>,
     /// Optional logs directory (`path.logs`).
     pub path_logs: Option<PathBuf>,
-    /// Optional snapshot repository directory (`path.repo`).
-    pub path_repo: Option<PathBuf>,
+    /// Directories below which snapshot repositories of type `fs` may lie (`path.repo`).
+    pub path_repo: Vec<PathBuf>,
     /// Patterns of `repositories.url.allowed_urls`.
     pub repo_allowed_urls: Vec<String>,
     /// Patterns of `reindex.remote.allowlist` (`host:port`, `*` matches any run of characters).
@@ -538,7 +538,7 @@ impl Default for NodeConfig {
             transport_control_port: DEFAULT_TRANSPORT_CONTROL_PORT,
             path_data: vec![PathBuf::from("./data")],
             path_logs: None,
-            path_repo: None,
+            path_repo: Vec::new(),
             repo_allowed_urls: Vec::new(),
             reindex_remote_allowlist: Vec::new(),
             outbound: OutboundSettings::default(),
@@ -1484,7 +1484,12 @@ fn apply_setting(cfg: &mut NodeConfig, key: &str, value: YamlValue) -> QuorixRes
             cfg.path_logs = value.as_str().filter(|s| !s.is_empty()).map(PathBuf::from);
         }
         "path.repo" => {
-            cfg.path_repo = value.as_str().filter(|s| !s.is_empty()).map(PathBuf::from);
+            cfg.path_repo = value
+                .into_list()
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .collect();
         }
         "quorix.outbound.ssl.certificate_authorities" => {
             cfg.outbound.tls.certificate_authorities =
@@ -1956,6 +1961,21 @@ logger.level: INFO
         assert_eq!(cfg.warnings.len(), 3);
         assert_eq!(cfg.discovery_type.as_deref(), Some("single-node"));
         assert!(!cfg.is_clustered());
+    }
+
+    #[test]
+    fn path_repo_takes_every_directory_of_a_list() {
+        let both = [PathBuf::from("/mnt/a"), PathBuf::from("/mnt/b")];
+        for yaml in [
+            "path.repo: [\"/mnt/a\", \"/mnt/b\"]",
+            "path.repo:\n  - /mnt/a\n  - /mnt/b",
+            "path.repo: /mnt/a, /mnt/b",
+        ] {
+            let cfg = NodeConfig::from_yaml_str(yaml, &[]).expect("parse");
+            assert_eq!(cfg.path_repo, both, "{yaml}");
+        }
+        let cfg = NodeConfig::from_yaml_str("path.repo: \"\"", &[]).expect("parse");
+        assert!(cfg.path_repo.is_empty());
     }
 
     #[test]

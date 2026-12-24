@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `path.repo` allows every directory of a list, not only the first
+  ([#67](https://github.com/emresimseeek/quorix/issues/67)).
+
 ## [1.0.2] - 2026-12-24
 
 Shapes, phrases and snapshot repositories answer like OpenSearch, and a cluster takes writes without errors while its nodes

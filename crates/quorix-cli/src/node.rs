@@ -227,11 +227,9 @@ impl QuorixNode {
         if let Some(core) = &cluster_core {
             crate::cluster::service::register_repo_verify(core, Arc::clone(&engine));
         }
-        if let Some(ref repo_path) = config.path_repo {
-            engine
-                .snapshot_engine()
-                .set_allowed_repo_paths([repo_path.clone()]);
-        }
+        engine
+            .snapshot_engine()
+            .set_allowed_repo_paths(config.path_repo.clone());
         engine
             .snapshot_engine()
             .set_allowed_urls(config.repo_allowed_urls.clone());
@@ -896,7 +894,7 @@ mod tests {
             transport_port: 0,
             transport_control_port: 0,
             path_data: vec![data_dir],
-            path_repo: Some(allowed.clone()),
+            path_repo: vec![base.join("unused"), allowed.clone()],
             ..NodeConfig::default()
         };
         let node = QuorixNode::start(config)
