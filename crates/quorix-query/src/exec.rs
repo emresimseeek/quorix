@@ -6812,6 +6812,9 @@ fn eval_exists_window(
     out_scores: &mut ScoreBuffer,
     ctx: &mut ExecCtx<'_, '_>,
 ) -> QuorixResult<()> {
+    if quorix_index::is_hidden_text_subfield(&q.field) {
+        return Ok(());
+    }
     if matches!(q.field.as_str(), "_id" | "_index" | "_version") {
         // Every document has these metadata fields.
         *out_mask = *active_mask;

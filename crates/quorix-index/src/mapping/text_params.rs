@@ -910,6 +910,18 @@ pub(super) fn merge_params(
     Ok(incoming)
 }
 
+/// Suffix of the hidden shingle field created for `index_phrases: true`.
+pub const FAST_PHRASE_SUFFIX: &str = "._index_phrase";
+
+/// Suffix of the hidden edge n-gram field created for `index_prefixes`.
+pub const INDEX_PREFIX_SUFFIX: &str = "._index_prefix";
+
+/// Whether `name` is an internal hidden text subfield (`._index_phrase` or `._index_prefix`).
+#[must_use]
+pub fn is_hidden_text_subfield(name: &str) -> bool {
+    name.ends_with(FAST_PHRASE_SUFFIX) || name.ends_with(INDEX_PREFIX_SUFFIX)
+}
+
 /// Indexing options of `field` for the DWPT; the default when nothing differs from OpenSearch's
 /// defaults.
 #[must_use]
@@ -949,6 +961,8 @@ pub fn text_field_options(field: &FieldMapping) -> TextFieldOptions {
                 min_segment_size: f.min_segment_size,
             }
         }),
+        phrase_field: None,
+        prefix_field: None,
     }
 }
 

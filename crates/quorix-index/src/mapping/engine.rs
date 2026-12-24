@@ -255,6 +255,21 @@ impl FieldIdRegistry {
         while let Some((path, field)) = stack.pop() {
             if field.field_type != FieldType::Object {
                 let _ = self.get_or_assign(&path);
+                if field.field_type == FieldType::Text && field.indexed {
+                    let params = crate::mapping::field_params(field);
+                    if params.index_phrases {
+                        let _ = self.get_or_assign(&format!(
+                            "{path}{}",
+                            crate::mapping::FAST_PHRASE_SUFFIX
+                        ));
+                    }
+                    if params.index_prefixes.is_some() {
+                        let _ = self.get_or_assign(&format!(
+                            "{path}{}",
+                            crate::mapping::INDEX_PREFIX_SUFFIX
+                        ));
+                    }
+                }
             }
             for (sub_name, sub_field) in field.sub_fields.iter().rev() {
                 stack.push((join_path(&path, sub_name), sub_field));

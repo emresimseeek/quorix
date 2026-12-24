@@ -2502,7 +2502,10 @@ fn sync_doc_values_from_mapping(shard: &IndexShard, mapping: &IndexMapping) {
                             FieldType::GeoShape | FieldType::XyShape | FieldType::XyPoint
                         ),
                 );
-                pool.set_field_text_options(field_id, &quorix_index::text_field_options(field));
+                pool.set_field_text_options(
+                    field_id,
+                    &text_field_options_with_subfields(&path, field, registry),
+                );
             }
             if !field.sub_fields.is_empty() {
                 walk(&path, &field.sub_fields, registry, pool);
@@ -2511,6 +2514,32 @@ fn sync_doc_values_from_mapping(shard: &IndexShard, mapping: &IndexMapping) {
     }
     let reg = shard.registry.read().unwrap_or_else(|p| p.into_inner());
     walk("", &mapping.fields, &reg, &shard.pool);
+}
+
+fn text_field_options_with_subfields(
+    path: &str,
+    field: &FieldMapping,
+    registry: &FieldIdRegistry,
+) -> quorix_index::TextFieldOptions {
+    let mut options = quorix_index::text_field_options(field);
+    if field.field_type == FieldType::Text && field.indexed {
+        let params = quorix_index::field_params(field);
+        if params.index_phrases {
+            options.phrase_field =
+                registry.get(&format!("{path}{}", quorix_index::FAST_PHRASE_SUFFIX));
+        }
+        if let Some(cfg) = params.index_prefixes
+            && let Some(prefix_fid) =
+                registry.get(&format!("{path}{}", quorix_index::INDEX_PREFIX_SUFFIX))
+        {
+            options.prefix_field = Some((
+                prefix_fid,
+                u32::try_from(cfg.min_chars.max(1)).unwrap_or(1),
+                u32::try_from(cfg.max_chars.max(1)).unwrap_or(1),
+            ));
+        }
+    }
+    options
 }
 
 /// Resolves prepared field names to `FieldId`s against the shard registry, taking only a read
@@ -4286,7 +4315,7 @@ impl SingleNodeEngine {
                     pool_inner.set_field_doc_values(field_id, false);
                 }
                 if let Some(field_id) = registry.get(&path) {
-                    let options = quorix_index::text_field_options(field);
+                    let options = text_field_options_with_subfields(&path, field, &registry);
                     if options != quorix_index::TextFieldOptions::default() {
                         pool_inner.set_field_text_options(field_id, &options);
                     }
