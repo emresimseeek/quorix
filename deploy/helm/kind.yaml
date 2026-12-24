@@ -1,0 +1,13 @@
+# Cluster for test-k8s.sh. Three workers: with `podAntiAffinity: hard` every pod needs its own node, and the
+# control plane takes none. All workers see the same directory, which stands in for a shared volume.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+  - &worker
+    role: worker
+    extraMounts:
+      - hostPath: ${SHARED}
+        containerPath: /shared
+  - *worker
+  - *worker
