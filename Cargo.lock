@@ -4410,6 +4410,7 @@ version = "1.0.0"
 dependencies = [
  "criterion",
  "hashbrown 0.17.2",
+ "indexmap",
  "jiff",
  "pulp",
  "quorix-common",

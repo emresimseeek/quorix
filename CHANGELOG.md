@@ -40,6 +40,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `multi_match` with `most_fields` uses `tie_breaker`, and a `slop` above the integer range is refused.
 - Sorting or aggregating on a `rank_feature` field is refused.
 - By-query operations refuse a `max_docs` below the number of slices, and `_reindex` refuses `scroll_size`.
+- `histogram`, `date_histogram` and `auto_date_histogram` counted a document several times when several of its values
+  fell into the same bucket.
+- `value_count` and `cardinality` on a range field returned `0`. All ranges of a document count as one value.
+- `variable_width_histogram` dropped its sub-aggregations and formed other clusters than OpenSearch. Its parameters are
+  now checked like in OpenSearch, and it is refused below an aggregation with several buckets.
+- `moving_avg` accepts the model `holt_winters`; `moving_fn` can call `MovingFunctions.holtWinters`.
+- `has_child` and `has_parent` inside `filter`, `filters` and `adjacency_matrix` aggregations, in a `post_filter`, and in the
+  query of a request with aggregations only joined documents of the same segment.
+- `bucket_script` and `bucket_selector` accept a text or a list as `buckets_path`.
+- `scripted_metric` did not resolve stored scripts, and a parameter named both by the aggregation and by one of its scripts is
+  now an error.
+- `top_hits` below a `nested` aggregation ignored `fields`, `docvalue_fields` and `script_fields`.
+- `percentiles`, `percentile_ranks`, `median_absolute_deviation`, `weighted_avg` and `histogram` on a date field refuse
+  a `format` that is no date format, such as `#.00`, like the other statistics.
+- `histogram` on a `boolean` field returns its buckets, with `false` and `true` as `key_as_string`.
+- `variable_width_histogram` refuses `date` and `boolean` fields and `children`, `parent`, `sampler` and
+  `diversified_sampler` above it.
+- Nested hits of `top_hits` showed `_seq_no` and `_primary_term`, which OpenSearch leaves out.
+- `histogram` and `date_histogram` with `keyed: true` return their buckets in the requested order. Together with `meta` or
+  `typed_keys`, and over several nodes, they are still sorted as text
+  ([#57](https://github.com/emresimseeek/quorix/issues/57)).
 
 ## [1.0.0] - 2026-12-23
 

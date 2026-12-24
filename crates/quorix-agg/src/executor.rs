@@ -25,7 +25,6 @@ use crate::advanced_buckets::{
 };
 use crate::ast::{
     AggKind, AggResult, AggTree, MedianAbsoluteDeviationSpec, MetricAggSpec, MetricResult,
-    VariableWidthHistogramBucket, VariableWidthHistogramResult, VariableWidthHistogramSpec,
     format_optional_value,
 };
 use crate::cardinality::CardinalityAccumulator;
@@ -423,6 +422,7 @@ fn execute_aggs_inner<F>(
 where
     F: FnMut(usize, u32, &mut SelectionMask),
 {
+    crate::vwh::check_nesting(tree)?;
     let _load_scope = crate::parallel::LoadScope::enter();
     let mut tracker = AggMemoryTracker::new(ctx.breaker());
     let prepared = crate::value_source::prepare(tree, segments, sec, &mut tracker, &mut fill_mask)?;
@@ -433,7 +433,7 @@ where
     let mut global_accs: Vec<(String, AnyMetricAccumulator)> = Vec::new();
     let mut metric_specs: Vec<&MetricAggSpec> = Vec::new();
     let mut sketch_aggs: Vec<(&String, &MetricAggSpec)> = Vec::new();
-    let mut advanced_aggs: Vec<(&String, &MetricAggSpec)> = Vec::new();
+    let mut advanced_aggs: Vec<(&String, &MetricAggSpec, &AggTree)> = Vec::new();
     let mut out = BTreeMap::new();
 
     let now_ms = jiff::Timestamp::now().as_millisecond();
@@ -463,6 +463,13 @@ where
                 out.insert(name.clone(), AggResult::Metric(result));
             }
             AggKind::Metric(
+                ref m @ (MetricAggSpec::ValueCount(_) | MetricAggSpec::Cardinality(_)),
+            ) if crate::range_values::is_range_value_metric(m, segments, sec) => {
+                let result =
+                    crate::range_values::range_value_metric(m, segments, sec, &mut fill_mask)?;
+                out.insert(name.clone(), AggResult::Metric(result));
+            }
+            AggKind::Metric(
                 ref m @ (MetricAggSpec::Cardinality(_)
                 | MetricAggSpec::Percentiles(_)
                 | MetricAggSpec::PercentileRanks(_)),
@@ -478,7 +485,7 @@ where
                 | MetricAggSpec::MedianAbsoluteDeviation(_)
                 | MetricAggSpec::VariableWidthHistogram(_)),
             ) => {
-                advanced_aggs.push((name, m));
+                advanced_aggs.push((name, m, &spec.sub_aggs));
             }
             AggKind::Metric(ref m)
                 if matches!(
@@ -1014,7 +1021,7 @@ where
 
     // Execute advanced metric aggregations (top_hits, top_metrics, geo_bounds, geo_centroid,
     // matrix_stats).
-    for (name, metric_spec) in advanced_aggs {
+    for (name, metric_spec, own_sub_aggs) in advanced_aggs {
         match metric_spec {
             MetricAggSpec::TopHits(spec) => {
                 let mut collector = TopHitsCollector::new(spec.clone(), &mut tracker)?;
@@ -1141,7 +1148,15 @@ where
                 out.insert(name.clone(), AggResult::Metric(res));
             }
             MetricAggSpec::VariableWidthHistogram(spec) => {
-                let res = execute_variable_width_histogram(spec, segments, sec, &mut fill_mask)?;
+                let res = crate::vwh::execute_variable_width_histogram(
+                    name,
+                    spec,
+                    own_sub_aggs,
+                    segments,
+                    sec,
+                    ctx,
+                    &mut fill_mask,
+                )?;
                 out.insert(name.clone(), AggResult::Metric(res));
             }
             _ => {}
@@ -1935,87 +1950,4 @@ fn execute_median_absolute_deviation(
         value: mad,
         value_as_string,
     })
-}
-
-#[derive(Debug, Clone, Copy)]
-struct HistogramCluster {
-    sum: f64,
-    count: u64,
-    min: f64,
-    max: f64,
-}
-
-impl HistogramCluster {
-    #[inline]
-    fn key(self) -> f64 {
-        self.sum / self.count as f64
-    }
-}
-
-fn execute_variable_width_histogram(
-    spec: &VariableWidthHistogramSpec,
-    segments: &[Arc<dyn SegmentReader>],
-    sec: &SecurityContext,
-    fill_mask: &mut dyn FnMut(usize, u32, &mut SelectionMask),
-) -> QuorixResult<MetricResult> {
-    let mut values = collect_numeric_values(&spec.field, spec.missing, segments, sec, fill_mask)?;
-    if values.is_empty() {
-        return Ok(MetricResult::VariableWidthHistogram(
-            VariableWidthHistogramResult {
-                buckets: Vec::new(),
-            },
-        ));
-    }
-    values.sort_unstable_by(f64::total_cmp);
-
-    let mut clusters: Vec<HistogramCluster> = Vec::new();
-    for v in values {
-        if let Some(last) = clusters.last_mut()
-            && last.min == v
-            && last.max == v
-        {
-            last.sum += v;
-            last.count += 1;
-        } else {
-            clusters.push(HistogramCluster {
-                sum: v,
-                count: 1,
-                min: v,
-                max: v,
-            });
-        }
-    }
-
-    let target = spec.buckets.max(1);
-    while clusters.len() > target {
-        let mut best_idx = 0usize;
-        let mut best_gap = f64::INFINITY;
-        for i in 0..clusters.len() - 1 {
-            let gap = clusters[i + 1].key() - clusters[i].key();
-            if gap < best_gap {
-                best_gap = gap;
-                best_idx = i;
-            }
-        }
-        let right = clusters.remove(best_idx + 1);
-        let left = &mut clusters[best_idx];
-        left.sum += right.sum;
-        left.count += right.count;
-        left.min = left.min.min(right.min);
-        left.max = left.max.max(right.max);
-    }
-
-    let buckets = clusters
-        .into_iter()
-        .map(|c| VariableWidthHistogramBucket {
-            key: c.key(),
-            min: c.min,
-            max: c.max,
-            doc_count: c.count,
-        })
-        .collect();
-
-    Ok(MetricResult::VariableWidthHistogram(
-        VariableWidthHistogramResult { buckets },
-    ))
 }

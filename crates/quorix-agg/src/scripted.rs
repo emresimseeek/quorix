@@ -83,12 +83,23 @@ fn agg_err(reason: impl Into<String>) -> QuorixError {
     }
 }
 
-fn merge_params(script: &ScriptSpec, extra: &BTreeMap<String, ScriptParam>) -> ScriptSpec {
+/// The parameters of the aggregation are added to those of every script; a name in both is an
+/// error.
+fn merge_params(
+    script: &ScriptSpec,
+    extra: &BTreeMap<String, ScriptParam>,
+) -> QuorixResult<ScriptSpec> {
     let mut out = script.clone();
-    for (k, v) in extra {
-        out.params.entry(k.clone()).or_insert_with(|| v.clone());
+    for (name, value) in extra {
+        if out.params.insert(name.clone(), value.clone()).is_some() {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "Parameter name \"{name}\" used in both aggregation and script parameters"
+                ),
+            });
+        }
     }
-    out
+    Ok(out)
 }
 
 /// Rewrites standalone identifier occurrences in `source` (outside string literals and after `.`)
@@ -176,10 +187,11 @@ where
     let init_spec = spec
         .init_script
         .as_ref()
-        .map(|s| merge_params(s, &spec.params));
-    let map_spec = merge_params(&spec.map_script, &spec.params);
-    let combine_spec = merge_params(&spec.combine_script, &spec.params);
-    let mut reduce_spec = merge_params(&spec.reduce_script, &spec.params);
+        .map(|s| merge_params(s, &spec.params))
+        .transpose()?;
+    let map_spec = merge_params(&spec.map_script, &spec.params)?;
+    let combine_spec = merge_params(&spec.combine_script, &spec.params)?;
+    let mut reduce_spec = merge_params(&spec.reduce_script, &spec.params)?;
     reduce_spec.source = rewrite_identifiers_to_params(&reduce_spec.source, &["states"], "__q_");
 
     let mut combined_states: Vec<ScriptParam> = Vec::with_capacity(segments.len());

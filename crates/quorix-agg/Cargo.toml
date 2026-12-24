@@ -21,6 +21,7 @@ quorix-painless.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+indexmap.workspace = true
 sonic-rs.workspace = true
 
 [dev-dependencies]

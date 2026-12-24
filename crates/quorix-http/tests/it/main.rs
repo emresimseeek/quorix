@@ -1,6 +1,7 @@
 //! Integration tests of `quorix-http`: one program, one module per topic.
 
 mod admin_routes;
+mod agg_leftovers_http;
 mod alert_jobs_http;
 mod asynchronous_search_http;
 mod by_query_tasks;

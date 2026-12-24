@@ -2019,6 +2019,33 @@ fn eval_moving_fn_builtin(window: &[f64], builtin: MovingFnBuiltin) -> Option<f6
         MovingFnBuiltin::Ewma { alpha } => mf::ewma(window, alpha),
         MovingFnBuiltin::Holt { alpha, beta } => mf::holt(window, alpha, beta),
         MovingFnBuiltin::LinearWeightedAvg => mf::linear_weighted_avg(window),
+        MovingFnBuiltin::HoltWinters {
+            alpha,
+            beta,
+            gamma,
+            period,
+            multiplicative,
+            pad,
+        } => {
+            // A window with less than two seasons gets no value.
+            if window.len() < period.saturating_mul(2) {
+                return None;
+            }
+            let padding = if multiplicative && pad { 1e-10 } else { 0.0 };
+            mf::holt_winters_forecast(
+                window,
+                alpha,
+                beta,
+                gamma,
+                period,
+                padding,
+                multiplicative,
+                1,
+            )
+            .ok()
+            .and_then(|v| v.first().copied())
+            .unwrap_or(f64::NAN)
+        }
     };
     (!value.is_nan()).then_some(value)
 }
@@ -2072,6 +2099,11 @@ fn execute_moving_fn(
         if spec.legacy_moving_avg && win_buf.is_empty() {
             continue;
         }
+        if let MovingFnBuiltin::HoltWinters { period, .. } = spec.builtin
+            && win_buf.len() < period.saturating_mul(2)
+        {
+            continue;
+        }
         let val = if let Some(ref script) = spec.custom_script {
             crate::scripted::eval_moving_fn_custom_script(script, &win_buf)?
         } else {
@@ -2090,7 +2122,7 @@ fn execute_moving_fn(
         && !normalized.is_empty()
     {
         let tail = &values[values.len().saturating_sub(spec.window)..];
-        let predictions = moving_avg_predictions(tail, spec.builtin, count);
+        let predictions = moving_avg_predictions(tail, spec.builtin, count)?;
         append_moving_avg_predictions(
             name,
             spec,
@@ -2108,11 +2140,11 @@ fn moving_avg_predictions(
     tail: &[f64],
     builtin: MovingFnBuiltin,
     count: usize,
-) -> Vec<Option<f64>> {
+) -> QuorixResult<Vec<Option<f64>>> {
     if tail.is_empty() {
-        return vec![None; count];
+        return Ok(vec![None; count]);
     }
-    match builtin {
+    Ok(match builtin {
         MovingFnBuiltin::Holt { alpha, beta } => {
             let (mut level, mut trend) = (tail[0], 0.0_f64);
             for &v in &tail[1..] {
@@ -2122,8 +2154,32 @@ fn moving_avg_predictions(
             }
             (0..count).map(|i| Some(level + i as f64 * trend)).collect()
         }
+        MovingFnBuiltin::HoltWinters {
+            alpha,
+            beta,
+            gamma,
+            period,
+            multiplicative,
+            pad,
+        } => {
+            let padding = if multiplicative && pad { 1e-10 } else { 0.0 };
+            quorix_painless::moving_functions::holt_winters_forecast(
+                tail,
+                alpha,
+                beta,
+                gamma,
+                period,
+                padding,
+                multiplicative,
+                count,
+            )
+            .map_err(|e| QuorixError::IllegalArgument { reason: e.0 })?
+            .into_iter()
+            .map(Some)
+            .collect()
+        }
         other => vec![eval_moving_fn_builtin(tail, other); count],
-    }
+    })
 }
 
 /// Puts forecasts on the buckets that follow the last bucket with a value, and adds buckets for
@@ -2285,23 +2341,13 @@ fn filter_buckets_by_mask(bucket_res: &mut AggResult, keep: &[bool]) {
             buckets.retain(|_| next_keep());
         }
         AggResult::Histogram(HistogramResult::Keyed { buckets }) => {
-            let keys: Vec<String> = buckets.keys().cloned().collect();
-            for k in keys {
-                if !next_keep() {
-                    buckets.remove(&k);
-                }
-            }
+            buckets.retain(|_, _| next_keep());
         }
         AggResult::DateHistogram(DateHistogramResult::Unkeyed { buckets }) => {
             buckets.retain(|_| next_keep());
         }
         AggResult::DateHistogram(DateHistogramResult::Keyed { buckets }) => {
-            let keys: Vec<String> = buckets.keys().cloned().collect();
-            for k in keys {
-                if !next_keep() {
-                    buckets.remove(&k);
-                }
-            }
+            buckets.retain(|_, _| next_keep());
         }
         AggResult::AutoDateHistogram(AutoDateHistogramResult { buckets, .. }) => {
             buckets.retain(|_| next_keep());
@@ -2576,7 +2622,8 @@ mod moving_avg_prediction_tests {
 
     #[test]
     fn simple_model_repeats_the_average() {
-        let got = moving_avg_predictions(&[1.0, 2.0, 3.0], MovingFnBuiltin::UnweightedAvg, 2);
+        let got = moving_avg_predictions(&[1.0, 2.0, 3.0], MovingFnBuiltin::UnweightedAvg, 2)
+            .expect("forecast");
         assert_eq!(got, vec![Some(2.0), Some(2.0)]);
     }
 
@@ -2587,13 +2634,13 @@ mod moving_avg_prediction_tests {
             beta: 0.5,
         };
         // level 1 -> 2.0 (trend 0.5) -> 3.75 (trend 1.125)
-        let got = moving_avg_predictions(&[1.0, 3.0, 5.0], builtin, 2);
+        let got = moving_avg_predictions(&[1.0, 3.0, 5.0], builtin, 2).expect("forecast");
         assert_eq!(got, vec![Some(3.75), Some(4.875)]);
     }
 
     #[test]
     fn no_values_give_no_forecast() {
-        let got = moving_avg_predictions(&[], MovingFnBuiltin::UnweightedAvg, 2);
+        let got = moving_avg_predictions(&[], MovingFnBuiltin::UnweightedAvg, 2).expect("forecast");
         assert_eq!(got, vec![None, None]);
     }
 }
