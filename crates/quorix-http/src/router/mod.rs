@@ -399,6 +399,50 @@ impl PriorityDfaRouter {
             count
         };
 
+        if seg_count == 3
+            && method == HttpMethod::Post
+            && matches!(decoded[1].as_ref(), "_plugins" | "_opendistro")
+            && decoded[2].as_ref() == "_asynchronous_search"
+        {
+            static INDEX_ASYNC_PLUGINS: RouteDef = RouteDef {
+                id: u16::MAX,
+                method: HttpMethod::Post,
+                path_template: "/{index}/_plugins/_asynchronous_search",
+                namespace: "asynchronous_search",
+                operation_id: "asynchronous_search.search.index",
+                operation_group: "asynchronous_search.search",
+                tier: 2,
+                param_names: &["index"],
+            };
+            static INDEX_ASYNC_OPENDISTRO: RouteDef = RouteDef {
+                id: u16::MAX - 1,
+                method: HttpMethod::Post,
+                path_template: "/{index}/_opendistro/_asynchronous_search",
+                namespace: "asynchronous_search",
+                operation_id: "asynchronous_search.search.index_od",
+                operation_group: "asynchronous_search.search",
+                tier: 2,
+                param_names: &["index"],
+            };
+            let route = if decoded[1].as_ref() == "_plugins" {
+                &INDEX_ASYNC_PLUGINS
+            } else {
+                &INDEX_ASYNC_OPENDISTRO
+            };
+            let mut params = PathParams::new();
+            params.push(PathParam {
+                name: "index",
+                value: mem::replace(&mut decoded[0], Cow::Borrowed("")),
+            });
+            return Ok(RouteMatch {
+                route,
+                params,
+                allowed_methods: MethodMask::from_bits(1 << HttpMethod::Post.index()),
+                is_cors_preflight: false,
+                is_implicit_head: false,
+            });
+        }
+
         let mut param_positions = [0u8; MAX_PATH_PARAMS];
         let mut param_count = 0usize;
         let state_idx = match_state(

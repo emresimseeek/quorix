@@ -692,7 +692,11 @@ pub(crate) async fn submit(
     ctx: &HttpRequestContext,
 ) -> QuorixResult<Resp> {
     let mut params = ctx.query.extra.clone();
-    let expr = params.remove("index");
+    let expr = ctx
+        .matched
+        .param("index")
+        .map(str::to_owned)
+        .or_else(|| params.remove("index"));
     let wait_raw = params.remove("wait_for_completion_timeout");
     let keep_alive_raw = params.remove("keep_alive");
     let keep_raw = params.remove("keep_on_completion");
@@ -834,6 +838,16 @@ pub(crate) async fn get(
 ) -> QuorixResult<Resp> {
     let id = ctx.matched.param("id").unwrap_or_default().to_owned();
     let params = &ctx.query.extra;
+    for key in params.keys() {
+        if !matches!(key.as_str(), "wait_for_completion_timeout" | "keep_alive") {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "request [{}] contains unrecognized parameter: [{key}]",
+                    ctx.uri.path()
+                ),
+            });
+        }
+    }
     let wait = optional_time(params, "wait_for_completion_timeout")?;
     let keep_alive = optional_time(params, "keep_alive")?;
     let limits = Limits::read(engine);
@@ -860,6 +874,14 @@ pub(crate) fn delete(
     ctx: &HttpRequestContext,
 ) -> QuorixResult<Resp> {
     let id = ctx.matched.param("id").unwrap_or_default();
+    if let Some(key) = ctx.query.extra.keys().next() {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!(
+                "request [{}] contains unrecognized parameter: [{key}]",
+                ctx.uri.path()
+            ),
+        });
+    }
     let limits = Limits::read(engine);
     let owner = owner_of(&ctx.security_context);
     if let Err(err) = engine.async_searches.delete(id, &owner, &limits, now_ms()) {

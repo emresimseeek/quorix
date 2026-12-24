@@ -14,6 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `fuzzy` and `regexp` queries on `keyword` fields with a normalizer now normalize the pattern, and `term` queries on
+  `completion` fields return no hits, matching OpenSearch ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- `_reindex` validation errors for negative `max_docs` and invalid `version_type` now return `x_content_parse_exception`,
+  and background `_update_by_query` responses include `created: 0` ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- Asynchronous search now supports `/{index}/_plugins/_asynchronous_search` and
+  `/{index}/_opendistro/_asynchronous_search` and rejects unknown parameters on get and delete
+  ([#38](https://github.com/emresimseeek/quorix/issues/38)).
 - `match_phrase` on `text` fields with `index_phrases` and synonyms now scores like OpenSearch
   ([#71](https://github.com/emresimseeek/quorix/issues/71)).
 - `multi_match` over `*` with `phrase`, `phrase_prefix`, or `bool_prefix` now scores like OpenSearch when a `text`

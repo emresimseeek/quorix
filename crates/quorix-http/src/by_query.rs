@@ -448,8 +448,7 @@ impl LiveTask {
 
     fn include_flags(&self) -> (bool, bool) {
         match self.kind {
-            Kind::Reindex => (true, true),
-            Kind::Update => (true, false),
+            Kind::Reindex | Kind::Update => (true, true),
             Kind::Delete => (false, false),
         }
     }
@@ -515,6 +514,15 @@ struct Plan {
     remote: Option<crate::reindex_remote::RemoteSpec>,
     /// `_source` of the remote search, as the request gave it.
     remote_source: Option<Value>,
+}
+
+fn x_content_parse(reason: impl Into<String>) -> QuorixError {
+    QuorixError::Parsing {
+        reason: format!("{}{}", crate::sax::parser::XCONTENT_PARSE_PREFIX, reason.into()),
+        line: None,
+        col: None,
+        caused_by: None,
+    }
 }
 
 fn illegal(reason: impl Into<String>) -> QuorixError {
@@ -615,8 +623,8 @@ fn set_max_docs(current: &mut Option<i64>, value: i64) -> QuorixResult<()> {
         )));
     }
     if value < 0 {
-        return Err(illegal(format!(
-            "[max_docs] parameter cannot be negative, found [{value}]"
+        return Err(x_content_parse(format!(
+            "[reindex] failed to parse field [max_docs]: cannot be negative, found [{value}]"
         )));
     }
     *current = Some(value);
@@ -1149,7 +1157,11 @@ fn parse_reindex(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> QuorixR
             "internal" => VersionKind::Internal,
             "external" | "external_gt" => VersionKind::External,
             "external_gte" => VersionKind::ExternalGte,
-            other => return Err(illegal(format!("No version type match [{other}]"))),
+            other => {
+                return Err(x_content_parse(format!(
+                    "[dest] failed to parse field [version_type]: No version type match [{other}]"
+                )));
+            }
         };
     }
     let common = parse_common(params)?;
