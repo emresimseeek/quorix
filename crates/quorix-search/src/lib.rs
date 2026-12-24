@@ -79,9 +79,10 @@ pub use pit::{
     PitListEntry, create_pit, delete_all_pits, delete_pit, list_all_pits,
 };
 pub use request::{
-    CountRequest, DEFAULT_MAX_RESULT_WINDOW, DEFAULT_SEARCH_SIZE, DocValueFieldSpec,
-    NestedSortSpec, PitReference, RescoreClause, RescoreMode, ScriptSortSpec, ScriptSortType,
-    SearchRequest, SortField, SortMissing, SortMode, SortOrder, SortSpec, SourceFilter,
+    CountRequest, CountedSegments, DEFAULT_MAX_RESULT_WINDOW, DEFAULT_SEARCH_SIZE,
+    DocValueFieldSpec, NestedSortSpec, PitReference, RescoreClause, RescoreMode, ScriptSortSpec,
+    ScriptSortType, SearchRequest, SortField, SortMissing, SortMode, SortOrder, SortSpec,
+    SourceFilter,
 };
 pub use response::{
     CountResponse, FieldValue, ScoreExplanation, SearchHitDocument, SearchResponse, SortValue,

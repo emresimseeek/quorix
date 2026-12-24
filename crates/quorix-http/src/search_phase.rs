@@ -48,6 +48,13 @@ pub(crate) fn is_shard_error(err: &QuorixError) -> bool {
     )
 }
 
+/// Whether a shard meets `err` only when it looks for the documents, after it has given its
+/// statistics for `dfs_query_then_fetch`.
+pub(crate) fn fails_after_statistics(err: &QuorixError) -> bool {
+    matches!(err, QuorixError::IllegalState { reason }
+        if reason.contains("indexed without position data; cannot run SpanTermQuery"))
+}
+
 /// The failure of the shards of `indices` that a request met with `err`: `err` itself when it
 /// comes from the request and not from a shard.
 pub(crate) fn as_shard_failure(

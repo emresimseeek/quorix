@@ -1,10 +1,12 @@
 //! Single-shard search request models.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 pub use quorix_common::sort_mode::SortMode;
+use quorix_index::SegmentReader;
 use quorix_query::{
     Bm25Params, GeoDistanceType, GeoDistanceUnit, GeoPoint, HybridFusionConfig, Query, ScriptSpec,
     TrackTotalHits,
@@ -368,6 +370,16 @@ impl PitReference {
     }
 }
 
+/// Segments whose statistics count in a search that does not read their documents.
+#[derive(Clone, Default)]
+pub struct CountedSegments(pub Vec<Arc<dyn SegmentReader>>);
+
+impl std::fmt::Debug for CountedSegments {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CountedSegments({})", self.0.len())
+    }
+}
+
 /// Single-shard search request executed by [`crate::LocalSearchCoordinator`].
 #[derive(Debug, Clone)]
 pub struct SearchRequest {
@@ -392,6 +404,9 @@ pub struct SearchRequest {
     /// Whether scores use the term statistics of all searched indices together
     /// (`search_type=dfs_query_then_fetch`) instead of those of every index alone.
     pub dfs_statistics: bool,
+    /// Segments that only their statistics take part with when `dfs_statistics` is set: shards
+    /// that failed after they had given them.
+    pub counted_segments: CountedSegments,
     /// `_source` filtering policy.
     pub source_filter: SourceFilter,
     /// Whether the request has a `_source` clause, as opposed to the default filter.
@@ -501,6 +516,7 @@ impl SearchRequest {
             track_total_hits: TrackTotalHits::DEFAULT,
             track_scores: false,
             dfs_statistics: false,
+            counted_segments: CountedSegments::default(),
             source_filter: SourceFilter::All,
             source_requested: false,
             stored_fields: None,

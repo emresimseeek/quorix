@@ -89,6 +89,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([#69](https://github.com/emresimseeek/quorix/issues/69)).
 - With `search_type=dfs_query_then_fetch` an index that maps a field as `keyword` no longer changes the scores of the
   indices that map it as `text`.
+- `span_term` with `dfs_query_then_fetch` over indices that map the field as `text` and as `keyword` scores like OpenSearch: the
+  terms of a shard that cannot run the query still count ([#80](https://github.com/emresimseeek/quorix/issues/80)).
 
 ## [1.0.2] - 2026-12-24
 

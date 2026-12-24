@@ -1681,6 +1681,9 @@ pub struct SearchScope {
     pub(crate) request_derived: Arc<BTreeMap<String, quorix_index::DerivedFieldSpec>>,
     /// `stats` groups the request named; its searches are counted under them as well.
     pub(crate) stats_groups: Vec<String>,
+    /// Segments of the shards that failed only when they looked for documents. A search with
+    /// `dfs_query_then_fetch` has collected their statistics before.
+    pub(crate) counted: Vec<Arc<dyn SegmentReader>>,
 }
 
 impl std::ops::Deref for SearchScope {
@@ -1750,6 +1753,7 @@ impl SearchScope {
             snapshot: Arc::new(snapshot),
             request_derived: Arc::clone(&self.request_derived),
             stats_groups: self.stats_groups.clone(),
+            counted: self.counted.clone(),
         }
     }
 
@@ -9412,6 +9416,7 @@ impl SingleNodeEngine {
             snapshot: Arc::new(snapshot),
             request_derived: Arc::default(),
             stats_groups: Vec::new(),
+            counted: Vec::new(),
         })
     }
 
@@ -9665,10 +9670,15 @@ impl SingleNodeEngine {
         }
         let mut failures = Vec::new();
         let mut kept = Vec::new();
+        let mut counted = Vec::new();
         for (position, index) in scope.indices.iter().enumerate() {
             match run(&scope.restrict(&[position])) {
                 Ok(_) => kept.push(position),
                 Err(alone) if is_shard_error(&alone) => {
+                    if crate::search_phase::fails_after_statistics(&alone) {
+                        let own = scope.segment_range(position);
+                        counted.extend_from_slice(&scope.snapshot.segments[own]);
+                    }
                     failures.push(self.shard_failure(index, alone));
                 }
                 Err(alone) => return Err(alone),
@@ -9681,7 +9691,8 @@ impl SingleNodeEngine {
         if kept.is_empty() || !allow_partial {
             return Err(failed_phase(total, failures));
         }
-        let restricted = scope.restrict(&kept);
+        let mut restricted = scope.restrict(&kept);
+        restricted.counted = counted;
         let value = run(&restricted)?;
         Ok(PartialRun {
             value,
@@ -9850,6 +9861,7 @@ impl SingleNodeEngine {
         for position in 0..scope.indices.len().max(1) {
             let mut req = self.request_for_target(scope, position, request, &analyzers, sec)?;
             req.query = self.rewrite_neural_for_search(&req.query, position == 0)?;
+            req.counted_segments = quorix_search::CountedSegments(scope.counted.clone());
             for clause in &mut req.rescore {
                 clause.query = self.rewrite_neural_for_search(&clause.query, false)?;
             }
