@@ -129,7 +129,7 @@ where
     let analyzers = AnalyzerRegistry::with_builtins();
     let (per_seg, doc_count) =
         eval_query_per_segment(&spec.filter, segments, sec, &analyzers, fill_mask)?;
-    let sub_res = if !sub_aggs.is_empty() && doc_count > 0 {
+    let sub_res = if !sub_aggs.is_empty() {
         run_doc_list_sub_aggs(sub_aggs, segments, sec, ctx, &per_seg)?
     } else {
         BTreeMap::new()
@@ -219,7 +219,7 @@ where
             }
             other_docs[seg_idx].sort_unstable();
         }
-        let sub_res = if !sub_aggs.is_empty() && other_count > 0 {
+        let sub_res = if !sub_aggs.is_empty() {
             run_doc_list_sub_aggs(sub_aggs, segments, sec, ctx, &other_docs)?
         } else {
             BTreeMap::new()
@@ -238,7 +238,7 @@ where
             for ((key_opt, docs), count) in
                 keys.into_iter().zip(per_filter_docs).zip(per_filter_counts)
             {
-                let sub_res = if !sub_aggs.is_empty() && count > 0 {
+                let sub_res = if !sub_aggs.is_empty() {
                     run_doc_list_sub_aggs(sub_aggs, segments, sec, ctx, &docs)?
                 } else {
                     BTreeMap::new()
@@ -266,7 +266,7 @@ where
             let mut buckets =
                 Vec::with_capacity(per_filter_docs.len() + usize::from(spec.other_bucket));
             for (docs, count) in per_filter_docs.into_iter().zip(per_filter_counts) {
-                let sub_res = if !sub_aggs.is_empty() && count > 0 {
+                let sub_res = if !sub_aggs.is_empty() {
                     run_doc_list_sub_aggs(sub_aggs, segments, sec, ctx, &docs)?
                 } else {
                     BTreeMap::new()
@@ -415,7 +415,7 @@ where
         }
     }
 
-    let sub_res = if !sub_aggs.is_empty() && doc_count > 0 {
+    let sub_res = if !sub_aggs.is_empty() {
         run_doc_list_sub_aggs(sub_aggs, segments, sec, ctx, &per_seg)?
     } else {
         BTreeMap::new()
@@ -450,7 +450,7 @@ pub fn execute_global_agg(
         }
     }
 
-    let sub_res = if !sub_aggs.is_empty() && doc_count > 0 {
+    let sub_res = if !sub_aggs.is_empty() {
         crate::executor::execute_sub_aggs(sub_aggs, segments, sec, ctx, |s, b, m| {
             if let Some(seg) = segments.get(s)
                 && let Some(bj) = seg.block_join(sec)
@@ -570,7 +570,7 @@ fn sample_result(
     for docs in &mut per_seg {
         docs.sort_unstable();
     }
-    let sub_aggs = if !sub_aggs.is_empty() && doc_count > 0 {
+    let sub_aggs = if !sub_aggs.is_empty() {
         run_doc_list_sub_aggs(sub_aggs, segments, sec, ctx, &per_seg)?
     } else {
         BTreeMap::new()

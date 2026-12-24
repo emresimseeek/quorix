@@ -420,3 +420,229 @@ async fn dynamic_nested_fields_respect_their_limit() {
     assert_eq!(status, StatusCode::OK, "{reply}");
     n.shutdown().await;
 }
+
+/// Months 1 to 5 of two indices. The sums of `n` are 5, 2, 0, 9 and 0: nothing is in month 3 and
+/// the document of month 5 has no `n`.
+async fn months(n: &Node) {
+    let mapping = json!({"mappings": {"properties": {"d": {"type": "date"},
+        "x": {"type": "integer"}, "n": {"type": "integer"}}}});
+    for (index, docs) in [
+        ("h1", vec![(1, Some(5)), (2, Some(2)), (4, Some(4))]),
+        ("h2", vec![(4, Some(5)), (5, None)]),
+    ] {
+        put(n, index, mapping.clone()).await;
+        let docs: Vec<(String, String)> = docs
+            .into_iter()
+            .map(|(month, value)| {
+                let mut doc = json!({"d": format!("2024-{month:02}-10"), "x": month});
+                if let Some(value) = value {
+                    doc["n"] = json!(value);
+                }
+                (month.to_string(), doc.to_string())
+            })
+            .collect();
+        bulk(n, index, &docs).await;
+    }
+}
+
+fn ordered_histogram(kind: &str, order: &Value) -> Value {
+    let mut options = match kind {
+        "histogram" => json!({"field": "x", "interval": 1}),
+        _ => json!({"field": "d", "calendar_interval": "month"}),
+    };
+    options["order"] = order.clone();
+    json!({"size": 0, "aggs": {"h": {kind: options, "aggs": {
+        "s": {"sum": {"field": "n"}},
+        "a": {"avg": {"field": "n"}},
+        "lo": {"min": {"field": "n"}},
+        "st": {"stats": {"field": "n"}},
+        "es": {"extended_stats": {"field": "n"}},
+        "p": {"percentiles": {"field": "n", "percents": [50]}},
+        "big": {"filter": {"range": {"n": {"gte": 4}}}, "aggs": {"s": {"sum": {"field": "n"}}, "in": {"avg": {"field": "n"}}}},
+        "t": {"terms": {"field": "n"}},
+        "c": {"cumulative_sum": {"buckets_path": "s"}}
+    }}}})
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn histograms_are_ordered_by_a_sub_aggregation() {
+    let n = node().await;
+    months(&n).await;
+    for kind in ["histogram", "date_histogram"] {
+        for (order, expected) in [
+            (json!({"s": "desc"}), [4, 1, 2, 3, 5]),
+            (json!({"s": "asc"}), [3, 5, 2, 1, 4]),
+            (json!({"st.max": "desc"}), [1, 4, 2, 3, 5]),
+            // Without a value the maximum is minus infinity, the minimum infinity and the average
+            // not a number, which comes last in both directions.
+            (json!({"st.max": "asc"}), [3, 5, 2, 1, 4]),
+            (json!({"lo": "desc"}), [3, 5, 1, 4, 2]),
+            (json!({"a": "asc"}), [2, 4, 1, 3, 5]),
+            (json!({"a.value": "desc"}), [1, 4, 2, 3, 5]),
+            (json!({"es.sum_of_squares": "desc"}), [4, 1, 2, 3, 5]),
+            // An empty extended_stats bucket keeps null in the response but sorts sum_of_squares as 0.
+            (json!({"es.sum_of_squares": "asc"}), [3, 5, 2, 1, 4]),
+            (json!({"p[50]": "desc"}), [1, 4, 2, 3, 5]),
+            (json!({"big>s": "desc"}), [4, 1, 2, 3, 5]),
+            (json!({"big>s": "asc"}), [2, 3, 5, 1, 4]),
+            (json!({"big>in": "desc"}), [1, 4, 2, 3, 5]),
+            (json!({"big>in": "asc"}), [4, 1, 2, 3, 5]),
+            (json!({"big": "asc"}), [2, 3, 5, 1, 4]),
+            (
+                json!([{"st.count": "desc"}, {"_key": "desc"}]),
+                [4, 2, 1, 5, 3],
+            ),
+            (json!({"_count": "desc"}), [4, 1, 2, 5, 3]),
+            (json!({"_key": "desc"}), [5, 4, 3, 2, 1]),
+        ] {
+            let (status, v) = search(&n, "h1,h2", ordered_histogram(kind, &order)).await;
+            assert_eq!(status, StatusCode::OK, "{kind} {order}: {v}");
+            let found: Vec<i64> = v["aggregations"]["h"]["buckets"]
+                .as_array()
+                .expect("buckets")
+                .iter()
+                .map(|bucket| match bucket["key_as_string"].as_str() {
+                    Some(date) => date[5..7].parse().expect("month"),
+                    None => bucket["key"].as_f64().expect("key") as i64,
+                })
+                .collect();
+            assert_eq!(found, expected, "{kind} {order}");
+        }
+    }
+    n.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_order_path_of_a_histogram_must_lead_to_a_number() {
+    let missing = |path: &str| {
+        format!(
+            "The provided aggregation [{path}] either does not exist, or is a pipeline aggregation and cannot be used to sort the buckets."
+        )
+    };
+    let not_sortable = "Buckets can only be sorted on a sub-aggregator path that is built out of zero or more single-bucket aggregations within the path and a final single-bucket or a metrics aggregation at the path end.";
+    let n = node().await;
+    months(&n).await;
+    for kind in ["histogram", "date_histogram"] {
+        for (path, why) in [
+            ("nope", missing("nope")),
+            ("c", missing("c")),
+            ("big>nope", missing("nope")),
+            ("t", not_sortable.to_owned()),
+            ("t>s", format!("{not_sortable} [t] is not single-bucket.")),
+            (
+                "st",
+                "When ordering on a multi-value metrics aggregation a metric name must be specified."
+                    .to_owned(),
+            ),
+            (
+                "st.median",
+                "Unknown metric name [median] on multi-value metrics aggregation [st]".to_owned(),
+            ),
+            (
+                "s.max",
+                "Ordering on a single-value metrics aggregation can only be done on its value. Either drop the key (a la \"s\") or change it to \"value\" (a la \"s.value\")"
+                    .to_owned(),
+            ),
+        ] {
+            let body = ordered_histogram(kind, &json!({path: "desc"}));
+            let (status, v) = search(&n, "h1,h2", body).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{path}: {v}");
+            let error = &v["error"];
+            assert_eq!(error["type"], "search_phase_execution_exception", "{v}");
+            assert_eq!(error["reason"], "all shards failed", "{v}");
+            let cause = &error["failed_shards"][0]["reason"];
+            assert_eq!(cause["type"], "aggregation_execution_exception", "{v}");
+            assert_eq!(
+                cause["reason"],
+                format!("Invalid aggregation order path [{path}]. {why}")
+            );
+            assert_eq!(cause["caused_by"]["type"], "illegal_argument_exception");
+            assert_eq!(cause["caused_by"]["reason"], why);
+        }
+        for bad in [".max", "s[", "s[max"] {
+            let body = ordered_histogram(kind, &json!({bad: "desc"}));
+            let (status, v) = search(&n, "h1,h2", body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{kind} {bad}: {v}");
+            let error = &v["error"];
+            assert_eq!(error["type"], "x_content_parse_exception", "{v}");
+            assert!(
+                error["reason"].as_str().is_some_and(
+                    |r| r.ends_with(&format!("[{kind}] failed to parse field [order]"))
+                ),
+                "{v}"
+            );
+            assert_eq!(
+                error["caused_by"]["type"], "aggregation_execution_exception",
+                "{v}"
+            );
+            assert_eq!(
+                error["caused_by"]["reason"],
+                format!("Invalid path element [{bad}] in path [{bad}]"),
+                "{v}"
+            );
+        }
+    }
+    n.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_single_buckets_return_their_sub_aggregations() {
+    let n = node().await;
+    put(
+        &n,
+        "e1",
+        json!({"settings": {"number_of_replicas": 0},
+               "mappings": {"properties": {
+                   "n": {"type": "integer"},
+                   "k": {"type": "keyword"},
+                   "d": {"type": "date", "format": "yyyy-MM-dd"},
+                   "items": {"type": "nested", "properties": {"p": {"type": "integer"}}}}}}),
+    )
+    .await;
+    bulk(
+        &n,
+        "e1",
+        &[("1".into(), r#"{"n":5,"k":"x","d":"2026-01-02"}"#.into())],
+    )
+    .await;
+    let subs = json!({
+        "s": {"sum": {"field": "n"}},
+        "a": {"avg": {"field": "n"}},
+        "hi": {"max": {"field": "n"}}
+    });
+    let nested_subs = json!({
+        "s": {"sum": {"field": "items.p"}},
+        "a": {"avg": {"field": "items.p"}},
+        "hi": {"max": {"field": "items.p"}}
+    });
+    let (status, v) = search(
+        &n,
+        "e1",
+        json!({"size": 0, "aggs": {
+            "f": {"filter": {"range": {"n": {"gte": 10}}}, "aggs": subs},
+            "m": {"missing": {"field": "n"}, "aggs": subs},
+            "n": {"nested": {"path": "items"}, "aggs": nested_subs},
+            // Terms and formats come from the index, also when no document matches.
+            "index": {"filter": {"range": {"n": {"gte": 10}}}, "aggs": {
+                "t": {"terms": {"field": "k", "min_doc_count": 0}},
+                "d": {"sum": {"field": "d"}}}}
+        }}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    for name in ["f", "m", "n"] {
+        let bucket = &v["aggregations"][name];
+        assert_eq!(bucket["doc_count"], 0, "{name}: {v}");
+        assert_eq!(bucket["s"]["value"], 0.0, "{name}: {v}");
+        assert!(bucket["a"]["value"].is_null(), "{name}: {v}");
+        assert!(bucket["hi"]["value"].is_null(), "{name}: {v}");
+    }
+    let index = &v["aggregations"]["index"];
+    assert_eq!(
+        index["t"]["buckets"],
+        json!([{"key": "x", "doc_count": 0}]),
+        "{v}"
+    );
+    assert_eq!(index["d"]["value_as_string"], "1970-01-01", "{v}");
+    n.shutdown().await;
+}

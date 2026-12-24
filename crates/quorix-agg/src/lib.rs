@@ -5,6 +5,7 @@
 
 pub mod advanced_buckets;
 pub mod ast;
+mod bucket_order;
 pub mod cardinality;
 pub mod composite;
 pub mod date_formats;

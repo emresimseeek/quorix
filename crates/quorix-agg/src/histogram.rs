@@ -16,7 +16,6 @@
 //!   `execute_sub_aggs`, supporting arbitrary nesting of metrics, `terms`, sketches,
 //!   histograms, and ranges.
 
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -32,8 +31,9 @@ use crate::ast::{
     AggResult, AggTree, AutoDateHistogramResult, AutoDateHistogramSpec, CalendarInterval,
     DEFAULT_DENSE_BUCKET_LIMIT, DateBound, DateHistogramBucket, DateHistogramResult,
     DateHistogramSpec, FixedInterval, HistogramBucket, HistogramResult, HistogramSpec,
-    TermsOrderCriterion, TermsOrderDir, TermsOrderKey, format_percentile_key,
+    format_percentile_key,
 };
+use crate::bucket_order::BucketOrder;
 use crate::executor::execute_sub_aggs;
 use crate::match_source::{MatchSource, SegmentMatches, matches_or_none};
 use crate::parallel::{
@@ -1213,33 +1213,6 @@ fn check_field_fls(
     Ok(())
 }
 
-#[inline]
-fn order_buckets_by_criteria(
-    order: &[TermsOrderCriterion],
-    key_cmp: Ordering,
-    count_a: u64,
-    count_b: u64,
-) -> Ordering {
-    if order.is_empty() {
-        return key_cmp;
-    }
-    for crit in order {
-        let ord = match &crit.key {
-            TermsOrderKey::Count => count_a.cmp(&count_b),
-            TermsOrderKey::Key => key_cmp,
-            TermsOrderKey::SubAgg(_) => Ordering::Equal,
-        };
-        let directed = match crit.dir {
-            TermsOrderDir::Asc => ord,
-            TermsOrderDir::Desc => ord.reverse(),
-        };
-        if directed != Ordering::Equal {
-            return directed;
-        }
-    }
-    key_cmp
-}
-
 // ================================================================================================
 // 1. Numeric `histogram` Execution
 // ================================================================================================
@@ -1345,6 +1318,7 @@ pub fn execute_histogram_agg(
     if spec.interval <= 0.0 || !spec.interval.is_finite() {
         return Err(parse_err("[histogram.interval] must be > 0 and finite"));
     }
+    let order = BucketOrder::new(&spec.order, sub_aggs)?;
     check_field_fls(segments, &spec.field, sec)?;
 
     let interval = spec.interval;
@@ -1515,10 +1489,6 @@ pub fn execute_histogram_agg(
         raw_buckets.sort_by_key(|&(b, _)| b);
     }
 
-    raw_buckets.sort_by(|&(ba, ca), &(bb, cb)| {
-        order_buckets_by_criteria(&spec.order, ba.cmp(&bb), ca, cb)
-    });
-
     let mut out_buckets = Vec::with_capacity(raw_buckets.len());
     for (b, doc_count) in raw_buckets {
         let key = numeric_bucket_key(b, interval, offset);
@@ -1539,6 +1509,7 @@ pub fn execute_histogram_agg(
             sub_aggs: sub_res,
         });
     }
+    order.sort(&mut out_buckets);
 
     if spec.keyed {
         let mut keyed_map = BTreeMap::new();
@@ -1593,6 +1564,7 @@ pub(crate) fn execute_date_histogram_agg_matched(
     now_ms: i64,
     matches: Option<&MatchSource>,
 ) -> QuorixResult<DateHistogramResult> {
+    let order = BucketOrder::new(&spec.order, sub_aggs)?;
     let tz = resolve_time_zone(spec.time_zone.as_deref())?;
     let offset_ms = parse_offset_ms(spec.offset.as_deref())?;
     let date_format = effective_date_format(spec.format.as_deref(), &spec.field, segments, sec);
@@ -2229,10 +2201,6 @@ pub(crate) fn execute_date_histogram_agg_matched(
         });
     }
 
-    raw_buckets.sort_by(|&(ka, ca), &(kb, cb)| {
-        order_buckets_by_criteria(&spec.order, ka.cmp(&kb), ca, cb)
-    });
-
     let mut out_buckets = Vec::with_capacity(raw_buckets.len());
     for (key_ms, doc_count) in raw_buckets {
         let key_as_string = format_epoch_millis_with_format(key_ms, &tz, first_date_format(fmt));
@@ -2253,6 +2221,7 @@ pub(crate) fn execute_date_histogram_agg_matched(
             sub_aggs: sub_res,
         });
     }
+    order.sort(&mut out_buckets);
 
     if spec.keyed {
         let mut keyed_map = BTreeMap::new();

@@ -2096,7 +2096,7 @@ impl<'a> AggParser<'a> {
                     show_term_doc_count_error =
                         self.read_bool_value("show_term_doc_count_error")?;
                 }
-                "order" => order = self.parse_terms_order(depth + 1)?,
+                "order" => order = self.parse_terms_order("terms", depth + 1)?,
                 "include" => include = Some(self.parse_terms_filter("include", depth + 1)?),
                 "exclude" => exclude = Some(self.parse_terms_filter("exclude", depth + 1)?),
                 "missing" => missing = Some(self.noted_missing(|p| p.parse_terms_missing())?),
@@ -2183,12 +2183,16 @@ impl<'a> AggParser<'a> {
         })
     }
 
-    fn parse_terms_order(&mut self, depth: usize) -> QuorixResult<Vec<TermsOrderCriterion>> {
+    fn parse_terms_order(
+        &mut self,
+        agg_name: &str,
+        depth: usize,
+    ) -> QuorixResult<Vec<TermsOrderCriterion>> {
         self.check_depth(depth)?;
         let mut criteria = Vec::new();
         match self.peek_ws() {
             Some(b'{') => {
-                self.parse_terms_order_object(&mut criteria, depth + 1)?;
+                self.parse_terms_order_object(agg_name, &mut criteria, depth + 1)?;
             }
             Some(b'[') => {
                 self.parser.read.eat(1);
@@ -2206,7 +2210,7 @@ impl<'a> AggParser<'a> {
                         _ => return Err(self.error("expected order object or `]`")),
                     }
                     first = false;
-                    self.parse_terms_order_object(&mut criteria, depth + 1)?;
+                    self.parse_terms_order_object(agg_name, &mut criteria, depth + 1)?;
                 }
             }
             Some(_) => {
@@ -2219,6 +2223,7 @@ impl<'a> AggParser<'a> {
 
     fn parse_terms_order_object(
         &mut self,
+        agg_name: &str,
         out: &mut Vec<TermsOrderCriterion>,
         depth: usize,
     ) -> QuorixResult<()> {
@@ -2253,7 +2258,17 @@ impl<'a> AggParser<'a> {
             let key = match key_str.as_str() {
                 "_count" => TermsOrderKey::Count,
                 "_key" | "_term" | "_time" => TermsOrderKey::Key,
-                other => TermsOrderKey::SubAgg(other.to_owned()),
+                other => {
+                    crate::bucket_order::check_path(other).map_err(|reason| {
+                        names::failed_field(
+                            agg_name,
+                            "order",
+                            "aggregation_execution_exception",
+                            reason,
+                        )
+                    })?;
+                    TermsOrderKey::SubAgg(other.to_owned())
+                }
             };
             out.push(TermsOrderCriterion::new(key, dir));
         }
@@ -2584,7 +2599,7 @@ impl<'a> AggParser<'a> {
                 }
                 "keyed" => keyed = self.read_bool_value("keyed")?,
                 "missing" => missing = self.read_missing_number()?,
-                "order" => order = self.parse_terms_order(depth + 1)?,
+                "order" => order = self.parse_terms_order("histogram", depth + 1)?,
                 other => {
                     self.other_param(
                         "histogram",
@@ -2717,7 +2732,7 @@ impl<'a> AggParser<'a> {
                 "format" => format = Some(self.read_date_format()?),
                 "keyed" => keyed = self.read_bool_value("keyed")?,
                 "missing" => missing = Some(self.noted_missing(|p| p.read_date_bound("missing"))?),
-                "order" => order = self.parse_terms_order(depth + 1)?,
+                "order" => order = self.parse_terms_order("date_histogram", depth + 1)?,
                 other => {
                     self.other_param(
                         "date_histogram",
@@ -5142,7 +5157,7 @@ impl<'a> AggParser<'a> {
                     spec.show_term_doc_count_error =
                         self.read_bool_value("multi_terms.show_term_doc_count_error")?
                 }
-                "order" => spec.order = self.parse_terms_order(depth + 1)?,
+                "order" => spec.order = self.parse_terms_order("multi_terms", depth + 1)?,
                 "collect_mode" => {
                     let mode = self.read_string()?;
                     spec.collect_mode = match mode.as_str() {

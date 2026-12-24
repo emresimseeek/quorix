@@ -302,7 +302,7 @@ where
         per_seg[seg_idx] = docs;
     }
 
-    let sub_res = if !sub_aggs.is_empty() && doc_count > 0 {
+    let sub_res = if !sub_aggs.is_empty() {
         run_doc_list_sub_aggs(
             sub_aggs,
             segments,
@@ -364,7 +364,7 @@ where
         per_seg[seg_idx] = parents;
     }
 
-    let sub_res = if !sub_aggs.is_empty() && doc_count > 0 {
+    let sub_res = if !sub_aggs.is_empty() {
         run_doc_list_sub_aggs(
             sub_aggs,
             segments,
@@ -399,7 +399,7 @@ fn sub_result(
     per_seg: &[Vec<u32>],
     doc_count: u64,
 ) -> QuorixResult<SingleBucketResult> {
-    let sub_res = if !sub_aggs.is_empty() && doc_count > 0 {
+    let sub_res = if !sub_aggs.is_empty() {
         run_doc_list_sub_aggs(sub_aggs, segments, sec, ctx, per_seg)?
     } else {
         BTreeMap::new()
