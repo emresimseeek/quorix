@@ -675,6 +675,26 @@ fn add_doc_values_section(
     Ok(())
 }
 
+/// The 4D bounding box key of a triangle: `(min_lat, min_lon, max_lat, max_lon)` or
+/// `(min_x, min_y, max_x, max_y)`.
+fn tri_bbox_key(
+    tri: &quorix_index::lucene_shape::Tri,
+    cartesian: bool,
+) -> [u8; quorix_index::BKD_KEY_BYTES_16] {
+    let xs = tri.v.map(|v| v.0);
+    let ys = tri.v.map(|v| v.1);
+    let (min_x, max_x) = (xs.into_iter().min().unwrap_or(0), xs.into_iter().max().unwrap_or(0));
+    let (min_y, max_y) = (ys.into_iter().min().unwrap_or(0), ys.into_iter().max().unwrap_or(0));
+    let ord = |i: i32| (i as u32) ^ 0x8000_0000;
+    if cartesian {
+        let coder = quorix_index::lucene_shape::Coder::XY;
+        let f = |i: i32| quorix_index::encode_f32_ordered(coder.dec_x(i) as f32).unwrap_or(0);
+        quorix_index::pack_4d_u32(f(min_x), f(min_y), f(max_x), f(max_y))
+    } else {
+        quorix_index::pack_4d_u32(ord(min_y), ord(min_x), ord(max_y), ord(max_x))
+    }
+}
+
 fn add_bkd_section(
     dwpt: &DwptBuffer,
     field_types: &BTreeMap<String, FieldType>,
@@ -718,22 +738,55 @@ fn add_bkd_section(
                         any = true;
                     }
                 }
-                Some(FieldType::GeoShape) => {
-                    let mut builder =
-                        BkdNdFieldBuilder::new(field.field_id(), BkdNdKeyKind::GeoShape)
-                            .map_err(internal)?;
+                Some(kind @ (FieldType::GeoShape | FieldType::XyShape)) => {
+                    let cartesian = *kind == FieldType::XyShape;
+                    let mut builder = BkdNdFieldBuilder::new(
+                        field.field_id(),
+                        if cartesian {
+                            BkdNdKeyKind::XyShapeTri
+                        } else {
+                            BkdNdKeyKind::GeoShapeTri
+                        },
+                    )
+                    .map_err(internal)?;
+                    let coder = if cartesian {
+                        quorix_index::lucene_shape::Coder::XY
+                    } else {
+                        quorix_index::lucene_shape::Coder::GEO
+                    };
                     let mut count = 0usize;
                     for (idx, &doc_id) in kw.doc_ids.iter().enumerate() {
                         let Some(raw) = kw.value_at(idx) else {
                             continue;
                         };
-                        let parsed = if raw.trim_start().starts_with('{') {
-                            quorix_index::parse_geojson(raw)
-                        } else {
-                            quorix_index::parse_wkt(raw)
+                        let Some(parts) = quorix_index::lucene_shape::parts_of_stored(raw, cartesian)
+                        else {
+                            continue;
                         };
-                        if let Ok(geometry) = parsed
-                            && builder.add_geo_shape(doc_id, &geometry).is_ok()
+                        let Ok(tris) = quorix_index::lucene_shape::triangles_of(&parts, coder) else {
+                            continue;
+                        };
+                        for tri in tris {
+                            let key = tri_bbox_key(&tri, cartesian);
+                            builder.add_raw_key_16(doc_id, key).map_err(internal)?;
+                            count += 1;
+                        }
+                    }
+                    if count > 0 {
+                        bkd.add_nd_field_builder(builder).map_err(internal)?;
+                        any = true;
+                    }
+                }
+                Some(FieldType::XyPoint) => {
+                    let mut builder =
+                        BkdNdFieldBuilder::new(field.field_id(), BkdNdKeyKind::XyPoint)
+                            .map_err(internal)?;
+                    let mut count = 0usize;
+                    for (idx, &doc_id) in kw.doc_ids.iter().enumerate() {
+                        if let Some(raw) = kw.value_at(idx)
+                            && let Some((x, y)) = raw.split_once(',')
+                            && let (Ok(x), Ok(y)) = (x.parse::<f32>(), y.parse::<f32>())
+                            && builder.add_xy_point(doc_id, x, y).map_err(internal)?
                         {
                             count += 1;
                         }

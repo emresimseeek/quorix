@@ -14,6 +14,7 @@ mod dynamic_mapping_rules;
 mod float_precision_codecs;
 mod id_primary_index;
 mod knn_on_disk_mapping;
+mod lucene_shape;
 mod mapping_field_types;
 mod mapping_leftovers;
 mod merge_crash_dst;

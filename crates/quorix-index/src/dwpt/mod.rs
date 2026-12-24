@@ -10,6 +10,7 @@ pub mod pool;
 pub mod version_map;
 
 pub use buffer::{
+    next_flush_order_tick, with_flush_order,
     BkdPointBuffer, DocValuesColumn, DwptBuffer, DwptDocument, DwptFieldKind, DwptFieldValue,
     FieldBuffer, FielddataFilter, KeywordDocValues, NestedChild, NumericDocValues,
     StoredSourceArena, TermDictArena, TermEntry, TextFieldOptions,

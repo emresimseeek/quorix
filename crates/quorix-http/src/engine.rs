@@ -2496,7 +2496,11 @@ fn sync_doc_values_from_mapping(shard: &IndexShard, mapping: &IndexMapping) {
                 // Shapes keep an internal column that feeds the shape index.
                 pool.set_field_doc_values(
                     field_id,
-                    field.doc_values || field.field_type == FieldType::GeoShape,
+                    field.doc_values
+                        || matches!(
+                            field.field_type,
+                            FieldType::GeoShape | FieldType::XyShape | FieldType::XyPoint
+                        ),
                 );
                 pool.set_field_text_options(field_id, &quorix_index::text_field_options(field));
             }
@@ -4273,7 +4277,10 @@ impl SingleNodeEngine {
             collect("", &metadata.mapping.fields, &mut all_fields);
             for (path, field) in all_fields {
                 if !field.doc_values
-                    && field.field_type != FieldType::GeoShape
+                    && !matches!(
+                        field.field_type,
+                        FieldType::GeoShape | FieldType::XyShape | FieldType::XyPoint
+                    )
                     && let Some(field_id) = registry.get(&path)
                 {
                     pool_inner.set_field_doc_values(field_id, false);
@@ -5884,7 +5891,18 @@ impl SingleNodeEngine {
         let file_backed = state.sink.file_store().is_some();
         let mut newly_flushed: Vec<(SegmentUlid, u32, Arc<[u8]>, u128)> = Vec::new();
         let mut newly_persisted = false;
-        for ulid in flushed.iter() {
+        // The segments of this refresh join in the order of their documents' requests.
+        let mut in_order: Vec<SegmentUlid> = infos
+            .iter()
+            .map(|i| i.segment_ulid)
+            .filter(|u| flushed.contains(u))
+            .collect();
+        for &u in &flushed {
+            if !in_order.contains(&u) {
+                in_order.push(u);
+            }
+        }
+        for ulid in in_order.iter() {
             if state.registered_flushes.contains(ulid) || held_back.contains(ulid) {
                 continue;
             }
@@ -7267,25 +7285,32 @@ impl SingleNodeEngine {
         let workers = workers.min(pool.config().threads + 1).max(1);
         let chunk_size = inputs.len().div_ceil(workers);
         let chunks: Vec<&[BulkIndexInput<'_>]> = inputs.chunks(chunk_size).collect();
+        let tick = quorix_index::dwpt::next_flush_order_tick();
         let last = chunks.len() - 1;
         let mut parts: Vec<Option<Part>> = Vec::with_capacity(chunks.len());
-        for chunk in &chunks[..last] {
+        for (chunk_idx, chunk) in chunks[..last].iter().enumerate() {
             let owned: Vec<BulkIndexInput<'static>> =
                 chunk.iter().map(BulkIndexInput::to_static).collect();
             let worker_target = Arc::clone(target);
             parts.push(
-                pool.try_execute(move || run_bulk_worker(&worker_target, &owned, false))
+                pool.try_execute(move || {
+                    quorix_index::dwpt::with_flush_order(tick, chunk_idx as u64, || {
+                        run_bulk_worker(&worker_target, &owned, false)
+                    })
+                })
                     .ok()
                     .map(|handle| Part::Pooled(handle, chunk.len())),
             );
         }
         parts.push(None);
         // Rejected chunks and the last chunk run here while the pool works on the others.
-        for (part, chunk) in parts.iter_mut().zip(&chunks) {
+        for (chunk_idx, (part, chunk)) in parts.iter_mut().zip(&chunks).enumerate() {
             if part.is_none() {
                 *part = Some(Part::Ready(
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        run_bulk_worker(target, chunk, false)
+                        quorix_index::dwpt::with_flush_order(tick, chunk_idx as u64, || {
+                            run_bulk_worker(target, chunk, false)
+                        })
                     }))
                     .unwrap_or_else(|_| {
                         (0..chunk.len())
@@ -13609,6 +13634,12 @@ fn check_geo_field(
     let Some(mapped) = lookup_mapping_field(mapping, field) else {
         if ignore_unmapped {
             return Ok(Query::MatchNone(quorix_query::MatchNoneQuery));
+        }
+        if field == "_id" && matches!(query_name, "geo_shape" | "xy_shape") {
+            return Err(QuorixError::QueryShard {
+                reason: format!("Field [_id] is of unsupported type [_id] for [{query_name}] query"),
+                cause: None,
+            });
         }
         let reason = match query_name {
             "geo_polygon" => format!("failed to find geo_point field [{field}]"),
