@@ -3380,10 +3380,7 @@ mod tests {
 
     #[test]
     fn hit_members_follow_opensearch_order() {
-        use quorix_common::SearchHit;
-        use std::collections::BTreeMap;
-
-        let mut extras = BTreeMap::new();
+        let mut extras = serde_json::Map::new();
         extras.insert("_shard".to_owned(), serde_json::json!("[idx][0]"));
         extras.insert("_node".to_owned(), serde_json::json!("n1"));
         extras.insert("_version".to_owned(), serde_json::json!(2));
@@ -3395,20 +3392,15 @@ mod tests {
         extras.insert("matched_queries".to_owned(), serde_json::json!(["q1"]));
 
         let result = EngineSearchResult {
-            took_ms: 1,
-            timed_out: false,
-            shards_total: 1,
-            shards_successful: 1,
-            shards_skipped: 0,
-            shards_failed: 0,
-            shard_failures: Vec::new(),
-            response: quorix_common::SearchResponse {
-                total_hits: quorix_common::TotalHits {
+            response: quorix_search::SearchResponse {
+                took_ms: 1,
+                timed_out: false,
+                total_hits: quorix_search::TotalHits {
                     value: 1,
                     relation: TotalHitsRelation::Eq,
                 },
                 max_score: Some(1.0),
-                hits: vec![SearchHit {
+                hits: vec![quorix_search::SearchHit {
                     index: "idx".to_owned(),
                     id: "1".to_owned(),
                     score: Some(1.0),
@@ -3417,17 +3409,20 @@ mod tests {
                     sort: br#"[1]"#.to_vec(),
                     explanation: Some(br#"{"value":1.0}"#.to_vec()),
                 }],
-                aggregations: Vec::new(),
+                rag_answer: None,
             },
-            hit_extras: vec![Some(extras)],
             hit_indices: Vec::new(),
+            shards_total: 1,
+            aggregations_json: None,
+            pipeline_telemetry: None,
+            profile: None,
+            hit_extras: vec![Some(extras)],
+            terminated_early: false,
             omit_hit_id: false,
-            pit_id: None,
-            terminated_early: None,
+            suggest_json: None,
+            failures: Vec::new(),
+            shards_skipped: 0,
             num_reduce_phases: None,
-            clusters: None,
-            suggest_json: Vec::new(),
-            profile_json: Vec::new(),
         };
 
         let mut out = Vec::new();
