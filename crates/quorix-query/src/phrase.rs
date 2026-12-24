@@ -1065,6 +1065,12 @@ fn prepare_phrase_state<'a>(
         return Ok(state);
     }
 
+    // On the hidden `._index_prefix` field, OpenSearch allows single-term queries (TermQuery)
+    // but returns MatchNoDocsQuery for multi-term phrase / phrase_prefix queries.
+    if field.ends_with(quorix_index::INDEX_PREFIX_SUFFIX) && group_phrase_slots(&tokens).len() > 1 {
+        return Ok(ResolvedPhraseEntry::empty_placeholder());
+    }
+
     // Use the hidden `._index_phrase` shingle field when present in this segment (1.0.0 segments
     // fall back to the parent field). FLS was already checked on the parent field above.
     let phrase_field_name;

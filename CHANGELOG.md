@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `match_phrase` on `text` fields with `index_phrases` and synonyms now scores like OpenSearch
   ([#71](https://github.com/emresimseeek/quorix/issues/71)).
+- `multi_match` over `*` with `phrase`, `phrase_prefix`, or `bool_prefix` now scores like OpenSearch when a `text`
+  field has `index_prefixes` ([#72](https://github.com/emresimseeek/quorix/issues/72)).
 - Deleting a document that does not exist now counts as an operation with its own `_seq_no` and incrementing `_version`
   while its tombstone is kept, matching OpenSearch
   ([#69](https://github.com/emresimseeek/quorix/issues/69)).

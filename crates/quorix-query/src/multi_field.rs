@@ -541,17 +541,33 @@ fn rewrite_multi_match_leaves(
             let should = fields
                 .into_iter()
                 .map(|f| {
-                    Query::MatchBoolPrefix(MatchBoolPrefixQuery {
-                        lenient,
-                        field: f.name,
-                        query: q.query.clone(),
-                        operator: q.operator,
-                        minimum_should_match: q.minimum_should_match.clone(),
-                        analyzer: q.analyzer.clone(),
-                        fuzzy: q.fuzzy.clone(),
-                        boost: f.boost,
-                        mapping_boost: 1.0,
-                    })
+                    if f.name.ends_with(quorix_index::INDEX_PREFIX_SUFFIX) {
+                        // OpenSearch runs bool_prefix on `._index_prefix` as plain BM25 term queries.
+                        Query::Match(MatchQuery {
+                            field: f.name,
+                            query: q.query.clone(),
+                            operator: q.operator,
+                            minimum_should_match: q.minimum_should_match.clone(),
+                            analyzer: q.analyzer.clone(),
+                            zero_terms_query: ZeroTermsQuery::None,
+                            fuzzy: q.fuzzy.clone(),
+                            lenient,
+                            boost: f.boost,
+                            auto_generate_synonyms_phrase_query: true,
+                        })
+                    } else {
+                        Query::MatchBoolPrefix(MatchBoolPrefixQuery {
+                            lenient,
+                            field: f.name,
+                            query: q.query.clone(),
+                            operator: q.operator,
+                            minimum_should_match: q.minimum_should_match.clone(),
+                            analyzer: q.analyzer.clone(),
+                            fuzzy: q.fuzzy.clone(),
+                            boost: f.boost,
+                            mapping_boost: 1.0,
+                        })
+                    }
                 })
                 .collect();
             Query::Bool(BoolQuery {
