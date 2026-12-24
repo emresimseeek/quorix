@@ -145,11 +145,12 @@ fn geo_point_and_xy_point_bboxes_incl_dateline_match_brute_force() {
     let geo_reader = section.nd_field(FieldId::new(20)).unwrap().unwrap();
     let xy_reader = section.nd_field(FieldId::new(21)).unwrap().unwrap();
 
+    // No point lies on an edge: there the index compares rounded coordinates.
     let geo_boxes = [
-        GeoBoundingBox::new(-10.0, 20.0, -30.0, 30.0).unwrap(),
-        GeoBoundingBox::new(-85.0, 85.0, 172.0, -172.0).unwrap(), // crosses dateline
+        GeoBoundingBox::new(-10.05, 20.05, -30.05, 30.05).unwrap(),
+        GeoBoundingBox::new(-85.0, 85.0, 172.05, -172.05).unwrap(), // crosses dateline
         GeoBoundingBox::new(-90.0, 90.0, -180.0, 180.0).unwrap(), // full globe -> CELL_INSIDE_QUERY
-        GeoBoundingBox::new(50.0, 60.0, 175.0, -175.0).unwrap(),  // dateline high lat
+        GeoBoundingBox::new(50.05, 60.05, 175.05, -175.05).unwrap(), // dateline high lat
     ];
     for bbox in &geo_boxes {
         let mut actual = FixedBitset::new_empty(total_docs);

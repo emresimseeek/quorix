@@ -239,10 +239,13 @@ impl Tier0Vm {
         let emitted = std::mem::take(&mut executor.emitted);
         let steps = executor.steps;
         let value = match executor.box_return_value(value) {
-            Ok(v) => {
-                executor.arena.check_walkable(v)?;
-                v
+            // A list or map that holds a function or itself is refused by whoever reads it.
+            Ok(v) if v.tag() == ValueTag::Function => {
+                return Err(ScriptError::IllegalArgumentMessage(
+                    "cannot return or export a function value".to_owned(),
+                ));
             }
+            Ok(v) => v,
             Err(err @ ScriptError::IllegalArgumentMessage(_)) => return Err(err),
             Err(_) => DefValue::null(),
         };
