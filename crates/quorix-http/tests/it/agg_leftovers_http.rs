@@ -245,3 +245,35 @@ async fn scripted_metric_takes_stored_and_inline_script_objects() {
     assert_eq!(out["aggregations"]["m"]["value"], 70);
     n.shutdown().await;
 }
+
+#[tokio::test]
+async fn top_hits_below_nested_shows_the_fields_of_the_nested_documents() {
+    let n = node().await;
+    index(
+        &n,
+        json!({"c": {"type": "nested", "properties": {
+            "who": {"type": "keyword"}, "stars": {"type": "integer"}
+        }}}),
+        &[&[(
+            "1",
+            json!({"c": [{"who": "a", "stars": 1}, {"who": "b", "stars": 2}]}),
+        )]],
+    )
+    .await;
+    let out = search(
+        &n,
+        json!({"size": 0, "aggs": {"c": {"nested": {"path": "c"}, "aggs": {"top": {"top_hits": {
+            "size": 5,
+            "sort": [{"c.stars": "desc"}],
+            "docvalue_fields": ["c.who"],
+            "fields": ["c.stars"],
+            "script_fields": {"twice": {"script": "doc['c.stars'].value * 2"}}
+        }}}}}}),
+    )
+    .await;
+    let hits = &out["aggregations"]["c"]["top"]["hits"]["hits"];
+    assert_eq!(hits[0]["fields"]["c.who"], json!(["b"]), "{hits}");
+    assert_eq!(hits[0]["fields"]["twice"], json!([4]), "{hits}");
+    assert_eq!(hits[1]["fields"]["c.who"], json!(["a"]), "{hits}");
+    n.shutdown().await;
+}

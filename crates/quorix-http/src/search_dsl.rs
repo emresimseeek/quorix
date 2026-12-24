@@ -2645,7 +2645,16 @@ fn visit_top_hits(
     }
 }
 
-/// Hit data the search layer computed for one `top_hits` aggregation, by document id.
+/// Names one hit: its document id, and for a nested hit its `_nested` place after a zero byte.
+pub(crate) fn top_hit_key(hit: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    let id = hit.get("_id")?.as_str()?;
+    Some(match hit.get("_nested") {
+        Some(nested) => format!("{id}\0{nested}"),
+        None => id.to_owned(),
+    })
+}
+
+/// Hit data the search layer computed for one `top_hits` aggregation, by [`top_hit_key`].
 pub type TopHitsExtras =
     std::collections::HashMap<String, serde_json::Map<String, serde_json::Value>>;
 
@@ -2655,7 +2664,7 @@ pub type TopHitsResolver<'a> =
 
 /// Adds what only the search layer can compute (highlights, explanations, script fields,
 /// formatted fields, versions) to the hits of every `top_hits` aggregation. `resolve` gets the
-/// aggregation path, its options and the ids of all its hits. `inner_hits` tells that the query
+/// aggregation path, its options and the keys of all its hits. `inner_hits` tells that the query
 /// has inner hits, which every top hit shows.
 pub fn enrich_top_hits_in_aggregations(
     json: &str,
@@ -2689,9 +2698,8 @@ pub fn enrich_top_hits_in_aggregations(
             .or_insert_with(|| (spec.clone(), Vec::new()));
         entry.1.extend(
             hits.iter()
-                .filter(|hit| hit.get("_nested").is_none())
-                .filter_map(|hit| hit.get("_id").and_then(serde_json::Value::as_str))
-                .map(str::to_owned),
+                .filter_map(serde_json::Value::as_object)
+                .filter_map(top_hit_key),
         );
     });
     if wanted.is_empty() {
@@ -2714,21 +2722,18 @@ pub fn enrich_top_hits_in_aggregations(
             return;
         };
         for hit in hits.iter_mut().filter_map(serde_json::Value::as_object_mut) {
-            let Some(id) = hit.get("_id").and_then(serde_json::Value::as_str) else {
+            let Some(extra) = top_hit_key(hit).and_then(|key| found.get(&key)) else {
                 continue;
             };
-            let Some(extra) = found.get(id) else {
-                continue;
-            };
-            if hit.contains_key("_nested") {
-                continue;
-            }
-            if !spec.version {
-                hit.remove("_version");
-            }
-            if !spec.seq_no_primary_term {
-                hit.remove("_seq_no");
-                hit.remove("_primary_term");
+            // A nested hit only takes its fields from the search layer.
+            if !hit.contains_key("_nested") {
+                if !spec.version {
+                    hit.remove("_version");
+                }
+                if !spec.seq_no_primary_term {
+                    hit.remove("_seq_no");
+                    hit.remove("_primary_term");
+                }
             }
             for (key, item) in extra {
                 if key == "fields"

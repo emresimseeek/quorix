@@ -2063,6 +2063,118 @@ impl SearchRun<'_> {
         Ok(())
     }
 
+    /// The `fields`, `docvalue_fields` and `script_fields` of nested hits: those of the inner
+    /// hits of a `nested` query over the same root documents.
+    fn nested_top_hits_extras(
+        &self,
+        request: &SearchRequest,
+        spec: &quorix_agg::TopHitsSpec,
+        keys: &[&String],
+        found: &mut TopHitsExtras,
+    ) -> QuorixResult<()> {
+        let mut wanted = serde_json::Map::new();
+        for (name, text) in [
+            ("script_fields", &spec.script_fields),
+            ("fields", &spec.fields),
+            ("docvalue_fields", &spec.docvalue_fields_raw),
+        ] {
+            if let Some(value) = text
+                .as_deref()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok())
+            {
+                wanted.insert(name.to_owned(), value);
+            }
+        }
+        if wanted.is_empty() || keys.is_empty() {
+            return Ok(());
+        }
+        // Root ids by nested path.
+        let mut paths: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+        for key in keys {
+            let Some((id, place)) = key.split_once('\0') else {
+                continue;
+            };
+            let mut level = serde_json::from_str::<serde_json::Value>(place).ok();
+            let mut path = Vec::new();
+            while let Some(mut entry) = level {
+                let Some(field) = entry.get("field").and_then(serde_json::Value::as_str) else {
+                    break;
+                };
+                path.push(field.to_owned());
+                level = entry.get_mut("_nested").map(serde_json::Value::take);
+            }
+            paths.entry(path.join(".")).or_default().push(id);
+        }
+        // Every nested document of a root, not only the first few.
+        wanted.insert("name".to_owned(), "_top".into());
+        wanted.insert("size".to_owned(), 65_536.into());
+        wanted.insert("_source".to_owned(), false.into());
+        let chunk = request.max_result_window.clamp(1, 1000);
+        for (path, mut ids) in paths {
+            ids.sort_unstable();
+            ids.dedup();
+            for part in ids.chunks(chunk) {
+                let body = serde_json::json!({
+                    "size": part.len(),
+                    "_source": false,
+                    "track_total_hits": false,
+                    "query": {"bool": {
+                        "must": {"nested": {
+                            "path": path,
+                            "query": {"match_all": {}},
+                            "inner_hits": wanted,
+                        }},
+                        "filter": {"ids": {"values": part}},
+                    }},
+                });
+                let parsed = parse_search_request_with_limit(
+                    body.to_string().as_bytes(),
+                    &BTreeMap::new(),
+                    self.engine.bool_max_clause_count(),
+                )?;
+                let mut inner = hit_request(&parsed);
+                inner.index_name.clone_from(&request.index_name);
+                inner.derived.clone_from(&request.derived);
+                inner.max_result_window = request.max_result_window;
+                let run = SearchRun {
+                    parsed: &parsed,
+                    named_queries: &[],
+                    named_scores: false,
+                    ..*self
+                };
+                let page = run.execute(&inner, None, false, keep_result)?;
+                let mut bytes = Vec::with_capacity(256);
+                write_hits(&mut bytes, &page.result, true);
+                let hits = serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|err| {
+                    QuorixError::Internal {
+                        reason: format!("failed to render top hits: {err}"),
+                        caused_by: None,
+                    }
+                })?;
+                let roots = hits.get("hits").and_then(serde_json::Value::as_array);
+                for root in roots.into_iter().flatten() {
+                    let nested = root
+                        .pointer("/inner_hits/_top/hits/hits")
+                        .and_then(serde_json::Value::as_array);
+                    for hit in nested
+                        .into_iter()
+                        .flatten()
+                        .filter_map(serde_json::Value::as_object)
+                    {
+                        if let Some(key) = crate::search_dsl::top_hit_key(hit)
+                            && let Some(fields) = hit.get("fields")
+                        {
+                            let extra =
+                                serde_json::Map::from_iter([("fields".to_owned(), fields.clone())]);
+                            found.insert(key, extra);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Runs the normal search over the documents a `top_hits` aggregation returned, so its hits
     /// get highlights, explanations, script fields, formatted fields and versions from the same
     /// code as the hits of the search itself. The scope and security context are those of the
@@ -2079,7 +2191,10 @@ impl SearchRun<'_> {
         };
         let mut found = TopHitsExtras::new();
         let chunk = request.max_result_window.clamp(1, 1000);
-        let mut unique: Vec<&String> = ids.iter().collect();
+        let (nested_keys, ids): (Vec<&String>, Vec<&String>) =
+            ids.iter().partition(|key| key.contains('\0'));
+        self.nested_top_hits_extras(request, spec, &nested_keys, &mut found)?;
+        let mut unique: Vec<&String> = ids;
         unique.sort();
         unique.dedup();
         for part in unique.chunks(chunk) {
