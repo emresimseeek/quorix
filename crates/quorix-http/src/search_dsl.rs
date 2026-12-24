@@ -1702,10 +1702,13 @@ fn apply_body(
                 let n = match value {
                     ArenaValue::Number(num) => num
                         .as_i64()
+                        .or_else(|| num.as_f64().map(|f| f as i64))
                         .ok_or_else(|| parse_err("[terminate_after] must be an integer"))?,
-                    ArenaValue::Str(s) => s
-                        .parse::<i64>()
-                        .map_err(|_| parse_err("[terminate_after] must be an integer"))?,
+                    ArenaValue::Str(s) => {
+                        s.parse::<i64>().map_err(|_| QuorixError::IllegalArgument {
+                            reason: format!("For input string: \"{s}\""),
+                        })?
+                    }
                     _ => return Err(parse_err("[terminate_after] must be an integer")),
                 };
                 *terminate_after = Some(if n < 0 { 0 } else { n as u64 });

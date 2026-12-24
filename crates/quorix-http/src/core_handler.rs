@@ -19,7 +19,7 @@ use quorix_common::{
     RootCause, SecurityContext,
 };
 use quorix_index::{ConcurrencyCheck, VersionType};
-use quorix_query::{Query, RangeBound, RangeValue, TermValue};
+use quorix_query::{Query, RangeBound, RangeValue};
 use quorix_search::{SearchRequest, SourceFilter, SourceProjector};
 
 use crate::doc_reads::{
@@ -1129,18 +1129,7 @@ pub(crate) fn validate_query_against_meta(
                 }
             }
         }
-        Query::Term(q) => {
-            reject_rank_feature_field(meta, &q.field)?;
-            if let Some(mapping) = lookup_field_mapping(meta, &q.field)
-                && matches!(mapping.field_type, FieldType::Date | FieldType::DateNanos)
-                && let TermValue::String(raw) = &q.value
-                && !raw.chars().any(|c| c.is_ascii_digit())
-            {
-                return Err(QuorixError::IllegalArgument {
-                    reason: format!("failed to parse date field [{raw}]"),
-                });
-            }
-        }
+        Query::Term(q) => reject_rank_feature_field(meta, &q.field)?,
         Query::Match(q) => reject_rank_feature_field(meta, &q.field)?,
         Query::RankFeature(q) => {
             if let Some(mapping) = lookup_field_mapping(meta, &q.field) {
@@ -3021,8 +3010,11 @@ pub(crate) fn run_search(
                 engine.field_or_flat_leaf_type_for_targets(&scope.indices, field)
             })?;
         }
-        // OpenSearch stops collecting hits when only aggregations are asked for.
-        if request.size == 0 {
+        // OpenSearch does not collect the hits of a whole index when only aggregations are asked for.
+        if request.size == 0
+            && matches!(request.query, Query::MatchAll(_))
+            && result.response.total_hits.value > 0
+        {
             result.terminated_early = true;
         }
     }

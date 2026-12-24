@@ -14054,8 +14054,10 @@ fn check_agg_field_type(
         | MetricAggSpec::Min(m)
         | MetricAggSpec::Max(m),
     ) = &spec.kind
-        && let Some(serde_json::Value::String(raw)) =
-            spec.value_sources.first().and_then(|vs| vs.missing.as_ref())
+        && let Some(serde_json::Value::String(raw)) = spec
+            .value_sources
+            .first()
+            .and_then(|vs| vs.missing.as_ref())
         && let Some(fm) = lookup_mapping_field(mapping, &m.field)
         && matches!(
             fm.field_type,

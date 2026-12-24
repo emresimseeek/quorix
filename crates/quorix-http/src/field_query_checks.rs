@@ -124,23 +124,32 @@ fn check_field_value(meta: &IndexMetadata, field: &str, text: &str) -> QuorixRes
                 },
             ));
         }
-        FieldType::Ip if trimmed.parse::<std::net::IpAddr>().is_err() => {
-            return Err(query_shard(format!(
-                "failed to create query: '{text}' is not an IP string literal."
-            )));
+        FieldType::Ip if !is_address_or_network(trimmed) => {
+            return Err(QuorixError::query_creation_failed(
+                QuorixError::IllegalArgument {
+                    reason: format!("'{text}' is not an IP string literal."),
+                },
+            ));
         }
         FieldType::Date | FieldType::DateNanos => {
-            let valid = quorix_index::parse_explicit_date_str(trimmed).is_some()
-                || quorix_index::parse_explicit_date_epoch_millis(trimmed).is_some();
-            if !valid {
-                return Err(query_shard(format!(
-                    "failed to parse date field [{text}] with format [strict_date_optional_time||epoch_millis]"
-                )));
-            }
+            crate::range_strict::check_date_text(meta, field, text)?;
         }
         _ => {}
     }
     Ok(())
+}
+
+/// `10.0.0.1`, `::1` or `10.0.0.0/8`.
+fn is_address_or_network(text: &str) -> bool {
+    use std::net::IpAddr;
+    let Some((address, length)) = text.split_once('/') else {
+        return text.parse::<IpAddr>().is_ok();
+    };
+    match (address.parse::<IpAddr>(), length.parse::<u8>()) {
+        (Ok(IpAddr::V4(_)), Ok(length)) => length <= 32,
+        (Ok(IpAddr::V6(_)), Ok(length)) => length <= 128,
+        _ => false,
+    }
 }
 
 fn is_range_field_type(meta: &IndexMetadata, field: &str) -> bool {
@@ -339,6 +348,8 @@ pub(crate) fn check_field_queries(meta: &IndexMetadata, query: &Query) -> Quorix
             check_field_query(meta, "term", &q.field)?;
             if is_range_field_type(meta, &q.field) {
                 check_field_value(meta, &q.field, q.value.as_term_string().as_ref())?;
+            } else if let TermValue::String(text) = &q.value {
+                crate::range_strict::check_date_text(meta, &q.field, text)?;
             }
             if is_unsigned_long(meta, &q.field) {
                 check_unsigned_term(&q.value)?;
@@ -351,6 +362,12 @@ pub(crate) fn check_field_queries(meta: &IndexMetadata, query: &Query) -> Quorix
             if is_range_field_type(meta, &q.field) {
                 for value in &q.values {
                     check_field_value(meta, &q.field, value.as_term_string().as_ref())?;
+                }
+            } else if is_date_field_type(meta, &q.field) {
+                for value in &q.values {
+                    if let TermValue::String(text) = value {
+                        crate::range_strict::check_date_text(meta, &q.field, text)?;
+                    }
                 }
             }
             if is_unsigned_long(meta, &q.field) {
@@ -372,7 +389,7 @@ pub(crate) fn check_field_queries(meta: &IndexMetadata, query: &Query) -> Quorix
         Query::Match(q) => {
             if !q.lenient {
                 check_field_query(meta, "match", &q.field)?;
-                if is_range_field_type(meta, &q.field) {
+                if is_range_field_type(meta, &q.field) || is_date_field_type(meta, &q.field) {
                     check_field_value(meta, &q.field, &q.query)?;
                 }
             }
@@ -402,10 +419,7 @@ pub(crate) fn check_field_queries(meta: &IndexMetadata, query: &Query) -> Quorix
                     let field = strip_field_boost(field_spec);
                     if !field.contains('*') {
                         check_field_query(meta, kind, field)?;
-                        if is_range_field_type(meta, field)
-                            || (q.query_type == MultiMatchType::Phrase
-                                && is_date_field_type(meta, field))
-                        {
+                        if is_range_field_type(meta, field) || is_date_field_type(meta, field) {
                             check_field_value(meta, field, &q.query)?;
                         }
                     }
@@ -694,16 +708,33 @@ mod tests {
     use quorix_common::FieldMapping;
 
     fn test_meta() -> IndexMetadata {
-        let mut meta = IndexMetadata::new("t", "u");
+        let mut meta = IndexMetadata {
+            uuid: quorix_common::IndexUuid::from_bytes([1; 16]),
+            name: "t".to_owned(),
+            settings: quorix_common::IndexSettings::default(),
+            mapping: quorix_common::IndexMapping::default(),
+            shards: std::sync::Arc::from([]),
+            allocation: Default::default(),
+        };
         for (name, ft) in [
             ("d", FieldType::Date),
             ("i", FieldType::Ip),
             ("b", FieldType::Boolean),
         ] {
             meta.mapping
-                .properties
+                .fields
                 .insert(name.to_owned(), FieldMapping::new(name, ft));
         }
+        let mut formatted = FieldMapping::new("f", FieldType::Date);
+        formatted.meta = Some(
+            [(
+                quorix_index::mapping::FIELD_META_DATE_FORMAT.to_owned(),
+                "dd/MM/yyyy".to_owned(),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        meta.mapping.fields.insert("f".to_owned(), formatted);
         meta
     }
 
@@ -716,6 +747,15 @@ mod tests {
             (r#"{"match_bool_prefix":{"i":"10.0.0.1"}}"#, true),
             (r#"{"match_phrase":{"d":"abc"}}"#, false),
             (r#"{"match_phrase":{"d":"2026-01-01"}}"#, true),
+            (r#"{"match_phrase":{"d":"now-1d/d"}}"#, true),
+            (r#"{"match":{"d":"abc"}}"#, false),
+            (r#"{"match":{"d":{"query":"abc","lenient":true}}}"#, true),
+            (r#"{"term":{"d":"abc"}}"#, false),
+            (r#"{"terms":{"d":["2026-01-01","abc"]}}"#, false),
+            (r#"{"match_phrase":{"f":"31/12/2026"}}"#, true),
+            (r#"{"match_phrase":{"f":"2026-12-31"}}"#, false),
+            (r#"{"match_bool_prefix":{"i":"10.0.0.0/8"}}"#, true),
+            (r#"{"match_bool_prefix":{"i":"10.0.0.0/33"}}"#, false),
             (
                 r#"{"multi_match":{"query":"abc","fields":["d"],"type":"phrase"}}"#,
                 false,

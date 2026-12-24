@@ -101,11 +101,7 @@ fn validate_placement(
                 ),
             });
         }
-        let next_nested = match &spec.kind {
-            AggKind::Nested(_) => true,
-            AggKind::ReverseNested(_) => false,
-            _ => in_nested,
-        };
+        let next_nested = in_nested || matches!(&spec.kind, AggKind::Nested(_));
         let next = match &spec.kind {
             AggKind::Nested(_) | AggKind::Filter(_) | AggKind::ReverseNested(_) => unsafe_parent,
             AggKind::Pipeline(_) => unsafe_parent,
@@ -6990,6 +6986,10 @@ mod validation_tests {
             ),
             (
                 r#"{"c":{"composite":{"sources":[{"a":{"terms":{"field":"k"}}}],"after":{"a":"x"}}}}"#,
+                true,
+            ),
+            (
+                r#"{"n":{"nested":{"path":"c"},"aggs":{"r":{"reverse_nested":{},"aggs":{"s":{"reverse_nested":{}}}}}}}"#,
                 true,
             ),
             (r#"{"g":{"global":{"a":1}}}"#, false),

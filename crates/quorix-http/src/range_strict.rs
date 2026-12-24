@@ -218,20 +218,47 @@ pub fn check(meta: &IndexMetadata, checks: &[RangeCheck]) -> QuorixResult<()> {
         }
         for bound in check.bounds.iter().chain(&check.float_bounds) {
             let float = check.float_bounds.contains(bound);
-            if float || !bound_fits(bound, format) {
-                let anchor = bound.split_once("||").map_or(bound.as_str(), |(a, _)| a);
-                return Err(QuorixError::date_parse_failed(
-                    bound,
-                    format,
-                    &quorix_index::date_text_failure(anchor, format),
-                ));
-            }
-            if mapping.field_type == FieldType::DateNanos
-                && let Some(reason) = nanos_range(bound, format)
-            {
-                return Err(QuorixError::IllegalArgument { reason });
-            }
+            check_text(mapping.field_type, bound, format, float)?;
         }
+    }
+    Ok(())
+}
+
+/// Refuses the text of a `term`, `match` or phrase query that the format of its date field cannot
+/// read. Fields of other types pass.
+pub fn check_date_text(meta: &IndexMetadata, field: &str, text: &str) -> QuorixResult<()> {
+    let Some(mapping) = lookup(meta, field) else {
+        return Ok(());
+    };
+    if !matches!(mapping.field_type, FieldType::Date | FieldType::DateNanos) {
+        return Ok(());
+    }
+    let format = quorix_index::field_date_format(mapping).unwrap_or(DEFAULT_FORMAT);
+    if !quorix_index::is_readable_date_format(format) {
+        return Ok(());
+    }
+    check_text(mapping.field_type, text, format, false)
+}
+
+fn check_text(kind: FieldType, text: &str, format: &str, float: bool) -> QuorixResult<()> {
+    if text.is_empty() {
+        return Err(QuorixError::ParseException {
+            reason: "cannot parse empty date".to_owned(),
+            caused_by: None,
+        });
+    }
+    if float || !bound_fits(text, format) {
+        let anchor = text.split_once("||").map_or(text, |(a, _)| a);
+        return Err(QuorixError::date_parse_failed(
+            text,
+            format,
+            &quorix_index::date_text_failure(anchor, format),
+        ));
+    }
+    if kind == FieldType::DateNanos
+        && let Some(reason) = nanos_range(text, format)
+    {
+        return Err(QuorixError::IllegalArgument { reason });
     }
     Ok(())
 }

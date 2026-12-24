@@ -83,7 +83,6 @@ fn split_yaml_documents(text: &str) -> Vec<&str> {
         if is_doc_start || is_doc_end {
             if has_content {
                 docs.push(&text[start..pos]);
-                has_content = false;
             }
             // The value may start on the line of the marker: `--- []`.
             let inline = is_doc_start && !line[3..].trim_ascii().is_empty();
