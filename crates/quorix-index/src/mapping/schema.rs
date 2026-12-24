@@ -1995,7 +1995,7 @@ fn build_field_mapping(
             index_name,
             leaf_name,
             &raw,
-            &["eager_global_ordinals", "meta"],
+            &["eager_global_ordinals"],
         )?;
     }
 

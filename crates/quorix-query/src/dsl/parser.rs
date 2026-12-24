@@ -6494,6 +6494,15 @@ impl<'de> QueryParser<'de> {
         };
         let shown = quorix_painless::stdlib_math::java_double_to_string;
         if validation_method != crate::geo::GeoValidationMethod::IgnoreMalformed {
+            if tl.lat < br.lat {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!(
+                        "top is below bottom corner: {} vs. {}",
+                        shown(tl.lat),
+                        shown(br.lat)
+                    ),
+                });
+            }
             let same = if tl.lat == br.lat {
                 Some(("top", "bottom", tl.lat, br.lat))
             } else if tl.lat > br.lat && tl.lon == br.lon {

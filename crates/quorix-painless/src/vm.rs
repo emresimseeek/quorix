@@ -440,6 +440,7 @@ impl<'a, 'i> Executor<'a, 'i> {
     }
 
     fn run_until_depth(&mut self, stop_depth: usize) -> Result<RegValue, ScriptError> {
+        let program = self.program;
         loop {
             let (chunk_id, pc) = {
                 let frame = self.frames.last().ok_or(ScriptError::IllegalState)?;
