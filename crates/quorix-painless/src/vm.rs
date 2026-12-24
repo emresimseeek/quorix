@@ -228,6 +228,7 @@ impl Tier0Vm {
             pending_thrown: None,
             pending_error: None,
             steps: 0,
+            native_call_depth: 0,
         };
         let value = executor.run()?;
         let fuel_remaining = executor.ctx.fuel;
@@ -277,6 +278,19 @@ struct MatcherState {
     groups: Vec<Option<String>>,
 }
 
+const MAX_COMPARATOR_DEPTH: u32 = 32;
+const MAX_COLLECTOR_DEPTH: u32 = 32;
+const MAX_NATIVE_CALL_DEPTH: u32 = 8;
+
+fn is_missing_static_method(err: &ScriptError) -> bool {
+    matches!(
+        err,
+        ScriptError::IllegalArgumentMessage(msg)
+            if msg.starts_with("unsupported static method ")
+                || (msg.starts_with("unsupported ") && msg.contains(" static method '"))
+    )
+}
+
 #[derive(Clone)]
 enum ComparatorState {
     Natural,
@@ -284,6 +298,16 @@ enum ComparatorState {
     Function(DefValue),
     Reversed(Box<ComparatorState>),
     ThenComparing(Box<ComparatorState>, Box<ComparatorState>),
+}
+
+impl ComparatorState {
+    fn depth(&self) -> u32 {
+        match self {
+            Self::Natural | Self::KeyExtractor(_) | Self::Function(_) => 1,
+            Self::Reversed(inner) => inner.depth().saturating_add(1),
+            Self::ThenComparing(a, b) => a.depth().max(b.depth()).saturating_add(1),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -303,6 +327,15 @@ enum CollectorSpec {
         classifier: DefValue,
         downstream: Box<CollectorSpec>,
     },
+}
+
+impl CollectorSpec {
+    fn depth(&self) -> u32 {
+        match self {
+            Self::GroupingBy { downstream, .. } => downstream.depth().saturating_add(1),
+            _ => 1,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -372,6 +405,7 @@ struct Executor<'a, 'i> {
     pending_thrown: Option<RegValue>,
     pending_error: Option<ScriptError>,
     steps: u64,
+    native_call_depth: u32,
 }
 
 enum StepOutcome {
@@ -3004,10 +3038,20 @@ impl<'a, 'i> Executor<'a, 'i> {
                 let sep = self.exact_string(arg_at(args, 0)?)?;
                 let source = arg_at(args, 1)?.clone();
                 let items = self.iter_items(source)?;
+                let mut total_bytes = 0usize;
                 let mut parts = Vec::with_capacity(items.len());
-                for item in items {
-                    parts.push(self.stringify(&item)?);
+                for (i, item) in items.iter().enumerate() {
+                    self.spend_fuel()?;
+                    let text = self.stringify(item)?;
+                    let add = text
+                        .len()
+                        .saturating_add(if i > 0 { sep.len() } else { 0 })
+                        .saturating_add(size_of::<String>());
+                    self.arena.charge_native(add)?;
+                    total_bytes = total_bytes.saturating_add(text.len() + if i > 0 { sep.len() } else { 0 });
+                    parts.push(text);
                 }
+                self.arena.charge_native(total_bytes)?;
                 let joined = parts.join(&sep);
                 self.alloc_str_value(&joined)
             }
@@ -4238,6 +4282,8 @@ impl<'a, 'i> Executor<'a, 'i> {
                     0
                 };
                 let parts = s.split(&pattern, limit)?;
+                self.arena
+                    .charge_native(parts.len().saturating_mul(size_of::<DefValue>()))?;
                 let mut defs = Vec::with_capacity(parts.len());
                 for part in parts {
                     defs.push(self.arena.alloc_str(&part)?);
@@ -4415,6 +4461,15 @@ impl<'a, 'i> Executor<'a, 'i> {
                     _ => return Err(ScriptError::TypeError),
                 };
                 let mut items = self.list_items(handle)?;
+                self.arena.charge_native(
+                    items
+                        .len()
+                        .saturating_add(source.len())
+                        .saturating_mul(size_of::<DefValue>()),
+                )?;
+                for _ in &source {
+                    self.spend_fuel()?;
+                }
                 match insert_at {
                     Some(index) => {
                         if index < 0 || index as usize > items.len() {
@@ -4471,6 +4526,8 @@ impl<'a, 'i> Executor<'a, 'i> {
             "sort" => {
                 let mut items = self.list_items(handle)?;
                 let start_len = items.len();
+                self.arena
+                    .charge_native(start_len.saturating_mul(size_of::<DefValue>()))?;
                 if let Some(cmp_arg) = args.first()
                     && !cmp_arg.is_null()
                 {
@@ -4491,9 +4548,12 @@ impl<'a, 'i> Executor<'a, 'i> {
                 let pred = box_value(arg_at(args, 0)?.clone())?;
                 let items = self.list_items(handle)?;
                 let start_len = items.len();
+                self.arena
+                    .charge_native(start_len.saturating_mul(size_of::<DefValue>()))?;
                 let mut kept = Vec::with_capacity(items.len());
                 let mut removed = false;
                 for item in items {
+                    self.spend_fuel()?;
                     let res = self.invoke_closure(pred, &[from_def(item)])?;
                     if self.arena.list_len(handle) != Some(start_len as u32) {
                         return Err(ScriptError::IllegalStateMessage(
@@ -4515,8 +4575,11 @@ impl<'a, 'i> Executor<'a, 'i> {
                 let op = box_value(arg_at(args, 0)?.clone())?;
                 let items = self.list_items(handle)?;
                 let start_len = items.len();
+                self.arena
+                    .charge_native(start_len.saturating_mul(size_of::<DefValue>()))?;
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
+                    self.spend_fuel()?;
                     let res = self.invoke_closure(op, &[from_def(item)])?;
                     if self.arena.list_len(handle) != Some(start_len as u32) {
                         return Err(ScriptError::IllegalStateMessage(
@@ -4564,6 +4627,7 @@ impl<'a, 'i> Executor<'a, 'i> {
                 let items = self.list_items(handle)?;
                 let start_len = items.len();
                 for item in items {
+                    self.spend_fuel()?;
                     let _ = self.invoke_closure(action, &[from_def(item)])?;
                     if self.arena.list_len(handle) != Some(start_len as u32) {
                         return Err(ScriptError::IllegalStateMessage(
@@ -4680,10 +4744,12 @@ impl<'a, 'i> Executor<'a, 'i> {
                     "addAll" => {
                         let mut changed = false;
                         for item in source {
+                            self.spend_fuel()?;
                             if !items
                                 .iter()
                                 .any(|existing| existing.structural_eq(&item, self.arena))
                             {
+                                self.arena.charge_native(size_of::<DefValue>())?;
                                 items.push(item);
                                 changed = true;
                             }
@@ -4877,6 +4943,7 @@ impl<'a, 'i> Executor<'a, 'i> {
                     .ok_or(ScriptError::IllegalState)?;
                 let start_len = entries.len();
                 for (key, value) in entries {
+                    self.spend_fuel()?;
                     let _ = self.invoke_closure(action, &[from_def(key), from_def(value)])?;
                     if self.arena.map_len(handle) != Some(start_len as u32) {
                         return Err(ScriptError::IllegalStateMessage(
@@ -4981,6 +5048,7 @@ impl<'a, 'i> Executor<'a, 'i> {
                     .map_entries(handle)
                     .ok_or(ScriptError::IllegalState)?;
                 for (key, value) in entries {
+                    self.spend_fuel()?;
                     let res = self.invoke_closure(func, &[from_def(key), from_def(value)])?;
                     self.arena.map_insert(handle, key, box_value(res)?)?;
                 }
@@ -5342,6 +5410,8 @@ impl<'a, 'i> Executor<'a, 'i> {
                     0
                 };
                 let parts = PainlessString::new(&input).split(&pattern, limit)?;
+                self.arena
+                    .charge_native(parts.len().saturating_mul(size_of::<DefValue>()))?;
                 let mut defs = Vec::with_capacity(parts.len());
                 for part in parts {
                     defs.push(self.arena.alloc_str(&part)?);
@@ -5725,8 +5795,15 @@ impl<'a, 'i> Executor<'a, 'i> {
             return Err(ScriptError::TypeError);
         };
         match method {
-            "count" => Ok(RegValue::I64(items.len() as i64)),
+            "count" => {
+                for _ in items {
+                    self.spend_fuel()?;
+                }
+                Ok(RegValue::I64(items.len() as i64))
+            }
             "sorted" => {
+                self.arena
+                    .charge_native(items.len().saturating_mul(size_of::<DefValue>()))?;
                 let mut items = items.clone();
                 if let Some(cmp_arg) = args.first()
                     && !cmp_arg.is_null()
@@ -5739,34 +5816,33 @@ impl<'a, 'i> Executor<'a, 'i> {
                 Ok(RegValue::Stream(items))
             }
             "distinct" => {
-                let mut out = Vec::new();
-                for item in items {
-                    if !out
-                        .iter()
-                        .any(|seen: &DefValue| seen.structural_eq(item, self.arena))
-                    {
-                        out.push(*item);
-                    }
-                }
-                Ok(RegValue::Stream(out))
+                let unique = self.dedup_def_values(items)?;
+                Ok(RegValue::Stream(unique))
             }
             "limit" => {
                 let max = self.to_i64(arg_at(args, 0)?)?;
                 let max = usize::try_from(max.max(0)).unwrap_or(usize::MAX);
-                Ok(RegValue::Stream(items.iter().take(max).copied().collect()))
+                let out: Vec<DefValue> = items.iter().take(max).copied().collect();
+                self.arena
+                    .charge_native(out.len().saturating_mul(size_of::<DefValue>()))?;
+                Ok(RegValue::Stream(out))
             }
             "skip" => {
                 let count = self.to_i64(arg_at(args, 0)?)?;
                 let count = usize::try_from(count.max(0)).unwrap_or(usize::MAX);
-                Ok(RegValue::Stream(
-                    items.iter().skip(count).copied().collect(),
-                ))
+                let out: Vec<DefValue> = items.iter().skip(count).copied().collect();
+                self.arena
+                    .charge_native(out.len().saturating_mul(size_of::<DefValue>()))?;
+                Ok(RegValue::Stream(out))
             }
             "findFirst" | "findAny" => Ok(RegValue::Optional(items.first().copied())),
             "map" | "mapToObj" => {
                 let mapper = box_value(arg_at(args, 0)?.clone())?;
+                self.arena
+                    .charge_native(items.len().saturating_mul(size_of::<DefValue>()))?;
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
+                    self.spend_fuel()?;
                     let mapped = self.invoke_closure(mapper, &[from_def(*item)])?;
                     out.push(box_value(mapped)?);
                 }
@@ -5774,8 +5850,11 @@ impl<'a, 'i> Executor<'a, 'i> {
             }
             "mapToInt" => {
                 let mapper = box_value(arg_at(args, 0)?.clone())?;
+                self.arena
+                    .charge_native(items.len().saturating_mul(size_of::<DefValue>()))?;
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
+                    self.spend_fuel()?;
                     let mapped = self.invoke_closure(mapper, &[from_def(*item)])?;
                     out.push(DefValue::from_i32(self.to_i32(&mapped)?));
                 }
@@ -5783,8 +5862,11 @@ impl<'a, 'i> Executor<'a, 'i> {
             }
             "mapToLong" => {
                 let mapper = box_value(arg_at(args, 0)?.clone())?;
+                self.arena
+                    .charge_native(items.len().saturating_mul(size_of::<DefValue>()))?;
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
+                    self.spend_fuel()?;
                     let mapped = self.invoke_closure(mapper, &[from_def(*item)])?;
                     out.push(DefValue::from_i64(self.to_i64(&mapped)?));
                 }
@@ -5792,8 +5874,11 @@ impl<'a, 'i> Executor<'a, 'i> {
             }
             "mapToDouble" => {
                 let mapper = box_value(arg_at(args, 0)?.clone())?;
+                self.arena
+                    .charge_native(items.len().saturating_mul(size_of::<DefValue>()))?;
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
+                    self.spend_fuel()?;
                     let mapped = self.invoke_closure(mapper, &[from_def(*item)])?;
                     out.push(DefValue::from_f64(self.to_f64(&mapped)?));
                 }
@@ -5807,12 +5892,14 @@ impl<'a, 'i> Executor<'a, 'i> {
                 if has_float {
                     let mut sum = 0.0_f64;
                     for item in items {
+                        self.spend_fuel()?;
                         sum += self.to_f64(&from_def(*item))?;
                     }
                     Ok(RegValue::F64(sum))
                 } else {
                     let mut sum = 0_i64;
                     for item in items {
+                        self.spend_fuel()?;
                         sum = sum.wrapping_add(self.to_i64(&from_def(*item))?);
                     }
                     Ok(RegValue::I64(sum))
@@ -5822,8 +5909,10 @@ impl<'a, 'i> Executor<'a, 'i> {
                 let pred = box_value(arg_at(args, 0)?.clone())?;
                 let mut out = Vec::new();
                 for item in items {
+                    self.spend_fuel()?;
                     let res = self.invoke_closure(pred, &[from_def(*item)])?;
                     if self.to_bool(&res)? {
+                        self.arena.charge_native(size_of::<DefValue>())?;
                         out.push(*item);
                     }
                 }
@@ -5833,12 +5922,19 @@ impl<'a, 'i> Executor<'a, 'i> {
                 let mapper = box_value(arg_at(args, 0)?.clone())?;
                 let mut out = Vec::new();
                 for item in items {
+                    self.spend_fuel()?;
                     let res = self.invoke_closure(mapper, &[from_def(*item)])?;
                     match res {
-                        RegValue::Stream(sub) => out.extend(sub),
+                        RegValue::Stream(sub) => {
+                            self.arena
+                                .charge_native(sub.len().saturating_mul(size_of::<DefValue>()))?;
+                            out.extend(sub);
+                        }
                         RegValue::Null => {}
                         other => {
                             for sub in self.iter_items(other)? {
+                                self.spend_fuel()?;
+                                self.arena.charge_native(size_of::<DefValue>())?;
                                 out.push(box_value(sub)?);
                             }
                         }
@@ -5849,6 +5945,7 @@ impl<'a, 'i> Executor<'a, 'i> {
             "anyMatch" => {
                 let pred = box_value(arg_at(args, 0)?.clone())?;
                 for item in items {
+                    self.spend_fuel()?;
                     let res = self.invoke_closure(pred, &[from_def(*item)])?;
                     if self.to_bool(&res)? {
                         return Ok(RegValue::Bool(true));
@@ -5859,6 +5956,7 @@ impl<'a, 'i> Executor<'a, 'i> {
             "allMatch" => {
                 let pred = box_value(arg_at(args, 0)?.clone())?;
                 for item in items {
+                    self.spend_fuel()?;
                     let res = self.invoke_closure(pred, &[from_def(*item)])?;
                     if !self.to_bool(&res)? {
                         return Ok(RegValue::Bool(false));
@@ -5869,6 +5967,7 @@ impl<'a, 'i> Executor<'a, 'i> {
             "noneMatch" => {
                 let pred = box_value(arg_at(args, 0)?.clone())?;
                 for item in items {
+                    self.spend_fuel()?;
                     let res = self.invoke_closure(pred, &[from_def(*item)])?;
                     if self.to_bool(&res)? {
                         return Ok(RegValue::Bool(false));
@@ -5879,6 +5978,7 @@ impl<'a, 'i> Executor<'a, 'i> {
             "forEach" | "forEachOrdered" => {
                 let action = box_value(arg_at(args, 0)?.clone())?;
                 for item in items {
+                    self.spend_fuel()?;
                     let _ = self.invoke_closure(action, &[from_def(*item)])?;
                 }
                 Ok(RegValue::Null)
@@ -5891,6 +5991,7 @@ impl<'a, 'i> Executor<'a, 'i> {
                         return Ok(RegValue::Optional(None));
                     };
                     for item in iter {
+                        self.spend_fuel()?;
                         let res = self.invoke_closure(op, &[from_def(acc), from_def(item)])?;
                         acc = box_value(res)?;
                     }
@@ -5899,6 +6000,7 @@ impl<'a, 'i> Executor<'a, 'i> {
                     let mut acc = box_value(arg_at(args, 0)?.clone())?;
                     let op = box_value(arg_at(args, 1)?.clone())?;
                     for item in items {
+                        self.spend_fuel()?;
                         let res = self.invoke_closure(op, &[from_def(acc), from_def(*item)])?;
                         acc = box_value(res)?;
                     }
@@ -5924,76 +6026,26 @@ impl<'a, 'i> Executor<'a, 'i> {
         }
     }
 
-    fn call_function_tail(
+    fn spend_fuel(&mut self) -> Result<(), ScriptError> {
+        if self.ctx.check_fuel() != SCRIPT_OK {
+            let err = self.ctx.take_error().unwrap_or(ScriptError::FuelExhausted);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn push_closure_frame(
         &mut self,
-        dst: u16,
-        closure: DefValue,
+        chunk_id: usize,
+        captures: Vec<DefValue>,
         args: &[RegValue],
-    ) -> Result<Option<RegValue>, ScriptError> {
-        if closure.is_null() {
-            return Err(ScriptError::NullPointer);
-        }
-        if closure.tag() != ValueTag::Function {
-            return Err(ScriptError::TypeError);
-        }
-        let handle = closure.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
-        let (func_idx, captures) = self
-            .arena
-            .get_function(handle)
-            .ok_or(ScriptError::IllegalState)?;
-        if func_idx & METHOD_REF_FLAG != 0 {
-            let ref_idx = (func_idx & !METHOD_REF_FLAG) as usize;
-            let target = self
-                .program
-                .method_refs
-                .get(ref_idx)
-                .cloned()
-                .ok_or(ScriptError::IllegalState)?;
-            if let MethodRefTarget::ScriptFunction { name } = &target {
-                let found = self
-                    .program
-                    .chunks
-                    .iter()
-                    .enumerate()
-                    .skip(1)
-                    .find(|(_, c)| c.name == *name && c.arity == args.len())
-                    .map(|(idx, c)| (idx, usize::from(c.register_count)));
-                let Some((chunk_id, register_count)) = found else {
-                    return Err(ScriptError::IllegalArgumentMessage(format!(
-                        "unknown helper function '{name}' with {} argument(s)",
-                        args.len()
-                    )));
-                };
-                if self.ctx.enter_call() != SCRIPT_OK {
-                    let err = self
-                        .ctx
-                        .take_error()
-                        .unwrap_or(ScriptError::CallDepthExceeded);
-                    return Err(err);
-                }
-                let mut regs = vec![RegValue::Null; register_count];
-                for (idx, arg) in args.iter().enumerate() {
-                    if let Some(slot) = regs.get_mut(idx) {
-                        *slot = arg.clone();
-                    }
-                }
-                self.frames.push(Frame {
-                    chunk_id,
-                    pc: 0,
-                    regs,
-                    handlers: Vec::new(),
-                    return_dst: Some(dst),
-                    is_main: false,
-                    is_closure_root: false,
-                });
-                return Ok(None);
-            }
-            return self.invoke_method_ref(&target, &captures, args).map(Some);
-        }
+        return_dst: Option<u16>,
+        is_closure_root: bool,
+    ) -> Result<(), ScriptError> {
         let callee = self
             .program
             .chunks
-            .get(func_idx as usize)
+            .get(chunk_id)
             .ok_or(ScriptError::IllegalState)?;
         let register_count = usize::from(callee.register_count);
         let arity = callee.arity;
@@ -6024,14 +6076,87 @@ impl<'a, 'i> Executor<'a, 'i> {
             }
         }
         self.frames.push(Frame {
-            chunk_id: func_idx as usize,
+            chunk_id,
             pc: 0,
             regs,
             handlers: Vec::new(),
-            return_dst: Some(dst),
+            return_dst,
             is_main: false,
-            is_closure_root: false,
+            is_closure_root,
         });
+        Ok(())
+    }
+
+    fn find_script_function(&self, name: &str, arity: usize) -> Result<usize, ScriptError> {
+        self.program
+            .chunks
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, c)| c.name == name && c.arity == arity)
+            .map(|(idx, _)| idx)
+            .ok_or_else(|| {
+                ScriptError::IllegalArgumentMessage(format!(
+                    "unknown helper function '{name}' with {arity} argument(s)"
+                ))
+            })
+    }
+
+    fn dedup_def_values(&mut self, items: &[DefValue]) -> Result<Vec<DefValue>, ScriptError> {
+        let mut unique: Vec<DefValue> = Vec::new();
+        let mut buckets: std::collections::HashMap<i32, Vec<usize>> =
+            std::collections::HashMap::new();
+        for item in items {
+            self.spend_fuel()?;
+            let h = self.hash_walked(&from_def(*item))?;
+            let entry = buckets.entry(h).or_default();
+            let exists = entry
+                .iter()
+                .any(|&idx| unique[idx].structural_eq(item, self.arena));
+            if !exists {
+                self.arena
+                    .charge_native(size_of::<DefValue>() + size_of::<usize>())?;
+                let idx = unique.len();
+                unique.push(*item);
+                entry.push(idx);
+            }
+        }
+        Ok(unique)
+    }
+
+    fn call_function_tail(
+        &mut self,
+        dst: u16,
+        closure: DefValue,
+        args: &[RegValue],
+    ) -> Result<Option<RegValue>, ScriptError> {
+        if closure.is_null() {
+            return Err(ScriptError::NullPointer);
+        }
+        if closure.tag() != ValueTag::Function {
+            return Err(ScriptError::TypeError);
+        }
+        let handle = closure.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+        let (func_idx, captures) = self
+            .arena
+            .get_function(handle)
+            .ok_or(ScriptError::IllegalState)?;
+        if func_idx & METHOD_REF_FLAG != 0 {
+            let ref_idx = (func_idx & !METHOD_REF_FLAG) as usize;
+            let target = self
+                .program
+                .method_refs
+                .get(ref_idx)
+                .cloned()
+                .ok_or(ScriptError::IllegalState)?;
+            if let MethodRefTarget::ScriptFunction { name } = &target {
+                let chunk_id = self.find_script_function(name, args.len())?;
+                self.push_closure_frame(chunk_id, Vec::new(), args, Some(dst), false)?;
+                return Ok(None);
+            }
+            return self.invoke_method_ref(&target, &captures, args).map(Some);
+        }
+        self.push_closure_frame(func_idx as usize, captures, args, Some(dst), false)?;
         Ok(None)
     }
 
@@ -6061,50 +6186,15 @@ impl<'a, 'i> Executor<'a, 'i> {
                 .ok_or(ScriptError::IllegalState)?;
             return self.invoke_method_ref(&target, &captures, args);
         }
-        let callee = self
-            .program
-            .chunks
-            .get(func_idx as usize)
-            .ok_or(ScriptError::IllegalState)?;
-        let register_count = usize::from(callee.register_count);
-        let arity = callee.arity;
-        if captures.len() + args.len() != arity {
-            return Err(ScriptError::IllegalArgumentMessage(format!(
-                "lambda expected {} argument(s), got {}",
-                arity.saturating_sub(captures.len()),
-                args.len()
-            )));
-        }
-        if self.ctx.enter_call() != SCRIPT_OK {
-            let err = self
-                .ctx
-                .take_error()
-                .unwrap_or(ScriptError::CallDepthExceeded);
-            return Err(err);
-        }
-        let mut regs = vec![RegValue::Null; register_count];
-        for (idx, cap) in captures.into_iter().enumerate() {
-            if let Some(slot) = regs.get_mut(idx) {
-                *slot = from_def(cap);
-            }
-        }
-        let base = arity.saturating_sub(args.len());
-        for (idx, arg) in args.iter().enumerate() {
-            if let Some(slot) = regs.get_mut(base + idx) {
-                *slot = arg.clone();
-            }
+        if self.native_call_depth >= MAX_NATIVE_CALL_DEPTH {
+            return Err(ScriptError::CallDepthExceeded);
         }
         let caller_depth = self.frames.len();
-        self.frames.push(Frame {
-            chunk_id: func_idx as usize,
-            pc: 0,
-            regs,
-            handlers: Vec::new(),
-            return_dst: None,
-            is_main: false,
-            is_closure_root: true,
-        });
-        self.run_until_depth(caller_depth)
+        self.push_closure_frame(func_idx as usize, captures, args, None, true)?;
+        self.native_call_depth += 1;
+        let result = self.run_until_depth(caller_depth);
+        self.native_call_depth -= 1;
+        result
     }
 
     fn invoke_method_ref(
@@ -6113,8 +6203,33 @@ impl<'a, 'i> Executor<'a, 'i> {
         captures: &[DefValue],
         args: &[RegValue],
     ) -> Result<RegValue, ScriptError> {
+        if self.native_call_depth >= MAX_NATIVE_CALL_DEPTH {
+            return Err(ScriptError::CallDepthExceeded);
+        }
         match target {
-            MethodRefTarget::Constructor { class } => self.new_object(class, args),
+            MethodRefTarget::ScriptFunction { name } => {
+                let chunk_id = self.find_script_function(name, args.len())?;
+                let caller_depth = self.frames.len();
+                self.push_closure_frame(chunk_id, Vec::new(), args, None, true)?;
+                self.native_call_depth += 1;
+                let result = self.run_until_depth(caller_depth);
+                self.native_call_depth -= 1;
+                result
+            }
+            MethodRefTarget::Constructor { class } => {
+                if self.ctx.enter_call() != SCRIPT_OK {
+                    let err = self
+                        .ctx
+                        .take_error()
+                        .unwrap_or(ScriptError::CallDepthExceeded);
+                    return Err(err);
+                }
+                self.native_call_depth += 1;
+                let result = self.new_object(class, args);
+                self.native_call_depth -= 1;
+                self.ctx.exit_call();
+                result
+            }
             MethodRefTarget::Instance { method } => {
                 let recv = captures.first().copied().ok_or(ScriptError::IllegalState)?;
                 let site = CallSite {
@@ -6124,48 +6239,6 @@ impl<'a, 'i> Executor<'a, 'i> {
                     return_type: crate::ir::PainlessType::Def,
                     is_static: false,
                 };
-                self.invoke_method(&site, from_def(recv), args)
-            }
-            MethodRefTarget::TypeMethod { class, method } => {
-                let static_site = CallSite {
-                    owner: class.clone(),
-                    method: method.clone(),
-                    arity: args.len(),
-                    return_type: crate::ir::PainlessType::Def,
-                    is_static: true,
-                };
-                if let Ok(result) = self.invoke_static(&static_site, args) {
-                    return Ok(result);
-                }
-                let Some((recv, rest)) = args.split_first() else {
-                    return Err(ScriptError::IllegalArgumentMessage(format!(
-                        "method reference {class}::{method} missing receiver argument"
-                    )));
-                };
-                let site = CallSite {
-                    owner: class.clone(),
-                    method: method.clone(),
-                    arity: rest.len(),
-                    return_type: crate::ir::PainlessType::Def,
-                    is_static: false,
-                };
-                self.invoke_method(&site, recv.clone(), rest)
-            }
-            MethodRefTarget::ScriptFunction { name } => {
-                let found = self
-                    .program
-                    .chunks
-                    .iter()
-                    .enumerate()
-                    .skip(1)
-                    .find(|(_, c)| c.name == *name && c.arity == args.len())
-                    .map(|(idx, c)| (idx, usize::from(c.register_count)));
-                let Some((chunk_id, register_count)) = found else {
-                    return Err(ScriptError::IllegalArgumentMessage(format!(
-                        "unknown helper function '{name}' with {} argument(s)",
-                        args.len()
-                    )));
-                };
                 if self.ctx.enter_call() != SCRIPT_OK {
                     let err = self
                         .ctx
@@ -6173,23 +6246,52 @@ impl<'a, 'i> Executor<'a, 'i> {
                         .unwrap_or(ScriptError::CallDepthExceeded);
                     return Err(err);
                 }
-                let mut regs = vec![RegValue::Null; register_count];
-                for (idx, arg) in args.iter().enumerate() {
-                    if let Some(slot) = regs.get_mut(idx) {
-                        *slot = arg.clone();
-                    }
+                self.native_call_depth += 1;
+                let result = self.invoke_method(&site, from_def(recv), args);
+                self.native_call_depth -= 1;
+                self.ctx.exit_call();
+                result
+            }
+            MethodRefTarget::TypeMethod { class, method } => {
+                if self.ctx.enter_call() != SCRIPT_OK {
+                    let err = self
+                        .ctx
+                        .take_error()
+                        .unwrap_or(ScriptError::CallDepthExceeded);
+                    return Err(err);
                 }
-                let caller_depth = self.frames.len();
-                self.frames.push(Frame {
-                    chunk_id,
-                    pc: 0,
-                    regs,
-                    handlers: Vec::new(),
-                    return_dst: None,
-                    is_main: false,
-                    is_closure_root: true,
-                });
-                self.run_until_depth(caller_depth)
+                self.native_call_depth += 1;
+                let result = (|| {
+                    let static_site = CallSite {
+                        owner: class.clone(),
+                        method: method.clone(),
+                        arity: args.len(),
+                        return_type: crate::ir::PainlessType::Def,
+                        is_static: true,
+                    };
+                    match self.invoke_static(&static_site, args) {
+                        Ok(value) => Ok(value),
+                        Err(err) if is_missing_static_method(&err) => {
+                            let Some((recv, rest)) = args.split_first() else {
+                                return Err(ScriptError::IllegalArgumentMessage(format!(
+                                    "method reference {class}::{method} missing receiver argument"
+                                )));
+                            };
+                            let site = CallSite {
+                                owner: class.clone(),
+                                method: method.clone(),
+                                arity: rest.len(),
+                                return_type: crate::ir::PainlessType::Def,
+                                is_static: false,
+                            };
+                            self.invoke_method(&site, recv.clone(), rest)
+                        }
+                        Err(err) => Err(err),
+                    }
+                })();
+                self.native_call_depth -= 1;
+                self.ctx.exit_call();
+                result
             }
         }
     }
@@ -6270,6 +6372,7 @@ impl<'a, 'i> Executor<'a, 'i> {
         let mut i = 0usize;
         let mut j = mid;
         while i < mid && j < len {
+            self.spend_fuel()?;
             let ord = self.eval_comparator(cmp, values[i], values[j])?;
             if let Some((handle, expected_len)) = guard
                 && self.arena.list_len(handle) != Some(expected_len as u32)
@@ -6327,9 +6430,16 @@ impl<'a, 'i> Executor<'a, 'i> {
                 let ord = self.eval_comparator(cmp, left, right)?;
                 Ok(RegValue::I32(ord as i32))
             }
-            "reversed" => Ok(RegValue::Comparator(Box::new(ComparatorState::Reversed(
-                Box::new(cmp.clone()),
-            )))),
+            "reversed" => {
+                if cmp.depth() >= MAX_COMPARATOR_DEPTH {
+                    return Err(ScriptError::IllegalArgumentMessage(format!(
+                        "comparator nesting exceeds limit of {MAX_COMPARATOR_DEPTH}"
+                    )));
+                }
+                Ok(RegValue::Comparator(Box::new(ComparatorState::Reversed(
+                    Box::new(cmp.clone()),
+                ))))
+            }
             "thenComparing" | "thenComparingInt" | "thenComparingLong" | "thenComparingDouble" => {
                 let second = match arg_at(args, 0)? {
                     RegValue::Comparator(other) => other.as_ref().clone(),
@@ -6338,6 +6448,11 @@ impl<'a, 'i> Executor<'a, 'i> {
                     }
                     _ => return Err(ScriptError::TypeError),
                 };
+                if cmp.depth().max(second.depth()) >= MAX_COMPARATOR_DEPTH {
+                    return Err(ScriptError::IllegalArgumentMessage(format!(
+                        "comparator nesting exceeds limit of {MAX_COMPARATOR_DEPTH}"
+                    )));
+                }
                 Ok(RegValue::Comparator(Box::new(
                     ComparatorState::ThenComparing(Box::new(cmp.clone()), Box::new(second)),
                 )))
@@ -6386,6 +6501,11 @@ impl<'a, 'i> Executor<'a, 'i> {
                     None => CollectorSpec::ToList,
                     Some(_) => return Err(ScriptError::TypeError),
                 };
+                if downstream.depth() >= MAX_COLLECTOR_DEPTH {
+                    return Err(ScriptError::IllegalArgumentMessage(format!(
+                        "collector nesting exceeds limit of {MAX_COLLECTOR_DEPTH}"
+                    )));
+                }
                 CollectorSpec::GroupingBy {
                     classifier,
                     downstream: Box::new(downstream),
@@ -6408,33 +6528,44 @@ impl<'a, 'i> Executor<'a, 'i> {
         match spec {
             CollectorSpec::ToList => self.list_from_items(items.to_vec()),
             CollectorSpec::ToSet => {
-                let mut unique = Vec::new();
-                for item in items {
-                    if !unique
-                        .iter()
-                        .any(|seen: &DefValue| seen.structural_eq(item, self.arena))
-                    {
-                        unique.push(*item);
-                    }
-                }
+                let unique = self.dedup_def_values(items)?;
                 self.list_from_items(unique)
             }
-            CollectorSpec::Counting => Ok(RegValue::I64(items.len() as i64)),
+            CollectorSpec::Counting => {
+                for _ in items {
+                    self.spend_fuel()?;
+                }
+                Ok(RegValue::I64(items.len() as i64))
+            }
             CollectorSpec::Joining {
                 delimiter,
                 prefix,
                 suffix,
             } => {
+                let mut total_bytes = prefix.len().saturating_add(suffix.len());
+                self.arena.charge_native(total_bytes)?;
                 let mut parts = Vec::with_capacity(items.len());
-                for item in items {
-                    parts.push(self.exact_string(&from_def(*item))?);
+                for (i, item) in items.iter().enumerate() {
+                    self.spend_fuel()?;
+                    let text = self.exact_string(&from_def(*item))?;
+                    let add = text
+                        .len()
+                        .saturating_add(if i > 0 { delimiter.len() } else { 0 })
+                        .saturating_add(size_of::<String>());
+                    self.arena.charge_native(add)?;
+                    total_bytes = total_bytes
+                        .saturating_add(text.len())
+                        .saturating_add(if i > 0 { delimiter.len() } else { 0 });
+                    parts.push(text);
                 }
+                self.arena.charge_native(total_bytes)?;
                 let joined = format!("{prefix}{}{suffix}", parts.join(delimiter));
                 Ok(from_def(self.arena.alloc_str(&joined)?))
             }
             CollectorSpec::SummingInt(mapper) => {
                 let mut sum = 0_i32;
                 for item in items {
+                    self.spend_fuel()?;
                     let v = self.invoke_closure(*mapper, &[from_def(*item)])?;
                     sum = sum.wrapping_add(self.to_i32(&v)?);
                 }
@@ -6443,6 +6574,7 @@ impl<'a, 'i> Executor<'a, 'i> {
             CollectorSpec::SummingLong(mapper) => {
                 let mut sum = 0_i64;
                 for item in items {
+                    self.spend_fuel()?;
                     let v = self.invoke_closure(*mapper, &[from_def(*item)])?;
                     sum = sum.wrapping_add(self.to_i64(&v)?);
                 }
@@ -6451,6 +6583,7 @@ impl<'a, 'i> Executor<'a, 'i> {
             CollectorSpec::SummingDouble(mapper) => {
                 let mut sum = 0.0_f64;
                 for item in items {
+                    self.spend_fuel()?;
                     let v = self.invoke_closure(*mapper, &[from_def(*item)])?;
                     sum += self.to_f64(&v)?;
                 }
@@ -6461,18 +6594,28 @@ impl<'a, 'i> Executor<'a, 'i> {
                 downstream,
             } => {
                 let mut groups: Vec<(DefValue, Vec<DefValue>)> = Vec::new();
+                let mut buckets: std::collections::HashMap<i32, Vec<usize>> =
+                    std::collections::HashMap::new();
                 for item in items {
+                    self.spend_fuel()?;
                     let key = box_value(self.invoke_closure(*classifier, &[from_def(*item)])?)?;
                     if key.is_null() {
                         return Err(ScriptError::NullPointer);
                     }
-                    if let Some((_, bucket)) = groups
-                        .iter_mut()
-                        .find(|(k, _)| k.structural_eq(&key, self.arena))
+                    let h = self.hash_walked(&from_def(key))?;
+                    let bucket_indices = buckets.entry(h).or_default();
+                    if let Some(&idx) = bucket_indices
+                        .iter()
+                        .find(|&&idx| groups[idx].0.structural_eq(&key, self.arena))
                     {
-                        bucket.push(*item);
+                        self.arena.charge_native(size_of::<DefValue>())?;
+                        groups[idx].1.push(*item);
                     } else {
+                        self.arena
+                            .charge_native(size_of::<(DefValue, Vec<DefValue>)>() + size_of::<DefValue>() + size_of::<usize>())?;
+                        let idx = groups.len();
                         groups.push((key, vec![*item]));
+                        bucket_indices.push(idx);
                     }
                 }
                 let map = self.arena.alloc_map()?;

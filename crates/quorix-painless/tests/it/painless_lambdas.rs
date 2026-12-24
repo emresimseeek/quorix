@@ -233,3 +233,107 @@ fn hot_lambda_script_stays_in_vm_after_jit_refusal() {
         assert_eq!(out.value.as_i64(), Some(12));
     }
 }
+
+#[test]
+fn comparator_and_collector_nesting_is_bounded() {
+    let err = run(
+        "def c = Comparator.naturalOrder(); for (int i = 0; i < 40; i++) { c = c.reversed(); } return 1;",
+    )
+    .expect_err("must cap comparator nesting");
+    assert!(matches!(err.0, ScriptError::IllegalArgumentMessage(_)));
+
+    let err_then = run(
+        "def c = Comparator.naturalOrder(); for (int i = 0; i < 40; i++) { c = c.thenComparing(Comparator.naturalOrder()); } return 1;",
+    )
+    .expect_err("must cap thenComparing nesting");
+    assert!(matches!(err_then.0, ScriptError::IllegalArgumentMessage(_)));
+
+    let err_col = run(
+        "def col = Collectors.toList(); for (int i = 0; i < 40; i++) { col = Collectors.groupingBy(x -> x, col); } return 1;",
+    )
+    .expect_err("must cap collector nesting");
+    assert!(matches!(err_col.0, ScriptError::IllegalArgumentMessage(_)));
+}
+
+#[test]
+fn method_ref_chain_hits_call_depth_limit() {
+    let err = run(
+        "def g = x -> x; for (int i = 0; i < 200; i++) { g = g::apply; } return g.apply(1);",
+    )
+    .expect_err("must enforce call depth on chained method references");
+    assert!(matches!(err.0, ScriptError::CallDepthExceeded));
+}
+
+#[test]
+fn deep_native_nesting_stops_safely_on_1mb_stack() {
+    let handle = std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(|| {
+            let src = "def holder = new ArrayList(); def f = (n) -> [n].stream().map(x -> holder.get(0).apply(x + 1)).count(); holder.add(f); return f.apply(0);";
+            let err = run(src).expect_err("must hit call depth limit without stack overflow");
+            assert!(matches!(err.0, ScriptError::CallDepthExceeded));
+        })
+        .expect("spawn 1MB thread");
+    handle.join().expect("thread must not abort/panic");
+}
+
+#[test]
+fn flat_map_and_joining_charge_native_memory() {
+    let bytecode = compile_tier0(
+        "def big = new ArrayList(); for (int i = 0; i < 1000; i++) { big.add(i); } return big.stream().flatMap(x -> big.stream()).count();",
+        ScriptContext::PainlessTest,
+    )
+    .expect("compile");
+    let mut arena = ScriptArena::new(8).expect("arena");
+    let inputs = Tier0Inputs::new();
+    let err = Tier0Vm::new()
+        .execute(&bytecode, &mut arena, &inputs)
+        .expect_err("flatMap must hit memory limit");
+    assert!(matches!(err, ScriptError::MemoryLimitExceeded { .. }));
+
+    let join_bc = compile_tier0(
+        "def parts = new ArrayList(); def chunk = '0123456789'.repeat(200); for (int i = 0; i < 200; i++) { parts.add(chunk); } return parts.stream().collect(Collectors.joining(','));",
+        ScriptContext::PainlessTest,
+    )
+    .expect("compile");
+    let mut arena2 = ScriptArena::new(8).expect("arena");
+    let err2 = Tier0Vm::new()
+        .execute(&join_bc, &mut arena2, &inputs)
+        .expect_err("joining must hit memory limit");
+    assert!(matches!(err2, ScriptError::MemoryLimitExceeded { .. }));
+}
+
+#[test]
+fn add_all_doubling_hits_fuel_or_memory_quickly() {
+    let start = std::time::Instant::now();
+    let bytecode = compile_tier0(
+        "def l = [1]; for (int i = 0; i < 30; i++) { l.addAll(l); } return l.size();",
+        ScriptContext::PainlessTest,
+    )
+    .expect("compile");
+    let mut arena = ScriptArena::with_default_limits();
+    let inputs = Tier0Inputs::new();
+    let err = Tier0Vm::new()
+        .with_fuel(10_000)
+        .execute(&bytecode, &mut arena, &inputs)
+        .expect_err("doubling addAll must stop");
+    assert!(
+        matches!(
+            err,
+            ScriptError::FuelExhausted | ScriptError::MemoryLimitExceeded { .. }
+        ),
+        "unexpected error: {err:?}"
+    );
+    assert!(start.elapsed() < std::time::Duration::from_secs(1));
+}
+
+#[test]
+fn score_global_works_in_aggs_context() {
+    let bytecode = compile_tier0("return _score * 2.0;", ScriptContext::Aggs).expect("compile");
+    let mut arena = ScriptArena::with_default_limits();
+    let inputs = Tier0Inputs::new().with_score(3.5);
+    let out = Tier0Vm::new()
+        .execute(&bytecode, &mut arena, &inputs)
+        .expect("exec");
+    assert_eq!(out.value.as_f64(), Some(7.0));
+}

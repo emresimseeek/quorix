@@ -995,8 +995,26 @@ impl ScriptArena {
         Some(entries)
     }
 
-    /// Checks that `value` can be walked by a recursive function: it does not contain itself,
-    /// is not nested deeper than [`MAX_VALUE_DEPTH`], and does not unfold (values that are
+    /// Charges `bytes` of temporary native memory (`Vec`, `String`, stream buffers) against this
+    /// script's arena memory limit before the allocation grows.
+    pub fn charge_native(&mut self, bytes: usize) -> Result<(), ScriptError> {
+        let limit = self.limit_bytes();
+        let next = self.used_bytes.checked_add(bytes).ok_or(ScriptError::MemoryLimitExceeded {
+            requested: bytes,
+            limit,
+            used: self.used_bytes,
+        })?;
+        if next > limit {
+            return Err(ScriptError::MemoryLimitExceeded {
+                requested: bytes,
+                limit,
+                used: self.used_bytes,
+            });
+        }
+        self.used_bytes = next;
+        Ok(())
+    }
+
     /// Allocates a closure record (`func_idx` + captured [`DefValue`]s) in the arena.
     pub fn alloc_function(
         &mut self,
@@ -1046,6 +1064,9 @@ impl ScriptArena {
         Some((func_idx, captures))
     }
 
+    /// Checks that `value` can be walked by a recursive function: it does not contain itself,
+    /// is not nested deeper than [`MAX_VALUE_DEPTH`], and does not unfold (values that are
+    /// shared count each time) to more than [`MAX_VALUE_COST`]. A script can build all three
     /// with a few operations, and the walk would overflow the stack or never end.
     pub fn check_walkable(&self, value: DefValue) -> Result<(), ScriptError> {
         enum Items {
