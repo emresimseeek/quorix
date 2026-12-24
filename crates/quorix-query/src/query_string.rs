@@ -176,9 +176,24 @@ pub fn expand_query_string_fields(
         }
     };
 
+    let has_prefix_field = |parent: &str| -> bool {
+        let prefix_name = format!("{parent}{}", quorix_index::INDEX_PREFIX_SUFFIX);
+        segments.iter().any(|seg| {
+            seg.field_id_by_name(&prefix_name, sec)
+                .and_then(|fid| seg.field_info(fid, sec))
+                .is_some_and(|fi| fi.indexed)
+        })
+    };
+
     if specs.is_empty() {
         for (name, field_type, indexed) in list_permitted_fields(segments, sec) {
             if is_searchable_field_type(&field_type, indexed) {
+                if field_type == "text" && has_prefix_field(&name) {
+                    insert_field(
+                        format!("{name}{}", quorix_index::INDEX_PREFIX_SUFFIX),
+                        1.0,
+                    );
+                }
                 insert_field(name, 1.0);
             }
         }
@@ -203,6 +218,12 @@ pub fn expand_query_string_fields(
             });
             for name in names.iter() {
                 if wildcard_match_field(&parsed.pattern, name) {
+                    if has_prefix_field(name) {
+                        insert_field(
+                            format!("{name}{}", quorix_index::INDEX_PREFIX_SUFFIX),
+                            parsed.boost,
+                        );
+                    }
                     insert_field(name.clone(), parsed.boost);
                 }
             }
