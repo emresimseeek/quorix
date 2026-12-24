@@ -270,6 +270,7 @@ fn eval_query_doc_ids(
     analyzers: &AnalyzerRegistry,
 ) -> QuorixResult<Vec<Vec<u32>>> {
     let opts = QueryExecOptions::default();
+    let query = &*crate::wrapper_buckets::with_joins_resolved(query, segments, sec, analyzers)?;
     let mut per_seg = Vec::with_capacity(segments.len());
     for seg in segments {
         let (bits, exec_stats) =
@@ -2029,7 +2030,12 @@ where
 
     // `BTreeMap` guarantees lexicographical filter name order.
     let filter_names: Vec<&str> = spec.filters.keys().map(String::as_str).collect();
-    let filter_queries: Vec<&Query> = spec.filters.values().collect();
+    let resolved_filters: Vec<std::borrow::Cow<'_, Query>> = spec
+        .filters
+        .values()
+        .map(|q| crate::wrapper_buckets::with_joins_resolved(q, segments, sec, &analyzers))
+        .collect::<QuorixResult<_>>()?;
+    let filter_queries: Vec<&Query> = resolved_filters.iter().map(|q| &**q).collect();
     let num_filters = filter_names.len();
 
     let mut counts: BTreeMap<String, u64> = BTreeMap::new();

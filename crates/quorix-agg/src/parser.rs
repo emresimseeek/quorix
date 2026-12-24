@@ -3941,6 +3941,10 @@ impl<'a> AggParser<'a> {
         let mut model = "simple".to_owned();
         let mut alpha: Option<f64> = None;
         let mut beta: Option<f64> = None;
+        let mut gamma: Option<f64> = None;
+        let mut period: Option<u64> = None;
+        let mut season_type: Option<String> = None;
+        let mut pad: Option<bool> = None;
         let mut settings: Vec<String> = Vec::new();
         let mut first = true;
         loop {
@@ -4022,6 +4026,10 @@ impl<'a> AggParser<'a> {
                         match sk.as_str() {
                             "alpha" => alpha = Some(self.read_f64_value("alpha")?),
                             "beta" => beta = Some(self.read_f64_value("beta")?),
+                            "gamma" => gamma = Some(self.read_f64_value("gamma")?),
+                            "period" => period = Some(self.read_u64_value("period")?),
+                            "type" => season_type = Some(self.read_string()?),
+                            "pad" => pad = Some(self.read_bool_value("pad")?),
                             _ => {
                                 settings.push(sk);
                                 self.skip_json_value(depth + 2)?;
@@ -4039,7 +4047,42 @@ impl<'a> AggParser<'a> {
         let buckets_path = buckets_path.ok_or_else(|| {
             self.error_at_prev("Missing required field [buckets_path] for movingAvg aggregation")
         })?;
+        let holt_winters_only = gamma.is_some()
+            || period.is_some()
+            || season_type.is_some()
+            || pad.is_some();
         let builtin = match model.as_str() {
+            "holt_winters" => {
+                let period = usize::try_from(period.unwrap_or(1)).unwrap_or(usize::MAX);
+                let multiplicative = match season_type.as_deref() {
+                    None | Some("add" | "additive") => false,
+                    Some("mult" | "multiplicative") => true,
+                    Some(other) => {
+                        return Err(self.error(format!(
+                            "failed to parse seasonality type [{other}]. accepted values are [add, mult]"
+                        )));
+                    }
+                };
+                if window < period.saturating_mul(2) {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!(
+                            "Field [window] must be at least twice as large as the period when using Holt-Winters.  Value provided was [{window}], which is less than (2*period) == {}",
+                            period.saturating_mul(2)
+                        ),
+                    });
+                }
+                MovingFnBuiltin::HoltWinters {
+                    alpha: alpha.unwrap_or(0.3),
+                    beta: beta.unwrap_or(0.1),
+                    gamma: gamma.unwrap_or(0.3),
+                    period,
+                    multiplicative,
+                    pad: pad.unwrap_or(multiplicative),
+                }
+            }
+            _ if holt_winters_only => {
+                return Err(self.error(format!("Could not parse settings for model [{model}].")));
+            }
             "simple" if alpha.is_none() && beta.is_none() => MovingFnBuiltin::UnweightedAvg,
             "linear" if alpha.is_none() && beta.is_none() => MovingFnBuiltin::LinearWeightedAvg,
             "ewma" if beta.is_none() => MovingFnBuiltin::Ewma {
@@ -4054,7 +4097,7 @@ impl<'a> AggParser<'a> {
             }
             other => {
                 return Err(self.error(format!(
-                    "Unknown model [{other}]; supported models are simple, linear, ewma and holt"
+                    "Unknown model [{other}]; supported models are simple, linear, ewma, holt and holt_winters"
                 )));
             }
         };
@@ -4080,6 +4123,38 @@ impl<'a> AggParser<'a> {
         depth: usize,
     ) -> QuorixResult<std::collections::BTreeMap<String, String>> {
         self.check_depth(depth)?;
+        // A text is the variable `_value`, a list the variables `_value0`, `_value1`, ...
+        match self.peek_ws() {
+            Some(b'"') => {
+                let path = self.read_string()?;
+                return Ok(std::collections::BTreeMap::from([("_value".to_owned(), path)]));
+            }
+            Some(b'[') => {
+                self.parser.read.eat(1);
+                let mut map = std::collections::BTreeMap::new();
+                loop {
+                    match self.peek_ws() {
+                        Some(b']') => {
+                            self.parser.read.eat(1);
+                            break;
+                        }
+                        Some(b',') if !map.is_empty() => {
+                            self.parser.read.eat(1);
+                        }
+                        Some(b'"') => {}
+                        _ => {
+                            return Err(self.error(format!(
+                                "expected path or `]` in [{agg_type}.buckets_path]"
+                            )));
+                        }
+                    }
+                    let path = self.read_string()?;
+                    map.insert(format!("_value{}", map.len()), path);
+                }
+                return Ok(map);
+            }
+            _ => {}
+        }
         self.expect_byte(b'{', &format!("`{{` starting {agg_type}.buckets_path"))?;
         let mut map = std::collections::BTreeMap::new();
         let mut first = true;

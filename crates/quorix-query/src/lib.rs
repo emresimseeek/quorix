@@ -19,6 +19,7 @@ pub mod graph_match;
 pub mod highlight;
 pub mod hybrid;
 pub mod intervals;
+pub mod join_scope;
 pub mod joining;
 pub mod mapping_boost;
 pub mod max_score;

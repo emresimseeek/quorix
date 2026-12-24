@@ -2019,6 +2019,24 @@ fn eval_moving_fn_builtin(window: &[f64], builtin: MovingFnBuiltin) -> Option<f6
         MovingFnBuiltin::Ewma { alpha } => mf::ewma(window, alpha),
         MovingFnBuiltin::Holt { alpha, beta } => mf::holt(window, alpha, beta),
         MovingFnBuiltin::LinearWeightedAvg => mf::linear_weighted_avg(window),
+        MovingFnBuiltin::HoltWinters {
+            alpha,
+            beta,
+            gamma,
+            period,
+            multiplicative,
+            pad,
+        } => {
+            // A window with less than two seasons gets no value.
+            if window.len() < period.saturating_mul(2) {
+                return None;
+            }
+            let padding = if multiplicative && pad { 1e-10 } else { 0.0 };
+            mf::holt_winters_forecast(window, alpha, beta, gamma, period, padding, multiplicative, 1)
+                .ok()
+                .and_then(|v| v.first().copied())
+                .unwrap_or(f64::NAN)
+        }
     };
     (!value.is_nan()).then_some(value)
 }
@@ -2072,6 +2090,11 @@ fn execute_moving_fn(
         if spec.legacy_moving_avg && win_buf.is_empty() {
             continue;
         }
+        if let MovingFnBuiltin::HoltWinters { period, .. } = spec.builtin
+            && win_buf.len() < period.saturating_mul(2)
+        {
+            continue;
+        }
         let val = if let Some(ref script) = spec.custom_script {
             crate::scripted::eval_moving_fn_custom_script(script, &win_buf)?
         } else {
@@ -2121,6 +2144,33 @@ fn moving_avg_predictions(
                 trend = beta * (level - prev_level) + (1.0 - beta) * prev_trend;
             }
             (0..count).map(|i| Some(level + i as f64 * trend)).collect()
+        }
+        MovingFnBuiltin::HoltWinters {
+            alpha,
+            beta,
+            gamma,
+            period,
+            multiplicative,
+            pad,
+        } => {
+            let padding = if multiplicative && pad { 1e-10 } else { 0.0 };
+            if tail.len() < period.saturating_mul(2) {
+                return vec![Some(f64::NAN); count];
+            }
+            quorix_painless::moving_functions::holt_winters_forecast(
+                tail,
+                alpha,
+                beta,
+                gamma,
+                period,
+                padding,
+                multiplicative,
+                count,
+            )
+            .map_or_else(
+                |_| vec![Some(f64::NAN); count],
+                |v| v.into_iter().map(Some).collect(),
+            )
         }
         other => vec![eval_moving_fn_builtin(tail, other); count],
     }

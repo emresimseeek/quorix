@@ -53,6 +53,27 @@ fn effective_mask_1024(
     (words, active)
 }
 
+/// `query` with the matches of its `has_child` and `has_parent` clauses found over all segments,
+/// so that a segment-wise evaluation sees relatives of other segments.
+pub(crate) fn with_joins_resolved<'q>(
+    query: &'q Query,
+    segments: &[Arc<dyn SegmentReader>],
+    sec: &SecurityContext,
+    analyzers: &AnalyzerRegistry,
+) -> QuorixResult<std::borrow::Cow<'q, Query>> {
+    if !quorix_query::join_scope::contains_join(query) {
+        return Ok(std::borrow::Cow::Borrowed(query));
+    }
+    let readers: Vec<&dyn SegmentReader> = segments.iter().map(|s| s.as_ref()).collect();
+    Ok(std::borrow::Cow::Owned(quorix_query::join_scope::resolve_joins(
+        query.clone(),
+        &readers,
+        sec,
+        analyzers,
+        QueryExecOptions::default().bm25,
+    )?))
+}
+
 /// Evaluates an embedded `quorix_query::Query` on each segment, returning sorted per-segment
 /// `doc_id` lists intersected with both `effective_live_docs(sec)` and `fill_mask`.
 fn eval_query_per_segment<F>(
@@ -66,6 +87,7 @@ where
     F: FnMut(usize, u32, &mut SelectionMask),
 {
     let opts = QueryExecOptions::default();
+    let query = &*with_joins_resolved(query, segments, sec, analyzers)?;
     let mut per_seg = vec![Vec::new(); segments.len()];
     let mut total = 0_u64;
     let mut mask = SelectionMask::new_empty();
