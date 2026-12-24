@@ -241,14 +241,15 @@ fn delete_tombstones_outlive_retirement() {
         .delete_document("d3", PrimaryTerm::INITIAL, ConcurrencyCheck::None)
         .expect("second delete");
     assert_eq!(again.result, DeleteResultKind::NotFound);
+    assert_eq!(again.version, 3);
 
-    // external versions still see the deleted version (2).
+    // external versions still see the deleted version (3).
     let low = write(
         &pool,
         DocumentId::user_provided("d3").unwrap(),
         DocOpType::Index,
         ConcurrencyCheck::Version {
-            version: 2,
+            version: 3,
             version_type: VersionType::External,
         },
     )
@@ -256,7 +257,7 @@ fn delete_tombstones_outlive_retirement() {
     assert_eq!(low.status_code(), 409);
     let recreated = put(&pool, "d3").expect("re-index after delete");
     assert_eq!(recreated.result, IndexResultKind::Created);
-    assert_eq!(recreated.version, 3);
+    assert_eq!(recreated.version, 4);
 }
 
 #[test]

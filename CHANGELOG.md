@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Helm chart: `snapshot.existingClaim` mounts a shared volume in every pod and sets `path.repo`
   ([#46](https://github.com/emresimseeek/quorix/issues/46)).
+- Painless scripts now run lambdas and method references in the Tier-0 VM with `List`, `Map`, `Stream`,
+  `Comparator.comparing`, and `Collectors` support ([#41](https://github.com/emresimseeek/quorix/issues/41)).
 
 ### Fixed
 
@@ -57,6 +59,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([#38](https://github.com/emresimseeek/quorix/issues/38)).
 - A script id that nobody has stored is reported as `resource_not_found_exception` for every kind of script
   ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- `match_phrase` on `text` fields with `index_phrases` and synonyms now scores like OpenSearch
+  ([#71](https://github.com/emresimseeek/quorix/issues/71)).
+- `multi_match` over `*` with `phrase`, `phrase_prefix`, or `bool_prefix` now scores like OpenSearch when a `text`
+  field has `index_prefixes` ([#72](https://github.com/emresimseeek/quorix/issues/72)).
+- Deleting a document that does not exist now counts as an operation with its own `_seq_no` and incrementing `_version`
+  while its tombstone is kept, matching OpenSearch
+  ([#69](https://github.com/emresimseeek/quorix/issues/69)).
 
 ## [1.0.2] - 2026-12-24
 

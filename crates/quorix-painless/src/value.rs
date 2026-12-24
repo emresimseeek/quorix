@@ -36,6 +36,8 @@ pub enum ValueTag {
     Date = 8,
     /// Arena chunk reference to a regex pattern object.
     Pattern = 9,
+    /// Arena chunk reference to a closure / method-reference function record.
+    Function = 10,
 }
 
 impl ValueTag {
@@ -53,6 +55,7 @@ impl ValueTag {
             7 => Self::Map,
             8 => Self::Date,
             9 => Self::Pattern,
+            10 => Self::Function,
             _ => return None,
         })
     }
@@ -62,7 +65,7 @@ impl ValueTag {
     pub const fn is_chunk_ref(self) -> bool {
         matches!(
             self,
-            Self::Str | Self::List | Self::Map | Self::Date | Self::Pattern
+            Self::Str | Self::List | Self::Map | Self::Date | Self::Pattern | Self::Function
         )
     }
 
@@ -146,6 +149,15 @@ impl DefValue {
     #[must_use]
     pub const fn parts(self) -> (u64, u64) {
         (self.tag, self.payload)
+    }
+
+    /// Creates a function/closure value pointing to an arena record.
+    #[must_use]
+    pub const fn from_function(handle: ChunkHandle) -> Self {
+        Self {
+            tag: ValueTag::Function as u64,
+            payload: handle.encode(),
+        }
     }
 
     /// Creates a boolean value.
