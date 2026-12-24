@@ -122,127 +122,23 @@ fn json_headers(base: &NodeHttpRequest, content_type: &str) -> Vec<(String, Stri
 /// Extracts `took` and the raw JSON byte slice of each item in top-level `"responses"` without
 /// re-serializing through `serde_json::Value`, keeping keyed bucket order intact.
 fn extract_msearch_responses(body: &[u8]) -> Option<(u64, Vec<&[u8]>)> {
-    fn skip_ws(b: &[u8], mut i: usize) -> usize {
-        while i < b.len() && b[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        i
-    }
-    fn skip_string(b: &[u8], mut i: usize) -> Option<usize> {
-        if b.get(i) != Some(&b'"') {
-            return None;
-        }
-        i += 1;
-        while i < b.len() {
-            match b[i] {
-                b'\\' => i += 2,
-                b'"' => return Some(i + 1),
-                _ => i += 1,
-            }
-        }
-        None
-    }
-    fn skip_value(b: &[u8], mut i: usize) -> Option<usize> {
-        i = skip_ws(b, i);
-        let first = *b.get(i)?;
-        match first {
-            b'"' => skip_string(b, i),
-            b'{' | b'[' => {
-                let mut depth = 1usize;
-                i += 1;
-                while i < b.len() && depth > 0 {
-                    match b[i] {
-                        b'"' => i = skip_string(b, i)?,
-                        b'{' | b'[' => {
-                            depth += 1;
-                            i += 1;
-                        }
-                        b'}' | b']' => {
-                            depth -= 1;
-                            i += 1;
-                        }
-                        _ => i += 1,
-                    }
-                }
-                (depth == 0).then_some(i)
-            }
-            _ => {
-                while i < b.len()
-                    && !matches!(b[i], b',' | b'}' | b']')
-                    && !b[i].is_ascii_whitespace()
-                {
-                    i += 1;
-                }
-                Some(i)
-            }
-        }
+    #[derive(serde::Deserialize)]
+    struct MsearchReply<'a> {
+        #[serde(default)]
+        took: u64,
+        #[serde(borrow)]
+        responses: Vec<&'a serde_json::value::RawValue>,
     }
 
-    let mut i = skip_ws(body, 0);
-    if body.get(i) != Some(&b'{') {
-        return None;
-    }
-    i += 1;
-    let mut took = 0u64;
-    let mut responses: Option<Vec<&[u8]>> = None;
-    loop {
-        i = skip_ws(body, i);
-        if body.get(i) == Some(&b'}') {
-            break;
-        }
-        let key_start = i + 1;
-        let key_end = skip_string(body, i)?;
-        let key = &body[key_start..key_end - 1];
-        i = skip_ws(body, key_end);
-        if body.get(i) != Some(&b':') {
-            return None;
-        }
-        i = skip_ws(body, i + 1);
-        match key {
-            b"took" => {
-                let end = skip_value(body, i)?;
-                took = std::str::from_utf8(&body[i..end])
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0);
-                i = end;
-            }
-            b"responses" if body.get(i) == Some(&b'[') => {
-                let mut items = Vec::new();
-                i += 1;
-                loop {
-                    i = skip_ws(body, i);
-                    if body.get(i) == Some(&b']') {
-                        i += 1;
-                        break;
-                    }
-                    let start = i;
-                    let end = skip_value(body, i)?;
-                    items.push(&body[start..end]);
-                    i = skip_ws(body, end);
-                    match body.get(i) {
-                        Some(b',') => i += 1,
-                        Some(b']') => {
-                            i += 1;
-                            break;
-                        }
-                        _ => return None,
-                    }
-                }
-                responses = Some(items);
-            }
-            _ => {
-                i = skip_value(body, i)?;
-            }
-        }
-        i = skip_ws(body, i);
-        match body.get(i) {
-            Some(b',') => i += 1,
-            Some(b'}') => break,
-            _ => return None,
-        }
-    }
-    Some((took, responses?))
+    let reply: MsearchReply<'_> = serde_json::from_slice(body).ok()?;
+    Some((
+        reply.took,
+        reply
+            .responses
+            .into_iter()
+            .map(|item| item.get().as_bytes())
+            .collect(),
+    ))
 }
 
 fn error_item(status: u16, kind: &str, reason: &str) -> Value {
@@ -883,5 +779,17 @@ mod tests {
         let p2 = first.find("\"2.0\"").expect("2.0");
         let p0 = first.find("\"0.0\"").expect("0.0");
         assert!(p4 < p2 && p2 < p0, "order lost in {first}");
+    }
+
+    #[test]
+    fn msearch_raw_value_handles_escaped_quotes_and_nested_arrays() {
+        let raw = br#"{"responses":[{"note":"a \"quoted\" [1,2] } value","grid":[[1,{"z":1,"a":2}],[3,4]],"buckets":{"b":1,"a":2}}]}"#;
+        let (took, items) = extract_msearch_responses(raw).expect("parsed");
+        assert_eq!(took, 0);
+        assert_eq!(items.len(), 1);
+        let text = std::str::from_utf8(items[0]).expect("utf8");
+        assert!(text.contains(r#"\"quoted\""#), "escaped quotes lost: {text}");
+        assert!(text.find("\"b\":1").unwrap() < text.find("\"a\":2").unwrap());
+        assert!(text.find("\"z\":1").unwrap() < text.find("\"a\":2").unwrap());
     }
 }
