@@ -490,6 +490,13 @@ pub enum QuorixError {
         /// Optional blocked index name.
         index: Option<String>,
     },
+    /// The index is closed (`400`, `index_closed_exception`).
+    IndexClosed {
+        /// Name of the closed index.
+        index: String,
+        /// UUID of the closed index.
+        index_uuid: String,
+    },
     /// Target index or alias does not exist (`404`, `index_not_found_exception`).
     IndexNotFound {
         /// Missing index or alias name.
@@ -745,6 +752,7 @@ impl QuorixError {
             | Self::IndexRuleViolation { .. }
             | Self::ResourceAlreadyExists { .. }
             | Self::InvalidIndexName { .. }
+            | Self::IndexClosed { .. }
             | Self::TaskCancelled { .. }
             | Self::TooComplexToDeterminize { .. }
             | Self::Script(_) => 400,
@@ -805,6 +813,7 @@ impl QuorixError {
             Self::IndexRuleViolation { .. } => "validation_exception",
             Self::ResourceAlreadyExists { .. } => "resource_already_exists_exception",
             Self::InvalidIndexName { .. } => "invalid_index_name_exception",
+            Self::IndexClosed { .. } => "index_closed_exception",
             Self::Unauthorized { .. } | Self::Forbidden { .. } => "security_exception",
             Self::ClusterBlock { .. } => "cluster_block_exception",
             Self::IndexNotFound { .. } => "index_not_found_exception",
@@ -888,6 +897,7 @@ impl QuorixError {
             | Self::AggregationExecution { reason }
             | Self::TooComplexToDeterminize { reason } => Cow::Borrowed(reason.as_str()),
             Self::ShardFailed { .. } => Cow::Borrowed(ALL_SHARDS_FAILED),
+            Self::IndexClosed { .. } => Cow::Borrowed("closed"),
             Self::Script(failure) => Cow::Borrowed(failure.reason.as_str()),
             Self::SearchPhase { reason, .. } | Self::QueryShard { reason, .. } => {
                 Cow::Borrowed(reason.as_str())
@@ -1080,10 +1090,7 @@ impl QuorixError {
             Self::ParseException { caused_by, .. } => {
                 outer_cause = caused_by.clone();
             }
-            Self::MapperParsing {
-                index, caused_by, ..
-            } => {
-                root_cause.index = index.clone();
+            Self::MapperParsing { caused_by, .. } => {
                 outer_cause = caused_by.clone();
                 // A parser exception below the mapper is the root cause, like in OpenSearch.
                 if let Some(cause) = caused_by
@@ -1092,9 +1099,10 @@ impl QuorixError {
                         "parsing_exception" | "parse_exception" | "x_content_parse_exception"
                     )
                 {
-                    let mut inner = RootCause::new(cause.error_type.clone(), cause.reason.clone());
-                    inner.index = index.clone();
-                    parser_root = Some(inner);
+                    parser_root = Some(RootCause::new(
+                        cause.error_type.clone(),
+                        cause.reason.clone(),
+                    ));
                 }
             }
             Self::StrictDynamicMapping { index, .. } => {
@@ -1106,18 +1114,21 @@ impl QuorixError {
                 index_uuid,
                 ..
             } => {
-                root_cause.resource_type = Some(resource_type.clone());
-                root_cause.resource_id = Some(resource_id.clone());
                 root_cause.index_uuid = index_uuid.clone();
                 if resource_type == "index" || resource_type == "index_or_alias" {
                     root_cause.index = Some(resource_id.clone());
+                } else {
+                    root_cause.resource_type = Some(resource_type.clone());
+                    root_cause.resource_id = Some(resource_id.clone());
                 }
             }
             Self::InvalidIndexName { index, .. } => {
                 root_cause.index = Some(index.clone());
+                root_cause.index_uuid = Some("_na_".to_owned());
             }
-            Self::ClusterBlock { index, .. } => {
-                root_cause.index = index.clone();
+            Self::IndexClosed { index, index_uuid } => {
+                root_cause.index = Some(index.clone());
+                root_cause.index_uuid = Some(index_uuid.clone());
             }
             Self::NoLocalCopy { index } => {
                 root_cause.index = Some(index.clone());
@@ -1154,9 +1165,11 @@ impl QuorixError {
                 resource_id,
                 ..
             } => {
-                root_cause.resource_type = Some(resource_type.clone());
-                root_cause.resource_id = Some(resource_id.clone());
-                if resource_type == "index_or_alias" {
+                if !resource_type.is_empty() {
+                    root_cause.resource_type = Some(resource_type.clone());
+                    root_cause.resource_id = Some(resource_id.clone());
+                }
+                if resource_type == "index_or_alias" || resource_type == "index_expression" {
                     // A missing index that comes with its own explanation.
                     "index_not_found_exception".clone_into(&mut root_cause.error_type);
                     root_cause.index_uuid = Some("_na_".to_owned());
@@ -1187,7 +1200,8 @@ impl QuorixError {
             | Self::Io { caused_by, .. } => {
                 outer_cause = caused_by.clone();
             }
-            Self::ShardFailed { .. } | Self::SearchPhase { .. } => {}
+            // The text of a block names its index.
+            Self::ShardFailed { .. } | Self::SearchPhase { .. } | Self::ClusterBlock { .. } => {}
             Self::Script(failure) => {
                 root_cause.script = Some(failure.details.clone());
                 outer_cause = failure.cause.clone().map(Box::new);

@@ -99,6 +99,11 @@ fn is_active(state: ShardState) -> bool {
     matches!(state, ShardState::Started | ShardState::Relocating)
 }
 
+/// The colour of one index.
+pub(crate) fn index_status(index: &IndexView) -> Status {
+    index_health(index).status
+}
+
 fn index_health(index: &IndexView) -> IndexHealth {
     let mut shards: BTreeMap<u32, ShardHealth> = BTreeMap::new();
     for routing in &index.routing {
@@ -184,6 +189,7 @@ impl Health {
     /// The answer for indices that do not exist: red, with nothing counted.
     pub(crate) fn for_missing_index(mut self) -> Self {
         self.status = Status::Red;
+        self.overall = Counts::default();
         self
     }
 }

@@ -272,6 +272,13 @@ pub fn resolve_indices_with(
                 continue;
             }
             if !opts.ignore_unavailable {
+                if opts.ignore_aliases && state.alias(name).is_some() {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!(
+                            "The provided expression [{name}] matches an alias, specify the corresponding concrete indices instead."
+                        ),
+                    });
+                }
                 return Err(not_found(name));
             }
             continue;

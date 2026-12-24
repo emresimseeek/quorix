@@ -46,6 +46,7 @@ use crate::mapping::date::{
 };
 use crate::mapping::date_pattern::parse_date_format_bounds;
 use crate::mapping::schema::{field_date_format, field_positive_score_impact};
+use crate::mapping::value_error;
 
 /// Maximum JSON container nesting depth accepted before returning `400 parsing_exception`.
 pub const MAX_JSON_DEPTH: usize = 128;
@@ -985,7 +986,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
             let node = self.scratch.nodes[node_idx as usize];
             let found = self.lookup_field_cow(full_path);
             if let Some(existing) = found.as_deref() {
-                if existing.field_type == FieldType::GeoPoint {
+                if existing.field_type == FieldType::GeoPoint && !matches!(node, SaxNode::Null) {
                     self.emit_geo_point_node(full_path, existing, node_idx)?;
                     continue;
                 }
@@ -1041,10 +1042,15 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
             }
             match node {
                 SaxNode::Null => {
-                    if let Some(existing) = found.as_deref()
-                        && let Some(nv) = existing.null_value.as_deref()
-                    {
-                        self.emit_null_value(full_path, existing, nv);
+                    if let Some(existing) = found.as_deref() {
+                        if let Some(nv) = existing.null_value.as_deref() {
+                            self.emit_null_value(full_path, existing, nv);
+                        } else if existing.field_type == FieldType::ConstantKeyword
+                            && self.validate_percolator
+                        {
+                            let err = mapper_err(self.index_name, String::new());
+                            return Err(self.value_failed(full_path, existing, node, err));
+                        }
                     }
                     continue;
                 }
@@ -1166,12 +1172,13 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                                 }
                             }
                             other => {
-                                return Err(mapper_err(
+                                let err = mapper_err(
                                     self.index_name,
                                     format!(
                                         "object mapping for [{full_path}] tried to parse field [{leaf_key}] as object, but found a concrete [{other}] value"
                                     ),
-                                ));
+                                );
+                                return Err(self.value_failed(full_path, existing, node, err));
                             }
                         }
                     } else if flat_scope_len.is_some() {
@@ -1433,15 +1440,18 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
             };
         }
         if field.field_type == FieldType::FlatObject {
-            return Err(QuorixError::Parsing {
-                reason: format!(
-                    "[{full_path}] unexpected token [{}] in flat_object field value",
-                    sax_token_name(node)
-                ),
-                line: None,
-                col: None,
-                caused_by: None,
-            });
+            let err = mapper_err(self.index_name, String::new());
+            return Err(self.value_failed(full_path, field, node, err));
+        }
+        if self.is_missing_number(field, node) {
+            if let Some(null_value) = field.null_value.as_deref() {
+                self.emit_null_value(full_path, field, null_value);
+            }
+            // The other fields below this one still read the empty string.
+            for (name, sub_field) in &field.sub_fields {
+                self.emit_for_field(&join_path(full_path, name), sub_field, node)?;
+            }
+            return Ok(());
         }
         let mut ignored = false;
         let coerced = self.coerce_scalar(full_path, field, node, &mut ignored)?;
@@ -1524,6 +1534,12 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                     if let SaxNode::Str(_) = node {
                         let input = self.scalar_as_cow(node).into_owned();
                         self.add_completion_input(&mf_path, mf_def, input, 1, Vec::new(), true)?;
+                    }
+                    continue;
+                }
+                if self.is_missing_number(mf_def, node) {
+                    if let Some(null_value) = mf_def.null_value.as_deref() {
+                        self.emit_null_value(&mf_path, mf_def, null_value);
                     }
                     continue;
                 }
@@ -1616,7 +1632,116 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
         }
     }
 
+    /// Reads `node` as a value of `field`; a value that does not fit is an error that says why.
     fn coerce_scalar(
+        &self,
+        full_path: &str,
+        field: &FieldMapping,
+        node: SaxNode,
+        ignored: &mut bool,
+    ) -> QuorixResult<Option<MappedValue<'r>>> {
+        let result = if self.validate_percolator && self.is_refused_scalar(field.field_type, node) {
+            Err(mapper_err(self.index_name, String::new()))
+        } else {
+            self.coerce_scalar_inner(full_path, field, node, ignored)
+        };
+        result.map_err(|err| self.value_failed(full_path, field, node, err))
+    }
+
+    /// Range fields take objects only, apart from the CIDR text of `ip_range`. Documents that are
+    /// already in the index keep being read.
+    fn is_refused_scalar(&self, field_type: FieldType, node: SaxNode) -> bool {
+        is_range_field_type(field_type)
+            && !(field_type == FieldType::IpRange && self.scalar_as_cow(node).contains('/'))
+    }
+
+    /// Whether `node` is the empty string that counts as a missing value of a numeric field.
+    fn is_missing_number(&self, field: &FieldMapping, node: SaxNode) -> bool {
+        value_error::is_number(field.field_type)
+            && field.field_type != FieldType::RankFeature
+            && field.coerce.unwrap_or(self.settings.coerce)
+            && matches!(node, SaxNode::Str(span)
+                if self.scratch.resolve_str(span, self.raw_str).is_empty())
+    }
+
+    /// The error of a value that does not fit `field`. `err` is what the reader of the type said.
+    fn value_failed(
+        &self,
+        full_path: &str,
+        field: &FieldMapping,
+        node: SaxNode,
+        err: QuorixError,
+    ) -> QuorixError {
+        if !value_error::covers(field.field_type) {
+            return err;
+        }
+        let mut text = String::new();
+        self.node_preview(node, &mut text);
+        let token = match node {
+            SaxNode::Str(_) => value_error::Token::Str,
+            SaxNode::Number(_) if is_float_lexical(&text) => value_error::Token::Fraction,
+            SaxNode::Number(_) => value_error::Token::Int,
+            SaxNode::Bool(true) => value_error::Token::True,
+            SaxNode::Bool(false) => value_error::Token::False,
+            _ => value_error::Token::Object,
+        };
+        let known = match err {
+            QuorixError::MapperParsing { caused_by, .. } => caused_by.map(|cause| *cause),
+            _ => None,
+        };
+        let cause = known.unwrap_or_else(|| {
+            value_error::cause_of(
+                field,
+                full_path,
+                full_path.rsplit('.').next().unwrap_or(full_path),
+                token,
+                &text,
+                field.coerce.unwrap_or(self.settings.coerce),
+                field_date_format(field).unwrap_or("strict_date_optional_time||epoch_millis"),
+            )
+        });
+        value_error::failed(full_path, field.field_type, &text, cause)
+    }
+
+    /// The value as errors show it: `{a=1, b=[x, y]}`.
+    fn node_preview(&self, node: SaxNode, out: &mut String) {
+        match node {
+            SaxNode::Null => out.push_str("null"),
+            SaxNode::Bool(_) | SaxNode::Number(_) | SaxNode::Str(_) => {
+                out.push_str(&self.scalar_as_cow(node));
+            }
+            SaxNode::Array { head } => {
+                out.push('[');
+                let mut cursor = head;
+                while cursor != NONE_IDX {
+                    let item = self.scratch.arr_items[cursor as usize];
+                    self.node_preview(self.scratch.nodes[item.value as usize], out);
+                    cursor = item.next;
+                    if cursor != NONE_IDX {
+                        out.push_str(", ");
+                    }
+                }
+                out.push(']');
+            }
+            SaxNode::Object { head } => {
+                out.push('{');
+                let mut cursor = head;
+                while cursor != NONE_IDX {
+                    let entry = self.scratch.obj_entries[cursor as usize];
+                    out.push_str(self.scratch.resolve_str(entry.key, self.raw_str));
+                    out.push('=');
+                    self.node_preview(self.scratch.nodes[entry.value as usize], out);
+                    cursor = entry.next;
+                    if cursor != NONE_IDX {
+                        out.push_str(", ");
+                    }
+                }
+                out.push('}');
+            }
+        }
+    }
+
+    fn coerce_scalar_inner(
         &self,
         full_path: &str,
         field: &FieldMapping,
@@ -2081,6 +2206,8 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                     "failed to parse field [{full_path}] of type [date_nanos]"
                 )),
             },
+            // Without a stored value or doc values nothing reads it.
+            FieldType::Binary if !field.stored && !field.doc_values => Ok(None),
             FieldType::Binary => match node {
                 SaxNode::Str(span) => {
                     let s = self.scratch.resolve_str_cow(span, self.raw_str);
@@ -2729,6 +2856,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                     items.push(item.value);
                     cursor = item.next;
                 }
+                items.retain(|item| !matches!(self.scratch.nodes[*item as usize], SaxNode::Null));
                 if items.is_empty() {
                     return Ok(Vec::new());
                 }

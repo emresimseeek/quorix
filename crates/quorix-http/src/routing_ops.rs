@@ -514,7 +514,16 @@ pub(crate) fn preference_shards(preference: Option<&str>) -> QuorixResult<Option
         return Ok(Some(shards));
     }
     if pref.starts_with('_')
-        && !matches!(pref, "_local" | "_only_local" | "_randomize" | "_primary" | "_primary_first" | "_replica" | "_replica_first")
+        && !matches!(
+            pref,
+            "_local"
+                | "_only_local"
+                | "_randomize"
+                | "_primary"
+                | "_primary_first"
+                | "_replica"
+                | "_replica_first"
+        )
         && !pref.starts_with("_only_nodes:")
         && !pref.starts_with("_prefer_nodes:")
     {

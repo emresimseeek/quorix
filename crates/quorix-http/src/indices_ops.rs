@@ -65,22 +65,16 @@ pub fn has_index_block(meta: &IndexMetadata, block: &str) -> bool {
 /// Returns `true` when `err` represents a closed-index rejection.
 #[must_use]
 pub fn is_closed_error(err: &QuorixError) -> bool {
-    matches!(err, QuorixError::IllegalArgument { reason } if reason.starts_with(INDEX_CLOSED_PREFIX))
-}
-
-fn closed_error(index: &str) -> QuorixError {
-    QuorixError::IllegalArgument {
-        reason: format!("{INDEX_CLOSED_PREFIX}{index}"),
-    }
+    matches!(err, QuorixError::IndexClosed { .. })
 }
 
 /// Stable marker embedded in flood-stage `ClusterBlock` errors so the HTTP layer returns `429`.
 pub const FLOOD_STAGE_BLOCK_MARKER: &str =
     "TOO_MANY_REQUESTS/12/disk usage exceeded flood-stage watermark";
 
-fn block_error(index: &str, block_name: &str, description: &str) -> QuorixError {
+fn block_error(index: &str, block: &str) -> QuorixError {
     QuorixError::ClusterBlock {
-        reason: format!("index [{index}] blocked by: [FORBIDDEN/{block_name} ({description})];"),
+        reason: format!("index [{index}] blocked by: [FORBIDDEN/{block} (api)];"),
         index: Some(index.to_owned()),
     }
 }
@@ -97,7 +91,10 @@ pub(crate) fn flood_stage_block_error(index: &str) -> QuorixError {
 /// Rejects if `meta` is closed (`400 index_closed_exception`).
 pub(crate) fn check_not_closed(meta: &IndexMetadata) -> QuorixResult<()> {
     if is_index_closed(meta) {
-        return Err(closed_error(&meta.name));
+        return Err(QuorixError::IndexClosed {
+            index: meta.name.clone(),
+            index_uuid: meta.uuid.to_hyphenated_string(),
+        });
     }
     Ok(())
 }
@@ -108,10 +105,10 @@ pub(crate) fn check_read_allowed(meta: &IndexMetadata) -> QuorixResult<()> {
     check_read_block_only(meta)
 }
 
-/// Rejects only if `meta` has `index.blocks.read` (allows closed-index `GET` per OpenSearch spec).
-pub(crate) fn check_read_block_only(meta: &IndexMetadata) -> QuorixResult<()> {
+/// Rejects only if `meta` has `index.blocks.read`.
+fn check_read_block_only(meta: &IndexMetadata) -> QuorixResult<()> {
     if has_index_block(meta, "read") {
-        return Err(block_error(&meta.name, "read", "index read (api)"));
+        return Err(block_error(&meta.name, "7/index read"));
     }
     Ok(())
 }
@@ -120,36 +117,27 @@ pub(crate) fn check_read_block_only(meta: &IndexMetadata) -> QuorixResult<()> {
 pub(crate) fn check_write_allowed(meta: &IndexMetadata) -> QuorixResult<()> {
     check_not_closed(meta)?;
     if has_index_block(meta, "read_only") {
-        return Err(block_error(
-            &meta.name,
-            "read_only",
-            "index read-only (api)",
-        ));
+        return Err(block_error(&meta.name, "5/index read-only"));
     }
     if has_index_block(meta, "read_only_allow_delete") {
-        return Err(block_error(
-            &meta.name,
-            "read_only_allow_delete",
-            "index read-only / allow delete (api)",
-        ));
+        return Err(flood_stage_block_error(&meta.name));
     }
     if has_index_block(meta, "write") {
-        return Err(block_error(&meta.name, "write", "index write (api)"));
+        return Err(block_error(&meta.name, "8/index write"));
     }
     Ok(())
 }
 
-/// Rejects if `meta` has `index.blocks.metadata` or `index.blocks.read_only`.
+/// Rejects if `meta` has a block that refuses changes of its metadata.
 pub(crate) fn check_metadata_write_allowed(meta: &IndexMetadata) -> QuorixResult<()> {
     if has_index_block(meta, "metadata") {
-        return Err(block_error(&meta.name, "metadata", "index metadata (api)"));
+        return Err(block_error(&meta.name, "9/index metadata"));
+    }
+    if has_index_block(meta, "read_only_allow_delete") {
+        return Err(flood_stage_block_error(&meta.name));
     }
     if has_index_block(meta, "read_only") {
-        return Err(block_error(
-            &meta.name,
-            "read_only",
-            "index read-only (api)",
-        ));
+        return Err(block_error(&meta.name, "5/index read-only"));
     }
     Ok(())
 }
@@ -158,11 +146,7 @@ pub(crate) fn check_metadata_write_allowed(meta: &IndexMetadata) -> QuorixResult
 /// Closed indices and `read_only_allow_delete` indices are allowed to be deleted.
 pub(crate) fn check_delete_index_allowed(meta: &IndexMetadata) -> QuorixResult<()> {
     if has_index_block(meta, "read_only") {
-        return Err(block_error(
-            &meta.name,
-            "read_only",
-            "index read-only (api)",
-        ));
+        return Err(block_error(&meta.name, "5/index read-only"));
     }
     Ok(())
 }

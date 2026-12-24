@@ -11,6 +11,7 @@ mod cluster_allocator_dangling_http;
 mod cluster_settings_http;
 mod core_crud_bulk_search;
 mod data_streams_and_rollover;
+mod document_refusals;
 mod durable_config_restart;
 mod dynamic_limits_http;
 mod dynamic_mapping_http;

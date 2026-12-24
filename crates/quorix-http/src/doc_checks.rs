@@ -2,6 +2,8 @@
 
 use quorix_common::{IndexMetadata, QuorixError};
 
+use crate::engine::{UpdateRequest, WriteOptions};
+
 /// Fields `UpdateRequest` declares in its object parser.
 const UPDATE_FIELDS: &[&str] = &[
     "script",
@@ -35,6 +37,63 @@ pub(crate) fn unknown_update_field(field: &str) -> QuorixError {
         line: None,
         col: None,
         caused_by: None,
+    }
+}
+
+fn update_refused(problems: &[&str]) -> Result<(), QuorixError> {
+    if problems.is_empty() {
+        return Ok(());
+    }
+    let mut reason = String::from("Validation Failed: ");
+    for (n, problem) in problems.iter().enumerate() {
+        reason.push_str(&format!("{}: {problem};", n + 1));
+    }
+    Err(QuorixError::ActionRequestValidation { reason })
+}
+
+/// The rules of `UpdateRequest` for its body.
+pub(crate) fn validate_update(request: &UpdateRequest) -> Result<(), QuorixError> {
+    let mut problems = Vec::new();
+    match (&request.doc, &request.script) {
+        (None, None) => problems.push("script or doc is missing"),
+        (Some(_), Some(_)) => problems.push("can't provide both script and doc"),
+        _ => {}
+    }
+    if request.doc.is_none() && request.doc_as_upsert {
+        problems.push("doc must be specified if doc_as_upsert is enabled");
+    }
+    update_refused(&problems)
+}
+
+/// The rules of `UpdateRequest` for an update that names the version it changes.
+pub(crate) fn validate_conditional_update(
+    request: &UpdateRequest,
+    opts: &WriteOptions,
+) -> Result<(), QuorixError> {
+    let mut problems = Vec::new();
+    if opts.if_seq_no.is_some() {
+        if request.retry_on_conflict > 0 {
+            problems.push("compare and write operations can not be retried");
+        }
+        if request.doc_as_upsert {
+            problems.push("compare and write operations can not be used with upsert");
+        }
+        if request.upsert.is_some() {
+            problems.push("upsert requests don't support `if_seq_no` and `if_primary_term`");
+        }
+    }
+    update_refused(&problems)
+}
+
+/// A delete looks its index up as an expression, and its error says so.
+pub(crate) fn missing_index_expression(err: QuorixError) -> QuorixError {
+    match err {
+        QuorixError::IndexNotFound { index, .. } => QuorixError::ResourceNotFound {
+            resource_type: "index_expression".to_owned(),
+            reason: format!("no such index [{index}]"),
+            resource_id: index,
+        },
+        other => other,
     }
 }
 

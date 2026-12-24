@@ -1010,6 +1010,48 @@ fn sanitize_mapping_properties(props: &mut serde_json::Value) {
     }
 }
 
+fn check_create_index_keys(body: &[u8]) -> QuorixResult<()> {
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_slice(body) else {
+        return Ok(());
+    };
+    match map.keys().find(|key| {
+        !matches!(
+            key.as_str(),
+            "settings" | "mappings" | "aliases" | "context"
+        )
+    }) {
+        None => Ok(()),
+        Some(key) => Err(QuorixError::ParseException {
+            reason: format!("unknown key [{key}] for create index"),
+            caused_by: None,
+        }),
+    }
+}
+
+/// A mapping that a new index refuses is reported with the reason once more as its cause.
+fn mapping_refused(err: QuorixError) -> QuorixError {
+    match err {
+        QuorixError::MapperParsing {
+            reason,
+            index,
+            caused_by: None,
+        } => {
+            let inner = reason
+                .strip_prefix("Failed to parse mapping [_doc]: ")
+                .unwrap_or(&reason);
+            QuorixError::MapperParsing {
+                reason: format!("Failed to parse mapping [_doc]: {inner}"),
+                index,
+                caused_by: Some(Box::new(quorix_common::CausedBy::new(
+                    "mapper_parsing_exception",
+                    inner,
+                ))),
+            }
+        }
+        other => other,
+    }
+}
+
 fn sanitize_create_index_body(body: &[u8]) -> Vec<u8> {
     if body.iter().all(u8::is_ascii_whitespace) {
         return body.to_vec();
@@ -1059,6 +1101,7 @@ impl<F> AdminHttpHandler<F> {
 
     async fn op_indices_create(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
         let index = required_param(ctx, "index")?;
+        check_create_index_keys(ctx.effective_body.as_ref())?;
         let body = sanitize_create_index_body(ctx.effective_body.as_ref());
         let explicit = match ctx.query.extra.get("wait_for_active_shards") {
             Some(raw) => crate::cluster_health::parse_active_shards(raw)?,
@@ -1069,7 +1112,9 @@ impl<F> AdminHttpHandler<F> {
             None => Some(std::time::Duration::from_secs(30)),
         };
         let engine = Arc::clone(&self.engine);
-        let meta = blocking(move || engine.create_index(&index, &body)).await?;
+        let meta = blocking(move || engine.create_index(&index, &body))
+            .await
+            .map_err(mapping_refused)?;
         let shards_acknowledged = self
             .await_active_copies(&meta.name, explicit, timeout)
             .await;
@@ -1561,6 +1606,14 @@ impl<F> AdminHttpHandler<F> {
                 expr.as_deref(),
                 &resolve_opts,
             )?;
+            // A closed index that the request names is an error, one that a pattern finds is not.
+            if forbid_closed && !resolve_opts.ignore_unavailable {
+                for name in expr.iter().flat_map(|expr| expr.split(',')) {
+                    if let Ok(meta) = engine.get_index_metadata(name.trim()) {
+                        crate::indices_ops::check_not_closed(&meta)?;
+                    }
+                }
+            }
             let mut out = Vec::with_capacity(targets.len());
             for name in targets {
                 let meta = engine.get_index_metadata(&name)?;
@@ -3128,28 +3181,7 @@ impl HttpHandler for UnifiedHttpHandler {
             if let Err(denied) = crate::access::authorize(self.engine(), &mut ctx) {
                 return crate::server::error_response(&denied);
             }
-            let resp = self.inner.handle(ctx).await;
-            if resp.status() == StatusCode::BAD_REQUEST {
-                let body = resp.body().as_bytes();
-                if let Ok(text) = std::str::from_utf8(body)
-                    && let Some(pos) = text.find(crate::indices_ops::INDEX_CLOSED_PREFIX)
-                {
-                    let rest = &text[pos + crate::indices_ops::INDEX_CLOSED_PREFIX.len()..];
-                    let index_name = rest.split(['"', '\\', ']']).next().unwrap_or("").to_owned();
-                    let mut out = Vec::with_capacity(256);
-                    out.extend_from_slice(
-                        b"{\"error\":{\"root_cause\":[{\"type\":\"index_closed_exception\",\"reason\":\"closed\",\"index\":",
-                    );
-                    write_json_str(&mut out, &index_name);
-                    out.extend_from_slice(
-                        b"}],\"type\":\"index_closed_exception\",\"reason\":\"closed\",\"index\":",
-                    );
-                    write_json_str(&mut out, &index_name);
-                    out.extend_from_slice(b"},\"status\":400}");
-                    return ok_json(StatusCode::BAD_REQUEST, out);
-                }
-            }
-            resp
+            self.inner.handle(ctx).await
         })
     }
 }

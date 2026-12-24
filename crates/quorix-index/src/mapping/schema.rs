@@ -2497,6 +2497,16 @@ fn unknown_parameter_error(
     let text = err.to_string();
     let key = text.strip_prefix("unknown field `")?.split('`').next()?;
     let root: serde_json::Value = serde_json::from_slice(json).ok()?;
+    if let Some(value) = root.get("mappings").and_then(|mappings| mappings.get(key)) {
+        let shown = match value {
+            serde_json::Value::String(text) => text.clone(),
+            other => other.to_string(),
+        };
+        return Some(mapper_err(
+            index_name,
+            format!("Root mapping definition has unsupported parameters:  [{key} : {shown}]"),
+        ));
+    }
     let (name, kind, value) = find(&root, key, "")?;
     let reason = if matches!(kind.as_str(), "geo_shape" | "xy_shape" | "xy_point") {
         let shown = value.trim_matches('"');
@@ -2685,7 +2695,7 @@ fn resolve_field_type(
         }
         return Err(mapper_err(
             index_name,
-            format!("no handler for field [{full_path}] without a [type]"),
+            format!("No type specified for field [{full_path}]"),
         ));
     };
 
@@ -2744,7 +2754,14 @@ fn resolve_field_type(
         }
         other => Err(mapper_err(
             index_name,
-            format!("unknown field type [{other}] for field [{full_path}]"),
+            if is_multi_field {
+                format!(
+                    "no handler for type [{other}] declared on field [{}]",
+                    full_path.rsplit('.').next().unwrap_or(full_path)
+                )
+            } else {
+                format!("No handler for type [{other}] declared on field [{full_path}]")
+            },
         )),
     }
 }

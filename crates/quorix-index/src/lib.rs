@@ -138,6 +138,7 @@ pub use mapping::{
     quantize_half_float, render_index_mapping_response, render_mapping_json, resolve_field_alias,
     resolve_field_similarities, scaled_float_cursor_long, text_field_options,
     unknown_date_pattern_letter, validate_base64_rfc4648, validate_similarity_settings,
+    with_document_id,
 };
 pub use merge::{
     ActiveSegmentSnapshot, BACKGROUND_MAX_MERGED_SEGMENT_BYTES, BACKGROUND_MERGE_PARALLELISM,

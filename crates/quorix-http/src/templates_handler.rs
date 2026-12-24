@@ -314,10 +314,10 @@ fn flat_settings(ctx: &HttpRequestContext) -> bool {
         .is_some_and(|value| value.is_empty() || value == "true")
 }
 
-fn template_body_to_value(body: &TemplateBody, flat: bool) -> Value {
+fn template_body_to_value(body: &TemplateBody) -> Value {
     let mut obj = Map::new();
     if let Some(s) = &body.settings_json
-        && let Some(parsed) = normalize_settings_json_for_output(s, flat)
+        && let Some(parsed) = normalize_settings_json_for_output(s, false)
     {
         obj.insert("settings".to_owned(), parsed);
     }
@@ -358,12 +358,9 @@ fn resolved_template_to_value(resolved: &ResolvedTemplate, flat: bool) -> Value 
     Value::Object(obj)
 }
 
-fn component_template_to_value(tpl: &ComponentTemplate, flat: bool) -> Value {
+fn component_template_to_value(tpl: &ComponentTemplate) -> Value {
     let mut inner = Map::new();
-    inner.insert(
-        "template".to_owned(),
-        template_body_to_value(&tpl.template, flat),
-    );
+    inner.insert("template".to_owned(), template_body_to_value(&tpl.template));
     if let Some(v) = tpl.version {
         inner.insert("version".to_owned(), Value::Number(v.into()));
     }
@@ -381,15 +378,12 @@ fn component_template_to_value(tpl: &ComponentTemplate, flat: bool) -> Value {
     })
 }
 
-fn index_template_to_value(tpl: &IndexTemplate, flat: bool) -> Value {
+fn index_template_to_value(tpl: &IndexTemplate) -> Value {
     let mut inner = Map::new();
     inner.insert("index_patterns".to_owned(), json!(tpl.index_patterns));
     inner.insert("priority".to_owned(), json!(tpl.priority));
     inner.insert("composed_of".to_owned(), json!(tpl.composed_of));
-    inner.insert(
-        "template".to_owned(),
-        template_body_to_value(&tpl.template, flat),
-    );
+    inner.insert("template".to_owned(), template_body_to_value(&tpl.template));
     if let Some(v) = tpl.version {
         inner.insert("version".to_owned(), json!(v));
     }
@@ -615,15 +609,14 @@ async fn op_get_component_template(
     if entries.is_empty() && is_exact_name(filter.as_deref()) {
         let missing = filter.unwrap_or_default();
         return Err(QuorixError::ResourceNotFound {
-            resource_type: "component_template".to_owned(),
+            resource_type: String::new(),
             resource_id: missing.clone(),
-            reason: format!("component template [{missing}] missing"),
+            reason: format!("component template matching [{missing}] not found"),
         });
     }
-    let flat = flat_settings(ctx);
     let items: Vec<Value> = entries
         .iter()
-        .map(|tpl| component_template_to_value(tpl, flat))
+        .map(|tpl| component_template_to_value(tpl))
         .collect();
     let status = lookup_status(ctx, items.is_empty());
     ok_json_value(status, &json!({ "component_templates": items }))
@@ -776,15 +769,14 @@ async fn op_get_index_template(
     if entries.is_empty() && is_exact_name(filter.as_deref()) {
         let missing = filter.unwrap_or_default();
         return Err(QuorixError::ResourceNotFound {
-            resource_type: "index_template".to_owned(),
+            resource_type: String::new(),
             resource_id: missing.clone(),
             reason: format!("index template matching [{missing}] not found"),
         });
     }
-    let flat = flat_settings(ctx);
     let items: Vec<Value> = entries
         .iter()
-        .map(|tpl| index_template_to_value(tpl, flat))
+        .map(|tpl| index_template_to_value(tpl))
         .collect();
     let status = lookup_status(ctx, items.is_empty());
     ok_json_value(status, &json!({ "index_templates": items }))
@@ -981,6 +973,23 @@ async fn op_put_legacy_template(
             });
         }
         let map = parse_body_object(&body)?;
+        if let Some(key) = map.keys().find(|key| {
+            !matches!(
+                key.as_str(),
+                "index_patterns"
+                    | "template"
+                    | "order"
+                    | "version"
+                    | "settings"
+                    | "mappings"
+                    | "aliases"
+            )
+        }) {
+            return Err(QuorixError::ParseException {
+                reason: format!("unknown key [{key}] in the template "),
+                caused_by: None,
+            });
+        }
         let patterns = if map.contains_key("index_patterns") {
             parse_string_list(map.get("index_patterns"), "index_patterns")?
         } else {

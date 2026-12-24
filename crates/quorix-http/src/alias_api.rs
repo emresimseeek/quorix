@@ -201,7 +201,7 @@ fn parse_actions(body: &[u8]) -> QuorixResult<Vec<Spec>> {
         return Err(bad("POST /_aliases body must contain an [actions] array"));
     };
     if items.is_empty() {
-        return Err(bad("no actions provided"));
+        return Err(bad("No action specified"));
     }
     let mut specs = Vec::with_capacity(items.len());
     for item in items {
@@ -217,9 +217,18 @@ fn parse_actions(body: &[u8]) -> QuorixResult<Vec<Spec>> {
                 "remove" => Kind::Remove,
                 "remove_index" => Kind::RemoveIndex,
                 other => {
-                    return Err(parse_error(format!(
-                        "[alias_action] unknown field [{other}]"
-                    )));
+                    return Err(QuorixError::Parsing {
+                        reason: format!(
+                            "{}[aliases] failed to parse field [actions]",
+                            crate::sax::parser::XCONTENT_PARSE_PREFIX
+                        ),
+                        line: None,
+                        col: None,
+                        caused_by: Some(Box::new(quorix_common::CausedBy::new(
+                            "x_content_parse_exception",
+                            format!("[alias_action] unknown field [{other}]"),
+                        ))),
+                    });
                 }
             };
             let Some(obj) = value.as_object() else {

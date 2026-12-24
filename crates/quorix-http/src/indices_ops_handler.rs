@@ -813,11 +813,33 @@ async fn op_shard_stores(
         flag("ignore_unavailable", false),
         flag("allow_no_indices", true),
     );
+    let wanted: Vec<String> = ctx.query.extra.get("status").map_or_else(
+        || vec!["yellow".to_owned(), "red".to_owned()],
+        |raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .collect()
+        },
+    );
+    if let Some(unknown) = wanted
+        .iter()
+        .find(|name| !matches!(name.as_str(), "all" | "green" | "yellow" | "red"))
+    {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!("unknown cluster health status [{unknown}]"),
+        });
+    }
     let eng = Arc::clone(engine);
     let names = blocking(move || {
-        let targets = eng
-            .resolve_search_targets(expr.as_deref(), ignore_unavailable, allow_no_indices)?
-            .indices;
+        let targets = quorix_index::resolve_indices_with(
+            &eng.metadata_store().current_state(),
+            expr.as_deref(),
+            &quorix_index::IndicesOptions {
+                ignore_unavailable,
+                allow_no_indices,
+                ..quorix_index::IndicesOptions::strict_expand_open()
+            },
+        )?;
         none_matched(&targets, expr.as_deref(), allow_no_indices)?;
         Ok(targets)
     })
@@ -827,6 +849,14 @@ async fn op_shard_stores(
     out.extend_from_slice(b"{\"indices\":{");
     let mut first_index = true;
     for index in view.select(Some(&names)) {
+        // An index is listed when one of its shards has a colour that was asked for.
+        let health = crate::cluster_health::index_status(index);
+        if !wanted
+            .iter()
+            .any(|name| name == "all" || *name == health.as_str())
+        {
+            continue;
+        }
         if !first_index {
             out.push(b',');
         }
@@ -985,6 +1015,14 @@ async fn op_get_field_mapping(
                 match serde_json::from_str::<serde_json::Value>(inner) {
                     Ok(serde_json::Value::Object(mut object)) if include_defaults => {
                         crate::field_defaults::with_defaults(&mut object);
+                        if let Some(fields) = object
+                            .get_mut("fields")
+                            .and_then(|fields| fields.as_object_mut())
+                        {
+                            for field in fields.values_mut().filter_map(|f| f.as_object_mut()) {
+                                crate::field_defaults::with_defaults(field);
+                            }
+                        }
                         out.extend_from_slice(
                             serde_json::to_string(&object)
                                 .unwrap_or_default()
@@ -1048,6 +1086,11 @@ async fn op_field_caps(
     let sec = ctx.security_context.clone();
     let (indices, mut caps) = blocking(move || {
         let mut targets = eng.resolve_indices(expr.as_deref(), false, true)?;
+        // A closed index has no fields to search.
+        targets.retain(|name| {
+            eng.get_index_metadata(name)
+                .is_ok_and(|meta| !crate::indices_ops::is_index_closed(&meta))
+        });
         if let Some(query) = index_filter {
             // An index leaves when the filter can match nothing in it. A filter that merely finds
             // no document keeps it.

@@ -37,7 +37,7 @@ async fn read_response_bytes(body: Incoming) -> Bytes {
     Bytes::from(out)
 }
 
-struct Node {
+pub(crate) struct Node {
     addr: SocketAddr,
     handle: Option<ServerHandle>,
 }
@@ -57,7 +57,7 @@ fn breakers() -> CircuitBreakerRegistry {
     )
 }
 
-async fn node() -> Node {
+pub(crate) async fn node() -> Node {
     let config = HttpServerConfig::default()
         .with_bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
         .with_header_read_timeout(Duration::from_secs(5));
@@ -76,7 +76,7 @@ async fn node() -> Node {
 }
 
 impl Node {
-    async fn call(&self, method: &str, path: &str, body: &str) -> (StatusCode, Value) {
+    pub(crate) async fn call(&self, method: &str, path: &str, body: &str) -> (StatusCode, Value) {
         let (status, value, _raw) = self.call_raw(method, path, body).await;
         (status, value)
     }
@@ -119,7 +119,7 @@ impl Node {
         (status, value, String::from_utf8_lossy(&bytes).into_owned())
     }
 
-    async fn shutdown(mut self) {
+    pub(crate) async fn shutdown(mut self) {
         if let Some(handle) = self.handle.take() {
             handle.shutdown_and_wait().await.expect("shutdown");
         }

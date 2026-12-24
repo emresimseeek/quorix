@@ -18,6 +18,7 @@ mod percolator_fields;
 pub mod schema;
 mod shape_field;
 pub mod text_params;
+mod value_error;
 
 pub use codecs::{
     RangeBoundsSpec, SearchAsYouTypeTokens, SemVer, compare_semver, decode_base64_rfc4648,
@@ -71,3 +72,4 @@ pub use text_params::{
     is_hidden_text_subfield, resolve_field_similarities, text_field_options,
     validate_similarity_settings,
 };
+pub use value_error::with_document_id;

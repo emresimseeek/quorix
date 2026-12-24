@@ -27,10 +27,9 @@ fn check_field_query(meta: &IndexMetadata, kind: &str, field: &str) -> QuorixRes
         ) => Err(query_shard(format!(
             "Geometry fields do not support exact searching, use dedicated geometry queries instead: [{field}]"
         ))),
-        (
-            FieldType::Binary,
-            "term" | "terms" | "match" | "match_phrase" | "match_bool_prefix",
-        ) => Err(query_shard("Binary fields do not support searching")),
+        (FieldType::Binary, "term" | "terms" | "match" | "match_phrase" | "match_bool_prefix") => {
+            Err(query_shard("Binary fields do not support searching"))
+        }
         (_, "phrase prefix") if ft != FieldType::Text && ft != FieldType::MatchOnlyText => {
             Err(query_shard(format!(
                 "failed to create query: Can only use phrase prefix queries on text fields - not on [{field}] which is of type [{}]",
@@ -76,7 +75,8 @@ fn check_field_value(meta: &IndexMetadata, field: &str, text: &str) -> QuorixRes
     match ft {
         FieldType::Integer | FieldType::IntegerRange => {
             if let Ok(v) = trimmed.parse::<i64>() {
-                if ft == FieldType::Integer && !(i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&v)
+                if ft == FieldType::Integer
+                    && !(i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&v)
                 {
                     return Err(query_shard(format!(
                         "failed to create query: Value [{text}] is out of range for an integer"
@@ -90,10 +90,7 @@ fn check_field_value(meta: &IndexMetadata, field: &str, text: &str) -> QuorixRes
                 ));
             }
         }
-        FieldType::Long
-        | FieldType::Short
-        | FieldType::Byte
-        | FieldType::LongRange => {
+        FieldType::Long | FieldType::Short | FieldType::Byte | FieldType::LongRange => {
             // OpenSearch accepts decimal representations like "5.0" on long fields and treats
             // out-of-range byte/short literals as non-matching (200 hits=0).
             if trimmed.parse::<i64>().is_err() && trimmed.parse::<f64>().is_err() {

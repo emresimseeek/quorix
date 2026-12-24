@@ -2620,9 +2620,7 @@ impl<'de> QueryParser<'de> {
         })?;
         if q.fields.is_empty() {
             if fields_given {
-                return Err(
-                    self.error_at_prev("more_like_this requires 'fields' to be non-empty")
-                );
+                return Err(self.error_at_prev("more_like_this requires 'fields' to be non-empty"));
             }
             // Without `fields` the query reads every field, as OpenSearch does.
             q.fields.push("*".to_owned());
@@ -3127,31 +3125,31 @@ impl<'de> QueryParser<'de> {
         Ok(Query::NeuralSparse(q))
     }
 
-fn wrap_field_parse_error(object_name: &str, field: &str, err: QuorixError) -> QuorixError {
-    match err {
-        QuorixError::Parsing {
-            reason,
-            line,
-            col,
-            caused_by,
-        } if !reason.contains("doesn't support values of type:")
-            && !reason.starts_with("__")
-            && !reason.contains("] failed to parse field [") =>
-        {
+    fn wrap_field_parse_error(object_name: &str, field: &str, err: QuorixError) -> QuorixError {
+        match err {
             QuorixError::Parsing {
-                reason: format!("[{object_name}] failed to parse field [{field}]"),
+                reason,
                 line,
                 col,
-                caused_by: Some(Box::new(match caused_by {
-                    Some(inner) => quorix_common::CausedBy::new("parsing_exception", reason)
-                        .with_cause(*inner),
-                    None => quorix_common::CausedBy::new("parsing_exception", reason),
-                })),
+                caused_by,
+            } if !reason.contains("doesn't support values of type:")
+                && !reason.starts_with("__")
+                && !reason.contains("] failed to parse field [") =>
+            {
+                QuorixError::Parsing {
+                    reason: format!("[{object_name}] failed to parse field [{field}]"),
+                    line,
+                    col,
+                    caused_by: Some(Box::new(match caused_by {
+                        Some(inner) => quorix_common::CausedBy::new("parsing_exception", reason)
+                            .with_cause(*inner),
+                        None => quorix_common::CausedBy::new("parsing_exception", reason),
+                    })),
+                }
             }
+            other => other,
         }
-        other => other,
     }
-}
 
     fn parse_bool(&mut self, depth: usize) -> QuorixResult<Query> {
         let mut adjust_pure_negative = true;
@@ -4655,11 +4653,10 @@ fn wrap_field_parse_error(object_name: &str, field: &str, err: QuorixError) -> Q
                     }
                     "flags" => {
                         let s = p.read_string()?;
-                        flags = RegexpFlags::parse(&s).ok_or_else(|| {
-                            QuorixError::IllegalArgument {
+                        flags =
+                            RegexpFlags::parse(&s).ok_or_else(|| QuorixError::IllegalArgument {
                                 reason: format!("invalid [regexp] flags [{s}]"),
-                            }
-                        })?;
+                            })?;
                         Ok(())
                     }
                     "case_insensitive" => {

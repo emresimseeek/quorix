@@ -554,7 +554,9 @@ impl<F> CoreHttpHandler<F> {
         let id = required_param(ctx, "id")?;
         let opts = write_options(&ctx.query.extra, false)?;
         let engine = Arc::clone(&self.engine);
-        let outcome = blocking(move || engine.delete_doc(&index, &id, &opts)).await?;
+        let outcome = blocking(move || engine.delete_doc(&index, &id, &opts))
+            .await
+            .map_err(crate::doc_checks::missing_index_expression)?;
         let mut out = Vec::with_capacity(192);
         let copies = copies_of(
             &self.engine.metadata_store().current_state(),
@@ -578,6 +580,7 @@ impl<F> CoreHttpHandler<F> {
         let (request, body_filter) = parse_update_body(update_body)?;
         let mut request = request;
         request.retry_on_conflict = param_num(&ctx.query.extra, "retry_on_conflict")?.unwrap_or(0);
+        crate::doc_checks::validate_conditional_update(&request, &opts)?;
         let filter = match body_filter {
             Some(f) => f,
             None => source_filter_from_params(&ctx.query.extra, SourceFilter::None),
@@ -2870,6 +2873,13 @@ pub(crate) fn run_search(
                     }
                     let _ = write!(query_params, "{}:{}:{}:{};", k.len(), k, v.len(), v);
                 }
+                // An alias finds the documents that its filter and routing leave over; the same
+                // index under its own name, or under another alias, finds others.
+                for (index, filters) in &scope.resolved.index_filters {
+                    for filter in filters {
+                        let _ = write!(query_params, "filter:{index}:{}:{filter};", filter.len());
+                    }
+                }
                 crate::engine::RequestCacheKey {
                     shard_generations,
                     security_epoch: sec.security_epoch,
@@ -3289,11 +3299,7 @@ fn parse_update_body(body: &[u8]) -> QuorixResult<(UpdateRequest, Option<SourceF
             (other, _) => return Err(crate::doc_checks::unknown_update_field(other)),
         }
     }
-    if request.doc.is_none() && request.upsert.is_none() && request.script.is_none() {
-        return Err(QuorixError::ActionRequestValidation {
-            reason: "Validation Failed: 1: script or doc is missing;".to_owned(),
-        });
-    }
+    crate::doc_checks::validate_update(&request)?;
     Ok((request, filter))
 }
 
@@ -4207,7 +4213,7 @@ fn execute_bulk(
                 results.extend_from_slice(b",\"_primary_term\":");
                 write_u64(&mut results, o.primary_term);
                 if refresh == RefreshPolicy::Immediate
-                    && o.http_status() < 400
+                    && (o.http_status() < 400 || o.result == WriteResult::NotFound)
                     && o.result != WriteResult::Noop
                 {
                     results.extend_from_slice(b",\"forced_refresh\":true");

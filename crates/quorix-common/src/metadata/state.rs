@@ -2551,11 +2551,9 @@ impl ClusterState {
             });
         }
         if self.aliases.contains_key(&name) {
-            return Err(QuorixError::ResourceAlreadyExists {
-                resource_type: "index_or_alias".to_owned(),
-                resource_id: name.clone(),
-                index_uuid: None,
-                reason: format!("an alias with name [{name}] already exists"),
+            return Err(QuorixError::InvalidIndexName {
+                reason: format!("Invalid index name [{name}], already exists as alias"),
+                index: name,
             });
         }
         if self.data_streams.contains_key(&name) {

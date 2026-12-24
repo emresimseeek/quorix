@@ -1507,7 +1507,11 @@ fn run_bulk_worker(
         {
             Ok(prepared) => prepared,
             Err(err) => {
-                out.push(BulkIndexOutcome::Failed(err));
+                out.push(BulkIndexOutcome::Failed(name_document(
+                    shard,
+                    input.id.as_deref(),
+                    err,
+                )));
                 continue;
             }
         };
@@ -2332,6 +2336,17 @@ pub(crate) fn mapping_rejection_error(index: &str, reason: &MappingRejectionReas
             caused_by: None,
         },
     }
+}
+
+/// Adds the id of the document to the error of a field value. A document without an id is
+/// refused before it gets one, so the error names the next id.
+fn name_document(shard: &IndexShard, id: Option<&str>, err: QuorixError) -> QuorixError {
+    quorix_index::with_document_id(err, || {
+        id.map_or_else(
+            || DocumentId::auto_generated(shard.pool.next_auto_id()).to_id_string(),
+            str::to_owned,
+        )
+    })
 }
 
 fn normalize_mapping_limit_error(err: QuorixError) -> QuorixError {
@@ -5208,6 +5223,8 @@ impl SingleNodeEngine {
                         format!("index.{key}")
                     }
                 })
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
                 .collect();
             if !static_keys.is_empty() {
                 let rendered = static_keys.join(", ");
@@ -5521,6 +5538,7 @@ impl SingleNodeEngine {
     ) -> QuorixResult<AnalyzeResponse> {
         if let Some(name) = index {
             let meta = self.index_metadata_from_state(name)?;
+            crate::indices_ops::check_not_closed(&meta)?;
             let local = self
                 .index_analyzers
                 .read()
@@ -8146,7 +8164,8 @@ impl SingleNodeEngine {
                 parent_input,
                 &mut state.scratch,
             )
-            .map_err(normalize_mapping_limit_error)?;
+            .map_err(normalize_mapping_limit_error)
+            .map_err(|err| name_document(shard, id, err))?;
         let mut prepared_nested: Vec<(Vec<u8>, u8, String, PreparedDocument<'static>)> =
             Vec::with_capacity(extracted_nested_children.len());
         // Each nested object is read with the fields that the parts before it added.
@@ -8174,7 +8193,8 @@ impl SingleNodeEngine {
                     &wrapped,
                     &mut state.scratch,
                 )
-                .map_err(normalize_mapping_limit_error)?;
+                .map_err(normalize_mapping_limit_error)
+                .map_err(|err| name_document(shard, id, err))?;
             if let Some(group) = &child_prep.discovered_delta {
                 discovered.add(&shard.name, &state.metadata, group)?;
             }
@@ -9088,7 +9108,7 @@ impl SingleNodeEngine {
         let limited = sec.access.is_some() && !sec.hides_nothing();
         let (doc, needs_compaction) = {
             let mut guard = Self::lock(&shard);
-            crate::indices_ops::check_read_block_only(&guard.metadata)?;
+            crate::indices_ops::check_read_allowed(&guard.metadata)?;
             if self.placement().none_active(guard.metadata.uuid) {
                 return Err(QuorixError::NoShardAvailable {
                     reason: format!(

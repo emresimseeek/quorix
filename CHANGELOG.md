@@ -24,6 +24,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An empty string in a numeric field and `null` in a `geo_point` field count as missing values instead of refusing the
+  document, and a `binary` field that nothing can read takes any value. A single number in a range field is refused. Errors
+  of values that do not fit name the document, the value and the cause
+  ([#85](https://github.com/emresimseeek/quorix/issues/85)).
+- Reads by id from a closed index, updates with both `doc` and `script`, unknown keys when an index or a template is
+  created and an empty list of alias actions are refused. The errors of blocked and closed indices, of missing templates and
+  of wrong mappings have the text and the keys of OpenSearch. `index.blocks.read_only_allow_delete` answers `429`, and
+  `_shard_stores` lists green shards only when they are asked for
+  ([#84](https://github.com/emresimseeek/quorix/issues/84)).
+- The request cache keeps the answers of filtered aliases apart from those of their index and of other aliases.
 - Requests that OpenSearch refuses are refused: `_msearch` without the last newline or with an unknown key in a header,
   unknown keys and missing ids when a scroll or a point in time is read or closed, index options beside a point in time,
   `_explain` without a query and `_field_caps` without `fields`. `scroll_id` works as a parameter of the URL,
