@@ -21,6 +21,8 @@ pub const METHOD_PING: &str = "cluster.ping";
 pub const METHOD_DELTA: &str = "cluster.delta";
 /// An HTTP request that the receiver runs with its own handler.
 pub const METHOD_HTTP: &str = "cluster.http";
+/// Asks a node to verify a snapshot repository against a seed file.
+pub const METHOD_REPO_VERIFY: &str = "cluster.repo_verify";
 
 /// Largest answer of a small control call.
 pub const MAX_CONTROL_ANSWER: usize = 4 * 1024 * 1024;
@@ -82,6 +84,18 @@ pub struct PingReply {
     pub node: ClusterNode,
     /// Cluster uuid the node knows.
     pub cluster_uuid: String,
+}
+
+/// Request of [`METHOD_REPO_VERIFY`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepoVerifyRequest {
+    /// Snapshot repository name.
+    pub repository: String,
+    /// Verification seed written by the coordinating node (or `"read-only"`).
+    pub seed: String,
+    /// Optional repository definition JSON when verifying an unsaved `PUT /_snapshot/{repo}`.
+    #[serde(default)]
+    pub settings_json: Option<String>,
 }
 
 /// Head of a [`METHOD_HTTP`] call.

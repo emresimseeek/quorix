@@ -1137,6 +1137,67 @@ impl SnapshotEngine {
         self.repos.set_allowed_urls(patterns);
     }
 
+    /// Starts repository verification by writing `tests-<seed>/master.dat` (or checking
+    /// readability for read-only repositories).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SnapshotError::Repository`] if the repository is missing or inaccessible.
+    pub async fn start_verify_repository(&self, repo_name: &str) -> Result<String, SnapshotError> {
+        Ok(self.repos.start_verification(repo_name).await?)
+    }
+
+    /// Verifies a repository on one node against `seed`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SnapshotError::Repository`] if verification fails.
+    pub async fn verify_repository_node(
+        &self,
+        repo_name: &str,
+        seed: &str,
+        node_id: &str,
+        node_name: &str,
+    ) -> Result<(), SnapshotError> {
+        Ok(self
+            .repos
+            .verify_node(repo_name, seed, node_id, node_name)
+            .await?)
+    }
+
+    /// Verifies temporary repository settings from JSON on one node against `seed`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SnapshotError::Repository`] if the settings are invalid or verification fails.
+    pub async fn verify_repository_settings_node(
+        &self,
+        repo_name: &str,
+        settings_json: &[u8],
+        seed: &str,
+        node_id: &str,
+        node_name: &str,
+    ) -> Result<(), SnapshotError> {
+        let repo = self.repos.build_temp_from_json(repo_name, settings_json)?;
+        Ok(self
+            .repos
+            .verify_repo_on_node(&repo, seed, node_id, node_name)
+            .await?)
+    }
+
+    /// Removes the test data and directory created by [`Self::start_verify_repository`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SnapshotError::Repository`] if cleanup fails.
+    pub async fn end_verify_repository(
+        &self,
+        repo_name: &str,
+        seed: &str,
+    ) -> Result<(), SnapshotError> {
+        Ok(self.repos.end_verification(repo_name, seed).await?)
+    }
+
     /// Performs repository verification (`POST /_snapshot/{repository}/_verify`).
     ///
     /// # Errors

@@ -9,7 +9,8 @@ use quorix_transport::{CallClass, NodeCallError};
 use super::calls::{CallSpec, call_collect};
 use super::core::ClusterCore;
 use super::wire::{
-    HttpCallHead, MAX_HTTP_ANSWER, METHOD_HTTP, call_error, decode_http_answer, encode,
+    HttpCallHead, MAX_CONTROL_ANSWER, MAX_HTTP_ANSWER, METHOD_HTTP, METHOD_REPO_VERIFY,
+    RepoVerifyRequest, call_error, decode, decode_http_answer, encode, respond_bytes,
 };
 
 /// Runs `request` on `node`: here through the loopback server, elsewhere through a node call.
@@ -156,6 +157,39 @@ impl ClusterService for CoreClusterService {
         })
     }
 
+    fn verify_repository_node(
+        &self,
+        node: &NodeId,
+        repository: &str,
+        seed: &str,
+        settings_json: Option<&str>,
+    ) -> BoxFuture<'_, QuorixResult<()>> {
+        let node = node.clone();
+        let req = RepoVerifyRequest {
+            repository: repository.to_owned(),
+            seed: seed.to_owned(),
+            settings_json: settings_json.map(str::to_owned),
+        };
+        Box::pin(async move {
+            let body = encode(&req)?;
+            let _ = call_collect(
+                &self.core.network,
+                &node,
+                CallSpec {
+                    class: CallClass::Control,
+                    method: METHOD_REPO_VERIFY,
+                    header: Vec::new(),
+                    body,
+                    timeout: std::time::Duration::from_secs(30),
+                },
+                MAX_CONTROL_ANSWER,
+            )
+            .await
+            .map_err(|err| call_error(&err))?;
+            Ok(())
+        })
+    }
+
     fn job_http(
         &self,
         node: Option<&NodeId>,
@@ -188,4 +222,64 @@ impl ClusterService for CoreClusterService {
         // Works from a thread of the blocking pool and from a plain thread.
         tokio::task::block_in_place(|| runtime.block_on(call)).map_err(|err| call_error(&err))
     }
+}
+
+/// Registers the handler for [`METHOD_REPO_VERIFY`] on `core`.
+pub fn register_repo_verify(core: &Arc<ClusterCore>, engine: Arc<quorix_http::SingleNodeEngine>) {
+    struct Handler {
+        core: Arc<ClusterCore>,
+        engine: Arc<quorix_http::SingleNodeEngine>,
+    }
+
+    impl super::core::NodeCallHandler for Handler {
+        fn handle(
+            &self,
+            call: quorix_transport::NodeCallContext,
+        ) -> BoxFuture<'_, Result<(), NodeCallError>> {
+            Box::pin(async move {
+                let bytes = call.body.collect(MAX_CONTROL_ANSWER).await?;
+                let req: RepoVerifyRequest = decode(&bytes)?;
+                let local = self.core.describe();
+                let snap = self.engine.snapshot_engine();
+                let res = match req.settings_json {
+                    Some(json) => {
+                        snap.verify_repository_settings_node(
+                            &req.repository,
+                            json.as_bytes(),
+                            &req.seed,
+                            local.id.as_str(),
+                            &local.name,
+                        )
+                        .await
+                    }
+                    None => {
+                        snap.verify_repository_node(
+                            &req.repository,
+                            &req.seed,
+                            local.id.as_str(),
+                            &local.name,
+                        )
+                        .await
+                    }
+                };
+                if let Err(err) = res {
+                    return Err(NodeCallError::new(
+                        err.status_code(),
+                        err.error_type(),
+                        err.to_string(),
+                        false,
+                    ));
+                }
+                respond_bytes(&call.respond, b"").await
+            })
+        }
+    }
+
+    core.methods.register(
+        METHOD_REPO_VERIFY,
+        Arc::new(Handler {
+            core: Arc::clone(core),
+            engine,
+        }),
+    );
 }
