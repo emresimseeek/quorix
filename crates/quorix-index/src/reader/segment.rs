@@ -2105,7 +2105,10 @@ impl SegmentReader for QsegSegmentReader {
         protos
             .fields
             .iter()
-            .filter(|entry| sec.is_field_allowed(&entry.name))
+            .filter(|entry| {
+                !crate::mapping::is_hidden_text_subfield(&entry.name)
+                    && sec.is_field_allowed(&entry.name)
+            })
             .map(|entry| entry.name.clone())
             .collect()
     }

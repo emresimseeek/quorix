@@ -697,7 +697,7 @@ fn prepare(
             };
             if segment
                 .field_info(fid, sec)
-                .is_some_and(|fi| fi.indexed && fi.field_type == "text" && !fi.has_positions)
+                .is_some_and(|fi| fi.indexed && !fi.has_positions)
             {
                 return Err(QuorixError::IllegalState {
                     reason: format!(

@@ -714,6 +714,11 @@ pub struct TextFieldOptions {
     pub discount_overlaps: bool,
     /// Per-document terms are kept as doc values (`fielddata`).
     pub fielddata: Option<FielddataFilter>,
+    /// Hidden `<field>._index_phrase` field allocated when `index_phrases: true`.
+    pub phrase_field: Option<FieldId>,
+    /// Hidden `<field>._index_prefix` field and `(min_chars, max_chars)` when `index_prefixes`
+    /// is enabled.
+    pub prefix_field: Option<(FieldId, u32, u32)>,
 }
 
 impl Default for TextFieldOptions {
@@ -726,6 +731,8 @@ impl Default for TextFieldOptions {
             similarity: None,
             discount_overlaps: true,
             fielddata: None,
+            phrase_field: None,
+            prefix_field: None,
         }
     }
 }
@@ -1336,17 +1343,8 @@ impl DwptBuffer {
 
             match value {
                 DwptFieldValue::Text(text) => {
-                    let analyzer = self
-                        .field_analyzers
-                        .get(&field_id)
-                        .map_or(&self.default_analyzer, |(_, a)| a);
-                    bytes_delta += index_text_value(
-                        &mut self.fields[slot],
-                        analyzer.as_ref(),
-                        &mut self.scratch,
-                        doc_id,
-                        text,
-                    )?;
+                    bytes_delta +=
+                        self.index_text_with_subfields(field_id, name, slot, doc_id, text)?;
                 }
                 DwptFieldValue::Keyword(kw) => {
                     bytes_delta += index_keyword_value(&mut self.fields[slot], doc_id, kw)?;
@@ -1472,14 +1470,10 @@ impl DwptBuffer {
                 self.fixed_bytes = self.fixed_bytes.saturating_add(created_bytes);
                 match value {
                     DwptFieldValue::Text(text) => {
-                        let analyzer = self
-                            .field_analyzers
-                            .get(&field_id)
-                            .map_or(&self.default_analyzer, |(_, a)| a);
-                        bytes_delta += index_text_value(
-                            &mut self.fields[slot],
-                            analyzer.as_ref(),
-                            &mut self.scratch,
+                        bytes_delta += self.index_text_with_subfields(
+                            field_id,
+                            name,
+                            slot,
                             child_doc_id,
                             text,
                         )?;
@@ -1526,17 +1520,8 @@ impl DwptBuffer {
             self.fixed_bytes = self.fixed_bytes.saturating_add(created_bytes);
             match value {
                 DwptFieldValue::Text(text) => {
-                    let analyzer = self
-                        .field_analyzers
-                        .get(&field_id)
-                        .map_or(&self.default_analyzer, |(_, a)| a);
-                    bytes_delta += index_text_value(
-                        &mut self.fields[slot],
-                        analyzer.as_ref(),
-                        &mut self.scratch,
-                        parent_doc_id,
-                        text,
-                    )?;
+                    bytes_delta +=
+                        self.index_text_with_subfields(field_id, name, slot, parent_doc_id, text)?;
                 }
                 DwptFieldValue::Keyword(kw) => {
                     bytes_delta += index_keyword_value(&mut self.fields[slot], parent_doc_id, kw)?;
@@ -1690,6 +1675,257 @@ impl DwptBuffer {
 
         Ok((slot as usize, meta_bytes + slot_bytes))
     }
+
+    fn index_text_with_subfields(
+        &mut self,
+        field_id: FieldId,
+        name: &str,
+        slot: usize,
+        doc_id: u32,
+        text: &str,
+    ) -> QuorixResult<usize> {
+        let analyzer = self
+            .field_analyzers
+            .get(&field_id)
+            .map_or(&self.default_analyzer, |(_, a)| a);
+        let mut bytes_delta = index_text_value(
+            &mut self.fields[slot],
+            analyzer.as_ref(),
+            &mut self.scratch,
+            doc_id,
+            text,
+        )?;
+        let phrase_field = self.fields[slot].text_opts.phrase_field;
+        let prefix_field = self.fields[slot].text_opts.prefix_field;
+        if phrase_field.is_none() && prefix_field.is_none() {
+            return Ok(bytes_delta);
+        }
+
+        let parent_opts = self.fields[slot].text_opts.clone();
+        let phrase_opts = TextFieldOptions {
+            fielddata: None,
+            phrase_field: None,
+            prefix_field: None,
+            ..parent_opts.clone()
+        };
+        // TextFieldMapper.buildPrefixMapper omits norms and drops freqs when positions are off.
+        let prefix_opts = TextFieldOptions {
+            norms: false,
+            freqs: parent_opts.freqs && parent_opts.positions,
+            fielddata: None,
+            phrase_field: None,
+            prefix_field: None,
+            ..parent_opts
+        };
+
+        let analyzer = self
+            .field_analyzers
+            .get(&field_id)
+            .map_or(&self.default_analyzer, |(_, a)| a);
+        let mut tokens: Vec<(String, u32, u32, u32)> = Vec::new();
+        {
+            let mut pipeline = analyzer.pipeline(text, &mut self.scratch);
+            while let Some(tok) = pipeline.next_token() {
+                tokens.push((
+                    tok.text.to_owned(),
+                    tok.pos_inc,
+                    tok.start_utf16,
+                    tok.end_utf16,
+                ));
+            }
+        }
+
+        if let Some(phrase_fid) = phrase_field {
+            self.set_field_text_options(phrase_fid, phrase_opts);
+            let phrase_name = format!("{name}._index_phrase");
+            let (p_slot, created) =
+                self.get_or_create_field_slot(phrase_fid, &phrase_name, DwptFieldKind::Text)?;
+            bytes_delta += created;
+            self.fixed_bytes = self.fixed_bytes.saturating_add(created);
+            let shingles = build_fixed_shingles(&tokens);
+            bytes_delta += index_emitted_tokens(&mut self.fields[p_slot], &shingles, doc_id)?;
+            self.sync_field_capacity(p_slot);
+        }
+
+        if let Some((prefix_fid, min_chars, max_chars)) = prefix_field {
+            self.set_field_text_options(prefix_fid, prefix_opts);
+            let prefix_name = format!("{name}._index_prefix");
+            let (p_slot, created) =
+                self.get_or_create_field_slot(prefix_fid, &prefix_name, DwptFieldKind::Text)?;
+            bytes_delta += created;
+            self.fixed_bytes = self.fixed_bytes.saturating_add(created);
+            let grams = build_edge_ngrams(&tokens, min_chars, max_chars);
+            bytes_delta += index_emitted_tokens(&mut self.fields[p_slot], &grams, doc_id)?;
+            self.sync_field_capacity(p_slot);
+        }
+
+        Ok(bytes_delta)
+    }
+}
+
+/// Builds 2-token shingles matching Lucene 10.6.0 `FixedShingleFilter(stream, 2)`.
+///
+/// Groups tokens by position so stacked tokens (`pos_inc == 0`) pair across adjacent positions
+/// rather than with each other, and fills position gaps (`pos_inc > 1`) with `"_"`.
+fn build_fixed_shingles(tokens: &[(String, u32, u32, u32)]) -> Vec<(String, u32, u32, u32)> {
+    type PosSlot<'a> = (u32, Vec<(&'a str, u32, u32)>);
+    let mut slots: Vec<PosSlot<'_>> = Vec::new();
+    let mut abs_pos = 0u32;
+    for (idx, (tok_text, pos_inc, start, end)) in tokens.iter().enumerate() {
+        if idx > 0 {
+            abs_pos = abs_pos.saturating_add(*pos_inc);
+        }
+        if let Some((last_pos, terms)) = slots.last_mut()
+            && *last_pos == abs_pos
+        {
+            terms.push((tok_text.as_str(), *start, *end));
+        } else {
+            slots.push((abs_pos, vec![(tok_text.as_str(), *start, *end)]));
+        }
+    }
+
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut last_emitted_pos: Option<u32> = None;
+    let mut emit = |text: String, pos: u32, start: u32, end: u32| {
+        let inc = match last_emitted_pos {
+            None => 1,
+            Some(prev) => pos.saturating_sub(prev),
+        };
+        last_emitted_pos = Some(pos);
+        out.push((text, inc, start, end));
+    };
+
+    for pair in slots.windows(2) {
+        let (p0, ref terms0) = pair[0];
+        let (p1, ref terms1) = pair[1];
+        let gap = p1.saturating_sub(p0);
+        if gap == 1 {
+            for &(t0, s0, _) in terms0 {
+                for &(t1, _, e1) in terms1 {
+                    emit(format!("{t0} {t1}"), p0, s0, e1);
+                }
+            }
+        } else if gap > 1 {
+            // Lucene FixedShingleFilter only starts shingles at real base tokens; it fills gaps
+            // within a shingle with "_" but never starts a shingle on a filler token.
+            for &(t0, s0, e0) in terms0 {
+                emit(format!("{t0} _"), p0, s0, e0);
+            }
+        }
+    }
+    out
+}
+
+/// Builds edge n-grams matching Lucene 10.6.0 `EdgeNGramTokenFilter(stream, min, max, false)`.
+fn build_edge_ngrams(
+    tokens: &[(String, u32, u32, u32)],
+    min_chars: u32,
+    max_chars: u32,
+) -> Vec<(String, u32, u32, u32)> {
+    let min_c = min_chars.max(1) as usize;
+    let max_c = max_chars.max(min_chars.max(1)) as usize;
+    let mut out = Vec::new();
+    let mut cur_pos_inc = 0u32;
+    for (tok_text, pos_inc, start, end) in tokens {
+        cur_pos_inc = cur_pos_inc.saturating_add(*pos_inc);
+        let char_ends: Vec<usize> = tok_text
+            .char_indices()
+            .map(|(idx, ch)| idx + ch.len_utf8())
+            .collect();
+        let char_len = char_ends.len();
+        if char_len < min_c {
+            continue;
+        }
+        let hi = max_c.min(char_len);
+        for n in min_c..=hi {
+            let end_byte = char_ends[n - 1];
+            out.push((tok_text[..end_byte].to_owned(), cur_pos_inc, *start, *end));
+            cur_pos_inc = 0;
+        }
+    }
+    out
+}
+
+fn index_emitted_tokens(
+    field: &mut FieldBuffer,
+    tokens: &[(String, u32, u32, u32)],
+    doc_id: u32,
+) -> QuorixResult<usize> {
+    let mut bytes_delta = 0usize;
+    let is_first_for_doc = mark_doc_value_seen(field, doc_id);
+    let pos_gap = if !is_first_for_doc && field.last_doc_has_pos {
+        field
+            .text_opts
+            .position_increment_gap
+            .unwrap_or(DEFAULT_POSITION_INCREMENT_GAP)
+    } else {
+        0
+    };
+    let offset_base = if !is_first_for_doc {
+        field
+            .last_doc_utf16_offset_end
+            .saturating_add(DEFAULT_POSITION_OFFSET_GAP)
+    } else {
+        0
+    };
+
+    let mut value_has_token = false;
+    let mut value_first_token = true;
+    let had_doc_token = field.last_doc_has_pos;
+    for (tok_text, pos_inc, start_u16, end_u16) in tokens {
+        value_has_token = true;
+        let pos = if !field.last_doc_has_pos {
+            field.last_doc_has_pos = true;
+            pos_inc.saturating_sub(1)
+        } else {
+            let gap = if value_first_token { pos_gap } else { 0 };
+            field
+                .last_doc_pos
+                .saturating_add(gap)
+                .saturating_add(*pos_inc)
+        };
+        field.last_doc_pos = pos;
+        value_first_token = false;
+
+        let start_utf16 = offset_base.saturating_add(*start_u16);
+        let end_utf16 = offset_base.saturating_add(*end_u16);
+        if end_utf16 > field.last_doc_utf16_offset_end {
+            field.last_doc_utf16_offset_end = end_utf16;
+        }
+
+        let pos_offset = field
+            .store_positions_offsets
+            .then_some((pos, start_utf16, end_utf16));
+        let (is_new_doc_for_term, added) = field
+            .term_dict
+            .add_occurrence(tok_text, doc_id, pos_offset)?;
+        bytes_delta += added;
+        if (*pos_inc > 0 || !field.text_opts.discount_overlaps)
+            && (field.text_opts.freqs || is_new_doc_for_term)
+        {
+            field.last_doc_effective_len = field.last_doc_effective_len.saturating_add(1);
+        }
+        field.bm25_sum_total_term_freq = field.bm25_sum_total_term_freq.saturating_add(1);
+        if is_new_doc_for_term {
+            field.bm25_sum_doc_freq = field.bm25_sum_doc_freq.saturating_add(1);
+        }
+    }
+
+    if value_has_token && !had_doc_token {
+        field.bm25_doc_count = field.bm25_doc_count.saturating_add(1);
+    }
+
+    if !field.text_opts.norms {
+        return Ok(bytes_delta);
+    }
+    let required_len = doc_id as usize + 1;
+    if field.norms.len() < required_len {
+        let old_len = field.norms.len();
+        field.norms.resize(required_len, 0u8);
+        bytes_delta += required_len - old_len;
+    }
+    field.norms[doc_id as usize] = int_to_byte4(field.last_doc_effective_len);
+    Ok(bytes_delta)
 }
 
 fn mark_doc_value_seen(field: &mut FieldBuffer, doc_id: u32) -> bool {
@@ -2227,5 +2463,193 @@ mod tests {
         // Last position 2, then the gap of five and one more increment.
         assert_eq!(b.term_dict().positions_for_term_doc("z", 0)[0].0, 8);
         assert!(b.to_field_info().norms);
+    }
+
+    #[test]
+    fn index_phrases_and_index_prefixes_emit_hidden_subfields() {
+        let mut dwpt = DwptBuffer::new(SegmentUlid::from_bytes([0xCE; 16]));
+        dwpt.set_field_text_options(
+            FieldId::new(0),
+            TextFieldOptions {
+                phrase_field: Some(FieldId::new(1)),
+                prefix_field: Some((FieldId::new(2), 2, 4)),
+                ..TextFieldOptions::default()
+            },
+        );
+        let fields = [(
+            FieldId::new(0),
+            "t",
+            DwptFieldValue::Text("quick brown fox"),
+        )];
+        let doc = DwptDocument {
+            id: DocumentId::user_provided("d1").expect("id"),
+            op_type: DocOpType::Index,
+            concurrency: ConcurrencyCheck::None,
+            primary_term: PrimaryTerm::INITIAL,
+            fields: &fields,
+            raw_source: b"{}",
+        };
+        dwpt.index_document(&doc, SeqNo::new(0).expect("seq"), 1)
+            .expect("index");
+
+        let phrase = dwpt.field(FieldId::new(1)).expect("phrase subfield");
+        assert_eq!(phrase.name(), "t._index_phrase");
+        assert_eq!(
+            phrase.term_dict().positions_for_term_doc("quick brown", 0)[0].0,
+            0
+        );
+        assert_eq!(
+            phrase.term_dict().positions_for_term_doc("brown fox", 0)[0].0,
+            1
+        );
+        assert_eq!(
+            phrase.to_bm25_stats().expect("stats").sum_total_term_freq,
+            2
+        );
+
+        let prefix = dwpt.field(FieldId::new(2)).expect("prefix subfield");
+        assert_eq!(prefix.name(), "t._index_prefix");
+        assert!(!prefix.to_field_info().norms);
+        assert!(prefix.norms().is_empty());
+        assert!(
+            !prefix
+                .term_dict()
+                .positions_for_term_doc("qu", 0)
+                .is_empty()
+        );
+        assert!(
+            !prefix
+                .term_dict()
+                .positions_for_term_doc("qui", 0)
+                .is_empty()
+        );
+        assert!(
+            !prefix
+                .term_dict()
+                .positions_for_term_doc("quic", 0)
+                .is_empty()
+        );
+        assert!(
+            prefix
+                .term_dict()
+                .positions_for_term_doc("quick", 0)
+                .is_empty()
+        );
+        assert!(
+            !prefix
+                .term_dict()
+                .positions_for_term_doc("fo", 0)
+                .is_empty()
+        );
+        assert!(
+            !prefix
+                .term_dict()
+                .positions_for_term_doc("fox", 0)
+                .is_empty()
+        );
+        // 3 n-grams for "quick", 3 for "brown", 2 for "fox" = 8 total terms.
+        assert_eq!(
+            prefix.to_bm25_stats().expect("stats").sum_total_term_freq,
+            8
+        );
+    }
+
+    #[test]
+    fn fixed_shingles_insert_filler_on_gap() {
+        let tokens = vec![("quick".to_owned(), 1, 0, 5), ("fox".to_owned(), 2, 9, 12)];
+        let shingles = build_fixed_shingles(&tokens);
+        let texts: Vec<&str> = shingles.iter().map(|t| t.0.as_str()).collect();
+        assert_eq!(texts, vec!["quick _"]);
+
+        let gap3 = vec![("quick".to_owned(), 1, 0, 5), ("fox".to_owned(), 3, 12, 15)];
+        let texts3: Vec<String> = build_fixed_shingles(&gap3)
+            .into_iter()
+            .map(|t| t.0)
+            .collect();
+        assert_eq!(texts3, vec!["quick _"]);
+    }
+
+    #[test]
+    fn fixed_shingles_pair_stacked_tokens_across_adjacent_positions() {
+        // Position 0: ["a", "syn"], Position 1: ["next", "alt"]
+        let tokens = vec![
+            ("a".to_owned(), 1, 0, 1),
+            ("syn".to_owned(), 0, 0, 1),
+            ("next".to_owned(), 1, 2, 6),
+            ("alt".to_owned(), 0, 2, 6),
+        ];
+        let shingles = build_fixed_shingles(&tokens);
+        let texts: Vec<&str> = shingles.iter().map(|t| t.0.as_str()).collect();
+        assert_eq!(texts, vec!["a next", "a alt", "syn next", "syn alt"]);
+        assert_eq!(shingles[0].1, 1);
+        assert_eq!(shingles[1].1, 0);
+        assert_eq!(shingles[2].1, 0);
+        assert_eq!(shingles[3].1, 0);
+    }
+
+    #[test]
+    fn fixed_shingles_exact_phrase_matches_parent_on_random_stacked_streams() {
+        // Deterministic LCG over stacked tokens and gaps.
+        let vocab = ["a", "b", "c", "d"];
+        let mut seed = 0x5EED_CAFE_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) as usize
+        };
+        for _ in 0..50 {
+            let len = 2 + (next() % 6);
+            let mut tokens = Vec::new();
+            let mut pos_terms: Vec<(u32, Vec<String>)> = Vec::new();
+            let mut abs_pos = 0u32;
+            for i in 0..len {
+                let inc = if i == 0 {
+                    1
+                } else {
+                    match next() % 5 {
+                        0 | 1 => 0, // stacked synonym
+                        2 => 2,     // gap of 1
+                        _ => 1,
+                    }
+                };
+                if i > 0 {
+                    abs_pos += inc;
+                }
+                let word = vocab[next() % vocab.len()].to_owned();
+                tokens.push((word.clone(), inc, i as u32, i as u32 + 1));
+                if let Some((p, v)) = pos_terms.last_mut()
+                    && *p == abs_pos
+                {
+                    v.push(word);
+                } else {
+                    pos_terms.push((abs_pos, vec![word]));
+                }
+            }
+            let shingles = build_fixed_shingles(&tokens);
+            let mut shingle_pos: std::collections::BTreeMap<String, Vec<u32>> =
+                std::collections::BTreeMap::new();
+            let mut cur = 0u32;
+            for (idx, (text, inc, _, _)) in shingles.iter().enumerate() {
+                if idx > 0 {
+                    cur += inc;
+                }
+                shingle_pos.entry(text.clone()).or_default().push(cur);
+            }
+            // Check every adjacent gap-1 pair matches on both parent and shingle index.
+            for w in pos_terms.windows(2) {
+                if w[1].0 - w[0].0 != 1 {
+                    continue;
+                }
+                for a in &w[0].1 {
+                    for b in &w[1].1 {
+                        let key = format!("{a} {b}");
+                        assert!(
+                            shingle_pos.get(&key).is_some_and(|ps| ps.contains(&w[0].0)),
+                            "missing shingle {key:?} at pos {} for {tokens:?}",
+                            w[0].0
+                        );
+                    }
+                }
+            }
+        }
     }
 }

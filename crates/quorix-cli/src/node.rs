@@ -224,6 +224,9 @@ impl QuorixNode {
             None => Arc::new(StandaloneCluster::new(node_id.clone())),
         };
         engine.set_cluster(cluster_service);
+        if let Some(core) = &cluster_core {
+            crate::cluster::service::register_repo_verify(core, Arc::clone(&engine));
+        }
         if let Some(ref repo_path) = config.path_repo {
             engine
                 .snapshot_engine()

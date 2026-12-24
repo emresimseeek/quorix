@@ -1153,6 +1153,7 @@ pub fn rewrite_more_like_this(
             crate::query_string::expand_query_string_fields(&q.fields, None, segments, sec)?
                 .into_iter()
                 .map(|f| f.name)
+                .filter(|name| !quorix_index::is_hidden_text_subfield(name))
                 .collect();
         let mut owned = q.clone();
         owned.fields = expanded_fields;

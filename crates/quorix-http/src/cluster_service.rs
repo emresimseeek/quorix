@@ -102,6 +102,23 @@ pub trait ClusterService: Send + Sync {
         request: NodeHttpRequest,
     ) -> BoxFuture<'_, QuorixResult<NodeHttpResponse>>;
 
+    /// Asks `node` to verify snapshot repository `repository` against `seed`.
+    ///
+    /// When `settings_json` is `Some`, the node builds a temporary repository store from those
+    /// settings instead of looking up a registered repository.
+    fn verify_repository_node(
+        &self,
+        node: &NodeId,
+        _repository: &str,
+        _seed: &str,
+        _settings_json: Option<&str>,
+    ) -> BoxFuture<'_, QuorixResult<()>> {
+        let reason = format!("node [{node}] does not support repository verification");
+        Box::pin(std::future::ready(Err(QuorixError::IllegalArgument {
+            reason,
+        })))
+    }
+
     /// Whether this node may act as the cluster manager right now: it has had contact to a quorum
     /// within the lease. A manager that was cut off must not run jobs the new one runs as well.
     fn holds_manager_lease(&self) -> bool {

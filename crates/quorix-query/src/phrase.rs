@@ -939,6 +939,29 @@ impl<'a> ResolvedPhraseEntry<'a> {
     }
 }
 
+fn tokens_have_gaps(tokens: &[PhraseToken]) -> bool {
+    let slots = group_phrase_slots(tokens);
+    slots
+        .windows(2)
+        .any(|w| w[1].rel_pos.saturating_sub(w[0].rel_pos) > 1)
+}
+
+fn build_query_shingles(tokens: &[PhraseToken]) -> Vec<PhraseToken> {
+    let slots = group_phrase_slots(tokens);
+    let mut out = Vec::with_capacity(slots.len().saturating_sub(1));
+    for (i, w) in slots.windows(2).enumerate() {
+        for a in &w[0].terms {
+            for b in &w[1].terms {
+                out.push(PhraseToken {
+                    term: format!("{a} {b}"),
+                    rel_pos: i as u32,
+                });
+            }
+        }
+    }
+    out
+}
+
 /// Resolves a `match_phrase` query once for a segment so all windows and workers share pre-opened
 /// `DENSE_BITSET` handles, term metadata, and BM25 parameters.
 #[allow(clippy::too_many_arguments)]
@@ -955,6 +978,7 @@ pub(crate) fn resolve_match_phrase_entry<'a>(
         &q.query,
         false,
         0,
+        q.slop,
         q.analyzer.as_deref(),
         matches!(q.zero_terms_query, ZeroTermsQuery::All),
         segment,
@@ -980,6 +1004,7 @@ pub(crate) fn resolve_match_phrase_prefix_entry<'a>(
         &q.query,
         true,
         q.max_expansions,
+        0,
         q.analyzer.as_deref(),
         matches!(q.zero_terms_query, ZeroTermsQuery::All),
         segment,
@@ -996,6 +1021,7 @@ fn prepare_phrase_state<'a>(
     query_text: &str,
     expand_last_prefix: bool,
     max_expansions: usize,
+    slop: u32,
     explicit_analyzer: Option<&str>,
     zero_terms_all: bool,
     segment: &'a dyn SegmentReader,
@@ -1039,6 +1065,33 @@ fn prepare_phrase_state<'a>(
         state.no_match = false;
         return Ok(state);
     }
+
+    // Use the hidden `._index_phrase` shingle field when present in this segment (1.0.0 segments
+    // fall back to the parent field). FLS was already checked on the parent field above.
+    let phrase_field_name;
+    let (fid, field, tokens) = if !expand_last_prefix
+        && slop == 0
+        && group_phrase_slots(&tokens).len() >= 2
+        && !tokens_have_gaps(&tokens)
+    {
+        let candidate = format!("{field}{}", quorix_index::FAST_PHRASE_SUFFIX);
+        if let Some(pfid) = segment.field_id_by_name(&candidate, sec)
+            && segment
+                .field_info(pfid, sec)
+                .is_some_and(|fi| fi.indexed && fi.has_positions)
+        {
+            phrase_field_name = candidate;
+            (
+                pfid,
+                phrase_field_name.as_str(),
+                build_query_shingles(&tokens),
+            )
+        } else {
+            (fid, field, tokens)
+        }
+    } else {
+        (fid, field, tokens)
+    };
 
     let (Some(dict), Some(postings)) = (segment.term_dict(fid, sec), segment.postings(fid, sec))
     else {
@@ -1485,6 +1538,7 @@ fn eval_phrase_window_impl<'a>(
             query_text,
             expand_last_prefix,
             max_expansions,
+            slop,
             explicit_analyzer,
             zero_terms_all,
             segment,
@@ -2273,6 +2327,30 @@ pub(crate) fn collect_phrase_stats(
                 let (df, ttf) = shard_stats.term_freqs_exact(field, term_bytes)?;
                 let clamped_df = df.min(fs.doc_count);
                 cache.insert(key, (fs.with_term_total_freq(ttf), clamped_df));
+            }
+        }
+    }
+
+    // Collect BM25 stats for the hidden `._index_phrase` field when any segment has it.
+    if !expand_last_prefix && slots.len() >= 2 && !tokens_have_gaps(&tokens) {
+        let phrase_field = format!("{field}{}", quorix_index::FAST_PHRASE_SUFFIX);
+        let has_phrase_field = segments.iter().any(|seg| {
+            seg.field_id_by_name(&phrase_field, sec).is_some_and(|fid| {
+                seg.field_info(fid, sec)
+                    .is_some_and(|fi| fi.indexed && fi.has_positions)
+            })
+        });
+        if has_phrase_field {
+            let pfs = shard_stats.field_stats(&phrase_field);
+            for shingle in build_query_shingles(&tokens) {
+                let term_bytes = shingle.term.as_bytes();
+                let key = (phrase_field.clone(), term_bytes.to_vec());
+                if cache.contains_key(&key) {
+                    continue;
+                }
+                let (df, ttf) = shard_stats.term_freqs_exact(&phrase_field, term_bytes)?;
+                let clamped_df = df.min(pfs.doc_count);
+                cache.insert(key, (pfs.with_term_total_freq(ttf), clamped_df));
             }
         }
     }

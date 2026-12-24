@@ -97,6 +97,126 @@ fn wait_for_completion(ctx: &HttpRequestContext) -> bool {
         .is_some_and(|v| v == "true" || v == "1")
 }
 
+fn is_dedicated_voting_only(roles: &[String]) -> bool {
+    let has_voting = roles.iter().any(|r| r == "voting_only");
+    let has_data = roles.iter().any(|r| r == "data");
+    has_voting && !has_data
+}
+
+fn is_verify_target(roles: &[String]) -> bool {
+    if is_dedicated_voting_only(roles) {
+        return false;
+    }
+    roles
+        .iter()
+        .any(|r| matches!(r.as_str(), "cluster_manager" | "master" | "data"))
+}
+
+async fn verify_all_nodes(
+    engine: &SingleNodeEngine,
+    repo_name: &str,
+    settings_json: Option<&str>,
+) -> Result<quorix_plugins::snapshot::repo::RepositoryVerifyResult, SnapshotError> {
+    use quorix_plugins::snapshot::repo::{RepositoryError, RepositoryVerifyResult, VerifiedNode};
+
+    let snap_engine = engine.snapshot_engine();
+    let cluster = engine.cluster();
+    let local = engine.local_node();
+    let targets: Vec<Arc<quorix_common::ClusterNode>> = if cluster.is_clustered() {
+        let state = engine.metadata_store().current_state();
+        let mut nodes: Vec<_> = state
+            .nodes
+            .values()
+            .filter(|n| n.present && is_verify_target(&n.roles))
+            .cloned()
+            .collect();
+        nodes.sort_by(|a, b| a.id.cmp(&b.id));
+        if nodes.is_empty() {
+            vec![local.clone()]
+        } else {
+            nodes
+        }
+    } else {
+        vec![local.clone()]
+    };
+
+    let seed = snap_engine.start_verify_repository(repo_name).await?;
+    let mut set = tokio::task::JoinSet::new();
+    for (slot, node) in targets.iter().cloned().enumerate() {
+        let cluster = Arc::clone(&cluster);
+        let snap_engine = Arc::clone(snap_engine);
+        let local_id = local.id.clone();
+        let repo_name = repo_name.to_owned();
+        let seed = seed.clone();
+        let settings_json = settings_json.map(str::to_owned);
+        set.spawn(async move {
+            let res = if node.id == local_id {
+                snap_engine
+                    .verify_repository_node(&repo_name, &seed, node.id.as_str(), &node.name)
+                    .await
+                    .map_err(|e| e.to_string())
+            } else {
+                cluster
+                    .verify_repository_node(&node.id, &repo_name, &seed, settings_json.as_deref())
+                    .await
+                    .map_err(|e| e.to_string())
+            };
+            (slot, node, res)
+        });
+    }
+    type VerifyOutcome = (Arc<quorix_common::ClusterNode>, Result<(), String>);
+    let mut outcomes: Vec<Option<VerifyOutcome>> = vec![None; targets.len()];
+    while let Some(joined) = set.join_next().await {
+        if let Ok((slot, node, res)) = joined {
+            outcomes[slot] = Some((node, res));
+        }
+    }
+
+    let mut errors: Vec<String> = Vec::new();
+    let mut verified: Vec<VerifiedNode> = Vec::with_capacity(targets.len());
+    for (node, res) in outcomes.into_iter().flatten() {
+        match res {
+            Ok(()) => verified.push(VerifiedNode {
+                id: node.id.as_str().to_owned(),
+                name: node.name.clone(),
+            }),
+            Err(reason) => errors.push(format!("[[{}]({})] {reason}", node.name, node.id.as_str())),
+        }
+    }
+
+    // Always delete the test directory, even when one or more nodes failed.
+    let cleanup = snap_engine.end_verify_repository(repo_name, &seed).await;
+
+    if !errors.is_empty() {
+        return Err(SnapshotError::Repository(RepositoryError::Store(format!(
+            "[{repo_name}] {}",
+            errors.join("; ")
+        ))));
+    }
+    cleanup?;
+    Ok(RepositoryVerifyResult { nodes: verified })
+}
+
+fn restore_previous_repo(
+    snap_engine: &quorix_plugins::SnapshotEngine,
+    repo_name: &str,
+    previous: Option<quorix_plugins::snapshot::repo::SnapshotRepository>,
+) {
+    match previous {
+        Some(prev) => {
+            snap_engine.repositories().register_with_store(
+                &prev.name,
+                prev.repo_type,
+                prev.settings.clone(),
+                Arc::clone(&prev.store),
+            );
+        }
+        None => {
+            let _ = snap_engine.repositories().delete(repo_name);
+        }
+    }
+}
+
 /// Dispatches all 16 `snapshot.*` OpenAPI routes matched by the router.
 /// Returns `None` if `ctx` does not belong to the `snapshot` namespace.
 pub async fn dispatch_snapshot(
@@ -172,6 +292,7 @@ pub async fn dispatch_snapshot(
                     "missing repository parameter".to_owned(),
                 ))));
             };
+            let verify = flag(ctx, "verify", true);
             let previous = snap_engine.repositories().get(repo_name).ok();
             match snap_engine
                 .repositories()
@@ -179,6 +300,12 @@ pub async fn dispatch_snapshot(
             {
                 Ok(_) => {
                     let body = String::from_utf8_lossy(&ctx.effective_body).into_owned();
+                    if verify
+                        && let Err(err) = verify_all_nodes(engine, repo_name, Some(&body)).await
+                    {
+                        restore_previous_repo(snap_engine, repo_name, previous);
+                        return Some(Ok(snap_err_resp(&err)));
+                    }
                     match engine.persist_own_custom(
                         crate::durable_state::KIND_SNAPSHOT_REPOSITORY,
                         repo_name,
@@ -187,19 +314,7 @@ pub async fn dispatch_snapshot(
                         Ok(()) => json_resp(200, "{\"acknowledged\":true}".to_owned()),
                         Err(err) => {
                             // Keep memory identical to the durable state.
-                            match previous {
-                                Some(prev) => {
-                                    snap_engine.repositories().register_with_store(
-                                        &prev.name,
-                                        prev.repo_type,
-                                        prev.settings.clone(),
-                                        Arc::clone(&prev.store),
-                                    );
-                                }
-                                None => {
-                                    let _ = snap_engine.repositories().delete(repo_name);
-                                }
-                            }
+                            restore_previous_repo(snap_engine, repo_name, previous);
                             return Some(Err(err));
                         }
                     }
@@ -238,7 +353,7 @@ pub async fn dispatch_snapshot(
                     "missing repository parameter".to_owned(),
                 ))));
             };
-            match snap_engine.verify_repository(repo_name).await {
+            match verify_all_nodes(engine, repo_name, None).await {
                 Ok(verified) => {
                     let mut out = String::from("{\"nodes\":{");
                     for (i, node) in verified.nodes.iter().enumerate() {

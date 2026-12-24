@@ -189,6 +189,14 @@ impl NodeCallError {
         )
     }
 
+    /// Returns `true` when this error matches [`Self::unsupported_method`] for `method`.
+    #[must_use]
+    pub fn is_unsupported_method(&self, method: &str) -> bool {
+        self.status == 400
+            && self.error_type == "illegal_argument_exception"
+            && self.reason == format!("unknown node call method [{method}]")
+    }
+
     /// Returns `true` when the peer was not reachable (refused, timed out connecting, no
     /// address, backing off). A failure detector can count these.
     #[must_use]
@@ -2238,5 +2246,39 @@ mod engine_tests {
             .clone()
             .expect("handler saw the cut body");
         assert_eq!(err.error_type, "node_disconnected_exception");
+    }
+
+    #[test]
+    fn is_unsupported_method_matches_exact_error() {
+        let err = NodeCallError::unsupported_method("cluster.repo_verify");
+        assert!(err.is_unsupported_method("cluster.repo_verify"));
+        assert!(!err.is_unsupported_method("cluster.ping"));
+        assert!(
+            !NodeCallError::new(
+                500,
+                "repository_verification_exception",
+                "unsupported filesystem operation",
+                false
+            )
+            .is_unsupported_method("cluster.repo_verify")
+        );
+        assert!(
+            !NodeCallError::new(
+                400,
+                "illegal_argument_exception",
+                "unsupported something else",
+                false
+            )
+            .is_unsupported_method("cluster.repo_verify")
+        );
+        assert!(
+            !NodeCallError::new(
+                500,
+                "illegal_argument_exception",
+                "unknown node call method [cluster.repo_verify]",
+                false
+            )
+            .is_unsupported_method("cluster.repo_verify")
+        );
     }
 }

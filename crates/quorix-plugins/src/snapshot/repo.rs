@@ -36,6 +36,43 @@ fn is_sensitive_setting(key: &str) -> bool {
     )
 }
 
+fn parse_repo_json(
+    name: &str,
+    body: &[u8],
+) -> Result<(RepositoryType, BTreeMap<String, String>), RepositoryError> {
+    if name.trim().is_empty() {
+        return Err(RepositoryError::Invalid(
+            "repository name must not be empty".to_owned(),
+        ));
+    }
+    let parsed = crate::snapshot::json::parse_snap_json(body).map_err(RepositoryError::Invalid)?;
+    let raw_type = parsed
+        .get("type")
+        .and_then(SnapJson::as_str)
+        .ok_or_else(|| RepositoryError::Invalid(format!("[{name}] repository type is missing")))?;
+    let repo_type = RepositoryType::parse(raw_type).map_err(RepositoryError::Invalid)?;
+
+    let mut settings = BTreeMap::new();
+    if let Some(obj) = parsed.get("settings").and_then(SnapJson::as_object) {
+        for (k, v) in obj {
+            let s = match v {
+                SnapJson::String(s) => s.clone(),
+                SnapJson::Bool(b) => b.to_string(),
+                SnapJson::Number(n) => {
+                    if n.fract() == 0.0 {
+                        format!("{}", *n as i64)
+                    } else {
+                        n.to_string()
+                    }
+                }
+                other => other.to_json_string(),
+            };
+            settings.insert(k.clone(), s);
+        }
+    }
+    Ok((repo_type, settings))
+}
+
 fn validate_repo_location(
     name: &str,
     location: &str,
@@ -500,7 +537,35 @@ impl RepositoryRegistry {
         repo
     }
 
-    /// Parses an OpenSearch repository JSON body and creates/replaces `name`.
+    /// Creates a repository from JSON without registering it in memory.
+    ///
+    /// Used when a node verifies settings for a `PUT /_snapshot/{repo}` request before the
+    /// repository is saved to cluster state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepositoryError`] if the type or settings are invalid.
+    pub fn build_temp_from_json(
+        &self,
+        name: &str,
+        body: &[u8],
+    ) -> Result<SnapshotRepository, RepositoryError> {
+        let (repo_type, settings) = parse_repo_json(name, body)?;
+        let store = self.build_store(name, repo_type, &settings)?;
+        let base_path = settings
+            .get("base_path")
+            .map(|s| s.trim_matches('/').to_owned())
+            .unwrap_or_default();
+        Ok(SnapshotRepository {
+            name: name.to_owned(),
+            repo_type,
+            settings,
+            base_path,
+            store,
+        })
+    }
+
+    /// Parses and registers a repository from a JSON request body.
     ///
     /// # Errors
     ///
@@ -510,40 +575,7 @@ impl RepositoryRegistry {
         name: &str,
         body: &[u8],
     ) -> Result<SnapshotRepository, RepositoryError> {
-        if name.trim().is_empty() {
-            return Err(RepositoryError::Invalid(
-                "repository name must not be empty".to_owned(),
-            ));
-        }
-        let parsed =
-            crate::snapshot::json::parse_snap_json(body).map_err(RepositoryError::Invalid)?;
-        let raw_type = parsed
-            .get("type")
-            .and_then(SnapJson::as_str)
-            .ok_or_else(|| {
-                RepositoryError::Invalid(format!("[{name}] repository type is missing"))
-            })?;
-        let repo_type = RepositoryType::parse(raw_type).map_err(RepositoryError::Invalid)?;
-
-        let mut settings = BTreeMap::new();
-        if let Some(obj) = parsed.get("settings").and_then(SnapJson::as_object) {
-            for (k, v) in obj {
-                let s = match v {
-                    SnapJson::String(s) => s.clone(),
-                    SnapJson::Bool(b) => b.to_string(),
-                    SnapJson::Number(n) => {
-                        if n.fract() == 0.0 {
-                            format!("{}", *n as i64)
-                        } else {
-                            n.to_string()
-                        }
-                    }
-                    other => other.to_json_string(),
-                };
-                settings.insert(k.clone(), s);
-            }
-        }
-
+        let (repo_type, settings) = parse_repo_json(name, body)?;
         let store = self.build_store(name, repo_type, &settings)?;
         Ok(self.register_with_store(name, repo_type, settings, store))
     }
@@ -710,6 +742,180 @@ impl RepositoryRegistry {
             .ok_or_else(|| RepositoryError::Missing(name.to_owned()))
     }
 
+    async fn check_read_only_access(&self, repo: &SnapshotRepository) -> Result<(), String> {
+        // For local fs, verify the directory exists and is readable without listing all entries.
+        if repo.repo_type == RepositoryType::Fs
+            && let Some(location) = repo.settings.get("location")
+        {
+            let allowed = self
+                .allowed_repo_paths
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let root = validate_repo_location(&repo.name, location, &allowed)
+                .map_err(|e| e.to_string())?;
+            let path = if repo.base_path.is_empty() {
+                root
+            } else {
+                root.join(&repo.base_path)
+            };
+            std::fs::read_dir(&path)
+                .map_err(|e| format!("directory [{}] is not accessible: {e}", path.display()))?;
+            return Ok(());
+        }
+        // Single O(1) blob probe: NotFound means the store is reachable but empty.
+        let latest_key = repo.object_key("index.latest");
+        match repo.store.get_bytes(&latest_key).await {
+            Ok(_) | Err(ObjectStoreError::NotFound { .. }) => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Starts verification by writing `tests-<seed>/master.dat` (or checking readability for
+    /// read-only repositories, returning `"read-only"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepositoryError`] if the repository is missing or not accessible.
+    pub async fn start_verification(&self, name: &str) -> Result<String, RepositoryError> {
+        let repo = self.get(name)?;
+        if repo.read_only() {
+            self.check_read_only_access(&repo).await.map_err(|e| {
+                RepositoryError::Store(format!("[{name}] repository path is not accessible: {e}"))
+            })?;
+            return Ok("read-only".to_owned());
+        }
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let now = self.clock.now_unix_ms();
+        let seed = format!("{now}-{seq}");
+        let master_key = repo.object_key(&format!("tests-{seed}/master.dat"));
+        repo.store
+            .put_bytes(&master_key, seed.as_bytes().to_vec(), PutCasMode::Overwrite)
+            .await
+            .map_err(|e| {
+                RepositoryError::Store(format!(
+                    "[{name}] path is not accessible on cluster-manager node: {e}"
+                ))
+            })?;
+        Ok(seed)
+    }
+
+    /// Verifies that a single node can read `master.dat` and write its own `data-<node_id>.dat`
+    /// under `tests-<seed>/`. Read-only repositories only check listing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepositoryError`] if the repository is missing or the node cannot verify it.
+    pub async fn verify_repo_on_node(
+        &self,
+        repo: &SnapshotRepository,
+        seed: &str,
+        node_id: &str,
+        node_name: &str,
+    ) -> Result<(), RepositoryError> {
+        let name = &repo.name;
+        if repo.read_only() || seed == "read-only" {
+            self.check_read_only_access(repo).await.map_err(|e| {
+                RepositoryError::Store(format!(
+                    "[{name}] path is not accessible on node [{node_name}] ({node_id}): {e}"
+                ))
+            })?;
+            return Ok(());
+        }
+        let data_key = repo.object_key(&format!("tests-{seed}/data-{node_id}.dat"));
+        repo.store
+            .put_bytes(&data_key, seed.as_bytes().to_vec(), PutCasMode::Overwrite)
+            .await
+            .map_err(|e| {
+                RepositoryError::Store(format!(
+                    "[{name}] store location is not accessible on node [{node_name}] ({node_id}): {e}"
+                ))
+            })?;
+
+        let master_key = repo.object_key(&format!("tests-{seed}/master.dat"));
+        let (read_back, _meta) = repo.store.get_bytes(&master_key).await.map_err(|e| {
+            RepositoryError::Store(format!(
+                "[{name}] a file written by cluster-manager cannot be accessed on node [{node_name}] ({node_id}): {e}"
+            ))
+        })?;
+        if read_back != seed.as_bytes() {
+            return Err(RepositoryError::Store(format!(
+                "[{name}] seed mismatch on node [{node_name}] ({node_id})"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Verifies the registered repository `name` on one node against `seed`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepositoryError`] if the repository is missing or verification fails.
+    pub async fn verify_node(
+        &self,
+        name: &str,
+        seed: &str,
+        node_id: &str,
+        node_name: &str,
+    ) -> Result<(), RepositoryError> {
+        let repo = self.get(name)?;
+        self.verify_repo_on_node(&repo, seed, node_id, node_name)
+            .await
+    }
+
+    /// Deletes all test files and the `tests-<seed>` directory written during verification.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepositoryError`] if the repository is missing or cleanup fails.
+    pub async fn end_verification(&self, name: &str, seed: &str) -> Result<(), RepositoryError> {
+        let repo = self.get(name)?;
+        if repo.read_only() || seed == "read-only" {
+            return Ok(());
+        }
+        let prefix = repo.object_key(&format!("tests-{seed}"));
+        let mut first_err = None;
+        if let Ok(entries) = repo.store.list_prefix(&prefix).await {
+            for obj in entries {
+                if let Err(e) = repo.store.delete(&obj.path).await
+                    && first_err.is_none()
+                {
+                    first_err = Some(RepositoryError::Store(format!(
+                        "[{name}] cannot delete test data [{}]: {e}",
+                        obj.path
+                    )));
+                }
+            }
+        }
+        // LocalFileSystem::delete removes files only, leaving the empty tests-<seed> directory.
+        if repo.repo_type == RepositoryType::Fs
+            && let Some(location) = repo.settings.get("location")
+        {
+            let allowed = self
+                .allowed_repo_paths
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Ok(root) = validate_repo_location(name, location, &allowed) {
+                let test_dir = root.join(prefix);
+                if let Err(e) = std::fs::remove_dir_all(&test_dir)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                    && first_err.is_none()
+                {
+                    first_err = Some(RepositoryError::Store(format!(
+                        "[{name}] cannot delete test directory [{}]: {e}",
+                        test_dir.display()
+                    )));
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
     /// Performs a real write -> read -> verify -> delete probe against the repository's
     /// [`QuorixObjectStore`] and returns the verified node list.
     ///
@@ -717,34 +923,13 @@ impl RepositoryRegistry {
     ///
     /// Returns [`RepositoryError`] if the repository is missing or the probe fails.
     pub async fn verify(&self, name: &str) -> Result<RepositoryVerifyResult, RepositoryError> {
-        let repo = self.get(name)?;
-        let now = self.clock.now_unix_ms();
-        let probe_key = repo.object_key(&format!("tests-{now}/master.dat"));
-        let payload = format!("quorix-verify:{name}:{}:{now}", self.node_id).into_bytes();
-
-        repo.store
-            .put_bytes(&probe_key, payload.clone(), PutCasMode::Overwrite)
-            .await
-            .map_err(|e| RepositoryError::Store(format!("[{name}] verify put failed: {e}")))?;
-
-        let (read_back, _meta) = repo
-            .store
-            .get_bytes(&probe_key)
-            .await
-            .map_err(|e| RepositoryError::Store(format!("[{name}] verify get failed: {e}")))?;
-
-        if read_back != payload {
-            let _ = repo.store.delete(&probe_key).await;
-            return Err(RepositoryError::Store(format!(
-                "[{name}] verify payload mismatch"
-            )));
-        }
-
-        repo.store
-            .delete(&probe_key)
-            .await
-            .map_err(|e| RepositoryError::Store(format!("[{name}] verify delete failed: {e}")))?;
-
+        let seed = self.start_verification(name).await?;
+        let verify_res = self
+            .verify_node(name, &seed, &self.node_id, &self.node_name)
+            .await;
+        let cleanup_res = self.end_verification(name, &seed).await;
+        verify_res?;
+        cleanup_res?;
         Ok(RepositoryVerifyResult {
             nodes: vec![VerifiedNode {
                 id: self.node_id.clone(),

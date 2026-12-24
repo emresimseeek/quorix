@@ -66,7 +66,8 @@ pub use schema::{
     validate_template_mapping_dates,
 };
 pub use text_params::{
-    FIELD_META_PARAMS, FieldParams, FreqFilter, IndexOptionsLevel, PrefixConfig, SimilarityKind,
-    SimilaritySpec, field_params, has_positions, resolve_field_similarities, text_field_options,
+    FAST_PHRASE_SUFFIX, FIELD_META_PARAMS, FieldParams, FreqFilter, INDEX_PREFIX_SUFFIX,
+    IndexOptionsLevel, PrefixConfig, SimilarityKind, SimilaritySpec, field_params, has_positions,
+    is_hidden_text_subfield, resolve_field_similarities, text_field_options,
     validate_similarity_settings,
 };
