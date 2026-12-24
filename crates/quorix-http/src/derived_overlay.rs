@@ -327,7 +327,7 @@ impl DerivedOverlaySegment {
                 pool.register_field_analyzer(id, "default", analyzer);
             }
         }
-        let engine = MappingEngine;
+        let engine = MappingEngine::new();
         for (doc, values) in per_doc.into_iter().enumerate() {
             let mut fields = serde_json::Map::new();
             if !values.is_empty() {

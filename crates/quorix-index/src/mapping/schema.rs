@@ -1423,11 +1423,9 @@ fn build_rendered_mapping_body(mapping: &IndexMapping) -> RenderedMappingBody<'_
             );
             continue;
         }
-        render_properties(
-            std::iter::once((name, field)),
-            mapping.disable_objects,
-            "",
-            &mut properties,
+        properties.insert(
+            std::borrow::Cow::Borrowed(name.as_str()),
+            render_field_def(field),
         );
     }
     let dynamic_templates = mapping
@@ -1470,41 +1468,17 @@ fn build_rendered_mapping_body(mapping: &IndexMapping) -> RenderedMappingBody<'_
     }
 }
 
-/// Renders `subs` into `out`; with `flatten`, objects below become dotted leaf names.
-fn render_properties<'a>(
-    subs: impl IntoIterator<Item = (&'a String, &'a FieldMapping)>,
-    flatten: bool,
-    prefix: &str,
-    out: &mut BTreeMap<std::borrow::Cow<'a, str>, RenderedFieldDef<'a>>,
-) {
-    for (name, sub) in subs {
-        if flatten && sub.field_type == FieldType::Object && !sub.sub_fields.is_empty() {
-            render_properties(&sub.sub_fields, true, &format!("{prefix}{name}."), out);
-        } else if prefix.is_empty() {
-            out.insert(
-                std::borrow::Cow::Borrowed(name.as_str()),
-                render_field_def(sub),
-            );
-        } else {
-            out.insert(
-                std::borrow::Cow::Owned(format!("{prefix}{name}")),
-                render_field_def(sub),
-            );
-        }
-    }
-}
-
 fn render_field_def(field: &FieldMapping) -> RenderedFieldDef<'_> {
     let mut properties = BTreeMap::new();
     let mut fields = BTreeMap::new();
 
     if matches!(field.field_type, FieldType::Object | FieldType::Nested) {
-        render_properties(
-            &field.sub_fields,
-            field.disable_objects == Some(true),
-            "",
-            &mut properties,
-        );
+        for (name, sub) in &field.sub_fields {
+            properties.insert(
+                std::borrow::Cow::Borrowed(name.as_str()),
+                render_field_def(sub),
+            );
+        }
         let emit_type = field.field_type == FieldType::Nested
             || field.enabled == Some(false)
             || field.sub_fields.is_empty();
@@ -3337,11 +3311,27 @@ fn validate_aliases(
         existing: &'a BTreeMap<String, FieldMapping>,
         dotted: &str,
     ) -> Option<&'a FieldMapping> {
+        if let Some(flat) = staged.get(dotted).or_else(|| existing.get(dotted)) {
+            return Some(flat);
+        }
         let mut segs = dotted.split('.');
         let first = segs.next()?;
         let mut cur = staged.get(first).or_else(|| existing.get(first))?;
+        let mut rest = dotted.get(first.len() + 1..).unwrap_or("");
         for seg in segs {
+            if cur.disable_objects == Some(true) {
+                if let Some(flat) = cur.sub_fields.get(rest) {
+                    return Some(flat);
+                }
+                if let Some((flat_name, sub_name)) = rest.rsplit_once('.')
+                    && let Some(flat) = cur.sub_fields.get(flat_name)
+                {
+                    return flat.sub_fields.get(sub_name);
+                }
+                return None;
+            }
             cur = cur.sub_fields.get(seg)?;
+            rest = rest.split_once('.').map_or("", |(_, tail)| tail);
         }
         Some(cur)
     }

@@ -8067,8 +8067,10 @@ impl SingleNodeEngine {
             extracted_nested_children.len(),
             &state.metadata.settings,
         )?;
+        let validate_percolator = matches!(mode, WriteMode::Primary { .. });
         let parent_input = parent_canonical_owned.as_deref().unwrap_or(canonical);
         let prepared = MappingEngine::new()
+            .with_validate_percolator(validate_percolator)
             .prepare_document_with_scratch_and_settings(
                 &shard.name,
                 &state.metadata.mapping,
@@ -8093,6 +8095,7 @@ impl SingleNodeEngine {
                 part.own.as_deref().unwrap_or(&part.source),
             );
             let child_prep = MappingEngine::new()
+                .with_validate_percolator(validate_percolator)
                 .prepare_document_with_scratch_and_settings(
                     &shard.name,
                     discovered

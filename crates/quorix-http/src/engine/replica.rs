@@ -661,7 +661,7 @@ impl SingleNodeEngine {
             )
         };
         let sequential = mapping_has_join_or_nested_fields(&mapping);
-        let engine = MappingEngine::new();
+        let engine = MappingEngine::new().with_validate_percolator(false);
         let mut scratch = MappingScratch::new();
         let mut items = Vec::with_capacity(ops.len());
         for op in ops {

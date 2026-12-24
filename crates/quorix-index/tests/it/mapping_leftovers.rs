@@ -86,9 +86,11 @@ fn percolator_rejects_unmapped_fields_unless_setting_enabled() {
     let err = engine
         .prepare_document_with_settings("perc", &mapping, &default_settings, 0, doc)
         .expect_err("unmapped field must be rejected");
+    let err_json = err.to_envelope().to_json_string().expect("error json");
     assert!(
-        err.to_string()
-            .contains("No field mapping can be found for the field with name [missing_field]")
+        err_json
+            .contains("No field mapping can be found for the field with name [missing_field]"),
+        "got {err_json}"
     );
 
     let mut relaxed = IndexSettings::new(1, 0);
@@ -99,4 +101,91 @@ fn percolator_rejects_unmapped_fields_unless_setting_enabled() {
     engine
         .prepare_document_with_settings("perc", &mapping, &relaxed, 0, doc)
         .expect("allowed when map_unmapped_fields_as_text is true");
+
+    // Replay / replicated write skips percolator validation even when the setting is off.
+    MappingEngine::new()
+        .with_validate_percolator(false)
+        .prepare_document_with_settings("perc", &mapping, &default_settings, 0, doc)
+        .expect("replayed record with unmapped percolator field must open");
+
+    // Subfields of a flat_object are accepted by percolator validation.
+    let flat_mapping = parse_mapping_body(
+        "perc_flat",
+        br#"{
+            "properties": {
+                "query": { "type": "percolator" },
+                "labels": { "type": "flat_object" }
+            }
+        }"#,
+    )
+    .expect("create flat mapping");
+    let flat_doc = br#"{ "query": { "term": { "labels.env": "prod" } } }"#;
+    engine
+        .prepare_document_with_settings("perc_flat", &flat_mapping, &default_settings, 0, flat_doc)
+        .expect("flat_object subfield is accepted in percolator query");
+}
+
+#[test]
+fn disable_objects_document_indexing_stages_flat_leaves() {
+    let engine = MappingEngine::new();
+    let settings = IndexSettings::new(1, 0);
+
+    // Root disable_objects with dotted keys and real nested JSON objects.
+    let root_mapping =
+        parse_mapping_body("flat_root", br#"{ "disable_objects": true }"#).expect("root mapping");
+    let prep = engine
+        .prepare_document_with_settings(
+            "flat_root",
+            &root_mapping,
+            &settings,
+            0,
+            br#"{ "a": "one", "a.b": "two", "nested": { "x": 1, "y": { "z": 2 } } }"#,
+        )
+        .expect("index doc with root disable_objects");
+    let delta = prep.discovered_delta.expect("dynamic delta");
+    let names: Vec<&str> = delta.fields.iter().map(|f| f.name.as_str()).collect();
+    assert!(names.contains(&"a"), "got {names:?}");
+    assert!(names.contains(&"a.b"), "got {names:?}");
+    assert!(names.contains(&"nested.x"), "got {names:?}");
+    assert!(names.contains(&"nested.y.z"), "got {names:?}");
+    assert!(
+        !names.contains(&"nested"),
+        "must not stage intermediate object: {names:?}"
+    );
+
+    // Object-level disable_objects with strict and false dynamic modes.
+    let strict_mapping = parse_mapping_body(
+        "flat_strict",
+        br#"{
+            "properties": {
+                "meta": {
+                    "type": "object",
+                    "disable_objects": true,
+                    "dynamic": "strict",
+                    "properties": {
+                        "k.v": { "type": "keyword" }
+                    }
+                }
+            }
+        }"#,
+    )
+    .expect("strict mapping");
+    engine
+        .prepare_document_with_settings(
+            "flat_strict",
+            &strict_mapping,
+            &settings,
+            0,
+            br#"{ "meta": { "k": { "v": "ok" } } }"#,
+        )
+        .expect("mapped flat leaf accepted under strict");
+    engine
+        .prepare_document_with_settings(
+            "flat_strict",
+            &strict_mapping,
+            &settings,
+            0,
+            br#"{ "meta": { "other": { "x": 1 } } }"#,
+        )
+        .expect_err("unmapped flat leaf rejected under strict");
 }

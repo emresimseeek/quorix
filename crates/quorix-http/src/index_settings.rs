@@ -152,6 +152,7 @@ const KNOWN: &[(&str, bool)] = &[
     ("index.query.derived_field.enabled", true),
     ("index.query.max_nested_depth", true),
     ("index.query.parse.allow_unmapped_fields", false),
+    ("index.percolator.map_unmapped_fields_as_text", false),
     ("index.query_string.lenient", false),
     ("index.read_only", true),
     ("index.read_only_allow_delete", true),
