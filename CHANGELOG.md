@@ -12,6 +12,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Painless scripts now run lambdas and method references in the Tier-0 VM with `List`, `Map`, `Stream`,
   `Comparator.comparing`, and `Collectors` support ([#41](https://github.com/emresimseeek/quorix/issues/41)).
 
+### Changed
+
+- `terms`, `multi_terms`, `significant_terms`, and `significant_text` aggregations now reject `size: 0` and
+  `shard_size: 0`, and `moving_avg` rejects `minimize: true` for `simple` and `linear` models
+  ([#74](https://github.com/emresimseeek/quorix/issues/74)).
+- `range` queries on `geo_point`, `geo_shape`, and `binary` fields and `intervals` queries on non-`text` fields are
+  now rejected instead of matching or returning empty results ([#74](https://github.com/emresimseeek/quorix/issues/74)).
+
 ### Fixed
 
 - `fuzzy` and `regexp` queries on `keyword` fields with a normalizer now normalize the pattern, and `term` queries on

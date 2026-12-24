@@ -1698,6 +1698,25 @@ impl<'a> AggParser<'a> {
         }
     }
 
+    /// Reads a positive integer bucket count (`size` or `shard_size`), rejecting `<= 0` with an
+    /// `x_content_parse_exception` wrapping an `illegal_argument_exception`.
+    fn read_positive_size(&mut self, agg: &str, field: &str) -> QuorixResult<usize> {
+        let raw = self.read_i64_value(field)?;
+        if raw <= 0 {
+            return Err(names::failed_field(
+                agg,
+                field,
+                "illegal_argument_exception",
+                format!(
+                    "[{field}] must be greater than 0. Found [{raw}] in [{}]",
+                    self.agg_name
+                ),
+            ));
+        }
+        usize::try_from(raw)
+            .map_err(|_| self.error_at_prev(format!("[{field}] exceeds platform usize maximum")))
+    }
+
     fn read_bool_value(&mut self, field_name: &str) -> QuorixResult<bool> {
         match self.skip_ws() {
             Some(b't') => {
@@ -2091,15 +2110,10 @@ impl<'a> AggParser<'a> {
             match key.as_str() {
                 "field" => field = Some(self.read_string()?),
                 "size" => {
-                    let v = self.read_u64_value("size")?;
-                    size = usize::try_from(v)
-                        .map_err(|_| self.error_at_prev("[size] exceeds platform usize maximum"))?;
+                    size = self.read_positive_size("terms", "size")?;
                 }
                 "shard_size" => {
-                    let v = self.read_u64_value("shard_size")?;
-                    shard_size = Some(usize::try_from(v).map_err(|_| {
-                        self.error_at_prev("[shard_size] exceeds platform usize maximum")
-                    })?);
+                    shard_size = Some(self.read_positive_size("terms", "shard_size")?);
                 }
                 "min_doc_count" => min_doc_count = self.read_u64_value("min_doc_count")?,
                 "shard_min_doc_count" => {
@@ -4016,7 +4030,15 @@ impl<'a> AggParser<'a> {
                 }
                 "model" => model = self.read_string()?,
                 "minimize" => {
-                    let _ = self.read_bool_value("minimize")?;
+                    let minimize = self.read_bool_value("minimize")?;
+                    if minimize && matches!(model.as_str(), "simple" | "linear") {
+                        return Err(QuorixError::IllegalArgument {
+                            reason: format!(
+                                "Model [{model}] does not support minimization in moving_avg aggregation [{}]",
+                                self.agg_name
+                            ),
+                        });
+                    }
                 }
                 "settings" => {
                     self.expect_byte(b'{', "`{` starting moving_avg settings")?;
@@ -5231,9 +5253,9 @@ impl<'a> AggParser<'a> {
                         spec.terms.push(item);
                     }
                 }
-                "size" => spec.size = self.read_u64_value("multi_terms.size")? as usize,
+                "size" => spec.size = self.read_positive_size("multi_terms", "size")?,
                 "shard_size" => {
-                    spec.shard_size = Some(self.read_u64_value("multi_terms.shard_size")? as usize)
+                    spec.shard_size = Some(self.read_positive_size("multi_terms", "shard_size")?)
                 }
                 "min_doc_count" => {
                     spec.min_doc_count = self.read_u64_value("multi_terms.min_doc_count")?
@@ -5421,10 +5443,10 @@ impl<'a> AggParser<'a> {
             self.expect_byte(b':', "':' in significant_terms")?;
             match key.as_str() {
                 "field" => spec.field = self.read_string()?,
-                "size" => spec.size = self.read_u64_value("significant_terms.size")? as usize,
+                "size" => spec.size = self.read_positive_size("significant_terms", "size")?,
                 "shard_size" => {
                     spec.shard_size =
-                        Some(self.read_u64_value("significant_terms.shard_size")? as usize)
+                        Some(self.read_positive_size("significant_terms", "shard_size")?)
                 }
                 "min_doc_count" => {
                     spec.min_doc_count = self.read_u64_value("significant_terms.min_doc_count")?
@@ -5526,10 +5548,10 @@ impl<'a> AggParser<'a> {
                     spec.filter_duplicate_text =
                         self.read_bool_value("significant_text.filter_duplicate_text")?
                 }
-                "size" => spec.size = self.read_u64_value("significant_text.size")? as usize,
+                "size" => spec.size = self.read_positive_size("significant_text", "size")?,
                 "shard_size" => {
                     spec.shard_size =
-                        Some(self.read_u64_value("significant_text.shard_size")? as usize)
+                        Some(self.read_positive_size("significant_text", "shard_size")?)
                 }
                 "min_doc_count" => {
                     spec.min_doc_count = self.read_u64_value("significant_text.min_doc_count")?

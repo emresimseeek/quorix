@@ -73,6 +73,41 @@ pub(crate) fn check_field_queries(meta: &IndexMetadata, query: &Query) -> Quorix
                 },
             ));
         }
+        Query::Range(q) => {
+            if let Some(ft) = no_range_field_type(meta, &q.field) {
+                return Err(QuorixError::query_creation_failed(
+                    QuorixError::IllegalArgument {
+                        reason: format!(
+                            "Field [{}] of type [{ft}] does not support range queries",
+                            q.field
+                        ),
+                    },
+                ));
+            }
+            if is_unsigned_long(meta, &q.field) {
+                for bound in [&q.lower, &q.upper] {
+                    if let RangeBound::Included(value) | RangeBound::Excluded(value) = bound {
+                        match value {
+                            RangeValue::Int(v) | RangeValue::DateMillis(v) => {
+                                check_unsigned_double(*v as f64, &v.to_string())?;
+                            }
+                            RangeValue::Float(v) => check_unsigned_double(*v, &v.to_string())?,
+                            _ => {}
+                        }
+                    }
+                }
+            } else if q.field == "_seq_no" {
+                for bound in [&q.lower, &q.upper] {
+                    if let RangeBound::Included(value) | RangeBound::Excluded(value) = bound {
+                        match value {
+                            RangeValue::Keyword(text) => check_seq_no_text(text)?,
+                            RangeValue::Float(f) => check_seq_no_float(*f)?,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
         Query::Fuzzy(q)
             if meta
                 .mapping
@@ -89,7 +124,7 @@ pub(crate) fn check_field_queries(meta: &IndexMetadata, query: &Query) -> Quorix
             ));
         }
         Query::MatchPhrasePrefix(q) => check_text_only(meta, &q.field, "phrase prefix")?,
-        Query::Intervals(q) => check_text_only(meta, &q.field, "interval")?,
+        Query::Intervals(q) => check_intervals_text_only(meta, &q.field)?,
         Query::Term(q) if is_unsigned_long(meta, &q.field) => check_unsigned_term(&q.value)?,
         Query::Terms(q) if is_unsigned_long(meta, &q.field) => {
             // OpenSearch reads a negative whole number of a `terms` list as its two's complement
@@ -102,19 +137,6 @@ pub(crate) fn check_field_queries(meta: &IndexMetadata, query: &Query) -> Quorix
                 check_unsigned_term(value)?;
             }
         }
-        Query::Range(q) if is_unsigned_long(meta, &q.field) => {
-            for bound in [&q.lower, &q.upper] {
-                if let RangeBound::Included(value) | RangeBound::Excluded(value) = bound {
-                    match value {
-                        RangeValue::Int(v) | RangeValue::DateMillis(v) => {
-                            check_unsigned_double(*v as f64, &v.to_string())?;
-                        }
-                        RangeValue::Float(v) => check_unsigned_double(*v, &v.to_string())?,
-                        _ => {}
-                    }
-                }
-            }
-        }
         Query::Term(q) if q.field == "_seq_no" => check_seq_no_term(&q.value)?,
         Query::Terms(q) if q.field == "_seq_no" => {
             for value in &q.values {
@@ -122,18 +144,34 @@ pub(crate) fn check_field_queries(meta: &IndexMetadata, query: &Query) -> Quorix
             }
         }
         Query::Match(q) if q.field == "_seq_no" => check_seq_no_text(&q.query)?,
-        Query::Range(q) if q.field == "_seq_no" => {
-            for bound in [&q.lower, &q.upper] {
-                if let RangeBound::Included(value) | RangeBound::Excluded(value) = bound {
-                    match value {
-                        RangeValue::Keyword(text) => check_seq_no_text(text)?,
-                        RangeValue::Float(f) => check_seq_no_float(*f)?,
-                        _ => {}
-                    }
-                }
-            }
-        }
         _ => {}
+    }
+    Ok(())
+}
+
+fn no_range_field_type(meta: &IndexMetadata, field: &str) -> Option<&'static str> {
+    let ft = meta.mapping.get_field_path(field)?.field_type;
+    match ft {
+        quorix_common::FieldType::GeoPoint => Some("geo_point"),
+        quorix_common::FieldType::GeoShape => Some("geo_shape"),
+        quorix_common::FieldType::Binary => Some("binary"),
+        _ => None,
+    }
+}
+
+fn check_intervals_text_only(meta: &IndexMetadata, field: &str) -> QuorixResult<()> {
+    check_text_only(meta, field, "interval")?;
+    if let Some(f) = meta.mapping.get_field_path(field)
+        && f.field_type != quorix_common::FieldType::Text
+    {
+        return Err(QuorixError::query_creation_failed(
+            QuorixError::IllegalArgument {
+                reason: format!(
+                    "Can only use interval queries on text fields - not on [{field}] which is of type [{:?}]",
+                    f.field_type
+                ),
+            },
+        ));
     }
     Ok(())
 }
