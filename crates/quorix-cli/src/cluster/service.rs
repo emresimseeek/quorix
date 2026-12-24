@@ -31,10 +31,7 @@ pub async fn call_node_http(
         };
         core.wait_primaries_applied(tokio::time::Instant::now() + request.timeout)
             .await;
-        return local
-            .run(&request)
-            .await
-            .map_err(|err| NodeCallError::from_quorix(&err, true));
+        return local.run(&request).await;
     }
     let head = HttpCallHead {
         method: request.method.clone(),
