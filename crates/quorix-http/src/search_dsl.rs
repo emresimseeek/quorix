@@ -3395,12 +3395,12 @@ mod tests {
             response: quorix_search::SearchResponse {
                 took_ms: 1,
                 timed_out: false,
-                total_hits: quorix_search::TotalHits {
+                total_hits: quorix_query::TotalHits {
                     value: 1,
                     relation: TotalHitsRelation::Eq,
                 },
                 max_score: Some(1.0),
-                hits: vec![quorix_search::SearchHit {
+                hits: vec![quorix_query::SearchHit {
                     index: "idx".to_owned(),
                     id: "1".to_owned(),
                     score: Some(1.0),
@@ -3422,7 +3422,7 @@ mod tests {
             suggest_json: None,
             failures: Vec::new(),
             shards_skipped: 0,
-            num_reduce_phases: None,
+            num_reduce_phases: 1,
         };
 
         let mut out = Vec::new();
