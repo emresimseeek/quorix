@@ -336,6 +336,10 @@ pub(crate) extern "C" fn helper_static_field(
                 ("Double", "NaN") => DefValue::from_f64(f64::NAN),
                 ("Boolean", "TRUE") => DefValue::from_bool(true),
                 ("Boolean", "FALSE") => DefValue::from_bool(false),
+                ("Character", name) => match crate::character::static_int_field(name) {
+                    Some(v) => DefValue::from_i32(v),
+                    None => return Err(ScriptError::IllegalArgument),
+                },
                 _ => return Err(ScriptError::IllegalArgument),
             };
             Ok(value)
@@ -1678,6 +1682,7 @@ fn invoke_static(
     let result: DefValue = match owner.as_str() {
         "Math" => eval_math_static(arena, name, &site.return_type, args)?,
         "System" => DefValue::from_i64(crate::system_clock::read(name)?),
+        "Character" => eval_character_static(arena, name, args)?,
         "Integer" => eval_integer_static(arena, name, args)?,
         "Long" => eval_long_static(arena, name, args)?,
         "Float" => eval_float_static(arena, name, args)?,
@@ -1920,6 +1925,41 @@ fn eval_math_static(
             )))
         }
     }
+}
+
+fn eval_character_static(
+    arena: &mut ScriptArena,
+    name: &str,
+    args: &[DefValue],
+) -> Result<DefValue, ScriptError> {
+    let a = to_i32(arg_at(args, 0)?)?;
+    if args.len() == 1 {
+        if let Some(b) = crate::character::bool_method(name, a) {
+            return Ok(DefValue::from_bool(b));
+        }
+        if let Some(v) = crate::character::int_method_1(name, a) {
+            return Ok(DefValue::from_i32(v));
+        }
+        return match name {
+            "valueOf" => Ok(DefValue::from_i32(a & 0xFFFF)),
+            "toString" => arena.alloc_str(&crate::character::char_to_string(a)),
+            _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                "unsupported static method Character.{name}"
+            ))),
+        };
+    }
+    let b = to_i32(arg_at(args, 1)?)?;
+    if name == "isSurrogatePair" {
+        return Ok(DefValue::from_bool(crate::character::is_surrogate_pair(
+            a, b,
+        )));
+    }
+    if let Some(v) = crate::character::int_method_2(name, a, b) {
+        return Ok(DefValue::from_i32(v));
+    }
+    Err(ScriptError::IllegalArgumentMessage(format!(
+        "unsupported static method Character.{name}"
+    )))
 }
 
 fn eval_integer_static(

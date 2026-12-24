@@ -10,3 +10,4 @@ mod painless_tier1_cranelift;
 mod painless_typecheck;
 mod painless_utf16_regex;
 mod script_cache;
+mod script_leftovers;
