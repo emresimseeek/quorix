@@ -1151,7 +1151,11 @@ impl Serialize for PercentilesResult {
             fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
                 let mut map =
                     serializer.serialize_map(Some(self.values.len() + self.as_strings.len()))?;
-                for (key, value) in self.values {
+                // The map sorts its keys as text, which puts `25.0` before `5.0`.
+                let mut entries: Vec<_> = self.values.iter().collect();
+                let number = |key: &str| key.parse::<f64>().unwrap_or(f64::NAN);
+                entries.sort_by(|a, b| number(a.0).total_cmp(&number(b.0)));
+                for (key, value) in entries {
                     map.serialize_entry(key, value)?;
                     if let Some(text) = self.as_strings.get(key) {
                         map.serialize_entry(&format!("{key}_as_string"), text)?;
@@ -2023,10 +2027,10 @@ pub struct VariableWidthHistogramSpec {
 /// Single bucket emitted by `variable_width_histogram`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VariableWidthHistogramBucket {
-    /// Weighted mean (centroid) of values in this bucket.
-    pub key: f64,
     /// Minimum value in this bucket.
     pub min: f64,
+    /// Weighted mean (centroid) of values in this bucket.
+    pub key: f64,
     /// Maximum value in this bucket.
     pub max: f64,
     /// Number of values in this bucket.
@@ -4200,6 +4204,6 @@ pub struct GeoGridBucket {
 /// Finalized OpenSearch 3.10.1 result for spatial grid bucket aggregations.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GeoGridResult {
-    /// Ordered spatial grid cell buckets (`doc_count DESC, key ASC`).
+    /// Ordered spatial grid cell buckets (`doc_count` descending, then the cell number descending).
     pub buckets: Vec<GeoGridBucket>,
 }

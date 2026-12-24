@@ -151,6 +151,21 @@ impl HighlightOrder {
     }
 }
 
+/// Options that only the `fvh` highlighter reads.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FvhOptions {
+    /// `boundary_scanner` as the request gives it; without one `fvh` uses `chars`.
+    pub boundary_scanner: Option<BoundaryScanner>,
+    /// Characters the `chars` scanner stops at.
+    pub boundary_chars: Option<String>,
+    /// How far the `chars` scanner looks.
+    pub boundary_max_scan: Option<i64>,
+    /// Smallest margin before the first match of a fragment.
+    pub fragment_offset: Option<i64>,
+    /// Number of matches that are read per field.
+    pub phrase_limit: Option<i64>,
+}
+
 /// Per-field highlight override configuration.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HighlightFieldConfig {
@@ -184,6 +199,8 @@ pub struct HighlightFieldConfig {
     pub max_analyzer_offset: Option<usize>,
     /// A `max_analyzer_offset` that is not positive, which a shard refuses.
     pub invalid_max_analyzer_offset: Option<i64>,
+    /// Options of the `fvh` highlighter.
+    pub fvh: FvhOptions,
 }
 
 /// Top-level OpenSearch 3.10.1 `highlight` request configuration.
@@ -217,6 +234,10 @@ pub struct HighlightRequest {
     pub max_analyzer_offset: Option<usize>,
     /// A `max_analyzer_offset` that is not positive, which a shard refuses.
     pub invalid_max_analyzer_offset: Option<i64>,
+    /// Options of the `fvh` highlighter.
+    pub fvh: FvhOptions,
+    /// Whether the text is escaped for HTML (`encoder: html`).
+    pub html: bool,
     /// Per-field highlight overrides keyed by field name.
     pub fields: BTreeMap<String, HighlightFieldConfig>,
 }
@@ -238,6 +259,8 @@ impl Default for HighlightRequest {
             tags_schema: None,
             max_analyzer_offset: None,
             invalid_max_analyzer_offset: None,
+            fvh: FvhOptions::default(),
+            html: false,
             fields: BTreeMap::new(),
         }
     }
@@ -274,6 +297,29 @@ pub struct ResolvedHighlightConfig<'a> {
     pub matched_fields: Option<&'a [String]>,
     /// Limit of characters analyzed (`max_analyzer_offset`).
     pub max_analyzer_offset: Option<usize>,
+    /// Options of the `fvh` highlighter.
+    pub fvh: FvhOptions,
+    /// Whether the text is escaped for HTML.
+    pub html: bool,
+}
+
+impl FvhOptions {
+    /// These options with those of a field on top.
+    fn overlaid(&self, field: Option<&Self>) -> Self {
+        let Some(field) = field else {
+            return self.clone();
+        };
+        Self {
+            boundary_scanner: field.boundary_scanner.or(self.boundary_scanner),
+            boundary_chars: field
+                .boundary_chars
+                .clone()
+                .or_else(|| self.boundary_chars.clone()),
+            boundary_max_scan: field.boundary_max_scan.or(self.boundary_max_scan),
+            fragment_offset: field.fragment_offset.or(self.fragment_offset),
+            phrase_limit: field.phrase_limit.or(self.phrase_limit),
+        }
+    }
 }
 
 impl HighlightRequest {
@@ -321,6 +367,8 @@ impl HighlightRequest {
             max_analyzer_offset: ov
                 .and_then(|o| o.max_analyzer_offset)
                 .or(self.max_analyzer_offset),
+            fvh: self.fvh.overlaid(ov.map(|o| &o.fvh)),
+            html: self.html,
         }
     }
 }
@@ -513,6 +561,15 @@ impl<'a> HighlightParser<'a> {
         Ok((Some(value), None))
     }
 
+    fn parse_i64(&mut self) -> QuorixResult<i64> {
+        let negative = self.skip_ws() == Some(b'-');
+        if negative {
+            self.pos += 1;
+        }
+        let value = i64::try_from(self.parse_usize()?).unwrap_or(i64::MAX);
+        Ok(if negative { -value } else { value })
+    }
+
     fn parse_usize(&mut self) -> QuorixResult<usize> {
         let start = match self.skip_ws() {
             Some(_) => self.pos,
@@ -638,6 +695,7 @@ impl<'a> HighlightParser<'a> {
                 }
                 "boundary_scanner" => {
                     req.boundary_scanner = BoundaryScanner::parse(&self.parse_string()?)?;
+                    req.fvh.boundary_scanner = Some(req.boundary_scanner);
                 }
                 "order" => req.order = HighlightOrder::parse(&self.parse_string()?)?,
                 "fragmenter" => req.fragmenter = Fragmenter::parse(&self.parse_string()?)?,
@@ -647,7 +705,10 @@ impl<'a> HighlightParser<'a> {
                     req.invalid_max_analyzer_offset = invalid;
                 }
                 "fields" => self.parse_fields_map(&mut req.fields)?,
-                "encoder" => self.skip_json_value()?,
+                "encoder" => req.html = self.parse_string()? == "html",
+                "boundary_chars" => req.fvh.boundary_chars = Some(self.parse_string()?),
+                "boundary_max_scan" => req.fvh.boundary_max_scan = Some(self.parse_i64()?),
+                "phrase_limit" => req.fvh.phrase_limit = Some(self.parse_i64()?),
                 other if IGNORED_OPTIONS.contains(&other) => self.skip_json_value()?,
                 other => return Err(self.err(format!("unknown field [{other}]"))),
             }
@@ -730,6 +791,7 @@ impl<'a> HighlightParser<'a> {
                 }
                 "boundary_scanner" => {
                     cfg.boundary_scanner = Some(BoundaryScanner::parse(&self.parse_string()?)?);
+                    cfg.fvh.boundary_scanner = cfg.boundary_scanner;
                 }
                 "order" => cfg.order = Some(HighlightOrder::parse(&self.parse_string()?)?),
                 "fragmenter" => cfg.fragmenter = Some(Fragmenter::parse(&self.parse_string()?)?),
@@ -740,7 +802,10 @@ impl<'a> HighlightParser<'a> {
                     cfg.max_analyzer_offset = offset;
                     cfg.invalid_max_analyzer_offset = invalid;
                 }
-                "fragment_offset" => self.skip_json_value()?,
+                "fragment_offset" => cfg.fvh.fragment_offset = Some(self.parse_i64()?),
+                "boundary_chars" => cfg.fvh.boundary_chars = Some(self.parse_string()?),
+                "boundary_max_scan" => cfg.fvh.boundary_max_scan = Some(self.parse_i64()?),
+                "phrase_limit" => cfg.fvh.phrase_limit = Some(self.parse_i64()?),
                 other if IGNORED_OPTIONS.contains(&other) => self.skip_json_value()?,
                 other => return Err(self.err(format!("unknown field [{other}]"))),
             }
@@ -759,11 +824,8 @@ impl<'a> HighlightParser<'a> {
 /// Options OpenSearch accepts that have no effect here.
 const IGNORED_OPTIONS: &[&str] = &[
     "highlight_filter",
-    "boundary_max_scan",
-    "boundary_chars",
     "boundary_scanner_locale",
     "force_source",
-    "phrase_limit",
     "options",
 ];
 

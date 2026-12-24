@@ -8,10 +8,7 @@ use icu_segmenter::{SentenceSegmenter, WordSegmenter};
 
 use super::config::{BoundaryScanner, HighlightOrder, HighlightType};
 use super::extract::HighlightSpan;
-use super::utf16::{
-    byte_to_utf16_offset, snap_byte_ceil, snap_byte_floor, utf16_len, utf16_offset_to_byte_ceil,
-    utf16_offset_to_byte_floor,
-};
+use super::utf16::{snap_byte_ceil, snap_byte_floor, utf16_len};
 
 /// Lucene `DefaultPassageScorer` BM25 length saturation parameter.
 pub const PASSAGE_BM25_K1: f64 = 1.2;
@@ -112,8 +109,9 @@ pub fn select_passages(
     let boundaries = compute_boundaries(text, scanner);
     let target_len = fragment_size.max(1);
     let candidates = match highlight_type {
-        HighlightType::Unified => build_unified_passages(text, spans, &boundaries, target_len),
-        HighlightType::Fvh => build_window_passages(text, spans, &boundaries, target_len),
+        HighlightType::Unified | HighlightType::Fvh => {
+            build_unified_passages(text, spans, &boundaries, target_len)
+        }
         HighlightType::Plain => build_plain_passages(text, spans, &boundaries, target_len),
     };
 
@@ -331,54 +329,6 @@ fn build_unified_passages(
     passages
 }
 
-/// Builds match-centered fixed-size windows snapped to scanner boundaries for [`HighlightType::Fvh`].
-fn build_window_passages(
-    text: &str,
-    spans: &[HighlightSpan],
-    boundaries: &[usize],
-    target_len: usize,
-) -> Vec<ScoredPassage> {
-    let mut passages = Vec::new();
-    let half = (target_len / 2) as u32;
-    let total_u16 = utf16_len(text);
-
-    for span in spans {
-        let mid_u16 = span.start_utf16 + (span.end_utf16.saturating_sub(span.start_utf16)) / 2;
-        let win_start_u16 = mid_u16.saturating_sub(half);
-        let win_end_u16 = (win_start_u16.saturating_add(target_len as u32)).min(total_u16);
-
-        let raw_start = utf16_offset_to_byte_floor(text, win_start_u16);
-        let raw_end = utf16_offset_to_byte_ceil(text, win_end_u16);
-
-        let mut p_start = snap_to_boundary_floor(boundaries, raw_start).min(span.start_byte);
-        let mut p_end = snap_to_boundary_ceil(boundaries, raw_end).max(span.end_byte);
-
-        // If snapping produced an overly large window (e.g. a very long sentence), fall back to
-        // safe raw UTF-8 char boundaries around the match.
-        let snapped_u16 = utf16_len(&text[p_start..p_end]) as usize;
-        if snapped_u16 > target_len.saturating_mul(2) && target_len >= 8 {
-            p_start = snap_byte_floor(text, raw_start).min(span.start_byte);
-            p_end = snap_byte_ceil(text, raw_end).max(span.end_byte);
-        }
-
-        let p_start_trim = p_start
-            + text[p_start..p_end]
-                .char_indices()
-                .find(|(_, c)| !c.is_whitespace())
-                .map_or(0, |(idx, _)| idx);
-        let p_end_trim = p_start_trim + text[p_start_trim..p_end].trim_end().len();
-        if p_end_trim > p_start_trim {
-            let score = score_passage(text, p_start_trim, p_end_trim, spans);
-            passages.push(ScoredPassage {
-                start_byte: p_start_trim,
-                end_byte: p_end_trim,
-                score,
-            });
-        }
-    }
-    passages
-}
-
 /// Builds linear boundary-snapped fragments for [`HighlightType::Plain`].
 fn build_plain_passages(
     text: &str,
@@ -443,20 +393,5 @@ pub fn score_passage(
     score += 0.1 * (distinct - 1.0).max(0.0);
     score += 0.05 * f64::from(proximity_transitions);
 
-    let _ = byte_to_utf16_offset;
     score
-}
-
-fn snap_to_boundary_floor(boundaries: &[usize], pos: usize) -> usize {
-    let idx = boundaries.partition_point(|&b| b <= pos);
-    if idx == 0 { 0 } else { boundaries[idx - 1] }
-}
-
-fn snap_to_boundary_ceil(boundaries: &[usize], pos: usize) -> usize {
-    let idx = boundaries.partition_point(|&b| b < pos);
-    if idx >= boundaries.len() {
-        *boundaries.last().unwrap_or(&pos)
-    } else {
-        boundaries[idx]
-    }
 }

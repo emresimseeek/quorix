@@ -171,6 +171,7 @@ impl IndexView<'_> {
     /// Whether the query matches nothing in this index.
     fn disjoint(&self, query: &Query) -> bool {
         match query {
+            Query::MatchNone(_) => true,
             Query::Range(_) => self.leaf_disjoint(query),
             Query::Bool(bool_query) => {
                 if bool_query

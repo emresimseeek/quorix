@@ -2619,7 +2619,7 @@ pub(crate) fn run_search(
     };
     let effective_body = percolated.as_deref().unwrap_or(effective_body);
     // Like any other shard failure, a script nobody stored is reported once the indices are known.
-    let missing_script = crate::search_dsl::missing_metric_script(effective_body);
+    let missing_script = crate::search_dsl::missing_stored_script(effective_body);
     let parsed_body = match &missing_script {
         Some(_) => b"{}",
         None => effective_body,

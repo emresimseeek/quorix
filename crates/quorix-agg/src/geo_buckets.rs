@@ -336,12 +336,22 @@ where
     }
 }
 
-/// Shared execution kernel for `geohash_grid`, `geotile_grid`, and `geohex_grid`.
+/// Cells with the same count come in descending order of their number. The text of a geohash and
+/// of an H3 cell sorts like the number; the column and row of a tile have to be read.
+fn cell_order(key: &str) -> (u64, u64, &str) {
+    let mut parts = key.split('/').skip(1).map(str::parse::<u64>);
+    match (parts.next(), parts.next()) {
+        (Some(Ok(x)), Some(Ok(y))) => (x, y, key),
+        _ => (0, 0, key),
+    }
+}
+
+/// Shared execution kernel for `geohash_grid`, `geotile_grid`, and `geohex_grid`. Every cell is
+/// counted exactly, so `shard_size` has nothing to limit.
 #[allow(clippy::too_many_arguments)]
 fn execute_geo_grid_common<F, E>(
     field: &str,
     size: usize,
-    shard_size: Option<i64>,
     bounds: Option<GeoGridBounds>,
     encode: E,
     sub_aggs: &AggTree,
@@ -358,12 +368,6 @@ where
     let mut global_counts: HashMap<String, u64> = HashMap::new();
     let mut global_docs: HashMap<String, Vec<Vec<u32>>> = HashMap::new();
     let mut mask = SelectionMask::new_empty();
-
-    let effective_shard_limit = match shard_size {
-        Some(-1) => usize::MAX,
-        Some(n) if n > 0 => (n as usize).max(size),
-        _ => size.saturating_mul(2).max(100),
-    };
 
     for (seg_idx, segment) in segments.iter().enumerate() {
         let Some(field_id) = segment.field_id_by_name(field, sec) else {
@@ -425,13 +429,7 @@ where
             base_doc = next;
         }
 
-        // Apply per-shard `shard_size` pruning before merging into global map.
-        let mut seg_entries: Vec<(String, u64)> = seg_counts.into_iter().collect();
-        if seg_entries.len() > effective_shard_limit {
-            seg_entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
-            seg_entries.truncate(effective_shard_limit);
-        }
-        for (key, count) in seg_entries {
+        for (key, count) in seg_counts {
             *global_counts.entry(key.clone()).or_insert(0) += count;
             if !sub_aggs.is_empty()
                 && let Some(docs) = seg_docs.remove(&key)
@@ -445,7 +443,10 @@ where
     }
 
     let mut entries: Vec<(String, u64)> = global_counts.into_iter().collect();
-    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    entries.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| cell_order(&b.0).cmp(&cell_order(&a.0)))
+    });
     entries.truncate(size);
 
     let mut buckets = Vec::with_capacity(entries.len());
@@ -488,7 +489,6 @@ where
     execute_geo_grid_common(
         &spec.field,
         spec.size,
-        spec.shard_size,
         spec.bounds,
         move |lat, lon| encode_geohash(lat, lon, prec),
         sub_aggs,
@@ -517,7 +517,6 @@ where
     execute_geo_grid_common(
         &spec.field,
         spec.size,
-        spec.shard_size,
         spec.bounds,
         move |lat, lon| encode_geotile(lat, lon, prec),
         sub_aggs,
@@ -546,7 +545,6 @@ where
     execute_geo_grid_common(
         &spec.field,
         spec.size,
-        spec.shard_size,
         spec.bounds,
         move |lat, lon| encode_geohex(lat, lon, prec),
         sub_aggs,

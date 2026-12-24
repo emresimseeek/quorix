@@ -66,7 +66,8 @@ pub trait IntervalIterator {
     fn next_interval(&mut self) -> Option<Interval>;
 }
 
-/// Computes Lucene 10 saturating interval score: `boost * (freq / (freq + k1))`.
+/// Computes Lucene 10 saturating interval score: `boost * (1 - k1 / (k1 + freq))`, in the
+/// order of operations of Lucene.
 ///
 /// Strictly monotonic in `freq` and bounded above by `boost`.
 #[must_use]
@@ -75,20 +76,20 @@ pub fn score_interval_freq(freq: f32, boost: f32, k1: f32) -> f32 {
     if freq <= 0.0 || boost == 0.0 {
         return 0.0;
     }
-    boost * (freq / (freq + k1))
+    boost * (1.0 - k1 / (k1 + freq))
 }
 
 /// Accumulates sloppy interval frequency across all minimal intervals emitted by `iter`.
 ///
-/// Each interval contributes `1.0 / (1.0 + iv.gaps as f32)`. Returns `(matched_any, freq)`.
+/// Each interval contributes `1.0 / (1.0 + iv.gaps)`. Returns `(matched_any, freq)`.
 #[must_use]
 pub fn accumulate_interval_freq(iter: &mut dyn IntervalIterator) -> (bool, f32) {
     let mut matched = false;
     let mut freq = 0.0_f32;
     while let Some(iv) = iter.next_interval() {
         matched = true;
-        let g = iv.gaps.max(0) as f32;
-        freq += 1.0_f32 / (1.0_f32 + g);
+        // Lucene adds a double to a float: every step is rounded.
+        freq = (f64::from(freq) + 1.0 / (1.0 + f64::from(iv.gaps.max(0)))) as f32;
     }
     (matched, freq)
 }

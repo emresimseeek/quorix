@@ -207,9 +207,8 @@ pub use source_mutate::{
 pub use span::{
     ContainingSpanIterator, FirstSpanIterator, NearSpanIterator, NotSpanIterator, OrSpanIterator,
     SPAN_MULTI_MAX_EXPANSIONS, Span, SpanIterator, TermSpanIterator, VecSpanIterator,
-    WithinSpanIterator, accumulate_span_freq, canonicalize, containing_spans, drain_spans,
-    first_spans, near_ordered, near_unordered, near_unordered_grouped, not_spans, or_spans,
-    term_spans, within_spans,
+    WithinSpanIterator, accumulate_span_freq, containing_spans, drain_spans, first_spans,
+    near_ordered, near_unordered, not_spans, or_spans, sort_spans, term_spans, within_spans,
 };
 pub use specialized::{
     default_feature_pivot, distance_feature_score, distance_feature_upper_bound,

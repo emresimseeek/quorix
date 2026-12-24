@@ -1178,80 +1178,80 @@ pub fn rewrite_more_like_this(
         .map(|s| s.to_ascii_lowercase())
         .collect();
 
-    let mut referenced_ids: Vec<String> = Vec::new();
-    let like_terms = collect_mlt_tokens(
-        &q.like,
-        &q.fields,
-        &field_analyzers,
-        segments,
-        sec,
-        analyzers,
-        Some(&mut referenced_ids),
-        q.shards,
-    )?;
+    let Some(first_field) = q.fields.first() else {
+        return Ok(Query::match_none());
+    };
+    let is_text = |item: &&MoreLikeThisLike| matches!(item, MoreLikeThisLike::Text(_));
+    let like_texts: Vec<_> = q.like.iter().filter(is_text).cloned().collect();
+    let like_docs: Vec<_> = q.like.iter().filter(|i| !is_text(i)).cloned().collect();
+    let unlike_texts: Vec<_> = q.unlike.iter().filter(is_text).cloned().collect();
     // Without a document among the `like` sources, the documents of `unlike` are not read.
-    let like_has_items = q
-        .like
-        .iter()
-        .any(|item| !matches!(item, MoreLikeThisLike::Text(_)));
-    let unlike: Vec<MoreLikeThisLike> = q
+    let unlike_docs: Vec<_> = q
         .unlike
         .iter()
-        .filter(|item| like_has_items || matches!(item, MoreLikeThisLike::Text(_)))
+        .filter(|item| !like_docs.is_empty() && !is_text(item))
         .cloned()
         .collect();
-    let unlike_map = collect_mlt_tokens(
-        &unlike,
-        &q.fields,
-        &field_analyzers,
-        segments,
-        sec,
-        analyzers,
-        None,
-        q.shards,
-    )?;
+    // Texts are read with the analyzer of the first field only, documents field by field.
+    let text_field = std::slice::from_ref(first_field);
+    let mut referenced_ids: Vec<String> = Vec::new();
+    let tokens = |items: &[MoreLikeThisLike], fields: &[String], ids| {
+        collect_mlt_tokens(
+            items,
+            fields,
+            &field_analyzers,
+            segments,
+            sec,
+            analyzers,
+            ids,
+            q.shards,
+        )
+    };
+    let words = tokens(&like_texts, text_field, None)?;
+    let doc_terms = tokens(&like_docs, &q.fields, Some(&mut referenced_ids))?;
+    let mut skipped = tokens(&unlike_docs, &q.fields, None)?;
+    for (field, terms) in tokens(&unlike_texts, text_field, None)? {
+        skipped.entry(field).or_default().extend(terms);
+    }
 
     let num_docs = shard_stats.max_doc().max(1);
-    let mut candidates: Vec<(String, String, f64, f32)> = Vec::new();
-    for (field, terms) in &like_terms {
+    // The best terms of `terms`, each searched in the field of `fields` where it is most frequent.
+    let select = |terms: &HashMap<String, u32>, from: &str, fields: &[String]| {
+        let mut chosen: Vec<(String, String, f64)> = Vec::new();
         for (term, &tf) in terms {
             if tf < q.min_term_freq
                 || !mlt_term_allowed(q, &stop, term)
-                || unlike_map
-                    .get(field)
-                    .is_some_and(|skipped| skipped.contains_key(term))
+                || skipped.get(from).is_some_and(|s| s.contains_key(term))
             {
                 continue;
             }
-            let df = live_doc_freq(segments, sec, field, term.as_bytes())?;
-            if df == 0 || df < u64::from(q.min_doc_freq) || df > u64::from(q.max_doc_freq) {
+            let mut best: Option<(&String, u64)> = None;
+            for field in fields {
+                let df = live_doc_freq(segments, sec, field, term.as_bytes())?;
+                if df > best.map_or(0, |(_, df)| df) {
+                    best = Some((field, df));
+                }
+            }
+            let Some((field, df)) = best else {
+                continue;
+            };
+            if df < u64::from(q.min_doc_freq) || df > u64::from(q.max_doc_freq) {
                 continue;
             }
-            let selection_weight = mlt_tf_idf(tf, df, num_docs);
-            if selection_weight.is_finite() && selection_weight > 0.0 {
-                let term_boost = if q.boost_terms > 0.0 {
-                    (selection_weight * f64::from(q.boost_terms)) as f32
-                } else {
-                    1.0
-                };
-                candidates.push((field.clone(), term.clone(), selection_weight, term_boost));
+            let weight = mlt_tf_idf(tf, df, num_docs);
+            if weight.is_finite() && weight > 0.0 {
+                chosen.push((field.clone(), term.clone(), weight));
             }
         }
-    }
-    candidates.sort_by(|a, b| {
-        b.2.total_cmp(&a.2)
-            .then_with(|| a.0.cmp(&b.0))
-            .then_with(|| a.1.cmp(&b.1))
-    });
-    candidates.truncate(q.max_query_terms as usize);
-
-    if candidates.is_empty() {
-        return Ok(Query::match_none());
-    }
-
-    let should: Vec<Query> = candidates
-        .into_iter()
-        .map(|(field, term, _selection_weight, term_boost)| {
+        chosen.sort_by(|a, b| {
+            b.2.total_cmp(&a.2)
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        chosen.truncate(q.max_query_terms as usize);
+        // `boost_terms` weighs a term against the weakest one that was chosen.
+        let weakest = chosen.last().map_or(1.0, |c| c.2);
+        let clauses = chosen.into_iter().map(|(field, term, weight)| {
             // The terms are plain Lucene term queries, which score a keyword field with BM25
             // as well; a document frequency makes the term query do that.
             let doc_freq = crate::typed_lower::field_type_of(&field, segments, sec)
@@ -1261,10 +1261,30 @@ pub fn rewrite_more_like_this(
                 doc_freq,
                 field,
                 value: TermValue::String(term),
-                boost: term_boost,
+                boost: if q.boost_terms > 0.0 {
+                    (f64::from(q.boost_terms) * weight / weakest) as f32
+                } else {
+                    1.0
+                },
             })
-        })
-        .collect();
+        });
+        QuorixResult::Ok(clauses.collect::<Vec<Query>>())
+    };
+    let mut groups: Vec<Vec<Query>> = Vec::with_capacity(2);
+    let mut from_docs = Vec::new();
+    for field in &q.fields {
+        if let Some(terms) = doc_terms.get(field) {
+            from_docs.extend(select(terms, field, std::slice::from_ref(field))?);
+        }
+    }
+    groups.push(from_docs);
+    if let Some(words) = words.get(first_field) {
+        groups.push(select(words, first_field, &q.fields)?);
+    }
+    groups.retain(|group| !group.is_empty());
+    if groups.is_empty() {
+        return Ok(Query::match_none());
+    }
 
     let mut must_not: Vec<Query> = Vec::new();
     if !q.include && !referenced_ids.is_empty() {
@@ -1281,15 +1301,27 @@ pub fn rewrite_more_like_this(
         }));
     }
 
-    let bool_q = Query::Bool(BoolQuery {
+    let one_of = |should, must_not, minimum_should_match, boost| BoolQuery {
         must: Vec::new(),
         filter: Vec::new(),
         should,
         must_not,
-        minimum_should_match: q.minimum_should_match.clone(),
-        boost: q.boost,
-    });
-    Ok(crate::cbo::optimize_query(bool_q, shard_stats))
+        minimum_should_match,
+        boost,
+    };
+    let minimum = &q.minimum_should_match;
+    let bool_q = if groups.len() == 1 {
+        let terms = groups.pop().unwrap_or_default();
+        one_of(terms, must_not, minimum.clone(), q.boost)
+    } else {
+        // Texts and documents each have to reach `minimum_should_match` by themselves.
+        let should = groups
+            .into_iter()
+            .map(|terms| Query::Bool(one_of(terms, Vec::new(), minimum.clone(), 1.0)))
+            .collect();
+        one_of(should, must_not, None, q.boost)
+    };
+    Ok(crate::cbo::optimize_query(Query::Bool(bool_q), shard_stats))
 }
 
 // ============================================================================

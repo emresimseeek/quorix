@@ -34,6 +34,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([#38](https://github.com/emresimseeek/quorix/issues/38)).
 - Aggregations refuse a field type they cannot read with `400`, also on an index without documents, and statistics of a
   boolean field show their values as booleans ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- The `fvh` highlighter marks phrases as one, cuts its fragments like OpenSearch does, and follows `boundary_chars`,
+  `boundary_max_scan`, `fragment_offset`, `phrase_limit` and `matched_fields`. `encoder: html` escapes the text of all
+  highlighters ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- A script is compiled once per segment and not again for every 1,024 documents, and a script with long loops runs as native
+  code on small indices too ([#75](https://github.com/emresimseeek/quorix/issues/75)).
+- `more_like_this` reads a text with the analyzer of its first field and searches a word in the field where it is most
+  frequent; `max_query_terms` and `minimum_should_match` count per field and per kind of source as in OpenSearch
+  ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- `span_not` guards the words before a match with `pre` and those after it with `post`; the two were exchanged
+  ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- The scores of `span_near`, `span_or`, `span_containing` and `span_within` count overlapping and repeated matches like
+  OpenSearch does ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- `percentiles` lists its values from the lowest to the highest percent, `geotile_grid` orders cells with equal counts
+  by their number, and grids no longer lose documents of an index with many segments when `size` is small
+  ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- The date format letters `VV` and `z` print `Z` when no `time_zone` is given
+  ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- The members of a hit come in the order of OpenSearch, for example `highlight` before `sort`
+  ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- `geo_bounding_box` leaves out points just below its lower corner and refuses a box without height or width
+  ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- A script id that nobody has stored is reported as `resource_not_found_exception` for every kind of script
+  ([#38](https://github.com/emresimseeek/quorix/issues/38)).
 
 ## [1.0.2] - 2026-12-24
 

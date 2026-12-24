@@ -109,6 +109,10 @@ const MAX_VALUE_COST: usize = 4 * 1024 * 1024;
 /// Reason of the error for a list or map that contains itself.
 pub const SELF_REFERENCE_MESSAGE: &str = "Iterable object is self-referencing itself";
 
+/// Bytes of a [`ScriptArena`] at one moment, see [`ScriptArena::image`].
+#[derive(Debug, Clone)]
+pub struct ArenaImage(Box<[u8]>);
+
 /// Per-script bounded arena backed by lazily allocated fixed 64 KiB chunks.
 pub struct ScriptArena {
     chunks: Vec<Box<[u8; SCRIPT_ARENA_CHUNK_BYTES]>>,
@@ -218,6 +222,34 @@ impl ScriptArena {
         self.frozen_maps.clear();
         self.active_chunks = 0;
         self.used_bytes = 0;
+    }
+
+    /// Copies everything allocated since the last reset, when it fits into `max_bytes` of the
+    /// first chunk. [`Self::restore`] brings it back without allocating the values again.
+    #[must_use]
+    pub fn image(&self, max_bytes: usize) -> Option<ArenaImage> {
+        let len = self.used_bytes;
+        if self.active_chunks != 1 || len > max_bytes || self.offsets[0] as usize != len {
+            return None;
+        }
+        Some(ArenaImage(self.chunks.first()?.get(..len)?.into()))
+    }
+
+    /// Resets the arena to the state `image` was taken in; handles of that state are valid again.
+    ///
+    /// # Errors
+    /// [`ScriptError::MemoryLimitExceeded`] when the image does not fit into this arena.
+    pub fn restore(&mut self, image: &ArenaImage) -> Result<(), ScriptError> {
+        self.reset();
+        let len = image.0.len();
+        if len == 0 {
+            return Ok(());
+        }
+        let handle = self.bump_alloc(len)?;
+        self.slice_mut(handle, len)
+            .ok_or(ScriptError::IllegalState)?
+            .copy_from_slice(&image.0);
+        Ok(())
     }
 
     /// Source offset of the instruction at which the last run failed, when it is known.
@@ -1065,6 +1097,28 @@ impl ScriptArena {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_image_brings_back_the_values_a_script_changed() {
+        let mut arena = ScriptArena::default();
+        let map = arena.alloc_map().expect("map");
+        let handle = map.as_chunk_ref().expect("handle");
+        let key = arena.alloc_str("a").expect("key");
+        arena
+            .map_insert(handle, key, DefValue::from_i64(1))
+            .expect("insert");
+        let image = arena.image(4096).expect("image");
+        for _ in 0..3 {
+            arena.restore(&image).expect("restore");
+            assert_eq!(arena.map_len(handle), Some(1));
+            let other = arena.alloc_str("b").expect("key");
+            arena
+                .map_insert(handle, other, DefValue::from_i64(2))
+                .expect("insert");
+            assert_eq!(arena.map_len(handle), Some(2));
+        }
+        assert!(arena.image(8).is_none());
+    }
 
     #[test]
     fn values_that_cannot_be_walked_are_refused() {

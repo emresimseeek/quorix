@@ -6492,6 +6492,25 @@ impl<'de> QueryParser<'de> {
                 )
             }
         };
+        let shown = quorix_painless::stdlib_math::java_double_to_string;
+        if validation_method != crate::geo::GeoValidationMethod::IgnoreMalformed {
+            let same = if tl.lat == br.lat {
+                Some(("top", "bottom", tl.lat, br.lat))
+            } else if tl.lat > br.lat && tl.lon == br.lon {
+                Some(("left", "right", tl.lon, br.lon))
+            } else {
+                None
+            };
+            if let Some((a, b, x, y)) = same {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!(
+                        "{a} cannot be the same as {b}: {} == {}",
+                        shown(x),
+                        shown(y)
+                    ),
+                });
+            }
+        }
         Ok(Query::GeoBoundingBox(crate::geo::GeoBoundingBoxQuery {
             field,
             top_left: tl,

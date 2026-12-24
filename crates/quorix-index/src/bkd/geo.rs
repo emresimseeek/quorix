@@ -66,6 +66,18 @@ pub fn quantize_lon(lon: f64) -> Result<u32, BkdError> {
     Ok((clamped as u32) ^ I32_SIGN_BIT)
 }
 
+/// Rounds the lower bound `value` up to the grid, given its value rounded down: a point is stored
+/// rounded down, so a bound between two steps leaves out the step below, as in Lucene.
+#[inline]
+fn quantize_ceil(value: f64, floor: u32, scale: f64) -> u32 {
+    let scaled = value * scale;
+    if scaled > scaled.floor() {
+        floor.saturating_add(1)
+    } else {
+        floor
+    }
+}
+
 /// Dequantizes a `u32` produced by [`quantize_lat`] back to degrees in `[-90.0, 90.0]`.
 #[must_use]
 #[inline]
@@ -241,7 +253,8 @@ impl GeoBoundingBox {
         }
     }
 
-    /// Encodes a non-dateline-crossing box into quantized `(min_key, max_key)` 2D BKD bounds.
+    /// Encodes a non-dateline-crossing box into quantized `(min_key, max_key)` 2D BKD bounds: the
+    /// points whose stored value lies in the box.
     pub fn to_quantized_bounds(&self) -> Result<([u32; 2], [u32; 2]), BkdError> {
         if self.crosses_dateline() {
             return Err(BkdError::InvalidCoordinate {
@@ -249,7 +262,10 @@ impl GeoBoundingBox {
             });
         }
         Ok((
-            [quantize_lat(self.min_lat)?, quantize_lon(self.min_lon)?],
+            [
+                quantize_ceil(self.min_lat, quantize_lat(self.min_lat)?, LAT_SCALE),
+                quantize_ceil(self.min_lon, quantize_lon(self.min_lon)?, LON_SCALE),
+            ],
             [quantize_lat(self.max_lat)?, quantize_lon(self.max_lon)?],
         ))
     }
