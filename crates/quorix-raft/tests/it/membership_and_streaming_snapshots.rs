@@ -383,12 +383,14 @@ async fn graceful_leader_step_down_hands_off_cleanly() {
         .iter()
         .find(|(store, _, _)| store.node_id() == outcome.new_leader_id)
         .expect("new leader is one of the nodes");
-    // The old leader learns of the election before the new one has reported it itself.
+    // Waiting for `current_leader` alone only checks that the vote is committed; OpenRaft rejects
+    // `client_write` with an empty `ForwardToLeader` (`LeaseExpired`) until a quorum acknowledges
+    // the leader.
     new_leader
         .0
         .raft()
         .wait(Some(HANG_LIMIT))
-        .current_leader(outcome.new_leader_id, "the new leader knows its role")
+        .leader_with_quorum_acked(None, "the new leader has a quorum-acknowledged lease")
         .await
         .expect("the new leader takes over");
     new_leader
