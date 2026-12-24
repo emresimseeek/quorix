@@ -1004,7 +1004,9 @@ pub(crate) fn frequency(walker: &mut dyn Intervals, min_extent: i32) -> Option<f
     }
     let mut freq = 0.0_f32;
     loop {
-        let extra = walker.width().wrapping_sub(min_extent).wrapping_add(1);
+        // Not `width()`: repeated clauses count with everything that lies between them.
+        let length = walker.end().wrapping_sub(walker.start()).wrapping_add(1);
+        let extra = length.wrapping_sub(min_extent).wrapping_add(1);
         // Lucene adds a double to a float: every step is rounded.
         freq = (f64::from(freq) + 1.0 / f64::from(extra.max(1))) as f32;
         if walker.advance() == NO_MORE {
@@ -1129,6 +1131,10 @@ mod tests {
         assert_eq!(freq(&ordered(vec![leaf('a'), leaf('b')]), "axb"), Some(0.5));
         // The shortest alternative has one position, so the phrase counts half.
         assert_eq!(freq(&or(vec![long(), leaf('c')]), "ab"), Some(0.5));
+        // A repeated clause is as long as everything between its first and its last interval.
+        let twice = ordered(vec![leaf('a'), leaf('a')]);
+        assert_eq!(freq(&twice, "aa"), Some(0.5));
+        assert_eq!(freq(&twice, "axxa"), Some(0.25));
         assert_eq!(freq(&leaf('d'), "ab"), None);
     }
 
