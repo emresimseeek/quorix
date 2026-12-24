@@ -5729,7 +5729,9 @@ impl<'a> AggParser<'a> {
             }
             Some(b'"') => {
                 let k = self.read_string()?;
-                Err(names::unknown_field(agg_type, &k, &[]))
+                Err(names::parsing(format!(
+                    "Unknown key for a START_OBJECT in [{agg_type}]: [{k}]."
+                )))
             }
             Some(b) => Err(self.error_at_prev(format!(
                 "expected '}}' in [{agg_type}], got '{}'",

@@ -969,7 +969,7 @@ impl<'de> QueryParser<'de> {
 
         self.for_each_object_field(|this, key| match key {
             "field" => {
-                field = Some(this.read_string()?);
+                field = Some(this.parse_string_or_scalar_as_string()?);
                 Ok(())
             }
             "boost" => {

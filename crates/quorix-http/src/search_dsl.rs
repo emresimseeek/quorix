@@ -1314,9 +1314,12 @@ fn parse_track_total_hits_param(raw: &str) -> QuorixResult<(TrackTotalHits, bool
                 "[track_total_hits] parameter must be positive or equals to -1, got {v}"
             ))),
             Ok(v) => Ok((TrackTotalHits::Count(v as u64), false)),
-            Err(_) => Err(illegal(format!(
-                "[track_total_hits] must be a boolean or integer, got [{n}]"
-            ))),
+            Err(_) => Err(QuorixError::Parsing {
+                reason: format!("__number_format: For input string: \"{n}\""),
+                line: None,
+                col: None,
+                caused_by: None,
+            }),
         },
     }
 }
@@ -1585,11 +1588,6 @@ fn apply_body(
         let value = &field.value;
         match key {
             "query" => {
-                if let ArenaValue::Object(obj) = value
-                    && obj.is_empty()
-                {
-                    continue;
-                }
                 *query_bytes = Some(query_bytes_from_value(value)?);
             }
             "aggs" | "aggregations" => {
@@ -1604,11 +1602,6 @@ fn apply_body(
                 *aggs_bytes = Some(buf);
             }
             "post_filter" => {
-                if let ArenaValue::Object(obj) = value
-                    && obj.is_empty()
-                {
-                    continue;
-                }
                 *post_filter_bytes = Some(query_bytes_from_value(value)?);
             }
             "from" => {
@@ -1663,8 +1656,16 @@ fn apply_body(
             "stored_fields" => request.stored_fields = Some(string_list(value, "stored_fields")?),
             "docvalue_fields" => request.docvalue_fields = docvalue_fields(value)?,
             "terminate_after" => {
-                let n = non_negative_int(value, "terminate_after")?;
-                *terminate_after = Some(n as u64);
+                let n = match value {
+                    ArenaValue::Number(num) => num
+                        .as_i64()
+                        .ok_or_else(|| parse_err("[terminate_after] must be an integer"))?,
+                    ArenaValue::Str(s) => s
+                        .parse::<i64>()
+                        .map_err(|_| parse_err("[terminate_after] must be an integer"))?,
+                    _ => return Err(parse_err("[terminate_after] must be an integer")),
+                };
+                *terminate_after = (n >= 0).then_some(n as u64);
             }
             "fields" => {
                 let ArenaValue::Array(items) = value else {
@@ -1995,11 +1996,6 @@ pub fn parse_count_request_with_limit(
         for field in doc.root.iter() {
             match field.key {
                 "query" => {
-                    if let ArenaValue::Object(obj) = &field.value
-                        && obj.is_empty()
-                    {
-                        continue;
-                    }
                     query_bytes = Some(query_bytes_from_value(&field.value)?);
                 }
                 "terminate_after" => {
@@ -2185,6 +2181,11 @@ pub fn parse_msearch_items(payload: &[u8]) -> QuorixResult<Vec<MsearchItem>> {
             }
         }
         drop(header);
+        if body_line.trim_ascii().is_empty() {
+            return Err(illegal(
+                "Validation Failed: 1: search body is empty;",
+            ));
+        }
         items.push(MsearchItem {
             index,
             params,
