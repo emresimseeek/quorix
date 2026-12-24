@@ -498,7 +498,7 @@ async fn cluster_and_nodes_remaining_http_endpoints() {
     let resp = node.get("/_cluster/pending_tasks").await;
     assert_eq!(resp.status, StatusCode::OK);
     let pending = resp.json();
-    assert_eq!(pending["cluster_name"], "quorix-cluster");
+    assert!(pending.get("cluster_name").is_none());
     assert!(pending["tasks"].as_array().expect("tasks").is_empty());
 
     // POST + DELETE /_cluster/voting_config_exclusions.

@@ -124,12 +124,12 @@ fn assert_approx(actual: f64, expected: f64) {
 async fn search_pipeline_crud_four_ops_and_errors() {
     let node = Node::start().await;
 
-    // GET missing -> 404 resource_not_found_exception
+    // GET missing -> 404 {}
     let (st, err) = node
         .send(Method::GET, "/_search/pipeline/missing", "")
         .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
-    assert_eq!(err["error"]["type"], "resource_not_found_exception");
+    assert_eq!(err, serde_json::json!({}));
 
     // DELETE missing -> 404
     let (st, err) = node
@@ -532,7 +532,7 @@ async fn search_hybrid_with_normalization_l2_rrf_default_and_telemetry() {
     assert_eq!(bypass_hits.len(), 4);
     assert!(bypass_hits[0]["_source"].get("title").is_some());
 
-    // Unknown `?search_pipeline=` -> 404
+    // Unknown `?search_pipeline=` -> 400 illegal_argument_exception
     let (st, err) = node
         .send(
             Method::POST,
@@ -540,8 +540,12 @@ async fn search_hybrid_with_normalization_l2_rrf_default_and_telemetry() {
             r#"{"query":{"match_all":{}}}"#,
         )
         .await;
-    assert_eq!(st, StatusCode::NOT_FOUND);
-    assert_eq!(err["error"]["type"], "resource_not_found_exception");
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["type"], "illegal_argument_exception");
+    assert_eq!(
+        err["error"]["reason"],
+        "Pipeline does-not-exist is not defined"
+    );
 
     node.shutdown().await;
 }

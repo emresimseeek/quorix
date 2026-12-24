@@ -314,6 +314,8 @@ const FINAL: &[&str] = &[
 
 /// Integer settings with their lower bound; values are 32-bit like in OpenSearch.
 const INT_MIN: &[(&str, i64)] = &[
+    ("index.number_of_shards", 1),
+    ("index.number_of_replicas", 0),
     ("index.max_result_window", 1),
     ("index.max_inner_result_window", 1),
     ("index.max_rescore_window", 1),

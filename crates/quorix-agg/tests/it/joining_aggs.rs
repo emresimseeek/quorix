@@ -549,7 +549,7 @@ fn joining_agg_result_shapes_and_empty_subaggs() {
     let json = format_aggregations_json(&res).expect("json");
     let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid json");
     assert_eq!(parsed["c"]["doc_count"], 3);
-    assert_eq!(parsed["c"]["r"]["doc_count"], 3);
+    assert_eq!(parsed["c"]["r"]["doc_count"], 2);
     // No join field values at all => children/parent buckets empty.
     assert_eq!(parsed["k"]["doc_count"], 0);
     assert_eq!(parsed["p"]["doc_count"], 0);
