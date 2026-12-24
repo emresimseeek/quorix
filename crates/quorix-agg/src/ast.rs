@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
 /// Default `sigma` multiplier for `extended_stats` standard deviation bounds.
@@ -2006,6 +2007,9 @@ pub struct VariableWidthHistogramBucket {
     pub max: f64,
     /// Number of values in this bucket.
     pub doc_count: u64,
+    /// Flattened nested sub-aggregation results.
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sub_aggs: BTreeMap<String, AggResult>,
 }
 
 /// JSON-serializable result payload for `variable_width_histogram`.
@@ -3053,7 +3057,7 @@ pub enum HistogramResult {
     /// Keyed object map of buckets (`keyed: true`).
     Keyed {
         /// Map from formatted bucket key string to bucket payload.
-        buckets: BTreeMap<String, HistogramBucket>,
+        buckets: IndexMap<String, HistogramBucket>,
     },
 }
 
@@ -3083,7 +3087,7 @@ pub enum DateHistogramResult {
     /// Keyed object map of buckets (`keyed: true`).
     Keyed {
         /// Map from `key_as_string` to bucket payload.
-        buckets: BTreeMap<String, DateHistogramBucket>,
+        buckets: IndexMap<String, DateHistogramBucket>,
     },
 }
 
@@ -3302,6 +3306,21 @@ pub enum MovingFnBuiltin {
     },
     /// `linearWeightedAvg` / `MovingFunctions.linearWeightedAvg`.
     LinearWeightedAvg,
+    /// `holt_winters` model of `moving_avg`.
+    HoltWinters {
+        /// Level smoothing factor.
+        alpha: f64,
+        /// Trend smoothing factor.
+        beta: f64,
+        /// Seasonality smoothing factor.
+        gamma: f64,
+        /// Length of one season.
+        period: usize,
+        /// Multiplicative instead of additive seasonality.
+        multiplicative: bool,
+        /// Add a tiny constant to the values (multiplicative seasonality only).
+        pad: bool,
+    },
 }
 
 impl MovingFnBuiltin {

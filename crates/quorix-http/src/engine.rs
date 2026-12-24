@@ -9497,15 +9497,36 @@ impl SingleNodeEngine {
                 sec,
             );
         }
-        let can_cache = !sec.has_dls() && !sec.has_fls() && !sec.has_masking();
-        let query_keys: Vec<Option<String>> = if can_cache {
-            per_target_queries
+        // The relatives of a document sit in any segment of its index, and a new segment changes
+        // what an older one matches: such matches are found first and never cached.
+        let mut joined = vec![false; per_target_queries.len()];
+        let mut resolved_queries = std::borrow::Cow::Borrowed(per_target_queries);
+        for (target, query) in per_target_queries.iter().enumerate() {
+            if !quorix_query::join_scope::contains_join(query) {
+                continue;
+            }
+            joined[target] = true;
+            let shard: Vec<&dyn SegmentReader> = segments
                 .iter()
-                .map(|q| Some(format!("{q:?}")))
-                .collect()
-        } else {
-            vec![None; per_target_queries.len()]
-        };
+                .enumerate()
+                .filter(|&(i, _)| owners.get(i).copied().unwrap_or(0) == target)
+                .map(|(_, segment)| segment.as_ref())
+                .collect();
+            resolved_queries.to_mut()[target] = quorix_query::join_scope::resolve_joins(
+                query.clone(),
+                &shard,
+                sec,
+                analyzers,
+                quorix_query::QueryExecOptions::default().bm25,
+            )?;
+        }
+        let per_target_queries: &[Query] = &resolved_queries;
+        let can_cache = !sec.has_dls() && !sec.has_fls() && !sec.has_masking();
+        let query_keys: Vec<Option<String>> = per_target_queries
+            .iter()
+            .zip(&joined)
+            .map(|(q, &joined)| (can_cache && !joined).then(|| format!("{q:?}")))
+            .collect();
 
         let mut per_seg_docs: Vec<Option<quorix_agg::SegmentMatches>> = vec![None; segments.len()];
         let mut uncached: Vec<usize> = Vec::new();

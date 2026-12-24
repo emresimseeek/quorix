@@ -88,8 +88,7 @@ fn percolator_rejects_unmapped_fields_unless_setting_enabled() {
         .expect_err("unmapped field must be rejected");
     let err_json = err.to_envelope().to_json_string().expect("error json");
     assert!(
-        err_json
-            .contains("No field mapping can be found for the field with name [missing_field]"),
+        err_json.contains("No field mapping can be found for the field with name [missing_field]"),
         "got {err_json}"
     );
 
@@ -278,8 +277,7 @@ fn disable_objects_survives_template_merges() {
 
     let leg_resolved = resolve_template(&state, "leg-1").expect("resolve legacy");
     let leg_body = merge_create_index_body(&leg_resolved, b"{}").expect("merge legacy body");
-    let leg_mapping =
-        parse_create_index_mapping("leg-1", &leg_body).expect("parse legacy mapping");
+    let leg_mapping = parse_create_index_mapping("leg-1", &leg_body).expect("parse legacy mapping");
     assert!(leg_mapping.disable_objects);
     assert!(leg_mapping.fields.contains_key("x.y"));
     assert!(leg_mapping.fields.contains_key("z.w"));

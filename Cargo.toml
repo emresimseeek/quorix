@@ -72,6 +72,7 @@ object_store = "0.14.3"
 xxhash-rust = "0.8.21"
 arc-swap = "1.9.5"
 hashbrown = "0.17.2"
+indexmap = { version = "=2.15.0", features = ["serde"] }
 bumpalo = "3.20.4"
 crossbeam-queue = "0.3.14"
 rayon = "1.12.0"

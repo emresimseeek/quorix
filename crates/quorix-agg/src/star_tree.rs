@@ -347,7 +347,7 @@ fn try_execute_via_star_tree(
                     });
                 }
                 let result = if dh.keyed {
-                    let mut keyed_map = BTreeMap::new();
+                    let mut keyed_map = indexmap::IndexMap::new();
                     for b in buckets {
                         keyed_map.insert(b.key_as_string.clone(), b);
                     }

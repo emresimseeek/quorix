@@ -81,6 +81,20 @@ pub(crate) fn is_date_field(
     })
 }
 
+/// `true` when any segment maps `field` as a `boolean`.
+pub(crate) fn is_boolean_field(
+    segments: &[std::sync::Arc<dyn SegmentReader>],
+    field: &str,
+    sec: &SecurityContext,
+) -> bool {
+    segments.iter().any(|segment| {
+        segment
+            .field_id_by_name(field, sec)
+            .and_then(|fid| segment.field_info(fid, sec))
+            .is_some_and(|info| info.field_type == "boolean")
+    })
+}
+
 /// The documents of `segment` that hold at least one value of the range field `field`;
 /// `None` when it is not a range field there.
 pub(crate) fn docs_with_range_values(
@@ -170,18 +184,32 @@ pub(crate) fn for_each_range_doc(
     kind: RangeKind,
     sec: &SecurityContext,
     fill_mask: &mut dyn FnMut(usize, u32, &mut SelectionMask),
-    mut on_doc: impl FnMut(u32, &mut Vec<(f64, f64)>) -> QuorixResult<()>,
+    on_doc: impl FnMut(u32, &mut Vec<(f64, f64)>) -> QuorixResult<()>,
+) -> QuorixResult<()> {
+    let float32 = segment
+        .field_id_by_name(field, sec)
+        .and_then(|fid| segment.field_info(fid, sec))
+        .is_some_and(|i| i.field_type == "float_range");
+    let parse = |text: &str| parse_range(text, kind, float32);
+    for_each_doc_terms(seg_idx, segment, field, sec, fill_mask, parse, on_doc)
+}
+
+/// Calls `on_doc` with the parsed terms of every selected document, sorted and each once.
+fn for_each_doc_terms<T: PartialOrd + Clone>(
+    seg_idx: usize,
+    segment: &dyn SegmentReader,
+    field: &str,
+    sec: &SecurityContext,
+    fill_mask: &mut dyn FnMut(usize, u32, &mut SelectionMask),
+    parse: impl Fn(&str) -> Option<T>,
+    mut on_doc: impl FnMut(u32, &mut Vec<T>) -> QuorixResult<()>,
 ) -> QuorixResult<()> {
     let max_doc = segment.effective_live_docs(sec).max_doc();
     let Some(fid) = segment.field_id_by_name(field, sec) else {
         return Ok(());
     };
-    let float32 = segment
-        .field_info(fid, sec)
-        .is_some_and(|i| i.field_type == "float_range");
     let live = segment.effective_live_docs(sec);
-    let mut per_doc: std::collections::HashMap<u32, Vec<(f64, f64)>> =
-        std::collections::HashMap::new();
+    let mut per_doc: std::collections::HashMap<u32, Vec<T>> = std::collections::HashMap::new();
     if let (Some(dict), Some(postings)) = (segment.term_dict(fid, sec), segment.postings(fid, sec))
     {
         let mut iter = dict.iter_all();
@@ -189,7 +217,7 @@ pub(crate) fn for_each_range_doc(
             let Ok(text) = std::str::from_utf8(term) else {
                 continue;
             };
-            let Some(range) = parse_range(text, kind, float32) else {
+            let Some(range) = parse(text) else {
                 continue;
             };
             let mut cursor =
@@ -205,7 +233,7 @@ pub(crate) fn for_each_range_doc(
                     break;
                 }
                 if live.is_live(doc) {
-                    per_doc.entry(doc).or_default().push(range);
+                    per_doc.entry(doc).or_default().push(range.clone());
                 }
             }
         }
@@ -237,6 +265,8 @@ pub(crate) fn for_each_range_doc(
                             ranges.sort_by(|a, b| {
                                 a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
                             });
+                            // `[1,12)` and `[1,11]` are one range of a whole number field.
+                            ranges.dedup();
                             on_doc(doc, &mut ranges)?;
                         }
                     }
@@ -249,6 +279,97 @@ pub(crate) fn for_each_range_doc(
         base_doc = next;
     }
     Ok(())
+}
+
+fn range_value_source(spec: &crate::ast::MetricAggSpec) -> Option<(&str, Option<usize>)> {
+    use crate::ast::MetricAggSpec;
+    match spec {
+        MetricAggSpec::ValueCount(f) if f.script.is_none() => Some((f.field.as_str(), None)),
+        MetricAggSpec::Cardinality(c) if c.script.is_none() => {
+            Some((c.field.as_str(), Some(c.precision_threshold)))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `spec` is a `value_count` or `cardinality` over a range field.
+pub(crate) fn is_range_value_metric(
+    spec: &crate::ast::MetricAggSpec,
+    segments: &[std::sync::Arc<dyn SegmentReader>],
+    sec: &SecurityContext,
+) -> bool {
+    range_value_source(spec).is_some_and(|(field, _)| {
+        segments
+            .iter()
+            .any(|s| range_kind(s.as_ref(), field, sec).is_some())
+    })
+}
+
+/// `value_count` and `cardinality` on a range field: all ranges of a document are stored as one
+/// value, so two documents have the same value when they hold the same ranges.
+pub(crate) fn range_value_metric(
+    spec: &crate::ast::MetricAggSpec,
+    segments: &[std::sync::Arc<dyn SegmentReader>],
+    sec: &SecurityContext,
+    fill_mask: &mut dyn FnMut(usize, u32, &mut SelectionMask),
+) -> QuorixResult<crate::ast::MetricResult> {
+    use crate::ast::MetricResult;
+    let Some((field, threshold)) = range_value_source(spec) else {
+        return Err(QuorixError::Internal {
+            reason: "not a range value metric".to_owned(),
+            caused_by: None,
+        });
+    };
+    let mut count = 0_u64;
+    let mut sketch = threshold.map(crate::cardinality::HllPlusPlus::new);
+    let mut add = |key: &[u8]| {
+        count = count.saturating_add(1);
+        if let Some(sk) = sketch.as_mut() {
+            sk.insert_bytes(key);
+        }
+    };
+    for (seg_idx, segment) in segments.iter().enumerate() {
+        let segment = segment.as_ref();
+        match range_kind(segment, field, sec) {
+            None => {}
+            // Addresses do not fit a number: their stored text is compared.
+            Some(RangeKind::Ip) => for_each_doc_terms(
+                seg_idx,
+                segment,
+                field,
+                sec,
+                fill_mask,
+                |text| Some(text.to_owned()),
+                |_, ranges| {
+                    add(ranges.join(";").as_bytes());
+                    Ok(())
+                },
+            )?,
+            Some(kind) => for_each_range_doc(
+                seg_idx,
+                segment,
+                field,
+                kind,
+                sec,
+                fill_mask,
+                |_, ranges| {
+                    let key: Vec<u8> = ranges
+                        .iter()
+                        .flat_map(|&(from, to)| [from.to_bits(), to.to_bits()])
+                        .flat_map(u64::to_le_bytes)
+                        .collect();
+                    add(&key);
+                    Ok(())
+                },
+            )?,
+        }
+    }
+    Ok(match sketch.as_mut() {
+        Some(sk) => MetricResult::Cardinality {
+            value: sk.finalize_estimate(),
+        },
+        None => MetricResult::ValueCount { value: count },
+    })
 }
 
 /// Values of `histogram` buckets for one segment: the plain numbers of a numeric field, or for

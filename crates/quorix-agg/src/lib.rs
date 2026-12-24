@@ -37,6 +37,7 @@ pub mod terms;
 pub mod top_hits;
 pub mod traits;
 pub(crate) mod value_source;
+mod vwh;
 pub mod wrapper_buckets;
 
 pub use advanced_buckets::{

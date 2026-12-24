@@ -25,8 +25,9 @@ use tokio::sync::oneshot;
 use crate::bkd::{
     BkdError, BkdNdFieldBuilder, BkdNdKeyKind,
     BKD_INNER_HEADER_LEN, BKD_INNER_NODE_LEN, BKD_KEY_BYTES_1D, BKD_LEAF_ALIGN,
-    BKD_LEAF_HEADER_LEN, BkdFieldBuilder, BkdKeyKind, BkdLeafHeader, BkdSectionReader,
-    BkdSectionWriter, decode_date_millis_key, decode_f64_key, decode_i64_key, decode_u64_key,
+    BKD_LEAF_HEADER_LEN, BkdError, BkdFieldBuilder, BkdKeyKind, BkdLeafHeader, BkdNdFieldBuilder,
+    BkdNdKeyKind, BkdSectionReader, BkdSectionWriter, decode_date_millis_key, decode_f64_key,
+    decode_i64_key, decode_u64_key,
 };
 use crate::block_join::{BlockJoinReader, BlockJoinWriter};
 use crate::doc_values::{
@@ -1991,21 +1992,29 @@ fn merge_bkd_section(
         let reader = BkdSectionReader::open(payload)?;
         for entry in reader.field_entries() {
             if BkdNdKeyKind::try_from_u8(entry.key_kind).is_ok() {
-                nd_kinds
-                    .entry(entry.field_id)
-                    .and_modify(|existing| {
-                        // Promote legacy whole-shape bbox entries to the triangle marker
-                        // when merging old 1.0.0 segments with new segments; old bboxes are
-                        // conservative supersets of their triangles.
-                        if (*existing == BkdNdKeyKind::GeoShape.as_u8()
-                            && entry.key_kind == BkdNdKeyKind::GeoShapeTri.as_u8())
-                            || (*existing == BkdNdKeyKind::XyShape.as_u8()
-                                && entry.key_kind == BkdNdKeyKind::XyShapeTri.as_u8())
-                        {
-                            *existing = entry.key_kind;
-                        }
-                    })
-                    .or_insert(entry.key_kind);
+                let existing = nd_kinds.entry(entry.field_id).or_insert(entry.key_kind);
+                if *existing != entry.key_kind {
+                    // Promote legacy whole-shape bbox entries to the triangle marker
+                    // when merging old 1.0.0 segments with new segments; old bboxes are
+                    // conservative supersets of their triangles.
+                    let promotes_to_tri = |old: u8, new: u8| {
+                        (old == BkdNdKeyKind::GeoShape.as_u8()
+                            && new == BkdNdKeyKind::GeoShapeTri.as_u8())
+                            || (old == BkdNdKeyKind::XyShape.as_u8()
+                                && new == BkdNdKeyKind::XyShapeTri.as_u8())
+                    };
+                    if promotes_to_tri(*existing, entry.key_kind) {
+                        *existing = entry.key_kind;
+                    } else if !promotes_to_tri(entry.key_kind, *existing) {
+                        return Err(QuorixError::StorageCorruption {
+                            reason: format!(
+                                "incompatible BKD key_kind for field_id {}: {} vs {}",
+                                entry.field_id, *existing, entry.key_kind
+                            ),
+                            caused_by: None,
+                        });
+                    }
+                }
                 continue;
             }
             let kind = entry.key_kind()?;
@@ -2108,7 +2117,11 @@ fn merge_bkd_nd_field(
         let Some(reader) = reader else {
             continue;
         };
-        if !reader.field_entries().iter().any(|e| e.field_id == field_id_raw) {
+        if !reader
+            .field_entries()
+            .iter()
+            .any(|e| e.field_id == field_id_raw)
+        {
             continue;
         }
         let Some(nd) = reader.nd_field_unverified(field_id)? else {
@@ -2116,9 +2129,11 @@ fn merge_bkd_nd_field(
         };
         let remap = &per_seg_remaps[seg_idx];
         nd.for_each_point(|old_doc, key| {
-            let new_doc = *remap.get(old_doc as usize).ok_or_else(|| BkdError::CorruptLeaf {
-                reason: format!("BKD leaf doc_id {old_doc} out of range"),
-            })?;
+            let new_doc = *remap
+                .get(old_doc as usize)
+                .ok_or_else(|| BkdError::CorruptLeaf {
+                    reason: format!("BKD leaf doc_id {old_doc} out of range"),
+                })?;
             if new_doc == DELETED_DOC_ID {
                 return Ok(());
             }
