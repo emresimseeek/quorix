@@ -3411,7 +3411,7 @@ mod tests {
                     sort: vec![quorix_search::SortValue::I64(1)],
                     fields: std::collections::BTreeMap::from([(
                         "k".to_owned(),
-                        vec![quorix_search::FieldValue::Str("v".to_owned())],
+                        vec![quorix_search::FieldValue::Keyword("v".to_owned())],
                     )]),
                     explanation: Some(quorix_search::ScoreExplanation {
                         value: 1.0,
