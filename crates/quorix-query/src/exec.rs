@@ -55,6 +55,7 @@ use crate::phrase::{
     PhraseCursorCache, ResolvedPhraseEntry, collect_phrase_stats, eval_match_phrase_prefix_window,
     eval_match_phrase_window, resolve_match_phrase_entry, resolve_match_phrase_prefix_entry,
 };
+use crate::score_fold::TextClauses;
 use crate::scorer::{valid_docs_in_window, valid_tail_mask};
 use crate::top_k::{
     TopKCollector, TopKHit, TotalHits, TotalHitsRelation, TrackTotalHits, sum_bound_slack,
@@ -10816,17 +10817,23 @@ fn fold_plan_boosts(
     sec: &SecurityContext,
     analyzers: &AnalyzerRegistry,
 ) -> Query {
-    crate::score_fold::fold_boosts(plan, &|m| flatten_match_tokens(m, segments, sec, analyzers))
+    crate::score_fold::fold_boosts(plan, &|q| match q {
+        Query::Match(m) => flatten_match_tokens(m, segments, sec, analyzers),
+        Query::MultiMatch(m) => {
+            crate::multi_field::cross_fields_clauses(m, segments, sec, analyzers)
+        }
+        _ => None,
+    })
 }
 
-/// The distinct tokens of a plain `or` match on a scored text field with the number of their
-/// occurrences, or `None` when the match is more than the disjunction of its terms.
+/// The term clauses of a match on a scored text field, or `None` when the match is more than the
+/// bool of its terms.
 fn flatten_match_tokens(
     q: &MatchQuery,
     segments: &[&dyn SegmentReader],
     sec: &SecurityContext,
     analyzers: &AnalyzerRegistry,
-) -> Option<Vec<(String, u32)>> {
+) -> Option<TextClauses> {
     if q.fuzzy.is_some() {
         return None;
     }
@@ -10835,10 +10842,7 @@ fn flatten_match_tokens(
     if toks.is_empty() || toks.iter().skip(1).any(|(_, pos_inc)| *pos_inc == 0) {
         return None;
     }
-    // Only a disjunction (one clause is enough) is inlined into the bool around it.
-    if required_text_clauses(q.minimum_should_match.as_ref(), q.operator, toks.len())? > 1 {
-        return None;
-    }
+    let required = required_text_clauses(q.minimum_should_match.as_ref(), q.operator, toks.len())?;
     let mut uniq: Vec<(String, u32)> = Vec::with_capacity(toks.len());
     for (t, _) in toks {
         if let Some(entry) = uniq.iter_mut().find(|(u, _)| *u == t) {
@@ -10870,7 +10874,19 @@ fn flatten_match_tokens(
             return None;
         }
     }
-    mapped.then_some(uniq)
+    let parts = uniq
+        .into_iter()
+        .map(|(token, count)| {
+            let term = TermQuery {
+                field: q.field.clone(),
+                value: TermValue::String(token),
+                doc_freq: None,
+                boost: 1.0,
+            };
+            (Query::Term(term), count)
+        })
+        .collect();
+    mapped.then_some(TextClauses { parts, required })
 }
 
 fn plan_disjunction(

@@ -36,6 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([#38](https://github.com/emresimseeek/quorix/issues/38)).
 - Aggregations refuse a field type they cannot read with `400`, also on an index without documents, and statistics of a
   boolean field show their values as booleans ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- Nested `bool` queries add their scores in the order of Lucene, which changed the last digit of some scores, and a score
+  halfway between two decimals is printed with the even digit ([#38](https://github.com/emresimseeek/quorix/issues/38)).
 - The `fvh` highlighter marks phrases as one, cuts its fragments like OpenSearch does, and follows `boundary_chars`,
   `boundary_max_scan`, `fragment_offset`, `phrase_limit` and `matched_fields`. `encoder: html` escapes the text of all
   highlighters ([#38](https://github.com/emresimseeek/quorix/issues/38)).

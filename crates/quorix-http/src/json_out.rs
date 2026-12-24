@@ -69,7 +69,9 @@ pub fn write_f32(out: &mut Vec<u8>, v: f32) {
     }
     let abs = v.abs();
     if abs == 0.0 || (1e-3..1e7).contains(&abs) {
+        let start = out.len();
         out.extend_from_slice(format!("{v:?}").as_bytes());
+        even_last_digit(&mut out[start..], v);
         return;
     }
     let text = format!("{v:e}");
@@ -80,6 +82,24 @@ pub fn write_f32(out: &mut Vec<u8>, v: f32) {
     }
     out.push(b'E');
     out.extend_from_slice(exponent.as_bytes());
+}
+
+/// Two decimals of the shortest length can be equally near to a float: Java then takes the even
+/// one, while the formatter of the standard library rounds up.
+fn even_last_digit(text: &mut [u8], v: f32) {
+    let Some(point) = text.iter().position(|b| *b == b'.') else {
+        return;
+    };
+    let digits = i32::try_from(text.len() - point - 1).unwrap_or(i32::MAX);
+    // Up to here the product below is exact.
+    if digits > 12 || text.last().is_none_or(|b| b % 2 == 0) {
+        return;
+    }
+    if (f64::from(v) * 10_f64.powi(digits)).fract().abs() == 0.5
+        && let Some(last) = text.last_mut()
+    {
+        *last -= 1;
+    }
 }
 
 /// Appends an `f64` as a JSON number (`null` when not finite).
@@ -176,6 +196,23 @@ pub fn write_quorix_error(out: &mut Vec<u8>, err: &QuorixError) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn floats_between_two_decimals_take_the_even_digit_like_java() {
+        for (value, text) in [
+            (5.191_406_25_f32, "5.1914062"),
+            (-7.207_031_25, "-7.2070312"),
+            (2.535_156_25, "2.5351562"),
+            (0.5, "0.5"),
+            (1.1, "1.1"),
+            (3.0, "3.0"),
+        ] {
+            let mut out = Vec::new();
+            write_f32(&mut out, value);
+            assert_eq!(String::from_utf8_lossy(&out), text);
+            assert_eq!(text.parse::<f32>().expect("float"), value);
+        }
+    }
 
     #[test]
     fn escapes_control_and_quote_characters() {
