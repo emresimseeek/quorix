@@ -7,33 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-24
+
+Shapes, phrases and snapshot repositories answer like OpenSearch, and a cluster takes writes without errors while its nodes
+are restarted. Data of 1.0.0 and 1.0.1 is used as it is, and the nodes of a cluster can be updated one after the other.
+Index files with shapes that 1.0.2 has written cannot be read by an older version: take a snapshot before the update if you
+may want to go back.
+
 ### Changed
 
 - Registering a snapshot repository (`PUT /_snapshot/{repository}`) now verifies every cluster manager and data node
-  unless `verify=false` and fails with `repository_verification_exception` if any node cannot reach it
-  ([#51](https://github.com/emresimseeek/quorix/issues/51)).
+  unless `verify=false` and fails with `repository_verification_exception` if any node cannot reach it. While some nodes
+  still run an older version, use `verify=false` ([#51](https://github.com/emresimseeek/quorix/issues/51)).
 
 ### Fixed
 
+- `geo_shape` queries compare the real shapes, with the precision of Lucene, for `intersects`, `disjoint`, `within` and
+  `contains`, including holes, touching edges, the date line, `orientation`, `coerce`, `ignore_malformed`,
+  `ignore_z_value` and `indexed_shape` ([#60](https://github.com/emresimseeek/quorix/issues/60)).
+- Shape queries on `xy_shape` fields found nothing, because the shapes were not indexed. New documents are found; index
+  documents written by 1.0.0 or 1.0.1 again, for example with `_reindex`
+  ([#60](https://github.com/emresimseeek/quorix/issues/60)).
+- A write that reaches a node while it shuts down is sent to another node instead of failing with status 500
+  ([#68](https://github.com/emresimseeek/quorix/issues/68)).
+- `text` fields with `index_phrases` or `index_prefixes` have the scores of OpenSearch, also in indices that an older
+  version has written. `span_near` refuses fields without positions when a term matches
+  ([#25](https://github.com/emresimseeek/quorix/issues/25)).
+- `match_phrase` with one word that has synonyms scores them as a single term
+  ([#70](https://github.com/emresimseeek/quorix/issues/70)).
 - Keyed `histogram` and `date_histogram` aggregations keep the requested bucket order when results are merged across
   nodes ([#57](https://github.com/emresimseeek/quorix/issues/57)).
 - `POST /_snapshot/{repository}/_verify` checks every cluster manager and data node with its real id and name, skips
   voting-only nodes, supports read-only repositories, removes test files after failures, and reports older nodes that
   cannot verify ([#51](https://github.com/emresimseeek/quorix/issues/51)).
-- `text` fields with `index_phrases` or `index_prefixes` now score like OpenSearch, including older indices opened
-  and merged after upgrade, and `span_near` rejects fields without positions when a term matches
-  ([#25](https://github.com/emresimseeek/quorix/issues/25)).
-- `match_phrase` scores synonyms and other terms sharing one position as a single term, as in OpenSearch
-  ([#70](https://github.com/emresimseeek/quorix/issues/70)).
-- A write that reaches a node while it shuts down is sent to another node instead of failing with status 500
-  ([#68](https://github.com/emresimseeek/quorix/issues/68)).
-- `geo_shape` and `xy_shape` fields are now tessellated, quantized with Lucene-compatible edge flags, and queried across
-  all triangles of a document for `intersects`, `disjoint`, `within`, and `contains` (including holes, touching edges,
-  the date line, `orientation`, `coerce`, `ignore_malformed`, `ignore_z_value`, and `indexed_shape`). Legacy 1.0.0
-  segments remain readable and can be merged with new segments ([#60](https://github.com/emresimseeek/quorix/issues/60)).
-- Shape queries on `xy_shape` fields found nothing, because the shapes were not indexed. New documents are found; index
-  documents written by 1.0.0 or 1.0.1 again, for example with `_reindex`
-  ([#60](https://github.com/emresimseeek/quorix/issues/60)).
 
 ## [1.0.1] - 2026-12-24
 
