@@ -2679,9 +2679,24 @@ pub(crate) fn run_search(
         }
         None => {
             refuse_remote_indices(expr)?;
-            let expand_closed = params
-                .get("expand_wildcards")
-                .is_some_and(|v| v.split(',').any(|t| matches!(t.trim(), "closed" | "all")));
+            let expand_closed = match params.get("expand_wildcards") {
+                Some(raw) => {
+                    let mut closed = false;
+                    for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        match tok {
+                            "closed" | "all" => closed = true,
+                            "open" | "hidden" | "none" => {}
+                            other => {
+                                return Err(QuorixError::IllegalArgument {
+                                    reason: format!("No valid expand wildcard value [{other}]"),
+                                });
+                            }
+                        }
+                    }
+                    closed
+                }
+                None => false,
+            };
             let resolved =
                 engine.resolve_search_targets_expanding(expr, ignore, allow, expand_closed)?;
             let mut resolved = engine.searchable_targets(resolved, sec)?;

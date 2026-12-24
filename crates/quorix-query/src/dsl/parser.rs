@@ -565,6 +565,11 @@ impl<'de> QueryParser<'de> {
     {
         self.expect_byte(b'{', "`{`")?;
         if self.peek_ws() == Some(b'}') {
+            if query_name == "range" {
+                return Err(QuorixError::IllegalArgument {
+                    reason: "field name is null or empty".to_owned(),
+                });
+            }
             return Err(self.error(format!("[{query_name}] query requires a field")));
         }
         let field = self.read_string()?;
@@ -1431,14 +1436,17 @@ impl<'de> QueryParser<'de> {
         }
     }
 
-    fn parse_match_operator(&mut self, query_name: &str) -> QuorixResult<MatchOperator> {
+    fn parse_match_operator(&mut self, _query_name: &str) -> QuorixResult<MatchOperator> {
         let op = self.read_string()?;
         match op.as_str() {
             "or" | "OR" => Ok(MatchOperator::Or),
             "and" | "AND" => Ok(MatchOperator::And),
-            other => {
-                Err(self.error_at_prev(format!("unsupported [{query_name}] operator [{other}]")))
-            }
+            other => Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "No enum constant org.opensearch.index.query.Operator.{}",
+                    other.to_ascii_uppercase()
+                ),
+            }),
         }
     }
 
@@ -1784,8 +1792,12 @@ impl<'de> QueryParser<'de> {
                 "[nested] query does not support parameter [{other}]"
             ))),
         })?;
-        let path = path.ok_or_else(|| self.error_at_prev("[nested] query requires [path]"))?;
-        let query = query.ok_or_else(|| self.error_at_prev("[nested] query requires [query]"))?;
+        let path = path.ok_or_else(|| QuorixError::IllegalArgument {
+            reason: "[nested] requires 'path' field".to_owned(),
+        })?;
+        let query = query.ok_or_else(|| QuorixError::IllegalArgument {
+            reason: "[nested] requires 'query' field".to_owned(),
+        })?;
         if let Some(spec) = &mut inner_hits {
             spec.ignore_unmapped = ignore_unmapped;
         }
@@ -3409,9 +3421,11 @@ impl<'de> QueryParser<'de> {
                     "max" => ScoreMode::Max,
                     "min" => ScoreMode::Min,
                     other => {
-                        return Err(this.error_at_prev(format!(
-                            "unsupported [function_score] score_mode [{other}]"
-                        )));
+                        return Err(QuorixError::IllegalArgument {
+                            reason: format!(
+                                "No enum constant org.opensearch.common.lucene.search.function.CombineFunction.{other}"
+                            ),
+                        });
                     }
                 };
                 Ok(())
@@ -3450,7 +3464,13 @@ impl<'de> QueryParser<'de> {
             }
             "weight" => {
                 has_shorthand = true;
-                shorthand.weight = Some(this.parse_f32_finite("weight")?);
+                let w = this.parse_f32_finite("weight")?;
+                if w < 0.0 {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!("weight must be >= 0, got [{w}]"),
+                    });
+                }
+                shorthand.weight = Some(w);
                 Ok(())
             }
             "random_score" => {
