@@ -1322,6 +1322,7 @@ fn lower_multi_field_queries(
         | Query::MatchBoolPrefix(_)
         | Query::Prefix(_)
         | Query::Wildcard(_)
+        | Query::Regexp(_)
         | Query::Exists(_)
         | Query::Range(_) => {
             let lowered = crate::typed_lower::lower_typed_leaf(query, segments, sec)?;
@@ -1337,7 +1338,7 @@ fn lower_multi_field_queries(
                 sec,
             )
         }
-        Query::Regexp(_) | Query::Fuzzy(_) => crate::multi_term::rewrite_to_terms(
+        Query::Fuzzy(_) => crate::multi_term::rewrite_to_terms(
             query,
             segments,
             statistics_segments(shard_stats, segments),
