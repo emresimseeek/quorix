@@ -1,11 +1,11 @@
-//! Indices that cannot match a search are reported as skipped, decided from the minimum and
-//! maximum of the fields per segment as OpenSearch decides it per shard before the query phase.
-//! Execution is unchanged; only the `_shards.skipped` count is derived.
+//! Indices that cannot match a search are skipped before execution, decided from the minimum and
+//! maximum of the fields per segment as OpenSearch decides it per shard in
+//! `CanMatchPreFilterSearchPhase` and `SearchService.canMatch`.
 
 use std::ops::Bound;
 
 use quorix_agg::{AggKind, AggTree};
-use quorix_common::SecurityContext;
+use quorix_common::{FieldMapping, FieldType, SecurityContext};
 use quorix_index::{QsegSegmentReader, SegmentReader};
 use quorix_query::{Query, RangeBound, RangeQuery, RangeValue};
 use quorix_search::{SortField, SortMissing, SortOrder, SortSpec, SortValue};
@@ -30,16 +30,60 @@ pub(crate) struct CanMatchInput<'a> {
     pub omit_total: bool,
 }
 
-/// Aggregations that need every shard, such as a top-level `global` or `terms` with
-/// `min_doc_count` 0.
+/// Result of pre-filtering a search scope.
+pub(crate) struct CanMatchPlan {
+    /// Positions in the original scope that must be searched (always non-empty when the input
+    /// scope is non-empty).
+    pub kept: Vec<usize>,
+    /// Number of shards skipped because their index cannot match.
+    pub skipped: u32,
+}
+
+/// Aggregations that need every shard, such as `global` or `terms` with `min_doc_count: 0`,
+/// checked recursively through sub-aggregations.
 fn needs_all_shards(aggs: Option<&AggTree>) -> bool {
-    aggs.is_some_and(|tree| {
-        tree.aggs.values().any(|spec| match &spec.kind {
+    let Some(tree) = aggs else {
+        return false;
+    };
+    tree.aggs.values().any(|spec| {
+        let self_needs = match &spec.kind {
             AggKind::Global(_) => true,
             AggKind::Terms(terms) => terms.min_doc_count == 0,
             _ => false,
-        })
+        };
+        self_needs || needs_all_shards(Some(&spec.sub_aggs))
     })
+}
+
+/// Whether the mapping contains any `nested` field.
+fn mapping_has_nested(fields: &std::collections::BTreeMap<String, FieldMapping>) -> bool {
+    fields
+        .values()
+        .any(|f| f.field_type == FieldType::Nested || mapping_has_nested(&f.sub_fields))
+}
+
+/// Whether the query contains a `nested` clause.
+fn query_has_nested(query: &Query) -> bool {
+    match query {
+        Query::Nested(_) => true,
+        Query::Bool(b) => b
+            .must
+            .iter()
+            .chain(&b.filter)
+            .chain(&b.should)
+            .chain(&b.must_not)
+            .any(query_has_nested),
+        Query::ConstantScore(c) => query_has_nested(&c.filter),
+        Query::DisMax(d) => d.queries.iter().any(query_has_nested),
+        _ => false,
+    }
+}
+
+/// Whether the user has document-level or field-level security restrictions on `index_name`.
+/// Skipping based on index-wide min/max stats must never reveal anything about hidden documents.
+fn has_dls_or_fls(sec: &SecurityContext, index_name: &str) -> bool {
+    let effective = sec.for_index(&[index_name]);
+    !effective.dls.is_unrestricted() || !effective.fls.is_unrestricted()
 }
 
 /// Whether the request can end early on a query that matches nothing.
@@ -72,15 +116,13 @@ impl IndexView<'_> {
             let Some(fid) = segment.field_id_by_name(field, self.sec) else {
                 continue;
             };
-            let whole = segment
-                .field_info(fid, self.sec)
-                .is_some_and(|info| {
-                    if dates_only {
-                        matches!(info.field_type.as_str(), "date" | "date_nanos")
-                    } else {
-                        is_whole_number_or_date(&info.field_type)
-                    }
-                });
+            let whole = segment.field_info(fid, self.sec).is_some_and(|info| {
+                if dates_only {
+                    matches!(info.field_type.as_str(), "date" | "date_nanos")
+                } else {
+                    is_whole_number_or_date(&info.field_type)
+                }
+            });
             let Some(plain) = reader.field_id_by_name(field, self.sec) else {
                 return Bounds::Unknown;
             };
@@ -145,7 +187,8 @@ impl IndexView<'_> {
             Bounds::Unknown => false,
             Bounds::Empty => true,
             Bounds::Span(lo, hi) => {
-                let (Some(lower), Some(upper)) = (whole_bound(&range.lower), whole_bound(&range.upper))
+                let (Some(lower), Some(upper)) =
+                    (whole_bound(&range.lower), whole_bound(&range.upper))
                 else {
                     return false;
                 };
@@ -211,13 +254,22 @@ fn after_cursor_excludes(view: &IndexView<'_>, input: &CanMatchInput<'_>) -> boo
     }
 }
 
-/// Skipped shard count of a search over `scope`.
-pub(crate) fn skipped_shards(
+/// Pre-filters `scope` to the indices that may match `input`, returning both the kept positions
+/// and the number of skipped shards. At least one index is always kept so the search produces a
+/// valid empty result when every index is disjoint.
+pub(crate) fn filter_scope(
     engine: &SingleNodeEngine,
     scope: &SearchScope,
     input: &CanMatchInput<'_>,
     sec: &SecurityContext,
-) -> u32 {
+) -> CanMatchPlan {
+    let all_kept = || CanMatchPlan {
+        kept: (0..scope.indices.len()).collect(),
+        skipped: 0,
+    };
+    if scope.indices.is_empty() {
+        return all_kept();
+    }
     let primary_field_sort = input.sort.first().is_some_and(|spec| {
         matches!(
             spec.field,
@@ -225,29 +277,46 @@ pub(crate) fn skipped_shards(
         )
     });
     let rewritable = can_rewrite_to_match_none(input);
-    if input.dfs || !(rewritable || primary_field_sort) || !scope.request_derived.is_empty() {
-        return 0;
+    if input.dfs
+        || input.has_suggest
+        || needs_all_shards(input.aggs)
+        || !(rewritable || primary_field_sort)
+        || !scope.request_derived.is_empty()
+        || query_has_nested(input.query)
+    {
+        return all_kept();
     }
-    let read_only = {
-        let state = engine.store.current_state();
-        scope.indices.iter().any(|name| {
-            state
-                .index_by_name(name)
-                .is_some_and(|meta| crate::indices_ops::check_write_allowed(meta).is_err())
-        })
-    };
-    let threshold = input.pre_filter_shard_size.unwrap_or(
-        if read_only || primary_field_sort {
+    let state = engine.store.current_state();
+    let read_only = scope.indices.iter().any(|name| {
+        state
+            .index_by_name(name)
+            .is_some_and(|meta| crate::indices_ops::check_write_allowed(meta).is_err())
+    });
+    let threshold = input
+        .pre_filter_shard_size
+        .unwrap_or(if read_only || primary_field_sort {
             1
         } else {
             DEFAULT_PRE_FILTER_SHARD_SIZE
-        },
-    );
+        });
     if threshold >= input.total_shards {
-        return 0;
+        return all_kept();
     }
-    let mut skipped = 0u32;
+    let mut kept = Vec::with_capacity(scope.indices.len());
+    let mut skipped_positions = Vec::new();
     for position in 0..scope.indices.len() {
+        let index_name = &scope.indices[position];
+        if has_dls_or_fls(sec, index_name) {
+            kept.push(position);
+            continue;
+        }
+        let has_nested = state
+            .index_by_name(index_name)
+            .is_some_and(|meta| mapping_has_nested(&meta.mapping.fields));
+        if has_nested {
+            kept.push(position);
+            continue;
+        }
         let range = scope.segment_range(position);
         let view = IndexView {
             segments: scope.snapshot.segments[range.clone()]
@@ -260,13 +329,28 @@ pub(crate) fn skipped_shards(
                 .collect(),
             sec,
         };
-        let cannot_match = (rewritable && view.disjoint(input.query))
-            || after_cursor_excludes(&view, input);
+        let cannot_match =
+            (rewritable && view.disjoint(input.query)) || after_cursor_excludes(&view, input);
         if cannot_match {
-            let one = scope.restrict(&[position]);
-            skipped = skipped.saturating_add(engine.shard_total_of(&one.resolved));
+            skipped_positions.push(position);
+        } else {
+            kept.push(position);
         }
     }
-    // One shard always runs to produce the empty result.
-    skipped.min(input.total_shards.saturating_sub(1))
+    // One shard/index always runs to produce the empty result.
+    if kept.is_empty()
+        && let Some(first) = skipped_positions.first().copied()
+    {
+        kept.push(first);
+        skipped_positions.remove(0);
+    }
+    let mut skipped = 0u32;
+    for position in skipped_positions {
+        let one = scope.restrict(&[position]);
+        skipped = skipped.saturating_add(engine.shard_total_of(&one.resolved));
+    }
+    CanMatchPlan {
+        kept,
+        skipped: skipped.min(input.total_shards.saturating_sub(1)),
+    }
 }
