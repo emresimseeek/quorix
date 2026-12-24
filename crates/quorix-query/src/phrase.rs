@@ -647,6 +647,32 @@ fn phrase_weight(boost: f32, sum_idf: f64) -> f32 {
     boost * (sum_idf as f32)
 }
 
+/// Per-term scorer for a single-position shingle slot (`MultiPhraseQuery` rewriting to a
+/// `BooleanQuery` of `SHOULD` `TermQuery`s), aligned 1:1 with `slot_metas[0]`.
+#[derive(Debug, Clone)]
+enum SingleSlotTerm {
+    Boolean,
+    Bm25(f64),
+    Model(PhraseModel),
+}
+
+impl SingleSlotTerm {
+    #[inline]
+    fn score(&self, boost: f32, freq: f64, norm_lut: &Bm25NormLut, norm_byte: u8) -> f32 {
+        match self {
+            Self::Boolean => {
+                if freq > 0.0 {
+                    boost
+                } else {
+                    0.0
+                }
+            }
+            Self::Bm25(idf) => score_phrase_bm25(*idf, boost, freq, norm_lut, norm_byte),
+            Self::Model(model) => model.score(boost, freq, norm_byte),
+        }
+    }
+}
+
 /// A `DFR`, `DFI`, `IB` or language model similarity scoring a phrase: the model score of every
 /// term of the phrase at the phrase frequency, summed, as Lucene's `MultiSimScorer` does.
 #[derive(Debug, Clone)]
@@ -869,9 +895,9 @@ pub(crate) struct ResolvedPhraseEntry<'a> {
     intersect_order: Vec<usize>,
     positions_view: Option<ScopedPositions<'a>>,
     sum_idf: f64,
-    /// Per-term IDFs when a single-position shingle query rewrites to a BooleanQuery of TermQueries
-    /// (Lucene `MultiPhraseQuery.rewrite` for `termArrays.length == 1`).
-    single_slot_term_idfs: Option<Vec<f64>>,
+    /// Per-term scorers aligned 1:1 with `slot_metas[0]` when a single-position shingle query
+    /// rewrites to a BooleanQuery of TermQueries (Lucene `MultiPhraseQuery.rewrite`).
+    single_slot_term_idfs: Option<Vec<SingleSlotTerm>>,
     norm_lut: Bm25NormLut,
     norms: Option<&'a [u8]>,
     /// Set when the field does not score with BM25.
@@ -1249,7 +1275,7 @@ fn prepare_phrase_state<'a>(
 
 type PhraseScoring<'a> = (
     f64,
-    Option<Vec<f64>>,
+    Option<Vec<SingleSlotTerm>>,
     Bm25NormLut,
     Option<&'a [u8]>,
     Option<Box<PhraseModel>>,
@@ -1270,7 +1296,7 @@ fn compute_phrase_scoring<'a>(
 ) -> PhraseScoring<'a> {
     let mut field_stats = ShardFieldStats::default();
     let mut total_idf = 0.0_f64;
-    let mut single_slot_term_idfs: Option<Vec<f64>> = None;
+    let mut single_slot_term_idfs: Option<Vec<SingleSlotTerm>> = None;
     // Document and total term frequency of every term, for the models that are not BM25.
     let mut term_counts: Vec<(u64, u64)> = Vec::new();
 
@@ -1345,14 +1371,40 @@ fn compute_phrase_scoring<'a>(
             //   whose rewrite is a BooleanQuery of SHOULD TermQueries summed individually.
             if slots.len() == 1 && !expand_last_prefix && term_dfs.len() > 1 {
                 if field.ends_with(quorix_index::FAST_PHRASE_SUFFIX) {
-                    let mut idfs = Vec::with_capacity(term_dfs.len());
-                    for df in term_dfs {
-                        let idf =
-                            f64::from(compute_idf(eff_doc_count, df.min(eff_doc_count)) as f32);
-                        idfs.push(idf);
-                        total_idf += idf;
+                    // Build per-term scorers from `slot_resolved[i]` so the slice stays aligned
+                    // 1:1 with `slot_metas[0]` even when earlier terms of the slot are missing in
+                    // this segment, while looking up shard-wide stats for each resolved term.
+                    let boost_factor = f64::from(field_stats.similarity.boost_factor());
+                    let sim_model = field_stats.similarity.model();
+                    let is_bool = field_stats.similarity.is_boolean();
+                    let mut scorers = Vec::with_capacity(slot_resolved[i].len());
+                    for (term_str, meta) in &slot_resolved[i] {
+                        let (df, ttf) = term_stat_cache
+                            .get(&(field.to_owned(), term_str.as_bytes().to_vec()))
+                            .filter(|(_, df)| *df > 0)
+                            .map_or((u64::from(meta.doc_freq), meta.total_term_freq), |(fs, df)| {
+                                (*df, fs.term_total_freq)
+                            });
+                        if is_bool {
+                            scorers.push(SingleSlotTerm::Boolean);
+                            total_idf += 1.0;
+                        } else if let Some(model) = sim_model {
+                            let pm = PhraseModel::new(model, &field_stats, &[(df, ttf)]);
+                            scorers.push(SingleSlotTerm::Model(pm));
+                            total_idf += f64::from(
+                                compute_idf(eff_doc_count, df.min(eff_doc_count)) as f32,
+                            );
+                        } else {
+                            let idf = f64::from(
+                                compute_idf(eff_doc_count, df.min(eff_doc_count)) as f32,
+                            ) * boost_factor;
+                            scorers.push(SingleSlotTerm::Bm25(idf));
+                            total_idf += f64::from(
+                                compute_idf(eff_doc_count, df.min(eff_doc_count)) as f32,
+                            );
+                        }
                     }
-                    single_slot_term_idfs = Some(idfs);
+                    single_slot_term_idfs = Some(scorers);
                 } else {
                     let blended_df = term_dfs.iter().copied().max().unwrap_or(0);
                     let sum_ttf: u64 = term_counts[counts_before..]
@@ -1379,9 +1431,14 @@ fn compute_phrase_scoring<'a>(
         .similarity
         .model()
         .map(|model| Box::new(PhraseModel::new(model, &field_stats, &term_counts)));
-    // A boolean similarity weighs a phrase with its boost alone; the legacy one scales the weight.
+    // A boolean similarity weighs a phrase with its boost alone (or per matching shingle term);
+    // the legacy one scales the weight. Single-slot shingle terms already have boost_factor applied.
     let total_idf = if field_stats.similarity.is_boolean() {
-        1.0
+        if let Some(ref terms) = single_slot_term_idfs {
+            terms.len().max(1) as f64
+        } else {
+            1.0
+        }
     } else {
         total_idf * f64::from(field_stats.similarity.boost_factor())
     };
@@ -1964,13 +2021,15 @@ fn eval_phrase_window_core<'a>(
         *out_mask = candidates;
         if needs_score {
             let norms = state.norms;
-            if let Some(ref term_idfs) = state.single_slot_term_idfs {
+            if let Some(ref term_scorers) = state.single_slot_term_idfs {
                 // MultiPhraseQuery with a single position rewrites to a BooleanQuery of SHOULD
-                // TermQueries: sum each shingle's BM25 score in f64 and narrow once.
+                // TermQueries: sum each shingle's score in f64 and narrow once.
                 let mut acc = [0.0_f64; crate::batch::MICRO_BATCH_DOCS];
                 let slot_metas = &state.slot_metas[0];
                 let slot_dense = &state.slot_dense[0];
-                for (meta_idx, (meta, &idf)) in slot_metas.iter().zip(term_idfs.iter()).enumerate()
+                debug_assert_eq!(slot_metas.len(), term_scorers.len());
+                for (meta_idx, (meta, scorer)) in
+                    slot_metas.iter().zip(term_scorers.iter()).enumerate()
                 {
                     if let Some(dense) = slot_dense[meta_idx] {
                         if dense.has_tf_stream() {
@@ -1989,8 +2048,7 @@ fn eval_phrase_window_core<'a>(
                                     let norm_byte = norms
                                         .and_then(|n| n.get(doc_id as usize).copied())
                                         .unwrap_or(OMITTED_NORM_BYTE);
-                                    acc[rel as usize] += f64::from(score_phrase_bm25(
-                                        idf,
+                                    acc[rel as usize] += f64::from(scorer.score(
                                         boost,
                                         f64::from(d_tfs[rel as usize]),
                                         &state.norm_lut,
@@ -2008,8 +2066,7 @@ fn eval_phrase_window_core<'a>(
                                     let norm_byte = norms
                                         .and_then(|n| n.get(doc_id as usize).copied())
                                         .unwrap_or(OMITTED_NORM_BYTE);
-                                    acc[rel as usize] += f64::from(score_phrase_bm25(
-                                        idf,
+                                    acc[rel as usize] += f64::from(scorer.score(
                                         boost,
                                         1.0,
                                         &state.norm_lut,
@@ -2033,8 +2090,7 @@ fn eval_phrase_window_core<'a>(
                                     let norm_byte = norms
                                         .and_then(|n| n.get(d as usize).copied())
                                         .unwrap_or(OMITTED_NORM_BYTE);
-                                    acc[rel] += f64::from(score_phrase_bm25(
-                                        idf,
+                                    acc[rel] += f64::from(scorer.score(
                                         boost,
                                         f64::from(tf),
                                         &state.norm_lut,
@@ -3274,5 +3330,184 @@ mod tests {
         // A repeated term at slots 0 and 2 with one occurrence cannot form the phrase.
         let repeated = [vec![3_u32], vec![4], vec![3]];
         assert_eq!(exact_phrase_freq(&offsets, &repeated), 0.0);
+    }
+
+    fn test_term_meta(doc_freq: u32, total_term_freq: u64) -> TermMeta {
+        TermMeta {
+            doc_freq,
+            total_term_freq,
+            postings_offset: 0,
+            skip_offset: 0,
+            postings_len: 0,
+            block_count: 1,
+            container_mode: 0,
+            flags: 0,
+            pos_offset: 0,
+            pos_len: 0,
+            start_offsets_offset: 0,
+            start_offsets_len: 0,
+            len_offsets_offset: 0,
+            len_offsets_len: 0,
+        }
+    }
+
+    #[test]
+    fn single_slot_shingle_aligns_idfs_when_first_term_missing_in_segment() {
+        let seg = build_dense_phrase_segment(4, false);
+        let field = "body._index_phrase";
+        let fid = FieldId::new(0);
+        let sec = SecurityContext::unrestricted();
+        let meta_b = test_term_meta(5, 5);
+        let meta_a = test_term_meta(1, 1);
+        let slots = vec![PhraseSlot {
+            terms: vec!["a_shingle".to_owned(), "b_shingle".to_owned()],
+            rel_pos: 0,
+        }];
+        let mut cache = HashMap::new();
+        let fs = ShardFieldStats::new(100, 500);
+        cache.insert((field.to_owned(), b"a_shingle".to_vec()), (fs, 1));
+        cache.insert((field.to_owned(), b"b_shingle".to_vec()), (fs, 40));
+
+        // Segment 1 has only `b_shingle` (first shingle `a_shingle` is absent).
+        let (_, split_scorers, lut, _, _) = compute_phrase_scoring(
+            field,
+            &slots,
+            &[vec![("b_shingle".to_owned(), meta_b)]],
+            false,
+            0,
+            &seg,
+            fid,
+            &sec,
+            &cache,
+            Bm25Params::default(),
+        );
+        // Merged segment has both `a_shingle` and `b_shingle`.
+        let (_, merged_scorers, _, _, _) = compute_phrase_scoring(
+            field,
+            &slots,
+            &[vec![
+                ("a_shingle".to_owned(), meta_a),
+                ("b_shingle".to_owned(), meta_b),
+            ]],
+            false,
+            0,
+            &seg,
+            fid,
+            &sec,
+            &cache,
+            Bm25Params::default(),
+        );
+        let split = split_scorers.expect("split scorers");
+        let merged = merged_scorers.expect("merged scorers");
+        assert_eq!(split.len(), 1);
+        assert_eq!(merged.len(), 2);
+        // `b_shingle` must get its own df=40 IDF, matching index 1 of the merged segment.
+        assert_eq!(
+            split[0].score(1.5, 2.0, &lut, OMITTED_NORM_BYTE),
+            merged[1].score(1.5, 2.0, &lut, OMITTED_NORM_BYTE),
+        );
+        assert_ne!(
+            split[0].score(1.5, 2.0, &lut, OMITTED_NORM_BYTE),
+            merged[0].score(1.5, 2.0, &lut, OMITTED_NORM_BYTE),
+        );
+    }
+
+    #[test]
+    fn single_slot_shingle_respects_boolean_legacy_and_model_similarities() {
+        let seg = build_dense_phrase_segment(4, false);
+        let field = "body._index_phrase";
+        let fid = FieldId::new(0);
+        let sec = SecurityContext::unrestricted();
+        let meta = test_term_meta(10, 20);
+        let slots = vec![PhraseSlot {
+            terms: vec!["s1".to_owned(), "s2".to_owned()],
+            rel_pos: 0,
+        }];
+        let resolved = vec![vec![("s1".to_owned(), meta), ("s2".to_owned(), meta)]];
+
+        let make_cache = |sim_str: &str| {
+            let mut fs = ShardFieldStats::new(100, 1_000);
+            fs.similarity = crate::bm25::FieldSimilarity::from_segment_string(sim_str);
+            fs.term_total_freq = 20;
+            let mut cache = HashMap::new();
+            cache.insert((field.to_owned(), b"s1".to_vec()), (fs, 10));
+            cache.insert((field.to_owned(), b"s2".to_vec()), (fs, 10));
+            (fs, cache)
+        };
+
+        // Boolean similarity scores each matching shingle with `boost`.
+        let (_, bool_cache) = make_cache("boolean");
+        let (bool_total, bool_scorers, bool_lut, _, _) = compute_phrase_scoring(
+            field,
+            &slots,
+            &resolved,
+            false,
+            0,
+            &seg,
+            fid,
+            &sec,
+            &bool_cache,
+            Bm25Params::default(),
+        );
+        let bool_scorers = bool_scorers.expect("bool scorers");
+        assert_eq!(bool_total, 2.0);
+        assert_eq!(bool_scorers[0].score(2.5, 1.0, &bool_lut, 10), 2.5);
+        assert_eq!(bool_scorers[0].score(2.5, 5.0, &bool_lut, 200), 2.5);
+
+        // LegacyBM25 scales BM25 score by `1 + k1`.
+        let (_, bm25_cache) = make_cache("BM25:k1=1.2,b=0.75");
+        let (_, legacy_cache) = make_cache("LegacyBM25:k1=1.2,b=0.75");
+        let (_, bm25_scorers, bm25_lut, _, _) = compute_phrase_scoring(
+            field,
+            &slots,
+            &resolved,
+            false,
+            0,
+            &seg,
+            fid,
+            &sec,
+            &bm25_cache,
+            Bm25Params::default(),
+        );
+        let (_, legacy_scorers, legacy_lut, _, _) = compute_phrase_scoring(
+            field,
+            &slots,
+            &resolved,
+            false,
+            0,
+            &seg,
+            fid,
+            &sec,
+            &legacy_cache,
+            Bm25Params::default(),
+        );
+        let s_bm25 = bm25_scorers.expect("bm25")[0].score(1.0, 2.0, &bm25_lut, 20);
+        let s_legacy = legacy_scorers.expect("legacy")[0].score(1.0, 2.0, &legacy_lut, 20);
+        assert!(
+            (s_legacy - s_bm25 * 2.2).abs() < 1e-5,
+            "legacy={s_legacy} vs bm25*2.2={}",
+            s_bm25 * 2.2
+        );
+
+        // Non-BM25 model similarity (LM Jelinek-Mercer) uses `PhraseModel`.
+        let (lm_fs, lm_cache) = make_cache("LMJM:l=0.3");
+        let (_, lm_scorers, lm_lut, _, _) = compute_phrase_scoring(
+            field,
+            &slots,
+            &resolved,
+            false,
+            0,
+            &seg,
+            fid,
+            &sec,
+            &lm_cache,
+            Bm25Params::default(),
+        );
+        let expected_pm =
+            PhraseModel::new(lm_fs.similarity.model().expect("model"), &lm_fs, &[(10, 20)]);
+        assert_eq!(
+            lm_scorers.expect("lm")[0].score(1.5, 2.0, &lm_lut, 20),
+            expected_pm.score(1.5, 2.0, 20),
+        );
     }
 }
