@@ -1,8 +1,10 @@
 //! Splitting a bulk request by the node of each action and merging the answers in order.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 
-use super::json_scan::scan_strings;
+use super::json_scan::{replace_strings, scan_strings};
+use super::repeat::update_repeats;
 
 /// One action of a bulk body with its source line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,6 +15,92 @@ pub struct Action {
     pub op: &'static str,
     /// Target index from the action line or the path.
     pub index: Option<String>,
+    /// Bytes of the action line, line break included.
+    pub line: Range<usize>,
+    /// What the action line says of the document id.
+    pub id: ActionId,
+    /// `true` when running the action twice does the same as running it once.
+    pub repeats: bool,
+}
+
+/// What an action line says of the document id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionId {
+    /// It names one.
+    Given,
+    /// It names none, and nothing speaks against choosing one here.
+    Free,
+    /// The primary has to decide.
+    Primary,
+}
+
+fn action_id(line: &str) -> ActionId {
+    if line.contains("\\u") {
+        return ActionId::Primary;
+    }
+    if let Some((_, rest)) = line.split_once("\"_id\"") {
+        let value = rest.trim_start().strip_prefix(':').map(str::trim_start);
+        return match value {
+            Some(value) if !value.starts_with("null") => ActionId::Given,
+            _ => ActionId::Primary,
+        };
+    }
+    let conditions = [
+        "\"version\"",
+        "\"version_type\"",
+        "\"if_seq_no\"",
+        "\"if_primary_term\"",
+        "\"pipeline\"",
+    ];
+    if conditions.iter().any(|key| line.contains(key)) {
+        ActionId::Primary
+    } else {
+        ActionId::Free
+    }
+}
+
+/// The action line with `"key":"value"` as the first member of its object.
+fn with_member(line: &str, key: &str, value: &str) -> Option<String> {
+    let colon = line.find(':')?;
+    let open = colon + 1 + line.get(colon + 1..)?.find(|c: char| !c.is_whitespace())?;
+    let rest = line.get(open..)?.strip_prefix('{')?;
+    let comma = if rest.trim_start().starts_with('}') {
+        ""
+    } else {
+        ","
+    };
+    Some(format!(
+        "{}{{\"{key}\":{}{comma}{rest}",
+        line.get(..open)?,
+        json_string(value)
+    ))
+}
+
+/// The action line for the document `id`.
+#[must_use]
+pub fn line_with_id(line: &str, id: &str) -> Option<String> {
+    with_member(line, "_id", id)
+}
+
+/// The action line of a `create` as an `index`, which may meet the document. `index` replaces
+/// the name of the target.
+#[must_use]
+pub fn line_as_index(line: &str, index: Option<&str>) -> Option<String> {
+    let mut named = false;
+    let renamed = replace_strings(line, |found| match (found.path.as_slice(), index) {
+        ([_, "_index"], Some(index)) => {
+            named = true;
+            Some(index.to_owned())
+        }
+        ([_, "op_type"], _) => Some("index".to_owned()),
+        _ => None,
+    });
+    let line = renamed.as_deref().unwrap_or(line);
+    let line = match index {
+        Some(index) if !named => with_member(line, "_index", index)?,
+        _ => line.to_owned(),
+    };
+    Some(line.replacen("\"create\"", "\"index\"", 1))
 }
 
 const OPS: [&str; 4] = ["index", "create", "update", "delete"];
@@ -48,12 +136,18 @@ pub fn parse_actions(body: &str, path_index: Option<&str>) -> Option<Vec<Action>
                 index = Some(found.value.to_owned());
             }
         });
+        let line_end = pos;
+        let mut repeats = true;
         if op != "delete" {
             // The source line; a missing one is a malformed body.
             let source = lines.next()?;
             pos += source.len();
+            repeats = op != "update" || update_repeats(source.as_bytes());
         }
         actions.push(Action {
+            line: start..line_end,
+            id: action_id(line),
+            repeats,
             range: start..pos,
             op,
             index: index.or_else(|| path_index.map(str::to_owned)),
@@ -63,11 +157,27 @@ pub fn parse_actions(body: &str, path_index: Option<&str>) -> Option<Vec<Action>
 }
 
 /// Body made of the actions at `positions`, in that order. Every action ends with a line break.
+/// `lines` holds, by position, the action lines that differ from those of `body`.
 #[must_use]
-pub fn assemble(body: &str, actions: &[Action], positions: &[usize]) -> String {
+pub fn assemble(
+    body: &str,
+    actions: &[Action],
+    positions: impl IntoIterator<Item = usize>,
+    lines: &BTreeMap<usize, String>,
+) -> String {
     let mut out = String::new();
-    for &p in positions {
-        if let Some(text) = actions.get(p).and_then(|a| body.get(a.range.clone())) {
+    for p in positions {
+        let Some(action) = actions.get(p) else {
+            continue;
+        };
+        let start = match lines.get(&p) {
+            Some(line) => {
+                out.push_str(line);
+                action.line.end
+            }
+            None => action.range.start,
+        };
+        if let Some(text) = body.get(start..action.range.end) {
             out.push_str(text);
             if !text.ends_with('\n') {
                 out.push('\n');
@@ -199,6 +309,12 @@ pub fn merge(took: u64, items: &[String]) -> String {
 }
 
 fn item_failed(item: &str) -> bool {
+    item_status(item).is_some_and(|status| status >= 300)
+}
+
+/// Status of one item of a bulk answer.
+#[must_use]
+pub fn item_status(item: &str) -> Option<u16> {
     // The status of an item is the number after its own `"status":`.
     item.find("\"status\"")
         .and_then(|at| item.get(at + 8..))
@@ -210,7 +326,6 @@ fn item_failed(item: &str) -> bool {
                 .collect::<String>()
         })
         .and_then(|digits| digits.parse::<u16>().ok())
-        .is_some_and(|status| status >= 300)
 }
 
 #[cfg(test)]
@@ -228,9 +343,45 @@ mod tests {
         assert_eq!(actions[1].index.as_deref(), Some("b"));
         assert_eq!(actions[2].index.as_deref(), Some("path"));
         assert_eq!(
-            assemble(BODY, &actions, &[0, 2]),
+            assemble(BODY, &actions, [0, 2], &BTreeMap::new()),
             "{\"index\":{\"_index\":\"a\",\"_id\":\"1\"}}\n{\"x\":1}\n{\"create\":{\"_id\":\"3\"}}\n{\"y\":2}\n"
         );
+    }
+
+    #[test]
+    fn an_action_without_an_id_gets_one_in_its_line() {
+        let body = "{\"index\":{}}\n{\"x\":1}\n{ \"create\" : { \"_index\":\"s\",\"routing\":\"r\"}}\n{}\n";
+        let actions = parse_actions(body, Some("a")).expect("parsed");
+        let mut lines = BTreeMap::new();
+        for (p, action) in actions.iter().enumerate() {
+            assert_eq!(action.id, ActionId::Free);
+            let line = line_with_id(&body[action.line.clone()], &format!("id{p}"));
+            lines.insert(p, line.expect("line"));
+        }
+        assert_eq!(
+            assemble(body, &actions, [0, 1], &lines),
+            "{\"index\":{\"_id\":\"id0\"}}\n{\"x\":1}\n{ \"create\" : {\"_id\":\"id1\", \"_index\":\"s\",\"routing\":\"r\"}}\n{}\n"
+        );
+        assert_eq!(
+            line_as_index(&lines[&1], Some(".ds-s-1")).as_deref(),
+            Some("{ \"index\" : {\"_id\":\"id1\", \"_index\":\".ds-s-1\",\"routing\":\"r\"}}\n")
+        );
+        assert_eq!(
+            line_as_index("{\"create\":{\"_id\":\"1\"}}\n", Some("i")).as_deref(),
+            Some("{\"index\":{\"_index\":\"i\",\"_id\":\"1\"}}\n")
+        );
+    }
+
+    #[test]
+    fn an_action_knows_whether_it_may_run_twice() {
+        let id_of = |line: &str| action_id(line);
+        assert_eq!(id_of("{\"index\":{\"_id\":7}}"), ActionId::Given);
+        assert_eq!(id_of("{\"index\":{\"_id\":null}}"), ActionId::Primary);
+        assert_eq!(id_of("{\"index\":{\"pipeline\":\"p\"}}"), ActionId::Primary);
+        let body = "{\"update\":{\"_id\":\"1\"}}\n{\"script\":\"ctx._source.n++\"}\n{\"update\":{\"_id\":\"1\"}}\n{\"doc\":{}}\n";
+        let actions = parse_actions(body, Some("a")).expect("parsed");
+        assert!(!actions[0].repeats);
+        assert!(actions[1].repeats);
     }
 
     #[test]

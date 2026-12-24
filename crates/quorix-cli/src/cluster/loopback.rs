@@ -128,9 +128,9 @@ impl LocalHttp {
             .await
             .map_err(|err| io_err("read", err))?;
         if raw.len() > MAX_HTTP_ANSWER {
-            return Err(RunError::Failed(QuorixError::Internal {
+            // Not a server error: the request would end the same way when it is repeated.
+            return Err(RunError::Failed(QuorixError::IllegalArgument {
                 reason: format!("the answer is larger than {MAX_HTTP_ANSWER} bytes"),
-                caused_by: None,
             }));
         }
         Ok(parse_response(&raw)?)
