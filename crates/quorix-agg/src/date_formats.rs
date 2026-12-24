@@ -73,20 +73,24 @@ fn collect_value_formats(tree: &AggTree, out: &mut Vec<(String, String)>) {
                 }
             }
             AggKind::Metric(metric) => {
-                let field_spec = match metric {
+                let (field, format) = match metric {
                     MetricAggSpec::Avg(s)
                     | MetricAggSpec::Sum(s)
                     | MetricAggSpec::Min(s)
                     | MetricAggSpec::Max(s)
                     | MetricAggSpec::ValueCount(s)
-                    | MetricAggSpec::Stats(s) => Some(s),
-                    MetricAggSpec::ExtendedStats(s) => Some(&s.field_spec),
-                    _ => None,
+                    | MetricAggSpec::Stats(s) => (&s.field, s.format.clone()),
+                    MetricAggSpec::ExtendedStats(s) => {
+                        (&s.field_spec.field, s.field_spec.format.clone())
+                    }
+                    MetricAggSpec::MedianAbsoluteDeviation(s) => (&s.field, s.format.clone()),
+                    MetricAggSpec::Cardinality(s) => (&s.field, own),
+                    MetricAggSpec::Percentiles(s) => (&s.field, own),
+                    MetricAggSpec::PercentileRanks(s) => (&s.field, own),
+                    _ => (&String::new(), None),
                 };
-                if let Some(s) = field_spec
-                    && let Some(format) = &s.format
-                {
-                    out.push((s.field.clone(), format.clone()));
+                if let Some(format) = format {
+                    out.push((field.clone(), format));
                 }
             }
             _ => {}
@@ -150,5 +154,12 @@ mod tests {
             super::value_formats(&tree),
             vec![("d".to_owned(), "yyyy".to_owned())]
         );
+        for kind in ["cardinality", "percentiles", "median_absolute_deviation"] {
+            let tree = parse_aggs(&format!(
+                r#"{{"a":{{"{kind}":{{"field":"d","format":"yyyy"}}}}}}"#
+            ))
+            .expect("the request reads");
+            assert_eq!(super::value_formats(&tree).len(), 1, "{kind}");
+        }
     }
 }

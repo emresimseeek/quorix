@@ -38,6 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `scripted_metric` did not resolve stored scripts, and a parameter named both by the aggregation and by one of its scripts is
   now an error.
 - `top_hits` below a `nested` aggregation ignored `fields`, `docvalue_fields` and `script_fields`.
+- `cardinality`, `percentiles`, `percentile_ranks` and `median_absolute_deviation` on a date field refuse a `format` that is no date format, such as `#.00`, like the other statistics.
 
 ## [1.0.0] - 2026-12-23
 

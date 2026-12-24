@@ -277,3 +277,25 @@ async fn top_hits_below_nested_shows_the_fields_of_the_nested_documents() {
     assert_eq!(hits[1]["fields"]["c.who"], json!(["a"]), "{hits}");
     n.shutdown().await;
 }
+
+#[tokio::test]
+async fn date_statistics_refuse_a_number_format() {
+    let n = node().await;
+    index(
+        &n,
+        json!({"d": {"type": "date"}}),
+        &[&[("1", json!({"d": "2024-01-01"}))]],
+    )
+    .await;
+    for kind in ["stats", "cardinality", "percentiles"] {
+        let mut stat = serde_json::Map::new();
+        stat.insert(kind.to_owned(), json!({"field": "d", "format": "#.00"}));
+        let body = json!({"size": 0, "aggs": {"s": stat}}).to_string();
+        let out = n.send("POST", "/idx/_search", &body).await.json();
+        assert!(
+            out.to_string().contains("reserved character"),
+            "{kind}: {out}"
+        );
+    }
+    n.shutdown().await;
+}
