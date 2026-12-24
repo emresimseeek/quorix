@@ -65,8 +65,11 @@ impl BkdKeyKind {
 }
 
 /// Supported multi-dimensional (`2D`/`4D`) and 16-byte (`ip`) BKD key encodings stored in
-/// [`crate::bkd::BkdFieldDirEntry::key_kind`] (`4..=8`).
+/// [`crate::bkd::BkdFieldDirEntry::key_kind`] (`4..=10`).
 ///
+/// Maximum encoded key width in bytes for multi-dimensional BKD fields (7D x 4B Lucene triangle).
+pub const BKD_KEY_BYTES_ND_MAX: usize = 28;
+
 /// Kept separate from [`BkdKeyKind`] to preserve 100% source compatibility with 1D exhaustive
 /// matches in downstream crates.
 #[repr(u8)]
@@ -78,14 +81,18 @@ pub enum BkdNdKeyKind {
     GeoPoint = 5,
     /// 2D Cartesian `xy_point` `(x_u32, y_u32)` (`2D x 4B = 8B`).
     XyPoint = 6,
-    /// 4D tessellated geographic shape bounding box `(min_lat, min_lon, max_lat, max_lon)` (`4D x 4B = 16B`).
+    /// 4D geographic shape whole-geometry bounding box (legacy 1.0.0 format) (`4D x 4B = 16B`).
     GeoShape = 7,
-    /// 4D tessellated Cartesian shape bounding box `(min_x, min_y, max_x, max_y)` (`4D x 4B = 16B`).
+    /// 4D Cartesian shape whole-geometry bounding box (legacy 1.0.0 format) (`4D x 4B = 16B`).
     XyShape = 8,
+    /// 4D tessellated geographic shape triangle bounding box (`4D x 4B = 16B`).
+    GeoShapeTri = 9,
+    /// 4D tessellated Cartesian shape triangle bounding box (`4D x 4B = 16B`).
+    XyShapeTri = 10,
 }
 
 impl BkdNdKeyKind {
-    /// Returns the wire discriminant byte (`4..=8`).
+    /// Returns the wire discriminant byte (`4..=10`).
     #[must_use]
     #[inline]
     pub const fn as_u8(self) -> u8 {
@@ -100,6 +107,8 @@ impl BkdNdKeyKind {
             6 => Ok(Self::XyPoint),
             7 => Ok(Self::GeoShape),
             8 => Ok(Self::XyShape),
+            9 => Ok(Self::GeoShapeTri),
+            10 => Ok(Self::XyShapeTri),
             _ => Err(BkdError::UnsupportedKeyKind { raw }),
         }
     }
@@ -112,6 +121,7 @@ impl BkdNdKeyKind {
             Self::Ip => (1, 16),
             Self::GeoPoint | Self::XyPoint => (2, 4),
             Self::GeoShape | Self::XyShape => (4, 4),
+            Self::GeoShapeTri | Self::XyShapeTri => (7, 4),
         }
     }
 
@@ -133,6 +143,8 @@ impl BkdNdKeyKind {
             Self::XyPoint => "xy_point",
             Self::GeoShape => "geo_shape",
             Self::XyShape => "xy_shape",
+            Self::GeoShapeTri => "geo_shape_tri",
+            Self::XyShapeTri => "xy_shape_tri",
         }
     }
 }
@@ -656,7 +668,7 @@ mod tests {
             BkdKeyKind::try_from_u8(4),
             Err(BkdError::UnsupportedKeyKind { raw: 4 })
         );
-        for raw in 4..=8_u8 {
+        for raw in 4..=10_u8 {
             let kind = BkdNdKeyKind::try_from_u8(raw).expect("valid ND kind");
             assert_eq!(kind.as_u8(), raw);
             assert_eq!(BkdNdKeyKind::try_from(raw), Ok(kind));
@@ -665,8 +677,8 @@ mod tests {
             assert!(kind.supports_dimensions(d, b));
         }
         assert_eq!(
-            BkdNdKeyKind::try_from_u8(9),
-            Err(BkdError::UnsupportedKeyKind { raw: 9 })
+            BkdNdKeyKind::try_from_u8(11),
+            Err(BkdError::UnsupportedKeyKind { raw: 11 })
         );
     }
 }

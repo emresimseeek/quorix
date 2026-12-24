@@ -2496,7 +2496,11 @@ fn sync_doc_values_from_mapping(shard: &IndexShard, mapping: &IndexMapping) {
                 // Shapes keep an internal column that feeds the shape index.
                 pool.set_field_doc_values(
                     field_id,
-                    field.doc_values || field.field_type == FieldType::GeoShape,
+                    field.doc_values
+                        || matches!(
+                            field.field_type,
+                            FieldType::GeoShape | FieldType::XyShape | FieldType::XyPoint
+                        ),
                 );
                 pool.set_field_text_options(field_id, &quorix_index::text_field_options(field));
             }
@@ -4273,7 +4277,10 @@ impl SingleNodeEngine {
             collect("", &metadata.mapping.fields, &mut all_fields);
             for (path, field) in all_fields {
                 if !field.doc_values
-                    && field.field_type != FieldType::GeoShape
+                    && !matches!(
+                        field.field_type,
+                        FieldType::GeoShape | FieldType::XyShape | FieldType::XyPoint
+                    )
                     && let Some(field_id) = registry.get(&path)
                 {
                     pool_inner.set_field_doc_values(field_id, false);
@@ -13663,6 +13670,14 @@ fn check_geo_field(
         if ignore_unmapped {
             return Ok(Query::MatchNone(quorix_query::MatchNoneQuery));
         }
+        if field == "_id" && matches!(query_name, "geo_shape" | "xy_shape") {
+            return Err(QuorixError::QueryShard {
+                reason: format!(
+                    "Field [_id] is of unsupported type [_id] for [{query_name}] query"
+                ),
+                cause: None,
+            });
+        }
         let reason = match query_name {
             "geo_polygon" => format!("failed to find geo_point field [{field}]"),
             "geo_shape" | "xy_shape" => format!("failed to find type for field [{field}]"),
@@ -13979,6 +13994,18 @@ fn check_aggs_against_mapping(
                     ),
                 });
             }
+        }
+        if let AggKind::Metric(MetricAggSpec::GeoCentroid(gc)) = &spec.kind
+            && let Some(meta) = lookup_mapping_field(mapping, &gc.field)
+            && !matches!(meta.field_type, FieldType::GeoPoint)
+        {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "Field [{}] of type [{}] is not supported for aggregation [geo_centroid]",
+                    gc.field,
+                    meta.field_type.as_str()
+                ),
+            });
         }
         if let AggKind::Missing(missing) = &spec.kind
             // A `missing` value or script would give the field values.

@@ -628,6 +628,14 @@ fn add_doc_values_section(
                 }
             }
             DocValuesColumn::Keyword(kw) => {
+                if matches!(
+                    field_types.get(field.name()),
+                    Some(FieldType::GeoShape | FieldType::XyShape)
+                ) {
+                    // Shape triangles live directly in the 7D BKD section; skip writing internal
+                    // payloads into doc values so doc_values: false wastes no space.
+                    continue;
+                }
                 if field_types.get(field.name()) == Some(&FieldType::GeoPoint) {
                     let mut rows: Vec<Vec<u64>> = vec![Vec::new(); doc_count as usize];
                     for (idx, doc_id) in kw.doc_ids.iter().enumerate() {
@@ -718,22 +726,66 @@ fn add_bkd_section(
                         any = true;
                     }
                 }
-                Some(FieldType::GeoShape) => {
-                    let mut builder =
-                        BkdNdFieldBuilder::new(field.field_id(), BkdNdKeyKind::GeoShape)
-                            .map_err(internal)?;
+                Some(kind @ (FieldType::GeoShape | FieldType::XyShape)) => {
+                    let cartesian = *kind == FieldType::XyShape;
+                    let mut builder = BkdNdFieldBuilder::new(
+                        field.field_id(),
+                        if cartesian {
+                            BkdNdKeyKind::XyShapeTri
+                        } else {
+                            BkdNdKeyKind::GeoShapeTri
+                        },
+                    )
+                    .map_err(internal)?;
+                    let coder = if cartesian {
+                        quorix_index::lucene_shape::Coder::XY
+                    } else {
+                        quorix_index::lucene_shape::Coder::GEO
+                    };
                     let mut count = 0usize;
                     for (idx, &doc_id) in kw.doc_ids.iter().enumerate() {
                         let Some(raw) = kw.value_at(idx) else {
                             continue;
                         };
-                        let parsed = if raw.trim_start().starts_with('{') {
-                            quorix_index::parse_geojson(raw)
-                        } else {
-                            quorix_index::parse_wkt(raw)
+                        if let Some(tris) = quorix_index::lucene_shape::decode_tris_payload(raw) {
+                            for tri_bytes in tris {
+                                builder
+                                    .add_raw_key_28(doc_id, tri_bytes)
+                                    .map_err(internal)?;
+                                count += 1;
+                            }
+                            continue;
+                        }
+                        let Some(parts) =
+                            quorix_index::lucene_shape::parts_of_stored(raw, cartesian)
+                        else {
+                            continue;
                         };
-                        if let Ok(geometry) = parsed
-                            && builder.add_geo_shape(doc_id, &geometry).is_ok()
+                        let Ok(tris) = quorix_index::lucene_shape::triangles_of(&parts, coder)
+                        else {
+                            continue;
+                        };
+                        for tri in tris {
+                            let key = quorix_index::lucene_shape::encode_triangle(&tri);
+                            builder.add_raw_key_28(doc_id, key).map_err(internal)?;
+                            count += 1;
+                        }
+                    }
+                    if count > 0 {
+                        bkd.add_nd_field_builder(builder).map_err(internal)?;
+                        any = true;
+                    }
+                }
+                Some(FieldType::XyPoint) => {
+                    let mut builder =
+                        BkdNdFieldBuilder::new(field.field_id(), BkdNdKeyKind::XyPoint)
+                            .map_err(internal)?;
+                    let mut count = 0usize;
+                    for (idx, &doc_id) in kw.doc_ids.iter().enumerate() {
+                        if let Some(raw) = kw.value_at(idx)
+                            && let Some((x, y)) = raw.split_once(',')
+                            && let (Ok(x), Ok(y)) = (x.parse::<f32>(), y.parse::<f32>())
+                            && builder.add_xy_point(doc_id, x, y).map_err(internal)?
                         {
                             count += 1;
                         }

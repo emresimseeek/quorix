@@ -19,7 +19,7 @@ use crate::bkd::geo::{
 };
 use crate::bkd::geometry::{Geometry, encode_geometry_4d};
 use crate::bkd::ip::{IpRange, encode_ip_key};
-use crate::bkd::keys::{BKD_KEY_BYTES_1D, BKD_KEY_BYTES_16, BkdNdKeyKind};
+use crate::bkd::keys::{BKD_KEY_BYTES_1D, BKD_KEY_BYTES_16, BKD_KEY_BYTES_ND_MAX, BkdNdKeyKind};
 use crate::bkd::reader::BkdQueryStats;
 use crate::bkd::writer::split_leaf_counts;
 use crate::postings::{
@@ -40,10 +40,10 @@ pub enum PointRelation {
     CellOutsideQuery,
 }
 
-/// Fixed-capacity point key (up to 16 bytes) used internally by the multi-dim BKD builder.
+/// Fixed-capacity point key (up to 28 bytes) used internally by the multi-dim BKD builder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct NdPoint {
-    key: [u8; BKD_KEY_BYTES_16],
+    key: [u8; BKD_KEY_BYTES_ND_MAX],
     doc_id: u32,
 }
 
@@ -192,7 +192,7 @@ impl BkdNdFieldBuilder {
         self.push_key_8(doc_id, key)
     }
 
-    /// Adds a raw 16-byte key (for 1D `ip` or 4D `geo_shape` / `xy_shape`).
+    /// Adds a raw 16-byte key (for 1D `ip` or legacy 4D `geo_shape` / `xy_shape`).
     pub fn add_raw_key_16(
         &mut self,
         doc_id: u32,
@@ -207,6 +207,26 @@ impl BkdNdFieldBuilder {
             });
         }
         self.push_key_16(doc_id, key)
+    }
+
+    /// Adds a raw 28-byte key (for 7D `geo_shape_tri` / `xy_shape_tri`).
+    pub fn add_raw_key_28(
+        &mut self,
+        doc_id: u32,
+        key: [u8; BKD_KEY_BYTES_ND_MAX],
+    ) -> Result<(), BkdError> {
+        if self.key_bytes != BKD_KEY_BYTES_ND_MAX {
+            return Err(BkdError::InvalidConfig {
+                reason: format!(
+                    "field {} expects {}-byte keys, got {BKD_KEY_BYTES_ND_MAX}",
+                    self.field_id, self.key_bytes
+                ),
+            });
+        }
+        validate_doc_id(doc_id)?;
+        self.record_doc_id(doc_id);
+        self.points.push(NdPoint { key, doc_id });
+        Ok(())
     }
 
     #[inline]
@@ -224,7 +244,7 @@ impl BkdNdFieldBuilder {
     #[inline]
     fn push_key_8(&mut self, doc_id: u32, key8: [u8; BKD_KEY_BYTES_1D]) -> Result<(), BkdError> {
         validate_doc_id(doc_id)?;
-        let mut key = [0u8; BKD_KEY_BYTES_16];
+        let mut key = [0u8; BKD_KEY_BYTES_ND_MAX];
         key[..BKD_KEY_BYTES_1D].copy_from_slice(&key8);
         self.record_doc_id(doc_id);
         self.points.push(NdPoint { key, doc_id });
@@ -232,8 +252,10 @@ impl BkdNdFieldBuilder {
     }
 
     #[inline]
-    fn push_key_16(&mut self, doc_id: u32, key: [u8; BKD_KEY_BYTES_16]) -> Result<(), BkdError> {
+    fn push_key_16(&mut self, doc_id: u32, key16: [u8; BKD_KEY_BYTES_16]) -> Result<(), BkdError> {
         validate_doc_id(doc_id)?;
+        let mut key = [0u8; BKD_KEY_BYTES_ND_MAX];
+        key[..BKD_KEY_BYTES_16].copy_from_slice(&key16);
         self.record_doc_id(doc_id);
         self.points.push(NdPoint { key, doc_id });
         Ok(())
@@ -407,7 +429,7 @@ fn compute_bounds(
     slice: &[NdPoint],
     num_dims: usize,
     bpd: usize,
-) -> ([u8; BKD_KEY_BYTES_16], [u8; BKD_KEY_BYTES_16]) {
+) -> ([u8; BKD_KEY_BYTES_ND_MAX], [u8; BKD_KEY_BYTES_ND_MAX]) {
     let mut min_b = slice[0].key;
     let mut max_b = slice[0].key;
     for p in &slice[1..] {
@@ -426,17 +448,23 @@ fn compute_bounds(
 }
 
 fn choose_widest_split_dim(
-    min_b: &[u8; BKD_KEY_BYTES_16],
-    max_b: &[u8; BKD_KEY_BYTES_16],
+    min_b: &[u8; BKD_KEY_BYTES_ND_MAX],
+    max_b: &[u8; BKD_KEY_BYTES_ND_MAX],
     num_dims: usize,
     bpd: usize,
 ) -> usize {
-    if num_dims <= 1 {
+    // 7D shape triangles split only on the 4 leading bbox index dimensions.
+    let index_dims = if num_dims == 7 && bpd == 4 {
+        4
+    } else {
+        num_dims
+    };
+    if index_dims <= 1 {
         return 0;
     }
     let mut best_dim = 0usize;
     let mut best_spread = 0_u128;
-    for d in 0..num_dims {
+    for d in 0..index_dims {
         let start = d * bpd;
         let end = start + bpd;
         let spread = match bpd {
@@ -669,8 +697,8 @@ pub struct BkdNdFieldReader<'a> {
     key_bytes: usize,
     node_len: usize,
     leaf_count: usize,
-    root_min: [u8; BKD_KEY_BYTES_16],
-    root_max: [u8; BKD_KEY_BYTES_16],
+    root_min: [u8; BKD_KEY_BYTES_ND_MAX],
+    root_max: [u8; BKD_KEY_BYTES_ND_MAX],
     inner_bytes: &'a [u8],
     leaves_bytes: &'a [u8],
     codec: Bp128Codec,
@@ -700,8 +728,8 @@ impl<'a> BkdNdFieldReader<'a> {
             }
         }
 
-        let mut root_min = [0u8; BKD_KEY_BYTES_16];
-        let mut root_max = [0u8; BKD_KEY_BYTES_16];
+        let mut root_min = [0u8; BKD_KEY_BYTES_ND_MAX];
+        let mut root_max = [0u8; BKD_KEY_BYTES_ND_MAX];
         let leaf_count = if entry.point_count == 0 {
             if !inner_bytes.is_empty() || !leaves_bytes.is_empty() {
                 return Err(BkdError::CorruptInnerTree {
@@ -798,7 +826,7 @@ impl<'a> BkdNdFieldReader<'a> {
             let doc_end = BKD_LEAF_HEADER_LEN + header.doc_stream_len as usize;
             let prefix = &leaf_bytes[doc_end..doc_end + cpl];
             let suffixes = &leaf_bytes[doc_end + cpl..doc_end + cpl + docs.len() * suffix_len];
-            let mut key = [0u8; BKD_KEY_BYTES_16];
+            let mut key = [0u8; BKD_KEY_BYTES_ND_MAX];
             key[..cpl].copy_from_slice(prefix);
             for (idx, &doc_id) in docs.iter().enumerate() {
                 if suffix_len > 0 {
@@ -901,6 +929,257 @@ impl<'a> BkdNdFieldReader<'a> {
             &mut stats,
         )?;
         Ok(stats)
+    }
+
+    /// Walks the entire BKD tree once. Cells returning `CellOutsideQuery` are skipped,
+    /// `CellInsideQuery` calls `visit_inside(doc_id)` using only BP128 doc IDs (never decoding
+    /// key suffixes), and `CellCrossesQuery` leaves call `visit_point(doc_id, key)`.
+    pub fn visit_points_all<R, I, F>(
+        &self,
+        mut relate_cell: R,
+        mut visit_inside: I,
+        mut visit_point: F,
+    ) -> Result<(), BkdError>
+    where
+        R: FnMut(&[u8], &[u8]) -> PointRelation,
+        I: FnMut(u32),
+        F: FnMut(u32, &[u8]),
+    {
+        if self.leaf_count == 0 {
+            return Ok(());
+        }
+        let mut stack_blocks = [[0u32; BLOCK_LEN]; STACK_BP128_BLOCKS];
+        let mut docs_scratch = Vec::new();
+        self.visit_nd_all(
+            1,
+            0,
+            self.leaf_count,
+            self.root_min,
+            self.root_max,
+            &mut relate_cell,
+            &mut visit_inside,
+            &mut visit_point,
+            &mut stack_blocks,
+            &mut docs_scratch,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_nd_all<R, I, F>(
+        &self,
+        node_id: usize,
+        leaf_start: usize,
+        subtree_leaves: usize,
+        sub_min: [u8; BKD_KEY_BYTES_ND_MAX],
+        sub_max: [u8; BKD_KEY_BYTES_ND_MAX],
+        relate_cell: &mut R,
+        visit_inside: &mut I,
+        visit_point: &mut F,
+        stack_blocks: &mut [[u32; BLOCK_LEN]; STACK_BP128_BLOCKS],
+        docs_scratch: &mut Vec<u32>,
+    ) -> Result<(), BkdError>
+    where
+        R: FnMut(&[u8], &[u8]) -> PointRelation,
+        I: FnMut(u32),
+        F: FnMut(u32, &[u8]),
+    {
+        match relate_cell(&sub_min[..self.key_bytes], &sub_max[..self.key_bytes]) {
+            PointRelation::CellOutsideQuery => Ok(()),
+            PointRelation::CellInsideQuery => {
+                for leaf_idx in leaf_start..leaf_start + subtree_leaves {
+                    let leaf_bytes = self.leaf_slice(leaf_idx)?;
+                    let header = self.decode_leaf_header(leaf_bytes)?;
+                    self.decode_leaf_docs_into(header, leaf_bytes, stack_blocks, docs_scratch)?;
+                    for &doc_id in docs_scratch.iter() {
+                        visit_inside(doc_id);
+                    }
+                }
+                Ok(())
+            }
+            PointRelation::CellCrossesQuery => {
+                if subtree_leaves == 1 {
+                    let leaf_bytes = self.leaf_slice(leaf_start)?;
+                    let header = self.decode_leaf_header(leaf_bytes)?;
+                    self.decode_leaf_docs_into(header, leaf_bytes, stack_blocks, docs_scratch)?;
+                    let cpl = usize::from(header.common_prefix_len);
+                    let suffix_len = self.key_bytes - cpl;
+                    let doc_end = BKD_LEAF_HEADER_LEN + header.doc_stream_len as usize;
+                    let prefix_end = doc_end + cpl;
+                    let prefix = &leaf_bytes[doc_end..prefix_end];
+                    let suffixes =
+                        &leaf_bytes[prefix_end..prefix_end + docs_scratch.len() * suffix_len];
+
+                    let mut key_buf = [0u8; BKD_KEY_BYTES_ND_MAX];
+                    key_buf[..cpl].copy_from_slice(prefix);
+
+                    for (idx, &doc_id) in docs_scratch.iter().enumerate() {
+                        if suffix_len > 0 {
+                            let s = idx * suffix_len;
+                            key_buf[cpl..self.key_bytes]
+                                .copy_from_slice(&suffixes[s..s + suffix_len]);
+                        }
+                        visit_point(doc_id, &key_buf[..self.key_bytes]);
+                    }
+                    return Ok(());
+                }
+                let (split_dim, split_val) = self.node_split(node_id);
+                let (left_leaves, right_leaves) = split_leaf_counts(subtree_leaves);
+                let start = split_dim * self.bpd;
+                let end = start + self.bpd;
+                let mut left_max = sub_max;
+                left_max[start..end].copy_from_slice(split_val);
+                let mut right_min = sub_min;
+                right_min[start..end].copy_from_slice(split_val);
+                self.visit_nd_all(
+                    node_id * 2,
+                    leaf_start,
+                    left_leaves,
+                    sub_min,
+                    left_max,
+                    relate_cell,
+                    visit_inside,
+                    visit_point,
+                    stack_blocks,
+                    docs_scratch,
+                )?;
+                self.visit_nd_all(
+                    node_id * 2 + 1,
+                    leaf_start + left_leaves,
+                    right_leaves,
+                    right_min,
+                    sub_max,
+                    relate_cell,
+                    visit_inside,
+                    visit_point,
+                    stack_blocks,
+                    docs_scratch,
+                )
+            }
+        }
+    }
+
+    /// Visits every `(doc_id, key)` inside `[base_doc, base_doc + 1024)` whose cell is not
+    /// `CellOutsideQuery`.
+    pub fn visit_points_window_1024<R, F>(
+        &self,
+        base_doc: u32,
+        mut relate_cell: R,
+        mut visit_point: F,
+    ) -> Result<(), BkdError>
+    where
+        R: FnMut(&[u8], &[u8]) -> PointRelation,
+        F: FnMut(u32, &[u8]),
+    {
+        if self.leaf_count == 0 {
+            return Ok(());
+        }
+        let base = u64::from(base_doc);
+        let window_end = base + u64::from(SELECTION_MASK_DOCS);
+        let mut stack_blocks = [[0u32; BLOCK_LEN]; STACK_BP128_BLOCKS];
+        let mut docs_scratch = Vec::new();
+        self.visit_nd_points_window(
+            1,
+            0,
+            self.leaf_count,
+            self.root_min,
+            self.root_max,
+            base,
+            window_end,
+            &mut relate_cell,
+            &mut visit_point,
+            &mut stack_blocks,
+            &mut docs_scratch,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_nd_points_window<R, F>(
+        &self,
+        node_id: usize,
+        leaf_start: usize,
+        subtree_leaves: usize,
+        sub_min: [u8; BKD_KEY_BYTES_ND_MAX],
+        sub_max: [u8; BKD_KEY_BYTES_ND_MAX],
+        base: u64,
+        window_end: u64,
+        relate_cell: &mut R,
+        visit_point: &mut F,
+        stack_blocks: &mut [[u32; BLOCK_LEN]; STACK_BP128_BLOCKS],
+        docs_scratch: &mut Vec<u32>,
+    ) -> Result<(), BkdError>
+    where
+        R: FnMut(&[u8], &[u8]) -> PointRelation,
+        F: FnMut(u32, &[u8]),
+    {
+        if relate_cell(&sub_min[..self.key_bytes], &sub_max[..self.key_bytes])
+            == PointRelation::CellOutsideQuery
+        {
+            return Ok(());
+        }
+        if subtree_leaves == 1 {
+            let leaf_bytes = self.leaf_slice(leaf_start)?;
+            let header = self.decode_leaf_header(leaf_bytes)?;
+            if u64::from(header.max_doc_id) < base || u64::from(header.min_doc_id) >= window_end {
+                return Ok(());
+            }
+            self.decode_leaf_docs_into(header, leaf_bytes, stack_blocks, docs_scratch)?;
+            let cpl = usize::from(header.common_prefix_len);
+            let suffix_len = self.key_bytes - cpl;
+            let doc_end = BKD_LEAF_HEADER_LEN + header.doc_stream_len as usize;
+            let prefix_end = doc_end + cpl;
+            let prefix = &leaf_bytes[doc_end..prefix_end];
+            let suffixes = &leaf_bytes[prefix_end..prefix_end + docs_scratch.len() * suffix_len];
+
+            let mut key_buf = [0u8; BKD_KEY_BYTES_ND_MAX];
+            key_buf[..cpl].copy_from_slice(prefix);
+
+            for (idx, &doc_id) in docs_scratch.iter().enumerate() {
+                let d = u64::from(doc_id);
+                if d < base || d >= window_end {
+                    continue;
+                }
+                if suffix_len > 0 {
+                    let s = idx * suffix_len;
+                    key_buf[cpl..self.key_bytes].copy_from_slice(&suffixes[s..s + suffix_len]);
+                }
+                visit_point(doc_id, &key_buf[..self.key_bytes]);
+            }
+            return Ok(());
+        }
+        let (split_dim, split_val) = self.node_split(node_id);
+        let (left_leaves, right_leaves) = split_leaf_counts(subtree_leaves);
+        let start = split_dim * self.bpd;
+        let end = start + self.bpd;
+        let mut left_max = sub_max;
+        left_max[start..end].copy_from_slice(split_val);
+        let mut right_min = sub_min;
+        right_min[start..end].copy_from_slice(split_val);
+        self.visit_nd_points_window(
+            node_id * 2,
+            leaf_start,
+            left_leaves,
+            sub_min,
+            left_max,
+            base,
+            window_end,
+            relate_cell,
+            visit_point,
+            stack_blocks,
+            docs_scratch,
+        )?;
+        self.visit_nd_points_window(
+            node_id * 2 + 1,
+            leaf_start + left_leaves,
+            right_leaves,
+            right_min,
+            sub_max,
+            base,
+            window_end,
+            relate_cell,
+            visit_point,
+            stack_blocks,
+            docs_scratch,
+        )
     }
 
     /// Evaluates a 16-byte [`IpRange`] query into `out`.
@@ -1132,8 +1411,8 @@ impl<'a> BkdNdFieldReader<'a> {
         node_id: usize,
         leaf_start: usize,
         subtree_leaves: usize,
-        sub_min: [u8; BKD_KEY_BYTES_16],
-        sub_max: [u8; BKD_KEY_BYTES_16],
+        sub_min: [u8; BKD_KEY_BYTES_ND_MAX],
+        sub_max: [u8; BKD_KEY_BYTES_ND_MAX],
         relate_cell: &mut R,
         match_point: &mut M,
         out: &mut FixedBitset,
@@ -1186,7 +1465,7 @@ impl<'a> BkdNdFieldReader<'a> {
                     let suffixes =
                         &leaf_bytes[prefix_end..prefix_end + docs_scratch.len() * suffix_len];
 
-                    let mut key_buf = [0u8; BKD_KEY_BYTES_16];
+                    let mut key_buf = [0u8; BKD_KEY_BYTES_ND_MAX];
                     key_buf[..cpl].copy_from_slice(prefix);
                     stats.points_compared += docs_scratch.len() as u64;
 
@@ -1254,8 +1533,8 @@ impl<'a> BkdNdFieldReader<'a> {
         node_id: usize,
         leaf_start: usize,
         subtree_leaves: usize,
-        sub_min: [u8; BKD_KEY_BYTES_16],
-        sub_max: [u8; BKD_KEY_BYTES_16],
+        sub_min: [u8; BKD_KEY_BYTES_ND_MAX],
+        sub_max: [u8; BKD_KEY_BYTES_ND_MAX],
         base: u64,
         window_end: u64,
         relate_cell: &mut R,
@@ -1318,7 +1597,7 @@ impl<'a> BkdNdFieldReader<'a> {
                     let suffixes =
                         &leaf_bytes[prefix_end..prefix_end + docs_scratch.len() * suffix_len];
 
-                    let mut key_buf = [0u8; BKD_KEY_BYTES_16];
+                    let mut key_buf = [0u8; BKD_KEY_BYTES_ND_MAX];
                     key_buf[..cpl].copy_from_slice(prefix);
                     stats.points_compared += docs_scratch.len() as u64;
 
@@ -1551,8 +1830,8 @@ fn validate_nd_inner_tree(
     bpd: usize,
     key_bytes: usize,
     node_len: usize,
-    root_min: &mut [u8; BKD_KEY_BYTES_16],
-    root_max: &mut [u8; BKD_KEY_BYTES_16],
+    root_min: &mut [u8; BKD_KEY_BYTES_ND_MAX],
+    root_max: &mut [u8; BKD_KEY_BYTES_ND_MAX],
 ) -> Result<usize, BkdError> {
     let field_id = entry.field_id();
     if !leaves_bytes.len().is_multiple_of(BKD_LEAF_ALIGN) || leaves_bytes.is_empty() {

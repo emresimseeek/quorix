@@ -561,6 +561,7 @@ pub fn execute_query_on_shard(
         let mut range_bitsets: FastHashMap<RangeCacheKey, Arc<FixedBitset>> = FastHashMap::new();
         let mut term_bitsets: FastHashMap<TermFilterCacheKey, Arc<FixedBitset>> =
             FastHashMap::new();
+        let mut shape_bitsets: FastHashMap<ShapeCacheKey, Arc<FixedBitset>> = FastHashMap::new();
         let mut phrase_cache = PhraseCursorCache::new();
         let mut match_cache = MatchCursorCache::new();
         let resolved_plan = ResolvedSegmentPlan::resolve(
@@ -604,6 +605,7 @@ pub fn execute_query_on_shard(
                         shared_term_bitsets: None,
                         range_bitsets: &mut range_bitsets,
                         term_bitsets: &mut term_bitsets,
+                        shape_bitsets: &mut shape_bitsets,
                         phrase_cache: &mut phrase_cache,
                         match_cache: &mut match_cache,
                         resolved_plan: Some(&resolved_plan),
@@ -3857,6 +3859,9 @@ impl CompetitivePruningState {
     }
 }
 
+/// Key for per-segment cached shape query bitsets (`field`, `relation`, `ShapeSpec::cache_id`).
+type ShapeCacheKey = (String, u8, u64);
+
 #[derive(Default)]
 pub(crate) struct SharedFilterCaches {
     range_bitsets: FastHashMap<RangeCacheKey, Arc<FixedBitset>>,
@@ -3939,6 +3944,7 @@ struct ExecCtx<'a, 'seg> {
     shared_term_bitsets: Option<&'a FastHashMap<TermFilterCacheKey, Arc<FixedBitset>>>,
     range_bitsets: &'a mut FastHashMap<RangeCacheKey, Arc<FixedBitset>>,
     term_bitsets: &'a mut FastHashMap<TermFilterCacheKey, Arc<FixedBitset>>,
+    shape_bitsets: &'a mut FastHashMap<ShapeCacheKey, Arc<FixedBitset>>,
     phrase_cache: &'a mut PhraseCursorCache<'seg>,
     match_cache: &'a mut MatchCursorCache<'seg>,
     resolved_plan: Option<&'a ResolvedSegmentPlan<'seg>>,
@@ -4235,15 +4241,54 @@ fn eval_query_window(
             Ok(())
         }
         Query::GeoShape(q) => {
-            crate::geo::eval_geo_shape_window(ctx.segment, q, base_doc, ctx.sec, out_mask)?;
+            let key: ShapeCacheKey = (q.field.clone(), q.relation as u8, q.shape.cache_id());
+            let bitset = if let Some(cached) = ctx.shape_bitsets.get(&key) {
+                Arc::clone(cached)
+            } else {
+                let bs = Arc::new(crate::geo::eval_geo_shape_bitset(
+                    ctx.segment,
+                    q,
+                    ctx.max_doc,
+                    ctx.sec,
+                )?);
+                ctx.shape_bitsets.insert(key, Arc::clone(&bs));
+                bs
+            };
+            let mut words = [0_u64; MICRO_BATCH_WORDS];
+            let base_word = (base_doc as usize) >> 6;
+            for (i, dst) in words.iter_mut().enumerate() {
+                *dst = bitset_word(&bitset, base_word + i);
+            }
+            *out_mask = SelectionMask::from_words(words);
             out_mask.and_assign(active_mask);
-            // OpenSearch 3.10.1 / Lucene 10 `geo_shape` (`ShapeQuery`) scores 0.0.
+            // The shape queries score 0.0 until a boost is given.
+            if needs_score && q.boost != 0.0 && q.boost != 1.0 && !out_mask.is_empty() {
+                out_scores.add_assign_const_masked(out_mask, q.boost);
+            }
             Ok(())
         }
         Query::XyShape(q) => {
-            crate::geo::eval_xy_shape_window(ctx.segment, q, base_doc, ctx.sec, out_mask)?;
+            let key: ShapeCacheKey = (q.field.clone(), q.relation as u8, q.shape.cache_id());
+            let bitset = if let Some(cached) = ctx.shape_bitsets.get(&key) {
+                Arc::clone(cached)
+            } else {
+                let bs = Arc::new(crate::geo::eval_xy_shape_bitset(
+                    ctx.segment,
+                    q,
+                    ctx.max_doc,
+                    ctx.sec,
+                )?);
+                ctx.shape_bitsets.insert(key, Arc::clone(&bs));
+                bs
+            };
+            let mut words = [0_u64; MICRO_BATCH_WORDS];
+            let base_word = (base_doc as usize) >> 6;
+            for (i, dst) in words.iter_mut().enumerate() {
+                *dst = bitset_word(&bitset, base_word + i);
+            }
+            *out_mask = SelectionMask::from_words(words);
             out_mask.and_assign(active_mask);
-            if needs_score && q.boost != 0.0 && !out_mask.is_empty() {
+            if needs_score && q.boost != 0.0 && q.boost != 1.0 && !out_mask.is_empty() {
                 out_scores.add_assign_const_masked(out_mask, q.boost);
             }
             Ok(())
@@ -4665,6 +4710,8 @@ fn eval_knn_window(
                         FastHashMap::new();
                     let mut nested_term_bitsets: FastHashMap<TermFilterCacheKey, Arc<FixedBitset>> =
                         FastHashMap::new();
+                    let mut nested_shape_bitsets: FastHashMap<ShapeCacheKey, Arc<FixedBitset>> =
+                        FastHashMap::new();
                     let mut nested_phrase_cache = PhraseCursorCache::new();
                     let mut nested_match_cache = MatchCursorCache::new();
                     let mut f_base = 0_u32;
@@ -4688,6 +4735,7 @@ fn eval_knn_window(
                                     shared_term_bitsets: None,
                                     range_bitsets: &mut nested_range_bitsets,
                                     term_bitsets: &mut nested_term_bitsets,
+                                    shape_bitsets: &mut nested_shape_bitsets,
                                     phrase_cache: &mut nested_phrase_cache,
                                     match_cache: &mut nested_match_cache,
                                     resolved_plan: None,
@@ -6708,6 +6756,18 @@ fn eval_exists_single_field_window(
             .stats
             .bkd_cells_visited
             .saturating_add(bkd_stats.leaves_visited);
+        let mut mask = SelectionMask::from_words(win);
+        mask.and_assign(active_mask);
+        *out_mask = mask;
+    } else if let Some(nd) = ctx.segment.bkd_nd(fid, ctx.sec) {
+        // Fallback: multi-dimensional BKD fields (`geo_shape`, `xy_shape`, `geo_point`, `ip`).
+        let mut win = [0_u64; MICRO_BATCH_WORDS];
+        nd.intersect_query_window_1024(
+            base_doc,
+            |_min_b, _max_b| quorix_index::PointRelation::CellInsideQuery,
+            |_key| true,
+            &mut win,
+        )?;
         let mut mask = SelectionMask::from_words(win);
         mask.and_assign(active_mask);
         *out_mask = mask;
@@ -10041,6 +10101,7 @@ impl PreparedShardPlan {
         let mut range_bitsets: FastHashMap<RangeCacheKey, Arc<FixedBitset>> = FastHashMap::new();
         let mut term_bitsets: FastHashMap<TermFilterCacheKey, Arc<FixedBitset>> =
             FastHashMap::new();
+        let mut shape_bitsets: FastHashMap<ShapeCacheKey, Arc<FixedBitset>> = FastHashMap::new();
         let mut phrase_cache = PhraseCursorCache::new();
         let mut match_cache = MatchCursorCache::new();
         if let Some(rp) = active_resolved {
@@ -10074,6 +10135,7 @@ impl PreparedShardPlan {
                 shared_term_bitsets: shared_filters.map(|c| &c.term_bitsets),
                 range_bitsets: &mut range_bitsets,
                 term_bitsets: &mut term_bitsets,
+                shape_bitsets: &mut shape_bitsets,
                 phrase_cache: &mut phrase_cache,
                 match_cache: &mut match_cache,
                 resolved_plan: active_resolved,
@@ -10132,6 +10194,7 @@ impl PreparedShardPlan {
                         shared_term_bitsets: shared_filters.map(|c| &c.term_bitsets),
                         range_bitsets: &mut range_bitsets,
                         term_bitsets: &mut term_bitsets,
+                        shape_bitsets: &mut shape_bitsets,
                         phrase_cache: &mut phrase_cache,
                         match_cache: &mut match_cache,
                         resolved_plan: active_resolved,

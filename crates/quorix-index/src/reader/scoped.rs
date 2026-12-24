@@ -2930,6 +2930,73 @@ impl<'a> ScopedBkdNdReader<'a> {
         Ok(stats)
     }
 
+    /// Walks the entire BKD tree once for live and DLS-permitted documents.
+    pub fn visit_points_all<R, I, F>(
+        &self,
+        relate_cell: R,
+        mut visit_inside: I,
+        mut visit_point: F,
+    ) -> Result<(), BkdError>
+    where
+        R: FnMut(&[u8], &[u8]) -> PointRelation,
+        I: FnMut(u32),
+        F: FnMut(u32, &[u8]),
+    {
+        if matches!(self.live_docs, EffectiveLiveDocs::AllLive { .. }) {
+            return self
+                .reader
+                .visit_points_all(relate_cell, visit_inside, visit_point);
+        }
+        self.reader.visit_points_all(
+            relate_cell,
+            |doc_id| {
+                if self.live_docs.is_live(doc_id) {
+                    visit_inside(doc_id);
+                }
+            },
+            |doc_id, key| {
+                if self.live_docs.is_live(doc_id) {
+                    visit_point(doc_id, key);
+                }
+            },
+        )
+    }
+
+    /// Visits every live and DLS-permitted `(doc_id, key)` inside `[base_doc, base_doc + 1024)`
+    /// whose cell is not `CellOutsideQuery`.
+    pub fn visit_points_window_1024<R, F>(
+        &self,
+        base_doc: u32,
+        relate_cell: R,
+        mut visit_point: F,
+    ) -> Result<(), BkdError>
+    where
+        R: FnMut(&[u8], &[u8]) -> PointRelation,
+        F: FnMut(u32, &[u8]),
+    {
+        if matches!(self.live_docs, EffectiveLiveDocs::AllLive { .. }) {
+            return self
+                .reader
+                .visit_points_window_1024(base_doc, relate_cell, visit_point);
+        }
+        let mut live_win = [0u64; SELECTION_MASK_WORDS];
+        if self
+            .live_docs
+            .fill_selection_mask_1024(base_doc, &mut live_win)
+            == 0
+        {
+            return Ok(());
+        }
+        let base = u64::from(base_doc);
+        self.reader
+            .visit_points_window_1024(base_doc, relate_cell, |doc_id, key| {
+                let rel = (u64::from(doc_id) - base) as usize;
+                if (live_win[rel >> 6] & (1_u64 << (rel & 63))) != 0 {
+                    visit_point(doc_id, key);
+                }
+            })
+    }
+
     /// Evaluates a generic multi-dimensional query for `[base_doc, base_doc + 1024)`, OR-ing
     /// only live and DLS-permitted relative document bits into `out_mask`.
     pub fn intersect_query_window_1024<R, M>(

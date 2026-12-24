@@ -22,6 +22,12 @@ pub(crate) fn is_shard_error(err: &QuorixError) -> bool {
     {
         return false;
     }
+    // A shape that a query refers to is fetched before the shards run.
+    if let QuorixError::Typed { reason, .. } = err
+        && reason.starts_with("Shape with ")
+    {
+        return false;
+    }
     !matches!(
         err,
         QuorixError::Unauthorized { .. }
