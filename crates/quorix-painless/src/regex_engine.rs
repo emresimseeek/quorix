@@ -8,7 +8,9 @@
 
 #![deny(unsafe_code)]
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use fancy_regex::{
     Error as FancyError, Regex as FancyRegex, RegexBuilder as FancyRegexBuilder, RuntimeError,
@@ -574,6 +576,48 @@ pub struct CompiledPattern {
     linear: Option<LinearRegexes>,
     captures_len: usize,
     group_names: HashMap<String, usize>,
+}
+
+/// Patterns that a thread keeps, and the longest source that is kept.
+const KEPT_PATTERNS: usize = 16;
+const KEPT_SOURCE_MAX: usize = 1024;
+
+thread_local! {
+    static PATTERNS: RefCell<Vec<Arc<CompiledPattern>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Compiles `source` with the default limits, or takes it from the last patterns of this thread:
+/// a script runs once per document and mostly with the same pattern.
+pub(crate) fn cached_pattern(
+    source: &str,
+    flags: u32,
+) -> Result<Arc<CompiledPattern>, ScriptError> {
+    let kept = PATTERNS.with_borrow_mut(|patterns| {
+        let at = patterns
+            .iter()
+            .position(|p| p.flags == flags && p.source == source)?;
+        // The newest stands at the end.
+        let pattern = patterns.remove(at);
+        patterns.push(Arc::clone(&pattern));
+        Some(pattern)
+    });
+    if let Some(pattern) = kept {
+        return Ok(pattern);
+    }
+    let pattern = Arc::new(CompiledPattern::compile(
+        source,
+        flags,
+        RegexConfig::default(),
+    )?);
+    if source.len() <= KEPT_SOURCE_MAX {
+        PATTERNS.with_borrow_mut(|patterns| {
+            if patterns.len() == KEPT_PATTERNS {
+                patterns.remove(0);
+            }
+            patterns.push(Arc::clone(&pattern));
+        });
+    }
+    Ok(pattern)
 }
 
 impl CompiledPattern {
