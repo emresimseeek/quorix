@@ -171,6 +171,15 @@ async fn repository_verification_checks_every_node_and_cleans_up() {
         json!({"type": "fs", "settings": {"location": "ro", "readonly": true}}),
     )
     .await;
+    for name in cluster.alive() {
+        wait_for("the ro repository on every node", || async {
+            cluster
+                .node(name)
+                .engine()
+                .is_some_and(|e| e.snapshot_engine().repositories().get("ro").is_ok())
+        })
+        .await;
+    }
     let ro_verified = expect(&cluster, "a", "POST", "/_snapshot/ro/_verify", Value::Null).await;
     assert_eq!(ro_verified["nodes"].as_object().expect("nodes").len(), 3);
     assert_eq!(

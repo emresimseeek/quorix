@@ -124,12 +124,13 @@ async fn verify_all_nodes(
     let local = engine.local_node();
     let targets: Vec<Arc<quorix_common::ClusterNode>> = if cluster.is_clustered() {
         let state = engine.metadata_store().current_state();
-        let nodes: Vec<_> = state
+        let mut nodes: Vec<_> = state
             .nodes
             .values()
             .filter(|n| n.present && is_verify_target(&n.roles))
             .cloned()
             .collect();
+        nodes.sort_by(|a, b| a.id.cmp(&b.id));
         if nodes.is_empty() {
             vec![local.clone()]
         } else {
@@ -140,31 +141,40 @@ async fn verify_all_nodes(
     };
 
     let seed = snap_engine.start_verify_repository(repo_name).await?;
+    let mut set = tokio::task::JoinSet::new();
+    for (slot, node) in targets.iter().cloned().enumerate() {
+        let cluster = Arc::clone(&cluster);
+        let snap_engine = Arc::clone(snap_engine);
+        let local_id = local.id.clone();
+        let repo_name = repo_name.to_owned();
+        let seed = seed.clone();
+        let settings_json = settings_json.map(str::to_owned);
+        set.spawn(async move {
+            let res = if node.id == local_id {
+                snap_engine
+                    .verify_repository_node(&repo_name, &seed, node.id.as_str(), &node.name)
+                    .await
+                    .map_err(|e| e.to_string())
+            } else {
+                cluster
+                    .verify_repository_node(&node.id, &repo_name, &seed, settings_json.as_deref())
+                    .await
+                    .map_err(|e| e.to_string())
+            };
+            (slot, node, res)
+        });
+    }
+    type VerifyOutcome = (Arc<quorix_common::ClusterNode>, Result<(), String>);
+    let mut outcomes: Vec<Option<VerifyOutcome>> = vec![None; targets.len()];
+    while let Some(joined) = set.join_next().await {
+        if let Ok((slot, node, res)) = joined {
+            outcomes[slot] = Some((node, res));
+        }
+    }
+
     let mut errors: Vec<String> = Vec::new();
     let mut verified: Vec<VerifiedNode> = Vec::with_capacity(targets.len());
-
-    for node in &targets {
-        let res = if node.id == local.id {
-            snap_engine
-                .verify_repository_node(repo_name, &seed, node.id.as_str(), &node.name)
-                .await
-                .map_err(|e| e.to_string())
-        } else {
-            cluster
-                .verify_repository_node(&node.id, repo_name, &seed, settings_json)
-                .await
-                .map_err(|e| {
-                    let msg = e.to_string();
-                    if msg.contains("unsupported") || msg.contains("unknown method") {
-                        format!(
-                            "node [{}] ({}) does not support repository verification",
-                            node.name, node.id
-                        )
-                    } else {
-                        msg
-                    }
-                })
-        };
+    for (node, res) in outcomes.into_iter().flatten() {
         match res {
             Ok(()) => verified.push(VerifiedNode {
                 id: node.id.as_str().to_owned(),

@@ -185,7 +185,15 @@ impl ClusterService for CoreClusterService {
                 MAX_CONTROL_ANSWER,
             )
             .await
-            .map_err(|err| call_error(&err))?;
+            .map_err(|err| {
+                if err.error_type == "unsupported_method" {
+                    QuorixError::IllegalArgument {
+                        reason: format!("node [{node}] does not support repository verification"),
+                    }
+                } else {
+                    call_error(&err)
+                }
+            })?;
             Ok(())
         })
     }

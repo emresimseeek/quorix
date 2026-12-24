@@ -537,8 +537,6 @@ impl RepositoryRegistry {
         repo
     }
 
-    /// Parses an OpenSearch repository JSON body and creates/replaces `name`.
-    ///
     /// Creates a repository from JSON without registering it in memory.
     ///
     /// Used when a node verifies settings for a `PUT /_snapshot/{repo}` request before the
@@ -744,6 +742,35 @@ impl RepositoryRegistry {
             .ok_or_else(|| RepositoryError::Missing(name.to_owned()))
     }
 
+    async fn check_read_only_access(&self, repo: &SnapshotRepository) -> Result<(), String> {
+        // For local fs, verify the directory exists and is readable without listing all entries.
+        if repo.repo_type == RepositoryType::Fs
+            && let Some(location) = repo.settings.get("location")
+        {
+            let allowed = self
+                .allowed_repo_paths
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let root = validate_repo_location(&repo.name, location, &allowed)
+                .map_err(|e| e.to_string())?;
+            let path = if repo.base_path.is_empty() {
+                root
+            } else {
+                root.join(&repo.base_path)
+            };
+            std::fs::read_dir(&path)
+                .map_err(|e| format!("directory [{}] is not accessible: {e}", path.display()))?;
+            return Ok(());
+        }
+        // Single O(1) blob probe: NotFound means the store is reachable but empty.
+        let latest_key = repo.object_key("index.latest");
+        match repo.store.get_bytes(&latest_key).await {
+            Ok(_) | Err(ObjectStoreError::NotFound { .. }) => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     /// Starts verification by writing `tests-<seed>/master.dat` (or checking readability for
     /// read-only repositories, returning `"read-only"`).
     ///
@@ -753,8 +780,7 @@ impl RepositoryRegistry {
     pub async fn start_verification(&self, name: &str) -> Result<String, RepositoryError> {
         let repo = self.get(name)?;
         if repo.read_only() {
-            let prefix = repo.object_key("");
-            repo.store.list_prefix(&prefix).await.map_err(|e| {
+            self.check_read_only_access(&repo).await.map_err(|e| {
                 RepositoryError::Store(format!("[{name}] repository path is not accessible: {e}"))
             })?;
             return Ok("read-only".to_owned());
@@ -790,8 +816,7 @@ impl RepositoryRegistry {
     ) -> Result<(), RepositoryError> {
         let name = &repo.name;
         if repo.read_only() || seed == "read-only" {
-            let prefix = repo.object_key("");
-            repo.store.list_prefix(&prefix).await.map_err(|e| {
+            self.check_read_only_access(repo).await.map_err(|e| {
                 RepositoryError::Store(format!(
                     "[{name}] path is not accessible on node [{node_name}] ({node_id}): {e}"
                 ))
