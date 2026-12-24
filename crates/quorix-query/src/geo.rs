@@ -6,7 +6,7 @@
 
 use quorix_common::{QuorixError, QuorixResult, SecurityContext};
 use quorix_index::lucene_shape::{
-    Part, Coder, Relation, ShapeSpec, parts_of_stored, triangles_of,
+    Coder, Part, Relation, ShapeSpec, Tri, decode_triangle, parts_of_stored, triangles_of,
 };
 use quorix_index::{
     BkdNdKeyKind, Coord2D, GeoBoundingBox, MAX_LATITUDE, MAX_LONGITUDE, MIN_LATITUDE,
@@ -19,7 +19,6 @@ use crate::batch::{MICRO_BATCH_WORDS, SelectionMask};
 
 /// WGS-84 mean Earth radius in meters (matches Lucene `SloppyMath.EARTH_MEAN_RADIUS_METERS`).
 pub const EARTH_MEAN_RADIUS_METERS: f64 = 6_371_008.771_4;
-
 
 fn ring_bbox(coords: &[Coord2D]) -> (f64, f64, f64, f64) {
     let mut min_x = f64::INFINITY;
@@ -967,7 +966,6 @@ pub fn eval_geo_polygon_window(
     Ok(())
 }
 
-
 /// Evaluates a `geo_shape` query in `[base_doc, base_doc + 1024)`.
 pub fn eval_geo_shape_window(
     segment: &dyn SegmentReader,
@@ -1028,7 +1026,11 @@ fn key_box(bbox: [f64; 4], cartesian: bool) -> QueryBox4D {
                 return if up { u32::MAX } else { 0 };
             }
             let pad = f.abs() * 1e-5 + 1e-30;
-            encode_f32_ordered(if up { f + pad } else { f - pad }).unwrap_or(if up { u32::MAX } else { 0 })
+            encode_f32_ordered(if up { f + pad } else { f - pad }).unwrap_or(if up {
+                u32::MAX
+            } else {
+                0
+            })
         };
         return QueryBox4D {
             min0: enc(min_x, false),
@@ -1043,6 +1045,17 @@ fn key_box(bbox: [f64; 4], cartesian: bool) -> QueryBox4D {
         max0: quantize_lat((max_y + m).min(MAX_LATITUDE)).unwrap_or(u32::MAX),
         min1: quantize_lon((min_x - m).max(MIN_LONGITUDE)).unwrap_or(0),
         max1: quantize_lon((max_x + m).min(MAX_LONGITUDE)).unwrap_or(u32::MAX),
+    }
+}
+
+fn tri_key_box(bbox: [f64; 4], coder: Coder) -> QueryBox4D {
+    let [min_x, max_x, min_y, max_y] = bbox;
+    let enc = |v: i32| (v as u32) ^ 0x8000_0000;
+    QueryBox4D {
+        min0: enc(coder.enc_y(min_y)),
+        min1: enc(coder.enc_x(min_x)),
+        max0: enc(coder.enc_y_ceil(max_y)),
+        max1: enc(coder.enc_x_ceil(max_x)),
     }
 }
 
@@ -1098,10 +1111,18 @@ fn check_shape_query(
         }
         _ => {
             if relation == SpatialRelation::Within && has_line && !cartesian {
-                let query = if cartesian { "XYShapeQuery" } else { "LatLonShapeQuery" };
-                return Err(QuorixError::query_creation_failed(QuorixError::IllegalArgument {
-                    reason: format!("{query} does not support WITHIN queries with line geometries"),
-                }));
+                let query = if cartesian {
+                    "XYShapeQuery"
+                } else {
+                    "LatLonShapeQuery"
+                };
+                return Err(QuorixError::query_creation_failed(
+                    QuorixError::IllegalArgument {
+                        reason: format!(
+                            "{query} does not support WITHIN queries with line geometries"
+                        ),
+                    },
+                ));
             }
         }
     }
@@ -1120,9 +1141,11 @@ fn eval_shape_window(
     out_mask: &mut SelectionMask,
 ) -> QuorixResult<()> {
     if let Some(reason) = &spec.invalid {
-        return Err(QuorixError::query_creation_failed(QuorixError::IllegalArgument {
-            reason: reason.clone(),
-        }));
+        return Err(QuorixError::query_creation_failed(
+            QuorixError::IllegalArgument {
+                reason: reason.clone(),
+            },
+        ));
     }
     if spec.parts.is_empty() {
         return Ok(());
@@ -1150,8 +1173,95 @@ fn eval_shape_window(
     check_shape_query(kind, field, spec, relation, cartesian)?;
     let qb = key_box(shape.bbox(), cartesian);
     match (kind, cartesian) {
-        (BkdNdKeyKind::GeoShape | BkdNdKeyKind::GeoShapeTri, false)
-        | (BkdNdKeyKind::XyShape | BkdNdKeyKind::XyShapeTri, true) => {
+        (BkdNdKeyKind::GeoShapeTri, false) | (BkdNdKeyKind::XyShapeTri, true) => {
+            let tqb = tri_key_box(shape.bbox(), coder);
+            let cell_rel = |min_b: &[u8], max_b: &[u8]| {
+                let (min0, min1) = (read_u32_be(min_b, 0), read_u32_be(min_b, 4));
+                let (max0, max1) = (read_u32_be(max_b, 8), read_u32_be(max_b, 12));
+                if max0 < tqb.min0 || min0 > tqb.max0 || max1 < tqb.min1 || min1 > tqb.max1 {
+                    PointRelation::CellOutsideQuery
+                } else {
+                    PointRelation::CellCrossesQuery
+                }
+            };
+            let key_overlaps = |key: &[u8]| {
+                let (min0, min1) = (read_u32_be(key, 0), read_u32_be(key, 4));
+                let (max0, max1) = (read_u32_be(key, 8), read_u32_be(key, 12));
+                max0 >= tqb.min0 && min0 <= tqb.max0 && max1 >= tqb.min1 && min1 <= tqb.max1
+            };
+            match rel {
+                Relation::Intersects | Relation::Disjoint => {
+                    let mut hits = [0u64; MICRO_BATCH_WORDS];
+                    nd.intersect_query_window_1024(
+                        base_doc,
+                        cell_rel,
+                        |key| {
+                            key_overlaps(key)
+                                && decode_triangle(key).is_some_and(|t| shape.intersects_tri(&t))
+                        },
+                        &mut hits,
+                    )
+                    .map_err(storage_err)?;
+                    if rel == Relation::Disjoint {
+                        let mut exists = [0u64; MICRO_BATCH_WORDS];
+                        collect_all_docs_raw(&nd, base_doc, &mut exists)?;
+                        for (e, h) in exists.iter_mut().zip(hits.iter()) {
+                            *e &= !*h;
+                        }
+                        or_raw_into_mask(&exists, out_mask);
+                    } else {
+                        or_raw_into_mask(&hits, out_mask);
+                    }
+                    Ok(())
+                }
+                Relation::Within => {
+                    let mut failed = [0u64; MICRO_BATCH_WORDS];
+                    nd.intersect_query_window_1024(
+                        base_doc,
+                        |_min_b, _max_b| PointRelation::CellCrossesQuery,
+                        |key| {
+                            !key_overlaps(key)
+                                || !decode_triangle(key).is_some_and(|t| shape.within_tri(&t))
+                        },
+                        &mut failed,
+                    )
+                    .map_err(storage_err)?;
+                    let mut exists = [0u64; MICRO_BATCH_WORDS];
+                    collect_all_docs_raw(&nd, base_doc, &mut exists)?;
+                    for (e, f) in exists.iter_mut().zip(failed.iter()) {
+                        *e &= !*f;
+                    }
+                    or_raw_into_mask(&exists, out_mask);
+                    Ok(())
+                }
+                Relation::Contains => {
+                    let mut tris_by_doc: std::collections::HashMap<u32, Vec<Tri>> =
+                        std::collections::HashMap::new();
+                    nd.visit_points_window_1024(base_doc, cell_rel, |doc_id, key| {
+                        if key_overlaps(key)
+                            && let Some(tri) = decode_triangle(key)
+                        {
+                            tris_by_doc.entry(doc_id).or_default().push(tri);
+                        }
+                    })
+                    .map_err(storage_err)?;
+                    let mut hits = [0u64; MICRO_BATCH_WORDS];
+                    for (doc_id, tris) in tris_by_doc {
+                        if shape
+                            .matches(&tris, Relation::Contains)
+                            .map_err(|reason| QuorixError::IllegalArgument { reason })?
+                        {
+                            let rel_idx = (doc_id - base_doc) as usize;
+                            hits[rel_idx >> 6] |= 1_u64 << (rel_idx & 63);
+                        }
+                    }
+                    or_raw_into_mask(&hits, out_mask);
+                    Ok(())
+                }
+            }
+        }
+        // Legacy 1.0.0 segments store only whole-shape 4D bboxes; fall back to doc values text.
+        (BkdNdKeyKind::GeoShape, false) | (BkdNdKeyKind::XyShape, true) => {
             let mut cand = [0u64; MICRO_BATCH_WORDS];
             nd.intersect_query_window_1024(
                 base_doc,
@@ -1207,7 +1317,10 @@ fn eval_shape_window(
                             tris.extend(t);
                         }
                     }
-                    if shape.matches(&tris, exact).map_err(|reason| QuorixError::IllegalArgument { reason })? {
+                    if shape
+                        .matches(&tris, exact)
+                        .map_err(|reason| QuorixError::IllegalArgument { reason })?
+                    {
                         hits[w] |= 1 << b;
                     }
                 }
@@ -1251,7 +1364,10 @@ fn eval_shape_window(
                     let (c_min0, c_min1) = (read_u32_be(min_b, 0), read_u32_be(min_b, 4));
                     let (c_max0, c_max1) = (read_u32_be(max_b, 0), read_u32_be(max_b, 4));
                     if !negate
-                        && (c_max0 < qb.min0 || c_min0 > qb.max0 || c_max1 < qb.min1 || c_min1 > qb.max1)
+                        && (c_max0 < qb.min0
+                            || c_min0 > qb.max0
+                            || c_max1 < qb.min1
+                            || c_min1 > qb.max1)
                     {
                         PointRelation::CellOutsideQuery
                     } else {

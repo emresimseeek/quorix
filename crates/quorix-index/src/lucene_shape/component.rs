@@ -1,5 +1,6 @@
-//! Query side: the relations of Lucene `Component2D` (point, rectangle, line, polygon, circle)
-//! evaluated on the decoded triangles of a document.
+//! Query side: the relations of Lucene 10.6.0 `Component2D` (point, rectangle, line, polygon,
+//! circle) backed by an `EdgeTree` interval tree for edges and a `ComponentTree` spatial tree for
+//! multi-component shapes, with zero cloning per triangle.
 
 use super::quant::Coder;
 use super::tess::{Tri, TriKind};
@@ -37,6 +38,7 @@ struct D {
     bbox: [f64; 4],
 }
 
+#[inline]
 fn orient(a: P, b: P, c: P) -> i32 {
     let v1 = (b.0 - a.0) * (c.1 - a.1);
     let v2 = (c.0 - a.0) * (b.1 - a.1);
@@ -49,14 +51,17 @@ fn orient(a: P, b: P, c: P) -> i32 {
     }
 }
 
+#[inline]
 fn cross_with_boundary(a1: P, b1: P, a2: P, b2: P) -> bool {
     orient(a2, b2, a1) * orient(a2, b2, b1) <= 0 && orient(a1, b1, a2) * orient(a1, b1, b2) <= 0
 }
 
+#[inline]
 fn cross_strict(a1: P, b1: P, a2: P, b2: P) -> bool {
     orient(a2, b2, a1) * orient(a2, b2, b1) < 0 && orient(a1, b1, a2) * orient(a1, b1, b2) < 0
 }
 
+#[inline]
 fn crosses(a1: P, b1: P, a2: P, b2: P, boundary: bool) -> bool {
     if boundary {
         cross_with_boundary(a1, b1, a2, b2)
@@ -66,18 +71,22 @@ fn crosses(a1: P, b1: P, a2: P, b2: P, boundary: bool) -> bool {
 }
 
 /// `[min_x, max_x, min_y, max_y]` boxes.
+#[inline]
 fn disjoint_box(a: &[f64; 4], b: &[f64; 4]) -> bool {
     a[3] < b[2] || a[2] > b[3] || a[1] < b[0] || a[0] > b[1]
 }
 
+#[inline]
 fn within_box(inner: &[f64; 4], outer: &[f64; 4]) -> bool {
     outer[2] <= inner[2] && outer[3] >= inner[3] && outer[0] <= inner[0] && outer[1] >= inner[1]
 }
 
+#[inline]
 fn in_box(p: P, b: &[f64; 4]) -> bool {
     p.0 >= b[0] && p.0 <= b[1] && p.1 >= b[2] && p.1 <= b[3]
 }
 
+#[inline]
 fn point_in_triangle(bbox: &[f64; 4], p: P, a: P, b: P, c: P) -> bool {
     if !in_box(p, bbox) {
         return false;
@@ -90,73 +99,229 @@ fn point_in_triangle(bbox: &[f64; 4], p: P, a: P, b: P, c: P) -> bool {
     false
 }
 
+// ---------------------------------------------------------------------------
+// EdgeTree (port of Apache Lucene 10.6.0 `org.apache.lucene.geo.EdgeTree`)
+// ---------------------------------------------------------------------------
+
+const PN_FALSE: u8 = 0x00;
+const PN_TRUE: u8 = 0x01;
+const PN_ON_EDGE: u8 = 0x02;
+
+#[derive(Clone, Copy)]
+struct EdgeNode {
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    /// Min Y of this edge.
+    low: f64,
+    /// Max Y of this edge or any descendant.
+    max: f64,
+    left: u32,
+    right: u32,
+}
+
+const NONE: u32 = u32::MAX;
+
 #[derive(Clone)]
-struct Edges {
-    e: Vec<[f64; 4]>,
+struct EdgeTree {
+    nodes: Vec<EdgeNode>,
+    root: u32,
     first: P,
 }
 
-impl Edges {
+impl EdgeTree {
     fn new(points: &[P]) -> Self {
-        Self {
-            e: points.windows(2).map(|w| [w[0].0, w[0].1, w[1].0, w[1].1]).collect(),
-            first: points.first().copied().unwrap_or((0.0, 0.0)),
+        let first = points.first().copied().unwrap_or((0.0, 0.0));
+        if points.len() < 2 {
+            return Self {
+                nodes: Vec::new(),
+                root: NONE,
+                first,
+            };
         }
+        let mut nodes: Vec<EdgeNode> = points
+            .windows(2)
+            .map(|w| {
+                let (x1, y1) = w[0];
+                let (x2, y2) = w[1];
+                EdgeNode {
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    low: y1.min(y2),
+                    max: y1.max(y2),
+                    left: NONE,
+                    right: NONE,
+                }
+            })
+            .collect();
+        nodes.sort_by(|a, b| {
+            a.low
+                .total_cmp(&b.low)
+                .then_with(|| a.max.total_cmp(&b.max))
+        });
+        let len = nodes.len();
+        let root = Self::build(&mut nodes, 0, len);
+        Self { nodes, root, first }
     }
 
-    fn outside(e: &[f64; 4], b: &[f64; 4]) -> bool {
-        (e[1] < b[2] && e[3] < b[2])
-            || (e[1] > b[3] && e[3] > b[3])
-            || (e[0] < b[0] && e[2] < b[0])
-            || (e[0] > b[1] && e[2] > b[1])
+    fn build(nodes: &mut [EdgeNode], low: usize, high_excl: usize) -> u32 {
+        if low >= high_excl {
+            return NONE;
+        }
+        let mid = (low + high_excl - 1) >> 1;
+        let left = Self::build(nodes, low, mid);
+        let right = Self::build(nodes, mid + 1, high_excl);
+        let mut max_y = nodes[mid].max;
+        if left != NONE {
+            max_y = max_y.max(nodes[left as usize].max);
+        }
+        if right != NONE {
+            max_y = max_y.max(nodes[right as usize].max);
+        }
+        nodes[mid].left = left;
+        nodes[mid].right = right;
+        nodes[mid].max = max_y;
+        mid as u32
     }
 
-    fn crosses_line(&self, bb: &[f64; 4], a: P, b: P, boundary: bool) -> bool {
-        self.e.iter().any(|e| {
-            !Self::outside(e, bb) && crosses((e[0], e[1]), (e[2], e[3]), a, b, boundary)
-        })
+    fn pnpoly(&self, x: f64, y: f64) -> bool {
+        self.root != NONE && self.pnpoly_node(self.root, x, y) > PN_FALSE
     }
 
-    fn crosses_triangle(&self, bb: &[f64; 4], a: P, b: P, c: P, boundary: bool) -> bool {
-        self.e.iter().any(|e| {
-            if Self::outside(e, bb) {
-                return false;
+    fn pnpoly_node(&self, idx: u32, x: f64, y: f64) -> u8 {
+        let n = &self.nodes[idx as usize];
+        let mut res = PN_FALSE;
+        if y <= n.max {
+            if (y == n.y1 && y == n.y2) || ((y <= n.y1 && y >= n.y2) != (y >= n.y1 && y <= n.y2)) {
+                if (x == n.x1 && x == n.x2)
+                    || (((x <= n.x1 && x >= n.x2) != (x >= n.x1 && x <= n.x2))
+                        && orient((n.x1, n.y1), (n.x2, n.y2), (x, y)) == 0)
+                {
+                    return PN_ON_EDGE;
+                }
+                if (n.y1 > y) != (n.y2 > y) {
+                    res = if x < (n.x2 - n.x1) * (y - n.y1) / (n.y2 - n.y1) + n.x1 {
+                        PN_TRUE
+                    } else {
+                        PN_FALSE
+                    };
+                }
             }
-            let (d, f) = ((e[0], e[1]), (e[2], e[3]));
-            crosses(d, f, a, b, boundary)
-                || crosses(d, f, b, c, boundary)
-                || crosses(d, f, c, a, boundary)
-        })
+            if n.left != NONE {
+                res ^= self.pnpoly_node(n.left, x, y);
+                if (res & PN_ON_EDGE) == PN_ON_EDGE {
+                    return PN_ON_EDGE;
+                }
+            }
+            if n.right != NONE && y >= n.low {
+                res ^= self.pnpoly_node(n.right, x, y);
+                if (res & PN_ON_EDGE) == PN_ON_EDGE {
+                    return PN_ON_EDGE;
+                }
+            }
+        }
+        res
     }
 
     fn point_on_line(&self, x: f64, y: f64) -> bool {
-        self.e.iter().any(|e| {
-            let outside =
-                (e[1] < y && e[3] < y) || (e[1] > y && e[3] > y) || (e[0] < x && e[2] < x) || (e[0] > x && e[2] > x);
-            !outside && orient((e[0], e[1]), (e[2], e[3]), (x, y)) == 0
-        })
+        self.root != NONE && self.point_on_line_node(self.root, x, y)
     }
 
-    /// Point on an edge, or inside by the crossing parity.
-    fn pnpoly(&self, x: f64, y: f64) -> bool {
-        let mut inside = false;
-        for e in &self.e {
-            let (x1, y1, x2, y2) = (e[0], e[1], e[2], e[3]);
-            if (y == y1 && y == y2) || ((y <= y1 && y >= y2) != (y >= y1 && y <= y2)) {
-                if (x == x1 && x == x2)
-                    || (((x <= x1 && x >= x2) != (x >= x1 && x <= x2))
-                        && orient((x1, y1), (x2, y2), (x, y)) == 0)
+    fn point_on_line_node(&self, idx: u32, x: f64, y: f64) -> bool {
+        let n = &self.nodes[idx as usize];
+        if y <= n.max {
+            let outside = (n.y1 < y && n.y2 < y)
+                || (n.y1 > y && n.y2 > y)
+                || (n.x1 < x && n.x2 < x)
+                || (n.x1 > x && n.x2 > x);
+            if !outside && orient((n.x1, n.y1), (n.x2, n.y2), (x, y)) == 0 {
+                return true;
+            }
+            if n.left != NONE && self.point_on_line_node(n.left, x, y) {
+                return true;
+            }
+            if n.right != NONE && y >= n.low && self.point_on_line_node(n.right, x, y) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn crosses_line(&self, bb: &[f64; 4], a: P, b: P, boundary: bool) -> bool {
+        self.root != NONE && self.crosses_line_node(self.root, bb, a, b, boundary)
+    }
+
+    fn crosses_line_node(&self, idx: u32, bb: &[f64; 4], a: P, b: P, boundary: bool) -> bool {
+        let n = &self.nodes[idx as usize];
+        if bb[2] <= n.max {
+            let outside = (n.y1 < bb[2] && n.y2 < bb[2])
+                || (n.y1 > bb[3] && n.y2 > bb[3])
+                || (n.x1 < bb[0] && n.x2 < bb[0])
+                || (n.x1 > bb[1] && n.x2 > bb[1]);
+            if !outside && crosses((n.x1, n.y1), (n.x2, n.y2), a, b, boundary) {
+                return true;
+            }
+            if n.left != NONE && self.crosses_line_node(n.left, bb, a, b, boundary) {
+                return true;
+            }
+            if n.right != NONE
+                && bb[3] >= n.low
+                && self.crosses_line_node(n.right, bb, a, b, boundary)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn crosses_triangle(&self, bb: &[f64; 4], a: P, b: P, c: P, boundary: bool) -> bool {
+        self.root != NONE && self.crosses_triangle_node(self.root, bb, a, b, c, boundary)
+    }
+
+    fn crosses_triangle_node(
+        &self,
+        idx: u32,
+        bb: &[f64; 4],
+        a: P,
+        b: P,
+        c: P,
+        boundary: bool,
+    ) -> bool {
+        let n = &self.nodes[idx as usize];
+        if bb[2] <= n.max {
+            let outside = (n.y1 < bb[2] && n.y2 < bb[2])
+                || (n.y1 > bb[3] && n.y2 > bb[3])
+                || (n.x1 < bb[0] && n.x2 < bb[0])
+                || (n.x1 > bb[1] && n.x2 > bb[1]);
+            if !outside {
+                let (d, f) = ((n.x1, n.y1), (n.x2, n.y2));
+                if crosses(d, f, a, b, boundary)
+                    || crosses(d, f, b, c, boundary)
+                    || crosses(d, f, c, a, boundary)
                 {
                     return true;
                 }
-                if (y1 > y) != (y2 > y) {
-                    inside ^= x < (x2 - x1) * (y - y1) / (y2 - y1) + x1;
-                }
+            }
+            if n.left != NONE && self.crosses_triangle_node(n.left, bb, a, b, c, boundary) {
+                return true;
+            }
+            if n.right != NONE
+                && bb[3] >= n.low
+                && self.crosses_triangle_node(n.right, bb, a, b, c, boundary)
+            {
+                return true;
             }
         }
-        inside
+        false
     }
 }
+
+// ---------------------------------------------------------------------------
+// Component implementations
+// ---------------------------------------------------------------------------
 
 #[derive(Clone)]
 struct Circ {
@@ -174,7 +339,10 @@ const EARTH_RADIUS: f64 = 6_371_008.771_4;
 impl Circ {
     fn geo(cx: f64, cy: f64, radius_m: f64) -> Self {
         let r = radius_m / EARTH_RADIUS;
-        let (min_lat, max_lat) = ((cy.to_radians() - r).to_degrees(), (cy.to_radians() + r).to_degrees());
+        let (min_lat, max_lat) = (
+            (cy.to_radians() - r).to_degrees(),
+            (cy.to_radians() + r).to_degrees(),
+        );
         let (mut lo, mut hi, mut crosses) = (-180.0, 180.0, false);
         if min_lat > -90.0 && max_lat < 90.0 {
             let ratio = r.sin() / cy.to_radians().cos().abs().max(f64::MIN_POSITIVE);
@@ -194,7 +362,14 @@ impl Circ {
         }
         let key = (r / 2.0).sin().powi(2);
         let bb = [lo, hi, min_lat.max(-90.0), max_lat.min(90.0)];
-        Self { cx, cy, cartesian: false, key, bb, crosses }
+        Self {
+            cx,
+            cy,
+            cartesian: false,
+            key,
+            bb,
+            crosses,
+        }
     }
 
     fn xy(cx: f64, cy: f64, radius: f64) -> Self {
@@ -208,16 +383,17 @@ impl Circ {
         }
     }
 
-    fn boxes(&self) -> Vec<[f64; 4]> {
+    fn in_boxes(&self, x: f64, y: f64) -> bool {
         if self.crosses {
-            vec![[self.bb[0], 180.0, self.bb[2], self.bb[3]], [-180.0, self.bb[1], self.bb[2], self.bb[3]]]
+            in_box((x, y), &[self.bb[0], 180.0, self.bb[2], self.bb[3]])
+                || in_box((x, y), &[-180.0, self.bb[1], self.bb[2], self.bb[3]])
         } else {
-            vec![self.bb]
+            in_box((x, y), &self.bb)
         }
     }
 
     fn contains(&self, x: f64, y: f64) -> bool {
-        if !self.boxes().iter().any(|b| in_box((x, y), b)) {
+        if !self.in_boxes(x, y) {
             return false;
         }
         if self.cartesian {
@@ -231,7 +407,12 @@ impl Circ {
     }
 
     fn disjoint(&self, b: &[f64; 4]) -> bool {
-        self.boxes().iter().all(|c| disjoint_box(c, b))
+        if self.crosses {
+            disjoint_box(&[self.bb[0], 180.0, self.bb[2], self.bb[3]], b)
+                && disjoint_box(&[-180.0, self.bb[1], self.bb[2], self.bb[3]], b)
+        } else {
+            disjoint_box(&self.bb, b)
+        }
     }
 
     fn proj(&self, cx: f64, a: P, b: P) -> bool {
@@ -246,7 +427,11 @@ impl Circ {
             return false;
         }
         let (px, py) = (a.0 + abx * dist, a.1 + aby * dist);
-        px >= a.0.min(b.0) && px <= a.0.max(b.0) && py >= a.1.min(b.1) && py <= a.1.max(b.1) && self.contains(px, py)
+        px >= a.0.min(b.0)
+            && px <= a.0.max(b.0)
+            && py >= a.1.min(b.1)
+            && py <= a.1.max(b.1)
+            && self.contains(px, py)
     }
 
     fn intersects_line(&self, a: P, b: P) -> bool {
@@ -254,26 +439,39 @@ impl Circ {
             return true;
         }
         if self.crosses && !self.cartesian {
-            let c = if self.cx > 0.0 { self.cx - 360.0 } else { self.cx + 360.0 };
+            let c = if self.cx > 0.0 {
+                self.cx - 360.0
+            } else {
+                self.cx + 360.0
+            };
             return self.proj(c, a, b);
         }
         false
     }
 
     fn bbox(&self) -> [f64; 4] {
-        if self.crosses { [-180.0, 180.0, self.bb[2], self.bb[3]] } else { self.bb }
+        if self.crosses {
+            [-180.0, 180.0, self.bb[2], self.bb[3]]
+        } else {
+            self.bb
+        }
     }
 }
 
 #[derive(Clone)]
 struct Poly {
-    edges: Edges,
+    edges: EdgeTree,
     bb: [f64; 4],
     holes: Vec<Poly>,
 }
 
 fn bbox_of(points: &[P]) -> [f64; 4] {
-    let mut b = [f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY];
+    let mut b = [
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ];
     for p in points {
         b = [b[0].min(p.0), b[1].max(p.0), b[2].min(p.1), b[3].max(p.1)];
     }
@@ -283,7 +481,7 @@ fn bbox_of(points: &[P]) -> [f64; 4] {
 impl Poly {
     fn new(shell: &[P], holes: &[Vec<P>]) -> Self {
         Self {
-            edges: Edges::new(shell),
+            edges: EdgeTree::new(shell),
             bb: bbox_of(shell),
             holes: holes.iter().map(|h| Self::new(h, &[])).collect(),
         }
@@ -294,13 +492,58 @@ impl Poly {
             && self.edges.pnpoly(x, y)
             && !self.holes.iter().any(|h| h.contains(x, y))
     }
+
+    fn intersects_line(&self, d: &D) -> bool {
+        if disjoint_box(&self.bb, &d.bbox) {
+            return false;
+        }
+        let (a, b) = (d.a, d.b);
+        (self.contains(a.0, a.1)
+            || self.contains(b.0, b.1)
+            || self.edges.crosses_line(&d.bbox, a, b, true))
+            && !self.holes.iter().any(|h| h.contains_line(d))
+    }
+
+    fn intersects_triangle(&self, d: &D) -> bool {
+        if disjoint_box(&self.bb, &d.bbox) {
+            return false;
+        }
+        let (a, b, c) = (d.a, d.b, d.c);
+        (self.contains(a.0, a.1)
+            || self.contains(b.0, b.1)
+            || self.contains(c.0, c.1)
+            || point_in_triangle(&d.bbox, self.edges.first, a, b, c)
+            || self.edges.crosses_triangle(&d.bbox, a, b, c, true))
+            && !self.holes.iter().any(|h| h.contains_triangle(d))
+    }
+
+    fn contains_line(&self, d: &D) -> bool {
+        if disjoint_box(&self.bb, &d.bbox) {
+            return false;
+        }
+        self.contains(d.a.0, d.a.1)
+            && self.contains(d.b.0, d.b.1)
+            && !self.edges.crosses_line(&d.bbox, d.a, d.b, false)
+            && !self.holes.iter().any(|h| h.intersects_line(d))
+    }
+
+    fn contains_triangle(&self, d: &D) -> bool {
+        if disjoint_box(&self.bb, &d.bbox) {
+            return false;
+        }
+        self.contains(d.a.0, d.a.1)
+            && self.contains(d.b.0, d.b.1)
+            && self.contains(d.c.0, d.c.1)
+            && !self.edges.crosses_triangle(&d.bbox, d.a, d.b, d.c, false)
+            && !self.holes.iter().any(|h| h.intersects_triangle(d))
+    }
 }
 
 #[derive(Clone)]
 enum Comp {
     Point(P),
     Rect([f64; 4]),
-    Line(Edges, [f64; 4]),
+    Line(EdgeTree, [f64; 4]),
     Poly(Poly),
     Circle(Circ),
 }
@@ -326,7 +569,8 @@ impl Comp {
     }
 
     fn rect_edges_intersect(r: &[f64; 4], a: P, b: P) -> bool {
-        if a.0.max(b.0) < r[0] || a.0.min(b.0) > r[1] || a.1.min(b.1) > r[3] || a.1.max(b.1) < r[2] {
+        if a.0.max(b.0) < r[0] || a.0.min(b.0) > r[1] || a.1.min(b.1) > r[3] || a.1.max(b.1) < r[2]
+        {
             return false;
         }
         let (min_x, max_x, min_y, max_y) = (r[0], r[1], r[2], r[3]);
@@ -345,11 +589,10 @@ impl Comp {
             Self::Point(p) => in_box(*p, &d.bbox) && orient(a, b, *p) == 0,
             Self::Rect(r) => in_box(a, r) || in_box(b, r) || Self::rect_edges_intersect(r, a, b),
             Self::Line(e, _) => e.crosses_line(&d.bbox, a, b, true),
-            Self::Poly(p) => {
-                (p.contains(a.0, a.1) || p.contains(b.0, b.1) || p.edges.crosses_line(&d.bbox, a, b, true))
-                    && !p.holes.iter().any(|h| Self::Poly(h.clone()).contains_line(d))
+            Self::Poly(p) => p.intersects_line(d),
+            Self::Circle(c) => {
+                c.contains(a.0, a.1) || c.contains(b.0, b.1) || c.intersects_line(a, b)
             }
-            Self::Circle(c) => c.contains(a.0, a.1) || c.contains(b.0, b.1) || c.intersects_line(a, b),
         }
     }
 
@@ -370,16 +613,10 @@ impl Comp {
                     || Self::rect_edges_intersect(r, c, a)
             }
             Self::Line(e, _) => {
-                point_in_triangle(&d.bbox, e.first, a, b, c) || e.crosses_triangle(&d.bbox, a, b, c, true)
+                point_in_triangle(&d.bbox, e.first, a, b, c)
+                    || e.crosses_triangle(&d.bbox, a, b, c, true)
             }
-            Self::Poly(p) => {
-                (p.contains(a.0, a.1)
-                    || p.contains(b.0, b.1)
-                    || p.contains(c.0, c.1)
-                    || point_in_triangle(&d.bbox, p.edges.first, a, b, c)
-                    || p.edges.crosses_triangle(&d.bbox, a, b, c, true))
-                    && !p.holes.iter().any(|h| Self::Poly(h.clone()).contains_triangle(d))
-            }
+            Self::Poly(p) => p.intersects_triangle(d),
             Self::Circle(ci) => {
                 ci.contains(a.0, a.1)
                     || ci.contains(b.0, b.1)
@@ -396,15 +633,7 @@ impl Comp {
         match self {
             Self::Point(_) | Self::Line(..) => false,
             Self::Rect(r) => within_box(&d.bbox, r),
-            Self::Poly(p) => {
-                if disjoint_box(&p.bb, &d.bbox) {
-                    return false;
-                }
-                p.contains(d.a.0, d.a.1)
-                    && p.contains(d.b.0, d.b.1)
-                    && !p.edges.crosses_line(&d.bbox, d.a, d.b, false)
-                    && !p.holes.iter().any(|h| Self::Poly(h.clone()).intersects_line(d))
-            }
+            Self::Poly(p) => p.contains_line(d),
             Self::Circle(c) => {
                 !c.disjoint(&d.bbox) && c.contains(d.a.0, d.a.1) && c.contains(d.b.0, d.b.1)
             }
@@ -415,16 +644,7 @@ impl Comp {
         match self {
             Self::Point(_) | Self::Line(..) => false,
             Self::Rect(r) => within_box(&d.bbox, r),
-            Self::Poly(p) => {
-                if disjoint_box(&p.bb, &d.bbox) {
-                    return false;
-                }
-                p.contains(d.a.0, d.a.1)
-                    && p.contains(d.b.0, d.b.1)
-                    && p.contains(d.c.0, d.c.1)
-                    && !p.edges.crosses_triangle(&d.bbox, d.a, d.b, d.c, false)
-                    && !p.holes.iter().any(|h| Self::Poly(h.clone()).intersects_triangle(d))
-            }
+            Self::Poly(p) => p.contains_triangle(d),
             Self::Circle(c) => {
                 !c.disjoint(&d.bbox)
                     && c.contains(d.a.0, d.a.1)
@@ -437,10 +657,18 @@ impl Comp {
     fn within_point(&self, p: P) -> Wr {
         match self {
             Self::Point(q) => {
-                if *q == p { Wr::Candidate } else { Wr::Disjoint }
+                if *q == p {
+                    Wr::Candidate
+                } else {
+                    Wr::Disjoint
+                }
             }
             _ => {
-                if self.contains(p) { Wr::NotWithin } else { Wr::Disjoint }
+                if self.contains(p) {
+                    Wr::NotWithin
+                } else {
+                    Wr::Disjoint
+                }
             }
         }
     }
@@ -448,10 +676,18 @@ impl Comp {
     fn within_line(&self, d: &D) -> Wr {
         match self {
             Self::Point(_) => {
-                if self.intersects_line(d) { Wr::Candidate } else { Wr::Disjoint }
+                if self.intersects_line(d) {
+                    Wr::Candidate
+                } else {
+                    Wr::Disjoint
+                }
             }
-            Self::Line(e, _) => {
-                if d.ab && self.intersects_line(d) { Wr::NotWithin } else { let _ = e; Wr::Disjoint }
+            Self::Line(..) => {
+                if d.ab && self.intersects_line(d) {
+                    Wr::NotWithin
+                } else {
+                    Wr::Disjoint
+                }
             }
             Self::Rect(_) | Self::Poly(_) | Self::Circle(_) => {
                 if disjoint_box(&self.bbox(), &d.bbox) {
@@ -481,7 +717,11 @@ impl Comp {
 
     fn within_triangle(&self, d: &D) -> Wr {
         if let Self::Point(p) = self {
-            return if point_in_triangle(&d.bbox, *p, d.a, d.b, d.c) { Wr::Candidate } else { Wr::Disjoint };
+            return if point_in_triangle(&d.bbox, *p, d.a, d.b, d.c) {
+                Wr::Candidate
+            } else {
+                Wr::Disjoint
+            };
         }
         if disjoint_box(&self.bbox(), &d.bbox) {
             return Wr::Disjoint;
@@ -492,11 +732,18 @@ impl Comp {
             return Wr::NotWithin;
         }
         if let Self::Circle(ci) = self {
-            if (d.ab && ci.intersects_line(a, b)) || (d.bc && ci.intersects_line(b, c)) || (d.ca && ci.intersects_line(c, a)) {
+            if (d.ab && ci.intersects_line(a, b))
+                || (d.bc && ci.intersects_line(b, c))
+                || (d.ca && ci.intersects_line(c, a))
+            {
                 return Wr::NotWithin;
             }
             let center = (ci.cx, ci.cy);
-            return if point_in_triangle(&d.bbox, center, a, b, c) { Wr::Candidate } else { Wr::Disjoint };
+            return if point_in_triangle(&d.bbox, center, a, b, c) {
+                Wr::Candidate
+            } else {
+                Wr::Disjoint
+            };
         }
         let mut relation = Wr::Disjoint;
         for (flag, p, q) in [(d.ab, a, b), (d.bc, b, c), (d.ca, c, a)] {
@@ -516,19 +763,238 @@ impl Comp {
             Self::Poly(p) => p.edges.first,
             _ => (0.0, 0.0),
         };
-        if point_in_triangle(&d.bbox, probe, a, b, c) { Wr::Candidate } else { relation }
+        if point_in_triangle(&d.bbox, probe, a, b, c) {
+            Wr::Candidate
+        } else {
+            relation
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ComponentTree (port of Apache Lucene 10.6.0 `ComponentTree`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct CompNode {
+    comp: Comp,
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+    self_min_x: f64,
+    self_min_y: f64,
+    left: u32,
+    right: u32,
+}
+
+#[derive(Clone)]
+struct ComponentTree {
+    nodes: Vec<CompNode>,
+    root: u32,
+}
+
+impl ComponentTree {
+    fn new(comps: Vec<Comp>) -> Self {
+        let mut nodes: Vec<CompNode> = comps
+            .into_iter()
+            .map(|comp| {
+                let bb = comp.bbox();
+                CompNode {
+                    comp,
+                    min_x: bb[0],
+                    max_x: bb[1],
+                    min_y: bb[2],
+                    max_y: bb[3],
+                    self_min_x: bb[0],
+                    self_min_y: bb[2],
+                    left: NONE,
+                    right: NONE,
+                }
+            })
+            .collect();
+        if nodes.is_empty() {
+            return Self { nodes, root: NONE };
+        }
+        let len = nodes.len();
+        let root = Self::build(&mut nodes, 0, len, false);
+        if root != NONE {
+            let (mut min_x, mut min_y) = (nodes[root as usize].min_x, nodes[root as usize].min_y);
+            for n in &nodes {
+                min_x = min_x.min(n.self_min_x);
+                min_y = min_y.min(n.self_min_y);
+            }
+            nodes[root as usize].min_x = min_x;
+            nodes[root as usize].min_y = min_y;
+        }
+        Self { nodes, root }
+    }
+
+    fn build(nodes: &mut [CompNode], low: usize, high_excl: usize, split_x: bool) -> u32 {
+        if low >= high_excl {
+            return NONE;
+        }
+        let mid = (low + high_excl - 1) >> 1;
+        if low + 1 < high_excl {
+            let sub = &mut nodes[low..high_excl];
+            let local_mid = mid - low;
+            if split_x {
+                sub.select_nth_unstable_by(local_mid, |a, b| {
+                    a.min_x
+                        .total_cmp(&b.min_x)
+                        .then_with(|| a.max_x.total_cmp(&b.max_x))
+                });
+            } else {
+                sub.select_nth_unstable_by(local_mid, |a, b| {
+                    a.min_y
+                        .total_cmp(&b.min_y)
+                        .then_with(|| a.max_y.total_cmp(&b.max_y))
+                });
+            }
+        }
+        let left = Self::build(nodes, low, mid, !split_x);
+        let right = Self::build(nodes, mid + 1, high_excl, !split_x);
+        let mut max_x = nodes[mid].max_x;
+        let mut max_y = nodes[mid].max_y;
+        if left != NONE {
+            max_x = max_x.max(nodes[left as usize].max_x);
+            max_y = max_y.max(nodes[left as usize].max_y);
+        }
+        if right != NONE {
+            max_x = max_x.max(nodes[right as usize].max_x);
+            max_y = max_y.max(nodes[right as usize].max_y);
+        }
+        nodes[mid].left = left;
+        nodes[mid].right = right;
+        nodes[mid].max_x = max_x;
+        nodes[mid].max_y = max_y;
+        mid as u32
+    }
+
+    fn any_contains(&self, p: P) -> bool {
+        self.root != NONE && self.any_contains_node(self.root, p, false)
+    }
+
+    fn any_contains_node(&self, idx: u32, p: P, split_x: bool) -> bool {
+        let n = &self.nodes[idx as usize];
+        if p.1 <= n.max_y && p.0 <= n.max_x {
+            if n.comp.contains(p) {
+                return true;
+            }
+            if n.left != NONE && self.any_contains_node(n.left, p, !split_x) {
+                return true;
+            }
+            if n.right != NONE
+                && ((!split_x && p.1 >= n.self_min_y) || (split_x && p.0 >= n.self_min_x))
+            {
+                return self.any_contains_node(n.right, p, !split_x);
+            }
+        }
+        false
+    }
+
+    fn any_intersects_line(&self, d: &D) -> bool {
+        self.root != NONE && self.any_intersects_line_node(self.root, d, false)
+    }
+
+    fn any_intersects_line_node(&self, idx: u32, d: &D, split_x: bool) -> bool {
+        let n = &self.nodes[idx as usize];
+        if d.bbox[2] <= n.max_y && d.bbox[0] <= n.max_x {
+            if n.comp.intersects_line(d) {
+                return true;
+            }
+            if n.left != NONE && self.any_intersects_line_node(n.left, d, !split_x) {
+                return true;
+            }
+            if n.right != NONE
+                && ((!split_x && d.bbox[3] >= n.self_min_y)
+                    || (split_x && d.bbox[1] >= n.self_min_x))
+            {
+                return self.any_intersects_line_node(n.right, d, !split_x);
+            }
+        }
+        false
+    }
+
+    fn any_intersects_triangle(&self, d: &D) -> bool {
+        self.root != NONE && self.any_intersects_triangle_node(self.root, d, false)
+    }
+
+    fn any_intersects_triangle_node(&self, idx: u32, d: &D, split_x: bool) -> bool {
+        let n = &self.nodes[idx as usize];
+        if d.bbox[2] <= n.max_y && d.bbox[0] <= n.max_x {
+            if n.comp.intersects_triangle(d) {
+                return true;
+            }
+            if n.left != NONE && self.any_intersects_triangle_node(n.left, d, !split_x) {
+                return true;
+            }
+            if n.right != NONE
+                && ((!split_x && d.bbox[3] >= n.self_min_y)
+                    || (split_x && d.bbox[1] >= n.self_min_x))
+            {
+                return self.any_intersects_triangle_node(n.right, d, !split_x);
+            }
+        }
+        false
+    }
+
+    fn any_contains_line(&self, d: &D) -> bool {
+        self.root != NONE && self.any_contains_line_node(self.root, d, false)
+    }
+
+    fn any_contains_line_node(&self, idx: u32, d: &D, split_x: bool) -> bool {
+        let n = &self.nodes[idx as usize];
+        if d.bbox[2] <= n.max_y && d.bbox[0] <= n.max_x {
+            if n.comp.contains_line(d) {
+                return true;
+            }
+            if n.left != NONE && self.any_contains_line_node(n.left, d, !split_x) {
+                return true;
+            }
+            if n.right != NONE
+                && ((!split_x && d.bbox[3] >= n.self_min_y)
+                    || (split_x && d.bbox[1] >= n.self_min_x))
+            {
+                return self.any_contains_line_node(n.right, d, !split_x);
+            }
+        }
+        false
+    }
+
+    fn any_contains_triangle(&self, d: &D) -> bool {
+        self.root != NONE && self.any_contains_triangle_node(self.root, d, false)
+    }
+
+    fn any_contains_triangle_node(&self, idx: u32, d: &D, split_x: bool) -> bool {
+        let n = &self.nodes[idx as usize];
+        if d.bbox[2] <= n.max_y && d.bbox[0] <= n.max_x {
+            if n.comp.contains_triangle(d) {
+                return true;
+            }
+            if n.left != NONE && self.any_contains_triangle_node(n.left, d, !split_x) {
+                return true;
+            }
+            if n.right != NONE
+                && ((!split_x && d.bbox[3] >= n.self_min_y)
+                    || (split_x && d.bbox[1] >= n.self_min_x))
+            {
+                return self.any_contains_triangle_node(n.right, d, !split_x);
+            }
+        }
+        false
     }
 }
 
 /// A query shape ready to be related to documents.
 #[derive(Clone)]
 pub struct QueryShape {
-    comps: Vec<Comp>,
+    tree: ComponentTree,
     coder: Coder,
 }
 
 impl QueryShape {
-    /// Builds the components of the parts of a query shape.
+    /// Builds the component tree for the parts of a query shape.
     ///
     /// # Errors
     /// A part Lucene refuses to build.
@@ -541,16 +1007,32 @@ impl QueryShape {
                         *p
                     } else {
                         // The query floors the point first, the component then rounds it up.
-                        let (fx, fy) = (coder.dec_x(coder.enc_x(p.0)), coder.dec_y(coder.enc_y(p.1)));
+                        let (fx, fy) =
+                            (coder.dec_x(coder.enc_x(p.0)), coder.dec_y(coder.enc_y(p.1)));
                         (
-                            if fx == 180.0 { fx } else { coder.quantize_x_ceil(fx) },
-                            if fy == 90.0 { fy } else { coder.quantize_y_ceil(fy) },
+                            if fx == 180.0 {
+                                fx
+                            } else {
+                                coder.quantize_x_ceil(fx)
+                            },
+                            if fy == 90.0 {
+                                fy
+                            } else {
+                                coder.quantize_y_ceil(fy)
+                            },
                         )
                     }));
                 }
-                Part::Line(points) => comps.push(Comp::Line(Edges::new(points), bbox_of(points))),
+                Part::Line(points) => {
+                    comps.push(Comp::Line(EdgeTree::new(points), bbox_of(points)))
+                }
                 Part::Polygon { shell, holes } => comps.push(Comp::Poly(Poly::new(shell, holes))),
-                Part::Rect { min_x, max_x, min_y, max_y } => {
+                Part::Rect {
+                    min_x,
+                    max_x,
+                    min_y,
+                    max_y,
+                } => {
                     if coder.cartesian {
                         comps.push(Comp::Rect([*min_x, *max_x, *min_y, *max_y]));
                         continue;
@@ -582,17 +1064,30 @@ impl QueryShape {
         if comps.is_empty() {
             return Err("geometries must not be empty".to_owned());
         }
-        Ok(Self { comps, coder })
+        Ok(Self {
+            tree: ComponentTree::new(comps),
+            coder,
+        })
     }
 
     /// Bounding box `[min_x, max_x, min_y, max_y]` of the whole shape.
     #[must_use]
     pub fn bbox(&self) -> [f64; 4] {
-        self.comps.iter().fold(
-            [f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY],
-            |b, c| {
-                let c = c.bbox();
-                [b[0].min(c[0]), b[1].max(c[1]), b[2].min(c[2]), b[3].max(c[3])]
+        self.tree.nodes.iter().fold(
+            [
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+            ],
+            |b, n| {
+                let c = n.comp.bbox();
+                [
+                    b[0].min(c[0]),
+                    b[1].max(c[1]),
+                    b[2].min(c[2]),
+                    b[3].max(c[3]),
+                ]
             },
         )
     }
@@ -600,7 +1095,16 @@ impl QueryShape {
     /// Whether the shape is a single line or point (the only shapes `within` refuses).
     #[must_use]
     pub fn has_only_lines_or_points(&self) -> bool {
-        self.comps.iter().all(|c| matches!(c, Comp::Line(..) | Comp::Point(_)))
+        self.tree
+            .nodes
+            .iter()
+            .all(|n| matches!(n.comp, Comp::Line(..) | Comp::Point(_)))
+    }
+
+    /// Number of components in this query shape.
+    #[must_use]
+    pub fn num_components(&self) -> usize {
+        self.tree.nodes.len()
     }
 
     fn decode(&self, t: &Tri) -> D {
@@ -615,7 +1119,12 @@ impl QueryShape {
             ab: t.edge[0],
             bc: t.edge[1],
             ca: t.edge[2],
-            bbox: [a.0.min(b.0).min(cc.0), a.0.max(b.0).max(cc.0), a.1.min(b.1).min(cc.1), a.1.max(b.1).max(cc.1)],
+            bbox: [
+                a.0.min(b.0).min(cc.0),
+                a.0.max(b.0).max(cc.0),
+                a.1.min(b.1).min(cc.1),
+                a.1.max(b.1).max(cc.1),
+            ],
         }
     }
 
@@ -623,43 +1132,53 @@ impl QueryShape {
     #[must_use]
     pub fn matches_point(&self, p: P, relation: Relation) -> bool {
         match relation {
-            Relation::Intersects | Relation::Within => self.any(|c| c.contains(p)),
-            Relation::Disjoint => !self.any(|c| c.contains(p)),
+            Relation::Intersects | Relation::Within => self.tree.any_contains(p),
+            Relation::Disjoint => !self.tree.any_contains(p),
             Relation::Contains => {
-                self.comps.len() == 1 && self.comps[0].within_point(p) == Wr::Candidate
+                self.tree.nodes.len() == 1
+                    && self.tree.nodes[0].comp.within_point(p) == Wr::Candidate
             }
         }
     }
 
-    fn any(&self, f: impl Fn(&Comp) -> bool) -> bool {
-        self.comps.iter().any(f)
+    /// Whether a single triangle intersects the query shape (zero heap allocation).
+    #[must_use]
+    pub fn intersects_tri(&self, tri: &Tri) -> bool {
+        let d = self.decode(tri);
+        match d.kind {
+            TriKind::Point => self.tree.any_contains(d.a),
+            TriKind::Line => self.tree.any_intersects_line(&d),
+            TriKind::Triangle => self.tree.any_intersects_triangle(&d),
+        }
+    }
+
+    /// Whether a single triangle lies within the query shape (zero heap allocation).
+    #[must_use]
+    pub fn within_tri(&self, tri: &Tri) -> bool {
+        let d = self.decode(tri);
+        match d.kind {
+            TriKind::Point => self.tree.any_contains(d.a),
+            TriKind::Line => self.tree.any_contains_line(&d),
+            TriKind::Triangle => self.tree.any_contains_triangle(&d),
+        }
     }
 
     /// Whether a document with these triangles relates to the shape by `relation`.
     ///
     /// # Errors
-    /// `contains` of a shape with several components, which Lucene refuses.
+    /// Reserved for callers expecting a fallible relation check.
     pub fn matches(&self, tris: &[Tri], relation: Relation) -> Result<bool, String> {
         if tris.is_empty() {
             return Ok(false);
         }
-        let decoded: Vec<D> = tris.iter().map(|t| self.decode(t)).collect();
-        let intersects = |d: &D| match d.kind {
-            TriKind::Point => self.any(|c| c.contains(d.a)),
-            TriKind::Line => self.any(|c| c.intersects_line(d)),
-            TriKind::Triangle => self.any(|c| c.intersects_triangle(d)),
-        };
         Ok(match relation {
-            Relation::Intersects => decoded.iter().any(intersects),
-            Relation::Disjoint => !decoded.iter().any(intersects),
-            Relation::Within => decoded.iter().all(|d| match d.kind {
-                TriKind::Point => self.any(|c| c.contains(d.a)),
-                TriKind::Line => self.any(|c| c.contains_line(d)),
-                TriKind::Triangle => self.any(|c| c.contains_triangle(d)),
-            }),
+            Relation::Intersects => tris.iter().any(|t| self.intersects_tri(t)),
+            Relation::Disjoint => !tris.iter().any(|t| self.intersects_tri(t)),
+            Relation::Within => tris.iter().all(|t| self.within_tri(t)),
             Relation::Contains => {
-                // Several components: the document has to contain every one of them.
-                for comp in &self.comps {
+                let decoded: Vec<D> = tris.iter().map(|t| self.decode(t)).collect();
+                for n in &self.tree.nodes {
+                    let comp = &n.comp;
                     let mut candidate = false;
                     let mut within = true;
                     for d in &decoded {
