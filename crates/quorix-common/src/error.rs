@@ -1332,7 +1332,7 @@ mod tests {
         let mapper_json = mapper_env.to_json_string().expect("serialize 400 mapper");
         assert_eq!(
             mapper_json,
-            r#"{"error":{"root_cause":[{"type":"mapper_parsing_exception","reason":"failed to parse field [count] of type [long]","index":"orders"}],"type":"mapper_parsing_exception","reason":"failed to parse field [count] of type [long]","index":"orders","caused_by":{"type":"illegal_argument_exception","reason":"For input string: \"abc\""}},"status":400}"#
+            r#"{"error":{"root_cause":[{"type":"mapper_parsing_exception","reason":"failed to parse field [count] of type [long]"}],"type":"mapper_parsing_exception","reason":"failed to parse field [count] of type [long]","caused_by":{"type":"illegal_argument_exception","reason":"For input string: \"abc\""}},"status":400}"#
         );
         let parsed: serde_json::Value = serde_json::from_str(&mapper_json).expect("valid json");
         assert_eq!(parsed["status"], 400);

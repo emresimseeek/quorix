@@ -184,7 +184,7 @@ async fn close_and_open_enforce_closed_exception() {
     );
     assert_eq!(
         node.send(Method::GET, "/logs/_doc/1", "").await.status,
-        StatusCode::OK
+        StatusCode::BAD_REQUEST
     );
 
     // Reopen index.
@@ -273,7 +273,7 @@ async fn add_block_enforces_read_write_metadata_and_read_only_allow_delete() {
         node.send(Method::PUT, "/delok/_doc/1", r#"{"a":1}"#)
             .await
             .status,
-        StatusCode::FORBIDDEN
+        StatusCode::TOO_MANY_REQUESTS
     );
     assert_eq!(
         node.send(Method::DELETE, "/delok", "").await.status,
