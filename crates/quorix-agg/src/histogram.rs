@@ -1214,40 +1214,47 @@ fn check_field_fls(
 }
 
 /// Tells whether a document already counted for a bucket, so that several values of one
-/// document in the same bucket count it once.
+/// document in the same bucket count it once. It does nothing for a column with one value per
+/// document.
+#[derive(Default)]
 pub(crate) struct DocBucketDedup {
-    seg: usize,
-    doc: u32,
-    first: i64,
-    more: Vec<i64>,
-    live: bool,
+    multi_valued: bool,
+    doc: Option<u32>,
+    highest: i64,
+    seen: Vec<i64>,
 }
 
 impl DocBucketDedup {
-    pub(crate) fn new() -> Self {
-        Self {
-            seg: 0,
-            doc: 0,
-            first: 0,
-            more: Vec::new(),
-            live: false,
-        }
+    pub(crate) fn start_segment(
+        &mut self,
+        segment: &dyn SegmentReader,
+        field: &str,
+        sec: &SecurityContext,
+    ) {
+        self.multi_valued = segment
+            .field_id_by_name(field, sec)
+            .and_then(|fid| segment.agg_doc_values(fid, sec))
+            .is_some_and(|dv| dv.is_multi_valued());
+        self.doc = None;
     }
 
     #[inline]
-    pub(crate) fn first_time(&mut self, seg: usize, doc: u32, bucket: i64) -> bool {
-        if self.live && self.seg == seg && self.doc == doc {
-            if self.first == bucket || self.more.contains(&bucket) {
-                return false;
-            }
-            self.more.push(bucket);
-            return true;
+    pub(crate) fn first_time(&mut self, doc: u32, bucket: i64) -> bool {
+        !self.multi_valued || self.record(doc, bucket)
+    }
+
+    fn record(&mut self, doc: u32, bucket: i64) -> bool {
+        if self.doc != Some(doc) {
+            self.doc = Some(doc);
+            self.seen.clear();
+        } else if bucket <= self.highest && self.seen.contains(&bucket) {
+            return false;
         }
-        self.live = true;
-        self.seg = seg;
-        self.doc = doc;
-        self.first = bucket;
-        self.more.clear();
+        // Ascending values need no search.
+        if self.seen.is_empty() || bucket > self.highest {
+            self.highest = bucket;
+        }
+        self.seen.push(bucket);
         true
     }
 }
@@ -1435,7 +1442,7 @@ pub fn execute_histogram_agg(
 
     let mut raw_buckets: Vec<(i64, u64)> = Vec::new();
     let mut bucket_docs: HashMap<i64, Vec<Vec<u32>>> = HashMap::new();
-    let mut dedup = DocBucketDedup::new();
+    let mut dedup = DocBucketDedup::default();
 
     if use_dense {
         let span = span_i128 as usize;
@@ -1444,6 +1451,7 @@ pub fn execute_histogram_agg(
         let mut counts = vec![0_u64; span];
 
         for (seg_idx, segment) in segments.iter().enumerate() {
+            dedup.start_segment(segment.as_ref(), &spec.field, sec);
             crate::range_values::for_each_histogram_value(
                 seg_idx,
                 segment.as_ref(),
@@ -1463,7 +1471,7 @@ pub fn execute_histogram_agg(
                         return;
                     }
                     if b >= lo_idx && b <= hi_idx {
-                        if !dedup.first_time(seg_idx, doc_id, b) {
+                        if !dedup.first_time(doc_id, b) {
                             return;
                         }
                         counts[(b - lo_idx) as usize] += 1;
@@ -1490,6 +1498,7 @@ pub fn execute_histogram_agg(
         let entry_bytes = (core::mem::size_of::<i64>() + core::mem::size_of::<u64>() + 8) as u64;
 
         for (seg_idx, segment) in segments.iter().enumerate() {
+            dedup.start_segment(segment.as_ref(), &spec.field, sec);
             crate::range_values::for_each_histogram_value(
                 seg_idx,
                 segment.as_ref(),
@@ -1508,7 +1517,7 @@ pub fn execute_histogram_agg(
                     if outside_hard_bounds(spec, b, interval, offset) {
                         return;
                     }
-                    if !dedup.first_time(seg_idx, doc_id, b) {
+                    if !dedup.first_time(doc_id, b) {
                         return;
                     }
                     *map.entry(b).or_insert(0) += 1;
@@ -1822,7 +1831,8 @@ pub(crate) fn execute_date_histogram_agg_matched(
                             cursor.fill(base_doc, max_doc, mask);
                         }
                     };
-                    let mut dedup = DocBucketDedup::new();
+                    let mut dedup = DocBucketDedup::default();
+                    dedup.start_segment(segment.as_ref(), &spec.field, sec);
                     for_each_segment_i64(
                         0,
                         segment.as_ref(),
@@ -1837,7 +1847,7 @@ pub(crate) fn execute_date_histogram_agg_matched(
                                 return;
                             }
                             let b = ts.wrapping_sub(offset_ms).div_euclid(interval_ms);
-                            if dedup.first_time(0, doc_id, b) {
+                            if dedup.first_time(doc_id, b) {
                                 runs.add(b, 1);
                             }
                         },
@@ -1957,9 +1967,10 @@ pub(crate) fn execute_date_histogram_agg_matched(
                 let d = interval_ms as u64;
                 let fast_div = FastDivU64::new(d, (span as u64).saturating_mul(d));
                 let span_u64 = (span as u64).saturating_mul(d);
-                let mut dedup = DocBucketDedup::new();
+                let mut dedup = DocBucketDedup::default();
 
                 for (seg_idx, segment) in segments.iter().enumerate() {
+                    dedup.start_segment(segment.as_ref(), &spec.field, sec);
                     for_each_segment_i64(
                         seg_idx,
                         segment.as_ref(),
@@ -1976,7 +1987,7 @@ pub(crate) fn execute_date_histogram_agg_matched(
                             let delta = (ts.wrapping_sub(origin_ms)) as u64;
                             if delta < span_u64 {
                                 let idx = fast_div.div(delta) as usize;
-                                if !dedup.first_time(seg_idx, doc_id, idx as i64) {
+                                if !dedup.first_time(doc_id, idx as i64) {
                                     return;
                                 }
                                 counts[idx] += 1;
@@ -2005,9 +2016,10 @@ pub(crate) fn execute_date_histogram_agg_matched(
                 let mut reserved = 0_usize;
                 let entry_bytes =
                     (core::mem::size_of::<i64>() + core::mem::size_of::<u64>() + 8) as u64;
-                let mut dedup = DocBucketDedup::new();
+                let mut dedup = DocBucketDedup::default();
 
                 for (seg_idx, segment) in segments.iter().enumerate() {
+                    dedup.start_segment(segment.as_ref(), &spec.field, sec);
                     for_each_segment_i64(
                         seg_idx,
                         segment.as_ref(),
@@ -2023,7 +2035,7 @@ pub(crate) fn execute_date_histogram_agg_matched(
                             }
                             let b = (ts.wrapping_sub(offset_ms)).div_euclid(interval_ms);
                             let key_ms = b.saturating_mul(interval_ms).saturating_add(offset_ms);
-                            if !dedup.first_time(seg_idx, doc_id, b) {
+                            if !dedup.first_time(doc_id, b) {
                                 return;
                             }
                             *map.entry(key_ms).or_insert(0) += 1;
@@ -2085,8 +2097,9 @@ pub(crate) fn execute_date_histogram_agg_matched(
 
             // Range fields hold the bounds on the bucket key, which includes the last bucket.
             let range_slack = i64::from(is_range);
-            let mut dedup = DocBucketDedup::new();
+            let mut dedup = DocBucketDedup::default();
             for (seg_idx, segment) in segments.iter().enumerate() {
+                dedup.start_segment(segment.as_ref(), &spec.field, sec);
                 let mut on_ts = |doc_id: u32, ts: i64| {
                     if err_slot.is_some() {
                         return;
@@ -2100,7 +2113,7 @@ pub(crate) fn execute_date_histogram_agg_matched(
                     match step.floor(shifted, &tz) {
                         Ok(floored) => {
                             let key_ms = floored.saturating_add(offset_ms);
-                            if !is_range && !dedup.first_time(seg_idx, doc_id, key_ms) {
+                            if !is_range && !dedup.first_time(doc_id, key_ms) {
                                 return;
                             }
                             *map.entry(key_ms).or_insert(0) += 1;
@@ -2408,6 +2421,22 @@ impl UtcCalendarCounter {
         utc_calendar_bucket_index(ts.wrapping_sub(self.offset_ms), self.cal)
     }
 
+    /// Tells the buckets of one document apart, also outside the month table. `None` for a
+    /// value that is not counted.
+    fn dedup_key(&self, ts: i64) -> Option<i64> {
+        if let Some((hmin, hmax)) = self.hard_bounds_ms
+            && (ts < hmin || ts > hmax)
+        {
+            return None;
+        }
+        let shifted = ts.wrapping_sub(self.offset_ms);
+        match utc_calendar_bucket_index(shifted, self.cal) {
+            Some(idx) => i64::try_from(idx).ok(),
+            // Starts of buckets outside the table are far larger than any index.
+            None => floor_calendar_ms(shifted, self.cal, &TimeZone::UTC).ok(),
+        }
+    }
+
     /// Counts one value (any source), falling back to calendar arithmetic outside the table.
     #[inline]
     fn add_value(&mut self, ts: i64) -> QuorixResult<()> {
@@ -2569,7 +2598,8 @@ fn scan_utc_calendar_dense_segment(
         }
     } else {
         let mut err_slot: Option<QuorixError> = None;
-        let mut dedup = DocBucketDedup::new();
+        let mut dedup = DocBucketDedup::default();
+        dedup.start_segment(segment.as_ref(), field, sec);
         for_each_segment_i64(
             seg_idx,
             segment.as_ref(),
@@ -2578,8 +2608,9 @@ fn scan_utc_calendar_dense_segment(
             missing_ms,
             fill,
             |doc_id, ts| {
-                if let Some(b) = counter.bucket_of(ts)
-                    && !dedup.first_time(seg_idx, doc_id, b as i64)
+                if dedup.multi_valued
+                    && let Some(b) = counter.dedup_key(ts)
+                    && !dedup.first_time(doc_id, b)
                 {
                     return;
                 }
@@ -2999,7 +3030,9 @@ pub fn execute_auto_date_histogram_agg(
     } else {
         Vec::new()
     };
+    let mut dedup = DocBucketDedup::default();
     for (seg_idx, segment) in segments.iter().enumerate() {
+        dedup.start_segment(segment.as_ref(), &spec.field, sec);
         for_each_segment_i64(
             seg_idx,
             segment.as_ref(),
@@ -3009,6 +3042,9 @@ pub fn execute_auto_date_histogram_agg(
             fill_mask,
             |doc_id, ts| {
                 let g = starts.partition_point(|&s| s <= ts).saturating_sub(1);
+                if !dedup.first_time(doc_id, g as i64) {
+                    return;
+                }
                 counts[g] += 1;
                 if has_sub_aggs {
                     bucket_docs[g][seg_idx].push(doc_id);

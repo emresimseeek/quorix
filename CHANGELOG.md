@@ -26,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A sort with `numeric_type` compared the values before the conversion and only showed the converted ones. Values are now
   converted first, so equal ones fall through to the next sort key and `search_after` continues at the right document
   ([#40](https://github.com/emresimseeek/quorix/issues/40)).
+- `histogram`, `date_histogram` and `auto_date_histogram` counted a document several times when several of its values
+  fell into the same bucket.
 
 ## [1.0.0] - 2026-12-23
 

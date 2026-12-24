@@ -2056,8 +2056,9 @@ fn execute_variable_width_histogram(
     let mut bucket_docs: Vec<Vec<Vec<u32>>> = Vec::new();
     if !sub_aggs.is_empty() {
         bucket_docs = vec![vec![Vec::new(); segments.len()]; clusters.len()];
-        let mut dedup = crate::histogram::DocBucketDedup::new();
+        let mut dedup = crate::histogram::DocBucketDedup::default();
         for (seg_idx, segment) in segments.iter().enumerate() {
+            dedup.start_segment(segment.as_ref(), &spec.field, sec);
             crate::histogram::for_each_segment_f64(
                 seg_idx,
                 segment.as_ref(),
@@ -2069,7 +2070,7 @@ fn execute_variable_width_histogram(
                     let i = clusters.partition_point(|c| c.max < v);
                     if i < clusters.len()
                         && clusters[i].min <= v
-                        && dedup.first_time(seg_idx, doc, i as i64)
+                        && dedup.first_time(doc, i as i64)
                     {
                         bucket_docs[i][seg_idx].push(doc);
                     }
