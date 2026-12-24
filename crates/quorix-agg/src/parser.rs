@@ -1610,10 +1610,12 @@ impl<'a> AggParser<'a> {
                 }
             }
         }
-        let value = value
-            .ok_or_else(|| self.error_at_prev("[weighted_avg] aggregation requires [value]"))?;
-        let weight = weight
-            .ok_or_else(|| self.error_at_prev("[weighted_avg] aggregation requires [weight]"))?;
+        let value = value.ok_or_else(|| QuorixError::IllegalArgument {
+            reason: "[weighted_avg] aggregation requires [value]".to_owned(),
+        })?;
+        let weight = weight.ok_or_else(|| QuorixError::IllegalArgument {
+            reason: "[weighted_avg] aggregation requires [weight]".to_owned(),
+        })?;
         Ok(WeightedAvgSpec {
             value,
             weight,
@@ -2665,8 +2667,9 @@ impl<'a> AggParser<'a> {
         }
 
         let field = self.field_or_script(field, 0)?;
-        let interval = interval
-            .ok_or_else(|| self.error_at_prev("[histogram] aggregation requires [interval]"))?;
+        let interval = interval.ok_or_else(|| QuorixError::IllegalArgument {
+            reason: "[histogram] aggregation requires [interval]".to_owned(),
+        })?;
         Ok(HistogramSpec {
             field,
             interval,

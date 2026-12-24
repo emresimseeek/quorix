@@ -228,6 +228,14 @@ pub(crate) fn check_field_queries(meta: &IndexMetadata, query: &Query) -> Quorix
                         col: Some(1),
                         caused_by: None,
                     });
+                } else if let Some(ScoreFunctionKind::FieldValueFactor(fvf)) = &func.kind
+                    && fvf.missing.is_none()
+                    && meta.mapping.get_field_path(&fvf.field).is_none()
+                {
+                    return Err(query_shard(format!(
+                        "Unable to find a field mapper for field [{}]. No 'missing' value defined.",
+                        fvf.field
+                    )));
                 }
             }
         }
@@ -717,6 +725,14 @@ mod tests {
             ),
             (r#"{"range":{"b":{"gte":"5"}}}"#, false),
             (r#"{"range":{"b":{"gte":"true"}}}"#, true),
+            (
+                r#"{"function_score":{"field_value_factor":{"field":"nope"}}}"#,
+                false,
+            ),
+            (
+                r#"{"function_score":{"field_value_factor":{"field":"nope","missing":1}}}"#,
+                true,
+            ),
         ];
         for (json, should_ok) in cases {
             let q = quorix_query::parse_query_dsl_bytes(json.as_bytes()).unwrap();

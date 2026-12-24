@@ -14036,6 +14036,9 @@ fn check_agg_field_type(
         AggKind::Metric(MetricAggSpec::Percentiles(m)) => ("percentiles", &m.field),
         AggKind::Metric(MetricAggSpec::PercentileRanks(m)) => ("percentile_ranks", &m.field),
         AggKind::Metric(MetricAggSpec::GeoBounds(m)) => ("geo_bounds", &m.field),
+        AggKind::GeohashGrid(g) => ("geohash_grid", &g.field),
+        AggKind::GeotileGrid(g) => ("geotile_grid", &g.field),
+        AggKind::GeohexGrid(g) => ("geohex_grid", &g.field),
         AggKind::Metric(MetricAggSpec::MedianAbsoluteDeviation(m)) => {
             ("median_absolute_deviation", &m.field)
         }
@@ -14067,6 +14070,7 @@ fn check_agg_field_type(
     );
     let refused = match agg {
         "geo_bounds" => !geo && !matches!(kind, T::Text | T::MatchOnlyText | T::Binary),
+        "geohash_grid" | "geotile_grid" | "geohex_grid" => !geo,
         "histogram" => geo,
         _ => geo || range,
     };
