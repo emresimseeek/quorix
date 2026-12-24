@@ -571,7 +571,14 @@ impl CompiledSourceMutator {
         let inputs = Tier0Inputs::new().with_params(params_dv).with_ctx(ctx_dv);
         self.vm
             .execute(&self.bytecode, &mut self.arena, &inputs)
-            .map_err(map_script_err)?;
+            .map_err(|err| {
+                crate::script_exec::runtime_failure(
+                    &err,
+                    &self.source,
+                    &self.lang,
+                    self.arena.error_offset(),
+                )
+            })?;
         self.arena.map_remove(ctx, &k_source);
 
         let mut out = Vec::with_capacity(INGEST_META_KEYS.len());

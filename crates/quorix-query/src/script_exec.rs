@@ -1677,11 +1677,25 @@ impl CompiledSearchScript {
             self.used_tier1 = true;
             self.jit
                 .execute(t1, &mut self.arena, &inputs)
-                .map_err(map_script_err)?
+                .map_err(|err| {
+                    runtime_failure(
+                        &err,
+                        &self.original_source,
+                        &self.lang,
+                        self.arena.error_offset(),
+                    )
+                })?
         } else {
             self.vm
                 .execute(&self.tier0, &mut self.arena, &inputs)
-                .map_err(map_script_err)?
+                .map_err(|err| {
+                    runtime_failure(
+                        &err,
+                        &self.original_source,
+                        &self.lang,
+                        self.arena.error_offset(),
+                    )
+                })?
         };
 
         ensure_walkable(state_dv, &self.arena)?;

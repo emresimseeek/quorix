@@ -850,6 +850,7 @@ impl<'a, 'p> Lowering<'a, 'p> {
 
     fn finish(self, name: &str, arity: usize, span: Span) -> CompileResult<FunctionChunk> {
         let _ = span;
+        debug_assert_eq!(self.instructions.len(), self.positions.len());
         Ok(FunctionChunk {
             name: name.to_owned(),
             arity,
