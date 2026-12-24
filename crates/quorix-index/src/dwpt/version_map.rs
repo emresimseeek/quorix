@@ -1165,7 +1165,7 @@ impl LiveVersionMap {
     }
 
     /// Validates a delete and returns the version it will get when it allocates a sequence
-    /// number, or `None` when it will not (the document is missing).
+    /// number. Every valid delete (including of a missing document) is sequenced and persisted.
     pub(crate) fn delete_version_if_sequenced(
         &self,
         id: &str,
@@ -1180,16 +1180,8 @@ impl LiveVersionMap {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let existing = self.previous_state(&guard, id, hash, Presence::Unknown);
-        let (version, result) = self.validate_delete_entry(id, concurrency, existing.as_ref())?;
-        let sequenced = result == DeleteResultKind::Deleted
-            || matches!(
-                concurrency,
-                ConcurrencyCheck::Version {
-                    version_type: VersionType::External | VersionType::ExternalGte,
-                    ..
-                }
-            );
-        Ok(sequenced.then_some(version))
+        let (version, _result) = self.validate_delete_entry(id, concurrency, existing.as_ref())?;
+        Ok(Some(version))
     }
 
     /// Applies a delete of another copy or of the WAL with exactly its sequence number and,
@@ -1317,35 +1309,26 @@ impl LiveVersionMap {
                     (seq_no, next_version, result, tombstoned, true)
                 }
                 DeleteResultKind::NotFound => {
-                    let store_external_tombstone = matches!(
-                        concurrency,
-                        ConcurrencyCheck::Version {
-                            version_type: VersionType::External | VersionType::ExternalGte,
-                            ..
-                        }
+                    // OpenSearch InternalEngine.delete sequences every delete of a missing document,
+                    // records a tombstone (respecting index.gc_deletes), and replicates it.
+                    let seq_no = match reserved_seq_no {
+                        Some(seq_no) => seq_no,
+                        None => self.allocate_seq_no()?,
+                    };
+                    let now_ms = self.now_ms();
+                    guard.insert_deleted(
+                        id.into(),
+                        LiveVersionEntry {
+                            seq_no,
+                            primary_term,
+                            version: next_version,
+                            deleted: true,
+                            segment_ulid: None,
+                            doc_id: None,
+                        },
+                        now_ms,
                     );
-                    if store_external_tombstone {
-                        let seq_no = match reserved_seq_no {
-                            Some(seq_no) => seq_no,
-                            None => self.allocate_seq_no()?,
-                        };
-                        let now_ms = self.now_ms();
-                        guard.insert_deleted(
-                            id.into(),
-                            LiveVersionEntry {
-                                seq_no,
-                                primary_term,
-                                version: next_version,
-                                deleted: true,
-                                segment_ulid: None,
-                                doc_id: None,
-                            },
-                            now_ms,
-                        );
-                        (seq_no, next_version, result, None, true)
-                    } else {
-                        (SeqNo::UNASSIGNED, next_version, result, None, false)
-                    }
+                    (seq_no, next_version, result, None, true)
                 }
             }
         };
@@ -1882,7 +1865,7 @@ impl LiveVersionMap {
         let next_version = match concurrency {
             ConcurrencyCheck::None | ConcurrencyCheck::IfSeqNoAndTerm { .. } => match live_entry {
                 Some(entry) => entry.version.saturating_add(1),
-                None => existing.map_or(1, |entry| entry.version),
+                None => existing.map_or(1, |entry| entry.version.saturating_add(1)),
             },
             ConcurrencyCheck::Version {
                 version,
