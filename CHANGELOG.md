@@ -49,6 +49,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([#38](https://github.com/emresimseeek/quorix/issues/38)).
 - The scores of `span_near`, `span_or`, `span_containing` and `span_within` count overlapping and repeated matches like
   OpenSearch does ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- `intervals` queries with nested rules, `max_gaps` or filters score like OpenSearch, a hole of a removed word counts as a
+  gap, and a synonym of several words is matched as a phrase ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- `quote_field_suffix` is ignored for a field that has no such sub-field
+  ([#38](https://github.com/emresimseeek/quorix/issues/38)).
 - The score of `span_not` no longer counts the words of `exclude`, and `_explain` shows the score of span and `intervals`
   queries instead of 0 ([#38](https://github.com/emresimseeek/quorix/issues/38)).
 - `percentiles` lists its values from the lowest to the highest percent, `geotile_grid` orders cells with equal counts
