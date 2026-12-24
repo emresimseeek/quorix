@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Segments with an `ip`, `geo_point` or `geo_shape` field were never merged: `_forcemerge` failed, and in the background
   the number of segments and the space of deleted documents kept growing. No data was lost. Existing indices are merged
   after the update ([#65](https://github.com/emresimseeek/quorix/issues/65)).
+- A write that arrives while a new copy of an index is becoming in sync can no longer be acknowledged without
+  reaching that copy ([#66](https://github.com/emresimseeek/quorix/issues/66)).
 - `terms` with `min_doc_count: 0` on a numeric field returns a bucket for every value, also for those that no
   document of the bucket matched ([#62](https://github.com/emresimseeek/quorix/issues/62)).
 - `avg`, `sum`, `min`, `max`, `stats`, `extended_stats` and `median_absolute_deviation` refuse fields without numbers
