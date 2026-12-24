@@ -816,6 +816,28 @@ fn more_like_this_fails_closed_on_fls_and_hides_dls_documents() {
 }
 
 #[test]
+fn more_like_this_over_two_fields_table() {
+    let seg = build_segment(&mlt_docs(), &[], &[1]);
+    let sec = SecurityContext::unrestricted();
+    let cases = [
+        (
+            "shared term across both fields",
+            r#"{"more_like_this": {"fields": ["title", "body"], "like": "rust programming", "min_doc_freq": 1, "min_term_freq": 1}}"#,
+            true,
+        ),
+        (
+            "disjoint terms require min_should_match",
+            r#"{"more_like_this": {"fields": ["title", "body"], "like": "zzqqwwxx", "min_doc_freq": 1, "min_term_freq": 1}}"#,
+            false,
+        ),
+    ];
+    for (name, query, expect_hits) in cases {
+        let hits = exec_docs(&seg, query, &sec);
+        assert_eq!(!hits.is_empty(), expect_hits, "{name}: {hits:?}");
+    }
+}
+
+#[test]
 fn pinned_ranks_ids_in_exact_order_above_arbitrarily_large_organic_scores() {
     let seg = build_segment(&mlt_docs(), &[5], &[]);
     let sec = SecurityContext::unrestricted();

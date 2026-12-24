@@ -7180,4 +7180,24 @@ mod partial_date_range_tests {
                 .is_err()
         );
     }
+
+    #[test]
+    fn geo_bounding_box_errors_table() {
+        for (name, query) in [
+            (
+                "top below bottom",
+                r#"{"geo_bounding_box":{"loc":{"top":10.0,"bottom":20.0,"left":0.0,"right":10.0}}}"#,
+            ),
+            (
+                "zero height",
+                r#"{"geo_bounding_box":{"loc":{"top":10.0,"bottom":10.0,"left":0.0,"right":10.0}}}"#,
+            ),
+            (
+                "zero width",
+                r#"{"geo_bounding_box":{"loc":{"top":20.0,"bottom":10.0,"left":5.0,"right":5.0}}}"#,
+            ),
+        ] {
+            assert!(parse_query_dsl(query).is_err(), "{name}: {query}");
+        }
+    }
 }
