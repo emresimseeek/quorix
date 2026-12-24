@@ -74,13 +74,29 @@ fn check_field_value(meta: &IndexMetadata, field: &str, text: &str) -> QuorixRes
     };
     let trimmed = text.trim();
     match ft {
-        FieldType::Integer
-        | FieldType::Long
+        FieldType::Integer | FieldType::IntegerRange => {
+            if let Ok(v) = trimmed.parse::<i64>() {
+                if ft == FieldType::Integer && !(i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&v)
+                {
+                    return Err(query_shard(format!(
+                        "failed to create query: Value [{text}] is out of range for an integer"
+                    )));
+                }
+            } else if trimmed.parse::<f64>().is_err() {
+                return Err(QuorixError::query_creation_failed(
+                    QuorixError::IllegalArgument {
+                        reason: format!("For input string: \"{text}\""),
+                    },
+                ));
+            }
+        }
+        FieldType::Long
         | FieldType::Short
         | FieldType::Byte
-        | FieldType::IntegerRange
         | FieldType::LongRange => {
-            if trimmed.parse::<i64>().is_err() {
+            // OpenSearch accepts decimal representations like "5.0" on long fields and treats
+            // out-of-range byte/short literals as non-matching (200 hits=0).
+            if trimmed.parse::<i64>().is_err() && trimmed.parse::<f64>().is_err() {
                 return Err(QuorixError::query_creation_failed(
                     QuorixError::IllegalArgument {
                         reason: format!("For input string: \"{text}\""),
@@ -102,9 +118,7 @@ fn check_field_value(meta: &IndexMetadata, field: &str, text: &str) -> QuorixRes
                 ));
             }
         }
-        FieldType::Boolean
-            if !matches!(trimmed.to_ascii_lowercase().as_str(), "true" | "false") =>
-        {
+        FieldType::Boolean if !matches!(trimmed, "true" | "false") => {
             return Err(QuorixError::query_creation_failed(
                 QuorixError::IllegalArgument {
                     reason: format!(
