@@ -1221,7 +1221,8 @@ fn lower_multi_field_queries(
                     },
                     other => other,
                 })?;
-            lower_multi_field_queries(lowered, shard_stats, segments, sec, analyzers)
+            let sanitized = sanitize_query_string_lowered(lowered, segments, sec);
+            lower_multi_field_queries(sanitized, shard_stats, segments, sec, analyzers)
         }
         Query::SimpleQueryString(ref q) => {
             let lowered =
@@ -1682,8 +1683,9 @@ fn collect_plan_stats(
         }
         Query::QueryString(q) => {
             let lowered = crate::query_string::parse_query_string(q, segments, sec, analyzers)?;
+            let sanitized = sanitize_query_string_lowered(lowered, segments, sec);
             collect_plan_stats(
-                &lowered,
+                &sanitized,
                 shard_stats,
                 segments,
                 sec,
@@ -4531,8 +4533,9 @@ fn eval_query_window(
         Query::QueryString(q) => {
             let lowered =
                 crate::query_string::parse_query_string(q, &[ctx.segment], ctx.sec, ctx.analyzers)?;
+            let sanitized = sanitize_query_string_lowered(lowered, &[ctx.segment], ctx.sec);
             eval_query_window(
-                &lowered,
+                &sanitized,
                 base_doc,
                 active_mask,
                 needs_score,
@@ -5775,6 +5778,146 @@ pub(crate) fn is_constant_score_field_type(field_type: &str) -> bool {
 pub(crate) fn rejects_term_pattern_queries(field_type: &str) -> bool {
     is_numeric_field_type(field_type)
         || matches!(field_type, "date" | "date_nanos" | "ip" | "boolean")
+}
+
+fn qs_field_type<'a>(
+    field: &str,
+    segments: &[&'a dyn SegmentReader],
+    sec: &SecurityContext,
+) -> Option<(&'a str, Option<String>)> {
+    for seg in segments {
+        if let Some(fid) = seg.field_id_by_name(field, sec)
+            && let Some(fi) = seg.field_info(fid, sec)
+        {
+            return Some((fi.field_type.as_str(), seg.date_format(fid, sec)));
+        }
+    }
+    None
+}
+
+fn qs_range_bound_valid(bound: &RangeBound, field_type: &str, date_format: Option<&str>) -> bool {
+    let raw = match bound {
+        RangeBound::Unbounded => return true,
+        RangeBound::Included(v) | RangeBound::Excluded(v) => v,
+    };
+    let s = match raw {
+        crate::dsl::RangeValue::Keyword(s) => s.as_str(),
+        _ => return true,
+    };
+    match field_type {
+        "geo_point" | "geo_shape" => false,
+        "date" | "date_nanos" => match date_format {
+            Some(fmt) => quorix_index::parse_date_with_format(s, fmt).is_some(),
+            None => {
+                quorix_index::parse_explicit_date_str(s).is_some()
+                    || quorix_index::parse_explicit_date_epoch_millis(s).is_some()
+            }
+        },
+        "ip" => s.parse::<std::net::IpAddr>().is_ok(),
+        "boolean" => matches!(s, "true" | "false"),
+        "integer" | "long" | "short" | "byte" | "float" | "double" | "half_float"
+        | "scaled_float" => crate::float_lit::parse_java_f64(s).is_ok(),
+        _ => true,
+    }
+}
+
+/// Replaces `query_string`-lowered wildcards/prefixes on non-pattern fields and unparsable range
+/// bounds on typed fields with `MatchNone`, matching OpenSearch's lenient `query_string` behavior.
+fn sanitize_query_string_lowered(
+    query: Query,
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+) -> Query {
+    match query {
+        Query::Wildcard(ref w) => {
+            if let Some((ft, _)) = qs_field_type(&w.field, segments, sec)
+                && !matches!(
+                    ft,
+                    "text"
+                        | "keyword"
+                        | "match_only_text"
+                        | "wildcard"
+                        | "constant_keyword"
+                        | "flat_object"
+                        | "derived"
+                )
+            {
+                return Query::MatchNone(crate::dsl::MatchNoneQuery {});
+            }
+            query
+        }
+        Query::Prefix(ref p) => {
+            if let Some((ft, _)) = qs_field_type(&p.field, segments, sec)
+                && !matches!(
+                    ft,
+                    "text"
+                        | "keyword"
+                        | "match_only_text"
+                        | "wildcard"
+                        | "constant_keyword"
+                        | "flat_object"
+                        | "derived"
+                )
+            {
+                return Query::MatchNone(crate::dsl::MatchNoneQuery {});
+            }
+            query
+        }
+        Query::Range(ref r) => {
+            if let Some((ft, df)) = qs_field_type(&r.field, segments, sec)
+                && (!qs_range_bound_valid(&r.lower, ft, df.as_deref())
+                    || !qs_range_bound_valid(&r.upper, ft, df.as_deref()))
+            {
+                return Query::MatchNone(crate::dsl::MatchNoneQuery {});
+            }
+            query
+        }
+        Query::Bool(mut b) => {
+            b.must = b
+                .must
+                .into_iter()
+                .map(|c| sanitize_query_string_lowered(c, segments, sec))
+                .collect();
+            b.filter = b
+                .filter
+                .into_iter()
+                .map(|c| sanitize_query_string_lowered(c, segments, sec))
+                .collect();
+            b.should = b
+                .should
+                .into_iter()
+                .map(|c| sanitize_query_string_lowered(c, segments, sec))
+                .collect();
+            b.must_not = b
+                .must_not
+                .into_iter()
+                .map(|c| sanitize_query_string_lowered(c, segments, sec))
+                .collect();
+            Query::Bool(b)
+        }
+        Query::DisMax(mut d) => {
+            d.queries = d
+                .queries
+                .into_iter()
+                .map(|c| sanitize_query_string_lowered(c, segments, sec))
+                .collect();
+            Query::DisMax(d)
+        }
+        Query::ConstantScore(mut c) => {
+            *c.filter = sanitize_query_string_lowered(*c.filter, segments, sec);
+            Query::ConstantScore(c)
+        }
+        Query::Boosting(mut b) => {
+            *b.positive = sanitize_query_string_lowered(*b.positive, segments, sec);
+            *b.negative = sanitize_query_string_lowered(*b.negative, segments, sec);
+            Query::Boosting(b)
+        }
+        Query::Nested(mut n) => {
+            *n.query = sanitize_query_string_lowered(*n.query, segments, sec);
+            Query::Nested(n)
+        }
+        other => other,
+    }
 }
 
 pub(crate) fn term_pattern_type_error(kind: &str, field: &str, field_type: &str) -> QuorixError {

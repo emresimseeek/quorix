@@ -256,6 +256,29 @@ pub(crate) fn check_field_queries(meta: &IndexMetadata, query: &Query) -> Quorix
                     },
                 ));
             }
+            if matches!(
+                meta.mapping.get_field_path(&q.field).map(|f| f.field_type),
+                Some(FieldType::Boolean)
+            ) {
+                for bound in [&q.lower, &q.upper] {
+                    if let RangeBound::Included(value) | RangeBound::Excluded(value) = bound {
+                        let raw = match value {
+                            RangeValue::Keyword(s) => s.as_str(),
+                            RangeValue::Int(v) => {
+                                return Err(query_shard(format!(
+                                    "failed to create query: Can't parse boolean value [{v}], expected [true] or [false]"
+                                )));
+                            }
+                            _ => continue,
+                        };
+                        if !matches!(raw, "true" | "false") {
+                            return Err(query_shard(format!(
+                                "failed to create query: Can't parse boolean value [{raw}], expected [true] or [false]"
+                            )));
+                        }
+                    }
+                }
+            }
             if is_unsigned_long(meta, &q.field) {
                 for bound in [&q.lower, &q.upper] {
                     if let RangeBound::Included(value) | RangeBound::Excluded(value) = bound {
@@ -340,7 +363,7 @@ pub(crate) fn check_field_queries(meta: &IndexMetadata, query: &Query) -> Quorix
         }
         Query::MatchPhrase(q) => {
             check_field_query(meta, "match_phrase", &q.field)?;
-            if is_range_field_type(meta, &q.field) {
+            if is_range_field_type(meta, &q.field) || is_date_field_type(meta, &q.field) {
                 check_field_value(meta, &q.field, &q.query)?;
             }
         }
@@ -360,7 +383,10 @@ pub(crate) fn check_field_queries(meta: &IndexMetadata, query: &Query) -> Quorix
                     let field = strip_field_boost(field_spec);
                     if !field.contains('*') {
                         check_field_query(meta, kind, field)?;
-                        if is_range_field_type(meta, field) {
+                        if is_range_field_type(meta, field)
+                            || (q.query_type == MultiMatchType::Phrase
+                                && is_date_field_type(meta, field))
+                        {
                             check_field_value(meta, field, &q.query)?;
                         }
                     }
@@ -444,6 +470,13 @@ pub(crate) fn check_field_queries(meta: &IndexMetadata, query: &Query) -> Quorix
         _ => {}
     }
     Ok(())
+}
+
+fn is_date_field_type(meta: &IndexMetadata, field: &str) -> bool {
+    matches!(
+        meta.mapping.get_field_path(field).map(|f| f.field_type),
+        Some(FieldType::Date | FieldType::DateNanos)
+    )
 }
 
 fn no_range_field_type(meta: &IndexMetadata, field: &str) -> Option<&'static str> {
