@@ -2261,7 +2261,14 @@ where
 {
     match value {
         serde_json::Value::Object(map) => {
-            for key in ["script", "minimum_should_match_script"] {
+            for key in [
+                "script",
+                "minimum_should_match_script",
+                "init_script",
+                "map_script",
+                "combine_script",
+                "reduce_script",
+            ] {
                 if let Some(serde_json::Value::Object(script_obj)) = map.get_mut(key)
                     && let Some(id) = script_obj
                         .get("id")

@@ -152,3 +152,20 @@ fn holt_winters_smooths_a_window_that_holds_two_seasons() {
         }
     }
 }
+
+#[test]
+fn a_text_or_a_list_as_buckets_path_names_the_variables() {
+    let seg = multi_segment(&[&[1.0], &[2.0]], &[&[0], &[0]]);
+    let out = run(
+        &[seg],
+        r#"{"h": {"histogram": {"field": "n", "interval": 10}, "aggs": {
+            "s": {"sum": {"field": "n"}},
+            "one": {"bucket_script": {"buckets_path": "s", "script": "params._value * 2"}},
+            "two": {"bucket_script": {"buckets_path": ["s", "_count"],
+                                      "script": "params._value0 + params._value1"}}
+        }}}"#,
+    );
+    let out: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+    assert_eq!(out["h"]["buckets"][0]["one"]["value"], 6.0);
+    assert_eq!(out["h"]["buckets"][0]["two"]["value"], 5.0);
+}

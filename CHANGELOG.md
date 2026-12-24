@@ -34,6 +34,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `moving_avg` accepts the model `holt_winters`; `moving_fn` can call `MovingFunctions.holtWinters`.
 - `has_child` and `has_parent` inside `filter`, `filters` and `adjacency_matrix` aggregations, in a `post_filter`, and in the
   query of a request with aggregations only joined documents of the same segment.
+- `bucket_script` and `bucket_selector` accept a text or a list as `buckets_path`.
+- `scripted_metric` did not resolve stored scripts, and a parameter named both by the aggregation and by one of its scripts is
+  now an error.
 
 ## [1.0.0] - 2026-12-23
 

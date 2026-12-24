@@ -214,3 +214,34 @@ async fn joins_in_filters_reach_relatives_in_other_segments() {
     assert_eq!(out["hits"]["total"]["value"], 1);
     n.shutdown().await;
 }
+
+#[tokio::test]
+async fn scripted_metric_takes_stored_and_inline_script_objects() {
+    let n = node().await;
+    index(
+        &n,
+        json!({"v": {"type": "integer"}}),
+        &[&[("1", json!({"v": 3})), ("2", json!({"v": 4}))]],
+    )
+    .await;
+    let r = n
+        .send(
+            "PUT",
+            "/_scripts/add",
+            r#"{"script":{"lang":"painless","source":"state.s.add(doc['v'].value * params.k)"}}"#,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    let out = search(
+        &n,
+        json!({"size": 0, "aggs": {"m": {"scripted_metric": {
+            "init_script": {"source": "state.s = []"},
+            "map_script": {"id": "add", "params": {"k": 10}},
+            "combine_script": {"source": "long t = 0; for (x in state.s) { t += x } return t"},
+            "reduce_script": {"source": "long t = 0; for (x in states) { t += x } return t"}
+        }}}}),
+    )
+    .await;
+    assert_eq!(out["aggregations"]["m"]["value"], 70);
+    n.shutdown().await;
+}
