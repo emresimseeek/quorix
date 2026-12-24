@@ -316,12 +316,106 @@ async fn keyed_histograms_keep_the_order_of_the_request() {
     // The text is read, since a parsed object has no order of its own.
     let keyed = json!({"field": "n", "interval": 2, "keyed": true, "order": {"_key": "desc"}});
     // `top_hits` makes the answer be read and written again.
-    for aggs in [json!({}), json!({"t": {"top_hits": {"size": 1}}})] {
-        let body = json!({"size": 0, "aggs": {"h": {"histogram": keyed, "aggs": aggs}}});
-        let reply = n.send("POST", "/idx/_search", &body.to_string()).await;
+    let top = json!({"t": {"top_hits": {"size": 1}}});
+    // `typed_keys` renames the aggregations and `meta` adds to them after they were written.
+    for (query, histogram) in [
+        ("", json!({"histogram": keyed})),
+        ("", json!({"histogram": keyed, "aggs": top})),
+        ("?typed_keys=true", json!({"histogram": keyed, "aggs": top})),
+        ("", json!({"histogram": keyed, "meta": {"m": 1}})),
+    ] {
+        let body = json!({"size": 0, "aggs": {"h": histogram}});
+        let path = format!("/idx/_search{query}");
+        let reply = n.send("POST", &path, &body.to_string()).await;
         let text = String::from_utf8_lossy(&reply.body).into_owned();
         let at = |key: &str| text.find(&format!("\"{key}\":{{")).expect("bucket");
         assert!(at("4.0") < at("2.0") && at("2.0") < at("0.0"), "{text}");
     }
+    n.shutdown().await;
+}
+
+#[tokio::test]
+async fn numeric_terms_keep_unmatched_values_with_min_doc_count_zero() {
+    let n = node().await;
+    index(
+        &n,
+        json!({"n": {"type": "long"}}),
+        &[&[("1", json!({"n": 1})), ("2", json!({"n": 2}))]],
+    )
+    .await;
+    let out = search(
+        &n,
+        json!({"size": 0, "aggs": {"w": {"filter": {"match_none": {}}, "aggs": {
+            "t": {"terms": {"field": "n", "min_doc_count": 0}}
+        }}}}),
+    )
+    .await;
+    assert_eq!(
+        out["aggregations"]["w"]["t"]["buckets"],
+        json!([{"key": 1, "doc_count": 0}, {"key": 2, "doc_count": 0}])
+    );
+    n.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_empty_index_formats_and_refuses_as_its_mapping_says() {
+    let n = node().await;
+    index(
+        &n,
+        json!({
+            "d": {"type": "date", "format": "yyyy-MM-dd"},
+            "b": {"type": "boolean"},
+            "k": {"type": "keyword"}
+        }),
+        &[],
+    )
+    .await;
+    let out = search(
+        &n,
+        json!({"size": 0, "aggs": {
+            "d": {"sum": {"field": "d"}},
+            "b": {"sum": {"field": "b"}},
+            "r": {"date_range": {"field": "d", "ranges": [{"to": "2024-03-01"}]}}
+        }}),
+    )
+    .await;
+    let aggs = &out["aggregations"];
+    assert_eq!(aggs["d"]["value_as_string"], "1970-01-01", "{aggs}");
+    assert_eq!(aggs["b"]["value_as_string"], "false", "{aggs}");
+    assert_eq!(
+        aggs["r"]["buckets"][0]["to_as_string"], "2024-03-01",
+        "{aggs}"
+    );
+
+    for (body, reason) in [
+        (
+            json!({"avg": {"field": "k"}}),
+            "Field [k] of type [keyword] is not supported for aggregation [avg]",
+        ),
+        (
+            json!({"median_absolute_deviation": {"field": "d"}}),
+            "Field [d] of type [date] is not supported for aggregation [median_absolute_deviation]",
+        ),
+        (
+            json!({"missing": {"field": "nope"},
+                "aggs": {"v": {"variable_width_histogram": {"field": "d", "buckets": 2}}}}),
+            "[variable_width_histogram] cannot be nested",
+        ),
+    ] {
+        let body = json!({"size": 0, "aggs": {"m": body}}).to_string();
+        let r = n.send("POST", "/idx/_search", &body).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.json());
+        assert!(r.json().to_string().contains(reason), "{}", r.json());
+    }
+
+    let body = json!({"size": 0, "aggs": {"m": {"scripted_metric": {
+        "map_script": {"id": "nobody"}, "combine_script": "1", "reduce_script": "1"
+    }}}});
+    let r = n.send("POST", "/idx/_search", &body.to_string()).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.json());
+    assert_eq!(
+        r.json()["error"]["root_cause"][0]["type"],
+        "resource_not_found_exception"
+    );
     n.shutdown().await;
 }

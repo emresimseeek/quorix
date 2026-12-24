@@ -180,6 +180,7 @@ impl Replicator {
             .map(|node| (node, true))
             .chain(targets.recovering.iter().map(|node| (node, false)));
         for (node, in_sync) in copies {
+            let joining = targets.joining.contains(node);
             let network = Arc::clone(&self.core.network);
             let (node, head, frames) = (node.clone(), Arc::clone(&head), Arc::clone(&frames));
             let timeout = call_timeout;
@@ -189,6 +190,7 @@ impl Replicator {
                     CopyReport {
                         node,
                         in_sync,
+                        joining,
                         result,
                     }
                 },
@@ -258,6 +260,42 @@ impl Replicator {
                 primary: false,
             });
         }
+        for (node, error) in verdict.missed_joining {
+            self.core.logger.warn(
+                "replication",
+                "copy_failed",
+                &[
+                    ("index", &index),
+                    ("node", node.as_str()),
+                    ("error", &error.to_string()),
+                ],
+            );
+            match self
+                .fail_joining_copy(batch.uuid, &node, targets.term, deadline)
+                .await
+            {
+                Ok(version) => tracker.mark_failed(&node, version),
+                Err(err) => {
+                    // No suspension: the copy stays needed by every write of this term. It
+                    // lacks these operations, so it must fail if the state lists it anyway.
+                    tracker.cancel_recovering_target(&node);
+                    self.core.logger.warn(
+                        "replication",
+                        "copy_failure_not_committed",
+                        &[("index", &index), ("error", &err.to_string())],
+                    );
+                    return Err(unconfirmed(
+                        &index,
+                        "the failure of a copy that was about to be in sync could not be recorded",
+                    ));
+                }
+            };
+            failures.push(CopyFailure {
+                node: node.to_string(),
+                error,
+                primary: false,
+            });
+        }
         if all_confirmed {
             self.sync_for(tracker).note_sent(targets.global_checkpoint);
         }
@@ -268,6 +306,36 @@ impl Replicator {
             successful: 1u32.saturating_add(verdict.confirmed),
             failed: failures,
         })
+    }
+
+    /// Fails a copy whose `CopyStarted` was proposed and may or may not be committed. A
+    /// `CopyFailed` of a copy that is still recovering changes nothing, so the copy is first
+    /// put in sync for good and then failed. Returns the version of the state with the failure.
+    async fn fail_joining_copy(
+        &self,
+        uuid: IndexUuid,
+        node: &NodeId,
+        term: u64,
+        deadline: Instant,
+    ) -> QuorixResult<u64> {
+        let delta = ClusterStateDelta::CopyStarted {
+            index_uuid: uuid,
+            node_id: node.clone(),
+            primary_term: term,
+        };
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        match self
+            .core
+            .raft
+            .apply_delta_at_leader(delta, &self.core.forwarder, timeout)
+            .await
+        {
+            // A conflict: the copy is not recovering any more, or the term is over, which the
+            // failure below finds out.
+            Ok(_) | Err(QuorixError::VersionConflict { .. }) => {}
+            Err(err) => return Err(err),
+        }
+        self.commit_copy_failed_at(uuid, node, term, deadline).await
     }
 
     /// Commits `CopyFailed` for `node` in term `term`, retrying over leader changes until

@@ -644,3 +644,11 @@ fn fail_closed_dls_and_fls_enforced() {
         "expected Forbidden, got {err:?}"
     );
 }
+
+#[test]
+fn a_top_hit_without_index_and_routing_is_still_read() {
+    // Results of an older node name neither.
+    let hit: quorix_agg::TopHitEntry =
+        serde_json::from_str(r#"{"_id":"1","_score":null}"#).expect("older hit");
+    assert_eq!((hit.index, hit.routing), (None, None));
+}

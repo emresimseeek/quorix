@@ -2314,6 +2314,9 @@ pub struct TopHitsTotal {
 /// Single document entry inside `top_hits.hits.hits`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TopHitEntry {
+    /// Index the document lives in (`_index`); absent in results of nodes that did not send it.
+    #[serde(rename = "_index", default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<String>,
     /// Document identifier (`_id`).
     #[serde(rename = "_id")]
     pub id: String,
@@ -2329,6 +2332,9 @@ pub struct TopHitEntry {
     /// Optional primary term when `seq_no_primary_term: true`.
     #[serde(rename = "_primary_term", skip_serializing_if = "Option::is_none")]
     pub primary_term: Option<u64>,
+    /// Routing the document was written with (`_routing`).
+    #[serde(rename = "_routing", default, skip_serializing_if = "Option::is_none")]
+    pub routing: Option<String>,
     /// Optional raw/projected `_source` JSON payload.
     #[serde(rename = "_source", skip_serializing_if = "Option::is_none")]
     pub source: Option<RawJsonSource>,

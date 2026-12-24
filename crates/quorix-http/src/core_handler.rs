@@ -38,10 +38,11 @@ use crate::sax::{
     parse_document_dedup,
 };
 use crate::search_dsl::{
-    ParsedSearch, TopHitsExtras, apply_typed_keys_to_aggregations, enrich_top_hits_in_aggregations,
-    inject_top_hits_index_in_aggregations, parse_count_request_with_limit, parse_msearch_items,
-    parse_search_request_with_limit, rewrite_stored_scripts_in_body, source_filter_from_params,
-    write_count_response, write_hits, write_msearch_error, write_search_response,
+    ParsedSearch, TopHitKey, TopHitsExtras, apply_typed_keys_to_aggregations,
+    enrich_top_hits_in_aggregations, inject_top_hits_index_in_aggregations,
+    parse_count_request_with_limit, parse_msearch_items, parse_search_request_with_limit,
+    rewrite_stored_scripts_in_body, source_filter_from_params, write_count_response, write_hits,
+    write_msearch_error, write_search_response,
 };
 use crate::server::{
     FullBytesBody, HttpHandler, HttpRequestContext, error_envelope_response, error_response,
@@ -2069,7 +2070,8 @@ impl SearchRun<'_> {
         &self,
         request: &SearchRequest,
         spec: &quorix_agg::TopHitsSpec,
-        keys: &[&String],
+        index: &str,
+        keys: &[&TopHitKey],
         found: &mut TopHitsExtras,
     ) -> QuorixResult<()> {
         let mut wanted = serde_json::Map::new();
@@ -2091,7 +2093,7 @@ impl SearchRun<'_> {
         // Root ids by nested path.
         let mut paths: BTreeMap<String, Vec<&str>> = BTreeMap::new();
         for key in keys {
-            let Some((id, place)) = key.split_once('\0') else {
+            let Some(place) = &key.nested else {
                 continue;
             };
             let mut level = serde_json::from_str::<serde_json::Value>(place).ok();
@@ -2103,7 +2105,7 @@ impl SearchRun<'_> {
                 path.push(field.to_owned());
                 level = entry.get_mut("_nested").map(serde_json::Value::take);
             }
-            paths.entry(path.join(".")).or_default().push(id);
+            paths.entry(path.join(".")).or_default().push(&key.id);
         }
         // Every nested document of a root, not only the first few.
         wanted.insert("name".to_owned(), "_top".into());
@@ -2161,9 +2163,10 @@ impl SearchRun<'_> {
                         .flatten()
                         .filter_map(serde_json::Value::as_object)
                     {
-                        if let Some(key) = crate::search_dsl::top_hit_key(hit)
+                        if let Some(mut key) = crate::search_dsl::top_hit_key(hit)
                             && let Some(fields) = hit.get("fields")
                         {
+                            index.clone_into(&mut key.index);
                             let extra =
                                 serde_json::Map::from_iter([("fields".to_owned(), fields.clone())]);
                             found.insert(key, extra);
@@ -2177,24 +2180,51 @@ impl SearchRun<'_> {
 
     /// Runs the normal search over the documents a `top_hits` aggregation returned, so its hits
     /// get highlights, explanations, script fields, formatted fields and versions from the same
-    /// code as the hits of the search itself. The scope and security context are those of the
-    /// request.
+    /// code as the hits of the search itself. Every index is searched on its own, because two
+    /// of them may hold the same `_id`; the security context is that of the request.
     fn top_hits_extras(
         &self,
         request: &SearchRequest,
         spec: &quorix_agg::TopHitsSpec,
-        ids: &[String],
+        keys: &[TopHitKey],
     ) -> QuorixResult<TopHitsExtras> {
+        let mut by_index: BTreeMap<&str, Vec<&TopHitKey>> = BTreeMap::new();
+        for key in keys {
+            by_index.entry(&key.index).or_default().push(key);
+        }
+        let mut found = TopHitsExtras::new();
+        for (index, keys) in by_index {
+            let Some(position) = self.scope.indices.iter().position(|name| name == index) else {
+                continue;
+            };
+            let scope = self.scope.restrict(&[position]);
+            let run = SearchRun {
+                scope: &scope,
+                ..*self
+            };
+            run.index_top_hits_extras(request, spec, index, &keys, &mut found)?;
+        }
+        Ok(found)
+    }
+
+    /// [`Self::top_hits_extras`] for the hits of the one index of the scope.
+    fn index_top_hits_extras(
+        &self,
+        request: &SearchRequest,
+        spec: &quorix_agg::TopHitsSpec,
+        index: &str,
+        keys: &[&TopHitKey],
+        found: &mut TopHitsExtras,
+    ) -> QuorixResult<()> {
         let raw = |text: &Option<String>| {
             text.as_deref()
                 .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok())
         };
-        let mut found = TopHitsExtras::new();
         let chunk = request.max_result_window.clamp(1, 1000);
-        let (nested_keys, ids): (Vec<&String>, Vec<&String>) =
-            ids.iter().partition(|key| key.contains('\0'));
-        self.nested_top_hits_extras(request, spec, &nested_keys, &mut found)?;
-        let mut unique: Vec<&String> = ids;
+        let (nested_keys, root_keys): (Vec<&TopHitKey>, Vec<&TopHitKey>) =
+            keys.iter().partition(|key| key.nested.is_some());
+        self.nested_top_hits_extras(request, spec, index, &nested_keys, found)?;
+        let mut unique: Vec<&String> = root_keys.iter().map(|key| &key.id).collect();
         unique.sort();
         unique.dedup();
         for part in unique.chunks(chunk) {
@@ -2285,10 +2315,17 @@ impl SearchRun<'_> {
                         extra.insert(key.to_owned(), value);
                     }
                 }
-                found.insert(id.to_owned(), extra);
+                found.insert(
+                    TopHitKey {
+                        index: index.to_owned(),
+                        id: id.to_owned(),
+                        nested: None,
+                    },
+                    extra,
+                );
             }
         }
-        Ok(found)
+        Ok(())
     }
 
     /// Limits a result to the first `limit` matching documents.
@@ -2577,12 +2614,25 @@ pub(crate) fn run_search(
         None
     };
     let effective_body = percolated.as_deref().unwrap_or(effective_body);
+    // Like any other shard failure, a script nobody stored is reported once the indices are known.
+    let missing_script = crate::search_dsl::missing_metric_script(effective_body);
+    let parsed_body = match &missing_script {
+        Some(_) => b"{}",
+        None => effective_body,
+    };
     let (mut parsed, shard_parse_error) = match parse_search_request_with_limit(
-        effective_body,
+        parsed_body,
         params,
         engine.bool_max_clause_count(),
     ) {
-        Ok(parsed) => (parsed, None),
+        Ok(parsed) => (
+            parsed,
+            missing_script.map(|id| QuorixError::ResourceNotFound {
+                resource_type: "script".to_owned(),
+                reason: format!("unable to find script [{id}] in cluster state"),
+                resource_id: id,
+            }),
+        ),
         Err(err) if crate::query_param_errors::raised_on_shards(&err) => (
             parse_search_request_with_limit(b"{}", params, engine.bool_max_clause_count())?,
             Some(crate::query_param_errors::shard_failure(err)),
@@ -2894,11 +2944,16 @@ pub(crate) fn run_search(
         result.failures.extend(suggest_failures);
     }
     if let (Some(json), Some(tree)) = (result.aggregations_json.as_mut(), parsed.aggs.as_ref()) {
-        *json = inject_top_hits_index_in_aggregations(json, tree, &request.index_name)?;
         let inner_hits = quorix_query::joining::query_has_inner_hits(&request.query);
-        *json = enrich_top_hits_in_aggregations(json, tree, inner_hits, &mut |_, spec, ids| {
-            run.top_hits_extras(&request, spec, ids)
+        *json = enrich_top_hits_in_aggregations(json, tree, inner_hits, &mut |_, spec, keys| {
+            run.top_hits_extras(&request, spec, keys)
         })?;
+        // After the search layer: it needs the `_id` that `stored_fields: _none_` hides.
+        let only_index = match scope.indices.as_slice() {
+            [only] => only,
+            _ => &request.index_name,
+        };
+        *json = inject_top_hits_index_in_aggregations(json, tree, only_index)?;
         if typed_keys {
             *json = apply_typed_keys_to_aggregations(json, tree, &|field| {
                 engine.field_or_flat_leaf_type_for_targets(&scope.indices, field)
