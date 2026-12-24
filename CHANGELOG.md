@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `match_phrase` on `text` fields with `index_phrases` and synonyms now scores like OpenSearch
+  ([#71](https://github.com/emresimseeek/quorix/issues/71)).
+- Deleting a document that does not exist now counts as an operation with its own `_seq_no` and incrementing `_version`
+  while its tombstone is kept, matching OpenSearch
+  ([#69](https://github.com/emresimseeek/quorix/issues/69)).
+
 ## [1.0.2] - 2026-12-24
 
 Shapes, phrases and snapshot repositories answer like OpenSearch, and a cluster takes writes without errors while its nodes
