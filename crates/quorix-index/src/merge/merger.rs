@@ -1043,6 +1043,7 @@ fn compact_segments_with_remaps(
     let mut ids_slot: Option<QuorixResult<(IdsOutput, Duration)>> = None;
     {
         let (failed, budget_ref, field_infos) = (&failed, &*budget, &merged_field_infos);
+        let legacy_shape_fields = collect_legacy_shape_fields(inputs);
         let jobs: Vec<Box<dyn FnOnce() + Send + '_>> = vec![
             Box::new(|| {
                 run_section(failed, &mut stored_slot, || {
@@ -1093,6 +1094,7 @@ fn compact_segments_with_remaps(
                         inputs,
                         per_seg_remaps,
                         live_doc_count,
+                        &legacy_shape_fields,
                         field_infos.as_mut(),
                         &mut min_max,
                         options,
@@ -1811,10 +1813,36 @@ struct DvFieldMergePlan {
     multi_valued: bool,
 }
 
+fn collect_legacy_shape_fields(inputs: &[MergeSegmentInput]) -> std::collections::BTreeSet<u32> {
+    let mut fields = std::collections::BTreeSet::new();
+    for input in inputs {
+        if input.qseg.section_entry(SectionKind::BkdPoints).is_none() {
+            continue;
+        }
+        let Ok(payload) = input.qseg.verify_section(SectionKind::BkdPoints) else {
+            continue;
+        };
+        let Ok(reader) = BkdSectionReader::open(payload) else {
+            continue;
+        };
+        for entry in reader.field_entries() {
+            if matches!(
+                BkdNdKeyKind::try_from_u8(entry.key_kind),
+                Ok(BkdNdKeyKind::GeoShape | BkdNdKeyKind::XyShape)
+            ) {
+                fields.insert(entry.field_id);
+            }
+        }
+    }
+    fields
+}
+
+#[allow(clippy::too_many_arguments)]
 fn merge_doc_values_section(
     inputs: &[MergeSegmentInput],
     per_seg_remaps: &[Vec<u32>],
     live_doc_count: u32,
+    skip_fields: &std::collections::BTreeSet<u32>,
     mut merged_field_infos: Option<&mut FieldInfosProto>,
     merged_min_max: &mut BTreeMap<u32, FieldMinMaxStats>,
     options: &CompactionOptions,
@@ -1850,6 +1878,11 @@ fn merge_doc_values_section(
             });
         }
         for entry in reader.directory() {
+            // Internal shape text columns from 1.0.0 segments are dropped once converted to
+            // 28-byte BKD triangles during merge.
+            if skip_fields.contains(&entry.field_id) {
+                continue;
+            }
             let kind = entry.kind()?;
             let multi = entry.is_multi_valued();
             if let Some(plan) = plans.get_mut(&entry.field_id) {
@@ -1990,15 +2023,20 @@ fn merge_bkd_section(
         let payload = input.qseg.verify_section(SectionKind::BkdPoints)?;
         let reader = BkdSectionReader::open(payload)?;
         for entry in reader.field_entries() {
-            if BkdNdKeyKind::try_from_u8(entry.key_kind).is_ok() {
-                let existing = nd_kinds.entry(entry.field_id).or_insert(entry.key_kind);
-                if *existing != entry.key_kind {
-                    // Do not mix 16-byte legacy whole-shape bboxes with 28-byte triangle keys
-                    // in a single BKD field (one width per field).
+            if let Ok(nd_kind) = BkdNdKeyKind::try_from_u8(entry.key_kind) {
+                // Always emit the 28-byte triangle marker when merging 1.0.0 shape fields
+                // (old+new and old+old).
+                let target_kind = match nd_kind {
+                    BkdNdKeyKind::GeoShape => BkdNdKeyKind::GeoShapeTri.as_u8(),
+                    BkdNdKeyKind::XyShape => BkdNdKeyKind::XyShapeTri.as_u8(),
+                    other => other.as_u8(),
+                };
+                let existing = nd_kinds.entry(entry.field_id).or_insert(target_kind);
+                if *existing != target_kind {
                     return Err(QuorixError::StorageCorruption {
                         reason: format!(
                             "incompatible BKD key_kind for field_id {}: {} vs {}",
-                            entry.field_id, *existing, entry.key_kind
+                            entry.field_id, *existing, target_kind
                         ),
                         caused_by: None,
                     });
@@ -2081,7 +2119,7 @@ fn merge_bkd_section(
         bkd_writer.add_field_builder(field.builder)?;
     }
     for (&field_id, &kind) in &nd_kinds {
-        let builder = merge_bkd_nd_field(field_id, kind, &readers, per_seg_remaps)?;
+        let builder = merge_bkd_nd_field(field_id, kind, inputs, &readers, per_seg_remaps)?;
         if !builder.is_empty() {
             bkd_writer.add_nd_field_builder(builder)?;
         }
@@ -2093,14 +2131,18 @@ fn merge_bkd_section(
 }
 
 /// Merges every live point of a multi-dimensional field (`geo_point`, `geo_shape`, `ip`, ...).
+/// Legacy 1.0.0 `GeoShape`/`XyShape` segments are converted once from their internal doc-values
+/// text column into 28-byte `GeoShapeTri`/`XyShapeTri` entries.
 fn merge_bkd_nd_field(
     field_id_raw: u32,
     kind: u8,
+    inputs: &[MergeSegmentInput],
     readers: &[Option<BkdSectionReader<'_>>],
     per_seg_remaps: &[Vec<u32>],
 ) -> QuorixResult<BkdNdFieldBuilder> {
     let field_id = FieldId::new(field_id_raw);
     let mut builder = BkdNdFieldBuilder::new(field_id, BkdNdKeyKind::try_from_u8(kind)?)?;
+    let mut refused_shape_docs = 0u64;
     for (seg_idx, reader) in readers.iter().enumerate() {
         let Some(reader) = reader else {
             continue;
@@ -2116,6 +2158,85 @@ fn merge_bkd_nd_field(
             continue;
         };
         let remap = &per_seg_remaps[seg_idx];
+        if matches!(
+            nd.key_kind(),
+            BkdNdKeyKind::GeoShape | BkdNdKeyKind::XyShape
+        ) {
+            let cartesian = nd.key_kind() == BkdNdKeyKind::XyShape;
+            let coder = if cartesian {
+                crate::lucene_shape::Coder::XY
+            } else {
+                crate::lucene_shape::Coder::GEO
+            };
+            let input = &inputs[seg_idx];
+            if input.qseg.section_entry(SectionKind::DocValues).is_none() {
+                continue;
+            }
+            let dv_raw = input.qseg.verify_section(SectionKind::DocValues)?;
+            let dv_bytes = decode_doc_values_bytes(dv_raw)?;
+            let dv_reader = DocValuesSectionReader::open(&dv_bytes)?;
+            let Some(entry) = dv_reader
+                .directory()
+                .iter()
+                .find(|e| e.field_id == field_id_raw)
+            else {
+                continue;
+            };
+            if entry.kind()? != ColumnKind::SortedKeyword {
+                continue;
+            }
+            let start = entry.data_offset as usize;
+            let end = (entry.data_offset + entry.data_len) as usize;
+            let kw = SortedKeywordColumnReader::open_with_codec(
+                field_id,
+                dv_reader.doc_count(),
+                entry.is_multi_valued(),
+                entry.block_count,
+                entry.data_offset,
+                entry.data_len,
+                &dv_bytes[start..end],
+                Bp128Codec::new(),
+            )?;
+            let mut ords = Vec::new();
+            let mut text = Vec::new();
+            for (old_doc, &new_doc) in remap.iter().enumerate() {
+                if new_doc == DELETED_DOC_ID {
+                    continue;
+                }
+                ords.clear();
+                if kw.doc_ordinals(old_doc as u32, &mut ords).is_err() || ords.is_empty() {
+                    continue;
+                }
+                let mut doc_refused = false;
+                for &ord in &ords {
+                    text.clear();
+                    if kw.dict().decode_ord_into(ord, &mut text).is_err() {
+                        doc_refused = true;
+                        continue;
+                    }
+                    let Ok(s) = std::str::from_utf8(&text) else {
+                        doc_refused = true;
+                        continue;
+                    };
+                    let Some(parts) = crate::lucene_shape::parts_of_stored(s, cartesian) else {
+                        doc_refused = true;
+                        continue;
+                    };
+                    let Ok(tris) = crate::lucene_shape::triangles_of(&parts, coder) else {
+                        doc_refused = true;
+                        continue;
+                    };
+                    for tri in tris {
+                        let enc = crate::lucene_shape::encode_triangle(&tri);
+                        builder.add_raw_key_28(new_doc, enc)?;
+                    }
+                }
+                if doc_refused {
+                    refused_shape_docs += 1;
+                }
+            }
+            continue;
+        }
         nd.for_each_point(|old_doc, key| {
             let new_doc = *remap
                 .get(old_doc as usize)
@@ -2125,24 +2246,23 @@ fn merge_bkd_nd_field(
             if new_doc == DELETED_DOC_ID {
                 return Ok(());
             }
-            match key.len() {
-                8 => {
-                    let key8 = <[u8; 8]>::try_from(key).expect("len checked");
-                    builder.add_raw_key_8(new_doc, key8)
-                }
-                16 => {
-                    let key16 = <[u8; 16]>::try_from(key).expect("len checked");
-                    builder.add_raw_key_16(new_doc, key16)
-                }
-                28 => {
-                    let key28 = <[u8; 28]>::try_from(key).expect("len checked");
-                    builder.add_raw_key_28(new_doc, key28)
-                }
-                _ => Err(BkdError::CorruptLeaf {
+            if let Ok(key8) = <[u8; 8]>::try_from(key) {
+                builder.add_raw_key_8(new_doc, key8)
+            } else if let Ok(key16) = <[u8; 16]>::try_from(key) {
+                builder.add_raw_key_16(new_doc, key16)
+            } else if let Ok(key28) = <[u8; 28]>::try_from(key) {
+                builder.add_raw_key_28(new_doc, key28)
+            } else {
+                Err(BkdError::CorruptLeaf {
                     reason: format!("unexpected ND key width {}", key.len()),
-                }),
+                })
             }
         })?;
+    }
+    if refused_shape_docs > 0 {
+        eprintln!(
+            "quorix merge: skipped {refused_shape_docs} legacy shape document(s) on field_id {field_id_raw} whose stored geometry could not be tessellated"
+        );
     }
     Ok(builder)
 }

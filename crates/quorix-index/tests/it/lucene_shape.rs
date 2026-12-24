@@ -255,53 +255,142 @@ fn merge_copies_encoded_triangles_without_recomputing() {
 }
 
 #[test]
-fn legacy_shape_segments_keep_16_byte_key_kind_on_merge() {
-    let fid_geo = FieldId::new(40);
-    let ulid_a = SegmentUlid::from_bytes([11u8; 16]);
-    let ulid_b = SegmentUlid::from_bytes([12u8; 16]);
-    let ulid_merged = SegmentUlid::from_bytes([13u8; 16]);
+fn legacy_shape_segments_convert_to_tri_on_merge() {
+    use quorix_index::doc_values::{
+        DocValuesSectionReader, DocValuesSectionWriter, decode_doc_values_bytes,
+    };
 
+    let fid_geo = FieldId::new(40);
+    let ulid_old_a = SegmentUlid::from_bytes([11u8; 16]);
+    let ulid_old_b = SegmentUlid::from_bytes([12u8; 16]);
+    let ulid_new = SegmentUlid::from_bytes([13u8; 16]);
+
+    // Build a 1.0.0-style segment with 3 docs:
+    //   doc 0: valid point (live)
+    //   doc 1: valid point (deleted in old+new test)
+    //   doc 2: refused/malformed text (live, must not fail merge)
     let make_legacy = |ulid: SegmentUlid| {
         let mut bkd = BkdSectionWriter::new();
         let mut g = BkdNdFieldBuilder::new(fid_geo, BkdNdKeyKind::GeoShape).unwrap();
         g.add_geo_shape(0, &Geometry::Point(Coord2D::new(28.9, 41.0)))
             .unwrap();
+        g.add_geo_shape(1, &Geometry::Point(Coord2D::new(10.0, 20.0)))
+            .unwrap();
+        g.add_geo_shape(2, &Geometry::Point(Coord2D::new(0.0, 0.0)))
+            .unwrap();
+        bkd.add_nd_field_builder(g).unwrap();
+
+        let mut dv = DocValuesSectionWriter::new(3).unwrap();
+        let rows: Vec<Option<&[u8]>> = vec![
+            Some(b"POINT (28.9 41)"),
+            Some(b"POINT (10 20)"),
+            Some(b"NOT A VALID SHAPE"),
+        ];
+        dv.add_sorted_keyword_column(fid_geo, &rows).unwrap();
+
+        let mut w = QsegWriter::new(ulid, 3).unwrap();
+        w.add_section(SectionKind::BkdPoints, bkd.finish().unwrap())
+            .unwrap();
+        dv.write_to_qseg(&mut w).unwrap();
+        Arc::new(QsegReader::open_owned(w.into_bytes().unwrap().0).unwrap())
+    };
+
+    let make_new = |ulid: SegmentUlid| {
+        let tri = Tri::new((100, 200), (300, 200), (200, 400), [true, true, true]);
+        let mut bkd = BkdSectionWriter::new();
+        let mut g = BkdNdFieldBuilder::new(fid_geo, BkdNdKeyKind::GeoShapeTri).unwrap();
+        g.add_raw_key_28(0, encode_triangle(&tri)).unwrap();
         bkd.add_nd_field_builder(g).unwrap();
         let mut w = QsegWriter::new(ulid, 1).unwrap();
         w.add_section(SectionKind::BkdPoints, bkd.finish().unwrap())
             .unwrap();
         Arc::new(QsegReader::open_owned(w.into_bytes().unwrap().0).unwrap())
     };
-    let inputs = vec![
+
+    // 1. old + old
+    let inputs_oo = vec![
         MergeSegmentInput::new(
-            make_legacy(ulid_a),
-            LiveDocs::new_all_live(ulid_a, 1).unwrap(),
+            make_legacy(ulid_old_a),
+            LiveDocs::new_all_live(ulid_old_a, 3).unwrap(),
         )
         .unwrap(),
         MergeSegmentInput::new(
-            make_legacy(ulid_b),
-            LiveDocs::new_all_live(ulid_b, 1).unwrap(),
+            make_legacy(ulid_old_b),
+            LiveDocs::new_all_live(ulid_old_b, 3).unwrap(),
         )
         .unwrap(),
     ];
-    let merged_writer =
-        match compact_segments(&inputs, ulid_merged, &CompactionOptions::default()).unwrap() {
-            CompactionResult::Merged { writer, .. } => writer,
-            _ => panic!("expected merged segment"),
-        };
-    let merged = QsegReader::open_owned(merged_writer.into_bytes().unwrap().0).unwrap();
-    let merged_bkd =
-        BkdSectionReader::open(merged.verify_section(SectionKind::BkdPoints).unwrap()).unwrap();
-    let g_nd = merged_bkd.nd_field_unverified(fid_geo).unwrap().unwrap();
-    assert_eq!(g_nd.key_kind(), BkdNdKeyKind::GeoShape);
-    let mut g_count = 0usize;
-    g_nd.for_each_point(|_, k| {
-        assert_eq!(k.len(), 16);
-        g_count += 1;
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(g_count, 2);
+    let merged_oo = match compact_segments(
+        &inputs_oo,
+        SegmentUlid::from_bytes([14u8; 16]),
+        &CompactionOptions::default(),
+    )
+    .unwrap()
+    {
+        CompactionResult::Merged { writer, .. } => {
+            QsegReader::open_owned(writer.into_bytes().unwrap().0).unwrap()
+        }
+        _ => panic!("expected merged segment"),
+    };
+    let bkd_oo =
+        BkdSectionReader::open(merged_oo.verify_section(SectionKind::BkdPoints).unwrap()).unwrap();
+    let nd_oo = bkd_oo.nd_field_unverified(fid_geo).unwrap().unwrap();
+    assert_eq!(nd_oo.key_kind(), BkdNdKeyKind::GeoShapeTri);
+    let mut oo_docs = Vec::new();
+    nd_oo
+        .for_each_point(|d, k| {
+            assert_eq!(k.len(), 28);
+            oo_docs.push(d);
+            Ok(())
+        })
+        .unwrap();
+    // 2 valid docs per segment (doc 2 refused and skipped).
+    assert_eq!(oo_docs.len(), 4);
+    if merged_oo.section_entry(SectionKind::DocValues).is_some() {
+        let dv_bytes =
+            decode_doc_values_bytes(merged_oo.verify_section(SectionKind::DocValues).unwrap())
+                .unwrap();
+        let dv_r = DocValuesSectionReader::open(&dv_bytes).unwrap();
+        assert!(dv_r.find_entry(fid_geo).is_none());
+    }
+
+    // 2. old (with doc 1 deleted) + new
+    let mut live_old = LiveDocs::new_all_live(ulid_old_a, 3).unwrap();
+    live_old.delete(1).unwrap();
+    let inputs_on = vec![
+        MergeSegmentInput::new(make_legacy(ulid_old_a), live_old).unwrap(),
+        MergeSegmentInput::new(
+            make_new(ulid_new),
+            LiveDocs::new_all_live(ulid_new, 1).unwrap(),
+        )
+        .unwrap(),
+    ];
+    let merged_on = match compact_segments(
+        &inputs_on,
+        SegmentUlid::from_bytes([15u8; 16]),
+        &CompactionOptions::default(),
+    )
+    .unwrap()
+    {
+        CompactionResult::Merged { writer, .. } => {
+            QsegReader::open_owned(writer.into_bytes().unwrap().0).unwrap()
+        }
+        _ => panic!("expected merged segment"),
+    };
+    let bkd_on =
+        BkdSectionReader::open(merged_on.verify_section(SectionKind::BkdPoints).unwrap()).unwrap();
+    let nd_on = bkd_on.nd_field_unverified(fid_geo).unwrap().unwrap();
+    assert_eq!(nd_on.key_kind(), BkdNdKeyKind::GeoShapeTri);
+    let mut on_docs = Vec::new();
+    nd_on
+        .for_each_point(|d, k| {
+            assert_eq!(k.len(), 28);
+            on_docs.push(d);
+            Ok(())
+        })
+        .unwrap();
+    // doc 0 from old (valid), doc 1 deleted, doc 2 refused, doc 0 from new -> 2 points total.
+    assert_eq!(on_docs.len(), 2);
 }
 
 #[test]
