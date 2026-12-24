@@ -18,6 +18,7 @@ pub mod geo_matrix;
 pub mod histogram;
 pub mod joining;
 pub(crate) mod key_format;
+mod key_order;
 pub mod match_source;
 pub mod metrics;
 pub(crate) mod parallel;
@@ -98,7 +99,7 @@ pub use date_formats::{check_date_formats, value_formats};
 pub use executor::{
     execute_aggs, execute_aggs_async, execute_aggs_per_index, execute_aggs_with_masks,
     execute_aggs_with_masks_and_scores, execute_aggs_with_masks_async, execute_aggs_with_matches,
-    execute_aggs_with_matches_and_scores, format_aggregations_json,
+    execute_aggs_with_matches_and_scores, execute_aggs_without_documents, format_aggregations_json,
     format_aggregations_json_with_meta, needs_index_names,
 };
 pub use geo_buckets::{
@@ -115,6 +116,7 @@ pub use histogram::{
 pub use joining::{
     execute_children_agg, execute_nested_agg, execute_parent_agg, execute_reverse_nested_agg,
 };
+pub use key_order::write_in_order_of;
 pub use match_source::{MatchCursor, MatchSource, SegmentMatches};
 pub use metrics::{
     AnyMetricAccumulator, AvgAccumulator, ExtendedStatsAccumulator, MaxAccumulator, MinAccumulator,
@@ -145,10 +147,10 @@ pub use terms::{
     SortedTermStream, StreamingKWayMergeStats, execute_terms_agg, should_use_breadth_first,
     streaming_kway_merge_streams,
 };
-pub use top_hits::{TopHitsCollector, TopMetricsCollector, filter_source_json};
+pub use top_hits::{ROUTING_COLUMN, TopHitsCollector, TopMetricsCollector, filter_source_json};
 pub use traits::{
-    AggContext, AggMemoryTracker, MetricAccumulator, ScoreSource, SegmentAggregator, ShardReduce,
-    TOO_MANY_BUCKETS_MARKER, too_many_buckets_error,
+    AggContext, AggMemoryTracker, DeclaredFields, MetricAccumulator, ScoreSource,
+    SegmentAggregator, ShardReduce, TOO_MANY_BUCKETS_MARKER, too_many_buckets_error,
 };
 pub use wrapper_buckets::{
     execute_diversified_sampler_agg, execute_filter_agg, execute_filters_agg, execute_global_agg,

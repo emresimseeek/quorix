@@ -1038,3 +1038,52 @@ async fn a_boolean_similarity_scores_phrases_with_the_boost_alone() {
     }
     n.shutdown().await;
 }
+
+#[tokio::test]
+async fn every_top_hit_names_its_index_and_shows_its_own_document() {
+    let n = node().await;
+    let mappings = r#"{"settings":{"number_of_shards":1},"mappings":{"properties":{
+        "n":{"type":"integer"},"who":{"type":"text","fields":{"raw":{"type":"keyword"}}},
+        "c":{"type":"nested","properties":{"v":{"type":"integer"}}}}}}"#;
+    for (name, who, rank) in [("th1", "first", 1), ("th2", "second", 2)] {
+        let (st, v) = n.call("PUT", &format!("/{name}"), mappings).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        // The same `_id` in both indices; only the second document is routed.
+        let routing = if rank == 2 { "&routing=k" } else { "" };
+        let doc = json!({"n": rank, "who": who, "c": [{"v": rank}]}).to_string();
+        let path = format!("/{name}/_doc/1?refresh=true{routing}");
+        let (st, v) = n.call("PUT", &path, &doc).await;
+        assert_eq!(st, StatusCode::CREATED, "{v}");
+    }
+    let body = json!({"size": 0, "query": {"match": {"who": "first second"}}, "aggs": {
+        "t": {"top_hits": {"sort": [{"n": "asc"}], "fields": ["who.raw"],
+            "script_fields": {"ten": {"script": "doc['n'].value * 10"}},
+            "highlight": {"fields": {"who": {}}}}},
+        "c": {"nested": {"path": "c"}, "aggs": {"t": {"top_hits": {
+            "sort": [{"c.v": "asc"}], "stored_fields": "_none_"}}}}
+    }});
+    let (st, out) = n.call("POST", "/th1,th2/_search", &body.to_string()).await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    let hits = &out["aggregations"]["t"]["hits"]["hits"];
+    for (hit, (index, who, ten)) in [("th1", "first", 10), ("th2", "second", 20)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, expected)| (&hits[i], expected))
+    {
+        assert_eq!(hit["_index"], index, "{hits}");
+        assert_eq!(hit["fields"]["who.raw"], json!([who]), "{hits}");
+        assert_eq!(hit["fields"]["ten"], json!([ten]), "{hits}");
+        assert_eq!(
+            hit["highlight"]["who"],
+            json!([format!("<em>{who}</em>")]),
+            "{hits}"
+        );
+    }
+    assert_eq!(hits[0].get("_routing"), None, "{hits}");
+    assert_eq!(hits[1]["_routing"], "k", "{hits}");
+    let nested = &out["aggregations"]["c"]["t"]["hits"]["hits"];
+    assert_eq!(nested[1]["_index"], "th2", "{nested}");
+    assert_eq!(nested[1]["_id"], "1", "{nested}");
+    assert_eq!(nested[1].get("_routing"), None, "{nested}");
+    n.shutdown().await;
+}

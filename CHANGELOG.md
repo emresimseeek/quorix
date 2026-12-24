@@ -17,6 +17,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Segments with an `ip`, `geo_point` or `geo_shape` field were never merged: `_forcemerge` failed, and in the background
   the number of segments and the space of deleted documents kept growing. No data was lost. Existing indices are merged
   after the update ([#65](https://github.com/emresimseeek/quorix/issues/65)).
+- `terms` with `min_doc_count: 0` on a numeric field returns a bucket for every value, also for those that no
+  document of the bucket matched ([#62](https://github.com/emresimseeek/quorix/issues/62)).
+- `avg`, `sum`, `min`, `max`, `stats`, `extended_stats` and `median_absolute_deviation` refuse fields without numbers
+  also where no document matches; `median_absolute_deviation` refuses `boolean` and date fields.
+- Over an index without documents, `sum` on a `date` or `boolean` field has its `value_as_string`, and date buckets
+  follow the format of the mapping.
+- With `typed_keys`, `diversified_sampler` is named `sampler#`, like in OpenSearch.
+- `scripted_metric` with a stored script that does not exist answers `404`, and `variable_width_histogram` below
+  `missing` on an unmapped field is refused.
+- `top_hits` in a search over several indices named the first index for every hit and could show `fields`, `script_fields`
+  and `highlight` of another index's document with the same `_id`. Every hit now names its own index
+  ([#63](https://github.com/emresimseeek/quorix/issues/63)).
+- `top_hits` hits show `_routing`, nested hits keep their `_id` with `stored_fields: "_none_"`, and highlights are no
+  longer lost with it.
 - Single-bucket aggregations (`filter`, `missing`, `global`, `sampler`, `nested`, `reverse_nested`, `children`,
   `parent`) and `filters` buckets without matching documents now return the results of their sub-aggregations.
 - A malformed aggregation `order` path now returns `400` (`x_content_parse_exception`) while parsing the request
@@ -72,8 +86,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `variable_width_histogram` refuses `date` and `boolean` fields and `children`, `parent`, `sampler` and
   `diversified_sampler` above it.
 - Nested hits of `top_hits` showed `_seq_no` and `_primary_term`, which OpenSearch leaves out.
-- `histogram` and `date_histogram` with `keyed: true` return their buckets in the requested order. Together with `meta` or
-  `typed_keys`, and over several nodes, they are still sorted as text
+- `histogram` and `date_histogram` with `keyed: true` return their buckets in the requested order, also with `meta` and
+  `typed_keys`. Searches whose indices live on different nodes still sort them as text
   ([#57](https://github.com/emresimseeek/quorix/issues/57)).
 
 ## [1.0.0] - 2026-12-23

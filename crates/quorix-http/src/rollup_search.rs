@@ -220,5 +220,7 @@ pub(crate) fn finish(prepared: &Prepared, aggregations: &mut Option<String>) {
         return;
     };
     quorix_plugins::rollups::search::repair_aggregations(&mut value, plan);
-    *text = value.to_string();
+    if let Ok(repaired) = quorix_agg::write_in_order_of(text, &value) {
+        *text = repaired;
+    }
 }

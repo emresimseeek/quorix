@@ -1838,6 +1838,77 @@ fn date_missing_millis(missing: &TermsMissing) -> Option<i64> {
     }
 }
 
+/// Adds every value of a numeric column of `segment` to `counts`, without counting it.
+fn add_uncounted_numbers(
+    segment: &dyn SegmentReader,
+    field: &str,
+    sec: &SecurityContext,
+    unify_f64: bool,
+    counts: &mut HashMap<AnyBucketKey, u64>,
+) -> QuorixResult<()> {
+    let Some(dv) = segment
+        .field_id_by_name(field, sec)
+        .and_then(|fid| segment.agg_doc_values(fid, sec))
+    else {
+        return Ok(());
+    };
+    let mut add = |key: NumericBucketKey| {
+        counts.entry(AnyBucketKey::Numeric(key)).or_insert(0);
+    };
+    let max_doc = segment.effective_live_docs(sec).max_doc();
+    let mut mask = SelectionMask::new_empty();
+    for base_doc in (0..max_doc).step_by(MICRO_BATCH_DOCS) {
+        mask.set_all();
+        let remaining = (max_doc - base_doc) as usize;
+        if remaining < MICRO_BATCH_DOCS {
+            mask.mask_tail(remaining);
+        }
+        let (eff_mask, _) = effective_mask_1024(segment, sec, base_doc, &mask);
+        match dv.column_kind() {
+            kind @ (ColumnKind::NumericI64 | ColumnKind::DateMillis) => {
+                dv.for_each_batch_1024_i64(base_doc, &eff_mask, |_, vals| {
+                    for &v in vals {
+                        add(if unify_f64 {
+                            NumericBucketKey::from_f64(v as f64)
+                        } else if kind == ColumnKind::DateMillis {
+                            NumericBucketKey::DateMillis(v)
+                        } else {
+                            NumericBucketKey::I64(v)
+                        });
+                    }
+                })?;
+            }
+            ColumnKind::NumericU64 => {
+                dv.for_each_batch_1024_u64(base_doc, &eff_mask, |_, vals| {
+                    for &v in vals {
+                        add(if unify_f64 {
+                            NumericBucketKey::from_f64(v as f64)
+                        } else {
+                            NumericBucketKey::U64(v)
+                        });
+                    }
+                })?;
+            }
+            ColumnKind::NumericF64 => {
+                dv.for_each_batch_1024_f64(base_doc, &eff_mask, |_, vals| {
+                    for &v in vals {
+                        add(NumericBucketKey::from_f64(v));
+                    }
+                })?;
+            }
+            ColumnKind::Boolean => {
+                dv.for_each_batch_1024_bool(base_doc, &eff_mask, |_, vals| {
+                    for &v in vals {
+                        add(NumericBucketKey::Bool(v));
+                    }
+                })?;
+            }
+            ColumnKind::SortedKeyword => {}
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_numeric_terms(
     spec: &TermsAggSpec,
@@ -2091,6 +2162,18 @@ fn execute_numeric_terms(
                 break;
             };
             base_doc = next;
+        }
+    }
+
+    // With `min_doc_count: 0` every value of the field is a term, matched or not.
+    if min_doc_count == 0 {
+        for segment in segments {
+            add_uncounted_numbers(segment.as_ref(), &spec.field, sec, unify_f64, &mut counts)?;
+            if counts.len() > reserved_keys {
+                let delta = (counts.len() - reserved_keys) as u64;
+                tracker.reserve(delta.saturating_mul(key_entry_bytes))?;
+                reserved_keys = counts.len();
+            }
         }
     }
 

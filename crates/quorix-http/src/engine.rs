@@ -9918,6 +9918,14 @@ impl SingleNodeEngine {
                 self.rewrite_index_field_in_aggs(scope, scaled, sec)?;
             }
             let tree = scaled_tree.as_ref().unwrap_or(tree);
+            for shard in shards {
+                check_aggs_against_mapping(
+                    tree,
+                    &shard.mapping_snapshot.load(),
+                    &request.derived,
+                    sec,
+                )?;
+            }
             let needs_scores = agg_tree_needs_scores(tree);
 
             let mut per_target_queries: Vec<Query> = Vec::with_capacity(resolved.indices.len());
@@ -9947,7 +9955,15 @@ impl SingleNodeEngine {
             }
 
             let mut total_matched = 0u64;
-            let agg_results = if all_match_all && !resolved.has_any_filter() {
+            let agg_results = if segments.is_empty() {
+                quorix_agg::execute_aggs_without_documents(
+                    tree,
+                    sec,
+                    Some(&breakers),
+                    &resolved.indices,
+                    &declared_fields(shards, sec),
+                )?
+            } else if all_match_all && !resolved.has_any_filter() {
                 for segment in segments {
                     total_matched = total_matched.saturating_add(u64::from(
                         quorix_common::BitsetView::count_ones(&segment.effective_live_docs(sec)),
@@ -10093,6 +10109,14 @@ impl SingleNodeEngine {
                 self.rewrite_index_field_in_aggs(scope, scaled, sec)?;
             }
             let tree = scaled_tree.as_ref().unwrap_or(tree);
+            for shard in shards {
+                check_aggs_against_mapping(
+                    tree,
+                    &shard.mapping_snapshot.load(),
+                    &request.derived,
+                    sec,
+                )?;
+            }
             let needs_scores = agg_tree_needs_scores(tree);
 
             // Merge request-level and mapped `derived` fields for aggregation evaluation.
@@ -10156,7 +10180,15 @@ impl SingleNodeEngine {
             }
 
             let mut derived_per_seg_docs: Option<Vec<Vec<u32>>> = None;
-            let agg_results = if all_match_all && !resolved.has_any_filter() && !has_derived_agg {
+            let agg_results = if segments.is_empty() {
+                quorix_agg::execute_aggs_without_documents(
+                    tree,
+                    sec,
+                    Some(&breakers),
+                    &resolved.indices,
+                    &declared_fields(shards, sec),
+                )?
+            } else if all_match_all && !resolved.has_any_filter() && !has_derived_agg {
                 {
                     let results =
                         if resolved.indices.len() > 1 || quorix_agg::needs_index_names(tree) {
@@ -10313,7 +10345,7 @@ impl SingleNodeEngine {
                         obj.insert(agg_name.clone(), rep);
                     }
                 }
-                json = serde_json::to_string(&val).unwrap_or(json);
+                json = quorix_agg::write_in_order_of(&json, &val).unwrap_or(json);
             }
             result.aggregations_json = Some(json);
         }
@@ -13841,6 +13873,143 @@ fn rewrite_agg_tree_scaled(
         }
     }
     Ok(out)
+}
+
+/// Column kinds of the date and boolean fields of the targets, for aggregations over indices
+/// without a document. Fields that `sec` hides stay unknown.
+fn declared_fields(
+    shards: &[Arc<IndexShard>],
+    sec: &SecurityContext,
+) -> quorix_agg::DeclaredFields {
+    fn walk(
+        prefix: &str,
+        fields: &BTreeMap<String, FieldMapping>,
+        sec: &SecurityContext,
+        out: &mut quorix_agg::DeclaredFields,
+    ) {
+        for (name, field) in fields {
+            let path = format!("{prefix}{name}");
+            let kind = match field.field_type {
+                FieldType::Date | FieldType::DateNanos => {
+                    Some(quorix_index::ColumnKind::DateMillis)
+                }
+                FieldType::Boolean => Some(quorix_index::ColumnKind::Boolean),
+                _ => None,
+            };
+            if let Some(kind) = kind
+                && sec.is_field_allowed(&path)
+            {
+                let format = quorix_index::field_date_format(field).map(str::to_owned);
+                out.entry(path.clone()).or_insert((kind, format));
+            }
+            walk(&format!("{path}."), &field.sub_fields, sec, out);
+        }
+    }
+    let mut out = quorix_agg::DeclaredFields::new();
+    for shard in shards {
+        walk("", &shard.mapping_snapshot.load().fields, sec, &mut out);
+    }
+    out
+}
+
+/// Refuses what the mapping alone decides: a metric over a field without numbers, also where no
+/// document holds the field, and `variable_width_histogram` below a `missing` of an unmapped
+/// field, which collects like several buckets.
+fn check_aggs_against_mapping(
+    tree: &quorix_agg::AggTree,
+    mapping: &IndexMapping,
+    derived: &BTreeMap<String, quorix_index::DerivedFieldSpec>,
+    sec: &SecurityContext,
+) -> QuorixResult<()> {
+    use quorix_agg::{AggKind, MetricAggSpec};
+    for (_, spec) in tree.iter() {
+        let metric = match &spec.kind {
+            AggKind::Metric(metric) => match metric {
+                MetricAggSpec::Min(f) => Some(("min", &f.field, f.script.is_some())),
+                MetricAggSpec::Max(f) => Some(("max", &f.field, f.script.is_some())),
+                MetricAggSpec::Sum(f) => Some(("sum", &f.field, f.script.is_some())),
+                MetricAggSpec::Avg(f) => Some(("avg", &f.field, f.script.is_some())),
+                MetricAggSpec::Stats(f) => Some(("stats", &f.field, f.script.is_some())),
+                MetricAggSpec::ExtendedStats(e) => Some((
+                    "extended_stats",
+                    &e.field_spec.field,
+                    e.field_spec.script.is_some(),
+                )),
+                MetricAggSpec::MedianAbsoluteDeviation(m) => {
+                    Some(("median_absolute_deviation", &m.field, false))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((agg, field, false)) = metric
+            && !derived.contains_key(field)
+            && sec.is_field_allowed(field)
+            && let Some(kind) = lookup_mapping_field(mapping, field).map(|f| f.field_type)
+        {
+            use FieldType as T;
+            let no_numbers = matches!(
+                kind,
+                T::Keyword
+                    | T::ConstantKeyword
+                    | T::Wildcard
+                    | T::Ip
+                    | T::GeoPoint
+                    | T::GeoShape
+                    | T::IntegerRange
+                    | T::FloatRange
+                    | T::LongRange
+                    | T::DoubleRange
+                    | T::DateRange
+                    | T::IpRange
+            ) || (agg == "median_absolute_deviation"
+                && matches!(kind, T::Boolean | T::Date | T::DateNanos));
+            if kind == T::Binary {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!(
+                        "Can't load fielddata on [{field}] because fielddata is unsupported on fields of type [binary]. Use doc values instead."
+                    ),
+                });
+            }
+            if no_numbers {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!(
+                        "Field [{field}] of type [{}] is not supported for aggregation [{agg}]",
+                        kind.as_str()
+                    ),
+                });
+            }
+        }
+        if let AggKind::Missing(missing) = &spec.kind
+            // A `missing` value or script would give the field values.
+            && spec.value_sources.is_empty()
+            && !missing.field.is_empty()
+            && !missing.field.starts_with('_')
+            && !derived.contains_key(&missing.field)
+            && lookup_mapping_field(mapping, &missing.field).is_none()
+            && !below_flat_object(mapping, &missing.field)
+            && spec.sub_aggs.iter().any(|(_, sub)| {
+                matches!(
+                    sub.kind,
+                    AggKind::Metric(MetricAggSpec::VariableWidthHistogram(_))
+                )
+            })
+        {
+            return Err(QuorixError::IllegalArgument {
+                reason: "[variable_width_histogram] cannot be nested inside an aggregation that collects more than a single bucket.".to_owned(),
+            });
+        }
+        check_aggs_against_mapping(&spec.sub_aggs, mapping, derived, sec)?;
+    }
+    Ok(())
+}
+
+/// Whether `path` names a value inside a `flat_object`, which the mapping does not list.
+fn below_flat_object(mapping: &IndexMapping, path: &str) -> bool {
+    path.match_indices('.').any(|(at, _)| {
+        lookup_mapping_field(mapping, &path[..at])
+            .is_some_and(|f| f.field_type == FieldType::FlatObject)
+    })
 }
 
 /// Fails a query with a value its field cannot take, for an index without segments, where the

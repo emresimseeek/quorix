@@ -46,7 +46,9 @@ use crate::pipeline::{resolve_and_execute_pipelines, strip_pipeline_sub_aggs};
 use crate::range_agg::{execute_date_range_agg, execute_ip_range_agg, execute_range_agg};
 use crate::terms::execute_terms_agg_matched;
 use crate::top_hits::{TopHitsCollector, TopMetricsCollector};
-use crate::traits::{AggContext, AggMemoryTracker, MetricAccumulator, SegmentAggregator};
+use crate::traits::{
+    AggContext, AggMemoryTracker, DeclaredFields, MetricAccumulator, SegmentAggregator,
+};
 use crate::wrapper_buckets::{
     execute_diversified_sampler_agg, execute_filter_agg, execute_filters_agg, execute_global_agg,
     execute_missing_agg, execute_sampler_agg,
@@ -354,11 +356,13 @@ where
     )
 }
 
-/// Whether some aggregation of `tree` needs the names of the indices (`terms` on `_index`).
+/// Whether some aggregation of `tree` needs the names of the indices: `terms` on `_index`, and
+/// `top_hits`, whose hits name their index.
 #[must_use]
 pub fn needs_index_names(tree: &AggTree) -> bool {
     tree.iter().any(|(_, spec)| {
         matches!(&spec.kind, AggKind::Terms(terms) if terms.field == "_index")
+            || matches!(&spec.kind, AggKind::Metric(MetricAggSpec::TopHits(_)))
             || needs_index_names(&spec.sub_aggs)
     })
 }
@@ -394,6 +398,38 @@ where
             let all = MatchSource::all(segments.len());
             execute_aggs_inner(tree, segments, sec, ctx, Some(&all), all.fill_fn())
         }
+    }
+}
+
+/// Executes `tree` for indices that hold no document. `declared` tells what the mappings say,
+/// so that dates and booleans are still shown as such.
+pub fn execute_aggs_without_documents(
+    tree: &AggTree,
+    sec: &SecurityContext,
+    breaker: Option<&CircuitBreakerRegistry>,
+    index_names: &[String],
+    declared: &DeclaredFields,
+) -> QuorixResult<BTreeMap<String, AggResult>> {
+    let mut tree = tree.clone();
+    use_declared_formats(&mut tree, declared);
+    let ctx = AggContext::new(breaker)
+        .with_index_names(index_names)
+        .with_declared(declared);
+    let all = MatchSource::all(0);
+    execute_aggs_inner(&tree, &[], sec, ctx, Some(&all), all.fill_fn())
+}
+
+/// Gives date buckets without a `format` the one of their field.
+fn use_declared_formats(tree: &mut AggTree, declared: &DeclaredFields) {
+    let of = |field: &str| declared.get(field).and_then(|(_, format)| format.clone());
+    for spec in tree.aggs.values_mut() {
+        match &mut spec.kind {
+            AggKind::DateHistogram(s) if s.format.is_none() => s.format = of(&s.field),
+            AggKind::AutoDateHistogram(s) if s.format.is_none() => s.format = of(&s.field),
+            AggKind::DateRange(s) if s.format.is_none() => s.format = of(&s.field),
+            _ => {}
+        }
+        use_declared_formats(&mut spec.sub_aggs, declared);
     }
 }
 
@@ -949,6 +985,11 @@ where
 
     for (name, mut acc) in global_accs {
         let render = acc.unrendered_zero_sum().and_then(|field| {
+            if segments.is_empty() {
+                return ctx
+                    .declared(field)
+                    .map(|(kind, format)| crate::metrics::Render::for_column(kind, format));
+            }
             segments.iter().find_map(|segment| {
                 let fid = segment.field_id_by_name(field, sec)?;
                 let kind = segment.agg_doc_values(fid, sec)?.column_kind();
@@ -1689,12 +1730,13 @@ pub fn format_aggregations_json_with_meta(
     results: &BTreeMap<String, AggResult>,
     tree: &AggTree,
 ) -> Result<String, serde_json::Error> {
+    let text = serde_json::to_string(results)?;
     if !has_meta(tree) {
-        return serde_json::to_string(results);
+        return Ok(text);
     }
     let mut value = serde_json::to_value(results)?;
     attach_meta(tree, &mut value);
-    serde_json::to_string(&value)
+    crate::key_order::write_in_order_of(&text, &value)
 }
 
 fn has_meta(tree: &AggTree) -> bool {
