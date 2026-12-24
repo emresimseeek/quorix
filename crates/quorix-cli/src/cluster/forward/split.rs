@@ -543,16 +543,19 @@ impl ForwardingHandler {
     }
 
     async fn msearch_split(&self, ctx: &HttpRequestContext) -> Option<Response<FullBytesBody>> {
+        // This node reports what is wrong with a request that cannot be read.
+        quorix_http::search_dsl::parse_msearch_items(&ctx.body).ok()?;
         let text = std::str::from_utf8(&ctx.body).ok()?;
-        let lines: Vec<&str> = text.lines().collect();
+        let mut lines = text.strip_prefix('\n').unwrap_or(text).lines();
         let mut pairs: Vec<(&str, &str)> = Vec::new();
-        let mut at = 0;
-        while at < lines.len() {
-            if lines[at].trim().is_empty() && at + 1 >= lines.len() {
-                break;
-            }
-            pairs.push((lines[at], *lines.get(at + 1)?));
-            at += 2;
+        while let (Some(header), Some(body)) = (lines.next(), lines.next()) {
+            // An empty first line would be skipped by the node that reads the pair.
+            let header = if header.trim().is_empty() {
+                "{}"
+            } else {
+                header
+            };
+            pairs.push((header, body));
         }
         if pairs.is_empty() {
             return None;
@@ -566,12 +569,8 @@ impl ForwardingHandler {
         {
             let state = self.core.state();
             for (header, body) in &pairs {
-                let header: Value = if header.trim().is_empty() {
-                    json!({})
-                } else {
-                    serde_json::from_str(header).ok()?
-                };
-                let names = match header.get("index") {
+                let header: Value = serde_json::from_str(header).ok()?;
+                let names = match header.get("index").or_else(|| header.get("indices")) {
                     Some(value) => index_names(value),
                     None => path_index
                         .iter()
@@ -581,14 +580,9 @@ impl ForwardingHandler {
                 let expr = (!names.is_empty()).then(|| names.join(","));
                 routes.push(match self.serving(&state, expr.as_deref()) {
                     Serving::One(node) => Route::Node(node),
-                    Serving::Nobody(copies) => Route::Across(
-                        copies,
-                        if body.trim().is_empty() {
-                            json!({})
-                        } else {
-                            serde_json::from_str(body).ok()?
-                        },
-                    ),
+                    Serving::Nobody(copies) => {
+                        Route::Across(copies, serde_json::from_str(body).ok()?)
+                    }
                 });
             }
         }

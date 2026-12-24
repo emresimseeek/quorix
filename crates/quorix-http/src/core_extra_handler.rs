@@ -120,29 +120,120 @@ fn looks_like_quorix_scroll_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// The body of a request that reads or closes a context. A key that is not known is refused.
+struct ContextBody {
+    /// The ids, `None` when the body names none.
+    ids: Option<Vec<String>>,
+    /// `scroll`.
+    keep_alive: Option<String>,
+}
+
+/// Reads `{"<id_key>": ...}`. `one` is the form of a request that reads the next page: a single
+/// id, and `scroll` beside it.
+fn context_body(ctx: &HttpRequestContext, id_key: &str, one: bool) -> QuorixResult<ContextBody> {
+    let illegal = |reason: String| QuorixError::IllegalArgument { reason };
+    let mut out = ContextBody {
+        ids: None,
+        keep_alive: None,
+    };
+    if ctx.effective_body.trim_ascii().is_empty() {
+        return Ok(out);
+    }
+    let body: Value =
+        serde_json::from_slice(&ctx.effective_body).map_err(|err| QuorixError::Parsing {
+            reason: format!("failed to parse JSON: {err}"),
+            line: u32::try_from(err.line()).ok(),
+            col: u32::try_from(err.column()).ok(),
+            caused_by: None,
+        })?;
+    let Value::Object(body) = body else {
+        return Err(illegal(
+            "Malformed content, must start with an object".to_owned(),
+        ));
+    };
+    let text = |value: &Value| match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        Value::Bool(flag) => Some(flag.to_string()),
+        _ => None,
+    };
+    for (key, value) in body {
+        match value {
+            Value::String(id) if one && key == id_key => out.ids = Some(vec![id]),
+            Value::String(time) if one && key == "scroll" => out.keep_alive = Some(time),
+            Value::Array(items) if !one && key == id_key => {
+                let ids: Option<Vec<String>> = items.iter().map(text).collect();
+                out.ids = Some(ids.ok_or_else(|| {
+                    illegal(format!(
+                        "{id_key} array element should only contain {id_key}"
+                    ))
+                })?);
+            }
+            value if !one && key == id_key => {
+                let id = text(&value).ok_or_else(|| {
+                    illegal(format!("{id_key} element should only contain {id_key}"))
+                })?;
+                out.ids = Some(vec![id]);
+            }
+            other => {
+                let token = match other {
+                    Value::Null => "VALUE_NULL",
+                    Value::Bool(_) => "VALUE_BOOLEAN",
+                    Value::Number(_) => "VALUE_NUMBER",
+                    Value::String(_) => "VALUE_STRING",
+                    Value::Array(_) => "START_ARRAY",
+                    Value::Object(_) => "START_OBJECT",
+                };
+                return Err(illegal(format!(
+                    "Unknown parameter [{key}] in request body or parameter is of the wrong type[{token}] "
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The ids of the points in time that the body names.
+pub(crate) fn pit_ids_of(ctx: &HttpRequestContext) -> QuorixResult<Vec<String>> {
+    Ok(context_body(ctx, "pit_id", false)?.ids.unwrap_or_default())
+}
+
+/// `scroll_id` of the URL, as part of the path or as a parameter.
+fn url_scroll_id(ctx: &HttpRequestContext) -> Option<String> {
+    ctx.matched
+        .param("scroll_id")
+        .map(str::to_owned)
+        .or_else(|| ctx.query.extra.get("scroll_id").cloned())
+}
+
+fn validation_failed(what: &str) -> QuorixError {
+    QuorixError::ActionRequestValidation {
+        reason: format!("Validation Failed: 1: {what};"),
+    }
+}
+
 fn op_scroll(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
-    let body = parse_body_json(ctx);
+    let body = context_body(ctx, "scroll_id", true)?;
     // A body value replaces the one of the URL.
     let scroll_id = body
-        .get("scroll_id")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .or_else(|| ctx.matched.param("scroll_id").map(str::to_owned))
-        .ok_or_else(|| QuorixError::ResourceNotFound {
-            resource_type: "scroll".to_owned(),
-            resource_id: String::new(),
-            reason: "No search context found for id []".to_owned(),
-        })?;
+        .ids
+        .and_then(|mut ids| ids.pop())
+        .or_else(|| url_scroll_id(ctx))
+        .ok_or_else(|| validation_failed("scrollId is missing"))?;
     let keep_alive = body
-        .get("scroll")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
+        .keep_alive
         .or_else(|| ctx.query.extra.get("scroll").cloned());
     let sec = ctx.security_context.clone();
     let mut out = Vec::with_capacity(4096);
     match crate::core_handler::run_scroll(engine, &scroll_id, keep_alive.as_deref(), &sec, &mut out)
     {
-        Ok(()) => Ok(json_response(StatusCode::OK, out)),
+        Ok(()) => {
+            // A page that asks for no more time is the last one.
+            if keep_alive.is_none() {
+                engine.clear_scroll_ids(std::slice::from_ref(&scroll_id), &sec)?;
+            }
+            Ok(json_response(StatusCode::OK, out))
+        }
         Err(QuorixError::ResourceNotFound { resource_type, .. })
             if resource_type == "scroll" && !looks_like_quorix_scroll_id(&scroll_id) =>
         {
@@ -155,21 +246,20 @@ fn op_scroll(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> Quorix
 }
 
 fn op_clear_scroll(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
-    let body = parse_body_json(ctx);
     let sec = ctx.security_context.clone();
     // A body replaces the id of the URL.
-    let mut ids = Vec::new();
-    if let Some(arr) = body.get("scroll_id").and_then(Value::as_array) {
-        ids.extend(arr.iter().filter_map(Value::as_str).map(str::to_owned));
-    } else if let Some(s) = body.get("scroll_id").and_then(Value::as_str) {
-        ids.push(s.to_owned());
-    } else if let Some(id) = ctx.matched.param("scroll_id") {
-        ids.push(id.to_owned());
-    }
-    if ids.is_empty() {
-        return Err(QuorixError::IllegalArgument {
-            reason: "scroll_id is required".to_owned(),
+    let ids = context_body(ctx, "scroll_id", false)?
+        .ids
+        .unwrap_or_else(|| {
+            url_scroll_id(ctx)
+                .unwrap_or_default()
+                .split(',')
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .collect()
         });
+    if ids.is_empty() {
+        return Err(validation_failed("no scroll ids specified"));
     }
     let out = if ids.iter().any(|id| id == "_all") {
         engine.clear_all_scroll_ids()
@@ -226,16 +316,9 @@ fn op_create_pit(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> Qu
 }
 
 fn op_delete_pit(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
-    let body = parse_body_json(ctx);
-    let mut ids = Vec::new();
-    if let Some(arr) = body.get("pit_id").and_then(Value::as_array) {
-        for v in arr {
-            if let Some(s) = v.as_str() {
-                ids.push(s.to_owned());
-            }
-        }
-    } else if let Some(s) = body.get("pit_id").and_then(Value::as_str) {
-        ids.push(s.to_owned());
+    let ids = pit_ids_of(ctx)?;
+    if ids.is_empty() {
+        return Err(validation_failed("no pit ids specified"));
     }
     let sec = ctx.security_context.clone();
     let out = engine.delete_pit_ids(&ids, &sec)?;

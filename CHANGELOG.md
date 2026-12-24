@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Requests that OpenSearch refuses are refused: `_msearch` without the last newline or with an unknown key in a header,
+  unknown keys and missing ids when a scroll or a point in time is read or closed, index options beside a point in time,
+  `_explain` without a query and `_field_caps` without `fields`. `scroll_id` works as a parameter of the URL,
+  `_cat/pit_segments` lists segments, a scroll page without `scroll` ends the scroll, and `_field_caps` shows the
+  metadata fields of OpenSearch ([#82](https://github.com/emresimseeek/quorix/issues/82)).
 - A search with a point in time returns its `pit_id`, also in `_msearch`
   ([#81](https://github.com/emresimseeek/quorix/issues/81)).
 - `path.repo` allows every directory of a list, not only the first

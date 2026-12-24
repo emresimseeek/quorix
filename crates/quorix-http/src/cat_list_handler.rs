@@ -16,9 +16,9 @@ use crate::cat_list::{
     CAT_HELP_PATHS, CAT_HELP_TITLE, COLS_CAT_ALIASES, COLS_CAT_COUNT, COLS_CAT_FIELDDATA,
     COLS_CAT_INDICES, COLS_CAT_PIT_SEGMENTS, COLS_CAT_REPOSITORIES, COLS_CAT_SEGMENT_REPLICATION,
     COLS_CAT_SEGMENTS, COLS_CAT_SHARDS, COLS_CAT_SNAPSHOTS, COLS_CAT_TASKS, COLS_CAT_TEMPLATES,
-    LIST_HELP_PATHS, LIST_HELP_TITLE, RenderedTable, TEXT_PLAIN_CONTENT_TYPE, TabularOptions,
-    format_bytes, format_time_ms, matches_any_pattern, paginate_cursor_rows, render_list_page,
-    render_table, row_of,
+    ColumnDef, LIST_HELP_PATHS, LIST_HELP_TITLE, RenderedTable, TEXT_PLAIN_CONTENT_TYPE,
+    TabularOptions, format_bytes, format_time_ms, matches_any_pattern, paginate_cursor_rows,
+    render_list_page, render_table, row_of,
 };
 use crate::engine::SingleNodeEngine;
 use crate::handshake::NodeHandshakeInfo;
@@ -119,14 +119,7 @@ pub async fn dispatch_cat_or_list_with_security(
         "cat.nodeattrs" => cat_cluster::cat_nodeattrs(engine, &opts, sec),
         "cat.nodes" => cat_cluster::cat_nodes(engine, &opts, sec),
         "cat.pending_tasks" => cat_cluster::cat_pending_tasks(&opts, sec),
-        "cat.pit_segments" if !opts.help && ctx.body.trim_ascii().is_empty() => {
-            Err(QuorixError::ActionRequestValidation {
-                reason: "Validation Failed: 1: no pit ids specified;".to_owned(),
-            })
-        }
-        "cat.pit_segments" | "cat.all_pit_segments" => {
-            render_table(COLS_CAT_PIT_SEGMENTS, Vec::new(), &opts, sec, Some("index"))
-        }
+        "cat.pit_segments" | "cat.all_pit_segments" => op_cat_pit_segments(engine, ctx, &opts, sec),
         "cat.plugins" => cat_cluster::cat_plugins(engine, &opts, sec),
         "cat.recovery" => cat_cluster::cat_recovery(engine, ctx, &opts, sec).await,
         "cat.repositories" => {
@@ -399,12 +392,9 @@ async fn op_cat_segments(
     sec: &SecurityContext,
 ) -> QuorixResult<RenderedTable> {
     let expr = ctx.matched.param("index").map(str::to_owned);
-    let byte_unit = opts.bytes;
-    let view = crate::cluster_view::ClusterView::of(engine);
-    let local_ip = crate::cluster_view::host_of(&view.local.data_addr).to_owned();
-    let local_id = view.local.id.as_str().to_owned();
-    let engine = Arc::clone(engine);
+    let reading = Arc::clone(engine);
     let items = blocking(move || {
+        let engine = reading;
         let targets = match expr.as_deref() {
             Some(_) => {
                 engine
@@ -432,7 +422,46 @@ async fn op_cat_segments(
         Ok(out)
     })
     .await?;
+    segment_table(engine, COLS_CAT_SEGMENTS, items, opts, sec)
+}
 
+/// `_cat/pit_segments`: the segments that points in time keep.
+fn op_cat_pit_segments(
+    engine: &Arc<SingleNodeEngine>,
+    ctx: &HttpRequestContext,
+    opts: &TabularOptions,
+    sec: &SecurityContext,
+) -> QuorixResult<RenderedTable> {
+    let ids: Vec<String> = if ctx.matched.route.operation_group == "cat.all_pit_segments" {
+        let all = engine.list_pit_snapshots();
+        all.into_iter().map(|pit| pit.pit_id).collect()
+    } else {
+        crate::core_extra_handler::pit_ids_of(ctx)?
+    };
+    if ids.is_empty() && !opts.help && ctx.matched.route.operation_group == "cat.pit_segments" {
+        return Err(QuorixError::ActionRequestValidation {
+            reason: "Validation Failed: 1: no pit ids specified;".to_owned(),
+        });
+    }
+    let items = ids
+        .iter()
+        .flat_map(|id| engine.pit_segment_rows(id))
+        .collect();
+    segment_table(engine, COLS_CAT_PIT_SEGMENTS, items, opts, sec)
+}
+
+/// The table of the segments of this node, with the index of each.
+fn segment_table(
+    engine: &SingleNodeEngine,
+    columns: &'static [ColumnDef],
+    items: Vec<(String, crate::engine::SegmentRow)>,
+    opts: &TabularOptions,
+    sec: &SecurityContext,
+) -> QuorixResult<RenderedTable> {
+    let byte_unit = opts.bytes;
+    let view = crate::cluster_view::ClusterView::of(engine);
+    let local_ip = crate::cluster_view::host_of(&view.local.data_addr).to_owned();
+    let local_id = view.local.id.as_str().to_owned();
     let rows = items
         .into_iter()
         .map(|(name, seg)| {
@@ -445,7 +474,7 @@ async fn op_cat_segments(
                 "r"
             };
             row_of(
-                COLS_CAT_SEGMENTS,
+                columns,
                 vec![
                     ("index", name),
                     ("shard", "0".to_owned()),
@@ -466,7 +495,7 @@ async fn op_cat_segments(
             )
         })
         .collect();
-    render_table(COLS_CAT_SEGMENTS, rows, opts, sec, Some("index"))
+    render_table(columns, rows, opts, sec, Some("index"))
 }
 
 fn op_cat_tasks(

@@ -1404,6 +1404,12 @@ impl fmt::Debug for QsegSegmentReader {
 }
 
 impl QsegSegmentReader {
+    /// Bytes of the segment file.
+    #[must_use]
+    pub fn file_len(&self) -> u64 {
+        self.inner.qseg.file_len()
+    }
+
     /// Minimum and maximum of a field over every document the segment was written with,
     /// deleted ones included. `None` when the segment holds no such statistics.
     #[must_use]

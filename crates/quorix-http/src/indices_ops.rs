@@ -264,7 +264,6 @@ pub struct FieldCapEntry {
     pub field_type: String,
     pub searchable: bool,
     pub aggregatable: bool,
-    pub metadata_field: bool,
     pub indices: Vec<String>,
     pub non_searchable_indices: Vec<String>,
     pub non_aggregatable_indices: Vec<String>,
@@ -649,14 +648,25 @@ fn build_resize_create_body(
     Ok((bytes, blocks))
 }
 
-fn build_metadata_fields() -> [(&'static str, &'static str, bool, bool); 6] {
+fn build_metadata_fields() -> [(&'static str, &'static str, bool, bool); 12] {
     [
+        (
+            "_data_stream_timestamp",
+            "_data_stream_timestamp",
+            false,
+            false,
+        ),
+        ("_doc_count", "long", false, false),
+        ("_feature", "_feature", false, false),
+        ("_field_names", "_field_names", true, false),
         ("_id", "_id", true, true),
+        ("_ignored", "_ignored", true, false),
         ("_index", "_index", true, true),
+        ("_nested_path", "_nested_path", true, false),
+        ("_routing", "_routing", true, false),
         ("_seq_no", "_seq_no", true, true),
-        ("_primary_term", "_primary_term", true, true),
         ("_source", "_source", false, false),
-        ("_version", "_version", true, true),
+        ("_version", "_version", false, false),
     ]
 }
 
@@ -1129,7 +1139,6 @@ impl SingleNodeEngine {
             non_searchable_indices: BTreeSet<String>,
             aggregatable_indices: BTreeSet<String>,
             non_aggregatable_indices: BTreeSet<String>,
-            metadata_field: bool,
             meta: BTreeMap<String, BTreeSet<String>>,
         }
 
@@ -1148,7 +1157,6 @@ impl SingleNodeEngine {
                 .or_default()
                 .entry(ftype.to_owned())
                 .or_default();
-            acc.metadata_field = true;
             for idx in &all_indices {
                 if searchable {
                     acc.searchable_indices.insert(idx.clone());
@@ -1281,7 +1289,6 @@ impl SingleNodeEngine {
                         field_type: ftype,
                         searchable,
                         aggregatable,
-                        metadata_field: acc.metadata_field,
                         indices: indices.into_iter().collect(),
                         non_searchable_indices: acc.non_searchable_indices.into_iter().collect(),
                         non_aggregatable_indices: acc

@@ -165,6 +165,95 @@ async fn terms_lookups_resolve_inside_aggregations_and_rescore() {
 }
 
 #[tokio::test]
+async fn cursors_refuse_what_opensearch_refuses() {
+    let node = node().await;
+    let docs = "{\"index\":{}}\n{\"n\":1}\n{\"index\":{}}\n{\"n\":2}\n{\"index\":{}}\n{\"n\":3}\n";
+    node.call("POST", "/docs/_bulk?refresh=true", docs).await;
+
+    // The id may come as a parameter. A page without a new time is the last one.
+    let (_, page) = node
+        .call("POST", "/docs/_search?scroll=1m&size=1", "")
+        .await;
+    let id = page["_scroll_id"].as_str().expect("scroll id").to_owned();
+    let next = format!("/_search/scroll?scroll_id={id}");
+    let (_, page) = node.call("GET", &format!("{next}&scroll=1m"), "").await;
+    assert_eq!(page["_scroll_id"], id.as_str(), "{page}");
+    let (_, page) = node.call("GET", &next, "").await;
+    assert_eq!(page["hits"]["hits"].as_array().map(Vec::len), Some(1));
+    assert!(page.get("_scroll_id").is_none(), "{page}");
+    let (status, page) = node.call("GET", &next, "").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(page["error"]["reason"], "all shards failed");
+    let cause = &page["error"]["caused_by"]["type"];
+    assert_eq!(*cause, "search_context_missing_exception");
+
+    let (_, pit) = node
+        .call("POST", "/docs/_search/point_in_time?keep_alive=1m", "")
+        .await;
+    let pit = pit["pit_id"].as_str().expect("pit id").to_owned();
+    let ids = format!(r#"{{"pit_id":["{pit}"]}}"#);
+    let (_, rows) = node
+        .call("GET", "/_cat/pit_segments?format=json", &ids)
+        .await;
+    assert_eq!(rows[0]["index"], "docs", "{rows}");
+    let with_pit = format!(r#"{{"pit":{{"id":"{pit}"}}}}"#);
+    let unknown = format!(r#"{{"pit":{{"id":"{pit}","foo":1}}}}"#);
+    let scroll = "/_search/scroll";
+    let pits = "/_search/point_in_time";
+    let extra = r#"{"scroll_id":"a","foo":1}"#;
+    let options = "/_search?ignore_unavailable=true";
+    let none_at_once = "/_msearch?max_concurrent_searches=0";
+    for (method, path, body, reason) in [
+        ("POST", scroll, "{}", "scrollId is missing"),
+        ("POST", scroll, extra, "Unknown parameter [foo]"),
+        ("DELETE", scroll, "", "no scroll ids specified"),
+        ("DELETE", pits, r#"{"pit_id":[]}"#, "no pit ids specified"),
+        ("DELETE", pits, r#"{"id":"a"}"#, "Unknown parameter [id]"),
+        (
+            "POST",
+            options,
+            &with_pit,
+            "[indicesOptions] cannot be used",
+        ),
+        ("POST", "/_search", &unknown, "[pit] unknown field [foo]"),
+        ("POST", none_at_once, "{}\n{}\n", "must be positive"),
+        ("GET", "/docs/_explain/1", "", "query is missing"),
+        ("GET", "/docs/_field_caps", "", "can't be null or empty"),
+    ] {
+        let (status, answer) = node.call(method, path, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path} {body}");
+        let text = answer["error"]["reason"].as_str().unwrap_or_default();
+        assert!(text.contains(reason), "{path} {body}: {text}");
+    }
+    // Closing twice is no failure.
+    for _ in 0..2 {
+        let (_, closed) = node.call("DELETE", pits, &ids).await;
+        assert_eq!(closed["pits"][0]["successful"], true, "{closed}");
+    }
+    node.shutdown().await;
+}
+
+#[tokio::test]
+async fn index_filter_drops_an_index_only_when_nothing_can_match() {
+    let node = node().await;
+    let mapping = r#"{"mappings":{"properties":{"d":{"type":"date"},"n":{"type":"integer"}}}}"#;
+    node.call("PUT", "/docs", mapping).await;
+    let doc = r#"{"d":"2026-01-01","n":1}"#;
+    node.call("PUT", "/docs/_doc/1?refresh=true", doc).await;
+    for (filter, kept) in [
+        (r#"{"range":{"n":{"gte":100}}}"#, 1),
+        (r#"{"range":{"d":{"gte":"2027-01-01"}}}"#, 0),
+        (r#"{"term":{"nope":1}}"#, 0),
+    ] {
+        let body = format!(r#"{{"index_filter":{filter}}}"#);
+        let (_, caps) = node.call("POST", "/docs/_field_caps?fields=n", &body).await;
+        let indices = caps["indices"].as_array().map(Vec::len);
+        assert_eq!(indices, Some(kept), "{filter}: {caps}");
+    }
+    node.shutdown().await;
+}
+
+#[tokio::test]
 async fn point_in_time_keep_alive_is_limited() {
     let node = seeded().await;
     let (status, value) = node

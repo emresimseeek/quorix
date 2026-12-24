@@ -18,7 +18,7 @@ use quorix_search::ScoreExplanation;
 use crate::engine::SingleNodeEngine;
 use crate::indices_ops::FieldCapEntry;
 use crate::json_out::{write_bool, write_f32, write_json_str, write_key, write_u64};
-use crate::sax::{ArenaValue, DocArenaPool, parse_document_dedup};
+use crate::sax::{DocArenaPool, parse_document_dedup};
 use crate::server::{FullBytesBody, HttpRequestContext, json_response};
 
 pub(crate) type Resp = Response<FullBytesBody>;
@@ -1009,24 +1009,11 @@ async fn op_field_caps(
     ctx: &HttpRequestContext,
 ) -> QuorixResult<Resp> {
     let expr = ctx.matched.param("index").map(str::to_owned);
-    let mut patterns = split_csv(ctx.query.extra.get("fields").map(String::as_str));
-    if patterns.is_empty() && !ctx.effective_body.iter().all(u8::is_ascii_whitespace) {
-        let mut arena = DocArenaPool::new();
-        if let Ok(parsed) = parse_document_dedup(&ctx.effective_body, &mut arena)
-            && let Some(val) = parsed.root.get("fields")
-        {
-            match val {
-                ArenaValue::Array(items) => {
-                    for item in items.iter() {
-                        if let ArenaValue::Str(s) = item {
-                            patterns.push((*s).to_owned());
-                        }
-                    }
-                }
-                ArenaValue::Str(s) => patterns.extend(split_csv(Some(s))),
-                _ => {}
-            }
-        }
+    let patterns = split_csv(ctx.query.extra.get("fields").map(String::as_str));
+    if patterns.is_empty() {
+        return Err(QuorixError::IllegalArgument {
+            reason: "specified fields can't be null or empty".to_owned(),
+        });
     }
     let include_unmapped = param_bool(&ctx.query.extra, "include_unmapped", false)?;
     let index_filter = index_filter_from_body(&ctx.effective_body)?;
@@ -1035,13 +1022,16 @@ async fn op_field_caps(
     let (indices, mut caps) = blocking(move || {
         let mut targets = eng.resolve_indices(expr.as_deref(), false, true)?;
         if let Some(query) = index_filter {
-            // An index stays when the filter matches at least one of its documents.
+            // An index leaves when the filter can match nothing in it. A filter that merely finds
+            // no document keeps it.
             let mut kept = Vec::with_capacity(targets.len());
             for target in targets {
                 let request = quorix_search::CountRequest::new(query.clone());
                 let hits =
                     eng.count_with_security(std::slice::from_ref(&target), &request, &sec)?;
-                if hits.response.count > 0 {
+                if hits.response.count > 0
+                    || !crate::can_match::matches_nothing(&eng, &target, &query, &sec)?
+                {
                     kept.push(target);
                 }
             }
@@ -1082,9 +1072,15 @@ fn index_filter_from_body(body: &[u8]) -> QuorixResult<Option<quorix_query::Quer
         return Ok(None);
     }
     let mut arena = DocArenaPool::new();
-    let Ok(parsed) = parse_document_dedup(body, &mut arena) else {
-        return Ok(None);
-    };
+    let parsed = parse_document_dedup(body, &mut arena)?;
+    if let Some(other) = parsed.root.iter().find(|f| f.key != "index_filter") {
+        return Err(QuorixError::Parsing {
+            reason: format!("request does not support [{}]", other.key),
+            line: None,
+            col: None,
+            caused_by: None,
+        });
+    }
     let Some(filter) = parsed.root.get("index_filter") else {
         return Ok(None);
     };
@@ -1124,7 +1120,6 @@ fn add_unmapped_field_caps(
                     field_type: "unmapped".to_owned(),
                     searchable: false,
                     aggregatable: false,
-                    metadata_field: false,
                     indices: missing,
                     non_searchable_indices: Vec::new(),
                     non_aggregatable_indices: Vec::new(),
@@ -1149,9 +1144,6 @@ fn write_field_cap_entry(
     write_bool(out, entry.searchable);
     out.extend_from_slice(b",\"aggregatable\":");
     write_bool(out, entry.aggregatable);
-    if entry.metadata_field {
-        out.extend_from_slice(b",\"metadata_field\":true");
-    }
     if multiple_types {
         out.extend_from_slice(b",\"indices\":");
         write_string_array(out, &entry.indices);
@@ -1254,6 +1246,19 @@ async fn op_explain(
 ) -> QuorixResult<Resp> {
     let index = required_param(ctx, "index")?;
     let id = required_param(ctx, "id")?;
+    let has_query = if ctx.effective_body.trim_ascii().is_empty() {
+        ctx.query.extra.get("q").is_some_and(|q| !q.is_empty())
+    } else {
+        let mut arena = DocArenaPool::new();
+        // What cannot be read is reported below.
+        parse_document_dedup(&ctx.effective_body, &mut arena)
+            .map_or(true, |parsed| parsed.root.iter().next().is_some())
+    };
+    if !has_query {
+        return Err(QuorixError::ActionRequestValidation {
+            reason: "Validation Failed: 1: query is missing;".to_owned(),
+        });
+    }
     let query_dsl = extract_query_json_slice(ctx)?;
     let eng = Arc::clone(engine);
     let sec = ctx.security_context.clone();

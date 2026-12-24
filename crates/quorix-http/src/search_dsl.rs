@@ -1406,15 +1406,28 @@ pub fn parse_search_request_with_limit(
             let ArenaValue::Object(obj) = value else {
                 return Err(parse_err("[pit] must be an object"));
             };
-            let id = obj
-                .get("id")
-                .and_then(ArenaValue::as_str)
-                .ok_or_else(|| parse_err("[pit] requires [id]"))?
-                .to_owned();
-            let keep_alive = obj
-                .get("keep_alive")
-                .and_then(ArenaValue::as_str)
-                .map(str::to_owned);
+            let mut id = None;
+            let mut keep_alive = None;
+            for field in obj.iter() {
+                let slot = match field.key {
+                    "id" => &mut id,
+                    "keep_alive" => &mut keep_alive,
+                    other => {
+                        return Err(parse_err(format!(
+                            "{}[pit] unknown field [{other}]",
+                            crate::sax::parser::XCONTENT_PARSE_PREFIX
+                        )));
+                    }
+                };
+                *slot = Some(field.value.as_str().map(str::to_owned).ok_or_else(|| {
+                    parse_err(format!(
+                        "{}[pit] {} doesn't support values of this type",
+                        crate::sax::parser::XCONTENT_PARSE_PREFIX,
+                        field.key
+                    ))
+                })?);
+            }
+            let id = id.ok_or_else(|| illegal("point int time id is not provided"))?;
             request.pit = Some(PitReference { id, keep_alive });
         }
         if let Some(value) = doc.root.get("highlight") {
@@ -2102,50 +2115,91 @@ pub struct MsearchItem {
     pub body: Vec<u8>,
 }
 
-/// Splits an `_msearch` NDJSON payload into header/body pairs.
+/// Keys that the header of a search in `_msearch` may have, beside the index.
+const MSEARCH_HEADER_KEYS: &[(&str, &str)] = &[
+    ("search_type", "searchType"),
+    ("ccs_minimize_roundtrips", "ccsMinimizeRoundtrips"),
+    ("request_cache", "requestCache"),
+    ("preference", "preference"),
+    ("routing", "routing"),
+    (
+        "allow_partial_search_results",
+        "allow_partial_search_results",
+    ),
+    ("expand_wildcards", "expandWildcards"),
+    ("ignore_unavailable", "ignoreUnavailable"),
+    ("allow_no_indices", "allowNoIndices"),
+    ("ignore_throttled", "ignoreThrottled"),
+    ("cancel_after_time_interval", "cancelAfterTimeInterval"),
+    ("phase_took", "phase_took"),
+];
+
+/// Splits an `_msearch` NDJSON payload into header/body pairs. An empty first line is skipped,
+/// any other empty line is a header without keys, and a header after the last search is dropped.
 pub fn parse_msearch_items(payload: &[u8]) -> QuorixResult<Vec<MsearchItem>> {
-    let mut lines = payload
-        .split(|b| *b == b'\n')
-        .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
-        .peekable();
+    let mut rest = payload;
+    let mut next_line = || -> QuorixResult<Option<&[u8]>> {
+        if rest.is_empty() {
+            return Ok(None);
+        }
+        let end = rest
+            .iter()
+            .position(|b| *b == b'\n')
+            .ok_or_else(|| illegal("The msearch request must be terminated by a newline [\n]"))?;
+        let line = &rest[..end];
+        rest = &rest[end + 1..];
+        Ok(Some(line))
+    };
     let mut items = Vec::new();
     let mut pool = DocArenaPool::new();
-    while let Some(header_line) = lines.next() {
-        if header_line.trim_ascii().is_empty() {
-            if lines.peek().is_none() {
-                break;
-            }
+    let mut first = true;
+    while let Some(header_line) = next_line()? {
+        if std::mem::take(&mut first) && header_line.is_empty() {
             continue;
         }
-        let body_line = lines
-            .next()
-            .ok_or_else(|| illegal("The msearch request must be terminated by a newline [\n]"))?;
-        let header = parse_document_dedup(header_line, &mut pool)?;
         let mut index: Option<String> = None;
         let mut params = BTreeMap::new();
-        for field in header.root.iter() {
-            match (field.key, &field.value) {
-                ("index" | "indices", v) => {
-                    let names = string_list(v, "index")?;
-                    index = Some(names.join(","));
+        if !header_line.trim_ascii().is_empty() {
+            let header = parse_document_dedup(header_line, &mut pool)?;
+            for field in header.root.iter() {
+                if matches!(field.key, "index" | "indices") {
+                    index = Some(string_list(&field.value, "index")?.join(","));
+                    continue;
                 }
-                (k, ArenaValue::Str(s)) => {
-                    params.insert(k.to_owned(), (*s).to_owned());
-                }
-                (k, ArenaValue::Bool(b)) => {
-                    params.insert(k.to_owned(), b.to_string());
-                }
-                (k, ArenaValue::Number(n)) => {
-                    params.insert(k.to_owned(), n.as_raw_str().to_owned());
-                }
-                _ => {}
+                let Some((name, _)) = MSEARCH_HEADER_KEYS
+                    .iter()
+                    .find(|(name, other)| field.key == *name || field.key == *other)
+                else {
+                    return Err(illegal(format!(
+                        "key [{}] is not supported in the metadata section",
+                        field.key
+                    )));
+                };
+                let value = match &field.value {
+                    ArenaValue::Str(s) => (*s).to_owned(),
+                    ArenaValue::Bool(b) => b.to_string(),
+                    ArenaValue::Number(n) => n.as_raw_str().to_owned(),
+                    ArenaValue::Array(_) => string_list(&field.value, name)?.join(","),
+                    _ => continue,
+                };
+                params.insert((*name).to_owned(), value);
             }
         }
-        drop(header);
+        let Some(body) = next_line()? else {
+            break;
+        };
+        if body.trim_ascii().is_empty() {
+            return Err(QuorixError::Parsing {
+                reason: "Expected [START_OBJECT] but found [null]".to_owned(),
+                line: Some(1),
+                col: Some(0),
+                caused_by: None,
+            });
+        }
         items.push(MsearchItem {
             index,
             params,
-            body: body_line.to_vec(),
+            body: body.to_vec(),
         });
     }
     Ok(items)
@@ -3381,6 +3435,27 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].index.as_deref(), Some("a"));
         assert_eq!(items[1].index, None);
+    }
+
+    #[test]
+    fn msearch_lines_pair_like_in_opensearch() {
+        let count =
+            |payload: &str| parse_msearch_items(payload.as_bytes()).map(|items| items.len());
+        // An empty first line is skipped, a later one is a header without keys.
+        assert_eq!(count("\n{}\n").ok(), Some(0));
+        assert_eq!(count("\n\n{}\n").ok(), Some(1));
+        // A header without a search is dropped.
+        assert_eq!(count("{}\n{}\n{}\n").ok(), Some(1));
+        for (payload, reason) in [
+            ("{}\n{}", "must be terminated by a newline"),
+            ("{}\n\n", "Expected [START_OBJECT] but found [null]"),
+            ("{\"foo\":1}\n{}\n", "key [foo] is not supported"),
+        ] {
+            let error = count(payload).expect_err(payload).to_string();
+            assert!(error.contains(reason), "{payload:?}: {error}");
+        }
+        let items = parse_msearch_items(b"{\"ignoreUnavailable\":true}\n{}\n").expect("items");
+        assert_eq!(items[0].params["ignore_unavailable"], "true");
     }
 
     #[test]

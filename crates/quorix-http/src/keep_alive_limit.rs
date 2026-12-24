@@ -44,7 +44,18 @@ pub(crate) fn check_pit_keep_alive(
 }
 
 fn check_against(engine: &SingleNodeEngine, setting: &str, keep_alive: &str) -> QuorixResult<()> {
-    let requested = quorix_search::parse_keep_alive(keep_alive)?;
+    let requested = quorix_search::parse_keep_alive(keep_alive).map_err(|_| {
+        let name = if setting == PIT_SETTING {
+            "keep_alive"
+        } else {
+            "scroll"
+        };
+        QuorixError::IllegalArgument {
+            reason: format!(
+                "failed to parse setting [{name}] with value [{keep_alive}] as a time value: unit is missing or unrecognized"
+            ),
+        }
+    })?;
     let max = engine
         .cluster_setting(setting)
         .and_then(|raw| quorix_search::parse_keep_alive(&raw).ok())

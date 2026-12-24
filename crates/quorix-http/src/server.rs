@@ -732,7 +732,26 @@ fn err_to_http_envelope_inner(err: &QuorixError) -> OpenSearchErrorEnvelope {
         for rc in &mut envelope.error.root_cause {
             rc.error_type = "search_context_missing_exception".to_owned();
         }
+        for rc in &mut envelope.error.root_cause {
+            rc.resource_type = None;
+            rc.resource_id = None;
+        }
+        let missing =
+            quorix_common::CausedBy::new("search_context_missing_exception", reason.clone());
+        envelope.error.resource_type = None;
+        envelope.error.resource_id = None;
         envelope.error.error_type = "search_phase_execution_exception".to_owned();
+        envelope.error.reason = quorix_common::ALL_SHARDS_FAILED.to_owned();
+        envelope.error.phase = Some("query".to_owned());
+        envelope.error.grouped = Some(true);
+        // The context is gone, and with it the names of its shards.
+        envelope.error.failed_shards = Some(vec![quorix_common::FailedShard {
+            shard: -1,
+            index: None,
+            node: None,
+            reason: missing.clone(),
+        }]);
+        envelope.error.caused_by = Some(Box::new(missing));
     }
     if let QuorixError::IllegalArgument { reason } = err
         && reason.starts_with("index_template [")

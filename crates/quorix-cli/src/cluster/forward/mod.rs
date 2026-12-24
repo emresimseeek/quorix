@@ -34,8 +34,8 @@ use tokio::time::Instant;
 
 use self::cursor_ids::{IdKind, request_ids, split, strip_request, task_node};
 use self::http_parts::{
-    node_request, parse_duration, percent_encode, prefix_local, query_value, replace_path_id,
-    to_response,
+    node_request, parse_duration, percent_encode, prefix_local, query_value, replace_parameter,
+    replace_path_id, to_response,
 };
 use self::placement::{WriteTarget, copies_of, copy_holders, read_node, write_index, write_target};
 use self::table::{Plan, RequestView, answer_cursor, decide};
@@ -647,10 +647,14 @@ impl ForwardingHandler {
             .param("scroll_id")
             .or_else(|| ctx.matched.param("id"))
             .map(str::to_owned);
+        // `scroll_id` may also be a parameter of the URL.
+        let query_id = (kind == IdKind::Scroll && path_id.is_none())
+            .then(|| ctx.query.extra.get("scroll_id").cloned())
+            .flatten();
         let body_text = std::str::from_utf8(&ctx.body).ok().map(str::to_owned);
         let mut ids: Vec<String> = Vec::new();
-        if let Some(path) = &path_id {
-            ids.extend(path.split(',').filter(|s| !s.is_empty()).map(str::to_owned));
+        if let Some(url) = path_id.as_ref().or(query_id.as_ref()) {
+            ids.extend(url.split(',').filter(|s| !s.is_empty()).map(str::to_owned));
         }
         if let Some(text) = &body_text {
             ids.extend(request_ids(text, kind));
@@ -684,6 +688,9 @@ impl ForwardingHandler {
             let mut request = base.clone();
             if let Some(path) = &path_id {
                 request.path = replace_path_id(&request.path, path, &stripped.join(","));
+            }
+            if query_id.is_some() {
+                request.path = replace_parameter(&request.path, "scroll_id", &stripped.join(","));
             }
             if let Some(text) = &body_text {
                 if by_node.len() == 1 {

@@ -546,7 +546,7 @@ async fn field_caps_field_mapping_and_fls_filtering() {
     assert_eq!(fc_j["fields"]["title"]["text"]["aggregatable"], false);
     assert_eq!(fc_j["fields"]["title"]["keyword"]["aggregatable"], true);
     assert_eq!(fc_j["fields"]["age"]["integer"]["searchable"], true);
-    assert_eq!(fc_j["fields"]["_id"]["_id"]["metadata_field"], true);
+    assert_eq!(fc_j["fields"]["_id"]["_id"]["searchable"], true);
 
     // Direct engine FLS test for field_caps.
     let fls_sec =
