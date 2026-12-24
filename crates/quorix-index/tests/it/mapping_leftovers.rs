@@ -188,3 +188,154 @@ fn disable_objects_document_indexing_stages_flat_leaves() {
         )
         .expect_err("unmapped flat leaf rejected under strict");
 }
+
+#[test]
+fn disable_objects_survives_template_merges() {
+    use quorix_common::{
+        ClusterStateDelta, ComponentTemplate, IndexTemplate, LegacyIndexTemplate,
+        LocalWalMetadataStore, MetadataStore, TemplateBody,
+    };
+    use quorix_index::{merge_create_index_body, parse_create_index_mapping, resolve_template};
+
+    let store = LocalWalMetadataStore::in_memory(IndexUuid::from_bytes([0x41; 16]), "cluster-a");
+
+    store
+        .apply_delta_sync(ClusterStateDelta::PutComponentTemplate(ComponentTemplate {
+            name: "flat-base".to_owned(),
+            template: TemplateBody {
+                settings_json: None,
+                mappings_json: Some(
+                    r#"{"disable_objects":true,"properties":{"a.b":{"type":"keyword"}}}"#
+                        .to_owned(),
+                ),
+                aliases: Default::default(),
+            },
+            version: None,
+            meta_json: None,
+            allow_auto_create: None,
+        }))
+        .expect("put component template");
+
+    store
+        .apply_delta_sync(ClusterStateDelta::PutIndexTemplate(IndexTemplate {
+            name: "comp-idx".to_owned(),
+            index_patterns: vec!["flat-*".to_owned()],
+            composed_of: vec!["flat-base".to_owned()],
+            priority: 10,
+            version: None,
+            allow_auto_create: None,
+            template: TemplateBody {
+                settings_json: None,
+                mappings_json: Some(r#"{"properties":{"c.d":{"type":"long"}}}"#.to_owned()),
+                aliases: Default::default(),
+            },
+            data_stream: None,
+            meta_json: None,
+        }))
+        .expect("put composable template");
+
+    store
+        .apply_delta_sync(ClusterStateDelta::PutLegacyTemplate(LegacyIndexTemplate {
+            name: "legacy-low".to_owned(),
+            index_patterns: vec!["leg-*".to_owned()],
+            order: 1,
+            version: None,
+            settings_json: None,
+            mappings_json: Some(
+                r#"{"disable_objects":true,"properties":{"x.y":{"type":"keyword"}}}"#.to_owned(),
+            ),
+            aliases: Default::default(),
+        }))
+        .expect("put legacy low");
+
+    store
+        .apply_delta_sync(ClusterStateDelta::PutLegacyTemplate(LegacyIndexTemplate {
+            name: "legacy-high".to_owned(),
+            index_patterns: vec!["leg-*".to_owned()],
+            order: 2,
+            version: None,
+            settings_json: None,
+            mappings_json: Some(r#"{"properties":{"z.w":{"type":"long"}}}"#.to_owned()),
+            aliases: Default::default(),
+        }))
+        .expect("put legacy high");
+
+    let state = store.current_state();
+
+    let comp_resolved = resolve_template(&state, "flat-1").expect("resolve composable");
+    let comp_body = merge_create_index_body(
+        &comp_resolved,
+        br#"{"mappings":{"properties":{"e.f":{"type":"keyword"}}}}"#,
+    )
+    .expect("merge composable body");
+    let comp_mapping =
+        parse_create_index_mapping("flat-1", &comp_body).expect("parse composable mapping");
+    assert!(comp_mapping.disable_objects);
+    assert!(comp_mapping.fields.contains_key("a.b"));
+    assert!(comp_mapping.fields.contains_key("c.d"));
+    assert!(comp_mapping.fields.contains_key("e.f"));
+
+    let leg_resolved = resolve_template(&state, "leg-1").expect("resolve legacy");
+    let leg_body = merge_create_index_body(&leg_resolved, b"{}").expect("merge legacy body");
+    let leg_mapping =
+        parse_create_index_mapping("leg-1", &leg_body).expect("parse legacy mapping");
+    assert!(leg_mapping.disable_objects);
+    assert!(leg_mapping.fields.contains_key("x.y"));
+    assert!(leg_mapping.fields.contains_key("z.w"));
+}
+
+#[test]
+fn disable_objects_survives_metadata_reload_and_put_mapping() {
+    use quorix_common::{ClusterStateDelta, LocalWalMetadataStore, MetadataStore};
+
+    let dir = std::env::temp_dir().join(format!(
+        "quorix-disable-objects-reload-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cluster_uuid = IndexUuid::from_bytes([0x42; 16]);
+    let uuid = IndexUuid::from_bytes([0x44; 16]);
+    {
+        let store =
+            LocalWalMetadataStore::open(&dir, cluster_uuid, "cluster-b").expect("open store");
+        let mapping = parse_mapping_body(
+            "flat-reload",
+            br#"{ "disable_objects": true, "properties": { "a.b": { "type": "keyword" } } }"#,
+        )
+        .expect("parse mapping");
+        store
+            .apply_delta_sync(ClusterStateDelta::CreateIndex {
+                uuid,
+                name: "flat-reload".to_owned(),
+                settings: IndexSettings::new(1, 0),
+                mapping,
+                shards: Vec::new(),
+            })
+            .expect("create index");
+        let existing = store
+            .current_state()
+            .index_by_uuid(&uuid)
+            .expect("index")
+            .mapping
+            .clone();
+        let delta = parse_put_mapping_delta(
+            "flat-reload",
+            uuid,
+            &existing,
+            br#"{ "properties": { "c.d": { "type": "long" } } }"#,
+        )
+        .expect("put mapping delta");
+        store
+            .apply_delta_sync(ClusterStateDelta::PutMappingDelta(delta))
+            .expect("apply put mapping");
+    }
+
+    let reopened =
+        LocalWalMetadataStore::open(&dir, cluster_uuid, "cluster-b").expect("reopen store");
+    let state = reopened.current_state();
+    let meta = state.index_by_uuid(&uuid).expect("reloaded index");
+    assert!(meta.mapping.disable_objects);
+    assert!(meta.mapping.fields.contains_key("a.b"));
+    assert!(meta.mapping.fields.contains_key("c.d"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
