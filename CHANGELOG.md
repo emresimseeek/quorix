@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([#40](https://github.com/emresimseeek/quorix/issues/40)).
 - `histogram`, `date_histogram` and `auto_date_histogram` counted a document several times when several of its values
   fell into the same bucket.
+- `value_count` and `cardinality` on a range field returned `0`.
 
 ## [1.0.0] - 2026-12-23
 

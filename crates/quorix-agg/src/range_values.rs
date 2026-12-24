@@ -237,6 +237,8 @@ pub(crate) fn for_each_range_doc(
                             ranges.sort_by(|a, b| {
                                 a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
                             });
+                            // `[1,12)` and `[1,11]` are one value of a whole number field.
+                            ranges.dedup();
                             on_doc(doc, &mut ranges)?;
                         }
                     }
