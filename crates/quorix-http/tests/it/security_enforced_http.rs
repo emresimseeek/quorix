@@ -678,6 +678,104 @@ async fn document_field_and_masking_rules_apply_to_every_read() {
     server.stop().await;
 }
 
+/// Term vectors show the words of a document and count the words of all others.
+#[tokio::test]
+async fn term_vectors_follow_document_field_and_masking_rules() {
+    let server = SecuredServer::start().await;
+    server.seed_documents().await;
+    server
+        .admin(
+            "PUT",
+            "/notes",
+            r#"{"mappings":{"properties":{
+                "text":{"type":"text"},"dept":{"type":"keyword"},"mail":{"type":"keyword"},
+                "secret":{"type":"text","copy_to":"all","fields":{"raw":{"type":"keyword"}}},
+                "all":{"type":"text"}}}}"#,
+        )
+        .await;
+    for (id, text, dept) in [(1, "open word", "eng"), (2, "open hidden word", "ops")] {
+        let body = json!({"text": text, "dept": dept, "secret": "classified",
+                          "mail": "ada@example.org"});
+        server
+            .admin(
+                "PUT",
+                &format!("/notes/_doc/{id}?refresh=true"),
+                &body.to_string(),
+            )
+            .await;
+    }
+    server.add_user(
+        "limited",
+        json!({
+            "cluster_permissions": ["cluster_composite_ops"],
+            "index_permissions": [{
+                "index_patterns": ["notes"],
+                "dls": r#"{"term":{"dept":"eng"}}"#,
+                "fls": ["~secret"],
+                "masked_fields": ["mail"],
+                "allowed_actions": ["read"],
+            }],
+        }),
+    );
+    let user = "limited";
+    let all = r#"{"fields":["*"],"term_statistics":true}"#;
+
+    let (status, answer) = server
+        .call(user, "POST", "/notes/_termvectors/2", all)
+        .await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["found"], false, "{answer}");
+
+    let (status, answer) = server
+        .call(user, "POST", "/notes/_termvectors/1", all)
+        .await;
+    assert_eq!(status, 200, "{answer}");
+    let text = answer.to_string();
+    assert!(!text.contains("classified"), "{answer}");
+    assert!(!text.contains("example.org"), "{answer}");
+    let field = &answer["term_vectors"]["text"];
+    assert_eq!(field["terms"]["open"]["doc_freq"], 1, "{answer}");
+    assert_eq!(
+        field["field_statistics"],
+        json!({"sum_doc_freq": 2, "doc_count": 1, "sum_ttf": 2})
+    );
+
+    // A document of the request cannot ask how often a word is used in hidden documents or fields.
+    let probe = r#"{"doc":{"text":"hidden","secret":"classified"},"fields":["*"],
+                    "term_statistics":true}"#;
+    let (status, answer) = server
+        .call(user, "POST", "/notes/_termvectors", probe)
+        .await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(
+        answer["term_vectors"]["text"]["terms"]["hidden"]["doc_freq"], 0,
+        "{answer}"
+    );
+    assert!(!answer.to_string().contains("classified"), "{answer}");
+
+    // The index of the body needs the same right as the one of the address.
+    let (status, answer) = server
+        .call(
+            user,
+            "POST",
+            "/notes/_termvectors/1",
+            r#"{"_index":"staff","fields":["name"]}"#,
+        )
+        .await;
+    assert_eq!(status, 403, "{answer}");
+    let (_, answer) = server
+        .call(
+            user,
+            "POST",
+            "/notes/_mtermvectors",
+            r#"{"docs":[{"_index":"staff","_id":"1","fields":["name"]}]}"#,
+        )
+        .await;
+    assert!(!answer.to_string().contains("ada"), "{answer}");
+
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn forbidden_indices_can_be_skipped() {
     let server = SecuredServer::start().await;

@@ -28,6 +28,7 @@ use quorix_painless::{
 use serde::{Deserialize, Serialize};
 
 use crate::source_hydrate::{MaskValueFn, bind_params_source, script_references_source};
+use crate::term_statistics;
 
 /// Default script language when `lang` is omitted.
 pub const DEFAULT_SCRIPT_LANG: &str = "painless";
@@ -747,41 +748,30 @@ impl DocValuesView<'_, '_> {
         let to_i64 = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
         match statistic {
             S::SumTotalTermFreq | S::SumDocFreq => {
-                let from_stats = self.segment.field_bm25_stats(field_id, self.sec).map(|s| {
-                    if statistic == S::SumTotalTermFreq {
-                        s.sum_total_term_freq
-                    } else {
-                        s.sum_doc_freq
-                    }
-                });
-                if let Some(total) = from_stats.filter(|total| *total > 0) {
-                    return to_i64(total);
-                }
-                // Fields without recorded statistics (keyword): add up the terms.
-                let Some(dict) = self.segment.term_dict(field_id, self.sec) else {
-                    return 0;
-                };
-                let mut total = 0u64;
-                for (_, meta) in dict.iter_all().flatten() {
-                    total = total.saturating_add(if statistic == S::SumTotalTermFreq {
-                        meta.total_term_freq
-                    } else {
-                        u64::from(meta.doc_freq)
-                    });
-                }
-                to_i64(total)
+                let totals = term_statistics::field_totals(self.segment, field_id, self.sec)
+                    .unwrap_or_default();
+                to_i64(if statistic == S::SumTotalTermFreq {
+                    totals.sum_total_term_freq
+                } else {
+                    totals.sum_doc_freq
+                })
             }
             S::DocFreq | S::TotalTermFreq | S::TermFreq => {
-                let meta = self
-                    .segment
-                    .term_dict(field_id, self.sec)
-                    .and_then(|dict| dict.seek_exact(term.as_bytes()).ok().flatten());
+                let meta =
+                    term_statistics::term_meta(self.segment, field_id, term.as_bytes(), self.sec)
+                        .ok()
+                        .flatten();
                 let Some(meta) = meta else {
                     return 0;
                 };
                 match statistic {
                     S::DocFreq => i64::from(meta.doc_freq),
-                    S::TotalTermFreq => to_i64(meta.total_term_freq),
+                    S::TotalTermFreq => to_i64(term_statistics::total_term_freq(
+                        self.segment,
+                        field_id,
+                        &meta,
+                        self.sec,
+                    )),
                     _ => {
                         let Some(postings) = self.segment.postings(field_id, self.sec) else {
                             return 0;

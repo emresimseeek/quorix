@@ -660,6 +660,15 @@ fn err_to_http_envelope_inner(err: &QuorixError) -> OpenSearchErrorEnvelope {
         return envelope;
     }
     let mut envelope = err.to_envelope();
+    if let Some(root) = crate::term_vectors::root_of_failure(err) {
+        for cause in &mut envelope.error.root_cause {
+            cause.error_type.clone_from(&root.error_type);
+            cause.reason.clone_from(&root.reason);
+            cause.index.clone_from(&root.index);
+            cause.index_uuid.clone_from(&root.index_uuid);
+        }
+        return envelope;
+    }
     if let QuorixError::ClusterBlock { reason, .. } = err
         && reason.contains(crate::indices_ops::FLOOD_STAGE_BLOCK_MARKER)
     {

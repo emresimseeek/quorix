@@ -42,6 +42,7 @@ pub mod source_mutate;
 pub mod span;
 pub mod specialized;
 pub mod suggest_tokens;
+pub mod term_statistics;
 pub mod terms_lookup;
 mod text_normalize;
 pub mod top_k;

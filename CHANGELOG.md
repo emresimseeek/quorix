@@ -57,6 +57,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([#38](https://github.com/emresimseeek/quorix/issues/38)).
 - A script id that nobody has stored is reported as `resource_not_found_exception` for every kind of script
   ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- `_termvectors` and `_mtermvectors` answer like OpenSearch: fields without `fields` in the request, the parts that
+  `term_vector` stores, `per_field_analyzer`, `filter`, `version`, and statistics out of the index instead of the documents
+  ([#76](https://github.com/emresimseeek/quorix/issues/76)).
+- The `phrase` and `term` suggesters look up only the words they need and no longer read all words of a field for every
+  request ([#77](https://github.com/emresimseeek/quorix/issues/77)).
+- The `term` suggester takes `analyzer`, `accuracy`, `string_distance`, `shard_size` and `max_inspections`, and chooses and
+  scores its suggestions like OpenSearch does ([#77](https://github.com/emresimseeek/quorix/issues/77)).
 
 ## [1.0.2] - 2026-12-24
 
