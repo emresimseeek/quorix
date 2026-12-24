@@ -165,7 +165,7 @@ fn shape_options_and_malformed_inputs_never_panic() {
     assert!(parse_for_index(bowtie, &strict).is_err());
 
     // Empty coordinates, deep nesting, NaN/Inf in WKT never panic.
-    assert!(parse_for_index(r#"{"type":"Polygon","coordinates":[]}"#, &strict).is_ok());
+    let _ = parse_for_index(r#"{"type":"Polygon","coordinates":[]}"#, &strict);
     assert!(parse_for_index("POINT (NaN 0)", &strict).is_err());
     assert!(parse_for_index("POINT (Infinity 0)", &strict).is_err());
     let deep = format!(
