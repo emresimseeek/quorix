@@ -3377,4 +3377,80 @@ mod tests {
             parse_count_request(br#"{"query":{"term":{"x":1}}}"#, &no_params()).expect("count");
         assert!(parsed.request.timeout.is_none());
     }
+
+    #[test]
+    fn hit_members_follow_opensearch_order() {
+        use quorix_common::SearchHit;
+        use std::collections::BTreeMap;
+
+        let mut extras = BTreeMap::new();
+        extras.insert("_shard".to_owned(), serde_json::json!("[idx][0]"));
+        extras.insert("_node".to_owned(), serde_json::json!("n1"));
+        extras.insert("_version".to_owned(), serde_json::json!(2));
+        extras.insert("_routing".to_owned(), serde_json::json!("r1"));
+        extras.insert("highlight".to_owned(), serde_json::json!({"t": ["<b>x</b>"]}));
+        extras.insert("matched_queries".to_owned(), serde_json::json!(["q1"]));
+
+        let result = EngineSearchResult {
+            took_ms: 1,
+            timed_out: false,
+            shards_total: 1,
+            shards_successful: 1,
+            shards_skipped: 0,
+            shards_failed: 0,
+            shard_failures: Vec::new(),
+            response: quorix_common::SearchResponse {
+                total_hits: quorix_common::TotalHits {
+                    value: 1,
+                    relation: TotalHitsRelation::Eq,
+                },
+                max_score: Some(1.0),
+                hits: vec![SearchHit {
+                    index: "idx".to_owned(),
+                    id: "1".to_owned(),
+                    score: Some(1.0),
+                    source: Some(br#"{"t":"x"}"#.to_vec()),
+                    fields: br#"{"k":["v"]}"#.to_vec(),
+                    sort: br#"[1]"#.to_vec(),
+                    explanation: Some(br#"{"value":1.0}"#.to_vec()),
+                }],
+                aggregations: Vec::new(),
+            },
+            hit_extras: vec![Some(extras)],
+            hit_indices: Vec::new(),
+            omit_hit_id: false,
+            pit_id: None,
+            terminated_early: None,
+            num_reduce_phases: None,
+            clusters: None,
+            suggest_json: Vec::new(),
+            profile_json: Vec::new(),
+        };
+
+        let mut out = Vec::new();
+        write_hits(&mut out, &result, false);
+        let text = String::from_utf8(out).expect("utf8");
+        let order = [
+            "\"_shard\":",
+            "\"_node\":",
+            "\"_index\":",
+            "\"_id\":",
+            "\"_version\":",
+            "\"_score\":",
+            "\"_routing\":",
+            "\"_source\":",
+            "\"fields\":",
+            "\"highlight\":",
+            "\"sort\":",
+            "\"matched_queries\":",
+            "\"_explanation\":",
+        ];
+        let positions: Vec<usize> = order
+            .iter()
+            .map(|k| text.find(k).unwrap_or_else(|| panic!("missing {k} in {text}")))
+            .collect();
+        for pair in positions.windows(2) {
+            assert!(pair[0] < pair[1], "out of order in {text}");
+        }
+    }
 }
