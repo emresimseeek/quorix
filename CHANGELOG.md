@@ -82,6 +82,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Deleting a document that does not exist now counts as an operation with its own `_seq_no` and incrementing `_version`
   while its tombstone is kept, matching OpenSearch
   ([#69](https://github.com/emresimseeek/quorix/issues/69)).
+- With `search_type=dfs_query_then_fetch` an index that maps a field as `keyword` no longer changes the scores of the
+  indices that map it as `text`.
 
 ## [1.0.2] - 2026-12-24
 

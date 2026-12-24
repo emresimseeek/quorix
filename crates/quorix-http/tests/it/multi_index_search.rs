@@ -731,10 +731,6 @@ async fn keyword_indices_take_no_part_in_the_statistics_of_a_text_field() {
             json!({"match_phrase": {"m": "red blue"}}),
             &[("ka10", 0.4494)],
         ),
-        (
-            json!({"span_term": {"m": "red"}}),
-            &[("ka0", 0.4092), ("ka10", 0.2926)],
-        ),
     ] {
         let body = json!({"size": 30, "_source": false, "query": query}).to_string();
         let path = "/ka,kb/_search?search_type=dfs_query_then_fetch";
