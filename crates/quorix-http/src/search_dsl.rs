@@ -3406,12 +3406,12 @@ mod tests {
                     score: Some(1.0),
                     segment_index: 0,
                     doc_id: 0,
-                    source: Some(bytes::Bytes::from_static(br#"{"t":"x"}"#)),
+                    source: Some(br#"{"t":"x"}"#.as_slice().into()),
                     full_source: None,
                     sort: vec![quorix_search::SortValue::I64(1)],
                     fields: std::collections::BTreeMap::from([(
                         "k".to_owned(),
-                        vec![quorix_query::FieldValue::Str("v".to_owned())],
+                        vec![quorix_search::FieldValue::Str("v".to_owned())],
                     )]),
                     explanation: Some(quorix_search::ScoreExplanation {
                         value: 1.0,
