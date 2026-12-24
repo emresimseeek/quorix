@@ -20,6 +20,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use hashbrown::HashMap;
+use indexmap::IndexMap;
 use jiff::civil::{Date, Time, Weekday};
 use jiff::tz::{Offset, TimeZone};
 use jiff::{Span, Timestamp, ZonedDateTime};
@@ -1426,7 +1427,7 @@ pub fn execute_histogram_agg(
     let (Some(lo_idx), Some(hi_idx)) = (min_idx, max_idx) else {
         return Ok(if spec.keyed {
             HistogramResult::Keyed {
-                buckets: BTreeMap::new(),
+                buckets: IndexMap::new(),
             }
         } else {
             HistogramResult::Unkeyed {
@@ -1438,7 +1439,7 @@ pub fn execute_histogram_agg(
     if lo_idx > hi_idx {
         return Ok(if spec.keyed {
             HistogramResult::Keyed {
-                buckets: BTreeMap::new(),
+                buckets: IndexMap::new(),
             }
         } else {
             HistogramResult::Unkeyed {
@@ -1578,7 +1579,7 @@ pub fn execute_histogram_agg(
     order.sort(&mut out_buckets);
 
     if spec.keyed {
-        let mut keyed_map = BTreeMap::new();
+        let mut keyed_map = IndexMap::new();
         for bucket in out_buckets {
             let map_key = bucket
                 .key_as_string
@@ -2310,7 +2311,7 @@ pub(crate) fn execute_date_histogram_agg_matched(
     order.sort(&mut out_buckets);
 
     if spec.keyed {
-        let mut keyed_map = BTreeMap::new();
+        let mut keyed_map = IndexMap::new();
         for bucket in out_buckets {
             keyed_map.insert(bucket.key_as_string.clone(), bucket);
         }
@@ -2885,7 +2886,7 @@ fn execute_utc_calendar_dense_buckets(
 fn empty_date_histogram_result(keyed: bool) -> DateHistogramResult {
     if keyed {
         DateHistogramResult::Keyed {
-            buckets: BTreeMap::new(),
+            buckets: IndexMap::new(),
         }
     } else {
         DateHistogramResult::Unkeyed {

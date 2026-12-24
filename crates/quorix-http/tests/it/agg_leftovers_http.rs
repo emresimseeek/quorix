@@ -299,3 +299,28 @@ async fn date_statistics_refuse_a_number_format() {
     }
     n.shutdown().await;
 }
+
+#[tokio::test]
+async fn keyed_histograms_keep_the_order_of_the_request() {
+    let n = node().await;
+    index(
+        &n,
+        json!({"n": {"type": "long"}}),
+        &[&[
+            ("1", json!({"n": 0})),
+            ("2", json!({"n": 2})),
+            ("3", json!({"n": 4})),
+        ]],
+    )
+    .await;
+    // The text is read, since a parsed object has no order of its own.
+    let body = json!({"size": 0, "aggs": {"h": {
+        "histogram": {"field": "n", "interval": 2, "keyed": true, "order": {"_key": "desc"}}
+    }}})
+    .to_string();
+    let reply = n.send("POST", "/idx/_search", &body).await;
+    let text = String::from_utf8_lossy(&reply.body).into_owned();
+    let at = |key: &str| text.find(&format!("\"{key}\":{{")).expect("bucket");
+    assert!(at("4.0") < at("2.0") && at("2.0") < at("0.0"), "{text}");
+    n.shutdown().await;
+}

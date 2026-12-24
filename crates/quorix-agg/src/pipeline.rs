@@ -2341,23 +2341,13 @@ fn filter_buckets_by_mask(bucket_res: &mut AggResult, keep: &[bool]) {
             buckets.retain(|_| next_keep());
         }
         AggResult::Histogram(HistogramResult::Keyed { buckets }) => {
-            let keys: Vec<String> = buckets.keys().cloned().collect();
-            for k in keys {
-                if !next_keep() {
-                    buckets.remove(&k);
-                }
-            }
+            buckets.retain(|_, _| next_keep());
         }
         AggResult::DateHistogram(DateHistogramResult::Unkeyed { buckets }) => {
             buckets.retain(|_| next_keep());
         }
         AggResult::DateHistogram(DateHistogramResult::Keyed { buckets }) => {
-            let keys: Vec<String> = buckets.keys().cloned().collect();
-            for k in keys {
-                if !next_keep() {
-                    buckets.remove(&k);
-                }
-            }
+            buckets.retain(|_, _| next_keep());
         }
         AggResult::AutoDateHistogram(AutoDateHistogramResult { buckets, .. }) => {
             buckets.retain(|_| next_keep());

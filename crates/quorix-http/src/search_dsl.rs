@@ -2672,6 +2672,9 @@ pub fn enrich_top_hits_in_aggregations(
     inner_hits: bool,
     resolve: &mut TopHitsResolver<'_>,
 ) -> QuorixResult<String> {
+    if !has_top_hits(tree) {
+        return Ok(json.to_owned());
+    }
     let mut value: serde_json::Value =
         serde_json::from_str(json).map_err(|err| QuorixError::Internal {
             reason: format!("failed to parse aggregations JSON for top_hits: {err}"),
@@ -2761,6 +2764,10 @@ pub fn inject_top_hits_index_in_aggregations(
     tree: &AggTree,
     default_index: &str,
 ) -> QuorixResult<String> {
+    // Reading the text again sorts every object, also keyed buckets in the order of the request.
+    if !has_top_hits(tree) {
+        return Ok(json.to_owned());
+    }
     let mut value: serde_json::Value =
         serde_json::from_str(json).map_err(|err| QuorixError::Internal {
             reason: format!("failed to parse aggregations JSON for top_hits _index: {err}"),
@@ -2772,6 +2779,13 @@ pub fn inject_top_hits_index_in_aggregations(
     serde_json::to_string(&value).map_err(|err| QuorixError::Internal {
         reason: format!("failed to serialize top_hits aggregations JSON: {err}"),
         caused_by: None,
+    })
+}
+
+fn has_top_hits(tree: &AggTree) -> bool {
+    tree.iter().any(|(_, spec)| {
+        matches!(spec.kind, AggKind::Metric(MetricAggSpec::TopHits(_)))
+            || has_top_hits(&spec.sub_aggs)
     })
 }
 

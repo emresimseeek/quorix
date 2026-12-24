@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
 /// Default `sigma` multiplier for `extended_stats` standard deviation bounds.
@@ -3056,7 +3057,7 @@ pub enum HistogramResult {
     /// Keyed object map of buckets (`keyed: true`).
     Keyed {
         /// Map from formatted bucket key string to bucket payload.
-        buckets: BTreeMap<String, HistogramBucket>,
+        buckets: IndexMap<String, HistogramBucket>,
     },
 }
 
@@ -3086,7 +3087,7 @@ pub enum DateHistogramResult {
     /// Keyed object map of buckets (`keyed: true`).
     Keyed {
         /// Map from `key_as_string` to bucket payload.
-        buckets: BTreeMap<String, DateHistogramBucket>,
+        buckets: IndexMap<String, DateHistogramBucket>,
     },
 }
 

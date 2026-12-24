@@ -39,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now an error.
 - `top_hits` below a `nested` aggregation ignored `fields`, `docvalue_fields` and `script_fields`.
 - `percentiles`, `percentile_ranks` and `median_absolute_deviation` on a date field refuse a `format` that is no date format, such as `#.00`, like the other statistics.
+- `histogram` and `date_histogram` with `keyed: true` return their buckets in the requested order, not sorted as text (#57). Not yet with `meta`, `typed_keys`, `top_hits` or indices on several nodes.
 
 ## [1.0.0] - 2026-12-23
 
