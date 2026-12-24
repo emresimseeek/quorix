@@ -9,13 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Registering a snapshot repository (`PUT /_snapshot/{repository}`) now verifies every cluster manager and data node unless `verify=false` and fails with `repository_verification_exception` when any node cannot reach it ([#51](https://github.com/emresimseeek/quorix/issues/51)).
+- Registering a snapshot repository (`PUT /_snapshot/{repository}`) now verifies every cluster manager and data node
+  unless `verify=false` and fails with `repository_verification_exception` if any node cannot reach it
+  ([#51](https://github.com/emresimseeek/quorix/issues/51)).
 
 ### Fixed
 
-- Keyed `histogram` and `date_histogram` aggregations keep the requested bucket order when results are merged across nodes ([#57](https://github.com/emresimseeek/quorix/issues/57)).
-- `POST /_snapshot/{repository}/_verify` verifies every cluster manager and data node with its real id and name, skips dedicated voting-only nodes, supports read-only repositories, removes the test directory even after a failure, and reports nodes that do not support verification ([#51](https://github.com/emresimseeek/quorix/issues/51)).
-- `text` fields with `index_phrases` or `index_prefixes` now index hidden `._index_phrase` and `._index_prefix` subfields; `match_phrase` uses `._index_phrase` per segment when `slop` is 0 and the query has no gaps (falling back to the parent field on 1.0.0 segments and dropping incomplete hidden fields on merge), and `span_near` fails on `keyword` and other non-position fields when the term is present, as in OpenSearch ([#25](https://github.com/emresimseeek/quorix/issues/25)).
+- Keyed `histogram` and `date_histogram` aggregations keep the requested bucket order when results are merged across
+  nodes ([#57](https://github.com/emresimseeek/quorix/issues/57)).
+- `POST /_snapshot/{repository}/_verify` checks every cluster manager and data node with its real id and name, skips
+  voting-only nodes, supports read-only repositories, removes test files after failures, and reports older nodes that
+  cannot verify ([#51](https://github.com/emresimseeek/quorix/issues/51)).
+- `text` fields with `index_phrases` or `index_prefixes` now score like OpenSearch, including older indices opened
+  and merged after upgrade, and `span_near` rejects fields without positions when a term matches
+  ([#25](https://github.com/emresimseeek/quorix/issues/25)).
+- `match_phrase` scores synonyms and other terms sharing one position as a single term, as in OpenSearch
+  ([#70](https://github.com/emresimseeek/quorix/issues/70)).
 - A write that reaches a node while it shuts down is sent to another node instead of failing with status 500
   ([#68](https://github.com/emresimseeek/quorix/issues/68)).
 - `geo_shape` and `xy_shape` fields are now tessellated, quantized with Lucene-compatible edge flags, and queried across
