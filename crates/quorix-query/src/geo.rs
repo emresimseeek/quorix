@@ -1079,13 +1079,14 @@ fn check_shape_query(
                     "{name} query relation not supported for Field [{field}]."
                 )));
             }
+            let has_point = spec.parts.iter().any(|p| matches!(p, Part::Point(_)));
             let all_points = spec.parts.iter().all(|p| matches!(p, Part::Point(_)));
             let name = if has_line {
                 Some("linestring")
-            } else if all_points && spec.parts.len() == 1 {
-                Some("point")
             } else if all_points && spec.parts.len() > 1 {
                 Some("multipoint")
+            } else if has_point {
+                Some("point")
             } else {
                 None
             };
