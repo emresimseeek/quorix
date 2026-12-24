@@ -528,7 +528,7 @@ fn query_string_phrase_regex_wildcard_fuzzy_exists_escapes() {
     let phrase = parse_query_string_expr(r#"title:"quick brown"~2^1.5"#, &opts).expect("phrase");
     match phrase {
         Query::MatchPhrase(p) => {
-            assert_eq!(p.field, "title.exact");
+            assert_eq!(p.field, "title");
             assert_eq!(p.query, "quick brown");
             assert_eq!(p.slop, 2);
             assert!((p.boost - 1.5).abs() < 1e-6);
