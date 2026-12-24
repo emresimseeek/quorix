@@ -14048,6 +14048,36 @@ fn check_agg_field_type(
 ) -> QuorixResult<()> {
     use FieldType as T;
     use quorix_agg::{AggKind, MetricAggSpec};
+    if let AggKind::Metric(
+        MetricAggSpec::Avg(m)
+        | MetricAggSpec::Sum(m)
+        | MetricAggSpec::Min(m)
+        | MetricAggSpec::Max(m),
+    ) = &spec.kind
+        && let Some(serde_json::Value::String(raw)) =
+            spec.value_sources.first().and_then(|vs| vs.missing.as_ref())
+        && let Some(fm) = lookup_mapping_field(mapping, &m.field)
+        && matches!(
+            fm.field_type,
+            T::Byte
+                | T::Short
+                | T::Integer
+                | T::Long
+                | T::UnsignedLong
+                | T::Float
+                | T::Double
+                | T::HalfFloat
+                | T::ScaledFloat
+        )
+        && raw.trim().parse::<f64>().is_err()
+    {
+        return Err(QuorixError::Parsing {
+            reason: format!("__number_format: For input string: \"{raw}\""),
+            line: None,
+            col: None,
+            caused_by: None,
+        });
+    }
     let (agg, field) = match &spec.kind {
         AggKind::Terms(t) => ("terms", &t.field),
         AggKind::RareTerms(t) => ("rare_terms", &t.field),
@@ -14056,6 +14086,9 @@ fn check_agg_field_type(
         AggKind::Metric(MetricAggSpec::Percentiles(m)) => ("percentiles", &m.field),
         AggKind::Metric(MetricAggSpec::PercentileRanks(m)) => ("percentile_ranks", &m.field),
         AggKind::Metric(MetricAggSpec::GeoBounds(m)) => ("geo_bounds", &m.field),
+        AggKind::GeohashGrid(g) => ("geohash_grid", &g.field),
+        AggKind::GeotileGrid(g) => ("geotile_grid", &g.field),
+        AggKind::GeohexGrid(g) => ("geohex_grid", &g.field),
         AggKind::Metric(MetricAggSpec::MedianAbsoluteDeviation(m)) => {
             ("median_absolute_deviation", &m.field)
         }
@@ -14087,6 +14120,7 @@ fn check_agg_field_type(
     );
     let refused = match agg {
         "geo_bounds" => !geo && !matches!(kind, T::Text | T::MatchOnlyText | T::Binary),
+        "geohash_grid" | "geotile_grid" | "geohex_grid" => !geo,
         "histogram" => geo,
         _ => geo || range,
     };

@@ -1230,9 +1230,7 @@ fn add_url_term_suggester(
 }
 
 const IGNORED_KEYS: &[&str] = &[
-    "ext",
     "profile",
-    "stats",
     "_name",
     "preference",
     "routing",
@@ -1679,6 +1677,27 @@ fn apply_body(
             }
             "stored_fields" => request.stored_fields = Some(string_list(value, "stored_fields")?),
             "docvalue_fields" => request.docvalue_fields = docvalue_fields(value)?,
+            "stats" => {
+                let ArenaValue::Array(items) = value else {
+                    return Err(parse_err("[stats] must be an array of strings"));
+                };
+                for item in items.iter() {
+                    if !matches!(item, ArenaValue::Str(_)) {
+                        return Err(parse_err("[stats] must be an array of strings"));
+                    }
+                }
+            }
+            "ext" => {
+                let ArenaValue::Object(obj) = value else {
+                    return Err(parse_err("[ext] must be an object"));
+                };
+                if let Some(first) = obj.iter().next() {
+                    return Err(parse_err(format!(
+                        "Unknown search_ext_builder name [{}]",
+                        first.key
+                    )));
+                }
+            }
             "terminate_after" => {
                 let n = match value {
                     ArenaValue::Number(num) => num
@@ -1689,7 +1708,7 @@ fn apply_body(
                         .map_err(|_| parse_err("[terminate_after] must be an integer"))?,
                     _ => return Err(parse_err("[terminate_after] must be an integer")),
                 };
-                *terminate_after = (n >= 0).then_some(n as u64);
+                *terminate_after = Some(if n < 0 { 0 } else { n as u64 });
             }
             "fields" => {
                 let ArenaValue::Array(items) = value else {

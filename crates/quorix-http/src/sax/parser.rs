@@ -42,11 +42,13 @@ pub fn parse_document_dedup<'a>(
             ));
         }
         Some(_) => {
-            return Err(parsing_error(
-                input,
-                parser.offset().saturating_sub(1),
-                "JSON document root must be an object",
-            ));
+            let (line, col) = line_col_at(input, parser.offset().saturating_sub(1));
+            return Err(QuorixError::Parsing {
+                reason: "JSON document root must be an object".to_owned(),
+                line: Some(line),
+                col: Some(col),
+                caused_by: None,
+            });
         }
     };
 

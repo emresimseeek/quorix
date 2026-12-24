@@ -5801,12 +5801,14 @@ fn qs_range_bound_valid(bound: &RangeBound, field_type: &str, date_format: Optio
         RangeBound::Unbounded => return true,
         RangeBound::Included(v) | RangeBound::Excluded(v) => v,
     };
+    if matches!(field_type, "geo_point" | "geo_shape") {
+        return false;
+    }
     let s = match raw {
         crate::dsl::RangeValue::Keyword(s) => s.as_str(),
-        _ => return true,
+        _ => return field_type != "ip",
     };
     match field_type {
-        "geo_point" | "geo_shape" => false,
         "date" | "date_nanos" => match date_format {
             Some(fmt) => quorix_index::parse_date_with_format(s, fmt).is_some(),
             None => {
