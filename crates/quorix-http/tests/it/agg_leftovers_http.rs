@@ -149,7 +149,10 @@ async fn value_count_and_cardinality_take_every_range_as_a_value() {
         &n,
         json!({"r": {"type": "integer_range"}}),
         &[
-            &[("1", json!({"r": [{"gte": 1, "lt": 12}, {"gte": 20, "lte": 30}]}))],
+            &[(
+                "1",
+                json!({"r": [{"gte": 1, "lt": 12}, {"gte": 20, "lte": 30}]}),
+            )],
             &[("2", json!({"r": {"gte": 1, "lte": 11}}))],
         ],
     )

@@ -1,8 +1,8 @@
 //! Integration tests of `quorix-agg`: one program, one module per topic.
 
-mod agg_leftovers;
 mod advanced_bucket_aggs;
 mod advanced_metrics_aggs;
+mod agg_leftovers;
 mod composite_wrapper_geo_buckets;
 mod histogram_range_integration;
 mod hot_path_100k;

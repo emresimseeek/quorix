@@ -298,18 +298,26 @@ pub(crate) fn range_value_metric(
         let Some(kind) = range_kind(segment.as_ref(), field, sec) else {
             continue;
         };
-        for_each_range_doc(seg_idx, segment.as_ref(), field, kind, sec, fill_mask, |_, ranges| {
-            count = count.saturating_add(ranges.len() as u64);
-            if let Some(sk) = sketch.as_mut() {
-                for &(from, to) in ranges.iter() {
-                    let mut key = [0_u8; 16];
-                    key[..8].copy_from_slice(&from.to_bits().to_le_bytes());
-                    key[8..].copy_from_slice(&to.to_bits().to_le_bytes());
-                    sk.insert_bytes(&key);
+        for_each_range_doc(
+            seg_idx,
+            segment.as_ref(),
+            field,
+            kind,
+            sec,
+            fill_mask,
+            |_, ranges| {
+                count = count.saturating_add(ranges.len() as u64);
+                if let Some(sk) = sketch.as_mut() {
+                    for &(from, to) in ranges.iter() {
+                        let mut key = [0_u8; 16];
+                        key[..8].copy_from_slice(&from.to_bits().to_le_bytes());
+                        key[8..].copy_from_slice(&to.to_bits().to_le_bytes());
+                        sk.insert_bytes(&key);
+                    }
                 }
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
     }
     Ok(match sketch.as_mut() {
         Some(sk) => MetricResult::Cardinality {

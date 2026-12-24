@@ -4060,10 +4060,8 @@ impl<'a> AggParser<'a> {
         let buckets_path = buckets_path.ok_or_else(|| {
             self.error_at_prev("Missing required field [buckets_path] for movingAvg aggregation")
         })?;
-        let holt_winters_only = gamma.is_some()
-            || period.is_some()
-            || season_type.is_some()
-            || pad.is_some();
+        let holt_winters_only =
+            gamma.is_some() || period.is_some() || season_type.is_some() || pad.is_some();
         let builtin = match model.as_str() {
             "holt_winters" => {
                 let period = usize::try_from(period.unwrap_or(1)).unwrap_or(usize::MAX);
@@ -4140,7 +4138,10 @@ impl<'a> AggParser<'a> {
         match self.peek_ws() {
             Some(b'"') => {
                 let path = self.read_string()?;
-                return Ok(std::collections::BTreeMap::from([("_value".to_owned(), path)]));
+                return Ok(std::collections::BTreeMap::from([(
+                    "_value".to_owned(),
+                    path,
+                )]));
             }
             Some(b'[') => {
                 self.parser.read.eat(1);

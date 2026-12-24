@@ -437,10 +437,7 @@ mod tests {
     fn buffered_values_are_cut_into_equal_groups_before_they_are_merged() {
         // Three groups of two values, not the two closest-gap clusters.
         let clusters = buckets(&[1.0, 2.0, 3.0, 4.0, 5.0, 50.0], 4, 100);
-        assert_eq!(
-            shape(&clusters),
-            [(1.0, 2.5, 4.0, 4), (5.0, 27.5, 50.0, 2)]
-        );
+        assert_eq!(shape(&clusters), [(1.0, 2.5, 4.0, 4), (5.0, 27.5, 50.0, 2)]);
     }
 
     #[test]

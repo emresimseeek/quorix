@@ -65,13 +65,15 @@ pub(crate) fn with_joins_resolved<'q>(
         return Ok(std::borrow::Cow::Borrowed(query));
     }
     let readers: Vec<&dyn SegmentReader> = segments.iter().map(|s| s.as_ref()).collect();
-    Ok(std::borrow::Cow::Owned(quorix_query::join_scope::resolve_joins(
-        query.clone(),
-        &readers,
-        sec,
-        analyzers,
-        QueryExecOptions::default().bm25,
-    )?))
+    Ok(std::borrow::Cow::Owned(
+        quorix_query::join_scope::resolve_joins(
+            query.clone(),
+            &readers,
+            sec,
+            analyzers,
+            QueryExecOptions::default().bm25,
+        )?,
+    ))
 }
 
 /// Evaluates an embedded `quorix_query::Query` on each segment, returning sorted per-segment

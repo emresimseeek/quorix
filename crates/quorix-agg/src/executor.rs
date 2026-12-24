@@ -25,7 +25,6 @@ use crate::advanced_buckets::{
 };
 use crate::ast::{
     AggKind, AggResult, AggTree, MedianAbsoluteDeviationSpec, MetricAggSpec, MetricResult,
-    
     format_optional_value,
 };
 use crate::cardinality::CardinalityAccumulator;
@@ -463,9 +462,9 @@ where
                 )?;
                 out.insert(name.clone(), AggResult::Metric(result));
             }
-            AggKind::Metric(ref m @ (MetricAggSpec::ValueCount(_) | MetricAggSpec::Cardinality(_)))
-                if crate::range_values::is_range_value_metric(m, segments, sec) =>
-            {
+            AggKind::Metric(
+                ref m @ (MetricAggSpec::ValueCount(_) | MetricAggSpec::Cardinality(_)),
+            ) if crate::range_values::is_range_value_metric(m, segments, sec) => {
                 let result =
                     crate::range_values::range_value_metric(m, segments, sec, &mut fill_mask)?;
                 out.insert(name.clone(), AggResult::Metric(result));
