@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - The Docker Compose files and the Helm chart use the released image `ghcr.io/emresimseeek/quorix:1.0.0` by default.
+- Quorix is licensed under Apache-2.0 only. Version 1.0.0 stays available under MIT or Apache-2.0.
 
 ### Fixed
 

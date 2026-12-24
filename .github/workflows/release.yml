@@ -100,8 +100,8 @@ jobs:
             name="quorix_${version}_${target}"
             mkdir -p "$RUNNER_TEMP/$name"
             install -m 0755 "$dir/quorix-$target" "$RUNNER_TEMP/$name/quorix"
-            cp LICENSE-MIT LICENSE-APACHE NOTICE README.md "$RUNNER_TEMP/$name/"
-            tar -C "$RUNNER_TEMP/$name" -czf "dist/$name.tar.gz" quorix LICENSE-MIT LICENSE-APACHE NOTICE README.md
+            cp LICENSE-APACHE NOTICE README.md "$RUNNER_TEMP/$name/"
+            tar -C "$RUNNER_TEMP/$name" -czf "dist/$name.tar.gz" quorix LICENSE-APACHE NOTICE README.md
           done
           cp "$RUNNER_TEMP/sbom.spdx.json" "dist/quorix_${version}_sbom.spdx.json"
           (cd dist && sha256sum * > SHA256SUMS)
