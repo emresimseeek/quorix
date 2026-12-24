@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `value_count` and `cardinality` on a range field returned `0`.
 - `variable_width_histogram` dropped its sub-aggregations and formed other clusters than OpenSearch. Its parameters are
   now checked like in OpenSearch, and it is refused below an aggregation with several buckets.
+- `moving_avg` accepts the model `holt_winters`; `moving_fn` can call `MovingFunctions.holtWinters`.
 
 ## [1.0.0] - 2026-12-23
 

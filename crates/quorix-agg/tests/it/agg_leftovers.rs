@@ -62,10 +62,7 @@ fn run(segments: &[Arc<dyn SegmentReader>], aggs: &str) -> String {
 #[test]
 fn several_values_of_one_document_count_it_once_in_a_bucket() {
     const DAY: i64 = 86_400_000;
-    let seg = multi_segment(
-        &[&[1.0, 2.0, 11.0, 3.0], &[4.0]],
-        &[&[0, 1, DAY, 2], &[3]],
-    );
+    let seg = multi_segment(&[&[1.0, 2.0, 11.0, 3.0], &[4.0]], &[&[0, 1, DAY, 2], &[3]]);
     let out = run(
         &[seg],
         r#"{
@@ -126,4 +123,32 @@ fn variable_width_histogram_is_refused_below_several_buckets() {
         refused.contains("collects more than a single bucket"),
         "{refused}"
     );
+}
+
+#[test]
+fn holt_winters_smooths_a_window_that_holds_two_seasons() {
+    let numbers: Vec<[f64; 1]> = (0..8).map(|i| [f64::from(i)]).collect();
+    let numbers: Vec<&[f64]> = numbers.iter().map(<[f64; 1]>::as_slice).collect();
+    let dates: Vec<&[i64]> = vec![&[0]; 8];
+    let seg = multi_segment(&numbers, &dates);
+    let out = run(
+        &[seg],
+        r#"{"h": {"histogram": {"field": "n", "interval": 1}, "aggs": {
+            "s": {"sum": {"field": "n"}},
+            "avg": {"moving_avg": {"buckets_path": "s", "model": "holt_winters", "window": 6,
+                                   "settings": {"period": 2}}},
+            "fn": {"moving_fn": {"buckets_path": "s", "window": 6,
+                "script": "values.length < 4 ? Double.NaN : MovingFunctions.holtWinters(values, 0.3, 0.1, 0.3, 2, false)"}}
+        }}}"#,
+    );
+    let out: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+    let buckets = out["h"]["buckets"].as_array().expect("buckets");
+    for (i, bucket) in buckets.iter().enumerate() {
+        // The window ends before the bucket, so four values are there from the fifth bucket on.
+        assert_eq!(bucket["avg"].is_object(), i >= 4, "bucket {i}: {bucket}");
+        if i >= 4 {
+            assert!(bucket["avg"]["value"].is_number(), "{bucket}");
+            assert_eq!(bucket["avg"]["value"], bucket["fn"]["value"]);
+        }
+    }
 }

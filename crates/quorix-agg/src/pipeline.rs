@@ -2032,10 +2032,19 @@ fn eval_moving_fn_builtin(window: &[f64], builtin: MovingFnBuiltin) -> Option<f6
                 return None;
             }
             let padding = if multiplicative && pad { 1e-10 } else { 0.0 };
-            mf::holt_winters_forecast(window, alpha, beta, gamma, period, padding, multiplicative, 1)
-                .ok()
-                .and_then(|v| v.first().copied())
-                .unwrap_or(f64::NAN)
+            mf::holt_winters_forecast(
+                window,
+                alpha,
+                beta,
+                gamma,
+                period,
+                padding,
+                multiplicative,
+                1,
+            )
+            .ok()
+            .and_then(|v| v.first().copied())
+            .unwrap_or(f64::NAN)
         }
     };
     (!value.is_nan()).then_some(value)
@@ -2113,7 +2122,7 @@ fn execute_moving_fn(
         && !normalized.is_empty()
     {
         let tail = &values[values.len().saturating_sub(spec.window)..];
-        let predictions = moving_avg_predictions(tail, spec.builtin, count);
+        let predictions = moving_avg_predictions(tail, spec.builtin, count)?;
         append_moving_avg_predictions(
             name,
             spec,
@@ -2131,11 +2140,11 @@ fn moving_avg_predictions(
     tail: &[f64],
     builtin: MovingFnBuiltin,
     count: usize,
-) -> Vec<Option<f64>> {
+) -> QuorixResult<Vec<Option<f64>>> {
     if tail.is_empty() {
-        return vec![None; count];
+        return Ok(vec![None; count]);
     }
-    match builtin {
+    Ok(match builtin {
         MovingFnBuiltin::Holt { alpha, beta } => {
             let (mut level, mut trend) = (tail[0], 0.0_f64);
             for &v in &tail[1..] {
@@ -2154,9 +2163,6 @@ fn moving_avg_predictions(
             pad,
         } => {
             let padding = if multiplicative && pad { 1e-10 } else { 0.0 };
-            if tail.len() < period.saturating_mul(2) {
-                return vec![Some(f64::NAN); count];
-            }
             quorix_painless::moving_functions::holt_winters_forecast(
                 tail,
                 alpha,
@@ -2167,13 +2173,13 @@ fn moving_avg_predictions(
                 multiplicative,
                 count,
             )
-            .map_or_else(
-                |_| vec![Some(f64::NAN); count],
-                |v| v.into_iter().map(Some).collect(),
-            )
+            .map_err(|e| QuorixError::IllegalArgument { reason: e.0 })?
+            .into_iter()
+            .map(Some)
+            .collect()
         }
         other => vec![eval_moving_fn_builtin(tail, other); count],
-    }
+    })
 }
 
 /// Puts forecasts on the buckets that follow the last bucket with a value, and adds buckets for
@@ -2626,7 +2632,8 @@ mod moving_avg_prediction_tests {
 
     #[test]
     fn simple_model_repeats_the_average() {
-        let got = moving_avg_predictions(&[1.0, 2.0, 3.0], MovingFnBuiltin::UnweightedAvg, 2);
+        let got = moving_avg_predictions(&[1.0, 2.0, 3.0], MovingFnBuiltin::UnweightedAvg, 2)
+            .expect("forecast");
         assert_eq!(got, vec![Some(2.0), Some(2.0)]);
     }
 
@@ -2637,13 +2644,13 @@ mod moving_avg_prediction_tests {
             beta: 0.5,
         };
         // level 1 -> 2.0 (trend 0.5) -> 3.75 (trend 1.125)
-        let got = moving_avg_predictions(&[1.0, 3.0, 5.0], builtin, 2);
+        let got = moving_avg_predictions(&[1.0, 3.0, 5.0], builtin, 2).expect("forecast");
         assert_eq!(got, vec![Some(3.75), Some(4.875)]);
     }
 
     #[test]
     fn no_values_give_no_forecast() {
-        let got = moving_avg_predictions(&[], MovingFnBuiltin::UnweightedAvg, 2);
+        let got = moving_avg_predictions(&[], MovingFnBuiltin::UnweightedAvg, 2).expect("forecast");
         assert_eq!(got, vec![None, None]);
     }
 }
