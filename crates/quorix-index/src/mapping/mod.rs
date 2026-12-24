@@ -16,6 +16,7 @@ pub mod engine;
 mod join;
 mod percolator_fields;
 pub mod schema;
+mod shape_field;
 pub mod text_params;
 
 pub use codecs::{

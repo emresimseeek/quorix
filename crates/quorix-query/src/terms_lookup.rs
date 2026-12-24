@@ -2,6 +2,7 @@
 //! [`Query::TermsLookup`] with the `terms` query of the values it fetched.
 
 use quorix_common::{QuorixError, QuorixResult};
+use quorix_index::lucene_shape::{Part, ShapeLookup, ShapeSpec};
 use roaring::{RoaringBitmap, RoaringTreemap};
 
 use crate::dsl::{Query, TermValue, TermsLookupQuery, TermsQuery};
@@ -82,6 +83,8 @@ fn check_len(len: u64) -> QuorixResult<()> {
 pub fn contains_terms_lookup(query: &Query) -> bool {
     match query {
         Query::TermsLookup(_) => true,
+        Query::GeoShape(q) => q.shape.lookup.is_some(),
+        Query::XyShape(q) => q.shape.lookup.is_some(),
         Query::Bool(b) => [&b.must, &b.filter, &b.should, &b.must_not]
             .into_iter()
             .any(|v| v.iter().any(contains_terms_lookup)),
@@ -116,8 +119,34 @@ pub fn resolve_terms_lookups(
     query: &Query,
     fetch: &mut dyn FnMut(&TermsLookupQuery) -> QuorixResult<Vec<TermValue>>,
 ) -> QuorixResult<Query> {
-    let mut rec = |q: &Query| resolve_terms_lookups(q, fetch);
+    resolve_lookups(query, fetch, &mut |_, _| Ok(Vec::new()))
+}
+
+/// Fetcher of a pre-indexed shape: the lookup and whether the field is cartesian.
+pub type ShapeFetch<'a> = dyn FnMut(&ShapeLookup, bool) -> QuorixResult<Vec<Part>> + 'a;
+
+/// Replaces the `terms` lookups and the `indexed_shape` references of `query`.
+pub fn resolve_lookups(
+    query: &Query,
+    fetch: &mut dyn FnMut(&TermsLookupQuery) -> QuorixResult<Vec<TermValue>>,
+    fetch_shape: &mut ShapeFetch<'_>,
+) -> QuorixResult<Query> {
+    let mut rec = |q: &Query| resolve_lookups(q, fetch, fetch_shape);
     Ok(match query {
+        Query::GeoShape(q) if q.shape.lookup.is_some() => {
+            let mut out = q.clone();
+            if let Some(lookup) = q.shape.lookup.as_ref() {
+                out.shape = ShapeSpec::of(fetch_shape(lookup, false)?);
+            }
+            Query::GeoShape(out)
+        }
+        Query::XyShape(q) if q.shape.lookup.is_some() => {
+            let mut out = q.clone();
+            if let Some(lookup) = q.shape.lookup.as_ref() {
+                out.shape = ShapeSpec::of(fetch_shape(lookup, true)?);
+            }
+            Query::XyShape(out)
+        }
         Query::TermsLookup(l) => Query::Terms(TermsQuery {
             field: l.field.clone(),
             values: fetch(l)?,

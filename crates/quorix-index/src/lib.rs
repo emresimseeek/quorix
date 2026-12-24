@@ -11,6 +11,7 @@ pub mod doc_values;
 pub mod dwpt;
 pub mod id_index;
 pub mod index_sort;
+pub mod lucene_shape;
 pub mod mapping;
 pub mod merge;
 pub mod norms_positions;
