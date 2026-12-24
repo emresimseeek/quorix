@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use quorix_agg::{
     AggKind, AggTree, MetricAggSpec, PercentileMethod, PipelineAggSpec, TopHitsSpec,
-    parse_aggs_bytes, write_in_order_of,
+    parse_aggs_bytes, write_aggregations_in_order,
 };
 use quorix_common::{CausedBy, FieldType, OpenSearchErrorEnvelope, QuorixError, QuorixResult};
 use quorix_query::{
@@ -2798,7 +2798,7 @@ pub fn enrich_top_hits_in_aggregations(
             }
         }
     });
-    write_in_order_of(json, &value).map_err(|err| QuorixError::Internal {
+    write_aggregations_in_order(json, &value, tree).map_err(|err| QuorixError::Internal {
         reason: format!("failed to serialize top_hits aggregations JSON: {err}"),
         caused_by: None,
     })
@@ -2822,7 +2822,7 @@ pub fn inject_top_hits_index_in_aggregations(
     if let serde_json::Value::Object(obj) = &mut value {
         inject_top_hits_index_in_object(obj, tree, default_index);
     }
-    write_in_order_of(json, &value).map_err(|err| QuorixError::Internal {
+    write_aggregations_in_order(json, &value, tree).map_err(|err| QuorixError::Internal {
         reason: format!("failed to serialize top_hits aggregations JSON: {err}"),
         caused_by: None,
     })
@@ -2849,7 +2849,7 @@ pub fn apply_typed_keys_to_aggregations(
     if let serde_json::Value::Object(obj) = &mut value {
         rename_agg_object(obj, tree, field_type);
     }
-    write_in_order_of(json, &value).map_err(|err| QuorixError::Internal {
+    write_aggregations_in_order(json, &value, tree).map_err(|err| QuorixError::Internal {
         reason: format!("failed to serialize typed_keys aggregations JSON: {err}"),
         caused_by: None,
     })

@@ -1736,7 +1736,7 @@ pub fn format_aggregations_json_with_meta(
     }
     let mut value = serde_json::to_value(results)?;
     attach_meta(tree, &mut value);
-    crate::key_order::write_in_order_of(&text, &value)
+    crate::key_order::write_aggregations_in_order(&text, &value, tree)
 }
 
 fn has_meta(tree: &AggTree) -> bool {

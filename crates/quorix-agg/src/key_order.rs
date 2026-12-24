@@ -1,6 +1,8 @@
 //! JSON rewriting that keeps the order of the keys, which carries the order of keyed buckets
 //! and which [`serde_json::Value`] forgets.
 
+use crate::ast::{AggKind, AggTree};
+
 /// The order of the object keys of a JSON text; a parsed [`serde_json::Value`] forgets it.
 enum KeyOrder {
     Object(Vec<(String, KeyOrder)>),
@@ -120,4 +122,57 @@ impl serde::Serialize for Ordered<'_> {
 pub fn write_in_order_of(text: &str, value: &serde_json::Value) -> serde_json::Result<String> {
     let order: KeyOrder = serde_json::from_str(text)?;
     serde_json::to_string(&Ordered(value, &order))
+}
+
+/// [`write_in_order_of`] for the results of `tree`. Only keyed buckets have an order that sorted
+/// keys lose, so without them the text is not read a second time.
+///
+/// # Errors
+/// When `text` is no JSON or `value` cannot be serialized.
+pub fn write_aggregations_in_order(
+    text: &str,
+    value: &serde_json::Value,
+    tree: &AggTree,
+) -> serde_json::Result<String> {
+    if has_keyed_buckets(tree) {
+        write_in_order_of(text, value)
+    } else {
+        serde_json::to_string(value)
+    }
+}
+
+fn has_keyed_buckets(tree: &AggTree) -> bool {
+    tree.iter().any(|(_, spec)| {
+        (match &spec.kind {
+            AggKind::Histogram(histogram) => histogram.keyed,
+            AggKind::DateHistogram(histogram) => histogram.keyed,
+            AggKind::Range(range) => range.keyed,
+            AggKind::DateRange(range) => range.keyed,
+            AggKind::IpRange(range) => range.keyed,
+            AggKind::GeoDistance(distance) => distance.keyed,
+            _ => false,
+        }) || has_keyed_buckets(&spec.sub_aggs)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyed_buckets_below_other_aggregations_keep_their_order() {
+        let text = r#"{"t":{"buckets":[{"h":{"buckets":{"5.0":1,"10.0":2}}}]}}"#;
+        let value = serde_json::from_str(text).unwrap();
+        let tree = |keyed: bool| {
+            let body = format!(
+                r#"{{"t":{{"terms":{{"field":"a"}},"aggs":{{"h":{{"histogram":{{"field":"n","interval":5,"keyed":{keyed}}}}}}}}}}}"#
+            );
+            crate::parse_aggs_bytes(body.as_bytes()).unwrap()
+        };
+        assert_eq!(
+            write_aggregations_in_order(text, &value, &tree(true)).unwrap(),
+            text
+        );
+        assert!(!has_keyed_buckets(&tree(false)));
+    }
 }
