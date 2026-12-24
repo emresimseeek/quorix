@@ -23,6 +23,16 @@ for case in \
   helm template quorix /chart --namespace quorix $args > /dev/null
 done
 
+echo "== a claim for snapshots"
+# Without a claim the output must not change: a change would restart every pod.
+if helm template quorix /chart --set replicaCount=3 | grep -qE 'path.repo|snapshots'; then
+  echo "the default output names a snapshot directory" >&2; exit 1
+fi
+out=$(helm template quorix /chart --set replicaCount=3 --set snapshot.existingClaim=backup --set snapshot.subPath=quorix)
+for want in 'path.repo:' 'claimName: backup' 'mountPath: "/var/lib/quorix/snapshots"' 'subPath: "quorix"'; do
+  echo "$out" | grep -qF "$want" || { echo "output does not contain: $want" >&2; exit 1; }
+done
+
 refused() {
   want=$1; shift
   echo "== must be refused: $*"
@@ -35,4 +45,8 @@ refused "needs persistence.enabled=true" --set replicaCount=3 --set persistence.
 refused "requires security.transportTlsSecretName" --set replicaCount=3 $secure
 refused "requires security.tlsSecretName" --set security.enabled=true
 refused "use hard, soft or none" --set replicaCount=3 --set cluster.podAntiAffinity=maybe
+refused "use an absolute path" --set snapshot.existingClaim=backup --set snapshot.mountPath=backup
+refused "must not overlap the data" --set snapshot.existingClaim=backup --set snapshot.mountPath=/var/lib/quorix/data/snapshots
+refused "must not overlap the data" --set snapshot.existingClaim=backup --set snapshot.mountPath=/var/lib/quorix
+refused "use a relative path" --set snapshot.existingClaim=backup --set snapshot.subPath=../other
 echo "ok"

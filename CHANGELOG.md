@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Helm chart: `snapshot.existingClaim` mounts a shared volume in every pod and sets `path.repo`
+  ([#46](https://github.com/emresimseeek/quorix/issues/46)).
+
 ### Fixed
 
 - `path.repo` allows every directory of a list, not only the first

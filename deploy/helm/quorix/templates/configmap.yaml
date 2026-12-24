@@ -13,6 +13,10 @@ data:
     http.port: {{ .Values.network.httpPort }}
     path.data:
       - /var/lib/quorix/data
+    {{- if .Values.snapshot.existingClaim }}
+    path.repo:
+      - {{ .Values.snapshot.mountPath | quote }}
+    {{- end }}
     {{- if ge (int .Values.replicaCount) 3 }}
     transport.port: {{ .Values.cluster.transportPort }}
     transport.control_port: {{ .Values.cluster.controlPort }}

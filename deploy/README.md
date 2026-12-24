@@ -222,8 +222,15 @@ let it retry or use several nodes. For an upgrade replace the binary or image be
 
 Use the snapshot API. A repository of type `fs` is a directory that every node can write to under the same
 path, for example a network volume; name its parent in `path.repo` of every node. The user that runs Quorix must
-be allowed to write there: in the image that is uid 65532, so `chown 65532:65532` the directory once. The Helm
-chart has no value for such a directory yet; use the migration tool below there.
+be allowed to write there: in the image that is uid 65532, so `chown 65532:65532` the directory once.
+
+Helm: create a volume claim with the access mode `ReadWriteMany` and name it; every pod mounts it and has it in
+`path.repo`. The pods restart one by one. Shares that ignore `fsGroup`, often NFS, need the `chown` too. The
+location in the example below is then `/var/lib/quorix/snapshots/quorix`.
+
+```bash
+helm upgrade quorix deploy/helm/quorix --reset-then-reuse-values --set snapshot.existingClaim=quorix-snapshots
+```
 
 ```bash
 curl -XPUT localhost:9200/_snapshot/backup -H 'content-type: application/json' \

@@ -65,6 +65,15 @@ persistence:
     - ReadWriteOnce
   size: 50Gi
 
+snapshot:
+  # Existing volume claim for snapshot repositories of type `fs`, mounted in every pod. A cluster
+  # needs one with the access mode ReadWriteMany; the chart does not create it.
+  existingClaim: ""
+  # Where it is mounted; also the value of path.repo.
+  mountPath: /var/lib/quorix/snapshots
+  # Directory of the volume to mount instead of its root.
+  subPath: ""
+
 security:
   # false: no authentication or TLS (plugins.security.disabled=true, the default of the binary).
   # true: enforce security; needs a TLS secret and the first admin password. With replicaCount of
