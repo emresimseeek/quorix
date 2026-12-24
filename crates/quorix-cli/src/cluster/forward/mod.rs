@@ -1276,7 +1276,7 @@ mod tests {
             None,
         )
         .expect("actions");
-        let err = NodeCallError::new(500, "forwarded_request_failed_exception", "boom", true);
+        let err = NodeCallError::new(400, "illegal_argument_exception", "too large", true);
         match settle_group(&actions, &[0, 1], Err(err)) {
             Settled::Failed(list) => assert_eq!(list.len(), 2),
             _ => panic!("expected failed items"),
