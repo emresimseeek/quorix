@@ -198,7 +198,7 @@ impl TDigest {
         presence: &[u64; MICRO_BATCH_WORDS],
     ) {
         let mut packed = [0.0_f64; 64];
-        for (block, &bits) in values.chunks_exact(64).zip(presence) {
+        for (block, &bits) in values.as_chunks::<64>().0.iter().zip(presence) {
             if bits == u64::MAX {
                 self.push_f64_slice(block);
                 continue;
