@@ -643,6 +643,28 @@ pub(crate) fn err_to_http_envelope(err: &QuorixError) -> OpenSearchErrorEnvelope
     envelope
 }
 
+fn is_agg_xcontent_error(reason: &str) -> bool {
+    reason.starts_with("expected non-negative integer for [")
+        || reason.starts_with("[histogram.interval] must be")
+        || reason.starts_with("invalid [fixed_interval]")
+        || reason.starts_with("invalid [calendar_interval]")
+        || reason.starts_with("[date_histogram] cannot specify both [")
+        || reason.starts_with("[auto_date_histogram.buckets] must be")
+        || reason.starts_with("[percents] value [")
+        || reason == "[percents] must not be empty"
+        || reason.starts_with("[compression] must be")
+        || reason.starts_with("[precisionThreshold] must be")
+        || reason.starts_with("[window] must be a positive, non-zero integer.")
+        || reason.starts_with("[window] value must be a positive, non-zero integer.")
+        || reason.starts_with("geotile_grid [precision] must be")
+        || reason.starts_with("geohash_grid [precision] must be")
+        || reason.starts_with("invalid [collect_mode] value [")
+        || reason.starts_with("invalid [multi_terms.collect_mode] value [")
+        || reason.starts_with("invalid order direction")
+        || reason.starts_with("Missing required field [values]")
+        || reason.starts_with("invalid [_script] sort type [")
+}
+
 /// Gives a failure that a request parser raised inside a shard the exception type of that parser.
 fn retype_parser_cause(error_type: &mut String, reason: &mut String) {
     if let Some(stripped) = reason.strip_prefix(crate::sax::parser::XCONTENT_PARSE_PREFIX) {
@@ -817,6 +839,7 @@ fn err_to_http_envelope_inner(err: &QuorixError) -> OpenSearchErrorEnvelope {
             || (reason.starts_with('[') && reason.contains("] failed to parse field ["))
             || reason.contains("doesn't support values of type:")
             || reason.starts_with("[reindex] unknown field [")
+            || is_agg_xcontent_error(reason)
         {
             retype_envelope(&mut envelope, "x_content_parse_exception");
             return envelope;
