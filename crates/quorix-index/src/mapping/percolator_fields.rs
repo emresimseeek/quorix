@@ -201,7 +201,10 @@ mod tests {
     #[test]
     fn mapped_wildcard_and_meta_fields_pass() {
         assert_eq!(unmapped(r#"{"match_all":{}}"#), None);
-        assert_eq!(unmapped(r#"{"query_string":{"query":"x AND \"a:b\""}}"#), None);
+        assert_eq!(
+            unmapped(r#"{"query_string":{"query":"x AND \"a:b\""}}"#),
+            None
+        );
         assert_eq!(unmapped(r#"{"term":{"_id":"1"}}"#), None);
         assert_eq!(
             unmapped(r#"{"simple_query_string":{"query":"x","fields":["t*"]}}"#),

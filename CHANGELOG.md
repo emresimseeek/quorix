@@ -28,6 +28,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([#40](https://github.com/emresimseeek/quorix/issues/40)).
 - `percentiles` and `percentile_ranks` with the `hdr` method counted only the last index of a search over several indices
   ([#61](https://github.com/emresimseeek/quorix/issues/61)).
+- Runtime script errors now report `script_stack` and `position` (`offset`, `start`, `end`) across query, sort, fields,
+  aggregations, update, ingest, and `_scripts/painless/_execute`.
+- Metric aggregations and `scripted_metric` can now read `_score`, including beneath bucket aggregations and across
+  multiple segments.
+- Painless now supports the `Character` static fields and methods and casts one-character string constants to `char`.
+- The default Painless loop limit is now `1000000` (shared across nested loops), matching OpenSearch.
+- `_render/template` passes valid JSON verbatim and returns non-JSON output as text.
+- Added the immutable `disable_objects` mapping parameter at the root and on `object`/`nested` fields
+  ([#43](https://github.com/emresimseeek/quorix/issues/43)).
+- Indexing a stored `percolator` query that references an unmapped field now returns `400` unless
+  `index.percolator.map_unmapped_fields_as_text` is `true` ([#42](https://github.com/emresimseeek/quorix/issues/42)).
 - A search over many indices leaves out those that cannot match, decided from the smallest and largest value of a date
   field and from `constant_keyword` values. Before, every index was searched, and counted once more to report
   `_shards.skipped` ([#44](https://github.com/emresimseeek/quorix/issues/44)).

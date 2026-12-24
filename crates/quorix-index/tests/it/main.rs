@@ -15,6 +15,7 @@ mod float_precision_codecs;
 mod id_primary_index;
 mod knn_on_disk_mapping;
 mod mapping_field_types;
+mod mapping_leftovers;
 mod merge_crash_dst;
 mod merge_live_docs_concurrency;
 mod merge_streaming_sections;

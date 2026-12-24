@@ -1047,16 +1047,30 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                                 }
                             }
                             FieldType::Percolator => {
-                                let mut json = String::new();
-                                self.node_json(SaxNode::Object { head }, &mut json, 0);
-                                if let Some(name) = super::percolator_fields::first_unmapped_field(
-                                    &json,
-                                    |name| self.mapping.get_field_path(name).is_some(),
-                                ) {
-                                    return Err(super::percolator_fields::unmapped_error(
-                                        self.index_name,
-                                        &name,
-                                    ));
+                                let map_unmapped_as_text = self
+                                    .settings
+                                    .extra
+                                    .get("index.percolator.map_unmapped_fields_as_text")
+                                    .or_else(|| {
+                                        self.settings
+                                            .extra
+                                            .get("percolator.map_unmapped_fields_as_text")
+                                    })
+                                    .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+                                if !map_unmapped_as_text {
+                                    let mut json = String::new();
+                                    self.node_json(SaxNode::Object { head }, &mut json, 0);
+                                    if let Some(name) =
+                                        super::percolator_fields::first_unmapped_field(
+                                            &json,
+                                            |name| self.mapping.get_field_path(name).is_some(),
+                                        )
+                                    {
+                                        return Err(super::percolator_fields::unmapped_error(
+                                            self.index_name,
+                                            &name,
+                                        ));
+                                    }
                                 }
                                 if existing.indexed || existing.doc_values {
                                     self.record_emitted(
@@ -3457,6 +3471,7 @@ fn field_shell_from_existing(existing: &FieldMapping) -> FieldMapping {
         join: None,
         include_in_parent: None,
         include_in_root: None,
+        disable_objects: None,
         sub_fields: BTreeMap::new(),
     }
 }

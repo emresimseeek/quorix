@@ -1088,7 +1088,14 @@ pub fn parse_mapping_body(index_name: &str, json: &[u8]) -> QuorixResult<IndexMa
     }
 
     if let Some(properties) = raw.properties {
-        insert_raw_properties(index_name, &mut mapping.fields, properties, "", None)?;
+        insert_raw_properties(
+            index_name,
+            &mut mapping.fields,
+            properties,
+            "",
+            None,
+            mapping.disable_objects,
+        )?;
     }
     if let Some(derived) = raw.derived {
         insert_derived_fields(index_name, &mut mapping.fields, derived)?;
@@ -1152,7 +1159,14 @@ pub fn parse_create_index_mapping(index_name: &str, json: &[u8]) -> QuorixResult
     }
 
     if let Some(properties) = body.properties {
-        insert_raw_properties(index_name, &mut mapping.fields, properties, "", None)?;
+        insert_raw_properties(
+            index_name,
+            &mut mapping.fields,
+            properties,
+            "",
+            None,
+            mapping.disable_objects,
+        )?;
     }
     if let Some(derived) = body.derived {
         insert_derived_fields(index_name, &mut mapping.fields, derived)?;
@@ -1224,6 +1238,17 @@ pub fn parse_put_mapping_delta(
         }
         None => None,
     };
+    if let Some(flag) = disable_objects_flag(index_name, raw.disable_objects.as_ref())?
+        && flag != existing.disable_objects
+    {
+        return Err(mapper_err(
+            index_name,
+            format!(
+                "Cannot update parameter [disable_objects] from [{}] to [{flag}]",
+                existing.disable_objects
+            ),
+        ));
+    }
     let root = MappingRootUpdate {
         dynamic: raw.dynamic,
         date_detection: raw.date_detection,
@@ -1252,6 +1277,7 @@ pub fn parse_put_mapping_delta(
             properties,
             "",
             Some(&existing.fields),
+            existing.disable_objects,
         )
         .map_err(put_mapping_date_format_error)
         .map_err(|err| match err {
@@ -1455,7 +1481,10 @@ fn render_properties<'a>(
         if flatten && sub.field_type == FieldType::Object && !sub.sub_fields.is_empty() {
             render_properties(&sub.sub_fields, true, &format!("{prefix}{name}."), out);
         } else if prefix.is_empty() {
-            out.insert(std::borrow::Cow::Borrowed(name.as_str()), render_field_def(sub));
+            out.insert(
+                std::borrow::Cow::Borrowed(name.as_str()),
+                render_field_def(sub),
+            );
         } else {
             out.insert(
                 std::borrow::Cow::Owned(format!("{prefix}{name}")),
@@ -1768,6 +1797,7 @@ fn insert_raw_properties(
     raw_props: BTreeMap<String, RawFieldDef>,
     parent_path: &str,
     existing_scope: Option<&BTreeMap<String, FieldMapping>>,
+    disable_objects: bool,
 ) -> QuorixResult<()> {
     for (raw_key, raw_def) in raw_props {
         if raw_key.is_empty() {
@@ -1780,7 +1810,7 @@ fn insert_raw_properties(
                 ))),
             });
         }
-        if raw_key.contains('.') {
+        if !disable_objects && raw_key.contains('.') {
             let segments: Vec<&str> = raw_key.split('.').collect();
             if segments.iter().any(|s| s.is_empty()) {
                 return Err(mapper_err(
@@ -1803,6 +1833,20 @@ fn insert_raw_properties(
             let baseline = already_staged.as_ref().or(existing_field);
             let parsed =
                 build_field_mapping(index_name, &raw_key, &full_path, raw_def, baseline, false)?;
+            if disable_objects && matches!(parsed.field_type, FieldType::Object | FieldType::Nested)
+            {
+                let parent_name = if parent_path.is_empty() {
+                    "_doc"
+                } else {
+                    parent_path.rsplit('.').next().unwrap_or(parent_path)
+                };
+                return Err(mapper_err(
+                    index_name,
+                    format!(
+                        "Field mapping conflict: Cannot add nested object field [{raw_key}] when disable_objects is enabled for [{parent_name}]. With disable_objects=true, all fields must use flat field notation (e.g., 'field.name' as a single field) rather than nested object structures."
+                    ),
+                ));
+            }
             target.insert(raw_key, parsed);
         }
     }
@@ -1988,6 +2032,7 @@ fn build_field_mapping(
                 properties,
                 full_path,
                 existing.map(|e| &e.sub_fields),
+                field.disable_objects == Some(true),
             )?;
         }
         return Ok(field);
@@ -2618,8 +2663,7 @@ fn validate_field_parameters(
         ));
     }
 
-    if !matches!(field_type, FieldType::Object | FieldType::Nested)
-        && raw.disable_objects.is_some()
+    if !matches!(field_type, FieldType::Object | FieldType::Nested) && raw.disable_objects.is_some()
     {
         return Err(mapper_err(
             index_name,

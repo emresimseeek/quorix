@@ -1611,17 +1611,41 @@ impl IndexMapping {
         if dotted_path.is_empty() {
             return None;
         }
+        if self.disable_objects {
+            if let Some(flat) = self.fields.get(dotted_path) {
+                return Some(flat);
+            }
+            if let Some((flat_name, sub_name)) = dotted_path.rsplit_once('.')
+                && let Some(flat) = self.fields.get(flat_name)
+            {
+                return flat.sub_fields.get(sub_name);
+            }
+            return None;
+        }
         let mut segments = dotted_path.split('.');
         let first = segments.next()?;
         if first.is_empty() {
             return None;
         }
         let mut current = self.fields.get(first)?;
+        let mut rest = dotted_path.get(first.len() + 1..).unwrap_or("");
         for seg in segments {
             if seg.is_empty() {
                 return None;
             }
+            if current.disable_objects == Some(true) {
+                if let Some(flat) = current.sub_fields.get(rest) {
+                    return Some(flat);
+                }
+                if let Some((flat_name, sub_name)) = rest.rsplit_once('.')
+                    && let Some(flat) = current.sub_fields.get(flat_name)
+                {
+                    return flat.sub_fields.get(sub_name);
+                }
+                return None;
+            }
             current = current.sub_fields.get(seg)?;
+            rest = rest.split_once('.').map_or("", |(_, tail)| tail);
         }
         Some(current)
     }
