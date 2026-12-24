@@ -7350,8 +7350,14 @@ fn eval_regexp_window(
     {
         return Err(term_pattern_type_error("regexp", &q.field, &fi.field_type));
     }
+    let normalized_val = match ctx.segment.keyword_normalizer(fid, ctx.sec) {
+        Some(filters) => {
+            quorix_index::apply_normalizer_filters(&filters, std::borrow::Cow::Borrowed(&q.value))
+        }
+        None => std::borrow::Cow::Borrowed(q.value.as_str()),
+    };
     let dfa = compile_regexp(
-        &q.value,
+        normalized_val.as_ref(),
         q.flags,
         q.case_insensitive,
         q.max_determinized_states,
@@ -7418,9 +7424,15 @@ fn eval_fuzzy_window(
         return Ok(());
     };
 
+    let normalized_val = match ctx.segment.keyword_normalizer(fid, ctx.sec) {
+        Some(filters) => {
+            quorix_index::apply_normalizer_filters(&filters, std::borrow::Cow::Borrowed(&q.value))
+        }
+        None => std::borrow::Cow::Borrowed(q.value.as_str()),
+    };
     let expanded = expand_fuzzy_terms(
         &dict,
-        &q.value,
+        normalized_val.as_ref(),
         q.fuzziness,
         q.prefix_length,
         q.max_expansions,

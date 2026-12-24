@@ -156,12 +156,15 @@ fn matching_terms(
             q.case_insensitive,
             q.max_determinized_states,
         )?),
-        Query::Regexp(q) => Some(compile_regexp(
-            &q.value,
-            q.flags,
-            q.case_insensitive,
-            q.max_determinized_states,
-        )?),
+        Query::Regexp(q) => {
+            let norm = normalized_text(field, &q.value, segments, sec);
+            Some(compile_regexp(
+                norm.as_ref(),
+                q.flags,
+                q.case_insensitive,
+                q.max_determinized_states,
+            )?)
+        }
         _ => None,
     };
     let mut found: BTreeMap<Vec<u8>, (u64, f32)> = BTreeMap::new();
@@ -178,9 +181,10 @@ fn matching_terms(
         };
         match query {
             Query::Fuzzy(q) => {
+                let norm = normalized_text(field, &q.value, segments, sec);
                 for item in expand_fuzzy_terms(
                     &dict,
-                    &q.value,
+                    norm.as_ref(),
                     q.fuzziness,
                     q.prefix_length,
                     usize::MAX,
