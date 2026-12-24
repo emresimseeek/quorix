@@ -3,13 +3,13 @@
 //!
 //! Strictly 100% safe Rust (`#![deny(unsafe_code)]`, zero `unsafe` blocks).
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use hashbrown::HashMap;
-use quorix_common::{InternalSystemPrivilege, QuorixResult, SecurityContext};
+use quorix_common::{BitsetView, InternalSystemPrivilege, QuorixResult, SecurityContext};
 use quorix_index::{ScopedTermDict, SegmentReader, TermMeta};
 use serde::{Deserialize, Serialize};
 
@@ -29,44 +29,86 @@ fn count(n: u64) -> i64 {
 pub(crate) struct FieldTerms<'a> {
     dicts: Vec<ScopedTermDict<'a>>,
     known: RefCell<HashMap<String, Option<TermStat>>>,
-    /// Number of terms, added over the segments. Only exact for an index with one segment.
-    pub term_count: i64,
+    totals: OnceCell<Totals>,
+    /// Number of documents of the index, without those a document rule hides.
+    pub max_doc: i64,
+    /// One segment holds all these documents, so Lucene reports the exact term count of a field.
+    pub single_leaf: bool,
+}
+
+/// Totals of a field, added over the segments.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Totals {
+    /// Number of terms. Only exact for an index with one segment.
+    pub terms: i64,
     /// Sum of the total term frequencies. A field without frequencies counts each document once.
     pub sum_total_term_freq: i64,
 }
 
 impl<'a> FieldTerms<'a> {
-    fn new(dicts: Vec<ScopedTermDict<'a>>) -> QuorixResult<Option<Self>> {
-        let (mut term_count, mut sum, mut any) = (0_i64, 0_i64, false);
+    fn new(
+        dicts: Vec<ScopedTermDict<'a>>,
+        segments: &[Arc<dyn SegmentReader>],
+        sec: &SecurityContext,
+    ) -> QuorixResult<Option<Self>> {
+        let mut any = false;
         for dict in &dicts {
+            any = any || dict.iter_all().next_ref()?.is_some();
+        }
+        if !any {
+            return Ok(None);
+        }
+        // Lucene counts deleted documents, but hidden ones must not show in a score.
+        let limited = dicts.iter().any(|dict| dict.stats().is_none());
+        let token = InternalSystemPrivilege::acquire_audited_internal("quorix-search::suggest");
+        let docs: Vec<u32> = segments
+            .iter()
+            .map(|segment| {
+                if limited {
+                    segment.effective_live_docs(sec).count_ones()
+                } else {
+                    segment.doc_count_internal(&token)
+                }
+            })
+            .collect();
+        Ok(Some(Self {
+            dicts,
+            known: RefCell::new(HashMap::new()),
+            totals: OnceCell::new(),
+            max_doc: docs.iter().map(|n| i64::from(*n)).sum(),
+            single_leaf: docs.iter().filter(|n| **n > 0).count() == 1,
+        }))
+    }
+
+    /// The totals of the field. Only the phrase suggester needs them, and for a user with document
+    /// rules they are counted, so they are worked out on first use.
+    pub(crate) fn totals(&self) -> QuorixResult<Totals> {
+        if let Some(totals) = self.totals.get() {
+            return Ok(*totals);
+        }
+        let mut totals = Totals::default();
+        for dict in &self.dicts {
             let mut iter = dict.iter_all();
             let Some((_, first)) = iter.next_ref()? else {
                 continue;
             };
-            any = true;
             if let Some(stats) = dict.stats() {
-                term_count += count(stats.term_count);
-                sum += count(if first.has_freqs() {
+                totals.terms += count(stats.term_count);
+                totals.sum_total_term_freq += count(if first.has_freqs() {
                     stats.sum_total_term_freq
                 } else {
                     stats.sum_doc_freq
                 });
             } else {
-                // The recorded totals would count the terms of documents the user may not see.
                 let mut next = Some(first);
                 while let Some(meta) = next {
-                    term_count += 1;
-                    sum += total_term_freq(&meta);
+                    totals.terms += 1;
+                    totals.sum_total_term_freq += term_stat(dict, &meta)?.total_term_freq;
                     next = iter.next_ref()?.map(|(_, meta)| meta);
                 }
             }
         }
-        Ok(any.then(|| Self {
-            dicts,
-            known: RefCell::new(HashMap::new()),
-            term_count,
-            sum_total_term_freq: sum,
-        }))
+        Ok(*self.totals.get_or_init(|| totals))
     }
 
     pub(crate) fn get(&self, term: &str) -> QuorixResult<Option<TermStat>> {
@@ -80,8 +122,9 @@ impl<'a> FieldTerms<'a> {
                     doc_freq: 0,
                     total_term_freq: 0,
                 });
-                stat.doc_freq += doc_freq(dict, &meta)?;
-                stat.total_term_freq += total_term_freq(&meta);
+                let here = term_stat(dict, &meta)?;
+                stat.doc_freq += here.doc_freq;
+                stat.total_term_freq += here.total_term_freq;
             }
         }
         self.known.borrow_mut().insert(term.to_owned(), found);
@@ -139,12 +182,23 @@ fn doc_freq(dict: &ScopedTermDict<'_>, meta: &TermMeta) -> QuorixResult<i64> {
     }
 }
 
-fn total_term_freq(meta: &TermMeta) -> i64 {
-    if meta.has_freqs() {
-        count(meta.total_term_freq)
-    } else {
-        i64::from(meta.doc_freq)
+/// Both frequencies of a term, with the same rule for hidden documents.
+fn term_stat(dict: &ScopedTermDict<'_>, meta: &TermMeta) -> QuorixResult<TermStat> {
+    if dict.stats().is_none() {
+        let (docs, freqs) = dict.live_term_freqs(meta)?;
+        return Ok(TermStat {
+            doc_freq: docs.into(),
+            total_term_freq: count(freqs),
+        });
     }
+    Ok(TermStat {
+        doc_freq: meta.doc_freq.into(),
+        total_term_freq: if meta.has_freqs() {
+            count(meta.total_term_freq)
+        } else {
+            meta.doc_freq.into()
+        },
+    })
 }
 
 struct Similar {
@@ -244,24 +298,14 @@ impl<'q> EditRows<'q> {
 pub(crate) struct ShardTerms<'a> {
     segments: &'a [Arc<dyn SegmentReader>],
     sec: &'a SecurityContext,
-    pub max_doc: i64,
-    /// The index has one segment, so Lucene reports the exact term count of a field.
-    pub single_leaf: bool,
     cache: RefCell<HashMap<String, Option<Rc<FieldTerms<'a>>>>>,
 }
 
 impl<'a> ShardTerms<'a> {
     pub(crate) fn new(segments: &'a [Arc<dyn SegmentReader>], sec: &'a SecurityContext) -> Self {
-        let token = InternalSystemPrivilege::acquire_audited_internal("quorix-search::suggest");
-        let counts: Vec<u32> = segments
-            .iter()
-            .map(|s| s.doc_count_internal(&token))
-            .collect();
         Self {
             segments,
             sec,
-            max_doc: counts.iter().map(|c| i64::from(*c)).sum(),
-            single_leaf: counts.iter().filter(|c| **c > 0).count() == 1,
             cache: RefCell::new(HashMap::new()),
         }
     }
@@ -279,7 +323,7 @@ impl<'a> ShardTerms<'a> {
                 dicts.push(dict);
             }
         }
-        let built = FieldTerms::new(dicts)?.map(Rc::new);
+        let built = FieldTerms::new(dicts, self.segments, self.sec)?.map(Rc::new);
         self.cache
             .borrow_mut()
             .insert(field.to_owned(), built.clone());
@@ -378,7 +422,6 @@ fn java_ceil_int(x: f64) -> i64 {
 /// Suggestions for `query` out of `terms`, the port of Lucene's `DirectSpellChecker`.
 pub(crate) fn suggest_similar(
     terms: &FieldTerms<'_>,
-    max_doc: i64,
     query: &str,
     num_sug: usize,
     mode: SpellMode,
@@ -394,7 +437,7 @@ pub(crate) fn suggest_similar(
     }
     let mqf = settings.max_term_freq;
     if (mqf >= 1.0 && (doc_freq as f32) > mqf)
-        || doc_freq > java_ceil_int(f64::from(mqf * (max_doc as f32)))
+        || doc_freq > java_ceil_int(f64::from(mqf * (terms.max_doc as f32)))
     {
         return Ok(Vec::new());
     }
@@ -405,7 +448,7 @@ pub(crate) fn suggest_similar(
     if thr >= 1.0 {
         doc_freq = doc_freq.max(thr as i64);
     } else if thr > 0.0 {
-        doc_freq = doc_freq.max(((thr * max_doc as f32) as i64) - 1);
+        doc_freq = doc_freq.max(((thr * terms.max_doc as f32) as i64) - 1);
     }
     let inspections = num_sug * usize::try_from(settings.max_inspections).unwrap_or(0);
     let near_prefix = settings.prefix_length.max(0) as usize;

@@ -20,6 +20,7 @@ use crate::dsl::{
     required_text_clauses,
 };
 use crate::exec::{QueryExecutionStats, ShardStatsView};
+use crate::score_fold::TextClauses;
 
 /// Default relative cutoff frequency for `common` terms queries (matches OpenSearch 3.10.1).
 pub const DEFAULT_COMMON_CUTOFF_FREQUENCY: f64 = 0.001;
@@ -621,17 +622,33 @@ fn rewrite_multi_match_leaves(
             let should = fields
                 .into_iter()
                 .map(|f| {
-                    Query::MatchBoolPrefix(MatchBoolPrefixQuery {
-                        lenient,
-                        field: f.name,
-                        query: q.query.clone(),
-                        operator: q.operator,
-                        minimum_should_match: q.minimum_should_match.clone(),
-                        analyzer: q.analyzer.clone(),
-                        fuzzy: q.fuzzy.clone(),
-                        boost: f.boost,
-                        mapping_boost: 1.0,
-                    })
+                    if f.name.ends_with(quorix_index::INDEX_PREFIX_SUFFIX) {
+                        // OpenSearch runs bool_prefix on `._index_prefix` as plain BM25 term queries.
+                        Query::Match(MatchQuery {
+                            field: f.name,
+                            query: q.query.clone(),
+                            operator: q.operator,
+                            minimum_should_match: q.minimum_should_match.clone(),
+                            analyzer: q.analyzer.clone(),
+                            zero_terms_query: ZeroTermsQuery::None,
+                            fuzzy: q.fuzzy.clone(),
+                            lenient,
+                            boost: f.boost,
+                            auto_generate_synonyms_phrase_query: true,
+                        })
+                    } else {
+                        Query::MatchBoolPrefix(MatchBoolPrefixQuery {
+                            lenient,
+                            field: f.name,
+                            query: q.query.clone(),
+                            operator: q.operator,
+                            minimum_should_match: q.minimum_should_match.clone(),
+                            analyzer: q.analyzer.clone(),
+                            fuzzy: q.fuzzy.clone(),
+                            boost: f.boost,
+                            mapping_boost: 1.0,
+                        })
+                    }
                 })
                 .collect();
             if (q.tie_breaker - 1.0).abs() > f32::EPSILON {
@@ -906,6 +923,46 @@ fn group_fields_by_analyzer(
             (a, fs)
         })
         .collect()
+}
+
+/// The clauses of a `cross_fields` query, one blended query for each term, when all of its fields
+/// share an analyzer.
+pub(crate) fn cross_fields_clauses(
+    q: &MultiMatchQuery,
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+    analyzers: &AnalyzerRegistry,
+) -> Option<TextClauses> {
+    if q.query_type != MultiMatchType::CrossFields {
+        return None;
+    }
+    let fields = expand_fields(&q.fields, segments, sec).ok()?;
+    let groups = group_fields_by_analyzer(&fields, q.analyzer.as_deref(), segments, sec);
+    let [(analyzer, _)] = groups.as_slice() else {
+        return None;
+    };
+    let tokens = analyze_token_counts(analyzers, analyzer, &q.query).ok()?;
+    let total = tokens.iter().map(|(_, count)| *count as usize).sum();
+    if total == 0 {
+        return None;
+    }
+    let required = required_text_clauses(q.minimum_should_match.as_ref(), q.operator, total)?;
+    let parts = tokens
+        .into_iter()
+        .map(|(token, count)| {
+            let clause = MultiMatchQuery {
+                query: token,
+                // The text is a finished token.
+                analyzer: Some("keyword".to_owned()),
+                operator: MatchOperator::Or,
+                minimum_should_match: None,
+                boost: 1.0,
+                ..q.clone()
+            };
+            (Query::MultiMatch(clause), count)
+        })
+        .collect();
+    Some(TextClauses { parts, required })
 }
 
 /// Blended document frequencies of one term over the fields of a `cross_fields` group, like

@@ -421,10 +421,10 @@ fn span_near_nested_and_repeated_clauses() {
     let outer = near(&format!("{inner},{FOX}"), 0, true);
     assert_eq!(docs(&seg, &outer), vec![0, 2]);
 
-    // Same term twice (unordered) needs two distinct occurrences: only doc 5 has 3 `quick`s.
+    // Same term twice (unordered) allows overlapping at the same position as in OpenSearch.
     assert_eq!(
         docs(&seg, &near(&format!("{QUICK},{QUICK}"), 0, false)),
-        vec![5]
+        vec![0, 1, 2, 3, 5]
     );
     // Single-clause near behaves like the clause.
     assert_eq!(docs(&seg, &near(FOX, 0, true)), vec![0, 1, 2, 3, 5]);

@@ -514,17 +514,17 @@ pub(crate) fn collect_span_stats(
     cache: &mut TermStatCache,
 ) -> QuorixResult<()> {
     let mut leaves: Vec<&SpanQuery> = Vec::new();
-    q.for_each_leaf(&mut |l| leaves.push(l));
-    let mut has_multi = false;
+    q.for_each_weight_leaf(&mut |l| leaves.push(l));
     let mut all_terms: Vec<(String, Vec<u8>)> = Vec::new();
     for leaf in leaves {
         match leaf {
             SpanQuery::Term(t) => {
-                cache_term_stat(&t.field, t.value.as_bytes(), shard_stats, cache)?;
+                shard_stats.with_every_field_type(|shard_stats| {
+                    cache_term_stat(&t.field, t.value.as_bytes(), shard_stats, cache)
+                })?;
                 all_terms.push((t.field.clone(), t.value.as_bytes().to_vec()));
             }
             SpanQuery::Multi(m) => {
-                has_multi = true;
                 let field = multi_field(&m.inner);
                 for seg in segments {
                     let Some(fid) = seg.field_id_by_name(field, sec) else {
@@ -534,7 +534,9 @@ pub(crate) fn collect_span_stats(
                         continue;
                     };
                     for (bytes, _) in expand_multi_terms(&m.inner, &dict)? {
-                        cache_term_stat(field, &bytes, shard_stats, cache)?;
+                        shard_stats.with_every_field_type(|shard_stats| {
+                            cache_term_stat(field, &bytes, shard_stats, cache)
+                        })?;
                         all_terms.push((field.to_owned(), bytes));
                     }
                 }
@@ -542,29 +544,30 @@ pub(crate) fn collect_span_stats(
             _ => {}
         }
     }
-    if has_multi {
-        // Terms expanded in any segment count towards the weight of every segment.
-        let mut seen: HashSet<(String, Vec<u8>)> = HashSet::new();
-        let mut sum = 0.0_f64;
-        let mut first = None;
-        for key in all_terms {
-            if !seen.insert(key.clone()) {
-                continue;
-            }
-            if let Some((fs, df)) = cache.get(&key) {
-                first.get_or_insert(*fs);
+    // A term counts towards the weight in every segment, also in those that lack it.
+    let mut seen: HashSet<(String, Vec<u8>)> = HashSet::new();
+    let mut sum = 0.0_f64;
+    let mut first = None;
+    for key in all_terms {
+        if seen.contains(&key) {
+            continue;
+        }
+        if let Some((fs, df)) = cache.get(&key) {
+            first.get_or_insert(*fs);
+            if *df > 0 {
                 let eff_n = fs.doc_count.max(*df).max(1);
                 sum += f64::from(compute_idf(eff_n, (*df).min(eff_n)) as f32);
             }
         }
-        if let Some(fs) = first {
-            cache.insert((span_sum_key(q), Vec::new()), (fs, sum.to_bits()));
-        }
+        seen.insert(key);
+    }
+    if let Some(fs) = first {
+        cache.insert((span_sum_key(q), Vec::new()), (fs, sum.to_bits()));
     }
     Ok(())
 }
 
-/// Cache field under which the shard-wide idf sum of a span query with multi-term leaves is kept.
+/// Cache field under which the shard-wide idf sum of a span query is kept.
 fn span_sum_key(q: &SpanQuery) -> String {
     format!("\u{0}span_idf:{q:?}")
 }
@@ -576,6 +579,8 @@ fn span_sum_key(q: &SpanQuery) -> String {
 struct Leaf {
     field: String,
     terms: Vec<(Vec<u8>, TermMeta)>,
+    /// Whether its terms count towards the weight of the query.
+    weighs: bool,
 }
 
 enum Node {
@@ -642,6 +647,7 @@ fn prepare(
             leaves.push(Leaf {
                 field: t.field.clone(),
                 terms: vec![(t.value.as_bytes().to_vec(), meta)],
+                weighs: true,
             });
             Node::Leaf(leaves.len() - 1)
         }
@@ -660,6 +666,7 @@ fn prepare(
             leaves.push(Leaf {
                 field: field.to_owned(),
                 terms,
+                weighs: true,
             });
             Node::Leaf(leaves.len() - 1)
         }
@@ -697,7 +704,11 @@ fn prepare(
             if is_empty(&include) {
                 return Ok(Node::Empty);
             }
+            let included = leaves.len();
             let exclude = prepare(&n.exclude, segment, sec, leaves)?;
+            for leaf in &mut leaves[included..] {
+                leaf.weighs = false;
+            }
             if is_empty(&exclude) {
                 include
             } else {
@@ -937,7 +948,7 @@ fn sum_idf_and_field_stats(
     let mut seen: HashSet<(&str, &[u8])> = HashSet::new();
     let mut sum = 0.0_f64;
     let mut scoring_stats: Option<ShardFieldStats> = None;
-    for (li, leaf) in leaves.iter().enumerate() {
+    for (li, leaf) in leaves.iter().filter(|l| l.weighs).enumerate() {
         let seg_fs = || {
             segment
                 .field_id_by_name(&leaf.field, sec)
@@ -970,7 +981,7 @@ fn sum_idf_and_field_stats(
 fn span_term_counts(leaves: &[Leaf], cache: &TermStatCache) -> Vec<(u64, u64)> {
     let mut seen: HashSet<(&str, &[u8])> = HashSet::new();
     let mut out = Vec::new();
-    for leaf in leaves {
+    for leaf in leaves.iter().filter(|l| l.weighs) {
         for (bytes, meta) in &leaf.terms {
             if !seen.insert((leaf.field.as_str(), bytes.as_slice())) {
                 continue;
@@ -1020,9 +1031,7 @@ pub(crate) fn eval_span_window(
     let mut model: Option<PhraseModel> = None;
     let (sum_idf, norm_lut, norms) = if needs_score {
         let (mut sum_idf, fs) = sum_idf_and_field_stats(&leaves, segment, sec, term_stat_cache);
-        let mut has_multi = false;
-        q.for_each_leaf(&mut |l| has_multi |= matches!(l, SpanQuery::Multi(_)));
-        if has_multi && let Some((_, bits)) = term_stat_cache.get(&(span_sum_key(q), Vec::new())) {
+        if let Some((_, bits)) = term_stat_cache.get(&(span_sum_key(q), Vec::new())) {
             sum_idf = f64::from_bits(*bits);
         }
         let lut = Bm25NormLut::from_params(
@@ -1153,7 +1162,7 @@ mod tests {
         assert_eq!(m, vec![Span::new(0, 2, 2), Span::new(1, 3, 2)]);
         let mut it = VecSpanIterator::new(m);
         let (_, f) = accumulate_span_freq(&mut it);
-        assert!((f - 2.0 / 3.0).abs() < 1e-12);
+        assert!((f - f64::from(2.0_f32 / 3.0_f32)).abs() < 1e-12);
     }
 
     #[test]

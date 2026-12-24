@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Helm chart: `snapshot.existingClaim` mounts a shared volume in every pod and sets `path.repo`
   ([#46](https://github.com/emresimseeek/quorix/issues/46)).
+- Painless scripts now run lambdas and method references in the Tier-0 VM with `List`, `Map`, `Stream`,
+  `Comparator.comparing`, and `Collectors` support ([#41](https://github.com/emresimseeek/quorix/issues/41)).
 
 ### Fixed
 
@@ -34,11 +36,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([#38](https://github.com/emresimseeek/quorix/issues/38)).
 - Aggregations refuse a field type they cannot read with `400`, also on an index without documents, and statistics of a
   boolean field show their values as booleans ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- Nested `bool` queries add their scores in the order of Lucene, which changed the last digit of some scores, and a score
+  halfway between two decimals is printed with the even digit ([#38](https://github.com/emresimseeek/quorix/issues/38)).
 - The `fvh` highlighter marks phrases as one, cuts its fragments like OpenSearch does, and follows `boundary_chars`,
   `boundary_max_scan`, `fragment_offset`, `phrase_limit` and `matched_fields`. `encoder: html` escapes the text of all
   highlighters ([#38](https://github.com/emresimseeek/quorix/issues/38)).
 - A script is compiled once per segment and not again for every 1,024 documents, and a script with long loops runs as native
-  code on small indices too ([#75](https://github.com/emresimseeek/quorix/issues/75)).
+  code on small indices too. Scripts also reuse their working memory between documents, and a regular expression is compiled
+  once ([#75](https://github.com/emresimseeek/quorix/issues/75)).
+- Scripts that only calculate with fields, `params`, `_score` and `Math` run without the interpreter, and a keyword that many
+  documents share is read once ([#75](https://github.com/emresimseeek/quorix/issues/75)).
 - `more_like_this` reads a text with the analyzer of its first field and searches a word in the field where it is most
   frequent; `max_query_terms` and `minimum_should_match` count per field and per kind of source as in OpenSearch
   ([#38](https://github.com/emresimseeek/quorix/issues/38)).
@@ -46,12 +53,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([#38](https://github.com/emresimseeek/quorix/issues/38)).
 - The scores of `span_near`, `span_or`, `span_containing` and `span_within` count overlapping and repeated matches like
   OpenSearch does ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- `intervals` queries with nested rules, `max_gaps` or filters score like OpenSearch, a hole of a removed word counts as a
+  gap, and a synonym of several words is matched as a phrase ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- `quote_field_suffix` is ignored for a field that has no such sub-field
+  ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- The score of `span_not` no longer counts the words of `exclude`, and `_explain` shows the score of span and `intervals`
+  queries instead of 0 ([#38](https://github.com/emresimseeek/quorix/issues/38)).
 - `percentiles` lists its values from the lowest to the highest percent, `geotile_grid` orders cells with equal counts
   by their number, and grids no longer lose documents of an index with many segments when `size` is small
   ([#38](https://github.com/emresimseeek/quorix/issues/38)).
 - The date format letters `VV` and `z` print `Z` when no `time_zone` is given
   ([#38](https://github.com/emresimseeek/quorix/issues/38)).
 - The members of a hit come in the order of OpenSearch, for example `highlight` before `sort`
+  ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- A `join` field refuses `meta`, and `geo_bounding_box` refuses a box whose top is below its bottom
   ([#38](https://github.com/emresimseeek/quorix/issues/38)).
 - `geo_bounding_box` leaves out points just below its lower corner and refuses a box without height or width
   ([#38](https://github.com/emresimseeek/quorix/issues/38)).
@@ -64,6 +79,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request ([#77](https://github.com/emresimseeek/quorix/issues/77)).
 - The `term` suggester takes `analyzer`, `accuracy`, `string_distance`, `shard_size` and `max_inspections`, and chooses and
   scores its suggestions like OpenSearch does ([#77](https://github.com/emresimseeek/quorix/issues/77)).
+- `fuzzy` and `regexp` queries on `keyword` fields with a normalizer now normalize the pattern, and `term` queries on
+  `completion` fields return no hits, matching OpenSearch ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- `_reindex` validation errors for negative `max_docs` and invalid `version_type` now return `x_content_parse_exception`,
+  and the kept result of a by-query task has all counters ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- Asynchronous search now supports `/{index}/_plugins/_asynchronous_search` and
+  `/{index}/_opendistro/_asynchronous_search` and rejects unknown parameters on get and delete
+  ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- `match_phrase` on `text` fields with `index_phrases` and synonyms now scores like OpenSearch
+  ([#71](https://github.com/emresimseeek/quorix/issues/71)).
+- `multi_match` over `*` with `phrase`, `phrase_prefix`, or `bool_prefix` now scores like OpenSearch when a `text`
+  field has `index_prefixes` ([#72](https://github.com/emresimseeek/quorix/issues/72)).
+- Deleting a document that does not exist now counts as an operation with its own `_seq_no` and incrementing `_version`
+  while its tombstone is kept, matching OpenSearch
+  ([#69](https://github.com/emresimseeek/quorix/issues/69)).
+- With `search_type=dfs_query_then_fetch` an index that maps a field as `keyword` no longer changes the scores of the
+  indices that map it as `text`.
 
 ## [1.0.2] - 2026-12-24
 

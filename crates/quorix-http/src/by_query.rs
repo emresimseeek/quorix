@@ -517,6 +517,19 @@ struct Plan {
     remote_source: Option<Value>,
 }
 
+fn x_content_parse(reason: impl Into<String>) -> QuorixError {
+    QuorixError::Parsing {
+        reason: format!(
+            "{}{}",
+            crate::sax::parser::XCONTENT_PARSE_PREFIX,
+            reason.into()
+        ),
+        line: None,
+        col: None,
+        caused_by: None,
+    }
+}
+
 fn illegal(reason: impl Into<String>) -> QuorixError {
     QuorixError::IllegalArgument {
         reason: reason.into(),
@@ -615,8 +628,8 @@ fn set_max_docs(current: &mut Option<i64>, value: i64) -> QuorixResult<()> {
         )));
     }
     if value < 0 {
-        return Err(illegal(format!(
-            "[max_docs] parameter cannot be negative, found [{value}]"
+        return Err(x_content_parse(format!(
+            "[reindex] failed to parse field [max_docs]: cannot be negative, found [{value}]"
         )));
     }
     *current = Some(value);
@@ -1149,7 +1162,11 @@ fn parse_reindex(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> QuorixR
             "internal" => VersionKind::Internal,
             "external" | "external_gt" => VersionKind::External,
             "external_gte" => VersionKind::ExternalGte,
-            other => return Err(illegal(format!("No version type match [{other}]"))),
+            other => {
+                return Err(x_content_parse(format!(
+                    "[dest] failed to parse field [version_type]: No version type match [{other}]"
+                )));
+            }
         };
     }
     let common = parse_common(params)?;
@@ -2030,14 +2047,14 @@ impl Run {
         }
     }
 
-    async fn run_inner(&self) -> QuorixResult<Outcome> {
+    async fn run_inner(&self, keep: bool) -> QuorixResult<Outcome> {
         let started = Instant::now();
         let handle = Handle::current();
         let engine = Arc::clone(&self.engine);
         let sec = self.sec.clone();
         let plan = Arc::clone(&self.plan);
         if plan.remote.is_some() {
-            return self.run_remote(started).await;
+            return self.run_remote(started, keep).await;
         }
         let view = tokio::task::spawn_blocking({
             let (engine, sec, plan) = (Arc::clone(&engine), sec.clone(), Arc::clone(&plan));
@@ -2159,11 +2176,11 @@ impl Run {
             dest_indices = outcome.dest_indices;
         }
 
-        self.finish_run(started, failures, dest_indices).await
+        self.finish_run(started, failures, dest_indices, keep).await
     }
 
     /// `_reindex` from a remote cluster: one worker, reading through a scroll.
-    async fn run_remote(&self, started: Instant) -> QuorixResult<Outcome> {
+    async fn run_remote(&self, started: Instant, keep: bool) -> QuorixResult<Outcome> {
         let handle = Handle::current();
         let engine = Arc::clone(&self.engine);
         let sec = self.sec.clone();
@@ -2199,7 +2216,7 @@ impl Run {
         })
         .await
         .map_err(|e| internal(format!("engine task failed: {e}")))??;
-        self.finish_run(started, outcome.failures, outcome.dest_indices)
+        self.finish_run(started, outcome.failures, outcome.dest_indices, keep)
             .await
     }
 
@@ -2209,6 +2226,7 @@ impl Run {
         started: Instant,
         failures: Vec<(Value, u16)>,
         dest_indices: BTreeSet<String>,
+        keep: bool,
     ) -> QuorixResult<Outcome> {
         let plan = Arc::clone(&self.plan);
         let cancelled = self.live.main.cancel.is_cancelled();
@@ -2229,7 +2247,12 @@ impl Run {
             .map_err(|e| internal(format!("engine task failed: {e}")))??;
         }
 
-        let (updated, created) = self.live.include_flags();
+        // A kept result has every counter and the times as text; only the direct answer is shorter.
+        let (updated, created) = if keep {
+            (true, true)
+        } else {
+            self.live.include_flags()
+        };
         let status = match self.live.status_json(updated, created) {
             Value::Object(map) => map,
             _ => Map::new(),
@@ -2246,6 +2269,18 @@ impl Run {
             json!(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
         );
         body.insert("timed_out".to_owned(), json!(false));
+        if keep {
+            for (text, raw) in [
+                ("throttled", "throttled_millis"),
+                ("throttled_until", "throttled_until_millis"),
+            ] {
+                let millis = status.get(raw).and_then(Value::as_i64).unwrap_or(0);
+                body.insert(
+                    text.to_owned(),
+                    json!(crate::async_search::TimeValue::from_millis(millis).display()),
+                );
+            }
+        }
         body.extend(status);
         body.insert(
             "failures".to_owned(),
@@ -2259,7 +2294,7 @@ impl Run {
 
     /// Runs the request to its end and removes the task. Keeps the result when `keep` is set.
     async fn drive(self, keep: bool) -> QuorixResult<Outcome> {
-        let result = self.run_inner().await;
+        let result = self.run_inner(keep).await;
         let id = self.guard.task_id().to_owned();
         if keep {
             let (updated, created) = (true, true);

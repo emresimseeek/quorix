@@ -905,11 +905,7 @@ fn regex_match(
     } else {
         return Err(ScriptError::TypeError);
     };
-    let pattern = crate::regex_engine::CompiledPattern::compile(
-        &source,
-        flags,
-        crate::regex_engine::RegexConfig::default(),
-    )?;
+    let pattern = crate::regex_engine::cached_pattern(&source, flags)?;
     let mut matcher = pattern.matcher(&text);
     let matched = if op == CMP_FULL_MATCH {
         matcher.matches()?
@@ -2833,32 +2829,20 @@ fn invoke_string_method(
         "replaceAll" => {
             let pattern = string_arg(arena, args, 0)?;
             let replacement = string_arg(arena, args, 1)?;
-            let compiled = crate::regex_engine::CompiledPattern::compile(
-                &pattern,
-                0,
-                crate::regex_engine::RegexConfig::default(),
-            )?;
+            let compiled = crate::regex_engine::cached_pattern(&pattern, 0)?;
             let value = string.replace_all(&compiled, &replacement)?;
             alloc_string_value(arena, &value)?
         }
         "replaceFirst" => {
             let pattern = string_arg(arena, args, 0)?;
             let replacement = string_arg(arena, args, 1)?;
-            let compiled = crate::regex_engine::CompiledPattern::compile(
-                &pattern,
-                0,
-                crate::regex_engine::RegexConfig::default(),
-            )?;
+            let compiled = crate::regex_engine::cached_pattern(&pattern, 0)?;
             let value = string.replace_first(&compiled, &replacement)?;
             alloc_string_value(arena, &value)?
         }
         "matches" => {
             let pattern = string_arg(arena, args, 0)?;
-            let compiled = crate::regex_engine::CompiledPattern::compile(
-                &pattern,
-                0,
-                crate::regex_engine::RegexConfig::default(),
-            )?;
+            let compiled = crate::regex_engine::cached_pattern(&pattern, 0)?;
             DefValue::from_bool(compiled.matcher(&text).matches()?)
         }
         "split" => {
@@ -2868,11 +2852,7 @@ fn invoke_string_method(
             } else {
                 0
             };
-            let compiled = crate::regex_engine::CompiledPattern::compile(
-                &pattern,
-                0,
-                crate::regex_engine::RegexConfig::default(),
-            )?;
+            let compiled = crate::regex_engine::cached_pattern(&pattern, 0)?;
             let parts = string.split(&compiled, limit)?;
             let list = arena.alloc_list()?;
             let handle = list.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
@@ -3466,11 +3446,7 @@ fn invoke_pattern_method(
         }
         "split" => {
             let input = string_arg(arena, args, 0)?;
-            let compiled = crate::regex_engine::CompiledPattern::compile(
-                &source,
-                flags,
-                crate::regex_engine::RegexConfig::default(),
-            )?;
+            let compiled = crate::regex_engine::cached_pattern(&source, flags)?;
             let limit = if args.len() >= 2 {
                 to_i32(arg_at(args, 1)?)?
             } else {
@@ -3493,7 +3469,7 @@ fn invoke_pattern_method(
 }
 
 struct ExecPatternMatcher {
-    pattern: crate::regex_engine::CompiledPattern,
+    pattern: std::sync::Arc<crate::regex_engine::CompiledPattern>,
     input: String,
     matched: bool,
 }
@@ -3501,11 +3477,7 @@ struct ExecPatternMatcher {
 impl ExecPatternMatcher {
     fn new(source: &str, flags: u32, input: &str) -> Result<Self, ScriptError> {
         Ok(Self {
-            pattern: crate::regex_engine::CompiledPattern::compile(
-                source,
-                flags,
-                crate::regex_engine::RegexConfig::default(),
-            )?,
+            pattern: crate::regex_engine::cached_pattern(source, flags)?,
             input: input.to_owned(),
             matched: false,
         })

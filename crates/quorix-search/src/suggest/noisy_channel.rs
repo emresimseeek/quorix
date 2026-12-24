@@ -12,9 +12,7 @@ use quorix_query::{AnalyzerRegistry, analyze_suggest_tokens};
 use serde::{Deserialize, Serialize};
 
 use crate::suggest::phrase::DirectGeneratorSpec;
-use crate::suggest::spell::{
-    FieldTerms, ShardTerms, SpellMode, SpellSettings, TermStat, suggest_similar,
-};
+use crate::suggest::spell::{FieldTerms, SpellMode, SpellSettings, TermStat, suggest_similar};
 
 /// Smoothing model of the word scorer.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -104,17 +102,16 @@ impl<'a> DirectGenerator<'a> {
     pub(crate) fn new(
         terms: Rc<FieldTerms<'a>>,
         spec: &DirectGeneratorSpec,
-        max_doc: i64,
         non_error_likelihood: f64,
-    ) -> Self {
+    ) -> QuorixResult<Self> {
         let thr = spec.min_doc_freq;
         let plateau = if thr >= 1.0 {
             thr as i64
         } else {
-            (max_doc as f32 * thr) as i64
+            (terms.max_doc as f32 * thr) as i64
         };
-        Self {
-            sum_total_term_freq: terms.sum_total_term_freq,
+        Ok(Self {
+            sum_total_term_freq: terms.totals()?.sum_total_term_freq,
             terms,
             mode: spec.suggest_mode,
             settings: SpellSettings {
@@ -133,7 +130,7 @@ impl<'a> DirectGenerator<'a> {
             post_filter: spec.post_filter.clone(),
             frequency_plateau: plateau,
             non_error_likelihood,
-        }
+        })
     }
 
     fn score(&self, stat: TermStat, error_score: f64) -> f64 {
@@ -192,7 +189,6 @@ impl<'a> DirectGenerator<'a> {
     fn draw_candidates(
         &self,
         set: &mut CandidateSet,
-        max_doc: i64,
         analyzers: &AnalyzerRegistry,
     ) -> QuorixResult<()> {
         let term = self.pre_filtered(&set.original.term, analyzers)?;
@@ -206,7 +202,7 @@ impl<'a> DirectGenerator<'a> {
                 settings.threshold_frequency = threshold as f32;
             }
         }
-        let words = suggest_similar(&self.terms, max_doc, &term, self.size, self.mode, &settings)?;
+        let words = suggest_similar(&self.terms, &term, self.size, self.mode, &settings)?;
         let mut out = Vec::with_capacity(words.len());
         for word in words {
             let stat = self.stat_of(&word.string)?;
@@ -282,11 +278,10 @@ pub(crate) struct WordScorer<'a> {
 impl<'a> WordScorer<'a> {
     pub(crate) fn new(
         terms: &'a FieldTerms<'a>,
-        shard: &ShardTerms<'_>,
         real_word_likelihood: f64,
         separator: &'a str,
         model: SmoothingModel,
-    ) -> Self {
+    ) -> QuorixResult<Self> {
         let model = match model {
             SmoothingModel::LinearInterpolation {
                 trigram_lambda,
@@ -302,20 +297,21 @@ impl<'a> WordScorer<'a> {
             }
             other => other,
         };
-        Self {
-            vocabulary: terms.sum_total_term_freq,
+        let totals = terms.totals()?;
+        Ok(Self {
+            vocabulary: totals.sum_total_term_freq,
             // Lucene reports the term count of a field only when the index has one segment.
-            num_terms: if shard.single_leaf {
-                terms.term_count
+            num_terms: if terms.single_leaf {
+                totals.terms
             } else {
-                shard.max_doc
+                terms.max_doc
             },
             terms,
             failed: RefCell::new(None),
             real_word_likelihood,
             separator,
             model,
-        }
+        })
     }
 
     fn frequency(&self, term: &str) -> i64 {
@@ -586,7 +582,6 @@ pub(crate) fn get_corrections(
     tokens: &[quorix_query::SuggestToken],
     gens: &[DirectGenerator<'_>],
     analyzers: &AnalyzerRegistry,
-    shard: &ShardTerms<'_>,
     scorer: &WordScorer<'_>,
     params: &CheckerParams,
 ) -> QuorixResult<CheckResult> {
@@ -636,7 +631,7 @@ pub(crate) fn get_corrections(
     }
     for set in &mut sets {
         for gen_ in gens {
-            gen_.draw_candidates(set, shard.max_doc, analyzers)?;
+            gen_.draw_candidates(set, analyzers)?;
         }
         if set.candidates.len() > params.num_corrections {
             set.candidates

@@ -569,6 +569,9 @@ pub(crate) fn lower_typed_leaf(
             let Some(field_type) = field_type_of(&q.field, segments, sec) else {
                 return Ok(query);
             };
+            if field_type == "completion" {
+                return Ok(Query::MatchNone(crate::dsl::MatchNoneQuery));
+            }
             if is_date_type(&field_type) {
                 let format = date_format_of(&q.field, segments, sec);
                 if let Some(text) = date_term_text(&q.value)

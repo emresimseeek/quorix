@@ -694,6 +694,59 @@ async fn dfs_query_then_fetch_scores_with_the_statistics_of_all_indices() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn keyword_indices_take_no_part_in_the_statistics_of_a_text_field() {
+    let n = node().await;
+    let text = [
+        "red", "red", "red", "blue", "blue", "blue", "blue", "blue", "blue", "blue", "red blue",
+    ];
+    let keyword = [
+        "red", "red", "red", "red", "red", "green", "green", "green", "green", "blue red",
+        "blue red",
+    ];
+    for (index, kind, values) in [("ka", "text", text), ("kb", "keyword", keyword)] {
+        let mapping = format!(r#"{{"mappings":{{"properties":{{"m":{{"type":"{kind}"}}}}}}}}"#);
+        let (st, v) = n.call("PUT", &format!("/{index}"), &mapping).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let bulk: String = (0..)
+            .zip(values)
+            .map(|(i, value)| {
+                format!("{{\"index\":{{\"_id\":\"{index}{i}\"}}}}\n{{\"m\":\"{value}\"}}\n")
+            })
+            .collect();
+        let path = format!("/{index}/_bulk?refresh=true");
+        let (st, v) = n.call("POST", &path, &bulk).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+    }
+    // Scores recorded from OpenSearch 3.10.1.
+    for (query, expected) in [
+        (
+            json!({"match": {"m": "red"}}),
+            [("ka0", 0.4616), ("ka10", 0.3325), ("kb0", 1.0)].as_slice(),
+        ),
+        (
+            json!({"match": {"m": "red blue"}}),
+            &[("ka0", 0.4616), ("ka10", 0.4494), ("ka3", 0.1623)],
+        ),
+        (
+            json!({"match_phrase": {"m": "red blue"}}),
+            &[("ka10", 0.4494)],
+        ),
+    ] {
+        let body = json!({"size": 30, "_source": false, "query": query}).to_string();
+        let path = "/ka,kb/_search?search_type=dfs_query_then_fetch";
+        let (st, v) = n.call("POST", path, &body).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let hits = v["hits"]["hits"].as_array().expect("hits");
+        for (id, score) in expected {
+            let hit = hits.iter().find(|h| h["_id"] == *id).expect(id);
+            let got = hit["_score"].as_f64().expect("score");
+            assert!((got - score).abs() < 1e-4, "{query} {id}: {got} vs {score}");
+        }
+    }
+    n.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn samplers_keep_their_documents_per_index() {
     let n = node().await;
     two_indices(&n).await;

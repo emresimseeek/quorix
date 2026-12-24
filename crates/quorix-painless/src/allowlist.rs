@@ -537,7 +537,7 @@ const LIST_METHODS: &[MethodSig] = &[
     im("toArray", 0, TypeDesc::Array, &[]),
     im("toArray", 1, TypeDesc::Array, &[TypeDesc::Array]),
     im("sort", 0, TypeDesc::Void, &[]),
-    im("sort", 1, TypeDesc::Void, &[TypeDesc::Function]),
+    im("sort", 1, TypeDesc::Void, &[TypeDesc::Def]),
     im("replaceAll", 1, TypeDesc::Void, &[TypeDesc::Function]),
     im("removeIf", 1, TypeDesc::Boolean, &[TypeDesc::Function]),
     im("forEach", 1, TypeDesc::Void, &[TypeDesc::Function]),
@@ -649,14 +649,35 @@ const STREAM_METHODS: &[MethodSig] = &[
         TypeDesc::Object("Stream"),
         &[TypeDesc::Function],
     ),
-    im("distinct", 0, TypeDesc::Object("Stream"), &[]),
-    im("sorted", 0, TypeDesc::Object("Stream"), &[]),
     im(
-        "sorted",
+        "mapToInt",
         1,
         TypeDesc::Object("Stream"),
         &[TypeDesc::Function],
     ),
+    im(
+        "mapToLong",
+        1,
+        TypeDesc::Object("Stream"),
+        &[TypeDesc::Function],
+    ),
+    im(
+        "mapToDouble",
+        1,
+        TypeDesc::Object("Stream"),
+        &[TypeDesc::Function],
+    ),
+    im(
+        "mapToObj",
+        1,
+        TypeDesc::Object("Stream"),
+        &[TypeDesc::Function],
+    ),
+    im("sum", 0, TypeDesc::Def, &[]),
+    im("toList", 0, TypeDesc::Object("List"), &[]),
+    im("distinct", 0, TypeDesc::Object("Stream"), &[]),
+    im("sorted", 0, TypeDesc::Object("Stream"), &[]),
+    im("sorted", 1, TypeDesc::Object("Stream"), &[TypeDesc::Def]),
     im("peek", 1, TypeDesc::Object("Stream"), &[TypeDesc::Function]),
     im("limit", 1, TypeDesc::Object("Stream"), &[TypeDesc::Long]),
     im("skip", 1, TypeDesc::Object("Stream"), &[TypeDesc::Long]),
@@ -676,7 +697,7 @@ const STREAM_METHODS: &[MethodSig] = &[
         TypeDesc::Def,
         &[TypeDesc::Def, TypeDesc::Function, TypeDesc::Function],
     ),
-    im("collect", 1, TypeDesc::Def, &[TypeDesc::Function]),
+    im("collect", 1, TypeDesc::Def, &[TypeDesc::Def]),
     im(
         "collect",
         3,
@@ -696,6 +717,80 @@ const ITERATOR_METHODS: &[MethodSig] = &[
     im("hasNext", 0, TypeDesc::Boolean, &[]),
     im("next", 0, TypeDesc::Def, &[]),
     im("remove", 0, TypeDesc::Void, &[]),
+];
+
+const COMPARATOR_METHODS: &[MethodSig] = &[
+    sm("naturalOrder", 0, TypeDesc::Def, &[]),
+    sm("reverseOrder", 0, TypeDesc::Def, &[]),
+    sm("comparing", 1, TypeDesc::Def, &[TypeDesc::Function]),
+    sm("comparingInt", 1, TypeDesc::Def, &[TypeDesc::Function]),
+    sm("comparingLong", 1, TypeDesc::Def, &[TypeDesc::Function]),
+    sm("comparingDouble", 1, TypeDesc::Def, &[TypeDesc::Function]),
+    im("reversed", 0, TypeDesc::Def, &[]),
+    im("thenComparing", 1, TypeDesc::Def, &[TypeDesc::Def]),
+    im("thenComparingInt", 1, TypeDesc::Def, &[TypeDesc::Function]),
+    im("thenComparingLong", 1, TypeDesc::Def, &[TypeDesc::Function]),
+    im(
+        "thenComparingDouble",
+        1,
+        TypeDesc::Def,
+        &[TypeDesc::Function],
+    ),
+    im("compare", 2, TypeDesc::Int, &[TypeDesc::Def, TypeDesc::Def]),
+];
+
+const COLLECTORS_METHODS: &[MethodSig] = &[
+    sm("toList", 0, TypeDesc::Def, &[]),
+    sm("toSet", 0, TypeDesc::Def, &[]),
+    sm("counting", 0, TypeDesc::Def, &[]),
+    sm("joining", 0, TypeDesc::Def, &[]),
+    sm("joining", 1, TypeDesc::Def, &[TypeDesc::Def]),
+    sm(
+        "joining",
+        3,
+        TypeDesc::Def,
+        &[TypeDesc::Def, TypeDesc::Def, TypeDesc::Def],
+    ),
+    sm("summingInt", 1, TypeDesc::Def, &[TypeDesc::Function]),
+    sm("summingLong", 1, TypeDesc::Def, &[TypeDesc::Function]),
+    sm("summingDouble", 1, TypeDesc::Def, &[TypeDesc::Function]),
+    sm("groupingBy", 1, TypeDesc::Def, &[TypeDesc::Function]),
+    sm(
+        "groupingBy",
+        2,
+        TypeDesc::Def,
+        &[TypeDesc::Function, TypeDesc::Def],
+    ),
+];
+
+const FUNCTION_METHODS: &[MethodSig] = &[
+    im("apply", 1, TypeDesc::Def, &[TypeDesc::Def]),
+    im("apply", 2, TypeDesc::Def, &[TypeDesc::Def, TypeDesc::Def]),
+    im("applyAsInt", 1, TypeDesc::Int, &[TypeDesc::Def]),
+    im("applyAsLong", 1, TypeDesc::Long, &[TypeDesc::Def]),
+    im("applyAsDouble", 1, TypeDesc::Double, &[TypeDesc::Def]),
+    im("test", 1, TypeDesc::Boolean, &[TypeDesc::Def]),
+    im("accept", 1, TypeDesc::Void, &[TypeDesc::Def]),
+    im("accept", 2, TypeDesc::Void, &[TypeDesc::Def, TypeDesc::Def]),
+    im("get", 0, TypeDesc::Def, &[]),
+    im("getAsInt", 0, TypeDesc::Int, &[]),
+    im("getAsLong", 0, TypeDesc::Long, &[]),
+    im("getAsDouble", 0, TypeDesc::Double, &[]),
+    im("getAsBoolean", 0, TypeDesc::Boolean, &[]),
+    im("compare", 2, TypeDesc::Int, &[TypeDesc::Def, TypeDesc::Def]),
+    im("call", 0, TypeDesc::Def, &[]),
+    im("call", 1, TypeDesc::Def, &[TypeDesc::Def]),
+];
+
+const OPTIONAL_METHODS: &[MethodSig] = &[
+    im("isPresent", 0, TypeDesc::Boolean, &[]),
+    im("isEmpty", 0, TypeDesc::Boolean, &[]),
+    im("get", 0, TypeDesc::Def, &[]),
+    im("orElse", 1, TypeDesc::Def, &[TypeDesc::Def]),
+    im("orElseGet", 1, TypeDesc::Def, &[TypeDesc::Function]),
+    im("ifPresent", 1, TypeDesc::Void, &[TypeDesc::Function]),
+    im("map", 1, TypeDesc::Def, &[TypeDesc::Function]),
+    im("filter", 1, TypeDesc::Def, &[TypeDesc::Function]),
 ];
 
 const PATTERN_METHODS: &[MethodSig] = &[
@@ -2334,6 +2429,30 @@ pub static ALLOWLIST_CLASSES: &[ClassSpec] = &[
         methods: ITERATOR_METHODS,
     },
     ClassSpec {
+        name: "Comparator",
+        constructors: &[],
+        fields: &[],
+        methods: COMPARATOR_METHODS,
+    },
+    ClassSpec {
+        name: "Collectors",
+        constructors: &[],
+        fields: &[],
+        methods: COLLECTORS_METHODS,
+    },
+    ClassSpec {
+        name: "Function",
+        constructors: &[],
+        fields: &[],
+        methods: FUNCTION_METHODS,
+    },
+    ClassSpec {
+        name: "Optional",
+        constructors: &[],
+        fields: &[],
+        methods: OPTIONAL_METHODS,
+    },
+    ClassSpec {
         name: "Pattern",
         constructors: &[],
         fields: &[],
@@ -2653,6 +2772,7 @@ pub fn canonical_class_name(name: &str) -> Option<&'static str> {
         const PREFIXES: &[&str] = &[
             "java.lang.",
             "java.util.",
+            "java.util.stream.",
             "java.time.",
             "org.opensearch.script.",
             "org.opensearch.common.geo.",
@@ -2735,6 +2855,7 @@ pub fn receiver_class_name(receiver: &PainlessType) -> Option<&'static str> {
         PainlessType::Float => Some("Float"),
         PainlessType::Double => Some("Double"),
         PainlessType::Boolean => Some("Boolean"),
+        PainlessType::Function => Some("Function"),
         PainlessType::Object(name) => canonical_class_name(name),
         _ => None,
     }

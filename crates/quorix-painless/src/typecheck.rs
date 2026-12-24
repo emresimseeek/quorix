@@ -130,6 +130,16 @@ struct FunctionSig {
 #[derive(Debug, Clone)]
 struct LocalBinding {
     meta: ValueMeta,
+    captured: bool,
+    mutated: bool,
+}
+
+#[derive(Debug, Clone)]
+struct LambdaCaptureScope {
+    /// Scope stack length when entering this lambda (locals at index `< scope_depth` are outer).
+    scope_depth: usize,
+    /// Outer local names captured by this lambda in encounter order.
+    captures: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -146,6 +156,7 @@ enum ReturnTarget {
 pub struct TypeChecker {
     context: ScriptContext,
     scopes: Vec<HashMap<String, LocalBinding>>,
+    lambda_scopes: Vec<LambdaCaptureScope>,
     functions: Vec<FunctionSig>,
     return_targets: Vec<ReturnTarget>,
     loop_depth: usize,
@@ -160,6 +171,7 @@ impl TypeChecker {
         Self {
             context,
             scopes: vec![HashMap::new()],
+            lambda_scopes: Vec::new(),
             functions: Vec::new(),
             return_targets: vec![ReturnTarget::Script(context)],
             loop_depth: 0,
@@ -273,7 +285,14 @@ impl TypeChecker {
             return Err(self.error(span, format!("variable [{name}] is already defined"), name));
         }
         if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(name.to_owned(), LocalBinding { meta });
+            scope.insert(
+                name.to_owned(),
+                LocalBinding {
+                    meta,
+                    captured: false,
+                    mutated: false,
+                },
+            );
         }
         Ok(())
     }
@@ -1169,12 +1188,45 @@ impl TypeChecker {
     }
 
     fn check_ident(
-        &self,
+        &mut self,
         name: &str,
         span: Span,
         kind: TypedExprKind,
     ) -> CompileResult<ExprResult> {
-        if let Some(meta) = self.lookup_local(name) {
+        let found = self
+            .scopes
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(idx, scope)| scope.get(name).map(|b| (idx, b.meta.clone(), b.mutated)));
+        if let Some((def_scope_idx, meta, mutated)) = found {
+            if let Some(inner_lambda) = self.lambda_scopes.last()
+                && def_scope_idx < inner_lambda.scope_depth
+            {
+                if mutated {
+                    return Err(self.error(
+                        span,
+                        format!(
+                            "variable [{name}] used in lambda expression should be final or effectively final"
+                        ),
+                        name,
+                    ));
+                }
+                if let Some(binding) = self
+                    .scopes
+                    .get_mut(def_scope_idx)
+                    .and_then(|s| s.get_mut(name))
+                {
+                    binding.captured = true;
+                }
+                for lscope in &mut self.lambda_scopes {
+                    if def_scope_idx < lscope.scope_depth
+                        && !lscope.captures.iter().any(|c| c == name)
+                    {
+                        lscope.captures.push(name.to_owned());
+                    }
+                }
+            }
             return Ok(ExprResult::new(kind, meta, span));
         }
         if let Some(contexts) = ScriptContext::global_contexts(name) {
@@ -1568,14 +1620,47 @@ impl TypeChecker {
     }
 
     fn ensure_writable_lvalue(
-        &self,
+        &mut self,
         ast: &Expr,
         typed: &ExprResult,
         span: Span,
     ) -> CompileResult<()> {
         match &typed.expr.kind {
             TypedExprKind::Ident { name } => {
-                if self.is_local(name) {
+                let found = self
+                    .scopes
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find_map(|(idx, scope)| scope.get(name).map(|b| (idx, b.captured)));
+                if let Some((def_scope_idx, captured)) = found {
+                    if captured {
+                        return Err(self.error(
+                            span,
+                            format!(
+                                "variable [{name}] used in lambda expression should be final or effectively final"
+                            ),
+                            name.clone(),
+                        ));
+                    }
+                    if let Some(inner_lambda) = self.lambda_scopes.last()
+                        && def_scope_idx < inner_lambda.scope_depth
+                    {
+                        return Err(self.error(
+                            span,
+                            format!(
+                                "variable [{name}] used in lambda expression should be final or effectively final"
+                            ),
+                            name.clone(),
+                        ));
+                    }
+                    if let Some(binding) = self
+                        .scopes
+                        .get_mut(def_scope_idx)
+                        .and_then(|s| s.get_mut(name))
+                    {
+                        binding.mutated = true;
+                    }
                     Ok(())
                 } else {
                     Err(self.error(
@@ -2310,7 +2395,12 @@ impl TypeChecker {
                         name,
                     ));
                 };
-                if !spec.methods.iter().any(|sig| sig.name == method) {
+                let allowed = if method == "new" {
+                    !spec.constructors.is_empty()
+                } else {
+                    spec.methods.iter().any(|sig| sig.name == method)
+                };
+                if !allowed {
                     return Err(self.error(
                         span,
                         format!(
@@ -2414,6 +2504,7 @@ impl TypeChecker {
         body: &LambdaBody,
         span: Span,
     ) -> CompileResult<ExprResult> {
+        let scope_depth = self.scopes.len();
         self.push_scope();
         let mut typed_params = Vec::with_capacity(parameters.len());
         for parameter in parameters {
@@ -2433,6 +2524,10 @@ impl TypeChecker {
                 span: parameter.span,
             });
         }
+        self.lambda_scopes.push(LambdaCaptureScope {
+            scope_depth,
+            captures: Vec::new(),
+        });
         self.return_targets.push(ReturnTarget::Lambda);
         let body_result = match body {
             LambdaBody::Expr(expr) => self
@@ -2441,12 +2536,18 @@ impl TypeChecker {
             LambdaBody::Block(block) => self.check_block(block).map(TypedLambdaBody::Block),
         };
         self.return_targets.pop();
+        let captures = self
+            .lambda_scopes
+            .pop()
+            .map(|s| s.captures)
+            .unwrap_or_default();
         self.pop_scope();
         let body = body_result?;
         Ok(ExprResult::new(
             TypedExprKind::Lambda {
                 parameters: typed_params,
                 body,
+                captures,
             },
             ValueMeta::simple(PainlessType::Function),
             span,

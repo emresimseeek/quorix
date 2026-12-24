@@ -415,6 +415,27 @@ impl SpanQuery {
         }
     }
 
+    /// Visits every leaf whose terms make up the weight of the query: all but those that only
+    /// exclude matches.
+    pub fn for_each_weight_leaf<'a>(&'a self, f: &mut impl FnMut(&'a SpanQuery)) {
+        match self {
+            Self::Term(_) | Self::Multi(_) => f(self),
+            Self::Near(q) => q.clauses.iter().for_each(|c| c.for_each_weight_leaf(f)),
+            Self::Or(q) => q.clauses.iter().for_each(|c| c.for_each_weight_leaf(f)),
+            Self::Not(q) => q.include.for_each_weight_leaf(f),
+            Self::First(q) => q.inner.for_each_weight_leaf(f),
+            Self::FieldMasking(q) => q.inner.for_each_weight_leaf(f),
+            Self::Containing(q) => {
+                q.little.for_each_weight_leaf(f);
+                q.big.for_each_weight_leaf(f);
+            }
+            Self::Within(q) => {
+                q.little.for_each_weight_leaf(f);
+                q.big.for_each_weight_leaf(f);
+            }
+        }
+    }
+
     /// Visits every leaf (`span_term` / `span_multi`) node.
     pub fn for_each_leaf<'a>(&'a self, f: &mut impl FnMut(&'a SpanQuery)) {
         match self {

@@ -346,7 +346,7 @@ pub(crate) fn run_phrase_index(
     let mut gens = Vec::new();
     for g in generator_specs {
         if let Some(terms) = shard.field(&g.field)? {
-            gens.push(DirectGenerator::new(terms, g, shard.max_doc, rwel));
+            gens.push(DirectGenerator::new(terms, g, rwel)?);
         }
     }
     let Some(suggest_terms) = shard.field(&spec.field)? else {
@@ -355,19 +355,12 @@ pub(crate) fn run_phrase_index(
     if gens.is_empty() {
         return Ok(empty_entry(text, f64::from_bits(1)));
     }
-    let scorer = WordScorer::new(
-        &suggest_terms,
-        &shard,
-        rwel,
-        &spec.separator,
-        spec.smoothing,
-    );
+    let scorer = WordScorer::new(&suggest_terms, rwel, &spec.separator, spec.smoothing)?;
     let tokens = analyze_suggest_tokens(analyzers, &analyzer, text)?;
     let result = get_corrections(
         &tokens,
         &gens,
         analyzers,
-        &shard,
         &scorer,
         &CheckerParams {
             real_word_likelihood: rwel,

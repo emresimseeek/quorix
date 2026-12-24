@@ -182,14 +182,9 @@ pub(crate) fn run_term_index(
     let mut entries = Vec::new();
     for token in analyze_suggest_tokens(analyzers, &analyzer, text)? {
         let words = match &terms {
-            Some(terms) => suggest_similar(
-                terms,
-                shard.max_doc,
-                &token.term,
-                shard_size,
-                spec.suggest_mode,
-                &settings,
-            )?,
+            Some(terms) => {
+                suggest_similar(terms, &token.term, shard_size, spec.suggest_mode, &settings)?
+            }
             None => Vec::new(),
         };
         entries.push(SuggestResultEntry {

@@ -817,4 +817,54 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn fvh_table_phrase_offset_and_matched_fields() {
+        let registry = AnalyzerRegistry::default();
+        let sec = SecurityContext::unrestricted();
+        let mut ctx = HighlightContext::without_segment(&registry, &sec);
+        ctx.offset_term_vectors = Some(&|_| true);
+
+        let cases = [
+            (
+                "phrase as one mark",
+                r#"{"match_phrase":{"t":"fire water"}}"#,
+                r#""fields":{"t":{}}"#,
+                "t",
+                vec!["red <1>fire water</> stone. Blue fires red water"],
+            ),
+            (
+                "fragment_offset",
+                r#"{"term":{"t":"water"}}"#,
+                r#""fields":{"t":{"fragment_size":20,"fragment_offset":4}}"#,
+                "t",
+                vec!["red fire <1>water</> stone. Blue", "fires red <1>water</>"],
+            ),
+            (
+                "matched_fields",
+                r#"{"term":{"t.sub":"fire"}}"#,
+                r#""fields":{"t":{"matched_fields":["t","t.sub"]}}"#,
+                "t",
+                vec!["red <1>fire</> water stone. Blue fires red water"],
+            ),
+        ];
+
+        for (name, query_json, opts, field, expected) in cases {
+            let req = parse_highlight_request(&format!(
+                r#"{{"pre_tags":["<1>"],"post_tags":["</>"],"type":"fvh",{opts}}}"#
+            ))
+            .expect(name);
+            let query = parse_query_dsl(query_json).expect(name);
+            let result =
+                highlight_document_values(|_| Some(vec![TEXT]), &query, &req, &ctx).expect(name);
+            assert_eq!(
+                result
+                    .get(field)
+                    .map(<[String]>::to_vec)
+                    .unwrap_or_default(),
+                expected,
+                "{name}"
+            );
+        }
+    }
 }

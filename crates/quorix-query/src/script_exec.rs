@@ -15,7 +15,9 @@
 
 #![deny(unsafe_code)]
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use quorix_common::{BitsetView, EffectiveLiveDocs, QuorixError, QuorixResult, SecurityContext};
 use quorix_index::{ColumnKind, ScopedDocValues, SegmentReader};
@@ -27,6 +29,7 @@ use quorix_painless::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::script_direct::DirectScript;
 use crate::source_hydrate::{MaskValueFn, bind_params_source, script_references_source};
 use crate::term_statistics;
 
@@ -470,8 +473,41 @@ struct CachedFieldValues {
     unsigned: Vec<u64>,
     doubles: Vec<f64>,
     bools: Vec<bool>,
-    keywords: Vec<String>,
+    keywords: Vec<Arc<str>>,
     geo_points: Vec<PainlessGeoPoint>,
+    /// Ordinals of the loaded document.
+    ordinals: Vec<u32>,
+    /// Texts read last, at the place `ordinal % KEPT_TERMS`.
+    terms: Vec<Option<(u32, Arc<str>)>>,
+}
+
+/// Terms of a keyword field that are kept while documents are read one after the other.
+const KEPT_TERMS: usize = 64;
+
+/// The values of one field of the loaded document.
+#[derive(Clone, Copy)]
+pub(crate) struct LoadedField<'b> {
+    pub(crate) kind: DocValuesFieldKind,
+    pub(crate) longs: &'b [i64],
+    pub(crate) doubles: &'b [f64],
+    pub(crate) bools: &'b [bool],
+    /// Sorted and without duplicates.
+    pub(crate) keywords: &'b [Arc<str>],
+}
+
+impl LoadedField<'_> {
+    /// Number of values, or `None` for a kind whose values are not in reach here.
+    pub(crate) const fn len(&self) -> Option<usize> {
+        Some(match self.kind {
+            DocValuesFieldKind::NumericLong
+            | DocValuesFieldKind::DateMillis
+            | DocValuesFieldKind::DateNanos => self.longs.len(),
+            DocValuesFieldKind::NumericDouble => self.doubles.len(),
+            DocValuesFieldKind::Boolean => self.bools.len(),
+            DocValuesFieldKind::Keyword => self.keywords.len(),
+            _ => return None,
+        })
+    }
 }
 
 impl CachedFieldValues {
@@ -495,6 +531,45 @@ struct BridgeFieldEntry<'a> {
     cache: CachedFieldValues,
     /// Derived fields are known to scripts but read as having no value.
     no_values: bool,
+}
+
+impl BridgeFieldEntry<'_> {
+    /// Reads the texts of `doc_id`. Documents often share their terms, so the last ones are kept.
+    fn load_keywords(&mut self, doc_id: u32) {
+        let cache = &mut self.cache;
+        if self
+            .reader
+            .doc_ordinals(doc_id, &mut cache.ordinals)
+            .is_err()
+        {
+            return;
+        }
+        if cache.terms.is_empty() && !cache.ordinals.is_empty() {
+            cache.terms.resize(KEPT_TERMS, None);
+        }
+        for &ordinal in &cache.ordinals {
+            let place = &mut cache.terms[ordinal as usize % KEPT_TERMS];
+            if let Some((_, text)) = place.as_ref().filter(|(known, _)| *known == ordinal) {
+                cache.keywords.push(Arc::clone(text));
+                continue;
+            }
+            let Ok(Some(raw)) = self.reader.get_term_owned(ordinal) else {
+                continue;
+            };
+            let Ok(text) = String::from_utf8(raw) else {
+                continue;
+            };
+            let text: Arc<str> = match &self.keyword_prefix {
+                Some(prefix) => format!("{prefix}{text}").into(),
+                None => text.into(),
+            };
+            *place = Some((ordinal, Arc::clone(&text)));
+            cache.keywords.push(text);
+        }
+        // Doc values hold the terms of a document sorted and once; a mask can change both.
+        cache.keywords.sort_unstable();
+        cache.keywords.dedup();
+    }
 }
 
 /// Fail-closed `DocValuesProvider` bridge over a `SegmentReader` + `&SecurityContext`.
@@ -653,19 +728,7 @@ impl<'a> SegmentDocValuesBridge<'a> {
                     }
                 }
                 ColumnKind::SortedKeyword => {
-                    if let Ok(terms) = f.reader.doc_terms(doc_id) {
-                        for raw in terms {
-                            if let Ok(s) = String::from_utf8(raw) {
-                                match &f.keyword_prefix {
-                                    Some(prefix) => f.cache.keywords.push(format!("{prefix}{s}")),
-                                    None => f.cache.keywords.push(s),
-                                }
-                            }
-                        }
-                        // Lucene SortedSetDocValues stores per-doc terms sorted and deduplicated.
-                        f.cache.keywords.sort();
-                        f.cache.keywords.dedup();
-                    }
+                    f.load_keywords(doc_id);
                 }
             }
         }
@@ -691,6 +754,30 @@ impl<'a> SegmentDocValuesBridge<'a> {
         None
     }
 
+    /// The values of `name` in the loaded document, or `None` when the document is not visible or
+    /// the field has no doc values here. `place` remembers where the field was found.
+    #[inline]
+    pub(crate) fn loaded_field(&self, name: &str, place: &Cell<usize>) -> Option<LoadedField<'_>> {
+        if !self.current_doc_live {
+            return None;
+        }
+        let entry = match self.fields.get(place.get()) {
+            Some(entry) if entry.name == name => entry,
+            _ => {
+                let at = self.fields.iter().position(|entry| entry.name == name)?;
+                place.set(at);
+                &self.fields[at]
+            }
+        };
+        Some(LoadedField {
+            kind: entry.kind,
+            longs: &entry.cache.longs,
+            doubles: &entry.cache.doubles,
+            bools: &entry.cache.bools,
+            keywords: &entry.cache.keywords,
+        })
+    }
+
     /// Executes `f` with a zero-`unsafe` borrowed [`DocValuesProvider`] view of the currently
     /// loaded document.
     pub fn with_provider<R>(&self, f: impl FnOnce(&dyn DocValuesProvider) -> R) -> R {
@@ -702,7 +789,7 @@ impl<'a> SegmentDocValuesBridge<'a> {
                 if entry.cache.keywords.is_empty() {
                     Vec::new()
                 } else {
-                    entry.cache.keywords.iter().map(String::as_str).collect()
+                    entry.cache.keywords.iter().map(AsRef::as_ref).collect()
                 }
             })
             .collect();
@@ -1153,6 +1240,23 @@ pub fn l2_norm_diff(a: &[f64], b: &[f64]) -> f64 {
     sq.sqrt()
 }
 
+/// A score that OpenSearch accepts: finite, and not negative unless `allow_negative`.
+fn checked_score(score: f64, allow_negative: bool) -> QuorixResult<f64> {
+    if !score.is_finite() {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!("script_score returned non-finite value: {score}"),
+        });
+    }
+    if !allow_negative && score < 0.0 {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!(
+                "script score function must not produce negative scores, but got: [{score:?}]"
+            ),
+        });
+    }
+    Ok(score)
+}
+
 /// Unified Painless runner supporting Tier-0 VM execution, automatic Tier-1 Cranelift JIT
 /// promotion over `> 1_000` live docs, and reusable per-doc [`ScriptArena`] memory.
 pub struct CompiledSearchScript {
@@ -1165,7 +1269,11 @@ pub struct CompiledSearchScript {
     referenced_fields: Vec<String>,
     references_source: bool,
     vector_helpers: Vec<VectorHelperCall>,
+    /// The script as a plain calculation, when it is one.
+    direct: Option<DirectScript>,
     tier0: CompiledBytecode,
+    /// Native code is worth its compilation once the script has to run.
+    promote: bool,
     tier1: Option<CompiledTier1>,
     tier1_attempted: bool,
     /// Instructions the interpreter has run so far.
@@ -1258,8 +1366,15 @@ impl CompiledSearchScript {
             }
         })?;
         let arena = ScriptArena::new(SCRIPT_ARENA_MAX_CHUNKS).map_err(map_script_err)?;
+        let direct = if vector_helpers.is_empty() && !references_source {
+            DirectScript::compile(rewritten_source.as_str(), context, &spec.params)
+        } else {
+            None
+        };
 
         Ok(Self {
+            direct,
+            promote: false,
             context,
             original_source: spec.source.clone(),
             lang: spec.lang.to_ascii_lowercase(),
@@ -1295,12 +1410,12 @@ impl CompiledSearchScript {
         Ok(compiled)
     }
 
-    /// Attempts Tier-1 Cranelift JIT compilation when `live_doc_count` exceeds
+    /// Asks for Tier-1 Cranelift JIT compilation at the next run when `live_doc_count` exceeds
     /// [`DEFAULT_PROMOTION_DOC_THRESHOLD`]. Falls back transparently to Tier-0 if the script
     /// uses a construct unsupported by the JIT backend.
     pub fn maybe_promote_tier1(&mut self, live_doc_count: u64) {
         if live_doc_count > DEFAULT_PROMOTION_DOC_THRESHOLD {
-            self.promote_tier1();
+            self.promote = true;
         }
     }
 
@@ -1498,7 +1613,7 @@ impl CompiledSearchScript {
         inputs: &Tier0Inputs<'_>,
     ) -> QuorixResult<quorix_painless::ExecutionOutput> {
         // A script with long loops pays for its compilation on a few documents.
-        if self.tier0_steps > PROMOTION_STEPS {
+        if self.promote || self.tier0_steps > PROMOTION_STEPS {
             self.promote_tier1();
         }
         let run_tier1 = self.tier1_allowed(provider);
@@ -1591,6 +1706,14 @@ impl CompiledSearchScript {
         base_score: f32,
         allow_negative: bool,
     ) -> QuorixResult<f64> {
+        if let Some(score) = self
+            .direct
+            .as_mut()
+            .filter(|direct| direct.is_worth_trying())
+            .and_then(|direct| direct.number(bridge, base_score))
+        {
+            return checked_score(score, allow_negative);
+        }
         let mut extra_params = Vec::with_capacity(self.vector_helpers.len());
         for helper in &self.vector_helpers {
             let Some(query_vec) = self
@@ -1623,19 +1746,7 @@ impl CompiledSearchScript {
         let score = val.as_f64().ok_or_else(|| QuorixError::IllegalArgument {
             reason: format!("script_score must return a numeric value, got {val:?}"),
         })?;
-        if !score.is_finite() {
-            return Err(QuorixError::IllegalArgument {
-                reason: format!("script_score returned non-finite value: {score}"),
-            });
-        }
-        if !allow_negative && score < 0.0 {
-            return Err(QuorixError::IllegalArgument {
-                reason: format!(
-                    "script score function must not produce negative scores, but got: [{score:?}]"
-                ),
-            });
-        }
-        Ok(score)
+        checked_score(score, allow_negative)
     }
 
     /// Evaluates a boolean `script` filter on the currently loaded document in `bridge`.
@@ -1644,6 +1755,14 @@ impl CompiledSearchScript {
         bridge: &SegmentDocValuesBridge<'_>,
         sec: &SecurityContext,
     ) -> QuorixResult<bool> {
+        if let Some(found) = self
+            .direct
+            .as_mut()
+            .filter(|direct| direct.is_worth_trying())
+            .and_then(|direct| direct.decision(bridge))
+        {
+            return Ok(found);
+        }
         let val = bridge.with_provider(|provider| {
             self.eval_on_provider(Some(provider), Some(sec), 0.0, &[], None)
         })?;
@@ -1675,6 +1794,15 @@ impl CompiledSearchScript {
         state: Option<&ScriptValue>,
         source_bytes: Option<&[u8]>,
     ) -> QuorixResult<ScriptValue> {
+        if state.is_none()
+            && let Some(value) = self
+                .direct
+                .as_mut()
+                .filter(|direct| direct.is_worth_trying())
+                .and_then(|direct| direct.value(bridge, base_score))
+        {
+            return Ok(value);
+        }
         bridge.with_provider(|provider| {
             self.eval_on_provider_with_source(
                 Some(provider),

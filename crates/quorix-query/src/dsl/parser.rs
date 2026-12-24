@@ -6494,6 +6494,15 @@ impl<'de> QueryParser<'de> {
         };
         let shown = quorix_painless::stdlib_math::java_double_to_string;
         if validation_method != crate::geo::GeoValidationMethod::IgnoreMalformed {
+            if tl.lat < br.lat {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!(
+                        "top is below bottom corner: {} vs. {}",
+                        shown(tl.lat),
+                        shown(br.lat)
+                    ),
+                });
+            }
             let same = if tl.lat == br.lat {
                 Some(("top", "bottom", tl.lat, br.lat))
             } else if tl.lat > br.lat && tl.lon == br.lon {
@@ -7170,5 +7179,25 @@ mod partial_date_range_tests {
             parse_query_dsl(r#"{"range": {"d": {"gte": "2021-01-01", "time_zone": "EST"}}}"#)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn geo_bounding_box_errors_table() {
+        for (name, query) in [
+            (
+                "top below bottom",
+                r#"{"geo_bounding_box":{"loc":{"top":10.0,"bottom":20.0,"left":0.0,"right":10.0}}}"#,
+            ),
+            (
+                "zero height",
+                r#"{"geo_bounding_box":{"loc":{"top":10.0,"bottom":10.0,"left":0.0,"right":10.0}}}"#,
+            ),
+            (
+                "zero width",
+                r#"{"geo_bounding_box":{"loc":{"top":20.0,"bottom":10.0,"left":5.0,"right":5.0}}}"#,
+            ),
+        ] {
+            assert!(parse_query_dsl(query).is_err(), "{name}: {query}");
+        }
     }
 }
