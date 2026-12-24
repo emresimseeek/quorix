@@ -458,6 +458,38 @@ fn term_suggester_modes_and_sort_and_json_roundtrip() {
 }
 
 #[test]
+fn term_suggester_counts_only_visible_documents() {
+    let docs: [(&str, &[&str]); 4] = [
+        ("d0", &["search"]),
+        ("d1", &["search"]),
+        ("d2", &["search"]),
+        ("d3", &["serial"]),
+    ];
+    let segments = vec![build_text_segment(106, &docs, &[1, 3])];
+    let analyzers = AnalyzerRegistry::with_builtins();
+    let suggest = |text: &str, sec: &SecurityContext| -> Vec<(String, Option<u64>)> {
+        let spec = TermSuggestSpec::new("body").with_max_term_freq(100.0);
+        let entries = execute_term_suggest(text, &spec, &segments, &analyzers, sec).expect("term");
+        let options = entries[0].options.iter();
+        options.map(|o| (o.text.clone(), o.freq)).collect()
+    };
+    let open = SecurityContext::unrestricted();
+    let limited = SecurityContext::unrestricted().with_dls(DlsFilter::Predicate {
+        expr_hash: 43,
+        raw_query_json: r#"{"term":{"public":true}}"#.to_owned(),
+        has_user_substitution: false,
+    });
+    assert_eq!(suggest("serach", &open)[0], ("search".to_owned(), Some(3)));
+    assert_eq!(
+        suggest("serach", &limited)[0],
+        ("search".to_owned(), Some(2))
+    );
+    // A word that only hidden documents have is no suggestion.
+    assert_eq!(suggest("seriall", &open)[0], ("serial".to_owned(), Some(1)));
+    assert!(suggest("seriall", &limited).is_empty());
+}
+
+#[test]
 fn phrase_suggester_bigram_collation_and_highlight() {
     let seg = build_text_segment(
         105,

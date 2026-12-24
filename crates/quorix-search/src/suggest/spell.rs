@@ -1,5 +1,5 @@
-//! Term statistics of one index and the direct spell checker behind the phrase suggester's
-//! candidate generators.
+//! Term statistics of one index and the direct spell checker behind the term suggester and the
+//! candidate generators of the phrase suggester.
 //!
 //! Strictly 100% safe Rust (`#![deny(unsafe_code)]`, zero `unsafe` blocks).
 
@@ -10,8 +10,7 @@ use std::sync::Arc;
 
 use hashbrown::HashMap;
 use quorix_common::{InternalSystemPrivilege, QuorixResult, SecurityContext};
-use quorix_index::SegmentReader;
-use quorix_query::bounded_edit_distance;
+use quorix_index::{ScopedTermDict, SegmentReader, TermMeta};
 use serde::{Deserialize, Serialize};
 
 /// Document and total term frequency of one term.
@@ -21,35 +20,223 @@ pub(crate) struct TermStat {
     pub total_term_freq: i64,
 }
 
-/// All terms of one field in one index, ordered by their UTF-8 bytes.
-#[derive(Debug)]
-pub(crate) struct FieldTerms {
-    terms: Vec<(String, TermStat)>,
-    /// Sum of the total term frequencies, `None` when the field records no frequencies.
-    pub sum_total_term_freq: Option<i64>,
+fn count(n: u64) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
 }
 
-impl FieldTerms {
-    pub(crate) fn get(&self, term: &str) -> Option<TermStat> {
-        self.terms
-            .binary_search_by(|(t, _)| t.as_str().cmp(term))
-            .ok()
-            .map(|i| self.terms[i].1)
+/// The terms of one field in the segments of one index. Nothing is copied: a term is looked up
+/// when somebody asks for it.
+pub(crate) struct FieldTerms<'a> {
+    dicts: Vec<ScopedTermDict<'a>>,
+    known: RefCell<HashMap<String, Option<TermStat>>>,
+    /// Number of terms, added over the segments. Only exact for an index with one segment.
+    pub term_count: i64,
+    /// Sum of the total term frequencies. A field without frequencies counts each document once.
+    pub sum_total_term_freq: i64,
+}
+
+impl<'a> FieldTerms<'a> {
+    fn new(dicts: Vec<ScopedTermDict<'a>>) -> QuorixResult<Option<Self>> {
+        let (mut term_count, mut sum, mut any) = (0_i64, 0_i64, false);
+        for dict in &dicts {
+            let mut iter = dict.iter_all();
+            let Some((_, first)) = iter.next_ref()? else {
+                continue;
+            };
+            any = true;
+            if let Some(stats) = dict.stats() {
+                term_count += count(stats.term_count);
+                sum += count(if first.has_freqs() {
+                    stats.sum_total_term_freq
+                } else {
+                    stats.sum_doc_freq
+                });
+            } else {
+                // The recorded totals would count the terms of documents the user may not see.
+                let mut next = Some(first);
+                while let Some(meta) = next {
+                    term_count += 1;
+                    sum += total_term_freq(&meta);
+                    next = iter.next_ref()?.map(|(_, meta)| meta);
+                }
+            }
+        }
+        Ok(any.then(|| Self {
+            dicts,
+            known: RefCell::new(HashMap::new()),
+            term_count,
+            sum_total_term_freq: sum,
+        }))
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.terms.len()
+    pub(crate) fn get(&self, term: &str) -> QuorixResult<Option<TermStat>> {
+        if let Some(found) = self.known.borrow().get(term) {
+            return Ok(*found);
+        }
+        let mut found: Option<TermStat> = None;
+        for dict in &self.dicts {
+            if let Some(meta) = dict.seek_exact(term.as_bytes())? {
+                let stat = found.get_or_insert(TermStat {
+                    doc_freq: 0,
+                    total_term_freq: 0,
+                });
+                stat.doc_freq += doc_freq(dict, &meta)?;
+                stat.total_term_freq += total_term_freq(&meta);
+            }
+        }
+        self.known.borrow_mut().insert(term.to_owned(), found);
+        Ok(found)
     }
 
-    /// The terms that start with `prefix`, in order.
-    pub(crate) fn with_prefix(&self, prefix: &str) -> &[(String, TermStat)] {
-        let lo = self.terms.partition_point(|(t, _)| t.as_str() < prefix);
-        let hi = lo
-            + self.terms[lo..]
-                .iter()
-                .take_while(|(t, _)| t.starts_with(prefix))
-                .count();
-        &self.terms[lo..hi]
+    /// The terms that share the first `prefix_len` characters with `query` and are at most
+    /// `max_edits` edits away, in byte order.
+    fn similar(
+        &self,
+        query: &[char],
+        prefix_len: usize,
+        max_edits: usize,
+    ) -> QuorixResult<Vec<Similar>> {
+        let prefix_len = prefix_len.min(query.len());
+        let prefix: String = query[..prefix_len].iter().collect();
+        let mut found: BTreeMap<String, Similar> = BTreeMap::new();
+        for dict in &self.dicts {
+            let mut rows = EditRows::new(&query[prefix_len..], max_edits);
+            let mut iter = dict.prefix_iter(prefix.as_bytes());
+            while let Some((term, meta)) = iter.next_ref()? {
+                let Some((edits, chars)) = rows.distance(&term[prefix.len()..]) else {
+                    continue;
+                };
+                let Ok(term) = std::str::from_utf8(term) else {
+                    continue;
+                };
+                let freq = doc_freq(dict, &meta)?;
+                match found.get_mut(term) {
+                    Some(known) => known.doc_freq += freq,
+                    None => {
+                        found.insert(
+                            term.to_owned(),
+                            Similar {
+                                term: term.to_owned(),
+                                chars: prefix_len + chars,
+                                edits,
+                                doc_freq: freq,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        Ok(found.into_values().collect())
+    }
+}
+
+/// Document frequency of a term; a user with document rules only learns about visible documents.
+fn doc_freq(dict: &ScopedTermDict<'_>, meta: &TermMeta) -> QuorixResult<i64> {
+    if dict.stats().is_some() {
+        Ok(i64::from(meta.doc_freq))
+    } else {
+        dict.live_doc_freq(meta).map(i64::from)
+    }
+}
+
+fn total_term_freq(meta: &TermMeta) -> i64 {
+    if meta.has_freqs() {
+        count(meta.total_term_freq)
+    } else {
+        i64::from(meta.doc_freq)
+    }
+}
+
+struct Similar {
+    term: String,
+    chars: usize,
+    edits: usize,
+    doc_freq: i64,
+}
+
+/// Edit distances from one text to the terms of a sorted walk. Neighbours share most of their
+/// characters, so the rows of the shared part are kept, and terms that begin with a part that is
+/// already too far away are passed over.
+struct EditRows<'q> {
+    query: &'q [char],
+    max_edits: usize,
+    /// Term the rows belong to.
+    term: Vec<u8>,
+    chars: Vec<char>,
+    /// Byte length of the term after each row.
+    ends: Vec<usize>,
+    /// One row per character of the term, after a first row for the empty term.
+    rows: Vec<usize>,
+    dead: bool,
+}
+
+impl<'q> EditRows<'q> {
+    fn new(query: &'q [char], max_edits: usize) -> Self {
+        Self {
+            query,
+            max_edits,
+            term: Vec::new(),
+            chars: Vec::new(),
+            ends: vec![0],
+            rows: (0..=query.len()).collect(),
+            dead: false,
+        }
+    }
+
+    /// Edits and number of characters of `term`, `None` when it is too far away.
+    fn distance(&mut self, term: &[u8]) -> Option<(usize, usize)> {
+        let shared = self
+            .term
+            .iter()
+            .zip(term)
+            .take_while(|(a, b)| a == b)
+            .count();
+        if self.dead && self.ends.last().is_some_and(|end| *end <= shared) {
+            return None;
+        }
+        let text = std::str::from_utf8(term).ok()?;
+        while self.ends.last().is_some_and(|end| *end > shared) {
+            self.ends.pop();
+        }
+        let width = self.query.len() + 1;
+        self.chars.truncate(self.ends.len() - 1);
+        self.rows.truncate(self.ends.len() * width);
+        self.term.clear();
+        self.term.extend_from_slice(term);
+        self.dead = false;
+        let mut end = self.ends.last().copied().unwrap_or(0);
+        for c in text[end..].chars() {
+            end += c.len_utf8();
+            if self.push(c, end) > self.max_edits {
+                self.dead = true;
+                return None;
+            }
+        }
+        let edits = *self.rows.last()?;
+        (edits <= self.max_edits).then_some((edits, self.chars.len()))
+    }
+
+    /// Adds the row of one more character and returns its smallest distance.
+    fn push(&mut self, c: char, end: usize) -> usize {
+        let width = self.query.len() + 1;
+        let i = self.chars.len() + 1;
+        let (last, before) = ((i - 1) * width, i.saturating_sub(2) * width);
+        self.rows.push(i);
+        let mut smallest = i;
+        for j in 1..width {
+            let cost = usize::from(self.query[j - 1] != c);
+            let mut best = (self.rows[last + j] + 1)
+                .min(self.rows[i * width + j - 1] + 1)
+                .min(self.rows[last + j - 1] + cost);
+            if i > 1 && j > 1 && self.query[j - 2] == c && self.query[j - 1] == self.chars[i - 2] {
+                best = best.min(self.rows[before + j - 2] + 1);
+            }
+            smallest = smallest.min(best);
+            self.rows.push(best);
+        }
+        self.chars.push(c);
+        self.ends.push(end);
+        smallest
     }
 }
 
@@ -60,7 +247,7 @@ pub(crate) struct ShardTerms<'a> {
     pub max_doc: i64,
     /// The index has one segment, so Lucene reports the exact term count of a field.
     pub single_leaf: bool,
-    cache: RefCell<HashMap<String, Option<Rc<FieldTerms>>>>,
+    cache: RefCell<HashMap<String, Option<Rc<FieldTerms<'a>>>>>,
 }
 
 impl<'a> ShardTerms<'a> {
@@ -80,50 +267,19 @@ impl<'a> ShardTerms<'a> {
     }
 
     /// The terms of `field`, `None` when no segment has an indexed term for it.
-    pub(crate) fn field(&self, field: &str) -> QuorixResult<Option<Rc<FieldTerms>>> {
+    pub(crate) fn field(&self, field: &str) -> QuorixResult<Option<Rc<FieldTerms<'a>>>> {
         if let Some(found) = self.cache.borrow().get(field) {
             return Ok(found.clone());
         }
-        let mut merged: BTreeMap<String, (i64, i64)> = BTreeMap::new();
-        let mut frequencies = true;
+        let mut dicts = Vec::new();
         for seg in self.segments {
-            let Some(field_id) = seg.field_id_by_name(field, self.sec) else {
-                continue;
-            };
-            let Some(dict) = seg.term_dict(field_id, self.sec) else {
-                continue;
-            };
-            let mut iter = dict.iter_all();
-            while let Some((bytes, meta)) = iter.next_ref()? {
-                let Ok(term) = std::str::from_utf8(bytes) else {
-                    continue;
-                };
-                frequencies &= meta.has_freqs();
-                let entry = merged.entry(term.to_owned()).or_insert((0, 0));
-                entry.0 += i64::from(meta.doc_freq);
-                entry.1 += i64::try_from(meta.total_term_freq).unwrap_or(i64::MAX);
+            if let Some(field_id) = seg.field_id_by_name(field, self.sec)
+                && let Some(dict) = seg.term_dict(field_id, self.sec)
+            {
+                dicts.push(dict);
             }
         }
-        let built = if merged.is_empty() {
-            None
-        } else {
-            let sum = merged.values().map(|(_, ttf)| *ttf).sum::<i64>();
-            Some(Rc::new(FieldTerms {
-                terms: merged
-                    .into_iter()
-                    .map(|(t, (df, ttf))| {
-                        (
-                            t,
-                            TermStat {
-                                doc_freq: df,
-                                total_term_freq: ttf,
-                            },
-                        )
-                    })
-                    .collect(),
-                sum_total_term_freq: frequencies.then_some(sum),
-            }))
-        };
+        let built = FieldTerms::new(dicts)?.map(Rc::new);
         self.cache
             .borrow_mut()
             .insert(field.to_owned(), built.clone());
@@ -221,26 +377,26 @@ fn java_ceil_int(x: f64) -> i64 {
 
 /// Suggestions for `query` out of `terms`, the port of Lucene's `DirectSpellChecker`.
 pub(crate) fn suggest_similar(
-    terms: &FieldTerms,
+    terms: &FieldTerms<'_>,
     max_doc: i64,
     query: &str,
     num_sug: usize,
     mode: SpellMode,
     settings: &SpellSettings,
-) -> Vec<SpellWord> {
-    let text_len = query.chars().count() as i64;
-    if text_len < i64::from(settings.min_word_length) {
-        return Vec::new();
+) -> QuorixResult<Vec<SpellWord>> {
+    let chars: Vec<char> = query.chars().collect();
+    if (chars.len() as i64) < i64::from(settings.min_word_length) {
+        return Ok(Vec::new());
     }
-    let mut doc_freq = terms.get(query).map_or(0, |s| s.doc_freq);
+    let mut doc_freq = terms.get(query)?.map_or(0, |s| s.doc_freq);
     if mode == SpellMode::Missing && doc_freq > 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mqf = settings.max_term_freq;
     if (mqf >= 1.0 && (doc_freq as f32) > mqf)
         || doc_freq > java_ceil_int(f64::from(mqf * (max_doc as f32)))
     {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     if mode != SpellMode::Popular {
         doc_freq = 0;
@@ -252,25 +408,30 @@ pub(crate) fn suggest_similar(
         doc_freq = doc_freq.max(((thr * max_doc as f32) as i64) - 1);
     }
     let inspections = num_sug * usize::try_from(settings.max_inspections).unwrap_or(0);
+    let near_prefix = settings.prefix_length.max(0) as usize;
+    let far_prefix = settings.prefix_length.max(settings.max_edits - 1).max(0) as usize;
+    let max_edits = settings.max_edits.max(1) as usize;
+    // Both passes read the same terms when they share the prefix.
+    let one_walk = near_prefix == far_prefix;
+    let mut near = terms.similar(&chars, near_prefix, if one_walk { max_edits } else { 1 })?;
     let mut found = similar_pass(
-        terms,
+        near.iter().filter(|t| t.edits <= 1),
         query,
+        chars.len(),
         inspections,
         doc_freq,
-        1,
-        i64::from(settings.prefix_length).max(0) as usize,
         settings,
     );
-    if settings.max_edits > 1 && found.len() < inspections {
+    if max_edits > 1 && found.len() < inspections {
+        if !one_walk {
+            near = terms.similar(&chars, far_prefix, max_edits)?;
+        }
         let more = similar_pass(
-            terms,
+            near.iter(),
             query,
+            chars.len(),
             inspections,
             doc_freq,
-            settings.max_edits as usize,
-            i64::from(settings.prefix_length)
-                .max(i64::from(settings.max_edits) - 1)
-                .max(0) as usize,
             settings,
         );
         for extra in more {
@@ -300,23 +461,17 @@ pub(crate) fn suggest_similar(
         }
     });
     words.truncate(num_sug);
-    words
+    Ok(words)
 }
 
-fn similar_pass(
-    terms: &FieldTerms,
+fn similar_pass<'t>(
+    terms: impl Iterator<Item = &'t Similar>,
     query: &str,
+    query_chars: usize,
     num_sug: usize,
     doc_freq: i64,
-    edit_distance: usize,
-    prefix_length: usize,
     settings: &SpellSettings,
 ) -> Vec<Scored> {
-    let q: Vec<char> = query.chars().collect();
-    let term_length = q.len();
-    let prefix_len = prefix_length.min(q.len());
-    let prefix: String = q[..prefix_len].iter().collect();
-    let suffix = &q[prefix_len..];
     let mut queue: Vec<Scored> = Vec::new();
     let worst = |queue: &[Scored]| -> usize {
         let mut at = 0;
@@ -327,41 +482,31 @@ fn similar_pass(
         }
         at
     };
-    for (cand, stat) in terms.with_prefix(&prefix) {
-        let cand_chars: Vec<char> = cand.chars().collect();
-        let Some(edits) = bounded_edit_distance(
-            suffix,
-            &cand_chars[prefix_len.min(cand_chars.len())..],
-            edit_distance,
-            true,
-        ) else {
-            continue;
-        };
-        if cand == query {
+    for cand in terms {
+        if cand.term == query {
             continue;
         }
-        let mut score = if edits == 0 {
+        let mut score = if cand.edits == 0 {
             1.0_f32
         } else {
-            let min_len = cand_chars.len().min(term_length);
-            1.0_f32 - (edits as f32) / (min_len as f32)
+            1.0_f32 - (cand.edits as f32) / (cand.chars.min(query_chars) as f32)
         };
         if num_sug > 0 && queue.len() >= num_sug && score <= queue[worst(&queue)].boost {
             continue;
         }
-        if stat.doc_freq <= doc_freq {
+        if cand.doc_freq <= doc_freq {
             continue;
         }
         if settings.distance != SpellDistance::Internal {
-            score = string_distance(settings.distance, query, cand);
+            score = string_distance(settings.distance, query, &cand.term);
         }
         if score < settings.accuracy {
             continue;
         }
         queue.push(Scored {
-            term: cand.clone(),
+            term: cand.term.clone(),
             boost: score,
-            freq: stat.doc_freq,
+            freq: cand.doc_freq,
             score,
         });
         if queue.len() > num_sug {
@@ -518,4 +663,36 @@ fn ngram(source: &str, target: &str) -> f32 {
         std::mem::swap(&mut p, &mut d);
     }
     1.0 - p[sl] / tl.max(sl) as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EditRows;
+    use quorix_query::bounded_edit_distance;
+
+    #[test]
+    fn kept_rows_give_the_distance_of_each_term_alone() {
+        let mut terms: Vec<String> = Vec::new();
+        for a in ["", "a", "ab", "ba", "é", "𝒳a", "abc"] {
+            for b in ["", "b", "ca", "éa", "abab", "c"] {
+                terms.push(format!("{a}{b}"));
+            }
+        }
+        terms.sort();
+        for query in ["", "a", "abca", "ab𝒳", "éab", "baab"] {
+            let query: Vec<char> = query.chars().collect();
+            for max_edits in [1, 2] {
+                let mut rows = EditRows::new(&query, max_edits);
+                for term in &terms {
+                    let chars: Vec<char> = term.chars().collect();
+                    let alone = bounded_edit_distance(&query, &chars, max_edits, true);
+                    assert_eq!(
+                        rows.distance(term.as_bytes()),
+                        alone.map(|edits| (edits, chars.len())),
+                        "{query:?} {term} {max_edits}"
+                    );
+                }
+            }
+        }
+    }
 }

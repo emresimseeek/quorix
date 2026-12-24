@@ -13,6 +13,10 @@ pub struct SuggestToken {
     pub term: String,
     /// Position increment to the previous token.
     pub pos_inc: u32,
+    /// Start of the token in the text, in UTF-16 units.
+    pub start_offset: usize,
+    /// End of the token in the text, in UTF-16 units.
+    pub end_offset: usize,
     /// The token comes from a shingle filter and has more than one word.
     pub shingle: bool,
     /// The token is a synonym.
@@ -52,6 +56,8 @@ fn run(
         tokens.push(SuggestToken {
             term: tok.text.to_owned(),
             pos_inc: tok.pos_inc,
+            start_offset: tok.start_utf16 as usize,
+            end_offset: tok.end_utf16 as usize,
             shingle: tok.kind == TokenKind::Shingle,
             synonym: tok.kind == TokenKind::Synonym,
         });

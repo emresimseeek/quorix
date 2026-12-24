@@ -262,7 +262,21 @@ pub fn execute_search_suggest(
 
         let entries = if let Some(ref spec) = clause.term {
             if visible(&spec.field) {
-                execute_term_suggest(input_text, spec, segments, analyzers, sec)?
+                let mut outcomes = Vec::new();
+                for (label, group) in by_index(segments, segment_indices) {
+                    outcomes.push(
+                        term::run_term_index(
+                            input_text,
+                            spec,
+                            &group,
+                            analyzers,
+                            sec,
+                            field_analyzer,
+                        )
+                        .map_err(|e| shard_failure(label, e))?,
+                    );
+                }
+                term::reduce_term(outcomes, spec)
             } else {
                 // Same tokens and no options as for a field without any indexed term.
                 execute_term_suggest(
@@ -341,6 +355,24 @@ fn shard_failure(index: &str, cause: QuorixError) -> QuorixError {
     }
 }
 
+/// The segments of each index; one group without segments when there are none.
+fn by_index<'a>(
+    segments: &[Arc<dyn SegmentReader>],
+    segment_indices: &'a [String],
+) -> Vec<(&'a str, Vec<Arc<dyn SegmentReader>>)> {
+    let mut groups: Vec<(&str, Vec<Arc<dyn SegmentReader>>)> = Vec::new();
+    for (segment, label) in segments.iter().zip(segment_indices) {
+        match groups.iter_mut().find(|(name, _)| *name == label.as_str()) {
+            Some((_, group)) => group.push(Arc::clone(segment)),
+            None => groups.push((label.as_str(), vec![Arc::clone(segment)])),
+        }
+    }
+    if groups.is_empty() {
+        groups.push(("", Vec::new()));
+    }
+    groups
+}
+
 /// Runs a phrase suggester on every index of `segments` and merges the answers.
 #[allow(clippy::too_many_arguments)]
 fn execute_phrase_clause(
@@ -352,16 +384,7 @@ fn execute_phrase_clause(
     sec: &SecurityContext,
     field_analyzer: &dyn Fn(&str) -> Option<String>,
 ) -> QuorixResult<SuggestResultEntry> {
-    let mut groups: Vec<(&str, Vec<Arc<dyn SegmentReader>>)> = Vec::new();
-    for (segment, label) in segments.iter().zip(segment_indices) {
-        match groups.iter_mut().find(|(name, _)| *name == label.as_str()) {
-            Some((_, group)) => group.push(Arc::clone(segment)),
-            None => groups.push((label.as_str(), vec![Arc::clone(segment)])),
-        }
-    }
-    if groups.is_empty() {
-        groups.push(("", Vec::new()));
-    }
+    let groups = by_index(segments, segment_indices);
     let mut outcomes = Vec::with_capacity(groups.len());
     for (label, group) in &groups {
         outcomes.push(
