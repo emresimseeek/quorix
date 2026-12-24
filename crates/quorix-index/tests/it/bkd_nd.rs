@@ -520,3 +520,70 @@ fn one_dimensional_backward_compatibility_alongside_nd_fields() {
     .unwrap();
     assert_eq!(bitset_to_vec(&geo_out), vec![0]);
 }
+
+#[test]
+fn for_each_point_visits_every_point_across_leaves() {
+    let total = 150_u32;
+    let leaf_cap = 16_usize;
+
+    let mut b8 = BkdNdFieldBuilder::with_max_points_in_leaf(
+        FieldId::new(40),
+        BkdNdKeyKind::GeoPoint,
+        leaf_cap,
+    )
+    .unwrap();
+    let mut expected8 = Vec::with_capacity(total as usize);
+    for i in 0..total {
+        let mut key = [0x12u8, 0x34, 0, 0, 0, 0, 0, 0];
+        key[2..6].copy_from_slice(&(i * 7 + 3).to_be_bytes());
+        key[6..8].copy_from_slice(&((i % 5) as u16).to_be_bytes());
+        b8.add_raw_key_8(i, key).unwrap();
+        expected8.push((i, key.to_vec()));
+    }
+
+    let mut b16 =
+        BkdNdFieldBuilder::with_max_points_in_leaf(FieldId::new(41), BkdNdKeyKind::Ip, leaf_cap)
+            .unwrap();
+    let mut expected16 = Vec::with_capacity(total as usize);
+    for i in 0..total {
+        let addr = if i < 100 {
+            IpAddr::V4(Ipv4Addr::new(10, 1, (i / 16) as u8, (i % 16) as u8))
+        } else {
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, i as u16))
+        };
+        let key = encode_ip_key(addr);
+        b16.add_raw_key_16(i, key).unwrap();
+        expected16.push((i, key.to_vec()));
+    }
+
+    let mut writer = BkdSectionWriter::new();
+    writer.add_nd_field_builder(b8).unwrap();
+    writer.add_nd_field_builder(b16).unwrap();
+    let bytes = writer.finish().unwrap();
+
+    let section = BkdSectionReader::open(&bytes).unwrap();
+
+    let r8 = section.nd_field(FieldId::new(40)).unwrap().unwrap();
+    assert!(r8.leaf_count() > 1);
+    let mut got8 = Vec::new();
+    r8.for_each_point(|doc, key| {
+        got8.push((doc, key.to_vec()));
+        Ok(())
+    })
+    .unwrap();
+    expected8.sort();
+    got8.sort();
+    assert_eq!(got8, expected8);
+
+    let r16 = section.nd_field(FieldId::new(41)).unwrap().unwrap();
+    assert!(r16.leaf_count() > 1);
+    let mut got16 = Vec::new();
+    r16.for_each_point(|doc, key| {
+        got16.push((doc, key.to_vec()));
+        Ok(())
+    })
+    .unwrap();
+    expected16.sort();
+    got16.sort();
+    assert_eq!(got16, expected16);
+}
