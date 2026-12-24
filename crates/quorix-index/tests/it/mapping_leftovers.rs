@@ -88,8 +88,7 @@ fn percolator_rejects_unmapped_fields_unless_setting_enabled() {
         .expect_err("unmapped field must be rejected");
     let err_json = err.to_envelope().to_json_string().expect("error json");
     assert!(
-        err_json
-            .contains("No field mapping can be found for the field with name [missing_field]"),
+        err_json.contains("No field mapping can be found for the field with name [missing_field]"),
         "got {err_json}"
     );
 
