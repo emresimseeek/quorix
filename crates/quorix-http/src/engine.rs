@@ -13995,6 +13995,18 @@ fn check_aggs_against_mapping(
                 });
             }
         }
+        if let AggKind::Metric(MetricAggSpec::GeoCentroid(gc)) = &spec.kind
+            && let Some(meta) = lookup_mapping_field(mapping, &gc.field)
+            && !matches!(meta.field_type, FieldType::GeoPoint)
+        {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "Field [{}] of type [{}] is not supported for aggregation [geo_centroid]",
+                    gc.field,
+                    meta.field_type.as_str()
+                ),
+            });
+        }
         if let AggKind::Missing(missing) = &spec.kind
             // A `missing` value or script would give the field values.
             && spec.value_sources.is_empty()
