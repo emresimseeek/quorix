@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A write that reaches a node while it shuts down is sent to another node instead of failing with status 500
+  ([#68](https://github.com/emresimseeek/quorix/issues/68)).
+
 ## [1.0.1] - 2026-12-24
 
 Repairs and closer answers. Data and clusters of 1.0.0 are used as they are; the nodes of a cluster can be updated one after

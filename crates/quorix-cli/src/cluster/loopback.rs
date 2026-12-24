@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use quorix_common::{QuorixError, QuorixResult};
 use quorix_http::cluster_service::{NodeHttpRequest, NodeHttpResponse};
+use quorix_transport::NodeCallError;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::wire::MAX_HTTP_ANSWER;
@@ -28,6 +29,21 @@ pub struct LocalHttp {
     secret: String,
 }
 
+/// Why a request got no answer from the listener.
+enum RunError {
+    /// The listener could not be reached, for example because the node shuts down. The handler
+    /// saw nothing of the request.
+    NotSent(QuorixError),
+    /// Anything later, or a request that no other node can run either.
+    Failed(QuorixError),
+}
+
+impl From<QuorixError> for RunError {
+    fn from(err: QuorixError) -> Self {
+        Self::Failed(err)
+    }
+}
+
 impl LocalHttp {
     /// Creates the client of the listener at `addr`; `secret` is the value of the marker header.
     #[must_use]
@@ -41,30 +57,36 @@ impl LocalHttp {
         &self.secret
     }
 
-    /// Runs `request` and returns the answer. Fails after `request.timeout`.
-    pub async fn run(&self, request: &NodeHttpRequest) -> QuorixResult<NodeHttpResponse> {
-        self.run_as(request, true).await
+    /// Runs `request` and returns the answer. Fails after `request.timeout`. The error says
+    /// whether the request may have been executed.
+    pub async fn run(&self, request: &NodeHttpRequest) -> Result<NodeHttpResponse, NodeCallError> {
+        self.run_as(request, true).await.map_err(|err| match err {
+            RunError::NotSent(err) => NodeCallError::unreachable(err.to_string()),
+            RunError::Failed(err) => NodeCallError::from_quorix(&err, true),
+        })
     }
 
     /// Like [`Self::run`], but the request is not marked as forwarded: the handler of this node
     /// decides again which node answers it.
     pub async fn run_routed(&self, request: &NodeHttpRequest) -> QuorixResult<NodeHttpResponse> {
-        self.run_as(request, false).await
+        self.run_as(request, false).await.map_err(|err| match err {
+            RunError::NotSent(err) | RunError::Failed(err) => err,
+        })
     }
 
     async fn run_as(
         &self,
         request: &NodeHttpRequest,
         forwarded: bool,
-    ) -> QuorixResult<NodeHttpResponse> {
+    ) -> Result<NodeHttpResponse, RunError> {
         match tokio::time::timeout(request.timeout, self.exchange(request, forwarded)).await {
             Ok(result) => result,
-            Err(_) => Err(QuorixError::Timeout {
+            Err(_) => Err(RunError::Failed(QuorixError::Timeout {
                 reason: format!(
                     "request {} {} did not finish within {:?}",
                     request.method, request.path, request.timeout
                 ),
-            }),
+            })),
         }
     }
 
@@ -72,7 +94,7 @@ impl LocalHttp {
         &self,
         request: &NodeHttpRequest,
         forwarded: bool,
-    ) -> QuorixResult<NodeHttpResponse> {
+    ) -> Result<NodeHttpResponse, RunError> {
         let io_err = |what: &str, err: std::io::Error| QuorixError::Io {
             reason: format!("internal HTTP {what} failed: {err}"),
             caused_by: None,
@@ -81,10 +103,12 @@ impl LocalHttp {
         let mut stream =
             tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect(self.addr))
                 .await
-                .map_err(|_| QuorixError::ServiceUnavailable {
-                    reason: "internal HTTP listener did not accept a connection".to_owned(),
+                .map_err(|_| {
+                    RunError::NotSent(QuorixError::ServiceUnavailable {
+                        reason: "internal HTTP listener did not accept a connection".to_owned(),
+                    })
                 })?
-                .map_err(|err| io_err("connect", err))?;
+                .map_err(|err| RunError::NotSent(io_err("connect", err)))?;
         stream
             .write_all(head.as_bytes())
             .await
@@ -104,12 +128,12 @@ impl LocalHttp {
             .await
             .map_err(|err| io_err("read", err))?;
         if raw.len() > MAX_HTTP_ANSWER {
-            return Err(QuorixError::Internal {
+            return Err(RunError::Failed(QuorixError::Internal {
                 reason: format!("the answer is larger than {MAX_HTTP_ANSWER} bytes"),
                 caused_by: None,
-            });
+            }));
         }
-        parse_response(&raw)
+        Ok(parse_response(&raw)?)
     }
 
     fn request_head(&self, request: &NodeHttpRequest, forwarded: bool) -> QuorixResult<String> {
@@ -265,6 +289,51 @@ mod tests {
             parse_response(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nab")
                 .is_err()
         );
+    }
+
+    fn write_request() -> NodeHttpRequest {
+        NodeHttpRequest {
+            method: "PUT".to_owned(),
+            path: "/a/_doc/1".to_owned(),
+            headers: Vec::new(),
+            body: b"{}".to_vec().into(),
+            timeout: Duration::from_secs(30),
+            node_identity: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_closed_listener_has_not_run_the_request() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        drop(listener);
+        let err = LocalHttp::new(addr, "secret".to_owned())
+            .run(&write_request())
+            .await
+            .expect_err("nobody listens");
+        assert!(!err.may_have_executed, "{err}");
+        assert_eq!(err.status, 503);
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_ends_without_an_answer_may_have_run_the_request() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut first = [0u8; 16];
+            stream.read_exact(&mut first).await.expect("read");
+        });
+        let err = LocalHttp::new(addr, "secret".to_owned())
+            .run(&write_request())
+            .await
+            .expect_err("no answer");
+        assert!(err.may_have_executed, "{err}");
+        server.await.expect("server");
     }
 
     #[test]
