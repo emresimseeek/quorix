@@ -1957,15 +1957,58 @@ pub(crate) fn fresh_segment_ulid() -> SegmentUlid {
     SegmentUlid::from_bytes(*fresh_uuid().as_bytes())
 }
 
+fn script_uses_score(spec: &quorix_query::ScriptSpec) -> bool {
+    let source = spec.source.as_bytes();
+    let needle = b"_score";
+    let mut from = 0;
+    while let Some(pos) = source[from..]
+        .windows(needle.len())
+        .position(|window| window == needle)
+    {
+        let start = from + pos;
+        let end = start + needle.len();
+        let left_ok = start == 0 || !is_script_ident_byte(source[start - 1]);
+        let right_ok = end == source.len() || !is_script_ident_byte(source[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
+}
+
+fn is_script_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
 fn agg_tree_needs_scores(tree: &quorix_agg::AggTree) -> bool {
+    use quorix_agg::{AggKind, MetricAggSpec};
     tree.iter().any(|(_, spec)| {
-        let self_needs = matches!(
-            &spec.kind,
-            quorix_agg::AggKind::Metric(
-                quorix_agg::MetricAggSpec::TopHits(_) | quorix_agg::MetricAggSpec::TopMetrics(_)
-            ) | quorix_agg::AggKind::Sampler(_)
-                | quorix_agg::AggKind::DiversifiedSampler(_)
-        );
+        let value_source_score = spec
+            .value_sources
+            .iter()
+            .any(|vs| vs.script.as_ref().is_some_and(script_uses_score));
+        let self_needs = value_source_score
+            || match &spec.kind {
+                AggKind::Metric(MetricAggSpec::TopHits(_) | MetricAggSpec::TopMetrics(_))
+                | AggKind::Sampler(_)
+                | AggKind::DiversifiedSampler(_) => true,
+                AggKind::Metric(
+                    MetricAggSpec::Avg(s)
+                    | MetricAggSpec::Sum(s)
+                    | MetricAggSpec::Min(s)
+                    | MetricAggSpec::Max(s)
+                    | MetricAggSpec::ValueCount(s)
+                    | MetricAggSpec::Stats(s),
+                ) => s.script.as_ref().is_some_and(script_uses_score),
+                AggKind::Metric(MetricAggSpec::Cardinality(s)) => {
+                    s.script.as_ref().is_some_and(script_uses_score)
+                }
+                AggKind::ScriptedMetric(s) => script_uses_score(&s.map_script),
+                AggKind::Terms(s) => s.script.as_ref().is_some_and(script_uses_score),
+                AggKind::Histogram(s) => s.script.as_ref().is_some_and(script_uses_score),
+                _ => false,
+            };
         self_needs || agg_tree_needs_scores(&spec.sub_aggs)
     })
 }

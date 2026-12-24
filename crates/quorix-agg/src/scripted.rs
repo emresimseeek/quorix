@@ -381,7 +381,8 @@ where
                 if !bridge.load_doc(doc_id) {
                     return;
                 }
-                match compiled.eval_value_on_bridge(&bridge, sec, ctx.score(seg_idx, doc_id), None) {
+                match compiled.eval_value_on_bridge(&bridge, sec, ctx.score(seg_idx, doc_id), None)
+                {
                     Ok(ScriptValue::Null) => {}
                     Ok(val) => {
                         let Some(v) = val.as_f64() else {
@@ -499,7 +500,8 @@ where
                 if !bridge.load_doc(doc_id) {
                     return;
                 }
-                match compiled.eval_value_on_bridge(&bridge, sec, ctx.score(seg_idx, doc_id), None) {
+                match compiled.eval_value_on_bridge(&bridge, sec, ctx.score(seg_idx, doc_id), None)
+                {
                     Ok(ScriptValue::Null) => {}
                     Ok(ScriptValue::Bool(b)) => {
                         distinct.insert(b.to_string());
@@ -619,7 +621,8 @@ where
                 if !bridge.load_doc(doc_id) {
                     return;
                 }
-                match compiled.eval_value_on_bridge(&bridge, sec, ctx.score(seg_idx, doc_id), None) {
+                match compiled.eval_value_on_bridge(&bridge, sec, ctx.score(seg_idx, doc_id), None)
+                {
                     Ok(ScriptValue::Null) => {}
                     Ok(val) => {
                         if let Some(key) = val.to_sort_string() {
@@ -703,6 +706,7 @@ where
 }
 
 /// Executes a `histogram` aggregation with a Painless `script` value source.
+#[allow(clippy::too_many_arguments)]
 pub fn execute_script_histogram_agg<F>(
     script: &ScriptSpec,
     interval: f64,
@@ -745,7 +749,8 @@ where
                 if !bridge.load_doc(doc_id) {
                     return;
                 }
-                match compiled.eval_value_on_bridge(&bridge, sec, ctx.score(seg_idx, doc_id), None) {
+                match compiled.eval_value_on_bridge(&bridge, sec, ctx.score(seg_idx, doc_id), None)
+                {
                     Ok(ScriptValue::Null) => {}
                     Ok(val) => {
                         let Some(v) = val.as_f64() else {

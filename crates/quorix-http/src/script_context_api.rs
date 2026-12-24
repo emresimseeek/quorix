@@ -113,7 +113,9 @@ mod tests {
         let classes = api["classes"].as_array().expect("classes");
         for entry in contexts.values() {
             for at in entry["classes"].as_array().expect("class list") {
-                assert!(usize::try_from(at.as_u64().expect("index")).expect("fits") < classes.len());
+                assert!(
+                    usize::try_from(at.as_u64().expect("index")).expect("fits") < classes.len()
+                );
             }
         }
     }
