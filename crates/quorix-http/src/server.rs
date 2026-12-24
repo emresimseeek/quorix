@@ -820,20 +820,33 @@ fn err_to_http_envelope_inner(err: &QuorixError) -> OpenSearchErrorEnvelope {
             retype_envelope(&mut envelope, "x_content_parse_exception");
             return envelope;
         }
-        if let Some(stripped) = reason.strip_prefix(crate::sax::parser::XCONTENT_PARSE_PREFIX) {
-            retype_envelope(&mut envelope, "x_content_parse_exception");
-            envelope.error.reason = stripped.to_owned();
-            for rc in &mut envelope.error.root_cause {
-                if let Some(rc_stripped) = rc
-                    .reason
-                    .strip_prefix(crate::sax::parser::XCONTENT_PARSE_PREFIX)
-                {
-                    rc.reason = rc_stripped.to_owned();
-                } else {
-                    rc.reason = stripped.to_owned();
+        for (prefix, new_type) in [
+            (
+                crate::sax::parser::XCONTENT_PARSE_PREFIX,
+                "x_content_parse_exception",
+            ),
+            ("__input_coercion: ", "input_coercion_exception"),
+            ("__number_format: ", "number_format_exception"),
+            ("__json_parse: ", "json_parse_exception"),
+            ("__unexpected_eof: ", "unexpected_end_of_input_exception"),
+        ] {
+            if let Some(stripped) = reason.strip_prefix(prefix) {
+                retype_envelope(&mut envelope, new_type);
+                envelope.error.reason = stripped.to_owned();
+                for rc in &mut envelope.error.root_cause {
+                    if let Some(rc_stripped) = rc.reason.strip_prefix(prefix) {
+                        rc.reason = rc_stripped.to_owned();
+                    } else {
+                        rc.reason = stripped.to_owned();
+                    }
                 }
+                return envelope;
             }
-        } else if reason.contains("failed to parse JSON")
+        }
+        if reason == "JSON document root must be an object" {
+            return envelope;
+        }
+        if reason.contains("failed to parse JSON")
             || reason.contains("malformed JSON")
             || reason.contains("JSON parse")
             || reason.starts_with("Parse error")
