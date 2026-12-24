@@ -94,13 +94,10 @@ pub fn parse_field_boost_spec(spec: &str) -> QuorixResult<ParsedFieldSpec> {
         caused_by: None,
     })?;
     if !boost.is_finite() || boost < 0.0 {
-        return Err(QuorixError::Parsing {
+        return Err(QuorixError::IllegalArgument {
             reason: format!(
                 "invalid field boost [{boost}] in [{spec}]: must be a non-negative finite number"
             ),
-            line: None,
-            col: None,
-            caused_by: None,
         });
     }
     Ok(ParsedFieldSpec {

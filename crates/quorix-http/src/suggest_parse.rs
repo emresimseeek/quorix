@@ -26,7 +26,7 @@ fn parsing(reason: impl Into<String>) -> QuorixError {
 
 fn x_content(reason: &str, cause: Option<QuorixError>) -> QuorixError {
     let caused_by = cause.map(|c| {
-        let envelope = c.to_envelope().error;
+        let envelope = crate::server::err_to_http_envelope(&c).error;
         Box::new(CausedBy::new(envelope.error_type, envelope.reason))
     });
     QuorixError::Parsing {

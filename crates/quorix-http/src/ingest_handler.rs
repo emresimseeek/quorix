@@ -153,7 +153,8 @@ fn config_error_response(err: &crate::ingest::config::ConfigError) -> Resp {
 }
 
 fn error_object_json(err: &QuorixError) -> Vec<u8> {
-    serde_json::to_vec(&err.to_envelope().error).unwrap_or_else(|_| b"{}".to_vec())
+    serde_json::to_vec(&crate::server::err_to_http_envelope(err).error)
+        .unwrap_or_else(|_| b"{}".to_vec())
 }
 
 fn parse_long_param(map: &BTreeMap<String, IngestValue>, key: &str) -> QuorixResult<Option<i64>> {

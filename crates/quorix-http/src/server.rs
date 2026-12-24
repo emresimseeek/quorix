@@ -630,16 +630,34 @@ pub fn error_response_with_options(
     error_envelope_response_with_options(&err_to_http_envelope(err), pretty, error_trace)
 }
 
-pub(crate) fn err_to_http_envelope(err: &QuorixError) -> OpenSearchErrorEnvelope {
-    let mut envelope = err_to_http_envelope_inner(err);
+fn strip_markers_in_caused_by(cause: &mut quorix_common::CausedBy) {
+    retype_parser_cause(&mut cause.error_type, &mut cause.reason);
+    if let Some(inner) = cause.caused_by.as_deref_mut() {
+        strip_markers_in_caused_by(inner);
+    }
+}
+
+pub(crate) fn strip_envelope_markers(envelope: &mut OpenSearchErrorEnvelope) {
+    retype_parser_cause(&mut envelope.error.error_type, &mut envelope.error.reason);
+    if let Some(inner) = envelope.error.caused_by.as_deref_mut() {
+        strip_markers_in_caused_by(inner);
+    }
     for rc in &mut envelope.error.root_cause {
         retype_parser_cause(&mut rc.error_type, &mut rc.reason);
     }
     if let Some(shards) = envelope.error.failed_shards.as_mut() {
         for shard in shards {
             retype_parser_cause(&mut shard.reason.error_type, &mut shard.reason.reason);
+            if let Some(inner) = shard.reason.caused_by.as_deref_mut() {
+                strip_markers_in_caused_by(inner);
+            }
         }
     }
+}
+
+pub(crate) fn err_to_http_envelope(err: &QuorixError) -> OpenSearchErrorEnvelope {
+    let mut envelope = err_to_http_envelope_inner(err);
+    strip_envelope_markers(&mut envelope);
     envelope
 }
 

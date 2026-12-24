@@ -293,8 +293,9 @@ impl Outcome {
 
 /// The error of `OpenSearchException#generateThrowableXContent`: the failure without `root_cause`.
 fn error_json(err: &QuorixError) -> Vec<u8> {
-    let envelope =
-        crate::core_handler::search_failure_envelope(err).unwrap_or_else(|| err.to_envelope());
+    let mut envelope = crate::core_handler::search_failure_envelope(err)
+        .unwrap_or_else(|| crate::server::err_to_http_envelope(err));
+    crate::server::strip_envelope_markers(&mut envelope);
     let mut body = serde_json::to_value(envelope.error).unwrap_or(Value::Null);
     if let Some(members) = body.as_object_mut() {
         members.remove("root_cause");

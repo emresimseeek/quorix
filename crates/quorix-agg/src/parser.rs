@@ -3656,8 +3656,8 @@ impl<'a> AggParser<'a> {
                 }
             }
         }
-        let buckets_path = buckets_path.ok_or_else(|| {
-            self.error_at_prev("[cumulative_sum] aggregation requires [buckets_path]")
+        let buckets_path = buckets_path.ok_or_else(|| QuorixError::IllegalArgument {
+            reason: "[cumulative_sum] aggregation requires [buckets_path]".to_owned(),
         })?;
         Ok(CumulativeSumSpec {
             buckets_path,
@@ -3938,12 +3938,15 @@ impl<'a> AggParser<'a> {
                 }
             }
         }
-        let buckets_path = buckets_path
-            .ok_or_else(|| self.error_at_prev("[moving_fn] aggregation requires [buckets_path]"))?;
-        let window = window
-            .ok_or_else(|| self.error_at_prev("[moving_fn] aggregation requires [window]"))?;
-        let (builtin, custom_script) = builtin
-            .ok_or_else(|| self.error_at_prev("[moving_fn] aggregation requires [script]"))?;
+        let buckets_path = buckets_path.ok_or_else(|| QuorixError::IllegalArgument {
+            reason: "[moving_fn] aggregation requires [buckets_path]".to_owned(),
+        })?;
+        let window = window.ok_or_else(|| QuorixError::IllegalArgument {
+            reason: "[moving_fn] aggregation requires [window]".to_owned(),
+        })?;
+        let (builtin, custom_script) = builtin.ok_or_else(|| QuorixError::IllegalArgument {
+            reason: "[moving_fn] aggregation requires [script]".to_owned(),
+        })?;
         Ok(MovingFnSpec {
             buckets_path,
             gap_policy,
@@ -4302,11 +4305,11 @@ impl<'a> AggParser<'a> {
                 }
             }
         }
-        let map_script = map_script.ok_or_else(|| {
-            self.error_at_prev("[map_script] must not be null: [map_script] is required")
+        let map_script = map_script.ok_or_else(|| QuorixError::IllegalArgument {
+            reason: "[map_script] must not be null: [map_script] is required".to_owned(),
         })?;
-        let reduce_script = reduce_script.ok_or_else(|| {
-            self.error_at_prev("[reduce_script] must not be null: [reduce_script] is required")
+        let reduce_script = reduce_script.ok_or_else(|| QuorixError::IllegalArgument {
+            reason: "[reduce_script] must not be null: [reduce_script] is required".to_owned(),
         })?;
         let combine_script = combine_script.ok_or_else(|| {
             self.error_at_prev("[combineScript] must not be null: [combine_script] is required")
@@ -5719,29 +5722,20 @@ impl<'a> AggParser<'a> {
     fn skip_empty_object_body(&mut self, agg_type: &str, depth: usize) -> QuorixResult<()> {
         self.check_depth(depth)?;
         self.expect_byte(b'{', agg_type)?;
-        let mut first = true;
-        loop {
-            match self.peek_ws() {
-                Some(b'}') => {
-                    self.parser.read.eat(1);
-                    return Ok(());
-                }
-                Some(b',') if !first => {
-                    self.parser.read.eat(1);
-                }
-                Some(_) if first => {}
-                Some(b) => {
-                    return Err(self.error_at_prev(format!(
-                        "expected '}}' or ',' in [{agg_type}], got '{}'",
-                        b as char
-                    )));
-                }
-                None => return Err(self.error_at_prev(format!("unexpected EOF in [{agg_type}]"))),
+        match self.peek_ws() {
+            Some(b'}') => {
+                self.parser.read.eat(1);
+                Ok(())
             }
-            first = false;
-            let _k = self.read_string()?;
-            self.expect_byte(b':', agg_type)?;
-            self.skip_json_value(depth + 1)?;
+            Some(b'"') => {
+                let k = self.read_string()?;
+                Err(names::unknown_field(agg_type, &k, &[]))
+            }
+            Some(b) => Err(self.error_at_prev(format!(
+                "expected '}}' in [{agg_type}], got '{}'",
+                b as char
+            ))),
+            None => Err(self.error_at_prev(format!("unexpected EOF in [{agg_type}]"))),
         }
     }
 
@@ -6190,11 +6184,9 @@ impl<'a> AggParser<'a> {
                             "precision" => {
                                 let p = self.read_u64_value("precision")?;
                                 if p > 29 {
-                                    return Err(QuorixError::IllegalArgument {
-                                        reason: format!(
-                                            "geotile_grid [precision] must be in 0..=29, got {p}"
-                                        ),
-                                    });
+                                    return Err(names::unknown_field_text(&format!(
+                                        "geotile_grid [precision] must be in 0..=29, got {p}"
+                                    )));
                                 }
                                 precision = p as u8;
                             }
@@ -6350,12 +6342,14 @@ impl<'a> AggParser<'a> {
             }
         }
         if !sources_given {
-            return Err(names::parsing("Required [sources]".to_owned()));
+            return Err(QuorixError::IllegalArgument {
+                reason: "Required [sources]".to_owned(),
+            });
         }
         if sources.is_empty() {
-            return Err(QuorixError::IllegalArgument {
-                reason: "Composite [sources] cannot be null or empty".to_owned(),
-            });
+            return Err(names::unknown_field_text(
+                "Composite [sources] cannot be null or empty",
+            ));
         }
         let mut seen = std::collections::HashSet::new();
         let mut duplicates: Vec<&str> = Vec::new();
@@ -6750,8 +6744,9 @@ impl<'a> AggParser<'a> {
             }
         }
         let field = self.field_or_script(field, 0)?;
-        let origin =
-            origin.ok_or_else(|| self.error_at_prev("missing [origin] in [geo_distance] agg"))?;
+        let origin = origin.ok_or_else(|| QuorixError::IllegalArgument {
+            reason: "missing [origin] in [geo_distance] agg".to_owned(),
+        })?;
         if ranges.is_empty() {
             return Err(QuorixError::IllegalArgument {
                 reason: "geo_distance requires at least one entry in [ranges]".to_owned(),
@@ -6847,11 +6842,9 @@ impl<'a> AggParser<'a> {
                 "precision" => {
                     let p = self.read_u64_value("precision")?;
                     if p < u64::from(min_precision) || p > u64::from(max_precision) {
-                        return Err(QuorixError::IllegalArgument {
-                            reason: format!(
-                                "{agg_type} [precision] must be in {min_precision}..={max_precision}, got {p}"
-                            ),
-                        });
+                        return Err(names::unknown_field_text(&format!(
+                            "{agg_type} [precision] must be in {min_precision}..={max_precision}, got {p}"
+                        )));
                     }
                     precision = p as u8;
                 }

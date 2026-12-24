@@ -46,7 +46,7 @@ fn op_put_pipeline(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> 
         Ok(def) => def,
         Err(err @ QuorixError::Parsing { .. }) => {
             // A definition with unknown or malformed parts is a `parse_exception`.
-            let mut envelope = err.to_envelope();
+            let mut envelope = crate::server::err_to_http_envelope(&err);
             envelope.error.error_type = "parse_exception".to_owned();
             for rc in &mut envelope.error.root_cause {
                 rc.error_type = "parse_exception".to_owned();

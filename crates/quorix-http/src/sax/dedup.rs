@@ -337,6 +337,7 @@ impl<'pool> DocScratch<'pool> {
     /// Uses a linear scan while `fields.len() < SMALL_OBJECT_LINEAR_LIMIT` and upgrades
     /// transparently to a pooled `hashbrown::HashTable<usize>` once more than 16 fields
     /// are inserted into an object.
+    /// Returns `true` if `key` already existed and its value was overwritten.
     #[inline]
     pub(crate) fn upsert_field(
         &mut self,
@@ -344,21 +345,21 @@ impl<'pool> DocScratch<'pool> {
         fields: &mut BumpVec<'pool, DedupField<'pool>>,
         key: &'pool str,
         value: ArenaValue<'pool>,
-    ) {
+    ) -> bool {
         self.raw_fields += 1;
 
         if fields.len() < SMALL_OBJECT_LINEAR_LIMIT {
             if let Some(existing_idx) = fields.iter().position(|field| field.key == key) {
                 fields[existing_idx].value = value;
                 self.duplicate_overrides = self.duplicate_overrides.saturating_add(1);
-                return;
+                return true;
             }
             fields.push(DedupField { key, value });
             self.dedup_fields += 1;
-            return;
+            return false;
         }
 
-        self.upsert_large(depth, fields, key, value);
+        self.upsert_large(depth, fields, key, value)
     }
 
     /// Clears the depth-indexed hash table (if active) once an object finishes parsing.
@@ -408,7 +409,7 @@ impl<'pool> DocScratch<'pool> {
         fields: &mut BumpVec<'pool, DedupField<'pool>>,
         key: &'pool str,
         value: ArenaValue<'pool>,
-    ) {
+    ) -> bool {
         let slot = depth.saturating_sub(1);
         if self.tables.len() <= slot {
             self.tables.resize_with(slot + 1, HashTable::new);
@@ -430,13 +431,14 @@ impl<'pool> DocScratch<'pool> {
         if let Some(&existing_idx) = table.find(key_hash, |&idx| fields[idx].key == key) {
             fields[existing_idx].value = value;
             self.duplicate_overrides = self.duplicate_overrides.saturating_add(1);
-            return;
+            return true;
         }
 
         let new_idx = fields.len();
         fields.push(DedupField { key, value });
         self.dedup_fields += 1;
         table.insert_unique(key_hash, new_idx, |&i| hash_builder.hash_one(fields[i].key));
+        false
     }
 }
 

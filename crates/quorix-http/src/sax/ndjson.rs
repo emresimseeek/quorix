@@ -531,7 +531,13 @@ fn parse_action_with_parser<'de>(
                     "require_alias" => 10u8,
                     "op_type" => 11u8,
                     "_source" => 12u8,
-                    _ => 0u8,
+                    other => {
+                        return Err(quorix_common::QuorixError::IllegalArgument {
+                            reason: format!(
+                                "Action/metadata line [{action_line}] contains an unknown parameter [{other}]"
+                            ),
+                        });
+                    }
                 }
             };
 

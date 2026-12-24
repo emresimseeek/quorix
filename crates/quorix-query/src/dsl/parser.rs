@@ -1279,9 +1279,9 @@ impl<'de> QueryParser<'de> {
                             "or" | "OR" => MatchOperator::Or,
                             "and" | "AND" => MatchOperator::And,
                             other => {
-                                return Err(p.error_at_prev(format!(
-                                    "unsupported [match] operator [{other}]"
-                                )));
+                                return Err(QuorixError::IllegalArgument {
+                                    reason: format!("unsupported [match] operator [{other}]"),
+                                });
                             }
                         };
                         Ok(())
@@ -1867,10 +1867,12 @@ impl<'de> QueryParser<'de> {
                 "[has_child] query does not support parameter [{other}]"
             ))),
         })?;
-        let type_name =
-            type_name.ok_or_else(|| self.error_at_prev("[has_child] query requires [type]"))?;
-        let query =
-            query.ok_or_else(|| self.error_at_prev("[has_child] query requires [query]"))?;
+        let type_name = type_name.ok_or_else(|| QuorixError::IllegalArgument {
+            reason: "[has_child] query requires [type]".to_owned(),
+        })?;
+        let query = query.ok_or_else(|| QuorixError::IllegalArgument {
+            reason: "[has_child] query requires [query]".to_owned(),
+        })?;
         // The default minimum is one child.
         if let Some(max) = max_children
             && max < if min_given { min_children } else { 1 }
@@ -3449,9 +3451,12 @@ fn wrap_field_parse_error(object_name: &str, field: &str, err: QuorixError) -> Q
                     "max" => BoostMode::Max,
                     "min" => BoostMode::Min,
                     other => {
-                        return Err(this.error_at_prev(format!(
-                            "unsupported [function_score] boost_mode [{other}]"
-                        )));
+                        return Err(QuorixError::IllegalArgument {
+                            reason: format!(
+                                "No enum constant org.opensearch.common.lucene.search.function.CombineFunction.{}",
+                                other.to_ascii_uppercase()
+                            ),
+                        });
                     }
                 };
                 Ok(())
@@ -3468,7 +3473,8 @@ fn wrap_field_parse_error(object_name: &str, field: &str, err: QuorixError) -> Q
                     other => {
                         return Err(QuorixError::IllegalArgument {
                             reason: format!(
-                                "No enum constant org.opensearch.common.lucene.search.function.CombineFunction.{other}"
+                                "No enum constant org.opensearch.common.lucene.search.function.FunctionScoreQuery.ScoreMode.{}",
+                                other.to_ascii_uppercase()
                             ),
                         });
                     }
@@ -3512,7 +3518,7 @@ fn wrap_field_parse_error(object_name: &str, field: &str, err: QuorixError) -> Q
                 let w = this.parse_f32_finite("weight")?;
                 if w < 0.0 {
                     return Err(QuorixError::IllegalArgument {
-                        reason: format!("weight must be >= 0, got [{w}]"),
+                        reason: "[weight] cannot be negative for a filtering function".to_owned(),
                     });
                 }
                 shorthand.weight = Some(w);
@@ -3586,7 +3592,13 @@ fn wrap_field_parse_error(object_name: &str, field: &str, err: QuorixError) -> Q
                 Ok(())
             }
             "weight" => {
-                func.weight = Some(this.parse_f32_finite("weight")?);
+                let w = this.parse_f32_finite("weight")?;
+                if w < 0.0 {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: "[weight] cannot be negative for a filtering function".to_owned(),
+                    });
+                }
+                func.weight = Some(w);
                 Ok(())
             }
             "random_score" => {
@@ -3861,9 +3873,9 @@ fn wrap_field_parse_error(object_name: &str, field: &str, err: QuorixError) -> Q
                     "sqrt" => FieldValueFactorModifier::Sqrt,
                     "reciprocal" => FieldValueFactorModifier::Reciprocal,
                     other => {
-                        return Err(this.error_at_prev(format!(
-                            "unsupported [field_value_factor] modifier [{other}]"
-                        )));
+                        return Err(QuorixError::IllegalArgument {
+                            reason: format!("unsupported [field_value_factor] modifier [{other}]"),
+                        });
                     }
                 };
                 Ok(())
@@ -4644,7 +4656,9 @@ fn wrap_field_parse_error(object_name: &str, field: &str, err: QuorixError) -> Q
                     "flags" => {
                         let s = p.read_string()?;
                         flags = RegexpFlags::parse(&s).ok_or_else(|| {
-                            p.error_at_prev(format!("invalid [regexp] flags [{s}]"))
+                            QuorixError::IllegalArgument {
+                                reason: format!("invalid [regexp] flags [{s}]"),
+                            }
                         })?;
                         Ok(())
                     }
@@ -5834,8 +5848,9 @@ impl<'de> QueryParser<'de> {
             }
             "flags" => {
                 let s = p.read_string()?;
-                flags = RegexpFlags::parse(&s)
-                    .ok_or_else(|| p.error_at_prev(format!("invalid [regexp] flags [{s}]")))?;
+                flags = RegexpFlags::parse(&s).ok_or_else(|| QuorixError::IllegalArgument {
+                    reason: format!("invalid [regexp] flags [{s}]"),
+                })?;
                 Ok(())
             }
             "case_insensitive" => {
@@ -6022,8 +6037,8 @@ impl<'de> QueryParser<'de> {
                         "[span_term] query does not support parameter [{other}]"
                     ))),
                 })?;
-                let value = value.ok_or_else(|| {
-                    this.error_at_prev("[span_term] query requires [value] parameter")
+                let value = value.ok_or_else(|| QuorixError::IllegalArgument {
+                    reason: "[span_term] query requires [value] parameter".to_owned(),
                 })?;
                 Ok(SpanQuery::Term(SpanTermQuery {
                     field,
@@ -6547,9 +6562,9 @@ impl<'de> QueryParser<'de> {
             (Some(tl), Some(br)) => (tl, br),
             _ => {
                 let (Some(t), Some(b), Some(l), Some(r)) = (top, bottom, left, right) else {
-                    return Err(self.error(
-                        "geo_bounding_box requires either [top_left]/[bottom_right] or [top]/[bottom]/[left]/[right]",
-                    ));
+                    return Err(QuorixError::IllegalArgument {
+                        reason: "geo_bounding_box requires either [top_left]/[bottom_right] or [top]/[bottom]/[left]/[right]".to_owned(),
+                    });
                 };
                 (
                     crate::geo::GeoPoint::new(t, l),

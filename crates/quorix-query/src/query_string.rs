@@ -59,9 +59,9 @@ pub fn parse_simple_query_string_flags(raw: &str) -> QuorixResult<SimpleQueryStr
             "NEAR" => SimpleQueryStringFlags::NEAR,
             "SLOP" => SimpleQueryStringFlags::SLOP,
             other => {
-                return Err(parsing_err(format!(
-                    "unknown simple_query_string flag [{other}]"
-                )));
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!("unknown simple_query_string flag [{other}]"),
+                });
             }
         };
         bits |= flag.bits();

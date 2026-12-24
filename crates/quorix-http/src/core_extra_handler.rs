@@ -237,6 +237,11 @@ fn op_delete_pit(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> Qu
     } else if let Some(s) = body.get("pit_id").and_then(Value::as_str) {
         ids.push(s.to_owned());
     }
+    if ids.is_empty() {
+        return Err(QuorixError::IllegalArgument {
+            reason: "Validation Failed: 1: pit ids are missing;".to_owned(),
+        });
+    }
     let sec = ctx.security_context.clone();
     let out = engine.delete_pit_ids(&ids, &sec)?;
     let pits: Vec<Value> = out
@@ -473,7 +478,7 @@ async fn op_by_query(
                 && (reason.starts_with("painless compile error")
                     || reason.starts_with("painless runtime error"))
             {
-                let mut envelope = err.to_envelope();
+                let mut envelope = crate::server::err_to_http_envelope(&err);
                 envelope.error.error_type = "script_exception".to_owned();
                 for rc in &mut envelope.error.root_cause {
                     rc.error_type = "script_exception".to_owned();

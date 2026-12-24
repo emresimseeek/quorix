@@ -66,7 +66,7 @@ pub(crate) fn start(
         let (response, error) = match result {
             Ok(body) => (Some(body), None),
             Err(err) => {
-                let envelope = err.to_envelope();
+                let envelope = crate::server::err_to_http_envelope(&err);
                 (None, serde_json::to_value(&envelope.error).ok())
             }
         };

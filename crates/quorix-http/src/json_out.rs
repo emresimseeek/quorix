@@ -168,7 +168,7 @@ pub fn write_item_error(out: &mut Vec<u8>, envelope: &OpenSearchErrorEnvelope) {
 
 /// Appends an item error derived from `err` (`{"type","reason",...}`) and returns its HTTP status.
 pub fn write_quorix_error(out: &mut Vec<u8>, err: &QuorixError) -> u16 {
-    let envelope = err.to_envelope();
+    let envelope = crate::server::err_to_http_envelope(err);
     write_item_error(out, &envelope);
     envelope.status
 }

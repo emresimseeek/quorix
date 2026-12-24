@@ -496,21 +496,33 @@ fn names_search_routing(state: &ClusterState, expr: Option<&str>) -> bool {
 
 /// The shards that `preference=_shards:..` allows; `None` for any other preference.
 pub(crate) fn preference_shards(preference: Option<&str>) -> QuorixResult<Option<BTreeSet<u32>>> {
-    let Some(rest) = preference.and_then(|p| p.strip_prefix("_shards:")) else {
+    let Some(pref) = preference else {
         return Ok(None);
     };
-    let list = rest.split('|').next().unwrap_or("");
-    let mut shards = BTreeSet::new();
-    for raw in list.split(',').filter(|part| !part.is_empty()) {
-        let shard = raw
-            .trim()
-            .parse::<u32>()
-            .map_err(|_| QuorixError::IllegalArgument {
-                reason: format!("For input string: \"{raw}\""),
-            })?;
-        shards.insert(shard);
+    if let Some(rest) = pref.strip_prefix("_shards:") {
+        let list = rest.split('|').next().unwrap_or("");
+        let mut shards = BTreeSet::new();
+        for raw in list.split(',').filter(|part| !part.is_empty()) {
+            let shard = raw
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| QuorixError::IllegalArgument {
+                    reason: format!("For input string: \"{raw}\""),
+                })?;
+            shards.insert(shard);
+        }
+        return Ok(Some(shards));
     }
-    Ok(Some(shards))
+    if pref.starts_with('_')
+        && !matches!(pref, "_local" | "_only_local" | "_randomize" | "_primary" | "_primary_first" | "_replica" | "_replica_first")
+        && !pref.starts_with("_only_nodes:")
+        && !pref.starts_with("_prefer_nodes:")
+    {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!("unknown preference [{pref}]"),
+        });
+    }
+    Ok(None)
 }
 
 /// The hidden filter that limits a search of `meta` to `selected` shards.

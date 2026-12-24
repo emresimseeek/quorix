@@ -767,7 +767,7 @@ mod tests {
     #[test]
     fn a_bad_timeout_names_the_number_format() {
         let err = time_value("borked", "socket_timeout").unwrap_err();
-        let body = err.to_envelope();
+        let body = crate::server::err_to_http_envelope(err);
         assert_eq!(body.status, 400);
         assert_eq!(
             body.error.caused_by.map(|c| c.error_type),

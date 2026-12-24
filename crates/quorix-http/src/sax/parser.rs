@@ -478,7 +478,8 @@ where
                     } => {
                         let d = *depth;
                         let key = *pending_key;
-                        if REJECT_DUPES && fields.iter().any(|f| f.key == key) {
+                        let was_dupe = scratch.upsert_field(d, fields, key, val);
+                        if REJECT_DUPES && was_dupe {
                             let (line, col) = line_col_at(payload, parser.offset());
                             return Err(QuorixError::Parsing {
                                 reason: format!("__json_parse: Duplicate field '{key}'"),
@@ -487,7 +488,6 @@ where
                                 caused_by: None,
                             });
                         }
-                        scratch.upsert_field(d, fields, key, val);
 
                         let sep = parser.read.peek_u16();
                         if sep == u16::from_le_bytes(*b",\"") && parser.read.remain() >= 2 {
@@ -714,6 +714,29 @@ mod tests {
                 assert!(reason.contains("128"), "unexpected reason: {reason}");
                 assert_eq!(line, Some(1));
                 assert!(col.unwrap_or(0) >= 1);
+            }
+            other => panic!("expected Parsing error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_document_strict_rejects_duplicate_after_threshold() {
+        let mut pool = DocArenaPool::new();
+        let mut body = String::from("{");
+        for i in 0..24 {
+            if i > 0 {
+                body.push(',');
+            }
+            body.push_str(&format!("\"k{i}\":{i}"));
+        }
+        body.push_str(",\"k0\":999}");
+        let err = parse_document_strict(body.as_bytes(), &mut pool).unwrap_err();
+        match err {
+            QuorixError::Parsing { reason, .. } => {
+                assert!(
+                    reason.contains("Duplicate field 'k0'"),
+                    "unexpected reason: {reason}"
+                );
             }
             other => panic!("expected Parsing error, got {other:?}"),
         }

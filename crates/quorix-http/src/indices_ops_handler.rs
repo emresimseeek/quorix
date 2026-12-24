@@ -1344,6 +1344,11 @@ async fn op_field_caps(
             }
         }
     }
+    if patterns.is_empty() {
+        return Err(QuorixError::IllegalArgument {
+            reason: "Required [fields]".to_owned(),
+        });
+    }
     let include_unmapped = param_bool(&ctx.query.extra, "include_unmapped", false)?;
     let index_filter = index_filter_from_body(&ctx.effective_body)?;
     let eng = Arc::clone(engine);

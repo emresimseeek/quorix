@@ -784,7 +784,7 @@ impl<F> CoreHttpHandler<F> {
             let items = match parse_msearch_items(&payload) {
                 Ok(items) => items,
                 Err(err @ QuorixError::Parsing { .. }) => {
-                    let mut envelope = err.to_envelope();
+                    let mut envelope = crate::server::err_to_http_envelope(&err);
                     let stripped = envelope
                         .error
                         .reason
@@ -858,7 +858,7 @@ impl<F> CoreHttpHandler<F> {
                 if let QuorixError::Parsing { ref reason, .. } = err
                     && reason.contains("JSON document root must be an object")
                 {
-                    let mut envelope = err.to_envelope();
+                    let mut envelope = crate::server::err_to_http_envelope(&err);
                     let stripped = envelope
                         .error
                         .reason
@@ -2530,7 +2530,7 @@ pub(crate) fn search_failure_envelope(err: &QuorixError) -> Option<OpenSearchErr
     if let QuorixError::Parsing { reason, .. } = err
         && reason.contains("JSON document root must be an object")
     {
-        let mut envelope = err.to_envelope();
+        let mut envelope = crate::server::err_to_http_envelope(err);
         let stripped = envelope
             .error
             .reason

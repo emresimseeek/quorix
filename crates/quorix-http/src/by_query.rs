@@ -1517,7 +1517,7 @@ struct BatchResult {
 }
 
 fn failure(index: &str, id: Option<&str>, err: &QuorixError) -> (Value, u16) {
-    let envelope = err.to_envelope();
+    let envelope = crate::server::err_to_http_envelope(err);
     let status = envelope.status;
     let mut cause = serde_json::to_value(&envelope.error).unwrap_or(Value::Null);
     if let Value::Object(map) = &mut cause {
@@ -2005,7 +2005,7 @@ struct Run {
 }
 
 fn script_aware_error(err: &QuorixError) -> Value {
-    let mut envelope = err.to_envelope();
+    let mut envelope = crate::server::err_to_http_envelope(err);
     if let QuorixError::IllegalArgument { reason } = err
         && (reason.starts_with("painless compile error")
             || reason.starts_with("painless runtime error"))

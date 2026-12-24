@@ -424,9 +424,15 @@ fn parse_sort_value(
                         Some("string") => quorix_search::ScriptSortType::String,
                         None => return Err(illegal("Required [type]")),
                         Some(other) => {
-                            return Err(illegal(format!(
-                                "invalid [_script] sort type [{other}] (expected [number] or [string])"
-                            )));
+                            return Err(QuorixError::Parsing {
+                                reason: format!(
+                                    "{}invalid [_script] sort type [{other}] (expected [number] or [string])",
+                                    crate::sax::parser::XCONTENT_PARSE_PREFIX
+                                ),
+                                line: None,
+                                col: None,
+                                caused_by: None,
+                            });
                         }
                     };
                     let mut spec = SortSpec::new(SortField::Script(
@@ -480,7 +486,10 @@ fn parse_sort_value(
                     let mut geo = GeoDistanceSortSpec::new(target_field.clone(), points[0]);
                     geo.points = points;
                     if let Some(unit) = opts.get("unit").and_then(ArenaValue::as_str) {
-                        geo.unit = GeoDistanceUnit::parse(unit)?;
+                        geo.unit = GeoDistanceUnit::parse(unit).map_err(|e| match e {
+                            QuorixError::Parsing { reason, .. } => illegal(reason),
+                            other => other,
+                        })?;
                     }
                     if let Some(dt) = opts.get("distance_type").and_then(ArenaValue::as_str) {
                         geo.distance_type = GeoDistanceType::parse(dt)?;
@@ -812,7 +821,7 @@ fn wrap_collapse_inner_hits_error(err: QuorixError) -> QuorixError {
             )
         }
         other => {
-            let inner = other.to_envelope().error;
+            let inner = crate::server::err_to_http_envelope(other).error;
             CausedBy::new(inner.error_type, inner.reason)
         }
     };
@@ -1400,7 +1409,7 @@ pub fn parse_search_request_with_limit(
             let id = obj
                 .get("id")
                 .and_then(ArenaValue::as_str)
-                .ok_or_else(|| parse_err("[pit] requires [id]"))?
+                .ok_or_else(|| illegal("[pit] requires [id]"))?
                 .to_owned();
             let keep_alive = obj
                 .get("keep_alive")
@@ -1758,7 +1767,7 @@ fn apply_body(
             "explain" => {
                 request.explain = value
                     .as_bool()
-                    .ok_or_else(|| parse_err("[explain] must be a boolean"))?;
+                    .ok_or_else(|| illegal("[explain] must be a boolean"))?;
             }
             "timeout" => {
                 let raw = value
@@ -1787,7 +1796,7 @@ fn apply_body(
             "profile" => {
                 *profile = value
                     .as_bool()
-                    .ok_or_else(|| parse_err("[profile] must be a boolean"))?;
+                    .ok_or_else(|| illegal("[profile] must be a boolean"))?;
             }
             "version" => {
                 *version = value
@@ -2127,16 +2136,52 @@ pub fn parse_msearch_items(payload: &[u8]) -> QuorixResult<Vec<MsearchItem>> {
                     let names = string_list(v, "index")?;
                     index = Some(names.join(","));
                 }
-                (k, ArenaValue::Str(s)) => {
+                (
+                    k @ ("routing"
+                    | "preference"
+                    | "search_type"
+                    | "typed_keys"
+                    | "ccs_minimize_roundtrips"
+                    | "max_concurrent_shard_requests"
+                    | "ignore_unavailable"
+                    | "allow_no_indices"
+                    | "expand_wildcards"
+                    | "request_cache"
+                    | "pre_filter_shard_size"
+                    | "batched_reduce_size"
+                    | "allow_partial_search_results"
+                    | "partial_reduce_threshold"
+                    | "cluster_all_shards"),
+                    ArenaValue::Str(s),
+                ) => {
                     params.insert(k.to_owned(), (*s).to_owned());
                 }
-                (k, ArenaValue::Bool(b)) => {
+                (
+                    k @ ("typed_keys"
+                    | "ccs_minimize_roundtrips"
+                    | "ignore_unavailable"
+                    | "allow_no_indices"
+                    | "request_cache"
+                    | "allow_partial_search_results"
+                    | "cluster_all_shards"),
+                    ArenaValue::Bool(b),
+                ) => {
                     params.insert(k.to_owned(), b.to_string());
                 }
-                (k, ArenaValue::Number(n)) => {
+                (
+                    k @ ("max_concurrent_shard_requests"
+                    | "pre_filter_shard_size"
+                    | "batched_reduce_size"
+                    | "partial_reduce_threshold"),
+                    ArenaValue::Number(n),
+                ) => {
                     params.insert(k.to_owned(), n.as_raw_str().to_owned());
                 }
-                _ => {}
+                (other, _) => {
+                    return Err(illegal(format!(
+                        "msearch header contains unrecognized parameter: [{other}]"
+                    )));
+                }
             }
         }
         drop(header);
@@ -3139,7 +3184,7 @@ pub fn write_count_response(out: &mut Vec<u8>, result: &EngineCountResult) {
 
 /// Serializes a per-search `_msearch` error item: `{"error":{...},"status":N}`.
 pub fn write_msearch_error(out: &mut Vec<u8>, err: &QuorixError, error_trace: bool) {
-    let envelope: OpenSearchErrorEnvelope = err.to_envelope();
+    let envelope: OpenSearchErrorEnvelope = crate::server::err_to_http_envelope(err);
     out.extend_from_slice(b"{\"error\":");
     if error_trace && let Ok(mut error) = serde_json::to_value(&envelope.error) {
         add_stack_traces(&mut error);

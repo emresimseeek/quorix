@@ -580,6 +580,11 @@ async fn op_put_component_template(
     let engine = Arc::clone(engine);
     blocking(move || {
         let map = parse_body_object(&body)?;
+        if !map.contains_key("template") {
+            return Err(QuorixError::IllegalArgument {
+                reason: "Required [template]".to_owned(),
+            });
+        }
         let template = ComponentTemplate {
             name,
             template: parse_template_body(map.get("template"))?,
@@ -694,6 +699,29 @@ async fn op_put_index_template(
             });
         }
         let map = parse_body_object(&body)?;
+        for key in map.keys() {
+            if !matches!(
+                key.as_str(),
+                "index_patterns"
+                    | "template"
+                    | "composed_of"
+                    | "priority"
+                    | "version"
+                    | "_meta"
+                    | "data_stream"
+                    | "allow_auto_create"
+            ) {
+                return Err(QuorixError::Parsing {
+                    reason: format!(
+                        "{}Unknown field [{key}] in index template",
+                        crate::sax::parser::XCONTENT_PARSE_PREFIX
+                    ),
+                    line: None,
+                    col: None,
+                    caused_by: None,
+                });
+            }
+        }
         if !map.contains_key("index_patterns") {
             return Err(QuorixError::IllegalArgument {
                 reason: "Required [index_patterns]".to_owned(),

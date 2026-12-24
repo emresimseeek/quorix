@@ -171,10 +171,26 @@ fn parse_spec(kind: Kind, obj: &Map<String, Value>) -> QuorixResult<Spec> {
 
 fn validate(spec: &Spec) -> QuorixResult<()> {
     if spec.indices.is_empty() {
-        return Err(bad("One of [index] or [indices] is required"));
+        return Err(QuorixError::Parsing {
+            reason: format!(
+                "{}One of [index] or [indices] is required",
+                crate::sax::parser::XCONTENT_PARSE_PREFIX
+            ),
+            line: None,
+            col: None,
+            caused_by: None,
+        });
     }
     if spec.kind != Kind::RemoveIndex && spec.aliases.is_empty() {
-        return Err(bad("One of [alias] or [aliases] is required"));
+        return Err(QuorixError::Parsing {
+            reason: format!(
+                "{}One of [alias] or [aliases] is required",
+                crate::sax::parser::XCONTENT_PARSE_PREFIX
+            ),
+            line: None,
+            col: None,
+            caused_by: None,
+        });
     }
     Ok(())
 }
@@ -182,10 +198,11 @@ fn validate(spec: &Spec) -> QuorixResult<()> {
 fn parse_actions(body: &[u8]) -> QuorixResult<Vec<Spec>> {
     let map = parse_body_object(body)?;
     let Some(items) = map.get("actions").and_then(Value::as_array) else {
-        return Err(parse_error(
-            "POST /_aliases body must contain an [actions] array",
-        ));
+        return Err(bad("POST /_aliases body must contain an [actions] array"));
     };
+    if items.is_empty() {
+        return Err(bad("no actions provided"));
+    }
     let mut specs = Vec::with_capacity(items.len());
     for item in items {
         let Some(entry) = item.as_object() else {
