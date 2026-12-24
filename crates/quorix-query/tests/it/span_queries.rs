@@ -500,9 +500,9 @@ fn span_not_overlap_pre_post_dist() {
     let not =
         |extra: &str| format!(r#"{{"span_not":{{"include":{FOX},"exclude":{BROWN}{extra}}}}}"#);
     assert_eq!(docs(&seg, &not("")), vec![0, 1, 2, 3, 5]);
-    assert_eq!(docs(&seg, &not(r#","post":1"#)), vec![1, 3, 5]);
-    assert_eq!(docs(&seg, &not(r#","pre":2"#)), vec![0, 1, 2, 5]);
-    assert_eq!(docs(&seg, &not(r#","pre":1"#)), vec![0, 1, 2, 3, 5]);
+    assert_eq!(docs(&seg, &not(r#","pre":1"#)), vec![1, 3, 5]);
+    assert_eq!(docs(&seg, &not(r#","post":2"#)), vec![0, 1, 2, 5]);
+    assert_eq!(docs(&seg, &not(r#","post":1"#)), vec![0, 1, 2, 3, 5]);
     assert_eq!(docs(&seg, &not(r#","dist":2"#)), vec![1, 5]);
 
     assert!(matches!(

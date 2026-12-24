@@ -10,6 +10,7 @@
 
 pub mod config;
 pub mod extract;
+mod fvh;
 mod plain;
 pub mod render;
 pub mod scoring;
@@ -24,9 +25,9 @@ use crate::dsl::Query;
 
 pub use config::{
     BoundaryScanner, DEFAULT_FRAGMENT_SIZE, DEFAULT_NO_MATCH_SIZE, DEFAULT_NUMBER_OF_FRAGMENTS,
-    DEFAULT_POST_TAG, DEFAULT_PRE_TAG, Fragmenter, HighlightFieldConfig, HighlightOrder,
-    HighlightRequest, HighlightResult, HighlightType, ResolvedHighlightConfig, STYLED_POST_TAGS,
-    STYLED_PRE_TAGS, parse_highlight_request, parse_highlight_request_bytes,
+    DEFAULT_POST_TAG, DEFAULT_PRE_TAG, Fragmenter, FvhOptions, HighlightFieldConfig,
+    HighlightOrder, HighlightRequest, HighlightResult, HighlightType, ResolvedHighlightConfig,
+    STYLED_POST_TAGS, STYLED_PRE_TAGS, parse_highlight_request, parse_highlight_request_bytes,
 };
 pub use extract::{
     ExtractedQueryTerms, HighlightSpan, extract_query_terms, extract_spans_by_reanalysis,
@@ -132,23 +133,8 @@ pub fn highlight_field(
 
     let cfg = request.resolve_for_field(field);
 
-    // OpenSearch 3.10.1 parity: `fvh` requires the target field to be indexed with
-    // `with_positions_offsets` term vectors.
     if cfg.highlight_type == HighlightType::Fvh {
-        let has_term_vectors_with_offsets = match (ctx.segment, ctx.doc_id) {
-            (Some(seg), Some(_)) => seg
-                .field_id_by_name(field, ctx.sec)
-                .and_then(|fid| seg.positions_offsets(fid, ctx.sec))
-                .is_some(),
-            _ => ctx.offset_term_vectors.is_some_and(|check| check(field)),
-        };
-        if !has_term_vectors_with_offsets {
-            return Err(QuorixError::IllegalArgument {
-                reason: format!(
-                    "the field [{field}] should be indexed with term vector with position offsets to be used with fast vector highlighter"
-                ),
-            });
-        }
+        return fvh_field(field, &[text], query, &cfg, ctx);
     }
 
     let effective_query = cfg.highlight_query.unwrap_or(query);
@@ -226,9 +212,9 @@ pub fn highlight_field(
 
     // Offset extraction:
     // - `Plain` always re-analyzes on the fly (OpenSearch parity).
-    // - `Unified` & `Fvh` attempt Section 3 (`POSITIONS_OFFSETS`) first, then fall back cleanly.
+    // - `Unified` attempts Section 3 (`POSITIONS_OFFSETS`) first, then fall back cleanly.
     let mut spans = match (cfg.highlight_type, ctx.segment, ctx.doc_id) {
-        (HighlightType::Unified | HighlightType::Fvh, Some(seg), Some(doc_id)) => {
+        (HighlightType::Unified, Some(seg), Some(doc_id)) => {
             if let Some(pos_spans) =
                 extract_spans_from_positions_offsets(seg, doc_id, field, text, &extracted, ctx.sec)?
             {
@@ -297,12 +283,69 @@ pub fn highlight_field(
             p.start_byte,
             p.end_byte,
             &spans,
-            cfg.highlight_type,
             cfg.pre_tags,
             cfg.post_tags,
+            cfg.html,
         ));
     }
     Ok(out)
+}
+
+/// Highlights the values of a field with the `fvh` highlighter, which needs the offsets of term
+/// vectors and reads `matched_fields` in place of the field.
+fn fvh_field(
+    field: &str,
+    values: &[&str],
+    query: &Query,
+    cfg: &ResolvedHighlightConfig<'_>,
+    ctx: &HighlightContext<'_>,
+) -> QuorixResult<Vec<String>> {
+    let has_offsets = |name: &str| match (ctx.segment, ctx.doc_id) {
+        (Some(segment), Some(_)) => segment
+            .field_id_by_name(name, ctx.sec)
+            .and_then(|id| segment.positions_offsets(id, ctx.sec))
+            .is_some(),
+        _ => ctx.offset_term_vectors.is_some_and(|check| check(name)),
+    };
+    if !has_offsets(field) {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!(
+                "the field [{field}] should be indexed with term vector with position offsets to be used with fast vector highlighter"
+            ),
+        });
+    }
+    let own = [field.to_owned()];
+    let names = cfg
+        .matched_fields
+        .filter(|names| !names.is_empty())
+        .unwrap_or(&own);
+    let query = cfg.highlight_query.unwrap_or(query);
+    let mut seen = std::collections::BTreeSet::new();
+    let fields: Vec<fvh::FieldTerms> = names
+        .iter()
+        .filter(|name| seen.insert(name.as_str()) && has_offsets(name))
+        .map(|name| {
+            let mapped = ctx.field_analyzer.and_then(|lookup| lookup(name));
+            let (index, search) = match mapped {
+                Some((index, search)) => (index.clone(), search.unwrap_or(index)),
+                None => (
+                    ctx.default_analyzer.to_owned(),
+                    ctx.default_analyzer.to_owned(),
+                ),
+            };
+            fvh::FieldTerms {
+                terms: extract_query_terms(
+                    query,
+                    name,
+                    cfg.require_field_match,
+                    ctx.analyzer_registry,
+                    &search,
+                ),
+                analyzer: index,
+            }
+        })
+        .collect();
+    fvh::fvh_fragments(values, &fields, ctx.analyzer_registry, cfg)
 }
 
 /// Highlights all fields listed in `request.fields` using the provided `field_values` lookup.
@@ -338,7 +381,10 @@ pub fn highlight_document_values<'a>(
         let Some(values) = field_values(field) else {
             continue;
         };
-        let frags = if let [text] = values.as_slice() {
+        let fvh = request.resolve_for_field(field);
+        let frags = if fvh.highlight_type == HighlightType::Fvh {
+            fvh_field(field, &values, query, &fvh, ctx)?
+        } else if let [text] = values.as_slice() {
             highlight_field(field, text, query, request, ctx)?
         } else {
             // Stored offsets span the joined values, so re-analyze each value alone.
@@ -419,7 +465,8 @@ fn no_match_fallback(
                     .unwrap_or(text.len())
             }
         }
-        HighlightType::Fvh => text.len().min(truncate_utf16_safe(text, size).len()),
+        // `fvh` cuts its excerpt itself.
+        HighlightType::Fvh => 0,
     };
     let slice = if cfg.highlight_type == HighlightType::Unified {
         text[..end].trim_end()
@@ -429,7 +476,9 @@ fn no_match_fallback(
     if slice.is_empty() {
         Vec::new()
     } else {
-        vec![slice.to_owned()]
+        // The plain highlighter does not escape its excerpt.
+        let html = cfg.html && cfg.highlight_type == HighlightType::Unified;
+        vec![render::encode_text(slice, html).into_owned()]
     }
 }
 

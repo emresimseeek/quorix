@@ -220,7 +220,11 @@ pub fn format_epoch_nanos_in_zone(ns: i128, tz: &TimeZone, format: &str) -> Opti
             let info = tz.to_offset_info(instant);
             PrintZone {
                 offset_seconds: info.offset().seconds(),
-                id: tz.iana_name().map(str::to_owned),
+                // Java's default zone is the offset `Z`, not the region `UTC`.
+                id: tz
+                    .iana_name()
+                    .filter(|name| *name != "UTC")
+                    .map(str::to_owned),
                 dst: info.dst().is_dst(),
             }
         }
@@ -479,6 +483,10 @@ impl Printer {
             }
             ('z', _, Some(id @ ("UTC" | "GMT" | "UT"))) if count != 4 => {
                 out.push_str(id);
+                return;
+            }
+            ('z', 1..=3, Some("Etc/UTC")) => {
+                out.push_str("UTC");
                 return;
             }
             ('z', 4, Some("UTC" | "GMT" | "UT")) => {
@@ -1615,9 +1623,9 @@ mod zone_tests {
                 "VV zzzz",
                 "Europe/Istanbul Istanbul (+0)",
             ),
-            (&TimeZone::UTC, winter, "VV", "UTC"),
-            (&TimeZone::UTC, winter, "z", "UTC"),
-            (&TimeZone::UTC, winter, "zzzz", "GMT"),
+            (&TimeZone::UTC, winter, "VV", "Z"),
+            (&TimeZone::UTC, winter, "z", "Z"),
+            (&TimeZone::UTC, winter, "zzzz", "Z"),
             (&TimeZone::UTC, winter, "O", "GMT"),
             (&fixed, winter, "VV", "+03:00"),
             (&fixed, winter, "z", "+03:00"),

@@ -11,12 +11,12 @@
 //! `[p, p + 1)`. [`Span::width`] is the Lucene `Spans.width()` "slop distance": the total gap
 //! between matched sub-spans (`0` for exact / leaf matches).
 //!
-//! Every [`SpanIterator`] yields spans in canonical ascending `(start, end)` order per document
-//! with duplicate `(start, end)` pairs collapsed (keeping the smallest `width`).
+//! Every [`SpanIterator`] yields spans in ascending `(start, end)` order per document. The same
+//! span may come more than once, for example from two clauses of a `span_or`; each one counts.
 //!
 //! # Scoring
 //!
-//! Per matching document the sloppy span frequency is accumulated in `f64` as
+//! Per matching document the sloppy span frequency is accumulated in `f32` as
 //! `freq = sum(1.0 / (1.0 + span.width))` over every emitted span (the width of an unordered
 //! near match is its whole extent, like Lucene `NearSpansUnordered.width()`; Lucene
 //! `SpanScorer` / `Similarity.sloppyFreq`; exact matches contribute `1.0`). The document score is
@@ -92,11 +92,9 @@ pub trait SpanIterator {
     fn next_span(&mut self) -> Option<Span>;
 }
 
-/// Sorts `spans` into canonical `(start, end)` order and collapses duplicate `(start, end)`
-/// pairs keeping the smallest `width`.
-pub fn canonicalize(spans: &mut Vec<Span>) {
-    spans.sort_unstable_by_key(|s| (s.start, s.end, s.width));
-    spans.dedup_by_key(|s| (s.start, s.end));
+/// Sorts `spans` by `(start, end)`.
+pub fn sort_spans(spans: &mut [Span]) {
+    spans.sort_by_key(|s| (s.start, s.end));
 }
 
 /// Drains every remaining span of `iter` into a vector.
@@ -114,15 +112,16 @@ pub fn drain_spans(iter: &mut dyn SpanIterator) -> Vec<Span> {
 #[must_use]
 pub fn accumulate_span_freq(iter: &mut dyn SpanIterator) -> (bool, f64) {
     let mut matched = false;
-    let mut freq = 0.0_f64;
+    let mut freq = 0.0_f32;
     while let Some(s) = iter.next_span() {
         matched = true;
-        freq += 1.0 / (1.0 + f64::from(s.width));
+        // Lucene adds a double to a float: every step is rounded.
+        freq = (f64::from(freq) + 1.0 / (1.0 + f64::from(s.width))) as f32;
     }
-    (matched, freq)
+    (matched, f64::from(freq))
 }
 
-/// Iterator over an already canonical vector of spans.
+/// Iterator over a sorted vector of spans.
 #[derive(Debug, Clone, Default)]
 pub struct VecSpanIterator {
     spans: Vec<Span>,
@@ -130,16 +129,16 @@ pub struct VecSpanIterator {
 }
 
 impl VecSpanIterator {
-    /// Creates an iterator, canonicalizing `spans` first.
+    /// Creates an iterator, sorting `spans` first.
     #[must_use]
     pub fn new(mut spans: Vec<Span>) -> Self {
-        canonicalize(&mut spans);
+        sort_spans(&mut spans);
         Self { spans, idx: 0 }
     }
 
-    /// Creates an iterator assuming `spans` is already canonical.
+    /// Creates an iterator assuming `spans` is already sorted.
     #[must_use]
-    pub const fn from_canonical(spans: Vec<Span>) -> Self {
+    pub const fn from_sorted(spans: Vec<Span>) -> Self {
         Self { spans, idx: 0 }
     }
 }
@@ -160,15 +159,15 @@ pub fn term_spans(positions: &[u32]) -> Vec<Span> {
         .iter()
         .map(|&p| Span::new(p, p.saturating_add(1), 0))
         .collect();
-    canonicalize(&mut out);
+    sort_spans(&mut out);
     out
 }
 
-/// Sorted union of child span lists.
+/// Sorted union of child span lists; a span of two lists comes twice.
 #[must_use]
 pub fn or_spans(children: Vec<Vec<Span>>) -> Vec<Span> {
     let mut out: Vec<Span> = children.into_iter().flatten().collect();
-    canonicalize(&mut out);
+    sort_spans(&mut out);
     out
 }
 
@@ -178,7 +177,7 @@ pub fn first_spans(spans: &[Span], max_end: u32) -> Vec<Span> {
     let mut out = Vec::new();
     for s in spans {
         if s.start >= max_end {
-            // Canonical order: every later span starts at or after `max_end` and so ends after it.
+            // Sorted: every later span starts at or after `max_end` and so ends after it.
             break;
         }
         if s.end <= max_end {
@@ -189,7 +188,8 @@ pub fn first_spans(spans: &[Span], max_end: u32) -> Vec<Span> {
 }
 
 /// Ordered `span_near`: clauses appear in order with non-overlapping spans and
-/// `sum(gaps) <= slop`. Forward-only cursors (Lucene `NearSpansOrdered` stretch/shrink).
+/// `sum(gaps) <= slop`. Every span of the first clause gives at most one match, with the next
+/// spans that fit behind it (Lucene `NearSpansOrdered`): two matches may end at the same place.
 #[must_use]
 pub fn near_ordered(subs: &[Vec<Span>], slop: u32) -> Vec<Span> {
     let k = subs.len();
@@ -212,13 +212,6 @@ pub fn near_ordered(subs: &[Vec<Span>], slop: u32) -> Vec<Span> {
                 }
             }
         }
-        // Shrink: pull earlier clauses as close as possible to the following clause.
-        for i in (0..k - 1).rev() {
-            let next_start = subs[i + 1][idx[i + 1]].start;
-            while idx[i] + 1 < subs[i].len() && subs[i][idx[i] + 1].end <= next_start {
-                idx[i] += 1;
-            }
-        }
         let mut width = 0_u64;
         for i in 0..k - 1 {
             width += u64::from(subs[i + 1][idx[i + 1]].start - subs[i][idx[i]].end);
@@ -235,26 +228,13 @@ pub fn near_ordered(subs: &[Vec<Span>], slop: u32) -> Vec<Span> {
             break;
         }
     }
-    canonicalize(&mut out);
     out
 }
 
 /// Unordered `span_near`: one span per clause, `(max_end - min_start) - sum(len) <= slop`
-/// (Lucene `NearSpansUnordered`). Clauses whose span lists are identical are treated as repeated
-/// clauses and never match the very same span twice.
+/// (Lucene `NearSpansUnordered`). Two equal clauses may match the very same span.
 #[must_use]
 pub fn near_unordered(subs: &[Vec<Span>], slop: u32) -> Vec<Span> {
-    let mut groups = vec![0_usize; subs.len()];
-    for i in 0..subs.len() {
-        groups[i] = (0..i).find(|&j| subs[j] == subs[i]).unwrap_or(i);
-    }
-    near_unordered_grouped(subs, slop, &groups)
-}
-
-/// Unordered `span_near` where `groups[i] == groups[j]` marks clauses `i` and `j` as the same
-/// logical clause (structurally identical queries): such clauses must match distinct spans.
-#[must_use]
-pub fn near_unordered_grouped(subs: &[Vec<Span>], slop: u32, groups: &[usize]) -> Vec<Span> {
     let k = subs.len();
     if k == 0 || subs.iter().any(Vec::is_empty) {
         return Vec::new();
@@ -264,109 +244,80 @@ pub fn near_unordered_grouped(subs: &[Vec<Span>], slop: u32, groups: &[usize]) -
     }
     let mut idx = vec![0_usize; k];
     let mut out = Vec::new();
+    // The end of the window only grows, also when the clause that reached it moved on.
+    let mut max_end = subs.iter().map(|sub| sub[0].end).max().unwrap_or(0);
     loop {
-        let mut min_i = 0;
-        let mut min_start = u32::MAX;
-        let mut max_end = 0_u32;
+        let mut first = 0;
         let mut total_len = 0_i64;
         for (i, sub) in subs.iter().enumerate() {
-            let s = sub[idx[i]];
-            if s.start < min_start {
-                min_start = s.start;
-                min_i = i;
+            let (s, least) = (sub[idx[i]], subs[first][idx[first]]);
+            if (s.start, s.end) < (least.start, least.end) {
+                first = i;
             }
-            max_end = max_end.max(s.end);
             total_len += i64::from(s.end - s.start);
         }
-        let mut distinct = true;
-        'dup: for i in 0..k {
-            for j in (i + 1)..k {
-                if groups.get(i) == groups.get(j) && subs[i][idx[i]] == subs[j][idx[j]] {
-                    distinct = false;
-                    break 'dup;
-                }
-            }
-        }
-        let width = (i64::from(max_end) - i64::from(min_start) - total_len).max(0);
-        if distinct && width <= i64::from(slop) {
+        let min_start = subs[first][idx[first]].start;
+        if i64::from(max_end) - i64::from(min_start) - total_len <= i64::from(slop) {
             // Lucene `NearSpansUnordered.width()` is the whole extent of the window, not the
             // gap that `slop` limits, so a perfectly adjacent pair still scores as 1 / (1 + 2).
             out.push(Span::new(min_start, max_end, max_end - min_start));
         }
-        idx[min_i] += 1;
-        if idx[min_i] >= subs[min_i].len() {
+        idx[first] += 1;
+        let Some(next) = subs[first].get(idx[first]) else {
             break;
-        }
+        };
+        max_end = max_end.max(next.end);
     }
-    canonicalize(&mut out);
     out
 }
 
-/// `span_not`: keeps `include` spans NOT overlapping any `[e.start - pre, e.end + post)`.
+/// `span_not`: keeps `include` spans without an `exclude` span that overlaps them, their `pre`
+/// positions before or their `post` positions after.
 #[must_use]
 pub fn not_spans(include: &[Span], exclude: &[Span], pre: u32, post: u32) -> Vec<Span> {
-    if exclude.is_empty() {
-        return include.to_vec();
-    }
-    // `exclude` is canonical (sorted by start): prefix maxima of `end` answer
-    // "does any exclude with start - pre < inc.end also satisfy end + post > inc.start".
-    let mut prefix_max_end = Vec::with_capacity(exclude.len());
-    let mut m = 0_u32;
-    for e in exclude {
-        m = m.max(e.end);
-        prefix_max_end.push(m);
-    }
+    let mut at = 0;
     include
         .iter()
         .filter(|inc| {
-            let bound = i64::from(inc.end) + i64::from(pre);
-            let n = exclude.partition_point(|e| i64::from(e.start) < bound);
-            let overlapped =
-                n > 0 && i64::from(prefix_max_end[n - 1]) + i64::from(post) > i64::from(inc.start);
-            !overlapped
+            while exclude
+                .get(at)
+                .is_some_and(|e| i64::from(e.end) <= i64::from(inc.start) - i64::from(pre))
+            {
+                at += 1;
+            }
+            exclude
+                .get(at)
+                .is_none_or(|e| i64::from(e.start) - i64::from(post) >= i64::from(inc.end))
         })
         .copied()
         .collect()
 }
 
-/// `span_containing`: emits `big` spans containing at least one `little` span.
+/// `span_containing`: emits `big` spans that contain a `little` span. Like Lucene, only the first
+/// `little` span that does not start before the `big` one is looked at.
 #[must_use]
 pub fn containing_spans(little: &[Span], big: &[Span]) -> Vec<Span> {
-    if little.is_empty() {
-        return Vec::new();
-    }
-    let mut suffix_min_end = vec![u32::MAX; little.len()];
-    let mut m = u32::MAX;
-    for (i, l) in little.iter().enumerate().rev() {
-        m = m.min(l.end);
-        suffix_min_end[i] = m;
-    }
     big.iter()
         .filter(|b| {
             let i = little.partition_point(|l| l.start < b.start);
-            i < little.len() && suffix_min_end[i] <= b.end
+            little.get(i).is_some_and(|l| l.end <= b.end)
         })
         .copied()
         .collect()
 }
 
-/// `span_within`: emits `little` spans enclosed by at least one `big` span.
+/// `span_within`: emits `little` spans enclosed by a `big` span. Like Lucene, only the first `big`
+/// span that ends late enough is looked at.
 #[must_use]
 pub fn within_spans(little: &[Span], big: &[Span]) -> Vec<Span> {
-    if big.is_empty() {
-        return Vec::new();
-    }
-    let mut prefix_max_end = Vec::with_capacity(big.len());
-    let mut m = 0_u32;
-    for b in big {
-        m = m.max(b.end);
-        prefix_max_end.push(m);
-    }
+    let mut at = 0;
     little
         .iter()
         .filter(|l| {
-            let n = big.partition_point(|b| b.start <= l.start);
-            n > 0 && prefix_max_end[n - 1] >= l.end
+            while big.get(at).is_some_and(|b| b.end < l.end) {
+                at += 1;
+            }
+            big.get(at).is_some_and(|b| b.start <= l.start)
         })
         .copied()
         .collect()
@@ -420,7 +371,7 @@ impl TermSpanIterator {
     /// Creates a leaf iterator from token `positions` (any order, duplicates allowed).
     #[must_use]
     pub fn new(positions: &[u32]) -> Self {
-        Self(VecSpanIterator::from_canonical(term_spans(positions)))
+        Self(VecSpanIterator::from_sorted(term_spans(positions)))
     }
 }
 
@@ -432,43 +383,29 @@ impl OrSpanIterator {
             .iter_mut()
             .map(|c| drain_spans(c.as_mut()))
             .collect();
-        Self(VecSpanIterator::from_canonical(or_spans(lists)))
+        Self(VecSpanIterator::from_sorted(or_spans(lists)))
     }
 }
 
 impl NearSpanIterator {
     /// Builds ordered (`in_order`) or unordered proximity matches over `children`.
     #[must_use]
-    pub fn new(children: Vec<Box<dyn SpanIterator>>, slop: u32, in_order: bool) -> Self {
-        Self::with_groups(children, slop, in_order, None)
-    }
-
-    /// Like [`Self::new`], with explicit unordered duplicate-clause `groups` (see
-    /// [`near_unordered_grouped`]); `None` groups clauses by identical span lists.
-    #[must_use]
-    pub fn with_groups(
-        mut children: Vec<Box<dyn SpanIterator>>,
-        slop: u32,
-        in_order: bool,
-        groups: Option<&[usize]>,
-    ) -> Self {
+    pub fn new(mut children: Vec<Box<dyn SpanIterator>>, slop: u32, in_order: bool) -> Self {
         let lists: Vec<Vec<Span>> = children
             .iter_mut()
             .map(|c| drain_spans(c.as_mut()))
             .collect();
         let spans = if in_order {
             near_ordered(&lists, slop)
-        } else if let Some(g) = groups {
-            near_unordered_grouped(&lists, slop, g)
         } else {
             near_unordered(&lists, slop)
         };
-        Self(VecSpanIterator::from_canonical(spans))
+        Self(VecSpanIterator::from_sorted(spans))
     }
 }
 
 impl NotSpanIterator {
-    /// Excludes `include` spans overlapping the padded `exclude` spans.
+    /// Keeps the `include` spans that [`not_spans`] keeps.
     #[must_use]
     pub fn new(
         mut include: Box<dyn SpanIterator>,
@@ -478,7 +415,7 @@ impl NotSpanIterator {
     ) -> Self {
         let inc = drain_spans(include.as_mut());
         let exc = drain_spans(exclude.as_mut());
-        Self(VecSpanIterator::from_canonical(not_spans(
+        Self(VecSpanIterator::from_sorted(not_spans(
             &inc, &exc, pre, post,
         )))
     }
@@ -489,9 +426,7 @@ impl FirstSpanIterator {
     #[must_use]
     pub fn new(mut inner: Box<dyn SpanIterator>, max_end: u32) -> Self {
         let spans = drain_spans(inner.as_mut());
-        Self(VecSpanIterator::from_canonical(first_spans(
-            &spans, max_end,
-        )))
+        Self(VecSpanIterator::from_sorted(first_spans(&spans, max_end)))
     }
 }
 
@@ -501,7 +436,7 @@ impl ContainingSpanIterator {
     pub fn new(mut little: Box<dyn SpanIterator>, mut big: Box<dyn SpanIterator>) -> Self {
         let l = drain_spans(little.as_mut());
         let b = drain_spans(big.as_mut());
-        Self(VecSpanIterator::from_canonical(containing_spans(&l, &b)))
+        Self(VecSpanIterator::from_sorted(containing_spans(&l, &b)))
     }
 }
 
@@ -511,7 +446,7 @@ impl WithinSpanIterator {
     pub fn new(mut little: Box<dyn SpanIterator>, mut big: Box<dyn SpanIterator>) -> Self {
         let l = drain_spans(little.as_mut());
         let b = drain_spans(big.as_mut());
-        Self(VecSpanIterator::from_canonical(within_spans(&l, &b)))
+        Self(VecSpanIterator::from_sorted(within_spans(&l, &b)))
     }
 }
 
@@ -650,8 +585,6 @@ enum Node {
         clauses: Vec<Node>,
         slop: u32,
         in_order: bool,
-        /// Structural-duplicate clause groups (unordered distinctness guard).
-        groups: Vec<usize>,
     },
     Or(Vec<Node>),
     Not {
@@ -739,17 +672,10 @@ fn prepare(
                 }
                 clauses.push(p);
             }
-            let mut groups = vec![0_usize; n.clauses.len()];
-            for i in 0..n.clauses.len() {
-                groups[i] = (0..i)
-                    .find(|&j| n.clauses[j].canonical_eq(&n.clauses[i]))
-                    .unwrap_or(i);
-            }
             Node::Near {
                 clauses,
                 slop: n.slop,
                 in_order: n.in_order,
-                groups,
             }
         }
         SpanQuery::Or(o) => {
@@ -951,15 +877,9 @@ impl<'a> PosReaders<'a> {
                 clauses,
                 slop,
                 in_order,
-                groups,
             } => {
                 let kids = self.build_all(clauses, leaves, doc_id)?;
-                Box::new(NearSpanIterator::with_groups(
-                    kids,
-                    *slop,
-                    *in_order,
-                    Some(groups),
-                ))
+                Box::new(NearSpanIterator::new(kids, *slop, *in_order))
             }
             Node::Or(clauses) => {
                 let kids = self.build_all(clauses, leaves, doc_id)?;
@@ -1180,10 +1100,9 @@ mod tests {
     }
 
     #[test]
-    fn canonicalize_sorts_and_dedups_keeping_min_width() {
-        let mut v = vec![Span::new(2, 3, 5), Span::new(0, 1, 0), Span::new(2, 3, 1)];
-        canonicalize(&mut v);
-        assert_eq!(v, vec![Span::new(0, 1, 0), Span::new(2, 3, 1)]);
+    fn a_span_of_two_clauses_counts_twice() {
+        let v = or_spans(vec![terms(&[2]), terms(&[0, 2])]);
+        assert_eq!(se(&v), vec![(0, 1), (2, 3), (2, 3)]);
     }
 
     #[test]
@@ -1197,6 +1116,18 @@ mod tests {
     }
 
     #[test]
+    fn every_start_of_an_ordered_near_counts() {
+        // Three starts share the end at 18; each one counts with its own width.
+        let a = terms(&[15, 16, 17, 19, 24]);
+        let b = terms(&[18, 20, 27]);
+        let spans = near_ordered(&[a, b], 2);
+        assert_eq!(
+            spans.iter().map(|s| (s.start, s.width)).collect::<Vec<_>>(),
+            vec![(15, 2), (16, 1), (17, 0), (19, 0), (24, 2)]
+        );
+    }
+
+    #[test]
     fn ordered_near_rejects_reverse_order() {
         let a = terms(&[5]);
         let b = terms(&[2]);
@@ -1204,13 +1135,13 @@ mod tests {
     }
 
     #[test]
-    fn unordered_near_accepts_reverse_and_distinct_same_term() {
+    fn unordered_near_accepts_reverse_and_the_same_span_twice() {
         let a = terms(&[5]);
         let b = terms(&[2]);
         let m = near_unordered(&[a, b], 2);
         assert_eq!(m, vec![Span::new(2, 6, 4)]);
         let x = terms(&[3]);
-        assert!(near_unordered(&[x.clone(), x], 5).is_empty());
+        assert_eq!(near_unordered(&[x.clone(), x], 0), vec![Span::new(3, 4, 1)]);
     }
 
     #[test]
@@ -1242,11 +1173,11 @@ mod tests {
         let inc = terms(&[5]);
         let exc = terms(&[7]);
         assert_eq!(not_spans(&inc, &exc, 0, 0).len(), 1);
-        assert_eq!(not_spans(&inc, &exc, 2, 0).len(), 0);
-        assert_eq!(not_spans(&inc, &exc, 1, 0).len(), 1);
-        let exc = terms(&[3]);
         assert_eq!(not_spans(&inc, &exc, 0, 2).len(), 0);
-        assert_eq!(not_spans(&inc, &exc, 0, 1).len(), 1);
+        assert_eq!(not_spans(&inc, &exc, 2, 1).len(), 1);
+        let exc = terms(&[3]);
+        assert_eq!(not_spans(&inc, &exc, 2, 0).len(), 0);
+        assert_eq!(not_spans(&inc, &exc, 1, 2).len(), 1);
     }
 
     #[test]

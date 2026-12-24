@@ -1,11 +1,11 @@
 //! `numeric_type` of a sort clause: the values of a number or date field are read as another type
 //! before they are reduced to a sort key and compared.
 
+use quorix_common::sort_mode::{reduce_f64, reduce_i64};
 use quorix_index::decode_scaled_float;
 
 use crate::request::{SortMode, SortSpec};
 use crate::response::SortValue;
-use crate::sort::{reduce_f64, reduce_i64};
 
 const NANOS_PER_MILLI: i64 = 1_000_000;
 

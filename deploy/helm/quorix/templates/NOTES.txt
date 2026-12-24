@@ -1,0 +1,8 @@
+{{- $full := include "quorix.fullname" . -}}
+Wait for the pods:  kubectl -n {{ .Release.Namespace }} rollout status statefulset/{{ $full }}
+{{- if and .Release.IsUpgrade (ge (int .Values.replicaCount) 3) }}
+
+If this upgrade raised a single node to a cluster, restart the first pod once; the new pods wait for it:
+
+  kubectl -n {{ .Release.Namespace }} delete pod {{ $full }}-0
+{{- end }}

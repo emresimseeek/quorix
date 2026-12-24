@@ -415,13 +415,17 @@ enum StepOutcome {
     MainReturn(RegValue),
 }
 
+fn constant_str(program: &CompiledBytecode, index: u32) -> Result<&str, ScriptError> {
+    match program.constants.get(index as usize) {
+        Some(Constant::Str(text)) => Ok(text.as_str()),
+        _ => Err(ScriptError::IllegalState),
+    }
+}
+
 impl<'a, 'i> Executor<'a, 'i> {
     fn run(&mut self) -> Result<RegValue, ScriptError> {
-        let main = self
-            .program
-            .chunks
-            .first()
-            .ok_or(ScriptError::IllegalState)?;
+        let program = self.program;
+        let main = program.chunks.first().ok_or(ScriptError::IllegalState)?;
         let registers = vec![RegValue::Null; usize::from(main.register_count)];
         self.frames.push(Frame {
             chunk_id: 0,
@@ -436,13 +440,13 @@ impl<'a, 'i> Executor<'a, 'i> {
     }
 
     fn run_until_depth(&mut self, stop_depth: usize) -> Result<RegValue, ScriptError> {
+        let program = self.program;
         loop {
             let (chunk_id, pc) = {
                 let frame = self.frames.last().ok_or(ScriptError::IllegalState)?;
                 (frame.chunk_id, frame.pc)
             };
-            let chunk = self
-                .program
+            let chunk = program
                 .chunks
                 .get(chunk_id)
                 .ok_or(ScriptError::IllegalState)?;
@@ -460,7 +464,6 @@ impl<'a, 'i> Executor<'a, 'i> {
             let instruction = chunk
                 .instructions
                 .get(pc)
-                .cloned()
                 .ok_or(ScriptError::IllegalState)?;
             if let Some(frame) = self.frames.last_mut() {
                 frame.pc = pc + 1;
@@ -603,11 +606,17 @@ impl<'a, 'i> Executor<'a, 'i> {
 
     fn reg(&self, idx: u16) -> Result<RegValue, ScriptError> {
         let frame = self.frames.last().ok_or(ScriptError::IllegalState)?;
-        frame
+        let value = frame
             .regs
             .get(usize::from(idx))
-            .cloned()
-            .ok_or(ScriptError::IllegalState)
+            .ok_or(ScriptError::IllegalState)?;
+        Ok(match value {
+            RegValue::Bool(v) => RegValue::Bool(*v),
+            RegValue::I32(v) => RegValue::I32(*v),
+            RegValue::I64(v) => RegValue::I64(*v),
+            RegValue::F64(v) => RegValue::F64(*v),
+            other => other.clone(),
+        })
     }
 
     fn set_reg(&mut self, idx: u16, value: RegValue) -> Result<(), ScriptError> {
@@ -618,13 +627,6 @@ impl<'a, 'i> Executor<'a, 'i> {
             .ok_or(ScriptError::IllegalState)?;
         *slot = value;
         Ok(())
-    }
-
-    fn constant_str(&self, index: u32) -> Result<&str, ScriptError> {
-        match self.program.constants.get(index as usize) {
-            Some(Constant::Str(text)) => Ok(text.as_str()),
-            _ => Err(ScriptError::IllegalState),
-        }
     }
 
     fn load_string_constant(&mut self, index: u32) -> Result<DefValue, ScriptError> {
@@ -665,8 +667,8 @@ impl<'a, 'i> Executor<'a, 'i> {
         self.inputs.security.unwrap_or(&self.security_default)
     }
 
-    fn step(&mut self, instruction: Instruction) -> Result<StepOutcome, ScriptError> {
-        match instruction {
+    fn step(&mut self, instruction: &Instruction) -> Result<StepOutcome, ScriptError> {
+        match *instruction {
             Instruction::LoadNull { dst } => {
                 self.set_reg(dst, RegValue::Null)?;
             }
@@ -721,9 +723,9 @@ impl<'a, 'i> Executor<'a, 'i> {
                 self.set_reg(dst, value)?;
             }
             Instruction::LoadStaticField { dst, owner, field } => {
-                let owner = self.constant_str(owner)?.to_owned();
-                let field = self.constant_str(field)?.to_owned();
-                let value = self.static_field(&owner, &field)?;
+                let owner = constant_str(self.program, owner)?;
+                let field = constant_str(self.program, field)?;
+                let value = self.static_field(owner, field)?;
                 self.set_reg(dst, value)?;
             }
             Instruction::UnaryTyped { dst, op, kind, src } => {
@@ -818,39 +820,41 @@ impl<'a, 'i> Executor<'a, 'i> {
             Instruction::CallUser {
                 dst,
                 function,
-                args,
+                ref args,
             } => {
-                self.call_user(dst, function, &args)?;
+                self.call_user(dst, function, args)?;
             }
-            Instruction::CallStatic { dst, call, args } => {
-                let site = self
-                    .program
+            Instruction::CallStatic {
+                dst,
+                call,
+                ref args,
+            } => {
+                let program = self.program;
+                let site = program
                     .call_sites
                     .get(call as usize)
-                    .cloned()
                     .ok_or(ScriptError::IllegalState)?;
                 let mut values = Vec::with_capacity(args.len());
-                for arg in args {
+                for &arg in args {
                     values.push(self.reg(arg)?);
                 }
-                let result = self.invoke_static(&site, &values)?;
+                let result = self.invoke_static(site, &values)?;
                 self.set_reg(dst, result)?;
             }
             Instruction::CallMethod {
                 dst,
                 call,
                 receiver,
-                args,
+                ref args,
             } => {
-                let site = self
-                    .program
+                let program = self.program;
+                let site = program
                     .call_sites
                     .get(call as usize)
-                    .cloned()
                     .ok_or(ScriptError::IllegalState)?;
                 let receiver_value = self.reg(receiver)?;
                 let mut values = Vec::with_capacity(args.len());
-                for arg in args {
+                for &arg in args {
                     values.push(self.reg(arg)?);
                 }
                 if let RegValue::Def(def) = receiver_value
@@ -877,16 +881,16 @@ impl<'a, 'i> Executor<'a, 'i> {
                     }
                     return Ok(StepOutcome::Continue);
                 }
-                let result = self.invoke_method(&site, receiver_value, &values)?;
+                let result = self.invoke_method(site, receiver_value, &values)?;
                 self.set_reg(dst, result)?;
             }
             Instruction::MakeClosure {
                 dst,
                 function,
-                captures,
+                ref captures,
             } => {
                 let mut cap_values = Vec::with_capacity(captures.len());
-                for cap in captures {
+                for &cap in captures {
                     let val = self.reg(cap)?;
                     cap_values.push(box_value(val)?);
                 }
@@ -895,8 +899,8 @@ impl<'a, 'i> Executor<'a, 'i> {
             }
             Instruction::GetMember { dst, object, name } => {
                 let object_value = self.reg(object)?;
-                let name = self.constant_str(name)?.to_owned();
-                let result = self.get_member(object_value, &name)?;
+                let name = constant_str(self.program, name)?;
+                let result = self.get_member(object_value, name)?;
                 self.set_reg(dst, result)?;
             }
             Instruction::SetMember {
@@ -905,9 +909,9 @@ impl<'a, 'i> Executor<'a, 'i> {
                 value,
             } => {
                 let object_value = self.reg(object)?;
-                let name = self.constant_str(name)?.to_owned();
+                let name = constant_str(self.program, name)?;
                 let value = self.reg(value)?;
-                self.set_member(object_value, &name, value)?;
+                self.set_member(object_value, name, value)?;
             }
             Instruction::GetIndex { dst, object, index } => {
                 let object_value = self.reg(object)?;
@@ -985,14 +989,14 @@ impl<'a, 'i> Executor<'a, 'i> {
             Instruction::NewObject {
                 dst,
                 type_name,
-                args,
+                ref args,
             } => {
-                let name = self.constant_str(type_name)?.to_owned();
+                let name = constant_str(self.program, type_name)?;
                 let mut values = Vec::with_capacity(args.len());
-                for arg in args {
+                for &arg in args {
                     values.push(self.reg(arg)?);
                 }
-                let result = self.new_object(&name, &values)?;
+                let result = self.new_object(name, &values)?;
                 self.set_reg(dst, result)?;
             }
             Instruction::InstanceOf {
@@ -1001,8 +1005,8 @@ impl<'a, 'i> Executor<'a, 'i> {
                 type_name,
             } => {
                 let value = self.reg(src)?;
-                let type_name = self.constant_str(type_name)?.to_owned();
-                let result = self.instance_of(&value, &type_name);
+                let type_name = constant_str(self.program, type_name)?;
+                let result = self.instance_of(&value, type_name);
                 self.set_reg(dst, RegValue::Bool(result))?;
             }
             Instruction::IterInit { dst, src } => {

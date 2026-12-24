@@ -100,8 +100,18 @@ cluster without persistent volumes, and a cluster with security but without tran
 - a 60 second grace period, in which the node tells the cluster that it leaves.
 
 Readiness means "joined", not "green": after a restart the node is ready before its copies are rebuilt.
-Every pod is a voter; use 3 or 5. A single-node release can be raised to three: the first pod keeps its
-data. Render and check the chart with `sh deploy/helm/check.sh` (needs only Docker).
+Every pod is a voter; use 3 or 5. A single-node release can be raised to three, and the first pod keeps its
+data. Kubernetes does not restart that pod by itself: the new pods are not ready before they have found it,
+and it does not listen for them before it is restarted. So delete it once after the upgrade:
+
+```bash
+helm upgrade quorix deploy/helm/quorix --reuse-values --set replicaCount=3
+kubectl delete pod quorix-0
+kubectl rollout status statefulset/quorix
+```
+
+Render and check the chart with `sh deploy/helm/check.sh` (needs only Docker).
+`bash deploy/helm/test-k8s.sh` installs it on a throwaway Kubernetes cluster in Docker.
 
 ## Security and TLS
 
@@ -218,12 +228,23 @@ let it retry or use several nodes. For an upgrade replace the binary or image be
 `--set cluster.updatePartition=3` together with the new `image.tag`, then lower it to 2, 1 and 0, waiting for
 `green` after each step; with the default `0` Kubernetes goes on as soon as a pod has joined.
 
+A node never gets index files from a node of a newer version. If a node that still runs the old version crashes or
+gets a new copy during the upgrade, that copy waits and the cluster stays `yellow`. `_cat/shards` then shows only
+replicas on nodes with the old version as not started: go on and upgrade one of these nodes next.
+
 ## Backup
 
 Use the snapshot API. A repository of type `fs` is a directory that every node can write to under the same
 path, for example a network volume; name its parent in `path.repo` of every node. The user that runs Quorix must
-be allowed to write there: in the image that is uid 65532, so `chown 65532:65532` the directory once. The Helm
-chart has no value for such a directory yet; use the migration tool below there.
+be allowed to write there: in the image that is uid 65532, so `chown 65532:65532` the directory once.
+
+Helm: create a volume claim with the access mode `ReadWriteMany` and name it; every pod mounts it and has it in
+`path.repo`. The pods restart one by one. Shares that ignore `fsGroup`, often NFS, need the `chown` too. The
+location in the example below is then `/var/lib/quorix/snapshots/quorix`.
+
+```bash
+helm upgrade quorix deploy/helm/quorix --reset-then-reuse-values --set snapshot.existingClaim=quorix-snapshots
+```
 
 ```bash
 curl -XPUT localhost:9200/_snapshot/backup -H 'content-type: application/json' \

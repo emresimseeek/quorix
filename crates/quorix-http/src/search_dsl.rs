@@ -1453,6 +1453,18 @@ pub fn parse_search_request_with_limit(
     };
 
     apply_params(params, &mut request, &mut omit_total)?;
+    // The best score first is what a search does without a sort: its hits show no sort values.
+    if let [only] = request.sort.as_slice()
+        && only.field == SortField::Score
+        && only.order == SortOrder::Desc
+    {
+        request.sort.clear();
+        if request.search_after.is_some() {
+            return Err(QuorixError::IllegalArgument {
+                reason: "Sort must contain at least one field.".to_owned(),
+            });
+        }
+    }
     match params.get("search_type").map(String::as_str) {
         None | Some("query_then_fetch") => {}
         Some("dfs_query_then_fetch") => request.dfs_statistics = true,
@@ -1626,7 +1638,10 @@ fn apply_body(
                     .as_bool()
                     .ok_or_else(|| parse_err("[track_scores] must be a boolean"))?;
             }
-            "_source" => request.source_filter = parse_source_value(value)?,
+            "_source" => {
+                request.source_filter = parse_source_value(value)?;
+                request.source_requested = true;
+            }
             "stored_fields" => request.stored_fields = Some(string_list(value, "stored_fields")?),
             "docvalue_fields" => request.docvalue_fields = docvalue_fields(value)?,
             "terminate_after" => {
@@ -1881,6 +1896,7 @@ fn apply_params(
         || params.contains_key("_source_exclude")
     {
         request.source_filter = source_filter_from_params(params, SourceFilter::All);
+        request.source_requested = true;
         if let SourceFilter::Filtered { includes, excludes } = &request.source_filter
             && let Some(both) = includes.iter().find(|inc| excludes.contains(inc))
         {
@@ -2219,6 +2235,11 @@ fn parse_query_bytes_compat(bytes: &[u8]) -> QuorixResult<Query> {
     }
 }
 
+/// Whether the text can name a stored script; keeps other requests from being parsed twice.
+fn names_a_stored_script(body: &[u8]) -> bool {
+    body.windows(4).any(|w| w == b"\"id\"") && body.windows(7).any(|w| w == b"script\"")
+}
+
 /// Rewrites stored-script `{"id": "...", "params": {...}}` objects in a search request body
 /// into inline `{"source": "...", "lang": "...", "params": {...}}` specs so the query/script
 /// engines can compile them.
@@ -2229,10 +2250,7 @@ where
     if body.iter().all(u8::is_ascii_whitespace) {
         return Ok(None);
     }
-    // Fast path: avoid DOM parsing when no stored-script id is present.
-    let has_id = body.windows(4).any(|w| w == b"\"id\"");
-    let has_script = body.windows(7).any(|w| w == b"script\"");
-    if !has_id || !has_script {
+    if !names_a_stored_script(body) {
         return Ok(None);
     }
     let mut value: serde_json::Value =
@@ -2255,16 +2273,25 @@ where
         })
 }
 
-/// Id of a stored script that a `scripted_metric` names and nobody has stored: after
+/// Id of a stored script that the request names and nobody has stored: after
 /// [`rewrite_stored_scripts_in_body`] every script object that was found has lost its `id`.
-pub(crate) fn missing_metric_script(body: &[u8]) -> Option<String> {
+pub(crate) fn missing_stored_script(body: &[u8]) -> Option<String> {
     fn find(value: &serde_json::Value) -> Option<String> {
         match value {
             serde_json::Value::Object(map) => map.iter().find_map(|(key, value)| {
                 let script = matches!(
                     key.as_str(),
-                    "init_script" | "map_script" | "combine_script" | "reduce_script"
-                );
+                    "script"
+                        | "minimum_should_match_script"
+                        | "init_script"
+                        | "map_script"
+                        | "combine_script"
+                        | "reduce_script"
+                ) && value.as_object().is_some_and(|script| {
+                    script
+                        .keys()
+                        .all(|k| matches!(k.as_str(), "id" | "lang" | "params" | "options"))
+                });
                 match value.get("id").and_then(serde_json::Value::as_str) {
                     Some(id) if script => Some(id.to_owned()),
                     _ => find(value),
@@ -2274,8 +2301,7 @@ pub(crate) fn missing_metric_script(body: &[u8]) -> Option<String> {
             _ => None,
         }
     }
-    let name = b"\"scripted_metric\"";
-    if !body.windows(name.len()).any(|w| w == name) {
+    if !names_a_stored_script(body) {
         return None;
     }
     find(&serde_json::from_slice(body).ok()?)
@@ -2900,6 +2926,29 @@ fn write_extra(out: &mut Vec<u8>, value: &serde_json::Value) {
     }
 }
 
+/// Writes the named extra members of a hit, each with the comma before it.
+fn write_named_extras(
+    out: &mut Vec<u8>,
+    extras: Option<&serde_json::Map<String, serde_json::Value>>,
+    names: &[&str],
+) {
+    let Some(extras) = extras else { return };
+    for name in names {
+        if let Some(value) = extras.get(*name) {
+            out.push(b',');
+            write_key(out, name);
+            write_extra(out, value);
+        }
+    }
+}
+
+/// Extra members of a hit that stand between `_id` and `_score`, in the order of a response.
+const EXTRAS_BEFORE_SCORE: [&str; 4] = ["_nested", "_version", "_seq_no", "_primary_term"];
+/// Extra members that stand between `_score` and `_source`.
+const EXTRAS_BEFORE_SOURCE: [&str; 2] = ["_ignored", "_routing"];
+/// Extra members that name the shard; they open the hit.
+const EXTRAS_OF_SHARD: [&str; 2] = ["_shard", "_node"];
+
 /// Writes the `hits` object of a search response.
 pub(crate) fn write_hits(out: &mut Vec<u8>, result: &EngineSearchResult, omit_total: bool) {
     let resp = &result.response;
@@ -2925,7 +2974,18 @@ pub(crate) fn write_hits(out: &mut Vec<u8>, result: &EngineSearchResult, omit_to
         if i > 0 {
             out.push(b',');
         }
-        out.extend_from_slice(b"{\"_index\":");
+        let extras = result.hit_extras.get(i).and_then(Option::as_ref);
+        out.push(b'{');
+        if let Some(extras) = extras {
+            for name in EXTRAS_OF_SHARD {
+                if let Some(value) = extras.get(name) {
+                    write_key(out, name);
+                    write_extra(out, value);
+                    out.push(b',');
+                }
+            }
+        }
+        out.extend_from_slice(b"\"_index\":");
         write_json_str(
             out,
             result
@@ -2937,29 +2997,39 @@ pub(crate) fn write_hits(out: &mut Vec<u8>, result: &EngineSearchResult, omit_to
             out.extend_from_slice(b",\"_id\":");
             write_json_str(out, &hit.id);
         }
+        write_named_extras(out, extras, &EXTRAS_BEFORE_SCORE);
         out.extend_from_slice(b",\"_score\":");
         match hit.score {
             Some(s) => write_f32(out, s),
             None => out.extend_from_slice(b"null"),
         }
+        write_named_extras(out, extras, &EXTRAS_BEFORE_SOURCE);
         if let Some(source) = &hit.source {
             out.extend_from_slice(b",\"_source\":");
             out.extend_from_slice(source);
-        }
-        if !hit.sort.is_empty() {
-            out.extend_from_slice(b",\"sort\":");
-            write_fragment(out, &hit.sort);
         }
         if !hit.fields.is_empty() {
             out.extend_from_slice(b",\"fields\":");
             write_fragment(out, &hit.fields);
         }
+        write_named_extras(out, extras, &["highlight"]);
+        if !hit.sort.is_empty() {
+            out.extend_from_slice(b",\"sort\":");
+            write_fragment(out, &hit.sort);
+        }
+        write_named_extras(out, extras, &["matched_queries"]);
         if let Some(explanation) = &hit.explanation {
             out.extend_from_slice(b",\"_explanation\":");
             write_fragment(out, explanation);
         }
-        if let Some(Some(extras)) = result.hit_extras.get(i) {
-            for (key, value) in extras {
+        for (key, value) in extras.into_iter().flatten() {
+            let written = EXTRAS_OF_SHARD
+                .iter()
+                .chain(&EXTRAS_BEFORE_SCORE)
+                .chain(&EXTRAS_BEFORE_SOURCE)
+                .chain(&["highlight", "matched_queries"])
+                .any(|name| name == key);
+            if !written {
                 out.push(b',');
                 write_key(out, key);
                 write_extra(out, value);
@@ -3118,6 +3188,22 @@ mod tests {
 
     fn no_params() -> BTreeMap<String, String> {
         BTreeMap::new()
+    }
+
+    #[test]
+    fn a_sort_by_the_best_score_is_no_sort() {
+        let parse = |body: &str| parse_search_request(body.as_bytes(), &BTreeMap::new());
+        for body in [r#"{"sort": ["_score"]}"#, r#"{"sort": {"_score": "desc"}}"#] {
+            assert!(parse(body).expect("sort").request.sort.is_empty(), "{body}");
+        }
+        for (body, clauses) in [
+            (r#"{"sort": [{"_score": "asc"}]}"#, 1),
+            (r#"{"sort": ["_score", "_doc"]}"#, 2),
+        ] {
+            let sort = parse(body).expect("sort").request.sort;
+            assert_eq!(sort.len(), clauses, "{body}");
+        }
+        assert!(parse(r#"{"sort": ["_score"], "search_after": [1.0]}"#).is_err());
     }
 
     #[test]

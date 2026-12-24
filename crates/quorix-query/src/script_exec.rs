@@ -1178,6 +1178,8 @@ pub struct CompiledSearchScript {
     tier0: CompiledBytecode,
     tier1: Option<CompiledTier1>,
     tier1_attempted: bool,
+    /// Instructions the interpreter has run so far.
+    tier0_steps: u64,
     /// `Some(true)` when a referenced field is a date or unsigned type: those values are
     /// objects (`ZonedDateTime`, `BigInteger`) that only Tier-0 models, so Tier-1 is skipped.
     /// `None` until every referenced field has been seen in some segment.
@@ -1188,8 +1190,17 @@ pub struct CompiledSearchScript {
     jit: Tier1JitEngine,
     tracker: InvocationTracker,
     arena: ScriptArena,
+    /// The arena with nothing but `params`, and the map in it.
+    params_image: Option<(quorix_painless::ArenaImage, DefValue)>,
     used_tier1: bool,
 }
+
+/// Largest `params` that is kept as an image; a larger one is built for every document.
+const PARAMS_IMAGE_MAX: usize = 4096;
+
+/// Interpreted instructions after which a script is compiled to native code, whatever the number
+/// of documents.
+const PROMOTION_STEPS: u64 = 20_000;
 
 impl CompiledSearchScript {
     /// Compiles `spec` to Tier-0 bytecode immediately.
@@ -1270,12 +1281,14 @@ impl CompiledSearchScript {
             tier0,
             tier1: None,
             tier1_attempted: false,
+            tier0_steps: 0,
             tier1_blocked: None,
             tier1_field_resolved: Vec::new(),
             vm: Tier0Vm::new(),
             jit: Tier1JitEngine::new(),
             tracker: InvocationTracker::new(),
             arena,
+            params_image: None,
             used_tier1: false,
         })
     }
@@ -1296,7 +1309,13 @@ impl CompiledSearchScript {
     /// [`DEFAULT_PROMOTION_DOC_THRESHOLD`]. Falls back transparently to Tier-0 if the script
     /// uses a construct unsupported by the JIT backend.
     pub fn maybe_promote_tier1(&mut self, live_doc_count: u64) {
-        if self.tier1_attempted || live_doc_count <= DEFAULT_PROMOTION_DOC_THRESHOLD {
+        if live_doc_count > DEFAULT_PROMOTION_DOC_THRESHOLD {
+            self.promote_tier1();
+        }
+    }
+
+    fn promote_tier1(&mut self) {
+        if self.tier1_attempted {
             return;
         }
         self.tier1_attempted = true;
@@ -1462,6 +1481,75 @@ impl CompiledSearchScript {
         Ok(emitted)
     }
 
+    /// Resets the arena and puts `params` into it. Without values of the document the map is the
+    /// same every time, so it is copied from the first run.
+    fn load_params(&mut self, extra: &[(String, ScriptParam)]) -> QuorixResult<DefValue> {
+        if !extra.is_empty() {
+            self.arena.reset();
+            return build_params_map(&mut self.arena, &self.params, extra);
+        }
+        if let Some((image, params)) = &self.params_image {
+            self.arena.restore(image).map_err(map_script_err)?;
+            return Ok(*params);
+        }
+        self.arena.reset();
+        let params = build_params_map(&mut self.arena, &self.params, extra)?;
+        self.params_image = self
+            .arena
+            .image(PARAMS_IMAGE_MAX)
+            .map(|image| (image, params));
+        Ok(params)
+    }
+
+    /// Runs the script on native code when it has some, else in the interpreter.
+    fn run(
+        &mut self,
+        provider: Option<&dyn DocValuesProvider>,
+        inputs: &Tier0Inputs<'_>,
+    ) -> QuorixResult<quorix_painless::ExecutionOutput> {
+        // A script with long loops pays for its compilation on a few documents.
+        if self.tier0_steps > PROMOTION_STEPS {
+            self.promote_tier1();
+        }
+        let run_tier1 = self.tier1_allowed(provider);
+        let output = if run_tier1 && let Some(ref t1) = self.tier1 {
+            self.used_tier1 = true;
+            self.jit
+                .execute(t1, &mut self.arena, inputs)
+                .map_err(|err| {
+                    // Recover the exact bytecode position on the error path when the call has no
+                    // side effects (no state or ctx map).
+                    if self.arena.error_offset().is_none()
+                        && inputs.state.is_none()
+                        && inputs.ctx.is_none()
+                    {
+                        let _ = self.vm.execute(&self.tier0, &mut self.arena, inputs);
+                    }
+                    runtime_failure(
+                        &err,
+                        &self.original_source,
+                        &self.lang,
+                        self.arena.error_offset(),
+                    )
+                })?
+        } else {
+            let output = self
+                .vm
+                .execute(&self.tier0, &mut self.arena, inputs)
+                .map_err(|err| {
+                    runtime_failure(
+                        &err,
+                        &self.original_source,
+                        &self.lang,
+                        self.arena.error_offset(),
+                    )
+                })?;
+            self.tier0_steps = self.tier0_steps.saturating_add(output.steps);
+            output
+        };
+        Ok(output)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn exec_raw_with_source(
         &mut self,
@@ -1473,8 +1561,7 @@ impl CompiledSearchScript {
         source_bytes: Option<&[u8]>,
         mask_fn: Option<&MaskValueFn<'_>>,
     ) -> QuorixResult<quorix_painless::ExecutionOutput> {
-        self.arena.reset();
-        let params_dv = build_params_map(&mut self.arena, &self.params, extra_params)?;
+        let params_dv = self.load_params(extra_params)?;
         if self.references_source
             && let Some(raw_source) = source_bytes
         {
@@ -1499,39 +1586,7 @@ impl CompiledSearchScript {
         self.tracker.record_call();
         self.tracker.record_docs(1);
 
-        let run_tier1 = self.tier1_allowed(provider);
-        let output = if run_tier1 && let Some(ref t1) = self.tier1 {
-            self.used_tier1 = true;
-            self.jit
-                .execute(t1, &mut self.arena, &inputs)
-                .map_err(|err| {
-                    // Recover the exact bytecode position on the error path when the call has no
-                    // side effects (no state or ctx map).
-                    if self.arena.error_offset().is_none()
-                        && inputs.state.is_none()
-                        && inputs.ctx.is_none()
-                    {
-                        let _ = self.vm.execute(&self.tier0, &mut self.arena, &inputs);
-                    }
-                    runtime_failure(
-                        &err,
-                        &self.original_source,
-                        &self.lang,
-                        self.arena.error_offset(),
-                    )
-                })?
-        } else {
-            self.vm
-                .execute(&self.tier0, &mut self.arena, &inputs)
-                .map_err(|err| {
-                    runtime_failure(
-                        &err,
-                        &self.original_source,
-                        &self.lang,
-                        self.arena.error_offset(),
-                    )
-                })?
-        };
+        let output = self.run(provider, &inputs)?;
 
         Ok(output)
     }
@@ -1680,39 +1735,7 @@ impl CompiledSearchScript {
         self.tracker.record_call();
         self.tracker.record_docs(1);
 
-        let run_tier1 = self.tier1_allowed(provider);
-        let _output = if run_tier1 && let Some(ref t1) = self.tier1 {
-            self.used_tier1 = true;
-            self.jit
-                .execute(t1, &mut self.arena, &inputs)
-                .map_err(|err| {
-                    // Recover the exact bytecode position on the error path when the call has no
-                    // side effects (no state or ctx map).
-                    if self.arena.error_offset().is_none()
-                        && inputs.state.is_none()
-                        && inputs.ctx.is_none()
-                    {
-                        let _ = self.vm.execute(&self.tier0, &mut self.arena, &inputs);
-                    }
-                    runtime_failure(
-                        &err,
-                        &self.original_source,
-                        &self.lang,
-                        self.arena.error_offset(),
-                    )
-                })?
-        } else {
-            self.vm
-                .execute(&self.tier0, &mut self.arena, &inputs)
-                .map_err(|err| {
-                    runtime_failure(
-                        &err,
-                        &self.original_source,
-                        &self.lang,
-                        self.arena.error_offset(),
-                    )
-                })?
-        };
+        self.run(provider, &inputs)?;
 
         ensure_walkable(state_dv, &self.arena)?;
         Ok(ScriptValue::from_def_value(state_dv, &self.arena))

@@ -32,9 +32,30 @@ pub struct HighlightSpan {
     pub weight: f32,
 }
 
+/// A clause of the query the way the `fvh` highlighter reads it, in the order of the query.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum FlatQuery {
+    /// One term.
+    Term(String),
+    /// A pattern clause, by its term id.
+    Pattern(usize),
+    /// Terms in position order, each place with its alternatives, and a prefix at the last place.
+    Phrase {
+        places: Vec<Vec<String>>,
+        slop: u32,
+        prefix: Option<String>,
+    },
+}
+
 /// Extracted matching rules for highlighting a single field.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ExtractedQueryTerms {
+    /// Terms, patterns and phrases with their boosts, for the `fvh` highlighter.
+    flat: Vec<(FlatQuery, f32)>,
+    /// Boost of the clauses around the one that is read.
+    boost: f32,
+    /// Above zero inside a clause the `fvh` highlighter does not read.
+    unread: u32,
     /// Exact term strings -> assigned stable `term_id`.
     exact_terms: BTreeMap<String, usize>,
     /// Case-insensitive/raw prefix specs `(prefix, term_id)`.
@@ -51,6 +72,24 @@ pub struct ExtractedQueryTerms {
     free_terms: BTreeSet<String>,
     /// Span proximity hints for `span_near`.
     next_term_id: usize,
+}
+
+impl Default for ExtractedQueryTerms {
+    fn default() -> Self {
+        Self {
+            flat: Vec::new(),
+            boost: 1.0,
+            unread: 0,
+            exact_terms: BTreeMap::new(),
+            prefixes: Vec::new(),
+            wildcards: Vec::new(),
+            regexps: Vec::new(),
+            fuzzies: Vec::new(),
+            phrases: Vec::new(),
+            free_terms: BTreeSet::new(),
+            next_term_id: 0,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -72,6 +111,64 @@ pub(super) struct PhraseSpec {
 }
 
 impl ExtractedQueryTerms {
+    fn push_flat(&mut self, query: FlatQuery) {
+        if self.unread == 0 {
+            self.flat.push((query, self.boost));
+        }
+    }
+
+    /// Runs `read` for a clause the `fvh` highlighter does not read.
+    fn without_flat(&mut self, read: impl FnOnce(&mut Self)) {
+        self.unread += 1;
+        read(self);
+        self.unread -= 1;
+    }
+
+    /// Clauses in the order of the query, with their boosts.
+    pub(super) fn flat_queries(&self) -> &[(FlatQuery, f32)] {
+        &self.flat
+    }
+
+    fn push_prefix(&mut self, prefix: String) {
+        let id = self.alloc_id();
+        self.prefixes.push((prefix, id));
+        self.push_flat(FlatQuery::Pattern(id));
+    }
+
+    fn push_wildcard(&mut self, dfa: Dfa) {
+        let id = self.alloc_id();
+        self.wildcards.push((dfa, id));
+        self.push_flat(FlatQuery::Pattern(id));
+    }
+
+    /// Weight of `term` for the pattern clause `id`: `1`, or less for a term with edits.
+    pub(super) fn pattern_similarity(&self, id: usize, term: &str) -> Option<f32> {
+        let bytes = term.as_bytes();
+        if let Some(fuzzy) = self.fuzzies.iter().find(|f| f.term_id == id) {
+            let edits = (0..=fuzzy.max_edits).find(|&edits| {
+                fuzzy_matches(
+                    &fuzzy.target,
+                    term,
+                    edits,
+                    fuzzy.prefix_length,
+                    fuzzy.transpositions,
+                )
+            })?;
+            let shorter = fuzzy.target.chars().count().min(term.chars().count());
+            return Some(1.0 - edits as f32 / shorter.max(1) as f32);
+        }
+        let matches = self
+            .prefixes
+            .iter()
+            .any(|(prefix, i)| *i == id && term.starts_with(prefix.as_str()))
+            || self
+                .wildcards
+                .iter()
+                .chain(&self.regexps)
+                .any(|(dfa, i)| *i == id && dfa.matches(bytes));
+        matches.then_some(1.0)
+    }
+
     /// Adds an analyzed term of a text query, which matches exactly or with fuzziness.
     fn push_term(&mut self, term: String, fuzzy: Option<&FuzzyOptions>) {
         match fuzzy {
@@ -91,6 +188,7 @@ impl ExtractedQueryTerms {
             transpositions: q.transpositions,
             term_id,
         });
+        self.push_flat(FlatQuery::Pattern(term_id));
     }
 
     /// Returns `true` if no highlightable terms or patterns were extracted.
@@ -109,6 +207,11 @@ impl ExtractedQueryTerms {
         if toks.len() == 1 {
             self.intern_exact(toks[0].0.clone());
         } else if !toks.is_empty() {
+            self.push_flat(FlatQuery::Phrase {
+                places: places_of(&toks),
+                slop,
+                prefix: None,
+            });
             let first_pos = i64::from(toks[0].1);
             let mut tokens = Vec::with_capacity(toks.len());
             let mut term_ids = Vec::with_capacity(toks.len());
@@ -214,8 +317,7 @@ impl ExtractedQueryTerms {
                 _ if negated || !field_target => {}
                 _ if word.contains(['*', '?']) => {
                     if let Ok(dfa) = compile_wildcard(&word.to_lowercase(), false, 10_000) {
-                        let id = self.alloc_id();
-                        self.wildcards.push((dfa, id));
+                        self.push_wildcard(dfa);
                     }
                 }
                 _ => {
@@ -228,16 +330,21 @@ impl ExtractedQueryTerms {
     }
 
     /// Adds the tokens of a phrase prefix: all but the last are plain terms, the last a prefix.
-    fn push_phrase_prefix(&mut self, toks: Vec<(String, u32, u32, u32)>) {
-        let count = toks.len();
-        for (i, (t, _, _, _)) in toks.into_iter().enumerate() {
-            if i + 1 == count {
-                let id = self.alloc_id();
-                self.prefixes.push((t, id));
-            } else {
-                self.intern_exact(t);
+    fn push_phrase_prefix(&mut self, mut toks: Vec<(String, u32, u32, u32)>, slop: u32) {
+        let Some((prefix, _, _, _)) = toks.pop() else {
+            return;
+        };
+        self.push_flat(FlatQuery::Phrase {
+            places: places_of(&toks),
+            slop,
+            prefix: Some(prefix.clone()),
+        });
+        self.without_flat(|terms| {
+            for (term, _, _, _) in toks {
+                terms.intern_exact(term);
             }
-        }
+            terms.push_prefix(prefix);
+        });
     }
 
     /// Adds the tokens of a boolean prefix. The last token is a prefix, except on a shingle
@@ -255,8 +362,7 @@ impl ExtractedQueryTerms {
             if i + 1 < count || matches!(kind, AnalyzerKind::Shingle(..)) {
                 self.push_term(t, fuzzy);
             } else if matches!(kind, AnalyzerKind::Plain(_)) {
-                let id = self.alloc_id();
-                self.prefixes.push((t, id));
+                self.push_prefix(t);
             }
         }
     }
@@ -272,6 +378,7 @@ impl ExtractedQueryTerms {
     }
 
     fn intern_exact(&mut self, term: String) -> usize {
+        self.push_flat(FlatQuery::Term(term.clone()));
         self.free_terms.insert(term.clone());
         self.intern_phrase_term(term)
     }
@@ -339,6 +446,13 @@ impl ExtractedQueryTerms {
         }
         None
     }
+}
+
+/// Terms of a phrase by position.
+fn places_of(toks: &[(String, u32, u32, u32)]) -> Vec<Vec<String>> {
+    toks.chunk_by(|a, b| a.1 == b.1)
+        .map(|place| place.iter().map(|t| t.0.clone()).collect())
+        .collect()
 }
 
 fn fuzzy_matches(
@@ -494,6 +608,55 @@ fn extract_query_recursive(
     default_analyzer: &str,
     out: &mut ExtractedQueryTerms,
 ) {
+    let around = out.boost;
+    out.boost *= boost_of(query);
+    extract_clause(
+        query,
+        field,
+        require_field_match,
+        registry,
+        default_analyzer,
+        out,
+    );
+    out.boost = around;
+}
+
+/// Boost of a clause; one that has none counts as `1`.
+fn boost_of(query: &Query) -> f32 {
+    match query {
+        Query::Term(q) => q.boost,
+        Query::Terms(q) => q.boost,
+        Query::TermsSet(q) => q.boost,
+        Query::Match(q) => q.boost,
+        Query::MultiMatch(q) => q.boost,
+        Query::CommonTerms(q) => q.boost,
+        Query::MatchPhrase(q) => q.boost,
+        Query::MatchPhrasePrefix(q) => q.boost,
+        Query::MatchBoolPrefix(q) => q.boost,
+        Query::Prefix(q) => q.boost,
+        Query::Wildcard(q) => q.boost,
+        Query::Regexp(q) => q.boost,
+        Query::Fuzzy(q) => q.boost,
+        Query::QueryString(q) => q.boost,
+        Query::SimpleQueryString(q) => q.boost,
+        Query::Bool(q) => q.boost,
+        Query::ConstantScore(q) => q.boost,
+        Query::Boosting(q) => q.boost,
+        Query::DisMax(q) => q.boost,
+        Query::FunctionScore(q) => q.boost,
+        Query::Nested(q) => q.boost,
+        _ => 1.0,
+    }
+}
+
+fn extract_clause(
+    query: &Query,
+    field: &str,
+    require_field_match: bool,
+    registry: &AnalyzerRegistry,
+    default_analyzer: &str,
+    out: &mut ExtractedQueryTerms,
+) {
     match query {
         Query::MatchAll(_)
         | Query::MatchNone(_)
@@ -548,7 +711,7 @@ fn extract_query_recursive(
                     MultiMatchType::BoolPrefix => {
                         out.push_bool_prefix(toks, default_analyzer, q.fuzzy.as_ref());
                     }
-                    MultiMatchType::PhrasePrefix => out.push_phrase_prefix(toks),
+                    MultiMatchType::PhrasePrefix => out.push_phrase_prefix(toks, q.slop),
                     _ => {
                         for (tok, _, _, _) in toks {
                             out.push_term(tok, q.fuzzy.as_ref());
@@ -563,9 +726,11 @@ fn extract_query_recursive(
                     .iter()
                     .any(|f| field_matches(f, field, require_field_match));
             if matches_any {
-                for (tok, _, _, _) in analyze_to_tokens(registry, default_analyzer, &q.query) {
-                    out.intern_exact(tok);
-                }
+                out.without_flat(|out| {
+                    for (tok, _, _, _) in analyze_to_tokens(registry, default_analyzer, &q.query) {
+                        out.intern_exact(tok);
+                    }
+                });
             }
         }
         Query::CommonTerms(q) => {
@@ -586,7 +751,7 @@ fn extract_query_recursive(
         Query::MatchPhrasePrefix(q) => {
             if field_matches(&q.field, field, require_field_match) {
                 let analyzer = q.analyzer.as_deref().unwrap_or(default_analyzer);
-                out.push_phrase_prefix(analyze_to_tokens(registry, analyzer, &q.query));
+                out.push_phrase_prefix(analyze_to_tokens(registry, analyzer, &q.query), q.slop);
             }
         }
         Query::MatchBoolPrefix(q) => {
@@ -600,8 +765,7 @@ fn extract_query_recursive(
             if field_matches(&q.field, field, require_field_match)
                 && !matches!(analyzer_kind(default_analyzer), AnalyzerKind::SaytRoot(_))
             {
-                let id = out.alloc_id();
-                out.prefixes.push((q.value.clone(), id));
+                out.push_prefix(q.value.clone());
             }
         }
         Query::Wildcard(q) => {
@@ -609,8 +773,7 @@ fn extract_query_recursive(
                 && let Ok(dfa) =
                     compile_wildcard(&q.value, q.case_insensitive, q.max_determinized_states)
             {
-                let id = out.alloc_id();
-                out.wildcards.push((dfa, id));
+                out.push_wildcard(dfa);
             }
         }
         Query::Regexp(q) => {
@@ -624,6 +787,7 @@ fn extract_query_recursive(
             {
                 let id = out.alloc_id();
                 out.regexps.push((dfa, id));
+                out.push_flat(FlatQuery::Pattern(id));
             }
         }
         Query::Fuzzy(q) => {
@@ -710,14 +874,16 @@ fn extract_query_recursive(
             );
         }
         Query::ScriptScore(ss) => {
-            extract_query_recursive(
-                &ss.query,
-                field,
-                require_field_match,
-                registry,
-                default_analyzer,
-                out,
-            );
+            out.without_flat(|out| {
+                extract_query_recursive(
+                    &ss.query,
+                    field,
+                    require_field_match,
+                    registry,
+                    default_analyzer,
+                    out,
+                );
+            });
         }
         Query::Pinned(p) => {
             extract_query_recursive(
@@ -781,26 +947,44 @@ fn extract_query_recursive(
         | Query::TermsLookup(_)
         | Query::Neural(_) => {}
         Query::Span(span) => {
-            extract_span_recursive(
-                span,
-                field,
-                require_field_match,
-                registry,
-                default_analyzer,
-                out,
-            );
+            let read = |out: &mut ExtractedQueryTerms| {
+                extract_span_recursive(
+                    span,
+                    field,
+                    require_field_match,
+                    registry,
+                    default_analyzer,
+                    out,
+                );
+            };
+            if is_span_of_a_term(span) {
+                read(out);
+            } else {
+                out.without_flat(read);
+            }
         }
         Query::Intervals(iq) => {
-            extract_interval_recursive(
-                &iq.rule,
-                &iq.field,
-                field,
-                require_field_match,
-                registry,
-                default_analyzer,
-                out,
-            );
+            out.without_flat(|out| {
+                extract_interval_recursive(
+                    &iq.rule,
+                    &iq.field,
+                    field,
+                    require_field_match,
+                    registry,
+                    default_analyzer,
+                    out,
+                );
+            });
         }
+    }
+}
+
+/// Whether a span query is one term, which `fvh` reads; it skips every other span query.
+fn is_span_of_a_term(span: &SpanQuery) -> bool {
+    match span {
+        SpanQuery::Term(_) => true,
+        SpanQuery::Near(q) => matches!(q.clauses.as_slice(), [only] if is_span_of_a_term(only)),
+        _ => false,
     }
 }
 

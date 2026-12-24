@@ -849,11 +849,11 @@ impl MetricAccumulator for ExtendedStatsAccumulator {
             upper_sampling: upper_samp,
             lower_sampling: lower_samp,
         };
-        // A date column renders every statistic as a date, like OpenSearch does.
-        let text = |v: Option<f64>| match &self.is_date {
-            Render::Date(_) => format_metric_value(v, fmt, &self.is_date),
-            _ => format_optional_value(v, fmt),
-        };
+        // Every statistic renders in the way of the column (a date, a boolean, a whole number),
+        // like OpenSearch does.
+        let text = |v: Option<f64>| format_stats_value(v, fmt, &self.is_date);
+        // Deviations are text also where the others are bare booleans and numbers.
+        let as_text = |v| format_metric_value(v, fmt, &self.is_date);
         MetricResult::ExtendedStats(Box::new(ExtendedStatsResult {
             count: self.state.count,
             min,
@@ -870,16 +870,16 @@ impl MetricAccumulator for ExtendedStatsAccumulator {
             std_deviation_bounds: bounds.clone(),
             min_as_string: format_stats_value(min, fmt, &self.is_date),
             max_as_string: format_stats_value(max, fmt, &self.is_date),
-            avg_as_string: text(avg).map(AsString::from),
-            sum_as_string: text(Some(sum)).map(AsString::from),
+            avg_as_string: text(avg),
+            sum_as_string: text(Some(sum)),
             sum_of_squares_as_string: text(sum_of_squares),
             variance_as_string: text(var_pop),
             variance_population_as_string: text(var_pop),
             variance_sampling_as_string: text(var_samp),
-            std_deviation_as_string: text(std_pop),
-            std_deviation_population_as_string: text(std_pop),
-            std_deviation_sampling_as_string: text(std_samp),
-            std_deviation_bounds_as_string: bounds.as_text(text),
+            std_deviation_as_string: as_text(std_pop),
+            std_deviation_population_as_string: as_text(std_pop),
+            std_deviation_sampling_as_string: as_text(std_samp),
+            std_deviation_bounds_as_string: bounds.as_text(as_text),
         }))
     }
 

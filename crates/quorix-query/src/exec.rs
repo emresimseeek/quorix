@@ -31,9 +31,9 @@ use crate::bmw::{
 use crate::cbo::{QueryCostStats, optimize_query};
 use crate::dsl::{
     BoolQuery, BoostingQuery, ConstantScoreQuery, DisMaxQuery, ExistsQuery, FunctionScoreQuery,
-    FuzzyQuery, IdsQuery, KnnQuery, MatchOperator, MatchQuery, MultiMatchType, PrefixQuery, Query,
-    RangeBound, RangeQuery, RegexpQuery, ScoreFunctionKind, TermQuery, TermValue, TermsQuery,
-    TermsSetQuery, WildcardQuery, ZeroTermsQuery, required_text_clauses,
+    FuzzyQuery, IdsQuery, KnnQuery, MatchOperator, MatchQuery, PrefixQuery, Query, RangeBound,
+    RangeQuery, RegexpQuery, ScoreFunctionKind, TermQuery, TermValue, TermsQuery, TermsSetQuery,
+    WildcardQuery, ZeroTermsQuery, required_text_clauses,
 };
 use crate::function_score::{
     ScoreModeAccum, combine_boost_mode, eval_decay_window, eval_fvf_window,
@@ -1204,9 +1204,6 @@ fn lower_multi_field_queries(
     match query {
         Query::MultiMatch(ref q) => {
             crate::multi_field::check_numeric_fields_accept_text(q, segments, sec)?;
-            if q.query_type == MultiMatchType::CrossFields {
-                return Ok(query);
-            }
             match rewrite_multi_match(q, segments, sec)? {
                 Some(rewritten) => {
                     lower_multi_field_queries(rewritten, shard_stats, segments, sec, analyzers)
@@ -3134,6 +3131,47 @@ struct WindowScratch {
     wide_pool: Vec<Box<WideSums>>,
     /// Per-segment memo of resolved filter bitsets, looked up without hashing or allocating.
     filter_memo: FilterMemo,
+    /// Compiled scripts of the segment, so that a script is not compiled once per window.
+    scripts: Vec<SegmentScript>,
+}
+
+/// A script compiled for the segment that is searched.
+struct SegmentScript {
+    spec: crate::script_exec::ScriptSpec,
+    context: quorix_painless::ScriptContext,
+    compiled: crate::script_exec::CompiledSearchScript,
+}
+
+/// Compiled scripts that are kept; a query with more scripts compiles the others per window.
+const SEGMENT_SCRIPTS_MAX: usize = 16;
+
+/// Takes the compiled `spec` out of the scratch, or compiles it; [`keep_script`] puts it back.
+fn take_script(
+    spec: &crate::script_exec::ScriptSpec,
+    context: quorix_painless::ScriptContext,
+    ctx: &mut ExecCtx<'_, '_>,
+) -> QuorixResult<SegmentScript> {
+    let scripts = &mut ctx.scratch.scripts;
+    if let Some(at) = scripts
+        .iter()
+        .position(|s| s.context == context && s.spec == *spec)
+    {
+        return Ok(scripts.swap_remove(at));
+    }
+    let live = u64::from(ctx.segment.effective_live_docs(ctx.sec).count_ones());
+    Ok(SegmentScript {
+        spec: spec.clone(),
+        context,
+        compiled: crate::script_exec::CompiledSearchScript::compile_for_segment(
+            spec, context, live,
+        )?,
+    })
+}
+
+fn keep_script(script: SegmentScript, ctx: &mut ExecCtx<'_, '_>) {
+    if ctx.scratch.scripts.len() < SEGMENT_SCRIPTS_MAX {
+        ctx.scratch.scripts.push(script);
+    }
 }
 
 /// Maximum entries per [`FilterMemo`] list; further filters use the regular caches.
@@ -3258,6 +3296,7 @@ impl WindowScratch {
             clean_boxes: Vec::new(),
             wide_pool: Vec::new(),
             filter_memo: FilterMemo::default(),
+            scripts: Vec::new(),
         }
     }
 
@@ -5418,17 +5457,13 @@ fn eval_function_score_window(
                 });
             }
             Some(ScoreFunctionKind::ScriptScore(script)) => {
+                let mut cached = take_script(script, quorix_painless::ScriptContext::Score, ctx)?;
+                let compiled = &mut cached.compiled;
                 let mut bridge = crate::script_exec::SegmentDocValuesBridge::new(
                     ctx.segment,
                     ctx.sec,
-                    &crate::script_exec::script_field_refs(script),
+                    compiled.referenced_fields(),
                 );
-                let live_count = bridge.live_doc_count();
-                let mut compiled = crate::script_exec::CompiledSearchScript::compile_for_segment(
-                    script,
-                    quorix_painless::ScriptContext::Score,
-                    live_count,
-                )?;
                 let mut script_err: Option<QuorixError> = None;
                 func_mask.for_each_active(|rel| {
                     if script_err.is_some() {
@@ -5448,6 +5483,7 @@ fn eval_function_score_window(
                 if let Some(err) = script_err {
                     return Err(err);
                 }
+                keep_script(cached, ctx);
             }
         }
     }
@@ -5488,15 +5524,13 @@ fn eval_script_query_window(
     out_scores: &mut ScoreBuffer,
     ctx: &mut ExecCtx<'_, '_>,
 ) -> QuorixResult<()> {
-    let field_refs = crate::script_exec::script_field_refs(&q.script);
-    let mut bridge =
-        crate::script_exec::SegmentDocValuesBridge::new(ctx.segment, ctx.sec, &field_refs);
-    let live_count = bridge.live_doc_count();
-    let mut compiled = crate::script_exec::CompiledSearchScript::compile_for_segment(
-        &q.script,
-        quorix_painless::ScriptContext::Filter,
-        live_count,
-    )?;
+    let mut cached = take_script(&q.script, quorix_painless::ScriptContext::Filter, ctx)?;
+    let compiled = &mut cached.compiled;
+    let mut bridge = crate::script_exec::SegmentDocValuesBridge::new(
+        ctx.segment,
+        ctx.sec,
+        compiled.referenced_fields(),
+    );
 
     let mut script_err: Option<QuorixError> = None;
     active_mask.for_each_active(|rel| {
@@ -5522,6 +5556,7 @@ fn eval_script_query_window(
     if let Some(err) = script_err {
         return Err(err);
     }
+    keep_script(cached, ctx);
     Ok(())
 }
 
@@ -5658,17 +5693,13 @@ fn eval_script_score_window(
         );
     }
 
-    let mut compiled = crate::script_exec::CompiledSearchScript::compile(
-        &q.script,
-        quorix_painless::ScriptContext::Score,
-    )?;
+    let mut cached = take_script(&q.script, quorix_painless::ScriptContext::Score, ctx)?;
+    let compiled = &mut cached.compiled;
     let mut bridge = crate::script_exec::SegmentDocValuesBridge::new(
         ctx.segment,
         ctx.sec,
         compiled.referenced_fields(),
     );
-    let live_count = bridge.live_doc_count();
-    compiled.maybe_promote_tier1(live_count);
 
     let mut final_mask = SelectionMask::new_empty();
     let mut script_err: Option<QuorixError> = None;
@@ -5698,6 +5729,7 @@ fn eval_script_score_window(
         return Err(err);
     }
     *out_mask = final_mask;
+    keep_script(cached, ctx);
     Ok(())
 }
 

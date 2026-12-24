@@ -48,6 +48,18 @@ Refuses values that cannot work. Included once from the StatefulSet.
 {{- if and .Values.security.enabled (not .Values.security.adminPasswordSecret.name) -}}
 {{- fail "security.enabled=true requires security.adminPasswordSecret.name" -}}
 {{- end -}}
+{{- if .Values.snapshot.existingClaim -}}
+{{- $path := trimSuffix "/" .Values.snapshot.mountPath -}}
+{{- if or (not (hasPrefix "/" $path)) (contains ".." $path) -}}
+{{- fail (printf "snapshot.mountPath is %q: use an absolute path without .." .Values.snapshot.mountPath) -}}
+{{- end -}}
+{{- if or (hasPrefix "/var/lib/quorix/data/" (printf "%s/" $path)) (hasPrefix "/etc/quorix/" (printf "%s/" $path)) (hasPrefix (printf "%s/" $path) "/var/lib/quorix/data/") -}}
+{{- fail (printf "snapshot.mountPath is %q: it must not overlap the data or the configuration of the node" .Values.snapshot.mountPath) -}}
+{{- end -}}
+{{- if or (hasPrefix "/" .Values.snapshot.subPath) (contains ".." .Values.snapshot.subPath) -}}
+{{- fail (printf "snapshot.subPath is %q: use a relative path without .." .Values.snapshot.subPath) -}}
+{{- end -}}
+{{- end -}}
 {{- if ge $n 3 -}}
 {{- if not .Values.persistence.enabled -}}
 {{- fail "a cluster (replicaCount of 3 or more) needs persistence.enabled=true: a node that loses its data directory comes back as a new node and its copies are lost" -}}

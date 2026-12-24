@@ -419,3 +419,268 @@ async fn an_empty_index_formats_and_refuses_as_its_mapping_says() {
     );
     n.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_document_counts_once_in_a_bucket_that_several_of_its_values_reach() {
+    let n = node().await;
+    index(
+        &n,
+        json!({
+            "n": {"type": "integer"},
+            "d": {"type": "date"},
+            "ip": {"type": "ip"}
+        }),
+        &[&[(
+            "1",
+            json!({
+                "n": [3, 3, 4, 20],
+                "d": ["2026-01-01", "2026-01-02", "2026-03-01"],
+                "ip": ["10.0.0.1", "10.0.0.2", "10.0.1.1"]
+            }),
+        )]],
+    )
+    .await;
+    let out = search(
+        &n,
+        json!({"size": 0, "aggs": {
+            "t": {"terms": {"field": "n", "order": {"_key": "asc"}}},
+            "r": {"range": {"field": "n", "ranges": [{"to": 10}, {"from": 10}]}},
+            "d": {"date_range": {"field": "d", "ranges": [{"to": "2026-02-01"}, {"from": "2026-02-01"}]}},
+            "ip": {"ip_range": {"field": "ip", "ranges": [{"to": "10.0.1.0"}, {"from": "10.0.1.0"}]}}
+        }}),
+    )
+    .await;
+    for (agg, buckets) in [("t", 3), ("r", 2), ("d", 2), ("ip", 2)] {
+        let counts: Vec<_> = out["aggregations"][agg]["buckets"]
+            .as_array()
+            .expect("buckets")
+            .iter()
+            .map(|b| b["doc_count"].as_u64())
+            .collect();
+        assert_eq!(counts, vec![Some(1); buckets], "{agg}: {out}");
+    }
+    n.shutdown().await;
+}
+
+#[tokio::test]
+async fn top_hits_sort_by_the_mode_of_the_values() {
+    let n = node().await;
+    index(
+        &n,
+        json!({"n": {"type": "integer"}, "k": {"type": "keyword"}}),
+        &[&[
+            ("1", json!({"n": [1, 9]})),
+            ("2", json!({"n": [4, 5]})),
+            ("3", json!({"n": 7})),
+        ]],
+    )
+    .await;
+    for (sort, first, key) in [
+        (json!({"n": "asc"}), "1", 1),
+        (json!({"n": "desc"}), "1", 9),
+        (json!({"n": {"order": "desc", "mode": "min"}}), "3", 7),
+        (json!({"n": {"order": "asc", "mode": "max"}}), "2", 5),
+        (json!({"n": {"order": "desc", "mode": "sum"}}), "1", 10),
+        (json!({"n": {"order": "desc", "mode": "avg"}}), "3", 7),
+        (json!({"n": {"order": "asc", "mode": "median"}}), "1", 5),
+    ] {
+        let out = search(
+            &n,
+            json!({"size": 0, "aggs": {"a": {"top_hits": {"size": 1, "sort": [sort]}}}}),
+        )
+        .await;
+        let hit = &out["aggregations"]["a"]["hits"]["hits"][0];
+        assert_eq!(hit["_id"], first, "{sort}: {hit}");
+        assert_eq!(hit["sort"], json!([key]), "{sort}: {hit}");
+    }
+    for sort in [
+        json!({"n": {"mode": "most"}}),
+        json!({"k": {"mode": "sum"}}),
+    ] {
+        let body = json!({"aggs": {"a": {"top_hits": {"sort": [sort]}}}});
+        let r = n.send("POST", "/idx/_search", &body.to_string()).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.json());
+    }
+    n.shutdown().await;
+}
+
+#[tokio::test]
+async fn field_types_without_numbers_are_refused_with_and_without_documents() {
+    let n = node().await;
+    index(
+        &n,
+        json!({
+            "g": {"type": "geo_point"},
+            "r": {"type": "integer_range"},
+            "t": {"type": "text"},
+            "k": {"type": "keyword"}
+        }),
+        &[],
+    )
+    .await;
+    for (agg, reason) in [
+        (json!({"terms": {"field": "g"}}), "aggregation [terms]"),
+        (
+            json!({"rare_terms": {"field": "r"}}),
+            "aggregation [rare_terms]",
+        ),
+        (
+            json!({"percentiles": {"field": "r"}}),
+            "aggregation [percentiles]",
+        ),
+        (
+            json!({"percentile_ranks": {"field": "g", "values": [1]}}),
+            "aggregation [percentile_ranks]",
+        ),
+        (
+            json!({"histogram": {"field": "g", "interval": 1}}),
+            "aggregation [histogram]",
+        ),
+        (
+            json!({"geo_bounds": {"field": "k"}}),
+            "aggregation [geo_bounds]",
+        ),
+        (
+            json!({"median_absolute_deviation": {"field": "t"}}),
+            "Text fields are not optimised",
+        ),
+    ] {
+        let body = json!({"size": 0, "aggs": {"m": agg}}).to_string();
+        let r = n.send("POST", "/idx/_search", &body).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{agg}: {}", r.json());
+        assert!(r.json().to_string().contains(reason), "{}", r.json());
+    }
+    n.shutdown().await;
+}
+
+#[tokio::test]
+async fn statistics_of_a_boolean_show_booleans() {
+    let n = node().await;
+    index(
+        &n,
+        json!({"b": {"type": "boolean"}}),
+        &[&[("1", json!({"b": true})), ("2", json!({"b": true}))]],
+    )
+    .await;
+    let out = search(
+        &n,
+        json!({"size": 0, "aggs": {
+            "e": {"extended_stats": {"field": "b"}},
+            "p": {"percentiles": {"field": "b", "percents": [50]}}
+        }}),
+    )
+    .await;
+    let aggs = &out["aggregations"];
+    assert_eq!(aggs["e"]["avg_as_string"], true, "{aggs}");
+    assert_eq!(aggs["e"]["sum_of_squares_as_string"], true, "{aggs}");
+    assert_eq!(aggs["e"]["variance_as_string"], false, "{aggs}");
+    assert_eq!(aggs["e"]["std_deviation_as_string"], "false", "{aggs}");
+    assert_eq!(aggs["p"]["values"]["50.0_as_string"], "true", "{aggs}");
+    n.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_source_clause_shows_the_source_beside_stored_fields() {
+    let n = node().await;
+    index(
+        &n,
+        json!({
+            "t": {"type": "text", "store": true},
+            "o": {"properties": {"k": {"type": "keyword", "store": true}}},
+            "n": {"type": "integer"}
+        }),
+        &[&[("1", json!({"t": "red", "o": {"k": "a"}, "n": 1}))]],
+    )
+    .await;
+    for (request, fields, source) in [
+        (
+            json!({"stored_fields": ["t"]}),
+            json!({"t": ["red"]}),
+            Value::Null,
+        ),
+        (
+            json!({"stored_fields": ["t"], "_source": true}),
+            json!({"t": ["red"]}),
+            json!({"t": "red", "o": {"k": "a"}, "n": 1}),
+        ),
+        (
+            json!({"stored_fields": ["t"], "_source": ["n"]}),
+            json!({"t": ["red"]}),
+            json!({"n": 1}),
+        ),
+        (
+            json!({"stored_fields": ["*"]}),
+            json!({"t": ["red"], "o.k": ["a"]}),
+            Value::Null,
+        ),
+        (
+            json!({"stored_fields": ["o.*"]}),
+            json!({"o.k": ["a"]}),
+            Value::Null,
+        ),
+    ] {
+        let out = search(&n, request.clone()).await;
+        let hit = &out["hits"]["hits"][0];
+        assert_eq!(hit["fields"], fields, "{request}: {hit}");
+        assert_eq!(hit["_source"], source, "{request}: {hit}");
+        let out = search(&n, json!({"size": 0, "aggs": {"a": {"top_hits": request}}})).await;
+        let hit = &out["aggregations"]["a"]["hits"]["hits"][0];
+        assert_eq!(hit["fields"], fields, "top_hits {request}: {hit}");
+        assert_eq!(hit["_source"], source, "top_hits {request}: {hit}");
+    }
+    n.shutdown().await;
+}
+
+#[tokio::test]
+async fn multi_match_joins_fields_like_their_analyzers_and_tie_breaker_say() {
+    let n = node().await;
+    index(
+        &n,
+        json!({"t": {"type": "text"}, "u": {"type": "text"}, "k": {"type": "keyword"}}),
+        &[&[
+            ("1", json!({"t": "red", "u": "red", "k": "x"})),
+            ("2", json!({"t": "blue", "u": "blue", "k": "red apple"})),
+            ("3", json!({"t": "red apple", "u": "green", "k": "y"})),
+        ]],
+    )
+    .await;
+    // A keyword takes the whole text as one term, beside the text fields that share their terms.
+    let out = search(
+        &n,
+        json!({"query": {"multi_match": {
+            "query": "red apple", "type": "cross_fields", "operator": "and", "fields": ["t", "u", "k"]
+        }}, "sort": ["_doc"]}),
+    )
+    .await;
+    let ids: Vec<_> = out["hits"]["hits"]
+        .as_array()
+        .expect("hits")
+        .iter()
+        .map(|h| h["_id"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    assert_eq!(ids, ["2", "3"], "{out}");
+
+    for (tie_breaker, score) in [
+        (None, 2.0),
+        (Some(1.0), 2.0),
+        (Some(0.5), 1.5),
+        (Some(0.0), 1.0),
+    ] {
+        let mut multi_match = json!({
+            "query": "re", "type": "bool_prefix", "fields": ["t", "u"]
+        });
+        if let Some(value) = tie_breaker {
+            multi_match["tie_breaker"] = json!(value);
+        }
+        let out = search(
+            &n,
+            json!({"query": {"bool": {
+                "must": {"multi_match": multi_match},
+                "filter": {"ids": {"values": ["1"]}}
+            }}}),
+        )
+        .await;
+        assert_eq!(out["hits"]["max_score"], score, "{tie_breaker:?}: {out}");
+    }
+    n.shutdown().await;
+}

@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Helm chart: `snapshot.existingClaim` mounts a shared volume in every pod and sets `path.repo`
+  ([#46](https://github.com/emresimseeek/quorix/issues/46)).
 - Painless scripts now run lambdas and method references in the Tier-0 VM with `List`, `Map`, `Stream`,
   `Comparator.comparing`, and `Collectors` support ([#41](https://github.com/emresimseeek/quorix/issues/41)).
 
@@ -22,10 +24,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `path.repo` allows every directory of a list, not only the first
+  ([#67](https://github.com/emresimseeek/quorix/issues/67)).
+- A write is repeated when the connection to the primary breaks before the answer, for example because its node was killed.
+  A document without an id is still stored only once. Updates with a script are not repeated. When no primary is found in
+  time, the answer is `503` with `unavailable_shards_exception`
+  ([#50](https://github.com/emresimseeek/quorix/issues/50)).
+- The documentation of the Helm chart names the step that raising one node to three needs: the first pod has to be
+  deleted once, else the new pods wait for it forever ([#47](https://github.com/emresimseeek/quorix/issues/47)).
+- `range`, `date_range`, `ip_range` and numeric `terms` aggregations count a document once in a bucket, also when several of
+  its values fall into it ([#73](https://github.com/emresimseeek/quorix/issues/73)).
+- `multi_match` with `cross_fields` also searches the keyword, number and date fields of its list, and `bool_prefix` adds
+  the scores of its fields or uses its `tie_breaker` ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- `top_hits` takes the `mode` of a sort and reads a field with several values like the sort of a search does
+  ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- `_source` beside `stored_fields` shows the source, `stored_fields` takes patterns such as `*`, and `top_hits` follows both
+  ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- A search that sorts by `_score` alone returns no `sort` values, like one without a sort
+  ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- Aggregations refuse a field type they cannot read with `400`, also on an index without documents, and statistics of a
+  boolean field show their values as booleans ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- The `fvh` highlighter marks phrases as one, cuts its fragments like OpenSearch does, and follows `boundary_chars`,
+  `boundary_max_scan`, `fragment_offset`, `phrase_limit` and `matched_fields`. `encoder: html` escapes the text of all
+  highlighters ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- A script is compiled once per segment and not again for every 1,024 documents, and a script with long loops runs as native
+  code on small indices too ([#75](https://github.com/emresimseeek/quorix/issues/75)).
+- `more_like_this` reads a text with the analyzer of its first field and searches a word in the field where it is most
+  frequent; `max_query_terms` and `minimum_should_match` count per field and per kind of source as in OpenSearch
+  ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- `span_not` guards the words before a match with `pre` and those after it with `post`; the two were exchanged
+  ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- The scores of `span_near`, `span_or`, `span_containing` and `span_within` count overlapping and repeated matches like
+  OpenSearch does ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- `percentiles` lists its values from the lowest to the highest percent, `geotile_grid` orders cells with equal counts
+  by their number, and grids no longer lose documents of an index with many segments when `size` is small
+  ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- The date format letters `VV` and `z` print `Z` when no `time_zone` is given
+  ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- The members of a hit come in the order of OpenSearch, for example `highlight` before `sort`
+  ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- `geo_bounding_box` leaves out points just below its lower corner and refuses a box without height or width
+  ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- A script id that nobody has stored is reported as `resource_not_found_exception` for every kind of script
+  ([#38](https://github.com/emresimseeek/quorix/issues/38)).
 - `fuzzy` and `regexp` queries on `keyword` fields with a normalizer now normalize the pattern, and `term` queries on
   `completion` fields return no hits, matching OpenSearch ([#38](https://github.com/emresimseeek/quorix/issues/38)).
 - `_reindex` validation errors for negative `max_docs` and invalid `version_type` now return `x_content_parse_exception`,
-  and background `_update_by_query` responses include `created: 0` ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+  and the kept result of a by-query task has all counters ([#38](https://github.com/emresimseeek/quorix/issues/38)).
 - Asynchronous search now supports `/{index}/_plugins/_asynchronous_search` and
   `/{index}/_opendistro/_asynchronous_search` and rejects unknown parameters on get and delete
   ([#38](https://github.com/emresimseeek/quorix/issues/38)).
@@ -49,6 +94,8 @@ may want to go back.
 - Registering a snapshot repository (`PUT /_snapshot/{repository}`) now verifies every cluster manager and data node
   unless `verify=false` and fails with `repository_verification_exception` if any node cannot reach it. While some nodes
   still run an older version, use `verify=false` ([#51](https://github.com/emresimseeek/quorix/issues/51)).
+- The files of an index are no longer copied to a node of an older version, which may not be able to read them. During an
+  update a copy that such a node has to build again starts when that node is updated; until then the index is `yellow`.
 
 ### Fixed
 
@@ -220,6 +267,7 @@ Answers were compared with OpenSearch 3.10.1; what still differs is listed in th
   ([#47](https://github.com/emresimseeek/quorix/issues/47)).
 - Side cases of finished features are collected in [#38](https://github.com/emresimseeek/quorix/issues/38).
 
-[Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.0.1...HEAD
+[Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.0.2...HEAD
+[1.0.2]: https://github.com/emresimseeek/quorix/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/emresimseeek/quorix/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/emresimseeek/quorix/releases/tag/v1.0.0

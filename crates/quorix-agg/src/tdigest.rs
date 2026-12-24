@@ -27,15 +27,12 @@ pub struct TDigest {
     mean: Vec<f64>,
     weight: Vec<f64>,
     temp_mean: Vec<f64>,
-    temp_weight: Vec<f64>,
     total_weight: f64,
     unmerged_weight: f64,
     merge_count: u64,
     min: f64,
     max: f64,
     // Scratch space reused by every merge.
-    inc_mean: Vec<f64>,
-    inc_weight: Vec<f64>,
     order: Vec<u32>,
     out_mean: Vec<f64>,
     out_weight: Vec<f64>,
@@ -94,14 +91,11 @@ impl TDigest {
             mean: Vec::new(),
             weight: Vec::new(),
             temp_mean: Vec::new(),
-            temp_weight: Vec::new(),
             total_weight: 0.0,
             unmerged_weight: 0.0,
             merge_count: 0,
             min: f64::INFINITY,
             max: f64::NEG_INFINITY,
-            inc_mean: Vec::new(),
-            inc_weight: Vec::new(),
             order: Vec::new(),
             out_mean: Vec::new(),
             out_weight: Vec::new(),
@@ -148,7 +142,6 @@ impl TDigest {
             self.merge_new_values(false, self.internal_compression);
         }
         self.temp_mean.push(value);
-        self.temp_weight.push(1.0);
         self.unmerged_weight += 1.0;
         if value < self.min {
             self.min = value;
@@ -167,8 +160,34 @@ impl TDigest {
 
     #[inline]
     pub(crate) fn push_f64_slice(&mut self, values: &[f64]) {
-        for &v in values {
-            self.push(v);
+        let mut rest = values;
+        while !rest.is_empty() {
+            let used = self.temp_mean.len() + self.mean.len() + 1;
+            let free = self.buffer_size.saturating_sub(used);
+            if free == 0 {
+                // The next finite value empties the buffer first.
+                self.push(rest[0]);
+                rest = &rest[1..];
+                continue;
+            }
+            let (part, later) = rest.split_at(free.min(rest.len()));
+            rest = later;
+            if part.iter().all(|v| v.is_finite()) {
+                self.temp_mean.extend_from_slice(part);
+                self.unmerged_weight += part.len() as f64;
+                for &v in part {
+                    if v < self.min {
+                        self.min = v;
+                    }
+                    if v > self.max {
+                        self.max = v;
+                    }
+                }
+            } else {
+                for &v in part {
+                    self.push(v);
+                }
+            }
         }
     }
 
@@ -178,7 +197,20 @@ impl TDigest {
         values: &[f64; MICRO_BATCH_DOCS],
         presence: &[u64; MICRO_BATCH_WORDS],
     ) {
-        self.push_masked_values(presence, |idx| values[idx]);
+        let mut packed = [0.0_f64; 64];
+        for (block, &bits) in values.as_chunks::<64>().0.iter().zip(presence) {
+            if bits == u64::MAX {
+                self.push_f64_slice(block);
+                continue;
+            }
+            let (mut w, mut n) = (bits, 0);
+            while w != 0 {
+                packed[n] = block[w.trailing_zeros() as usize];
+                n += 1;
+                w &= w - 1;
+            }
+            self.push_f64_slice(&packed[..n]);
+        }
     }
 
     #[inline]
@@ -204,23 +236,64 @@ impl TDigest {
         }
         if force || self.unmerged_weight > 0.0 {
             let backwards = self.merge_count % 2 == 1;
-            let mut in_mean = std::mem::take(&mut self.temp_mean);
-            let mut in_weight = std::mem::take(&mut self.temp_weight);
-            let unmerged = self.unmerged_weight;
-            self.merge_centroids(
-                &mut in_mean,
-                &mut in_weight,
-                unmerged,
-                backwards,
-                compression,
-            );
-            in_mean.clear();
-            in_weight.clear();
-            self.temp_mean = in_mean;
-            self.temp_weight = in_weight;
+            let mut values = std::mem::take(&mut self.temp_mean);
+            self.merge_units(&mut values, backwards, compression);
+            values.clear();
+            self.temp_mean = values;
             self.merge_count += 1;
             self.unmerged_weight = 0.0;
         }
+    }
+
+    /// Combines new observations of weight one (sorted in place) with the live centroids. Gives
+    /// bit for bit what [`Self::merge_centroids`] gives for them.
+    fn merge_units(&mut self, values: &mut Vec<f64>, run_backwards: bool, compression: f64) {
+        let unmerged = values.len() as f64;
+        if !self.mean.is_sorted() {
+            // Rounding of a mean may put two neighbours out of order by one step.
+            let mut weights = vec![1.0; values.len()];
+            self.merge_centroids(values, &mut weights, unmerged, run_backwards, compression);
+            return;
+        }
+        // Stable, because `0.0` and `-0.0` are equal and keep their order.
+        values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let mean = std::mem::take(&mut self.mean);
+        let weight = std::mem::take(&mut self.weight);
+        let count = values.len() + mean.len();
+        self.total_weight += unmerged;
+        if run_backwards {
+            let (mut v, mut c) = (values.len(), mean.len());
+            let merged = std::iter::from_fn(|| {
+                // Of equal means the observation comes first in ascending order, so last here.
+                if c > 0 && (v == 0 || mean[c - 1] >= values[v - 1]) {
+                    c -= 1;
+                    Some((mean[c], weight[c]))
+                } else if v > 0 {
+                    v -= 1;
+                    Some((values[v], 1.0))
+                } else {
+                    None
+                }
+            });
+            self.absorb(merged, count, true, compression);
+        } else {
+            let (mut v, mut c) = (0, 0);
+            let merged = std::iter::from_fn(|| {
+                if v < values.len() && (c == mean.len() || values[v] <= mean[c]) {
+                    v += 1;
+                    Some((values[v - 1], 1.0))
+                } else if c < mean.len() {
+                    c += 1;
+                    Some((mean[c - 1], weight[c - 1]))
+                } else {
+                    None
+                }
+            });
+            self.absorb(merged, count, false, compression);
+        }
+        // Their memory serves the next merge.
+        self.out_mean = mean;
+        self.out_weight = weight;
     }
 
     /// Combines `incoming` (consumed as scratch) with the live centroids.
@@ -238,11 +311,12 @@ impl TDigest {
         if count == 0 {
             return;
         }
-        self.order.clear();
-        self.order.extend(0..count as u32);
+        let mut order = std::mem::take(&mut self.order);
+        order.clear();
+        order.extend(0..count as u32);
         {
             let vals = &*incoming_mean;
-            self.order.sort_by(|&a, &b| {
+            order.sort_by(|&a, &b| {
                 vals[a as usize]
                     .partial_cmp(&vals[b as usize])
                     .unwrap_or(std::cmp::Ordering::Equal)
@@ -250,39 +324,54 @@ impl TDigest {
         }
         self.total_weight += unmerged_weight;
         if run_backwards {
-            self.order.reverse();
+            order.reverse();
         }
+        let merged = order
+            .iter()
+            .map(|&ix| (incoming_mean[ix as usize], incoming_weight[ix as usize]));
+        self.absorb(merged, count, run_backwards, compression);
+        self.order = order;
+    }
+
+    /// Replaces the live centroids by those made from `merged`: `count` means with their weights
+    /// in the direction of the run.
+    fn absorb(
+        &mut self,
+        mut merged: impl Iterator<Item = (f64, f64)>,
+        count: usize,
+        run_backwards: bool,
+        compression: f64,
+    ) {
         let total = self.total_weight;
         let normalizer = compression / z_value(compression, total);
 
         self.out_mean.clear();
         self.out_weight.clear();
-        let first = self.order[0] as usize;
-        self.out_mean.push(incoming_mean[first]);
-        self.out_weight.push(incoming_weight[first]);
+        let Some((mut last_mean, mut last_weight)) = merged.next() else {
+            return;
+        };
         let mut w_so_far = 0.0_f64;
-        for i in 1..count {
-            let ix = self.order[i] as usize;
-            let last = self.out_weight.len() - 1;
-            let proposed = self.out_weight[last] + incoming_weight[ix];
-            let q0 = w_so_far / total;
+        let mut size_before = max_size(w_so_far / total, normalizer);
+        for (i, (mean, weight)) in merged.enumerate() {
+            let proposed = last_weight + weight;
             let q2 = (w_so_far + proposed) / total;
-            let mut add_this =
-                proposed <= total * max_size(q0, normalizer).min(max_size(q2, normalizer));
-            if i == 1 || i == count - 1 {
-                add_this = false;
-            }
+            // The first and the last one stay on their own.
+            let add_this = i != 0
+                && i + 2 != count
+                && proposed <= total * size_before.min(max_size(q2, normalizer));
             if add_this {
-                self.out_weight[last] += incoming_weight[ix];
-                let w = self.out_weight[last];
-                let m = self.out_mean[last];
-                self.out_mean[last] = m + (incoming_mean[ix] - m) * incoming_weight[ix] / w;
+                last_weight = proposed;
+                last_mean += (mean - last_mean) * weight / last_weight;
             } else {
-                w_so_far += self.out_weight[last];
-                self.out_mean.push(incoming_mean[ix]);
-                self.out_weight.push(incoming_weight[ix]);
+                w_so_far += last_weight;
+                size_before = max_size(w_so_far / total, normalizer);
+                self.out_mean.push(last_mean);
+                self.out_weight.push(last_weight);
+                (last_mean, last_weight) = (mean, weight);
             }
         }
+        self.out_mean.push(last_mean);
+        self.out_weight.push(last_weight);
         if run_backwards {
             self.out_mean.reverse();
             self.out_weight.reverse();
@@ -537,9 +626,6 @@ impl TDigest {
         let cap = self.mean.capacity()
             + self.weight.capacity()
             + self.temp_mean.capacity()
-            + self.temp_weight.capacity()
-            + self.inc_mean.capacity()
-            + self.inc_weight.capacity()
             + self.out_mean.capacity()
             + self.out_weight.capacity();
         (core::mem::size_of::<Self>() + cap * f + self.order.capacity() * 4) as u64
@@ -579,6 +665,75 @@ mod tests {
             (99.0, 99.7),
         ] {
             assert_eq!(td.quantile(p), Some(expected), "p{p}");
+        }
+    }
+
+    /// The digest of `values` made with the general merge for every full buffer.
+    fn general(values: &[f64], compression: f64) -> TDigest {
+        let mut td = TDigest::new(compression);
+        let mut buffer: Vec<f64> = Vec::new();
+        let flush = |td: &mut TDigest, buffer: &mut Vec<f64>| {
+            let backwards = td.merge_count % 2 == 1;
+            let mut weights = vec![1.0; buffer.len()];
+            let (new, internal) = (buffer.len() as f64, td.internal_compression);
+            td.merge_centroids(buffer, &mut weights, new, backwards, internal);
+            td.merge_count += 1;
+            buffer.clear();
+        };
+        for &v in values {
+            if buffer.len() + td.mean.len() + 1 >= td.buffer_size {
+                flush(&mut td, &mut buffer);
+            }
+            buffer.push(v);
+            td.min = if v < td.min { v } else { td.min };
+            td.max = if v > td.max { v } else { td.max };
+        }
+        flush(&mut td, &mut buffer);
+        td
+    }
+
+    #[test]
+    fn merging_sorted_runs_gives_the_same_bits_as_the_general_merge() {
+        let n = 20_000_u64;
+        let random = |i: u64| {
+            let x = i.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            ((x ^ (x >> 29)) % 1_000_003) as f64 / 7.0
+        };
+        let shapes: [(&str, Vec<f64>); 6] = [
+            ("sorted", (0..n).map(|i| i as f64 / 3.0).collect()),
+            ("reversed", (0..n).rev().map(|i| i as f64 / 3.0).collect()),
+            ("random", (0..n).map(random).collect()),
+            (
+                "few",
+                (0..n).map(|i| (random(i) as u64 % 5) as f64).collect(),
+            ),
+            ("equal", vec![0.1; n as usize]),
+            (
+                "zeros",
+                (0..n)
+                    .map(|i| [0.0, -0.0, 1.0, -1.0][random(i) as usize % 4])
+                    .collect(),
+            ),
+        ];
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for (name, values) in &shapes {
+            for compression in [20.0, 100.0, 1000.0] {
+                let expected = general(values, compression);
+                let mut slice = TDigest::new(compression);
+                for part in values.chunks(777) {
+                    slice.push_f64_slice(part);
+                }
+                let mut single = TDigest::new(compression);
+                values.iter().for_each(|&v| single.push(v));
+                for td in [&mut slice, &mut single] {
+                    td.merge_new_values(false, td.internal_compression);
+                    assert_eq!(bits(&td.mean), bits(&expected.mean), "{name} {compression}");
+                    assert_eq!(bits(&td.weight), bits(&expected.weight), "{name}");
+                    assert_eq!(td.min.to_bits(), expected.min.to_bits(), "{name}");
+                    assert_eq!(td.max.to_bits(), expected.max.to_bits(), "{name}");
+                    assert_eq!(td.merge_count, expected.merge_count, "{name}");
+                }
+            }
         }
     }
 

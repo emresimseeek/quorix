@@ -57,7 +57,7 @@ are ignored; `--check-config` reports which keys of an `opensearch.yml` are supp
 | --- | --- | --- |
 | `cluster.name`, `node.name` | `quorix-cluster`, `quorix-node-1` | identity |
 | `network.host`, `http.port` | `127.0.0.1`, `9200` | REST listener (`http.host` overrides the host; the image sets `0.0.0.0`) |
-| `path.data`, `path.logs`, `path.repo` | `./data`, unset, unset | data, log and snapshot directories |
+| `path.data`, `path.logs`, `path.repo` | `./data`, unset, unset | data, log and snapshot directories (`path.repo` takes a list) |
 | `plugins.security.disabled` | security off | set to `false` to enforce security (TLS keys: `http.tls.*`) |
 | `plugins.security.compliance.salt` | built-in salt | 16 characters that salt masked values, the same on all nodes |
 

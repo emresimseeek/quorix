@@ -448,7 +448,8 @@ impl LiveTask {
 
     fn include_flags(&self) -> (bool, bool) {
         match self.kind {
-            Kind::Reindex | Kind::Update => (true, true),
+            Kind::Reindex => (true, true),
+            Kind::Update => (true, false),
             Kind::Delete => (false, false),
         }
     }
@@ -518,7 +519,11 @@ struct Plan {
 
 fn x_content_parse(reason: impl Into<String>) -> QuorixError {
     QuorixError::Parsing {
-        reason: format!("{}{}", crate::sax::parser::XCONTENT_PARSE_PREFIX, reason.into()),
+        reason: format!(
+            "{}{}",
+            crate::sax::parser::XCONTENT_PARSE_PREFIX,
+            reason.into()
+        ),
         line: None,
         col: None,
         caused_by: None,
@@ -2042,7 +2047,7 @@ impl Run {
         }
     }
 
-    async fn run_inner(&self) -> QuorixResult<Outcome> {
+    async fn run_inner(&self, keep: bool) -> QuorixResult<Outcome> {
         let started = Instant::now();
         let handle = Handle::current();
         let engine = Arc::clone(&self.engine);
@@ -2241,7 +2246,12 @@ impl Run {
             .map_err(|e| internal(format!("engine task failed: {e}")))??;
         }
 
-        let (updated, created) = self.live.include_flags();
+        // A kept result has every counter and the times as text; only the direct answer is shorter.
+        let (updated, created) = if keep {
+            (true, true)
+        } else {
+            self.live.include_flags()
+        };
         let status = match self.live.status_json(updated, created) {
             Value::Object(map) => map,
             _ => Map::new(),
@@ -2258,6 +2268,18 @@ impl Run {
             json!(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
         );
         body.insert("timed_out".to_owned(), json!(false));
+        if keep {
+            for (text, raw) in [
+                ("throttled", "throttled_millis"),
+                ("throttled_until", "throttled_until_millis"),
+            ] {
+                let millis = status.get(raw).and_then(Value::as_i64).unwrap_or(0);
+                body.insert(
+                    text.to_owned(),
+                    json!(crate::async_search::TimeValue::from_millis(millis).display()),
+                );
+            }
+        }
         body.extend(status);
         body.insert(
             "failures".to_owned(),
@@ -2271,7 +2293,7 @@ impl Run {
 
     /// Runs the request to its end and removes the task. Keeps the result when `keep` is set.
     async fn drive(self, keep: bool) -> QuorixResult<Outcome> {
-        let result = self.run_inner().await;
+        let result = self.run_inner(keep).await;
         let id = self.guard.task_id().to_owned();
         if keep {
             let (updated, created) = (true, true);

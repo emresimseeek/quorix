@@ -44,7 +44,7 @@ async fn start_node(tmp: &TempDir) -> (QuorixNode, SocketAddr) {
         cluster_name: "snapshot-data".to_owned(),
         node_name: "snapshot-data-node".to_owned(),
         path_data: vec![tmp.path.join("data")],
-        path_repo: Some(repo_root),
+        path_repo: vec![repo_root],
         network_host: "127.0.0.1".to_owned(),
         http_port: 0,
         ..NodeConfig::default()

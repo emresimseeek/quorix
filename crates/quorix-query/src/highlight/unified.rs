@@ -14,7 +14,7 @@ const B: f32 = 0.75;
 const PIVOT: f32 = 87.0;
 
 /// Break offsets in UTF-16 units.
-fn boundaries_u16(text: &str, scanner: BoundaryScanner) -> Vec<i64> {
+pub(super) fn boundaries_u16(text: &str, scanner: BoundaryScanner) -> Vec<i64> {
     let mut out = Vec::new();
     let mut units = 0_i64;
     let mut next = compute_boundaries(text, scanner).into_iter().peekable();

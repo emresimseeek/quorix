@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
+use quorix_common::sort_mode::{SortMode, reduce_bool, reduce_f64, reduce_i64, reduce_u64};
 use quorix_common::{QuorixError, QuorixResult, SecurityContext};
 use quorix_index::{ColumnKind, ScopedDocValues, SegmentReader};
 use quorix_query::{MICRO_BATCH_DOCS, SelectionMask};
@@ -210,53 +211,58 @@ fn read_sort_key(
     let Some(dv) = dv_opt else {
         return Ok(SortKey::Missing);
     };
-    read_single_doc_value_as_sort_key(dv, doc_id, scratch)
+    read_doc_values_as_sort_key(dv, doc_id, spec.effective_mode(), scratch)
 }
 
-fn read_single_doc_value_as_sort_key(
+/// Reads the values of `doc_id` and reduces them to the sort key of `mode`. A keyword knows only
+/// the smallest and the largest value.
+fn read_doc_values_as_sort_key(
     dv: &ScopedDocValues<'_>,
     doc_id: u32,
+    mode: SortMode,
     scratch: &mut Vec<u8>,
 ) -> QuorixResult<SortKey> {
     match dv.column_kind() {
         ColumnKind::NumericI64 | ColumnKind::DateMillis => {
-            let mut it = dv
+            let vals: Vec<i64> = dv
                 .iter_doc_values_i64(doc_id)
                 .map_err(|e| QuorixError::Internal {
                     reason: format!("doc_values i64 error: {e}"),
                     caused_by: None,
-                })?;
-            Ok(it.next().map_or(SortKey::Missing, SortKey::I64))
+                })?
+                .collect();
+            Ok(reduce_i64(&vals, mode).map_or(SortKey::Missing, SortKey::I64))
         }
         ColumnKind::NumericU64 => {
-            let mut it = dv
+            let vals: Vec<u64> = dv
                 .iter_doc_values_u64(doc_id)
                 .map_err(|e| QuorixError::Internal {
                     reason: format!("doc_values u64 error: {e}"),
                     caused_by: None,
-                })?;
-            Ok(it.next().map_or(SortKey::Missing, SortKey::U64))
+                })?
+                .collect();
+            Ok(reduce_u64(&vals, mode).map_or(SortKey::Missing, SortKey::U64))
         }
         ColumnKind::NumericF64 => {
-            let mut it = dv
+            let vals: Vec<f64> = dv
                 .iter_doc_values_f64(doc_id)
                 .map_err(|e| QuorixError::Internal {
                     reason: format!("doc_values f64 error: {e}"),
                     caused_by: None,
-                })?;
-            Ok(match it.next() {
-                Some(v) if v.is_finite() => SortKey::F64(v),
-                _ => SortKey::Missing,
-            })
+                })?
+                .filter(|v| v.is_finite())
+                .collect();
+            Ok(reduce_f64(&vals, mode).map_or(SortKey::Missing, SortKey::F64))
         }
         ColumnKind::Boolean => {
-            let mut it = dv
+            let vals: Vec<bool> = dv
                 .iter_doc_values_bool(doc_id)
                 .map_err(|e| QuorixError::Internal {
                     reason: format!("doc_values bool error: {e}"),
                     caused_by: None,
-                })?;
-            Ok(it.next().map_or(SortKey::Missing, SortKey::Bool))
+                })?
+                .collect();
+            Ok(reduce_bool(&vals, mode).map_or(SortKey::Missing, SortKey::Bool))
         }
         ColumnKind::SortedKeyword => {
             let mut ords = Vec::with_capacity(2);
@@ -265,7 +271,11 @@ fn read_single_doc_value_as_sort_key(
                     reason: format!("doc_values ordinals error: {e}"),
                     caused_by: None,
                 })?;
-            let Some(&ord) = ords.first() else {
+            let picked = match mode {
+                SortMode::Min => ords.iter().min(),
+                _ => ords.iter().max(),
+            };
+            let Some(&ord) = picked else {
                 return Ok(SortKey::Missing);
             };
             scratch.clear();
@@ -964,21 +974,6 @@ fn build_top_hits_result(
                 }
             }
         }
-        if let Some(stored_list) = &spec.stored_fields {
-            for sf in stored_list {
-                if sf == "_id" {
-                    fields.insert("_id".to_owned(), vec![TopValue::String(id.clone())]);
-                } else if let Some(fid) = segment.field_id_by_name(sf, sec)
-                    && let Some(dv) = segment.doc_values(fid, sec)
-                {
-                    let vals = read_all_doc_values_as_top_values(&dv, cand.doc_id, &mut scratch)?;
-                    if !vals.is_empty() {
-                        fields.entry(sf.clone()).or_insert(vals);
-                    }
-                }
-            }
-        }
-
         let sort = if ranked_by_score {
             Vec::new()
         } else {
@@ -1188,7 +1183,7 @@ impl TopMetricsCollector {
                 let val = if let Some(fid) = segment.field_id_by_name(&m.field, sec)
                     && let Some(dv) = segment.doc_values(fid, sec)
                 {
-                    read_single_doc_value_as_sort_key(&dv, cand.doc_id, &mut scratch)?
+                    read_doc_values_as_sort_key(&dv, cand.doc_id, SortMode::Min, &mut scratch)?
                         .into_top_value()
                 } else {
                     TopValue::Null

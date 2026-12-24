@@ -11,22 +11,23 @@ mod http_parts;
 mod json_scan;
 mod merge;
 pub(crate) mod placement;
+mod repeat;
 mod split;
 mod table;
 mod tasks;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use quorix_common::{
-    BoxFuture, ClusterState, MetadataStore, NO_LEADER_ERROR_TYPE, NOT_PRIMARY_ERROR_TYPE, NodeId,
-    QuorixError,
+    BoxFuture, ClusterState, IndexUuid, MetadataStore, NO_LEADER_ERROR_TYPE,
+    NOT_PRIMARY_ERROR_TYPE, NodeId, OsRng, QuorixError, SystemClock,
 };
 use quorix_http::cluster_service::{NodeHttpRequest, NodeHttpResponse};
 use quorix_http::{FullBytesBody, HttpHandler, HttpRequestContext, Response, error_response};
-use quorix_index::resolve_template;
+use quorix_index::{FlakeIdGenerator, resolve_template};
 use quorix_transport::NodeCallError;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -72,6 +73,8 @@ pub struct ForwardingHandler {
     inner: Arc<dyn HttpHandler>,
     core: Arc<ClusterCore>,
     rotate: AtomicUsize,
+    /// Ids for documents that leave this node without one.
+    ids: FlakeIdGenerator<SystemClock, OsRng>,
 }
 
 impl ForwardingHandler {
@@ -82,6 +85,7 @@ impl ForwardingHandler {
             inner,
             core,
             rotate: AtomicUsize::new(0),
+            ids: FlakeIdGenerator::system(),
         })
     }
 
@@ -312,20 +316,101 @@ impl ForwardingHandler {
         {
             return response;
         }
-        let request = node_request(&ctx, Self::call_timeout(deadline));
-        let me = self.me().clone();
-        let name = target.to_owned();
-        let outcome = self
-            .dispatch(&request, deadline, false, move |state, _| {
-                match write_target(state, &name, |n| is_present(state, n)) {
-                    WriteTarget::Primary { node, .. } => Choice::Node(node),
-                    WriteTarget::Unassigned { .. } => Choice::Wait,
-                    // The engine of this node reports what is wrong with the name.
-                    WriteTarget::Missing | WriteTarget::Ambiguous => Choice::Node(me.clone()),
+        let plain = node_request(&ctx, Self::call_timeout(deadline));
+        let mut request = plain.clone();
+        let has_id = ctx.matched.param("id").is_some();
+        let mut repeats = match ctx.matched.route.operation_group {
+            "update" => has_id && repeat::update_repeats(&ctx.body),
+            _ => has_id,
+        };
+        let mut new_id: Option<String> = None;
+        if !has_id
+            && repeat::query_takes_id(query.as_deref())
+            && repeat::takes_ids(&self.core.state(), target)
+        {
+            let id = self.ids.next_id().to_string();
+            if let Some(path) = repeat::path_with_id(&plain.path, &id, true, None) {
+                request.method = "PUT".to_owned();
+                request.path = path;
+                new_id = Some(id);
+                repeats = true;
+            }
+        }
+        // The first try that broke off, and whether its document was found later.
+        let mut unclear: Option<Unclear> = None;
+        let mut found = false;
+        loop {
+            let state = self.core.state();
+            let (node, index) = match write_target(&state, target, |n| is_present(&state, n)) {
+                WriteTarget::Primary { node, index } => {
+                    let uuid = state.index_by_name(&index).map(|meta| meta.uuid);
+                    (node, uuid)
                 }
-            })
-            .await;
-        self.finish(ctx, outcome, None).await
+                WriteTarget::Unassigned { .. } => {
+                    if !self.wait_change(deadline).await {
+                        return write_time_up(target, unclear.as_ref());
+                    }
+                    continue;
+                }
+                // The engine of this node reports what is wrong with the name.
+                WriteTarget::Missing | WriteTarget::Ambiguous => (self.me().clone(), None),
+            };
+            if let Some(first) = &unclear
+                && first.index != index
+            {
+                // The name leads to another index now; the document may be in the old one.
+                return error_response(&call_error(&first.err));
+            }
+            if node == *self.me() && unclear.is_none() {
+                self.core.wait_primaries_applied(deadline).await;
+                return self.run_local(ctx, None).await;
+            }
+            let mut call = request.clone();
+            call.timeout = Self::call_timeout(deadline);
+            match call_node_http(&self.core, &node, call).await {
+                Ok(answer) if is_not_run(&answer) => {
+                    if !self.wait_change(deadline).await {
+                        return to_response(answer, None);
+                    }
+                }
+                Ok(mut answer) => {
+                    if unclear.is_some()
+                        && let Some(id) = &new_id
+                    {
+                        if answer.status == 409 && !found {
+                            // The first try had arrived. Writing the document again makes sure
+                            // that every copy has it before the client hears so.
+                            found = true;
+                            let stream = stream_index(&state, target);
+                            if let Some(path) =
+                                repeat::path_with_id(&plain.path, id, false, stream.as_deref())
+                            {
+                                request.path = path;
+                                continue;
+                            }
+                        }
+                        if found && answer.status == 200 {
+                            answer.status = 201;
+                            let text = String::from_utf8_lossy(&answer.body);
+                            answer.body = repeat::as_created(&text).into_bytes().into();
+                        }
+                    }
+                    return to_response(answer, None);
+                }
+                Err(err) if repeat::is_unclear(&err) && repeats => {
+                    let first = unclear.get_or_insert(Unclear { index, err });
+                    if !self.wait_change(deadline).await {
+                        return write_time_up(target, Some(first));
+                    }
+                }
+                Err(err) if !err.may_have_executed => {
+                    if !self.wait_change(deadline).await {
+                        return write_time_up(target, unclear.as_ref());
+                    }
+                }
+                Err(err) => return error_response(&call_error(&err)),
+            }
+        }
     }
 
     /// Creates a missing index at the cluster manager before a write to it is routed.
@@ -680,7 +765,7 @@ impl ForwardingHandler {
         {
             let state = self.core.state();
             let all_here = actions.iter().all(
-                |a| matches!(self.bulk_target(&state, a), BulkTarget::Node(n) if n == *self.me()),
+                |a| matches!(self.bulk_target(&state, a), BulkTarget::Node(n, _) if n == *self.me()),
             );
             if all_here {
                 self.core.wait_primaries_applied(deadline).await;
@@ -692,14 +777,55 @@ impl ForwardingHandler {
 
     fn bulk_target(&self, state: &ClusterState, action: &bulk::Action) -> BulkTarget {
         let Some(name) = action.index.as_deref() else {
-            return BulkTarget::Node(self.me().clone());
+            return BulkTarget::Node(self.me().clone(), None);
         };
         match write_target(state, name, |n| is_present(state, n)) {
-            WriteTarget::Primary { node, .. } => BulkTarget::Node(node),
+            WriteTarget::Primary { node, index } => {
+                let uuid = state.index_by_name(&index).map(|meta| meta.uuid);
+                BulkTarget::Node(node, uuid)
+            }
             WriteTarget::Unassigned { .. } => BulkTarget::Unassigned,
             // The engine of this node answers with the error item for the action.
-            WriteTarget::Missing | WriteTarget::Ambiguous => BulkTarget::Node(self.me().clone()),
+            WriteTarget::Missing | WriteTarget::Ambiguous => {
+                BulkTarget::Node(self.me().clone(), None)
+            }
         }
+    }
+
+    /// Action lines with an id for the documents that have none and may get one here.
+    fn lines_with_ids(
+        &self,
+        query: Option<&str>,
+        text: &str,
+        actions: &[bulk::Action],
+    ) -> BTreeMap<usize, String> {
+        let mut lines = BTreeMap::new();
+        if !repeat::query_takes_id(query) {
+            return lines;
+        }
+        let state = self.core.state();
+        let mut taking: BTreeMap<&str, bool> = BTreeMap::new();
+        for (p, action) in actions.iter().enumerate() {
+            let Some(name) = action.index.as_deref() else {
+                continue;
+            };
+            if action.id != bulk::ActionId::Free
+                || !matches!(action.op, "index" | "create")
+                || !*taking
+                    .entry(name)
+                    .or_insert_with(|| repeat::takes_ids(&state, name))
+            {
+                continue;
+            }
+            let id = self.ids.next_id().to_string();
+            if let Some(line) = text
+                .get(action.line.clone())
+                .and_then(|line| bulk::line_with_id(line, &id))
+            {
+                lines.insert(p, line);
+            }
+        }
+        lines
     }
 
     async fn bulk_split(
@@ -710,48 +836,102 @@ impl ForwardingHandler {
         deadline: Instant,
     ) -> Response<FullBytesBody> {
         let base = node_request(ctx, Self::call_timeout(deadline));
+        let mut lines = self.lines_with_ids(ctx.uri.query(), text, actions);
         let mut pending: Vec<usize> = (0..actions.len()).collect();
         let mut items: Vec<Option<String>> = vec![None; actions.len()];
+        // Actions whose first try broke off, and those whose document was found later.
+        let mut unclear: BTreeMap<usize, Unclear> = BTreeMap::new();
+        let mut found: BTreeSet<usize> = BTreeSet::new();
         let mut took = 0u64;
         while !pending.is_empty() && Instant::now() < deadline {
             let state = self.core.state();
-            let mut groups: BTreeMap<NodeId, Vec<usize>> = BTreeMap::new();
+            let mut groups: BTreeMap<NodeId, Vec<(usize, Option<IndexUuid>)>> = BTreeMap::new();
             let mut waiting = false;
             for &p in &pending {
                 match self.bulk_target(&state, &actions[p]) {
-                    BulkTarget::Node(node) => groups.entry(node).or_default().push(p),
+                    BulkTarget::Node(node, index) => match unclear.get(&p) {
+                        // The name leads to another index now; the document may be in the old one.
+                        Some(first) if first.index != index => {
+                            items[p] = Some(call_failed(&actions[p], &first.err));
+                        }
+                        _ => groups.entry(node).or_default().push((p, index)),
+                    },
                     BulkTarget::Unassigned => waiting = true,
                 }
             }
             let mut set = JoinSet::new();
-            for (node, positions) in groups {
+            for (node, sent) in groups {
                 let mut request = base.clone();
-                request.body = bulk::assemble(text, actions, &positions)
+                request.body = bulk::assemble(text, actions, sent.iter().map(|(p, _)| *p), &lines)
                     .into_bytes()
                     .into();
                 request.timeout = Self::call_timeout(deadline);
                 let core = Arc::clone(&self.core);
                 set.spawn(async move {
                     let result = call_node_http(&core, &node, request).await;
-                    (positions, result)
+                    (sent, result)
                 });
             }
             let mut retry = waiting;
             while let Some(joined) = set.join_next().await {
-                let Ok((positions, result)) = joined else {
+                let Ok((sent, result)) = joined else {
                     retry = true;
                     continue;
                 };
+                let positions: Vec<usize> = sent.iter().map(|(p, _)| *p).collect();
                 match settle_group(actions, &positions, result) {
                     Settled::Done { answered, took: t } => {
                         took = took.max(t);
-                        for (p, item) in positions.iter().zip(answered) {
-                            items[*p] = Some(item);
+                        for (p, mut item) in positions.iter().copied().zip(answered) {
+                            if unclear.contains_key(&p)
+                                && let Some(line) = lines.get(&p)
+                            {
+                                let status = bulk::item_status(&item);
+                                let stream = actions[p]
+                                    .index
+                                    .as_deref()
+                                    .and_then(|name| stream_index(&state, name));
+                                if status == Some(409)
+                                    && !found.contains(&p)
+                                    && let Some(again) =
+                                        bulk::line_as_index(line, stream.as_deref())
+                                {
+                                    // The first try had arrived. Writing the document again makes
+                                    // sure that every copy has it before the client hears so.
+                                    found.insert(p);
+                                    lines.insert(p, again);
+                                    retry = true;
+                                    continue;
+                                }
+                                if status == Some(200) {
+                                    item = repeat::as_created(&item);
+                                }
+                                if found.contains(&p) {
+                                    item = item.replacen("\"index\"", "\"create\"", 1);
+                                }
+                            }
+                            items[p] = Some(item);
                         }
                     }
                     Settled::Failed(list) => {
                         for (p, item) in positions.iter().zip(list) {
                             items[*p] = Some(item);
+                        }
+                    }
+                    Settled::Unclear(err) => {
+                        for (p, index) in sent {
+                            let action = &actions[p];
+                            let has_id =
+                                action.id == bulk::ActionId::Given || lines.contains_key(&p);
+                            if action.repeats && has_id {
+                                retry = true;
+                                unclear.entry(p).or_insert_with(|| Unclear {
+                                    index,
+                                    err: err.clone(),
+                                });
+                            } else {
+                                items[p] = Some(call_failed(action, &err));
+                            }
                         }
                     }
                     Settled::Retry => retry = true,
@@ -767,7 +947,7 @@ impl ForwardingHandler {
                 &actions[p],
                 503,
                 "unavailable_shards_exception",
-                "the primary shard is not available",
+                &time_up_reason(unclear.get(&p)),
             ));
         }
         let list: Vec<String> = items.into_iter().flatten().collect();
@@ -787,14 +967,56 @@ impl ForwardingHandler {
 }
 
 enum BulkTarget {
-    Node(NodeId),
+    /// The node, and the index the action goes to when it exists.
+    Node(NodeId, Option<IndexUuid>),
     Unassigned,
 }
 
+/// The first try of a write that broke off: nobody knows whether it was executed.
+struct Unclear {
+    /// The index it went to. A repeat may only go to the same one.
+    index: Option<IndexUuid>,
+    err: NodeCallError,
+}
+
+fn time_up_reason(unclear: Option<&Unclear>) -> String {
+    match unclear {
+        Some(first) => format!(
+            "the primary shard is not available; an earlier try broke off and may have been executed: {}",
+            first.err.reason
+        ),
+        None => "the primary shard is not available".to_owned(),
+    }
+}
+
+fn write_time_up(target: &str, unclear: Option<&Unclear>) -> Response<FullBytesBody> {
+    error_response(&QuorixError::UnavailableShards {
+        index: target.to_owned(),
+        index_uuid: None,
+        shard: None,
+        reason: time_up_reason(unclear),
+    })
+}
+
+fn call_failed(action: &bulk::Action, err: &NodeCallError) -> String {
+    bulk::failed_item(action, err.status.max(500), &err.error_type, &err.reason)
+}
+
+/// The index that a write to the data stream `name` reaches, `None` for any other name.
+fn stream_index(state: &ClusterState, name: &str) -> Option<String> {
+    state.data_stream(name)?;
+    write_index(state, name)?.ok()
+}
+
 enum Settled {
-    Done { answered: Vec<String>, took: u64 },
+    Done {
+        answered: Vec<String>,
+        took: u64,
+    },
     Failed(Vec<String>),
     Retry,
+    /// The connection broke: the actions may have been executed.
+    Unclear(NodeCallError),
 }
 
 fn settle_group(
@@ -827,6 +1049,7 @@ fn settle_group(
             failed(answer.status.max(400), &kind, &reason)
         }
         Err(err) if !err.may_have_executed => Settled::Retry,
+        Err(err) if repeat::is_unclear(&err) => Settled::Unclear(err),
         Err(err) => failed(err.status.max(500), &err.error_type, &err.reason),
     }
 }
@@ -1053,11 +1276,16 @@ mod tests {
             None,
         )
         .expect("actions");
-        let err = NodeCallError::new(500, "node_disconnected_exception", "gone", true);
+        let err = NodeCallError::new(400, "illegal_argument_exception", "too large", true);
         match settle_group(&actions, &[0, 1], Err(err)) {
             Settled::Failed(list) => assert_eq!(list.len(), 2),
             _ => panic!("expected failed items"),
         }
+        let disconnected = NodeCallError::new(500, "node_disconnected_exception", "gone", true);
+        assert!(matches!(
+            settle_group(&actions, &[0, 1], Err(disconnected)),
+            Settled::Unclear(_)
+        ));
         let unreachable = NodeCallError::new(503, "node_not_connected_exception", "down", false);
         assert!(matches!(
             settle_group(&actions, &[0], Err(unreachable)),

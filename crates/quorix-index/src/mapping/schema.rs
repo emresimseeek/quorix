@@ -1991,12 +1991,7 @@ fn build_field_mapping(
         reject_flat_object_parameters(index_name, leaf_name, &raw, &[])?;
     }
     if field_type == FieldType::Join {
-        reject_flat_object_parameters(
-            index_name,
-            leaf_name,
-            &raw,
-            &["eager_global_ordinals", "meta"],
-        )?;
+        reject_flat_object_parameters(index_name, leaf_name, &raw, &["eager_global_ordinals"])?;
     }
 
     let mut text_params = present_text_params(&raw);

@@ -2241,6 +2241,10 @@ impl SearchRun<'_> {
                 ("script_fields", raw(&spec.script_fields)),
                 ("fields", raw(&spec.fields)),
                 ("docvalue_fields", raw(&spec.docvalue_fields_raw)),
+                (
+                    "stored_fields",
+                    spec.stored_names().map(|names| serde_json::json!(names)),
+                ),
             ] {
                 if let Some(value) = value {
                     body[key] = value;
@@ -2615,7 +2619,7 @@ pub(crate) fn run_search(
     };
     let effective_body = percolated.as_deref().unwrap_or(effective_body);
     // Like any other shard failure, a script nobody stored is reported once the indices are known.
-    let missing_script = crate::search_dsl::missing_metric_script(effective_body);
+    let missing_script = crate::search_dsl::missing_stored_script(effective_body);
     let parsed_body = match &missing_script {
         Some(_) => b"{}",
         None => effective_body,

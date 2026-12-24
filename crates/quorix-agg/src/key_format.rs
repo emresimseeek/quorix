@@ -21,6 +21,7 @@ use crate::ast::{
 enum Style {
     Number,
     Date,
+    Boolean,
     Other,
 }
 
@@ -47,6 +48,7 @@ fn resolve(
                 Style::Number
             }
             ColumnKind::DateMillis => Style::Date,
+            ColumnKind::Boolean => Style::Boolean,
             _ => Style::Other,
         };
         Some(Column {
@@ -71,6 +73,8 @@ fn render(column: &Column, pattern: Option<&str>, value: f64) -> Option<String> 
                 crate::histogram::first_date_format(format),
             ))
         }
+        // Only percentiles come here: they show the text of a boolean without a format.
+        Style::Boolean => Some(if value == 0.0 { "false" } else { "true" }.to_owned()),
         Style::Other => None,
     }
 }
@@ -163,7 +167,7 @@ fn usable_column(
     let Some(column) = resolve(field, segments, sec) else {
         return Ok(None);
     };
-    if column.style == Style::Other {
+    if matches!(column.style, Style::Boolean | Style::Other) {
         if refuse_other && !field.starts_with('\u{1}') {
             return Err(no_custom_format(field, &column));
         }
@@ -310,7 +314,7 @@ fn format_multi_terms(
             let wanted = match column.style {
                 Style::Date => true,
                 Style::Number => pattern.is_some(),
-                Style::Other => false,
+                Style::Boolean | Style::Other => false,
             };
             wanted.then_some((column, pattern))
         })

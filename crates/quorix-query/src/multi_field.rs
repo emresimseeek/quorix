@@ -424,13 +424,93 @@ pub fn rewrite_multi_match(
         .transpose()
 }
 
+/// Takes the fields without text out of a `cross_fields` query. OpenSearch groups the fields by
+/// analyzer, and a field that is no text keeps the whole input as one term and scores it by
+/// itself. `None` when every field is text, or when the request names one analyzer for all.
+fn split_cross_fields(
+    q: &MultiMatchQuery,
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+) -> QuorixResult<Option<Query>> {
+    if q.analyzer.is_some() {
+        return Ok(None);
+    }
+    let (text, other): (Vec<_>, Vec<_>) = expand_fields(&q.fields, segments, sec)?
+        .into_iter()
+        .partition(|f| holds_text(&f.name, segments, sec));
+    if other.is_empty() {
+        return Ok(None);
+    }
+    let mut queries: Vec<Query> = group_fields_by_analyzer(&text, None, segments, sec)
+        .into_iter()
+        .map(|(_, group)| {
+            Query::MultiMatch(MultiMatchQuery {
+                fields: group
+                    .iter()
+                    .map(|f| format!("{}^{}", f.name, f.boost))
+                    .collect(),
+                boost: 1.0,
+                ..q.clone()
+            })
+        })
+        .collect();
+    // A normalizer is an analyzer of its own.
+    for (_, group) in group_fields_by_analyzer(&other, None, segments, sec) {
+        let mut leaves: Vec<Query> = group
+            .into_iter()
+            .map(|f| {
+                Query::Match(MatchQuery {
+                    fuzzy: None,
+                    lenient: is_lenient(q),
+                    field: f.name,
+                    query: q.query.clone(),
+                    operator: q.operator,
+                    minimum_should_match: None,
+                    analyzer: None,
+                    zero_terms_query: q.zero_terms_query,
+                    boost: f.boost,
+                    auto_generate_synonyms_phrase_query: true,
+                })
+            })
+            .collect();
+        queries.push(if leaves.len() == 1 {
+            leaves.remove(0)
+        } else {
+            // The clauses that cannot be blended all add their score.
+            Query::DisMax(DisMaxQuery {
+                queries: leaves,
+                tie_breaker: 1.0,
+                boost: 1.0,
+            })
+        });
+    }
+    Ok(Some(Query::DisMax(DisMaxQuery {
+        queries,
+        tie_breaker: q.tie_breaker,
+        boost: q.boost,
+    })))
+}
+
+/// Whether `field` is analyzed text; a field that no segment knows counts as text.
+fn holds_text(field: &str, segments: &[&dyn SegmentReader], sec: &SecurityContext) -> bool {
+    segments
+        .iter()
+        .find_map(|segment| segment.field_info(segment.field_id_by_name(field, sec)?, sec))
+        .is_none_or(|info| {
+            matches!(
+                info.field_type.as_str(),
+                "text" | "match_only_text" | "search_as_you_type"
+            )
+        })
+}
+
 fn rewrite_multi_match_leaves(
     q: &MultiMatchQuery,
     segments: &[&dyn SegmentReader],
     sec: &SecurityContext,
 ) -> QuorixResult<Option<Query>> {
     if q.query_type == MultiMatchType::CrossFields {
-        return Ok(None);
+        return split_cross_fields(q, segments, sec);
     }
 
     let fields = expand_fields(&q.fields, segments, sec)?;
@@ -570,12 +650,20 @@ fn rewrite_multi_match_leaves(
                     }
                 })
                 .collect();
-            Query::Bool(BoolQuery {
-                should,
-                minimum_should_match: Some(crate::dsl::MinimumShouldMatch::integer(1)),
-                boost: q.boost,
-                ..BoolQuery::default()
-            })
+            if (q.tie_breaker - 1.0).abs() > f32::EPSILON {
+                Query::DisMax(DisMaxQuery {
+                    queries: should,
+                    tie_breaker: q.tie_breaker,
+                    boost: q.boost,
+                })
+            } else {
+                Query::Bool(BoolQuery {
+                    should,
+                    minimum_should_match: Some(crate::dsl::MinimumShouldMatch::integer(1)),
+                    boost: q.boost,
+                    ..BoolQuery::default()
+                })
+            }
         }
         MultiMatchType::CrossFields => unreachable!("handled above"),
     };

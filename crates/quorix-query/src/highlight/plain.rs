@@ -12,6 +12,7 @@ use quorix_analysis::AnalyzerRegistry;
 use super::config::ResolvedHighlightConfig;
 use super::config::{DEFAULT_POST_TAG, DEFAULT_PRE_TAG, Fragmenter};
 use super::extract::{ExtractedQueryTerms, PhraseSpec, analyze_to_tokens};
+use super::render::encode_text;
 use super::utf16::{utf16_len, utf16_span_to_byte_range};
 
 /// Upper bound on the position combinations tried for one sloppy phrase.
@@ -176,7 +177,7 @@ pub(super) fn plain_fragments(
     chosen.truncate(cfg.number_of_fragments.max(1));
     chosen
         .into_iter()
-        .map(|(_, frag)| render(text, frag, &groups, pre, post))
+        .map(|(_, frag)| render(text, frag, &groups, pre, post, cfg.html))
         .collect()
 }
 
@@ -204,19 +205,19 @@ pub(super) fn retain_phrase_matches(
     });
 }
 
-fn render(text: &str, frag: &Frag, groups: &[Group], pre: &str, post: &str) -> String {
+fn render(text: &str, frag: &Frag, groups: &[Group], pre: &str, post: &str, html: bool) -> String {
     let mut out = String::with_capacity(frag.end_byte - frag.start_byte + 16);
     let mut cursor = frag.start_byte;
     for g in groups {
         if g.marked && g.start_byte >= cursor && g.end_byte <= frag.end_byte {
-            out.push_str(&text[cursor..g.start_byte]);
+            out.push_str(&encode_text(&text[cursor..g.start_byte], html));
             out.push_str(pre);
-            out.push_str(&text[g.start_byte..g.end_byte]);
+            out.push_str(&encode_text(&text[g.start_byte..g.end_byte], html));
             out.push_str(post);
             cursor = g.end_byte;
         }
     }
-    out.push_str(&text[cursor..frag.end_byte]);
+    out.push_str(&encode_text(&text[cursor..frag.end_byte], html));
     out
 }
 

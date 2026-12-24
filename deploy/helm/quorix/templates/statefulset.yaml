@@ -151,6 +151,13 @@ spec:
             {{- end }}
             - name: data
               mountPath: /var/lib/quorix/data
+            {{- if .Values.snapshot.existingClaim }}
+            - name: snapshots
+              mountPath: {{ .Values.snapshot.mountPath | quote }}
+              {{- with .Values.snapshot.subPath }}
+              subPath: {{ . | quote }}
+              {{- end }}
+            {{- end }}
       volumes:
         - name: config
           configMap:
@@ -166,6 +173,11 @@ spec:
           secret:
             secretName: {{ .Values.security.transportTlsSecretName }}
             defaultMode: 0444
+        {{- end }}
+        {{- if .Values.snapshot.existingClaim }}
+        - name: snapshots
+          persistentVolumeClaim:
+            claimName: {{ .Values.snapshot.existingClaim }}
         {{- end }}
         {{- if not .Values.persistence.enabled }}
         - name: data

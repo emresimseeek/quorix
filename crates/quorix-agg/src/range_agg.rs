@@ -22,9 +22,9 @@ use crate::ast::{
     IpRangeResult, IpRangeSpec, RangeBucket, RangeResult, RangeSpec, format_percentile_key,
 };
 use crate::histogram::{
-    effective_date_format, effective_mask_1024, first_date_format, for_each_segment_f64,
-    for_each_segment_i64, format_epoch_millis_with_format, parse_date_bound_ms_with_format,
-    resolve_time_zone, run_sub_aggs_for_bucket,
+    DocBucketDedup, effective_date_format, effective_mask_1024, first_date_format,
+    for_each_segment_f64, for_each_segment_i64, format_epoch_millis_with_format,
+    parse_date_bound_ms_with_format, resolve_time_zone, run_sub_aggs_for_bucket,
 };
 use crate::traits::{AggContext, AggMemoryTracker};
 
@@ -100,7 +100,9 @@ pub fn execute_range_agg(
         })
         .collect();
 
+    let mut dedup = DocBucketDedup::default();
     for (seg_idx, segment) in segments.iter().enumerate() {
+        dedup.start_segment(segment.as_ref(), &spec.field, sec);
         for_each_segment_f64(
             seg_idx,
             segment.as_ref(),
@@ -115,7 +117,7 @@ pub fn execute_range_agg(
                 for (i, &(from, to)) in match_bounds.iter().enumerate() {
                     let ge_from = from.is_none_or(|f| v >= f);
                     let lt_to = to.is_none_or(|t| v < t);
-                    if ge_from && lt_to {
+                    if ge_from && lt_to && dedup.first_time(doc_id, i as i64) {
                         counts[i] += 1;
                         if has_sub_aggs {
                             bucket_docs[i][seg_idx].push(doc_id);
@@ -278,7 +280,9 @@ pub fn execute_date_range_agg(
         1
     };
 
+    let mut dedup = DocBucketDedup::default();
     for (seg_idx, segment) in segments.iter().enumerate() {
+        dedup.start_segment(segment.as_ref(), &spec.field, sec);
         for_each_segment_i64(
             seg_idx,
             segment.as_ref(),
@@ -291,7 +295,7 @@ pub fn execute_date_range_agg(
                 for (i, r) in compiled.iter().enumerate() {
                     let ge_from = r.from.is_none_or(|f| ts >= i128::from(f));
                     let lt_to = r.to.is_none_or(|t| ts < i128::from(t));
-                    if ge_from && lt_to {
+                    if ge_from && lt_to && dedup.first_time(doc_id, i as i64) {
                         counts[i] += 1;
                         if has_sub_aggs {
                             bucket_docs[i][seg_idx].push(doc_id);
@@ -470,6 +474,7 @@ pub fn execute_ip_range_agg(
 
     let mut mask = SelectionMask::new_empty();
     let mut term_buf = Vec::with_capacity(48);
+    let mut dedup = DocBucketDedup::default();
 
     for (seg_idx, segment) in segments.iter().enumerate() {
         let max_doc = segment.effective_live_docs(sec).max_doc();
@@ -530,6 +535,7 @@ pub fn execute_ip_range_agg(
             )));
         }
 
+        dedup.start_segment(segment.as_ref(), &spec.field, sec);
         let mut base_doc = 0_u32;
         while base_doc < max_doc {
             mask.clear_all();
@@ -554,7 +560,7 @@ pub fn execute_ip_range_agg(
                         {
                             let key = encode_ip_key(addr);
                             for (i, r) in compiled.iter().enumerate() {
-                                if r.matcher.matches(key) {
+                                if r.matcher.matches(key) && dedup.first_time(doc_id, i as i64) {
                                     counts[i] += 1;
                                     if has_sub_aggs {
                                         bucket_docs[i][seg_idx].push(doc_id);
