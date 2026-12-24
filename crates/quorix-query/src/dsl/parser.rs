@@ -3115,14 +3115,48 @@ impl<'de> QueryParser<'de> {
         Ok(Query::NeuralSparse(q))
     }
 
+fn wrap_field_parse_error(object_name: &str, field: &str, err: QuorixError) -> QuorixError {
+    match err {
+        QuorixError::Parsing {
+            reason,
+            line,
+            col,
+            caused_by,
+        } if !reason.contains("doesn't support values of type:")
+            && !reason.starts_with("__")
+            && !reason.contains("] failed to parse field [") =>
+        {
+            QuorixError::Parsing {
+                reason: format!("[{object_name}] failed to parse field [{field}]"),
+                line,
+                col,
+                caused_by: Some(Box::new(match caused_by {
+                    Some(inner) => quorix_common::CausedBy::new("parsing_exception", reason)
+                        .with_cause(*inner),
+                    None => quorix_common::CausedBy::new("parsing_exception", reason),
+                })),
+            }
+        }
+        other => other,
+    }
+}
+
     fn parse_bool(&mut self, depth: usize) -> QuorixResult<Query> {
         let mut adjust_pure_negative = true;
         let mut bool_q = BoolQuery::default();
         self.for_each_object_field(|this, key| match key {
-            "must" => this.parse_clause_or_array(depth, &mut bool_q.must),
-            "filter" => this.parse_clause_or_array(depth, &mut bool_q.filter),
-            "should" => this.parse_clause_or_array(depth, &mut bool_q.should),
-            "must_not" => this.parse_clause_or_array(depth, &mut bool_q.must_not),
+            "must" => this
+                .parse_clause_or_array(depth, &mut bool_q.must)
+                .map_err(|e| Self::wrap_field_parse_error("bool", "must", e)),
+            "filter" => this
+                .parse_clause_or_array(depth, &mut bool_q.filter)
+                .map_err(|e| Self::wrap_field_parse_error("bool", "filter", e)),
+            "should" => this
+                .parse_clause_or_array(depth, &mut bool_q.should)
+                .map_err(|e| Self::wrap_field_parse_error("bool", "should", e)),
+            "must_not" => this
+                .parse_clause_or_array(depth, &mut bool_q.must_not)
+                .map_err(|e| Self::wrap_field_parse_error("bool", "must_not", e)),
             "minimum_should_match" => {
                 bool_q.minimum_should_match = Some(this.parse_msm_value()?);
                 Ok(())

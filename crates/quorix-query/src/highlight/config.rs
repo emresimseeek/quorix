@@ -416,7 +416,20 @@ pub fn parse_highlight_request(input: &str) -> QuorixResult<HighlightRequest> {
 /// Parses OpenSearch 3.10.1 `highlight` JSON object bytes using zero-DOM streaming SAX.
 pub fn parse_highlight_request_bytes(input: &[u8]) -> QuorixResult<HighlightRequest> {
     let mut parser = HighlightParser::new(input)?;
-    let mut req = parser.parse_root()?;
+    let mut req = parser.parse_root().map_err(|err| match err {
+        QuorixError::Parsing {
+            reason,
+            line,
+            col,
+            caused_by,
+        } if !reason.starts_with("__") => QuorixError::Parsing {
+            reason: format!("__x_content_parse: {reason}"),
+            line,
+            col,
+            caused_by,
+        },
+        other => other,
+    })?;
     if parser.skip_ws().is_some() {
         return Err(parser.err("trailing characters after highlight JSON"));
     }
