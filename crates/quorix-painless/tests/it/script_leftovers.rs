@@ -105,3 +105,50 @@ fn default_fuel_limit_matches_opensearch_and_bounds_nested_loops() {
     let (err, _) = run(source).expect_err("nested loop must exhaust fuel");
     assert!(matches!(err, ScriptError::FuelExhausted));
 }
+
+#[test]
+fn jit_tier_recovers_runtime_error_position() {
+    use quorix_painless::script_cache::ScriptCache;
+    use quorix_painless::value::DefValue;
+
+    let source = "if (params.fail) { String s = null; return s.length(); } return 1;";
+    let cache = ScriptCache::default();
+    let lookup = cache
+        .get_or_compile(source, ScriptContext::PainlessTest, "fail:boolean")
+        .expect("compile");
+
+    let mut arena = ScriptArena::with_default_limits();
+    for _ in 0..1_050 {
+        arena.reset();
+        let params = arena.alloc_map().expect("params");
+        let h = params.as_chunk_ref().expect("handle");
+        let k = arena.alloc_str("fail").expect("key");
+        arena
+            .map_insert(h, k, DefValue::from_bool(false))
+            .expect("insert");
+        let inputs = Tier0Inputs::new().with_params(params);
+        let out = lookup
+            .script
+            .execute(cache.slab_engine(), &mut arena, &inputs)
+            .expect("succeeds");
+        assert_eq!(out.value.as_i32(), Some(1));
+    }
+
+    arena.reset();
+    let params = arena.alloc_map().expect("params");
+    let h = params.as_chunk_ref().expect("handle");
+    let k = arena.alloc_str("fail").expect("key");
+    arena
+        .map_insert(h, k, DefValue::from_bool(true))
+        .expect("insert");
+    let inputs = Tier0Inputs::new().with_params(params);
+    let err = lookup
+        .script
+        .execute(cache.slab_engine(), &mut arena, &inputs)
+        .expect_err("must fail with null deref");
+    assert!(matches!(err, ScriptError::NullPointer));
+    let offset = arena
+        .error_offset()
+        .expect("error offset from JIT fallback") as usize;
+    assert_eq!(&source[offset..offset + 1], ".");
+}

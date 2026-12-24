@@ -1505,6 +1505,14 @@ impl CompiledSearchScript {
             self.jit
                 .execute(t1, &mut self.arena, &inputs)
                 .map_err(|err| {
+                    // Recover the exact bytecode position on the error path when the call has no
+                    // side effects (no state or ctx map).
+                    if self.arena.error_offset().is_none()
+                        && inputs.state.is_none()
+                        && inputs.ctx.is_none()
+                    {
+                        let _ = self.vm.execute(&self.tier0, &mut self.arena, &inputs);
+                    }
                     runtime_failure(
                         &err,
                         &self.original_source,
@@ -1678,6 +1686,14 @@ impl CompiledSearchScript {
             self.jit
                 .execute(t1, &mut self.arena, &inputs)
                 .map_err(|err| {
+                    // Recover the exact bytecode position on the error path when the call has no
+                    // side effects (no state or ctx map).
+                    if self.arena.error_offset().is_none()
+                        && inputs.state.is_none()
+                        && inputs.ctx.is_none()
+                    {
+                        let _ = self.vm.execute(&self.tier0, &mut self.arena, &inputs);
+                    }
                     runtime_failure(
                         &err,
                         &self.original_source,

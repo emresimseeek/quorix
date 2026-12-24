@@ -59,25 +59,11 @@ impl CompileError {
         )
     }
 
-    /// Converts this diagnostic into a [`QuorixError`] carrying OpenSearch
-    /// `script_exception` / `compile error` details and line/column metadata.
-    ///
-    /// [`QuorixError`] currently has no dedicated script variant, so the closest
-    /// structured variant (`Parsing`) is used with the script compile details
-    /// attached in both the reason and the `caused_by` chain.
+    /// Converts this diagnostic into a [`QuorixError::Script`] carrying OpenSearch
+    /// `script_exception` / `compile error` details.
     #[must_use]
     pub fn to_script_exception(&self) -> QuorixError {
-        let outer_cause = CausedBy::new("script_exception", self.detail_message())
-            .with_cause(CausedBy::new("illegal_argument_exception", &self.reason));
-        QuorixError::Parsing {
-            reason: format!(
-                "compile error: script_exception: {} (line {}, column {}, snippet [{}])",
-                self.reason, self.line, self.col, self.snippet
-            ),
-            line: Some(self.line),
-            col: Some(self.col),
-            caused_by: Some(Box::new(outer_cause)),
-        }
+        self.to_script_failure(&self.snippet, "painless")
     }
 
     /// Builds an OpenSearch-compatible `script_exception` / `compile error` envelope.
@@ -214,21 +200,18 @@ mod tests {
 
         let quorix_err = err.to_script_exception();
         assert_eq!(quorix_err.status_code(), 400);
-        assert_eq!(quorix_err.error_type(), "parsing_exception");
+        assert_eq!(quorix_err.error_type(), "script_exception");
         let display = quorix_err.to_string();
         assert!(display.contains("compile error"));
-        assert!(display.contains("script_exception"));
-        assert!(display.contains("line 3"));
-        assert!(display.contains("column 7"));
 
         let json = quorix_err
             .to_envelope()
             .to_json_string()
             .expect("serialize script exception envelope");
-        assert!(json.contains("script_exception"));
+        assert!(json.contains("\"type\":\"script_exception\""));
         assert!(json.contains("compile error"));
-        assert!(json.contains("\"line\":3"));
-        assert!(json.contains("\"col\":7"));
+        assert!(json.contains("\"script_stack\""));
+        assert!(json.contains("\"position\""));
 
         let envelope = err.to_envelope();
         assert_eq!(envelope.status, 400);
