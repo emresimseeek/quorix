@@ -2614,12 +2614,25 @@ pub(crate) fn run_search(
         None
     };
     let effective_body = percolated.as_deref().unwrap_or(effective_body);
+    // Like any other shard failure, a script nobody stored is reported once the indices are known.
+    let missing_script = crate::search_dsl::missing_metric_script(effective_body);
+    let parsed_body = match &missing_script {
+        Some(_) => b"{}",
+        None => effective_body,
+    };
     let (mut parsed, shard_parse_error) = match parse_search_request_with_limit(
-        effective_body,
+        parsed_body,
         params,
         engine.bool_max_clause_count(),
     ) {
-        Ok(parsed) => (parsed, None),
+        Ok(parsed) => (
+            parsed,
+            missing_script.map(|id| QuorixError::ResourceNotFound {
+                resource_type: "script".to_owned(),
+                reason: format!("unable to find script [{id}] in cluster state"),
+                resource_id: id,
+            }),
+        ),
         Err(err) if crate::query_param_errors::raised_on_shards(&err) => (
             parse_search_request_with_limit(b"{}", params, engine.bool_max_clause_count())?,
             Some(crate::query_param_errors::shard_failure(err)),

@@ -5,6 +5,7 @@ use quorix_common::{
     BreakerKind, CircuitBreakerRegistry, MemoryReservation, QuorixError, QuorixResult,
     SecurityContext,
 };
+use quorix_index::ColumnKind;
 use quorix_index::SegmentReader;
 use quorix_query::SelectionMask;
 
@@ -30,6 +31,10 @@ pub fn too_many_buckets_error(limit: u64, actual: u64) -> QuorixError {
 /// Score of a matching document, by segment and document number.
 pub type ScoreSource<'a> = &'a (dyn Fn(usize, u32) -> f32 + Sync);
 
+/// Column kind and date format of the mapped fields, for a search whose indices hold no
+/// document and so no segment that could tell them.
+pub type DeclaredFields = std::collections::BTreeMap<String, (ColumnKind, Option<String>)>;
+
 /// What all levels of one aggregation run share: the circuit breaker, the scores of the
 /// documents and the index every segment belongs to.
 #[derive(Clone, Copy, Default)]
@@ -39,6 +44,7 @@ pub struct AggContext<'a> {
     owners: Option<&'a [usize]>,
     index_names: Option<&'a [String]>,
     nested_path: Option<&'a str>,
+    declared: Option<&'a DeclaredFields>,
 }
 
 impl<'a> AggContext<'a> {
@@ -51,6 +57,7 @@ impl<'a> AggContext<'a> {
             owners: None,
             index_names: None,
             nested_path: None,
+            declared: None,
         }
     }
 
@@ -66,7 +73,24 @@ impl<'a> AggContext<'a> {
             owners: self.owners,
             index_names: self.index_names,
             nested_path: path,
+            declared: self.declared,
         }
+    }
+
+    /// Takes the column kinds from `fields` where no segment maps a field.
+    #[must_use]
+    pub const fn with_declared(self, fields: &'a DeclaredFields) -> Self {
+        Self {
+            declared: Some(fields),
+            ..self
+        }
+    }
+
+    /// Column kind and date format of `field` in the mapping, if the run was told.
+    #[must_use]
+    pub fn declared(&self, field: &str) -> Option<(ColumnKind, Option<&'a str>)> {
+        let (kind, format) = self.declared?.get(field)?;
+        Some((*kind, format.as_deref()))
     }
 
     /// Nested path of the documents of the run, when they are nested documents.

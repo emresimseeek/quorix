@@ -2255,6 +2255,32 @@ where
         })
 }
 
+/// Id of a stored script that a `scripted_metric` names and nobody has stored: after
+/// [`rewrite_stored_scripts_in_body`] every script object that was found has lost its `id`.
+pub(crate) fn missing_metric_script(body: &[u8]) -> Option<String> {
+    fn find(value: &serde_json::Value) -> Option<String> {
+        match value {
+            serde_json::Value::Object(map) => map.iter().find_map(|(key, value)| {
+                let script = matches!(
+                    key.as_str(),
+                    "init_script" | "map_script" | "combine_script" | "reduce_script"
+                );
+                match value.get("id").and_then(serde_json::Value::as_str) {
+                    Some(id) if script => Some(id.to_owned()),
+                    _ => find(value),
+                }
+            }),
+            serde_json::Value::Array(items) => items.iter().find_map(find),
+            _ => None,
+        }
+    }
+    let name = b"\"scripted_metric\"";
+    if !body.windows(name.len()).any(|w| w == name) {
+        return None;
+    }
+    find(&serde_json::from_slice(body).ok()?)
+}
+
 fn rewrite_script_objects<F>(value: &mut serde_json::Value, lookup: &F, changed: &mut bool)
 where
     F: Fn(&str) -> Option<(String, String)>,
@@ -2368,8 +2394,7 @@ fn agg_typed_keys_prefix(kind: &AggKind) -> &'static str {
         AggKind::Filters(_) => "filters",
         AggKind::Missing(_) => "missing",
         AggKind::Global(_) => "global",
-        AggKind::Sampler(_) => "sampler",
-        AggKind::DiversifiedSampler(_) => "diversified_sampler",
+        AggKind::Sampler(_) | AggKind::DiversifiedSampler(_) => "sampler",
         AggKind::GeoDistance(_) => "geo_distance",
         AggKind::GeohashGrid(_) => "geohash_grid",
         AggKind::GeotileGrid(_) => "geotile_grid",

@@ -14,6 +14,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `terms` with `min_doc_count: 0` on a numeric field returns a bucket for every value, also for those that no
+  document of the bucket matched ([#62](https://github.com/emresimseeek/quorix/issues/62)).
+- `avg`, `sum`, `min`, `max`, `stats`, `extended_stats` and `median_absolute_deviation` refuse fields without numbers
+  also where no document matches; `median_absolute_deviation` refuses `boolean` and date fields.
+- Over an index without documents, `sum` on a `date` or `boolean` field has its `value_as_string`, and date buckets
+  follow the format of the mapping.
+- With `typed_keys`, `diversified_sampler` is named `sampler#`, like in OpenSearch.
+- `scripted_metric` with a stored script that does not exist answers `404`, and `variable_width_histogram` below
+  `missing` on an unmapped field is refused.
 - `top_hits` in a search over several indices named the first index for every hit and could show `fields`, `script_fields`
   and `highlight` of another index's document with the same `_id`. Every hit now names its own index
   ([#63](https://github.com/emresimseeek/quorix/issues/63)).
