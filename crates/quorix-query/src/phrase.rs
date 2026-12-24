@@ -189,7 +189,6 @@ fn exact_phrase_freq_by_slot<'p>(
         let mut i = 0_usize;
         let mut j = 0_usize;
         let mut freq = 0.0_f64;
-        let mut last_matched: Option<i64> = None;
         while i < p0.len() && j < p1.len() {
             let target = i64::from(p0[i]) + delta;
             let cur = i64::from(p1[j]);
@@ -198,10 +197,9 @@ fn exact_phrase_freq_by_slot<'p>(
             } else if cur > target {
                 i += 1;
             } else {
-                if last_matched != Some(target) {
-                    freq += 1.0;
-                    last_matched = Some(target);
-                }
+                // Match Lucene ExactPhraseMatcher + UnionPostingsEnum: stacked terms sharing a
+                // position appear as duplicate entries and each aligned pair counts.
+                freq += 1.0;
                 i += 1;
                 j += 1;
             }
@@ -215,7 +213,6 @@ fn exact_phrase_freq_by_slot<'p>(
         *c = 0;
     }
     let mut freq = 0.0_f64;
-    let mut last_counted_base: Option<i64> = None;
     let first = positions(0);
 
     'outer: loop {
@@ -224,10 +221,6 @@ fn exact_phrase_freq_by_slot<'p>(
         }
         let base = i64::from(first[cursors[0]]) - i64::from(slot_offsets[0]);
         cursors[0] += 1;
-
-        if last_counted_base == Some(base) {
-            continue;
-        }
 
         for i in 1..k {
             let target = base + i64::from(slot_offsets[i]);
@@ -245,7 +238,9 @@ fn exact_phrase_freq_by_slot<'p>(
             }
         }
 
-        last_counted_base = Some(base);
+        for cursor in &mut cursors[1..k] {
+            *cursor += 1;
+        }
         freq += 1.0;
     }
 
@@ -874,6 +869,9 @@ pub(crate) struct ResolvedPhraseEntry<'a> {
     intersect_order: Vec<usize>,
     positions_view: Option<ScopedPositions<'a>>,
     sum_idf: f64,
+    /// Per-term IDFs when a single-position shingle query rewrites to a BooleanQuery of TermQueries
+    /// (Lucene `MultiPhraseQuery.rewrite` for `termArrays.length == 1`).
+    single_slot_term_idfs: Option<Vec<f64>>,
     norm_lut: Bm25NormLut,
     norms: Option<&'a [u8]>,
     /// Set when the field does not score with BM25.
@@ -931,6 +929,7 @@ impl<'a> ResolvedPhraseEntry<'a> {
             intersect_order: Vec::new(),
             positions_view: None,
             sum_idf: 0.0,
+            single_slot_term_idfs: None,
             norm_lut: Bm25NormLut([0.0; 256]),
             norms: None,
             model: None,
@@ -1140,7 +1139,7 @@ fn prepare_phrase_state<'a>(
     }
 
     // Prepare BM25 phrase scoring parameters once per segment/window stream.
-    let (sum_idf, norm_lut, norms, model) = compute_phrase_scoring(
+    let (sum_idf, single_slot_term_idfs, norm_lut, norms, model) = compute_phrase_scoring(
         field,
         &slots,
         &slot_resolved,
@@ -1234,12 +1233,21 @@ fn prepare_phrase_state<'a>(
         intersect_order,
         positions_view,
         sum_idf,
+        single_slot_term_idfs,
         norm_lut,
         norms,
         model,
         max_doc: segment.effective_live_docs(sec).max_doc(),
     })
 }
+
+type PhraseScoring<'a> = (
+    f64,
+    Option<Vec<f64>>,
+    Bm25NormLut,
+    Option<&'a [u8]>,
+    Option<Box<PhraseModel>>,
+);
 
 #[allow(clippy::too_many_arguments)]
 fn compute_phrase_scoring<'a>(
@@ -1253,9 +1261,10 @@ fn compute_phrase_scoring<'a>(
     sec: &SecurityContext,
     term_stat_cache: &HashMap<(String, Vec<u8>), (ShardFieldStats, u64)>,
     bm25: Bm25Params,
-) -> (f64, Bm25NormLut, Option<&'a [u8]>, Option<Box<PhraseModel>>) {
+) -> PhraseScoring<'a> {
     let mut field_stats = ShardFieldStats::default();
     let mut total_idf = 0.0_f64;
+    let mut single_slot_term_idfs: Option<Vec<f64>> = None;
     // Document and total term frequency of every term, for the models that are not BM25.
     let mut term_counts: Vec<(u64, u64)> = Vec::new();
 
@@ -1324,18 +1333,31 @@ fn compute_phrase_scoring<'a>(
                 .doc_count
                 .max(term_dfs.iter().copied().max().unwrap_or(0))
                 .max(1);
-            // A single position with multiple terms (synonyms) is a Lucene SynonymQuery:
-            // blend with max document frequency and summed term frequency instead of summing IDFs.
+            // A single position with multiple terms:
+            // - On the parent field, OpenSearch builds a Lucene SynonymQuery (max df, sum ttf).
+            // - On the hidden `._index_phrase` shingle field, OpenSearch builds a MultiPhraseQuery
+            //   whose rewrite is a BooleanQuery of SHOULD TermQueries summed individually.
             if slots.len() == 1 && !expand_last_prefix && term_dfs.len() > 1 {
-                let blended_df = term_dfs.iter().copied().max().unwrap_or(0);
-                let sum_ttf: u64 = term_counts[counts_before..]
-                    .iter()
-                    .map(|&(_, ttf)| ttf)
-                    .fold(0, u64::saturating_add);
-                term_counts.truncate(counts_before);
-                term_counts.push((blended_df, sum_ttf));
-                total_idf +=
-                    f64::from(compute_idf(eff_doc_count, blended_df.min(eff_doc_count)) as f32);
+                if field.ends_with(quorix_index::FAST_PHRASE_SUFFIX) {
+                    let mut idfs = Vec::with_capacity(term_dfs.len());
+                    for df in term_dfs {
+                        let idf =
+                            f64::from(compute_idf(eff_doc_count, df.min(eff_doc_count)) as f32);
+                        idfs.push(idf);
+                        total_idf += idf;
+                    }
+                    single_slot_term_idfs = Some(idfs);
+                } else {
+                    let blended_df = term_dfs.iter().copied().max().unwrap_or(0);
+                    let sum_ttf: u64 = term_counts[counts_before..]
+                        .iter()
+                        .map(|&(_, ttf)| ttf)
+                        .fold(0, u64::saturating_add);
+                    term_counts.truncate(counts_before);
+                    term_counts.push((blended_df, sum_ttf));
+                    total_idf +=
+                        f64::from(compute_idf(eff_doc_count, blended_df.min(eff_doc_count)) as f32);
+                }
             } else {
                 for df in term_dfs {
                     total_idf +=
@@ -1357,7 +1379,13 @@ fn compute_phrase_scoring<'a>(
     } else {
         total_idf * f64::from(field_stats.similarity.boost_factor())
     };
-    (total_idf, lut, segment.norms(fid, sec), model)
+    (
+        total_idf,
+        single_slot_term_idfs,
+        lut,
+        segment.norms(fid, sec),
+        model,
+    )
 }
 
 fn ensure_phrase_readers<'a>(
@@ -1930,7 +1958,91 @@ fn eval_phrase_window_core<'a>(
         *out_mask = candidates;
         if needs_score {
             let norms = state.norms;
-            if single_slot_all_one {
+            if let Some(ref term_idfs) = state.single_slot_term_idfs {
+                // MultiPhraseQuery with a single position rewrites to a BooleanQuery of SHOULD
+                // TermQueries: sum each shingle's BM25 score in f64 and narrow once.
+                let mut acc = [0.0_f64; crate::batch::MICRO_BATCH_DOCS];
+                let slot_metas = &state.slot_metas[0];
+                let slot_dense = &state.slot_dense[0];
+                for (meta_idx, (meta, &idf)) in slot_metas.iter().zip(term_idfs.iter()).enumerate()
+                {
+                    if let Some(dense) = slot_dense[meta_idx] {
+                        if dense.has_tf_stream() {
+                            let d_tfs =
+                                dense_tfs.get_or_insert_with(PhraseScratch::alloc_window_u32);
+                            let matched = dense.extract_window_tfs_1024(
+                                base_doc,
+                                candidates.as_words(),
+                                &mut dense_words,
+                                d_tfs,
+                            )?;
+                            if matched > 0 {
+                                let term_mask = SelectionMask::from_words(dense_words);
+                                term_mask.for_each_active(|rel| {
+                                    let doc_id = base_doc + u32::from(rel);
+                                    let norm_byte = norms
+                                        .and_then(|n| n.get(doc_id as usize).copied())
+                                        .unwrap_or(OMITTED_NORM_BYTE);
+                                    acc[rel as usize] += f64::from(score_phrase_bm25(
+                                        idf,
+                                        boost,
+                                        f64::from(d_tfs[rel as usize]),
+                                        &state.norm_lut,
+                                        norm_byte,
+                                    ));
+                                });
+                            }
+                        } else {
+                            let mut term_mask = candidates;
+                            let matched =
+                                dense.intersect_window_1024(base_doc, term_mask.as_words_mut());
+                            if matched > 0 {
+                                term_mask.for_each_active(|rel| {
+                                    let doc_id = base_doc + u32::from(rel);
+                                    let norm_byte = norms
+                                        .and_then(|n| n.get(doc_id as usize).copied())
+                                        .unwrap_or(OMITTED_NORM_BYTE);
+                                    acc[rel as usize] += f64::from(score_phrase_bm25(
+                                        idf,
+                                        boost,
+                                        1.0,
+                                        &state.norm_lut,
+                                        norm_byte,
+                                    ));
+                                });
+                            }
+                        }
+                    } else if let Some(postings) = state.postings {
+                        let mut cursor = PersistentPostingCursor::open(postings, *meta)?;
+                        let dense_enough = u64::from(meta.doc_freq).saturating_mul(16)
+                            >= u64::from(max_doc.max(1));
+                        cursor.for_each_in_window(
+                            postings,
+                            base_doc,
+                            win_end,
+                            dense_enough,
+                            |d, tf| {
+                                let rel = (d - base_doc) as usize;
+                                if candidates.is_set(rel) {
+                                    let norm_byte = norms
+                                        .and_then(|n| n.get(d as usize).copied())
+                                        .unwrap_or(OMITTED_NORM_BYTE);
+                                    acc[rel] += f64::from(score_phrase_bm25(
+                                        idf,
+                                        boost,
+                                        f64::from(tf),
+                                        &state.norm_lut,
+                                        norm_byte,
+                                    ));
+                                }
+                            },
+                        )?;
+                    }
+                }
+                candidates.for_each_active(|rel| {
+                    out_scores.0[rel as usize] += acc[rel as usize] as f32;
+                });
+            } else if single_slot_all_one {
                 candidates.for_each_active(|rel| {
                     let doc_id = base_doc + u32::from(rel);
                     let norm_byte = norms
