@@ -123,7 +123,7 @@ fn error_item(status: u16, kind: &str, reason: &str) -> Value {
     json!({"error": {"type": kind, "reason": reason}, "status": status})
 }
 
-fn json_response(status: u16, body: &Value) -> Response<FullBytesBody> {
+fn raw_json_response(status: u16, body: Vec<u8>) -> Response<FullBytesBody> {
     to_response(
         NodeHttpResponse {
             status,
@@ -131,10 +131,14 @@ fn json_response(status: u16, body: &Value) -> Response<FullBytesBody> {
                 "content-type".to_owned(),
                 "application/json; charset=UTF-8".to_owned(),
             )],
-            body: serde_json::to_vec(body).unwrap_or_default().into(),
+            body: body.into(),
         },
         None,
     )
+}
+
+fn json_response(status: u16, body: &Value) -> Response<FullBytesBody> {
+    raw_json_response(status, serde_json::to_vec(body).unwrap_or_default())
 }
 
 fn failure_of(err: &NodeCallError) -> (String, String) {
@@ -173,9 +177,9 @@ async fn call_all(
         .collect()
 }
 
-/// What a search over several nodes came to: the merged answer, or the status and body of an
-/// error.
-type Merged = Result<Value, (u16, Value)>;
+/// What a search over several nodes came to: the merged JSON answer (with keyed bucket order
+/// kept), or the status and body of an error.
+type Merged = Result<(Value, super::merge::BucketOrder), (u16, Value)>;
 
 fn refuse(reason: &str) -> (u16, Value) {
     (
@@ -326,8 +330,14 @@ async fn run_across(
     match kind {
         Kind::Search => merge_search(&answers, body, query, &failures, failed_shards)
             .map_err(|reason| refuse(&reason)),
-        Kind::Count => Ok(merge_count(&answers, &failures, failed_shards)),
-        Kind::FieldCaps => Ok(merge_field_caps(&answers)),
+        Kind::Count => Ok((
+            merge_count(&answers, &failures, failed_shards),
+            super::merge::BucketOrder::default(),
+        )),
+        Kind::FieldCaps => Ok((
+            merge_field_caps(&answers),
+            super::merge::BucketOrder::default(),
+        )),
     }
 }
 
@@ -422,7 +432,7 @@ impl ForwardingHandler {
         let base = node_request(ctx, Self::call_timeout(Instant::now() + READ_WAIT));
         Some(
             match run_across(&self.core, kind, &base, &query, &body, &copies).await {
-                Ok(value) => json_response(200, &value),
+                Ok((value, order)) => raw_json_response(200, order.to_json_bytes(&value)),
                 Err((status, value)) => json_response(status, &value),
             },
         )
@@ -619,7 +629,7 @@ impl ForwardingHandler {
             }
         }
         let results = call_all(&self.core, requests).await;
-        let mut items: Vec<Option<Value>> = vec![None; pairs.len()];
+        let mut items: Vec<Option<Vec<u8>>> = vec![None; pairs.len()];
         let mut took = 0u64;
         for ((_, positions), result) in groups.iter().zip(results) {
             let answered: Option<Vec<Value>> = match &result {
@@ -639,10 +649,11 @@ impl ForwardingHandler {
                 Err(err) => failure_of(err),
             };
             for (slot, position) in positions.iter().enumerate() {
-                items[*position] = Some(match &answered {
+                let value = match &answered {
                     Some(list) => list[slot].clone(),
                     None => error_item(503, &kind, &reason),
-                });
+                };
+                items[*position] = Some(serde_json::to_vec(&value).unwrap_or_default());
             }
         }
         while let Some(joined) = cross.join_next().await {
@@ -650,24 +661,31 @@ impl ForwardingHandler {
                 continue;
             };
             items[position] = Some(match merged {
-                Ok(mut value) => {
+                Ok((mut value, order)) => {
                     took = took.max(value.get("took").and_then(Value::as_u64).unwrap_or(0));
                     if let Some(object) = value.as_object_mut() {
                         object.insert("status".to_owned(), json!(200));
                     }
-                    value
+                    order.to_json_bytes(&value)
                 }
                 Err((status, value)) => {
                     let error = value.get("error").cloned().unwrap_or_else(|| json!({}));
-                    json!({"error": error, "status": status})
+                    serde_json::to_vec(&json!({"error": error, "status": status}))
+                        .unwrap_or_default()
                 }
             });
         }
-        let list: Vec<Value> = items.into_iter().flatten().collect();
-        Some(json_response(
-            200,
-            &json!({"took": took, "responses": list}),
-        ))
+        let mut out = format!("{{\"took\":{took},\"responses\":[").into_bytes();
+        let mut first = true;
+        for item in items.into_iter().flatten() {
+            if !first {
+                out.push(b',');
+            }
+            first = false;
+            out.extend_from_slice(&item);
+        }
+        out.extend_from_slice(b"]}");
+        Some(raw_json_response(200, out))
     }
 }
 
