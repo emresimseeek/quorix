@@ -73,7 +73,6 @@ const OFF_CONCAT: i32 = offset_of!(ScriptHelperVtable, concat) as i32;
 const OFF_COMPARE: i32 = offset_of!(ScriptHelperVtable, compare) as i32;
 const OFF_TRUTHY: i32 = offset_of!(ScriptHelperVtable, truthy) as i32;
 const OFF_UNBOX: i32 = offset_of!(ScriptHelperVtable, unbox) as i32;
-const OFF_DIV_I32: i32 = offset_of!(ScriptHelperVtable, div_i32) as i32;
 const OFF_DIV_I64: i32 = offset_of!(ScriptHelperVtable, div_i64) as i32;
 const OFF_GET_MEMBER: i32 = offset_of!(ScriptHelperVtable, get_member) as i32;
 const OFF_SET_MEMBER: i32 = offset_of!(ScriptHelperVtable, set_member) as i32;
@@ -2493,69 +2492,65 @@ impl<'a, 'b> LowerFunction<'a, 'b> {
         }
     }
 
+    /// Quotient or remainder of whole numbers as in Java. The machine instructions for it can
+    /// trap, so 32-bit operands are divided as `f64`, which holds their quotient exactly enough
+    /// to be cut off, and larger ones by a helper.
     fn emit_int_div(&mut self, left: Value, right: Value, ty: Type, is_rem: bool) -> Value {
         let zero = self.builder.ins().iconst(ty, 0);
         let is_zero = self.builder.ins().icmp(IntCC::Equal, right, zero);
         self.emit_native_error_if(is_zero, ERR_DIVISION_BY_ZERO);
-        let min = match ty {
-            types::I32 => self.builder.ins().iconst(types::I32, i64::from(i32::MIN)),
-            _ => self.builder.ins().iconst(types::I64, i64::MIN),
-        };
-        let minus_one = self.builder.ins().iconst(ty, -1);
-        let is_min = self.builder.ins().icmp(IntCC::Equal, left, min);
-        let is_neg_one = self.builder.ins().icmp(IntCC::Equal, right, minus_one);
-        let overflow = self.builder.ins().band(is_min, is_neg_one);
-        let overflow_block = self.builder.create_block();
-        let normal_block = self.builder.create_block();
+        if ty == types::I32 {
+            return self.emit_small_div(left, right, ty, is_rem);
+        }
+        let small_block = self.builder.create_block();
+        let large_block = self.builder.create_block();
         let merge_block = self.builder.create_block();
         self.builder.append_block_param(merge_block, ty);
+        let [left_small, right_small] = [left, right].map(|value| {
+            let low = self.builder.ins().ireduce(types::I32, value);
+            let back = self.builder.ins().sextend(ty, low);
+            self.builder.ins().icmp(IntCC::Equal, value, back)
+        });
+        let small = self.builder.ins().band(left_small, right_small);
         self.builder
             .ins()
-            .brif(overflow, overflow_block, &[], normal_block, &[]);
-        self.builder.switch_to_block(overflow_block);
-        let special_value = if is_rem {
-            self.builder.ins().iconst(ty, 0)
-        } else {
-            min
-        };
-        self.builder
-            .ins()
-            .jump(merge_block, &[special_value.into()]);
-        self.builder.switch_to_block(normal_block);
-        let is_rem_val = self.builder.ins().iconst(types::I32, i64::from(is_rem));
-        match ty {
-            types::I32 => {
-                self.call_helper_checked(
-                    OFF_DIV_I32,
-                    &[self.ptr_ty, types::I32, types::I32, types::I32],
-                    &[self.ctx_ptr, left, right, is_rem_val],
-                );
-                let payload = self.builder.ins().load(
-                    types::I64,
-                    MemFlagsData::trusted(),
-                    self.ctx_ptr,
-                    OFF_CTX_RET_PAYLOAD,
-                );
-                let result = self.builder.ins().ireduce(types::I32, payload);
-                self.builder.ins().jump(merge_block, &[result.into()]);
-            }
-            _ => {
-                self.call_helper_checked(
-                    OFF_DIV_I64,
-                    &[self.ptr_ty, types::I64, types::I64, types::I32],
-                    &[self.ctx_ptr, left, right, is_rem_val],
-                );
-                let result = self.builder.ins().load(
-                    types::I64,
-                    MemFlagsData::trusted(),
-                    self.ctx_ptr,
-                    OFF_CTX_RET_PAYLOAD,
-                );
-                self.builder.ins().jump(merge_block, &[result.into()]);
-            }
-        }
+            .brif(small, small_block, &[], large_block, &[]);
+        self.builder.switch_to_block(small_block);
+        let result = self.emit_small_div(left, right, ty, is_rem);
+        self.builder.ins().jump(merge_block, &[result.into()]);
+        self.builder.switch_to_block(large_block);
+        let is_rem = self.builder.ins().iconst(types::I32, i64::from(is_rem));
+        self.call_helper_checked(
+            OFF_DIV_I64,
+            &[self.ptr_ty, types::I64, types::I64, types::I32],
+            &[self.ctx_ptr, left, right, is_rem],
+        );
+        let result = self.builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            OFF_CTX_RET_PAYLOAD,
+        );
+        self.builder.ins().jump(merge_block, &[result.into()]);
         self.builder.switch_to_block(merge_block);
         self.builder.block_params(merge_block)[0]
+    }
+
+    /// Division of values in the range of `i32` by a value that is not zero. The smallest `i32`
+    /// divided by -1 leaves the range and wraps around when the result is cut to 32 bits.
+    fn emit_small_div(&mut self, left: Value, right: Value, ty: Type, is_rem: bool) -> Value {
+        let [a, b] =
+            [left, right].map(|value| self.builder.ins().fcvt_from_sint(types::F64, value));
+        let quotient = self.builder.ins().fdiv(a, b);
+        let mut quotient = self.builder.ins().fcvt_to_sint_sat(types::I64, quotient);
+        if ty == types::I32 {
+            quotient = self.builder.ins().ireduce(ty, quotient);
+        }
+        if !is_rem {
+            return quotient;
+        }
+        let whole = self.builder.ins().imul(quotient, right);
+        self.builder.ins().isub(left, whole)
     }
 
     fn compile_binary(

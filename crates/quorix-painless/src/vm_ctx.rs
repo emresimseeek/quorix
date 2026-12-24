@@ -170,8 +170,6 @@ pub struct ScriptHelperVtable {
     pub truthy: extern "C" fn(*mut ScriptVmCtx, u64, u64) -> i32,
     /// Unboxes a dynamic value into a typed canonical primitive.
     pub unbox: extern "C" fn(*mut ScriptVmCtx, i32, u64, u64) -> i32,
-    /// Integer 32-bit division/remainder after explicit zero/overflow guards.
-    pub div_i32: extern "C" fn(*mut ScriptVmCtx, i32, i32, i32) -> i32,
     /// Integer 64-bit division/remainder after explicit zero/overflow guards.
     pub div_i64: extern "C" fn(*mut ScriptVmCtx, i64, i64, i32) -> i32,
     /// Reads a member/property from a boxed value.
@@ -233,7 +231,6 @@ impl ScriptHelperVtable {
             compare: crate::jit::runtime::helper_compare,
             truthy: crate::jit::runtime::helper_truthy,
             unbox: crate::jit::runtime::helper_unbox,
-            div_i32: crate::jit::runtime::helper_div_i32,
             div_i64: crate::jit::runtime::helper_div_i64,
             get_member: crate::jit::runtime::helper_get_member,
             set_member: crate::jit::runtime::helper_set_member,
