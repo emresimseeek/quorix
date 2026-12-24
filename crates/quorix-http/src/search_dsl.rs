@@ -1357,7 +1357,7 @@ pub fn parse_search_request_with_limit(
     let mut timeout_in_body = false;
     let mut slice = None;
     if !trimmed.is_empty() {
-        let doc = parse_document_dedup(trimmed, &mut pool)?;
+        let doc = crate::sax::parser::parse_document_strict(trimmed, &mut pool)?;
         source_explicit = doc.root.get("_source").is_some();
         timeout_in_body = doc.root.get("timeout").is_some();
         total_in_body = doc.root.get("track_total_hits").is_some();
@@ -1619,13 +1619,20 @@ fn apply_body(
             }
             "search_after" => {}
             "min_score" => {
-                request.min_score = Some(
-                    value
-                        .as_number()
-                        .and_then(|n| n.as_f64())
-                        .ok_or_else(|| parse_err("[min_score] must be a number"))?
-                        as f32,
-                );
+                if let Some(s) = value.as_str() {
+                    let parsed = s.trim().parse::<f32>().map_err(|_| {
+                        parse_err(format!("__number_format: For input string: \"{s}\""))
+                    })?;
+                    request.min_score = Some(parsed);
+                } else {
+                    request.min_score = Some(
+                        value
+                            .as_number()
+                            .and_then(|n| n.as_f64())
+                            .ok_or_else(|| parse_err("[min_score] must be a number"))?
+                            as f32,
+                    );
+                }
             }
             "track_total_hits" => {
                 let (tth, omit) = parse_track_total_hits(value)?;
@@ -1972,7 +1979,7 @@ pub fn parse_count_request_with_limit(
     let mut terminate_after: Option<u64> = None;
     let trimmed = body.trim_ascii();
     if !trimmed.is_empty() {
-        let doc = parse_document_dedup(trimmed, &mut pool)?;
+        let doc = crate::sax::parser::parse_document_strict(trimmed, &mut pool)?;
         for field in doc.root.iter() {
             match field.key {
                 "query" => {

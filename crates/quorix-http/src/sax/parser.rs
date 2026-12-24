@@ -51,7 +51,50 @@ pub fn parse_document_dedup<'a>(
     };
 
     let mut scratch = pool.reset_and_begin();
-    let root = parse_object_dedup::<true>(&mut parser, input, 1, &mut scratch)?;
+    let root = parse_object_dedup_inner::<true, false>(&mut parser, input, 1, &mut scratch)?;
+    let doc_end = parser.offset();
+
+    if next_ws::<true>(&mut parser).is_some() {
+        return Err(parsing_error(
+            input,
+            parser.offset().saturating_sub(1),
+            "trailing characters after JSON document",
+        ));
+    }
+
+    Ok(scratch.into_doc(root, &input[doc_start..doc_end], doc_start..doc_end))
+}
+
+/// Parses a JSON object document while rejecting duplicate object keys (`json_parse_exception`).
+/// Used on search request bodies; `_bulk` documents continue using [`parse_document_dedup`].
+pub fn parse_document_strict<'a>(
+    input: &'a [u8],
+    pool: &'a mut DocArenaPool,
+) -> QuorixResult<ParsedDocument<'a>> {
+    let mut parser = Parser::new(Read::from(input));
+    validate_whole_buffer_utf8(&parser, input)?;
+
+    let doc_start = match next_ws::<true>(&mut parser) {
+        Some(b'{') => parser.offset().saturating_sub(1),
+        None => {
+            return Err(parsing_error(
+                input,
+                parser.offset(),
+                "unexpected EOF while expecting JSON object",
+            ));
+        }
+        Some(_) => {
+            return Err(QuorixError::Parsing {
+                reason: "JSON document root must be an object".to_owned(),
+                line: Some(1),
+                col: Some(parser.offset() as u32),
+                caused_by: None,
+            });
+        }
+    };
+
+    let mut scratch = pool.reset_and_begin();
+    let root = parse_object_dedup_inner::<true, true>(&mut parser, input, 1, &mut scratch)?;
     let doc_end = parser.offset();
 
     if next_ws::<true>(&mut parser).is_some() {
@@ -255,6 +298,18 @@ fn read_object_val_ch<const ALLOW_NEWLINES: bool>(
 pub(crate) fn parse_object_dedup<'de, 'arena, const ALLOW_NEWLINES: bool>(
     parser: &mut Parser<Read<'de>>,
     payload: &'de [u8],
+    initial_depth: usize,
+    scratch: &mut DocScratch<'arena>,
+) -> QuorixResult<DedupObject<'arena>>
+where
+    'de: 'arena,
+{
+    parse_object_dedup_inner::<ALLOW_NEWLINES, false>(parser, payload, initial_depth, scratch)
+}
+
+fn parse_object_dedup_inner<'de, 'arena, const ALLOW_NEWLINES: bool, const REJECT_DUPES: bool>(
+    parser: &mut Parser<Read<'de>>,
+    payload: &'de [u8],
     _initial_depth: usize,
     scratch: &mut DocScratch<'arena>,
 ) -> QuorixResult<DedupObject<'arena>>
@@ -289,18 +344,41 @@ where
                         step = NextStep::ParseValue(val_ch);
                     }
                     Some(_) => {
-                        return Err(parsing_error(
-                            payload,
-                            parser.offset().saturating_sub(1),
-                            "expected object key or `}`",
-                        ));
+                        return Err(if REJECT_DUPES {
+                            let (line, col) =
+                                line_col_at(payload, parser.offset().saturating_sub(1));
+                            QuorixError::Parsing {
+                                reason: "__json_parse: expected object key or `}`".to_owned(),
+                                line: Some(line),
+                                col: Some(col),
+                                caused_by: None,
+                            }
+                        } else {
+                            parsing_error(
+                                payload,
+                                parser.offset().saturating_sub(1),
+                                "expected object key or `}`",
+                            )
+                        });
                     }
                     None => {
-                        return Err(parsing_error(
-                            payload,
-                            parser.offset(),
-                            "unexpected EOF while expecting object key or `}`",
-                        ));
+                        return Err(if REJECT_DUPES {
+                            let (line, col) = line_col_at(payload, parser.offset());
+                            QuorixError::Parsing {
+                                reason:
+                                    "__unexpected_eof: unexpected EOF while expecting object key or `}`"
+                                        .to_owned(),
+                                line: Some(line),
+                                col: Some(col),
+                                caused_by: None,
+                            }
+                        } else {
+                            parsing_error(
+                                payload,
+                                parser.offset(),
+                                "unexpected EOF while expecting object key or `}`",
+                            )
+                        });
                     }
                 }
             }
@@ -359,11 +437,22 @@ where
                         ));
                     }
                     None => {
-                        return Err(parsing_error(
-                            payload,
-                            parser.offset(),
-                            "unexpected EOF while parsing JSON value",
-                        ));
+                        return Err(if REJECT_DUPES {
+                            let (line, col) = line_col_at(payload, parser.offset());
+                            QuorixError::Parsing {
+                                reason: "__unexpected_eof: unexpected EOF while parsing JSON value"
+                                    .to_owned(),
+                                line: Some(line),
+                                col: Some(col),
+                                caused_by: None,
+                            }
+                        } else {
+                            parsing_error(
+                                payload,
+                                parser.offset(),
+                                "unexpected EOF while parsing JSON value",
+                            )
+                        });
                     }
                 };
             }
@@ -389,6 +478,15 @@ where
                     } => {
                         let d = *depth;
                         let key = *pending_key;
+                        if REJECT_DUPES && fields.iter().any(|f| f.key == key) {
+                            let (line, col) = line_col_at(payload, parser.offset());
+                            return Err(QuorixError::Parsing {
+                                reason: format!("__json_parse: Duplicate field '{key}'"),
+                                line: Some(line),
+                                col: Some(col),
+                                caused_by: None,
+                            });
+                        }
                         scratch.upsert_field(d, fields, key, val);
 
                         let sep = parser.read.peek_u16();

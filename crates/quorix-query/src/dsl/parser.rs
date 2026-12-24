@@ -1374,8 +1374,9 @@ impl<'de> QueryParser<'de> {
         let v = match self.skip_ws() {
             Some(b'"') => {
                 let s = self.read_string_after_quote()?;
-                s.parse::<u32>()
-                    .map_err(|_| self.error_at_prev(format!("invalid {what} string [{s}]")))?
+                s.parse::<u32>().map_err(|_| {
+                    self.error_at_prev(format!("__number_format: For input string: \"{s}\""))
+                })?
             }
             Some(b) if b.is_ascii_digit() => {
                 let raw = self.read_number_raw(b)?;

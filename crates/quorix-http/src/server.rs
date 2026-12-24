@@ -651,6 +651,15 @@ fn retype_parser_cause(error_type: &mut String, reason: &mut String) {
     } else if let Some(stripped) = reason.strip_prefix("__input_coercion: ") {
         "input_coercion_exception".clone_into(error_type);
         *reason = stripped.to_owned();
+    } else if let Some(stripped) = reason.strip_prefix("__number_format: ") {
+        "number_format_exception".clone_into(error_type);
+        *reason = stripped.to_owned();
+    } else if let Some(stripped) = reason.strip_prefix("__json_parse: ") {
+        "json_parse_exception".clone_into(error_type);
+        *reason = stripped.to_owned();
+    } else if let Some(stripped) = reason.strip_prefix("__unexpected_eof: ") {
+        "unexpected_end_of_input_exception".clone_into(error_type);
+        *reason = stripped.to_owned();
     } else if reason == "geo context must be an object or string"
         || reason.starts_with("unsupported symbol [")
         || reason.starts_with("failed to parse date field [")
