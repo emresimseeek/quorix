@@ -12,7 +12,7 @@ pub use codec::{
     TRI_BYTES, TRI_PAYLOAD_PREFIX, decode_triangle, decode_tris_payload, encode_triangle,
     encode_tris_payload,
 };
-pub use component::{QueryShape, Relation};
+pub use component::{CellRelation, QueryShape, Relation};
 pub use parse::{
     ShapeOptions, canonical_text, parse_for_index, parse_lookup, parse_query_shape, parse_shape,
     parts_of_stored,

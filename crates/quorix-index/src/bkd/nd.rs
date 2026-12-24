@@ -931,6 +931,133 @@ impl<'a> BkdNdFieldReader<'a> {
         Ok(stats)
     }
 
+    /// Walks the entire BKD tree once. Cells returning `CellOutsideQuery` are skipped,
+    /// `CellInsideQuery` calls `visit_inside(doc_id)` using only BP128 doc IDs (never decoding
+    /// key suffixes), and `CellCrossesQuery` leaves call `visit_point(doc_id, key)`.
+    pub fn visit_points_all<R, I, F>(
+        &self,
+        mut relate_cell: R,
+        mut visit_inside: I,
+        mut visit_point: F,
+    ) -> Result<(), BkdError>
+    where
+        R: FnMut(&[u8], &[u8]) -> PointRelation,
+        I: FnMut(u32),
+        F: FnMut(u32, &[u8]),
+    {
+        if self.leaf_count == 0 {
+            return Ok(());
+        }
+        let mut stack_blocks = [[0u32; BLOCK_LEN]; STACK_BP128_BLOCKS];
+        let mut docs_scratch = Vec::new();
+        self.visit_nd_all(
+            1,
+            0,
+            self.leaf_count,
+            self.root_min,
+            self.root_max,
+            &mut relate_cell,
+            &mut visit_inside,
+            &mut visit_point,
+            &mut stack_blocks,
+            &mut docs_scratch,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_nd_all<R, I, F>(
+        &self,
+        node_id: usize,
+        leaf_start: usize,
+        subtree_leaves: usize,
+        sub_min: [u8; BKD_KEY_BYTES_ND_MAX],
+        sub_max: [u8; BKD_KEY_BYTES_ND_MAX],
+        relate_cell: &mut R,
+        visit_inside: &mut I,
+        visit_point: &mut F,
+        stack_blocks: &mut [[u32; BLOCK_LEN]; STACK_BP128_BLOCKS],
+        docs_scratch: &mut Vec<u32>,
+    ) -> Result<(), BkdError>
+    where
+        R: FnMut(&[u8], &[u8]) -> PointRelation,
+        I: FnMut(u32),
+        F: FnMut(u32, &[u8]),
+    {
+        match relate_cell(&sub_min[..self.key_bytes], &sub_max[..self.key_bytes]) {
+            PointRelation::CellOutsideQuery => Ok(()),
+            PointRelation::CellInsideQuery => {
+                for leaf_idx in leaf_start..leaf_start + subtree_leaves {
+                    let leaf_bytes = self.leaf_slice(leaf_idx)?;
+                    let header = self.decode_leaf_header(leaf_bytes)?;
+                    self.decode_leaf_docs_into(header, leaf_bytes, stack_blocks, docs_scratch)?;
+                    for &doc_id in docs_scratch.iter() {
+                        visit_inside(doc_id);
+                    }
+                }
+                Ok(())
+            }
+            PointRelation::CellCrossesQuery => {
+                if subtree_leaves == 1 {
+                    let leaf_bytes = self.leaf_slice(leaf_start)?;
+                    let header = self.decode_leaf_header(leaf_bytes)?;
+                    self.decode_leaf_docs_into(header, leaf_bytes, stack_blocks, docs_scratch)?;
+                    let cpl = usize::from(header.common_prefix_len);
+                    let suffix_len = self.key_bytes - cpl;
+                    let doc_end = BKD_LEAF_HEADER_LEN + header.doc_stream_len as usize;
+                    let prefix_end = doc_end + cpl;
+                    let prefix = &leaf_bytes[doc_end..prefix_end];
+                    let suffixes =
+                        &leaf_bytes[prefix_end..prefix_end + docs_scratch.len() * suffix_len];
+
+                    let mut key_buf = [0u8; BKD_KEY_BYTES_ND_MAX];
+                    key_buf[..cpl].copy_from_slice(prefix);
+
+                    for (idx, &doc_id) in docs_scratch.iter().enumerate() {
+                        if suffix_len > 0 {
+                            let s = idx * suffix_len;
+                            key_buf[cpl..self.key_bytes]
+                                .copy_from_slice(&suffixes[s..s + suffix_len]);
+                        }
+                        visit_point(doc_id, &key_buf[..self.key_bytes]);
+                    }
+                    return Ok(());
+                }
+                let (split_dim, split_val) = self.node_split(node_id);
+                let (left_leaves, right_leaves) = split_leaf_counts(subtree_leaves);
+                let start = split_dim * self.bpd;
+                let end = start + self.bpd;
+                let mut left_max = sub_max;
+                left_max[start..end].copy_from_slice(split_val);
+                let mut right_min = sub_min;
+                right_min[start..end].copy_from_slice(split_val);
+                self.visit_nd_all(
+                    node_id * 2,
+                    leaf_start,
+                    left_leaves,
+                    sub_min,
+                    left_max,
+                    relate_cell,
+                    visit_inside,
+                    visit_point,
+                    stack_blocks,
+                    docs_scratch,
+                )?;
+                self.visit_nd_all(
+                    node_id * 2 + 1,
+                    leaf_start + left_leaves,
+                    right_leaves,
+                    right_min,
+                    sub_max,
+                    relate_cell,
+                    visit_inside,
+                    visit_point,
+                    stack_blocks,
+                    docs_scratch,
+                )
+            }
+        }
+    }
+
     /// Visits every `(doc_id, key)` inside `[base_doc, base_doc + 1024)` whose cell is not
     /// `CellOutsideQuery`.
     pub fn visit_points_window_1024<R, F>(

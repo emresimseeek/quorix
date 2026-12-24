@@ -6,6 +6,17 @@ use super::quant::Coder;
 use super::tess::{Tri, TriKind};
 use super::{P, Part};
 
+/// Relation of a bounding-box cell to a query shape (matches Lucene `PointValues.Relation`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellRelation {
+    /// Cell is completely disjoint from the query shape.
+    Outside,
+    /// Cell is completely contained inside the query shape.
+    Inside,
+    /// Cell may partially overlap the query shape.
+    Crosses,
+}
+
 /// Spatial relation of a shape query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Relation {
@@ -580,6 +591,61 @@ impl Comp {
             || cross_with_boundary(a, b, (min_x, min_y), (min_x, max_y))
     }
 
+    fn relate_cell(&self, cell: &[f64; 4]) -> CellRelation {
+        if disjoint_box(&self.bbox(), cell) {
+            return CellRelation::Outside;
+        }
+        match self {
+            Self::Point(_) | Self::Line(..) => CellRelation::Crosses,
+            Self::Rect(r) => {
+                if within_box(cell, r) {
+                    CellRelation::Inside
+                } else {
+                    CellRelation::Crosses
+                }
+            }
+            Self::Circle(c) => {
+                if c.contains(cell[0], cell[2])
+                    && c.contains(cell[1], cell[2])
+                    && c.contains(cell[0], cell[3])
+                    && c.contains(cell[1], cell[3])
+                {
+                    CellRelation::Inside
+                } else {
+                    CellRelation::Crosses
+                }
+            }
+            Self::Poly(p) => {
+                let (min_x, max_x, min_y, max_y) = (cell[0], cell[1], cell[2], cell[3]);
+                let all_in = p.contains(min_x, min_y)
+                    && p.contains(max_x, min_y)
+                    && p.contains(min_x, max_y)
+                    && p.contains(max_x, max_y);
+                if !all_in {
+                    return CellRelation::Crosses;
+                }
+                let edges = [
+                    ((min_x, min_y), (max_x, min_y)),
+                    ((max_x, min_y), (max_x, max_y)),
+                    ((max_x, max_y), (min_x, max_y)),
+                    ((min_x, max_y), (min_x, min_y)),
+                ];
+                let crosses_shell = edges
+                    .iter()
+                    .any(|&(a, b)| p.edges.crosses_line(cell, a, b, true));
+                if crosses_shell {
+                    return CellRelation::Crosses;
+                }
+                let hits_hole = p.holes.iter().any(|h| !disjoint_box(&h.bb, cell));
+                if hits_hole {
+                    CellRelation::Crosses
+                } else {
+                    CellRelation::Inside
+                }
+            }
+        }
+    }
+
     fn intersects_line(&self, d: &D) -> bool {
         if disjoint_box(&self.bbox(), &d.bbox) {
             return false;
@@ -871,6 +937,45 @@ impl ComponentTree {
         mid as u32
     }
 
+    fn relate_cell(&self, cell: &[f64; 4]) -> CellRelation {
+        if self.root == NONE {
+            return CellRelation::Outside;
+        }
+        self.relate_cell_node(self.root, cell, false)
+    }
+
+    fn relate_cell_node(&self, idx: u32, cell: &[f64; 4], split_x: bool) -> CellRelation {
+        let n = &self.nodes[idx as usize];
+        if cell[2] <= n.max_y && cell[0] <= n.max_x {
+            let mut rel = n.comp.relate_cell(cell);
+            if rel == CellRelation::Inside {
+                return CellRelation::Inside;
+            }
+            if n.left != NONE {
+                let l = self.relate_cell_node(n.left, cell, !split_x);
+                if l == CellRelation::Inside {
+                    return CellRelation::Inside;
+                }
+                if l == CellRelation::Crosses {
+                    rel = CellRelation::Crosses;
+                }
+            }
+            if n.right != NONE
+                && ((!split_x && cell[3] >= n.self_min_y) || (split_x && cell[1] >= n.self_min_x))
+            {
+                let r = self.relate_cell_node(n.right, cell, !split_x);
+                if r == CellRelation::Inside {
+                    return CellRelation::Inside;
+                }
+                if r == CellRelation::Crosses {
+                    rel = CellRelation::Crosses;
+                }
+            }
+            return rel;
+        }
+        CellRelation::Outside
+    }
+
     fn any_contains(&self, p: P) -> bool {
         self.root != NONE && self.any_contains_node(self.root, p, false)
     }
@@ -1126,6 +1231,12 @@ impl QueryShape {
                 a.1.max(b.1).max(cc.1),
             ],
         }
+    }
+
+    /// Relates a bounding-box cell `[min_x, max_x, min_y, max_y]` to the query shape.
+    #[must_use]
+    pub fn relate_cell(&self, cell: [f64; 4]) -> CellRelation {
+        self.tree.relate_cell(&cell)
     }
 
     /// Relates a decoded point (of a `geo_point` or `xy_point` field) to the shape.
