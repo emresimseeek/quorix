@@ -2408,6 +2408,11 @@ impl Drop for ScrollState {
     }
 }
 
+/// The key and the id that a search with a point in time repeats in its answer.
+fn pit_id(request: &SearchRequest) -> Option<(&str, &str)> {
+    request.pit.as_ref().map(|pit| ("pit_id", pit.id.as_str()))
+}
+
 /// Returns the next page of a scroll search.
 pub(crate) fn run_scroll(
     engine: &SingleNodeEngine,
@@ -2468,7 +2473,7 @@ pub(crate) fn run_scroll(
     result.failures.extend(page_failures);
     result.response.max_score = state.max_score;
     result.suggest_json.clone_from(&state.suggest_json);
-    write_search_response(out, &result, false, None, Some(scroll_id));
+    write_search_response(out, &result, false, None, Some(("_scroll_id", scroll_id)));
     Ok(())
 }
 
@@ -2757,7 +2762,7 @@ pub(crate) fn run_search(
         failures.extend(suggest_failures);
         result.failures = failures;
         result.suggest_json = Some(suggest_json);
-        write_search_response(out, &result, parsed.omit_total, status, None);
+        write_search_response(out, &result, parsed.omit_total, status, pit_id(&request));
         return Ok(());
     }
 
@@ -3050,7 +3055,10 @@ pub(crate) fn run_search(
         &result,
         parsed.omit_total,
         status,
-        scroll_id.as_deref(),
+        scroll_id
+            .as_deref()
+            .map(|id| ("_scroll_id", id))
+            .or_else(|| pit_id(&request)),
     );
     if let Some(key) = request_cache_key
         && result.failures.is_empty()

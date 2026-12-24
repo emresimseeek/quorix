@@ -3052,17 +3052,18 @@ pub(crate) fn write_hits(out: &mut Vec<u8>, result: &EngineSearchResult, omit_to
 }
 
 /// Serializes a `_search` response body (without the trailing `}` when `status` is requested).
+/// `cursor` is the key and the id of the context that the next page is read from.
 pub fn write_search_response(
     out: &mut Vec<u8>,
     result: &EngineSearchResult,
     omit_total: bool,
     status: Option<u16>,
-    scroll_id: Option<&str>,
+    cursor: Option<(&str, &str)>,
 ) {
     let resp = &result.response;
     out.push(b'{');
-    if let Some(id) = scroll_id {
-        out.extend_from_slice(b"\"_scroll_id\":");
+    if let Some((key, id)) = cursor {
+        write_key(out, key);
         write_json_str(out, id);
         out.push(b',');
     }

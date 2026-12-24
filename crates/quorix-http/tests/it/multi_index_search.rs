@@ -247,6 +247,7 @@ async fn point_in_time_search_supports_all_options() {
     });
     let (status, found) = node.call("POST", "/_search", &body.to_string()).await;
     assert_eq!(status, StatusCode::OK, "{found}");
+    assert_eq!(found["pit_id"], pit["id"]);
     assert_eq!(ids(&found), ["0", "2", "4"]);
     assert_eq!(found["hits"]["hits"][0]["_index"], "a1");
     assert_eq!(found["hits"]["hits"][0]["_version"], 1);

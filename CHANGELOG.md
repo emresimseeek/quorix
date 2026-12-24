@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A search with a point in time returns its `pit_id`, also in `_msearch`
+  ([#81](https://github.com/emresimseeek/quorix/issues/81)).
 - `path.repo` allows every directory of a list, not only the first
   ([#67](https://github.com/emresimseeek/quorix/issues/67)).
 - A write is repeated when the connection to the primary breaks before the answer, for example because its node was killed.
