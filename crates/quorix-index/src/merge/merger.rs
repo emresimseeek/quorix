@@ -23,7 +23,6 @@ use quorix_storage::{
 use tokio::sync::oneshot;
 
 use crate::bkd::{
-    BkdError, BkdNdFieldBuilder, BkdNdKeyKind,
     BKD_INNER_HEADER_LEN, BKD_INNER_NODE_LEN, BKD_KEY_BYTES_1D, BKD_LEAF_ALIGN,
     BKD_LEAF_HEADER_LEN, BkdError, BkdFieldBuilder, BkdKeyKind, BkdLeafHeader, BkdNdFieldBuilder,
     BkdNdKeyKind, BkdSectionReader, BkdSectionWriter, decode_date_millis_key, decode_f64_key,
@@ -1994,26 +1993,15 @@ fn merge_bkd_section(
             if BkdNdKeyKind::try_from_u8(entry.key_kind).is_ok() {
                 let existing = nd_kinds.entry(entry.field_id).or_insert(entry.key_kind);
                 if *existing != entry.key_kind {
-                    // Promote legacy whole-shape bbox entries to the triangle marker
-                    // when merging old 1.0.0 segments with new segments; old bboxes are
-                    // conservative supersets of their triangles.
-                    let promotes_to_tri = |old: u8, new: u8| {
-                        (old == BkdNdKeyKind::GeoShape.as_u8()
-                            && new == BkdNdKeyKind::GeoShapeTri.as_u8())
-                            || (old == BkdNdKeyKind::XyShape.as_u8()
-                                && new == BkdNdKeyKind::XyShapeTri.as_u8())
-                    };
-                    if promotes_to_tri(*existing, entry.key_kind) {
-                        *existing = entry.key_kind;
-                    } else if !promotes_to_tri(entry.key_kind, *existing) {
-                        return Err(QuorixError::StorageCorruption {
-                            reason: format!(
-                                "incompatible BKD key_kind for field_id {}: {} vs {}",
-                                entry.field_id, *existing, entry.key_kind
-                            ),
-                            caused_by: None,
-                        });
-                    }
+                    // Do not mix 16-byte legacy whole-shape bboxes with 28-byte triangle keys
+                    // in a single BKD field (one width per field).
+                    return Err(QuorixError::StorageCorruption {
+                        reason: format!(
+                            "incompatible BKD key_kind for field_id {}: {} vs {}",
+                            entry.field_id, *existing, entry.key_kind
+                        ),
+                        caused_by: None,
+                    });
                 }
                 continue;
             }
@@ -2137,14 +2125,22 @@ fn merge_bkd_nd_field(
             if new_doc == DELETED_DOC_ID {
                 return Ok(());
             }
-            match <[u8; 8]>::try_from(key) {
-                Ok(key8) => builder.add_raw_key_8(new_doc, key8),
-                Err(_) => {
-                    let key16 = <[u8; 16]>::try_from(key).map_err(|_| BkdError::CorruptLeaf {
-                        reason: "unexpected ND key width".to_owned(),
-                    })?;
+            match key.len() {
+                8 => {
+                    let key8 = <[u8; 8]>::try_from(key).expect("len checked");
+                    builder.add_raw_key_8(new_doc, key8)
+                }
+                16 => {
+                    let key16 = <[u8; 16]>::try_from(key).expect("len checked");
                     builder.add_raw_key_16(new_doc, key16)
                 }
+                28 => {
+                    let key28 = <[u8; 28]>::try_from(key).expect("len checked");
+                    builder.add_raw_key_28(new_doc, key28)
+                }
+                _ => Err(BkdError::CorruptLeaf {
+                    reason: format!("unexpected ND key width {}", key.len()),
+                }),
             }
         })?;
     }

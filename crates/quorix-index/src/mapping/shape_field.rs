@@ -1,10 +1,13 @@
 //! Values of `geo_shape`, `xy_shape` and `xy_point` fields as the mapper stores them.
 
 use super::schema::{field_ignore_z, field_right_handed};
-use crate::lucene_shape::{ShapeOptions, canonical_text, parse_for_index};
+use crate::lucene_shape::{
+    Coder, ShapeOptions, encode_tris_payload, parse_for_index, triangles_of,
+};
 use quorix_common::FieldMapping;
 
-/// Canonical text of a shape value, `None` when the value holds no shape (`EMPTY`).
+/// Pre-tessellated triangle payload of a shape value, `None` when the value holds no shape
+/// (`EMPTY`). Tessellating here validates the shape once and avoids re-tessellating at flush.
 ///
 /// # Errors
 /// The reason the shape is refused.
@@ -22,19 +25,14 @@ pub(crate) fn canonical_shape(
         lenient: false,
     };
     let parts = parse_for_index(text, &opts)?;
-    // Triangles are built again at flush; a shape that cannot be tessellated is refused here.
-    crate::lucene_shape::triangles_of(
-        &parts,
-        if cartesian {
-            crate::lucene_shape::Coder::XY
-        } else {
-            crate::lucene_shape::Coder::GEO
-        },
-    )?;
     if parts.is_empty() {
         return Ok(None);
     }
-    Ok(Some(canonical_text(&parts)))
+    let tris = triangles_of(&parts, if cartesian { Coder::XY } else { Coder::GEO })?;
+    if tris.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(encode_tris_payload(&tris)))
 }
 
 /// An `xy_point` from `x,y`, WKT `POINT (x y)` or the `x` and `y` of an object, as text `x,y`.

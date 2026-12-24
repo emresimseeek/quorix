@@ -628,6 +628,14 @@ fn add_doc_values_section(
                 }
             }
             DocValuesColumn::Keyword(kw) => {
+                if matches!(
+                    field_types.get(field.name()),
+                    Some(FieldType::GeoShape | FieldType::XyShape)
+                ) {
+                    // Shape triangles live directly in the 7D BKD section; skip writing internal
+                    // payloads into doc values so doc_values: false wastes no space.
+                    continue;
+                }
                 if field_types.get(field.name()) == Some(&FieldType::GeoPoint) {
                     let mut rows: Vec<Vec<u64>> = vec![Vec::new(); doc_count as usize];
                     for (idx, doc_id) in kw.doc_ids.iter().enumerate() {
@@ -673,26 +681,6 @@ fn add_doc_values_section(
         dv.write_to_qseg(writer)?;
     }
     Ok(())
-}
-
-/// The 4D bounding box key of a triangle: `(min_lat, min_lon, max_lat, max_lon)` or
-/// `(min_x, min_y, max_x, max_y)`.
-fn tri_bbox_key(
-    tri: &quorix_index::lucene_shape::Tri,
-    cartesian: bool,
-) -> [u8; quorix_index::BKD_KEY_BYTES_16] {
-    let xs = tri.v.map(|v| v.0);
-    let ys = tri.v.map(|v| v.1);
-    let (min_x, max_x) = (xs.into_iter().min().unwrap_or(0), xs.into_iter().max().unwrap_or(0));
-    let (min_y, max_y) = (ys.into_iter().min().unwrap_or(0), ys.into_iter().max().unwrap_or(0));
-    let ord = |i: i32| (i as u32) ^ 0x8000_0000;
-    if cartesian {
-        let coder = quorix_index::lucene_shape::Coder::XY;
-        let f = |i: i32| quorix_index::encode_f32_ordered(coder.dec_x(i) as f32).unwrap_or(0);
-        quorix_index::pack_4d_u32(f(min_x), f(min_y), f(max_x), f(max_y))
-    } else {
-        quorix_index::pack_4d_u32(ord(min_y), ord(min_x), ord(max_y), ord(max_x))
-    }
 }
 
 fn add_bkd_section(
@@ -759,16 +747,27 @@ fn add_bkd_section(
                         let Some(raw) = kw.value_at(idx) else {
                             continue;
                         };
-                        let Some(parts) = quorix_index::lucene_shape::parts_of_stored(raw, cartesian)
+                        if let Some(tris) = quorix_index::lucene_shape::decode_tris_payload(raw) {
+                            for tri_bytes in tris {
+                                builder
+                                    .add_raw_key_28(doc_id, tri_bytes)
+                                    .map_err(internal)?;
+                                count += 1;
+                            }
+                            continue;
+                        }
+                        let Some(parts) =
+                            quorix_index::lucene_shape::parts_of_stored(raw, cartesian)
                         else {
                             continue;
                         };
-                        let Ok(tris) = quorix_index::lucene_shape::triangles_of(&parts, coder) else {
+                        let Ok(tris) = quorix_index::lucene_shape::triangles_of(&parts, coder)
+                        else {
                             continue;
                         };
                         for tri in tris {
-                            let key = tri_bbox_key(&tri, cartesian);
-                            builder.add_raw_key_16(doc_id, key).map_err(internal)?;
+                            let key = quorix_index::lucene_shape::encode_triangle(&tri);
+                            builder.add_raw_key_28(doc_id, key).map_err(internal)?;
                             count += 1;
                         }
                     }

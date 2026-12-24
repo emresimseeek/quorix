@@ -67,6 +67,9 @@ impl BkdKeyKind {
 /// Supported multi-dimensional (`2D`/`4D`) and 16-byte (`ip`) BKD key encodings stored in
 /// [`crate::bkd::BkdFieldDirEntry::key_kind`] (`4..=10`).
 ///
+/// Maximum encoded key width in bytes for multi-dimensional BKD fields (7D x 4B Lucene triangle).
+pub const BKD_KEY_BYTES_ND_MAX: usize = 28;
+
 /// Kept separate from [`BkdKeyKind`] to preserve 100% source compatibility with 1D exhaustive
 /// matches in downstream crates.
 #[repr(u8)]
@@ -117,7 +120,8 @@ impl BkdNdKeyKind {
         match self {
             Self::Ip => (1, 16),
             Self::GeoPoint | Self::XyPoint => (2, 4),
-            Self::GeoShape | Self::XyShape | Self::GeoShapeTri | Self::XyShapeTri => (4, 4),
+            Self::GeoShape | Self::XyShape => (4, 4),
+            Self::GeoShapeTri | Self::XyShapeTri => (7, 4),
         }
     }
 
