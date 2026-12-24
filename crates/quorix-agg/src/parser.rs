@@ -62,7 +62,7 @@ pub fn parse_aggs_bytes(input: &[u8]) -> QuorixResult<AggTree> {
         return Err(reader.error_at_prev("trailing characters after aggregations JSON"));
     }
     crate::pipeline_validation::validate_pipelines(&tree)?;
-    validate_placement(&tree, None, true)?;
+    validate_placement(&tree, None, true, false)?;
     Ok(tree)
 }
 
@@ -72,8 +72,16 @@ fn validate_placement(
     tree: &AggTree,
     unsafe_parent: Option<&'static str>,
     top: bool,
+    in_nested: bool,
 ) -> QuorixResult<()> {
     for (name, spec) in &tree.aggs {
+        if matches!(&spec.kind, AggKind::ReverseNested(_)) && !in_nested {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "Aggregator [{name}] of type [reverse_nested] cannot be placed outside of a [nested] aggregator"
+                ),
+            });
+        }
         if top
             && matches!(
                 &spec.kind,
@@ -93,6 +101,11 @@ fn validate_placement(
                 ),
             });
         }
+        let next_nested = match &spec.kind {
+            AggKind::Nested(_) => true,
+            AggKind::ReverseNested(_) => false,
+            _ => in_nested,
+        };
         let next = match &spec.kind {
             AggKind::Nested(_) | AggKind::Filter(_) | AggKind::ReverseNested(_) => unsafe_parent,
             AggKind::Pipeline(_) => unsafe_parent,
@@ -102,7 +115,7 @@ fn validate_placement(
             AggKind::Composite(_) => Some("CompositeAggregatorFactory"),
             _ => Some("AggregatorFactory"),
         };
-        validate_placement(&spec.sub_aggs, next, false)?;
+        validate_placement(&spec.sub_aggs, next, false, next_nested)?;
     }
     Ok(())
 }
@@ -6368,6 +6381,17 @@ impl<'a> AggParser<'a> {
                 ),
             });
         }
+        if let Some(after) = &after_key {
+            for k in after.keys() {
+                if !seen.contains(k.as_str()) {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!(
+                            "after_key contains field [{k}] which does not match any source"
+                        ),
+                    });
+                }
+            }
+        }
         Ok(CompositeSpec {
             size,
             sources,
@@ -6942,6 +6966,31 @@ mod validation_tests {
                 r#"{"d":{"date_histogram":{"field":"ts","fixed_interval":"1d"},"aggs":{"m":{"avg":{"field":"n"}},"mv":{"moving_avg":{"buckets_path":"m","model":"linear","minimize":true}}}}}"#,
                 false,
             ),
+        ];
+        for (json, should_ok) in cases {
+            let res = parse_aggs_bytes(json.as_bytes());
+            assert_eq!(res.is_ok(), should_ok, "case: {json} -> {res:?}");
+        }
+    }
+
+    #[test]
+    fn placement_and_empty_body_refusals_table() {
+        let cases = [
+            (r#"{"r":{"reverse_nested":{}}}"#, false),
+            (
+                r#"{"n":{"nested":{"path":"c"},"aggs":{"r":{"reverse_nested":{}}}}}"#,
+                true,
+            ),
+            (
+                r#"{"c":{"composite":{"sources":[{"a":{"terms":{"field":"k"}}}],"after":{"b":1}}}}"#,
+                false,
+            ),
+            (
+                r#"{"c":{"composite":{"sources":[{"a":{"terms":{"field":"k"}}}],"after":{"a":"x"}}}}"#,
+                true,
+            ),
+            (r#"{"g":{"global":{"a":1}}}"#, false),
+            (r#"{"g":{"global":{}}}"#, true),
         ];
         for (json, should_ok) in cases {
             let res = parse_aggs_bytes(json.as_bytes());

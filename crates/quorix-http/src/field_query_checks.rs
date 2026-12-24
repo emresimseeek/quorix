@@ -127,6 +127,20 @@ fn check_field_value(meta: &IndexMetadata, field: &str, text: &str) -> QuorixRes
                 },
             ));
         }
+        FieldType::Ip if trimmed.parse::<std::net::IpAddr>().is_err() => {
+            return Err(query_shard(format!(
+                "failed to create query: '{text}' is not an IP string literal."
+            )));
+        }
+        FieldType::Date | FieldType::DateNanos => {
+            let valid = quorix_index::parse_explicit_date_str(trimmed).is_some()
+                || quorix_index::parse_explicit_date_epoch_millis(trimmed).is_some();
+            if !valid {
+                return Err(query_shard(format!(
+                    "failed to parse date field [{text}] with format [strict_date_optional_time||epoch_millis]"
+                )));
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -667,4 +681,47 @@ pub(crate) fn no_text_fielddata(field: &str) -> String {
     format!(
         "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{field}] in order to load field data by uninverting the inverted index. Note that this can use significant memory."
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quorix_common::FieldMapping;
+
+    fn test_meta() -> IndexMetadata {
+        let mut meta = IndexMetadata::new("t", "u");
+        for (name, ft) in [
+            ("d", FieldType::Date),
+            ("i", FieldType::Ip),
+            ("b", FieldType::Boolean),
+        ] {
+            meta.mapping
+                .properties
+                .insert(name.to_owned(), FieldMapping::new(name, ft));
+        }
+        meta
+    }
+
+    #[test]
+    fn field_value_checks_ip_date_boolean_table() {
+        let meta = test_meta();
+        let cases = [
+            (r#"{"match_bool_prefix":{"i":"abc"}}"#, false),
+            (r#"{"match_bool_prefix":{"i":"5"}}"#, false),
+            (r#"{"match_bool_prefix":{"i":"10.0.0.1"}}"#, true),
+            (r#"{"match_phrase":{"d":"abc"}}"#, false),
+            (r#"{"match_phrase":{"d":"2026-01-01"}}"#, true),
+            (
+                r#"{"multi_match":{"query":"abc","fields":["d"],"type":"phrase"}}"#,
+                false,
+            ),
+            (r#"{"range":{"b":{"gte":"5"}}}"#, false),
+            (r#"{"range":{"b":{"gte":"true"}}}"#, true),
+        ];
+        for (json, should_ok) in cases {
+            let q = quorix_query::parse_query_dsl_bytes(json.as_bytes()).unwrap();
+            let res = check_field_queries(&meta, &q);
+            assert_eq!(res.is_ok(), should_ok, "case: {json} -> {res:?}");
+        }
+    }
 }
