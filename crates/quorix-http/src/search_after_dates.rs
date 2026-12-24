@@ -4,8 +4,8 @@ use quorix_common::{FieldType, IndexMapping};
 use quorix_search::{SearchRequest, SortField, SortValue};
 
 /// Replaces a text cursor value of a `date` or `date_nanos` sort field with the epoch value the
-/// sort compares (milliseconds, or nanoseconds for `date_nanos`). Text that does not parse stays
-/// as it is.
+/// sort compares: milliseconds, or nanoseconds for `date_nanos`. `numeric_type` of the clause goes
+/// before the type of the field. Text that does not parse stays as it is.
 pub(crate) fn convert_date_search_after(request: &mut SearchRequest, mapping: &IndexMapping) {
     let Some(cursor) = request.search_after.as_mut() else {
         return;
@@ -18,19 +18,25 @@ pub(crate) fn convert_date_search_after(request: &mut SearchRequest, mapping: &I
             continue;
         };
         let custom = quorix_index::field_date_format(field);
-        let parsed = match field.field_type {
-            FieldType::Date => {
-                let format = custom.unwrap_or("strict_date_optional_time||epoch_millis");
-                quorix_index::parse_date_format_bounds(text, format)
-                    .and_then(|(ns, _)| i64::try_from(ns.div_euclid(1_000_000)).ok())
-            }
-            FieldType::DateNanos => {
-                let format = custom.unwrap_or("strict_date_optional_time_nanos||epoch_millis");
-                quorix_index::parse_date_format_bounds(text, format)
-                    .and_then(|(ns, _)| i64::try_from(ns).ok())
-            }
-            _ => None,
+        let default_format = match field.field_type {
+            FieldType::Date => "strict_date_optional_time||epoch_millis",
+            FieldType::DateNanos => "strict_date_optional_time_nanos||epoch_millis",
+            _ => continue,
         };
+        let in_nanos = match spec.numeric_type.as_deref() {
+            Some("date_nanos") => true,
+            Some("date" | "double") => false,
+            _ => field.field_type == FieldType::DateNanos,
+        };
+        let parsed = quorix_index::parse_date_format_bounds(text, custom.unwrap_or(default_format))
+            .and_then(|(ns, _)| {
+                let value = if in_nanos {
+                    ns
+                } else {
+                    ns.div_euclid(1_000_000)
+                };
+                i64::try_from(value).ok()
+            });
         if let Some(v) = parsed {
             *value = SortValue::I64(v);
         }

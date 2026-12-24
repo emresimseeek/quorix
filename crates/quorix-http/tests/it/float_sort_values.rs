@@ -431,3 +431,194 @@ async fn search_after_with_id_tiebreak_excludes_the_cursor_document() {
     assert_eq!(hit_ids(&page), ["b", "d"]);
     n.shutdown().await;
 }
+
+/// Pages through `index` with the shown sort values as cursor and returns the ids in order.
+async fn page_ids(n: &Node, index: &str, sort: &str, size: usize) -> Vec<String> {
+    let mut paged = Vec::new();
+    let mut after: Option<String> = None;
+    for _ in 0..200 {
+        let cursor = after
+            .as_ref()
+            .map_or_else(String::new, |a| format!(r#","search_after":{a}"#));
+        let body = format!(r#"{{"size":{size},"sort":{sort}{cursor}}}"#);
+        let (st, page, raw) = n
+            .call_raw("POST", &format!("/{index}/_search"), &body)
+            .await;
+        assert_eq!(st, StatusCode::OK, "{raw}");
+        let ids = hit_ids(&page);
+        if ids.is_empty() {
+            return paged;
+        }
+        paged.extend(ids);
+        after = sort_arrays(&raw).pop();
+    }
+    panic!("the pages of {sort} do not end");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn numeric_type_is_applied_before_values_are_compared() {
+    let n = node().await;
+    create(&n, "cast").await;
+    let mut docs: Vec<(String, String)> = [(1.9, 1), (1.2, 2), (1.5, 3), (0.9, 4), (2.1, 5)]
+        .iter()
+        .map(|(v, k)| {
+            (
+                k.to_string(),
+                format!(r#"{{"f":{v},"h":{v},"d":{v},"s":{v},"n":{k}}}"#),
+            )
+        })
+        .collect();
+    // A document without the fields sorts last and shows the sentinel of a long.
+    docs.push(("6".to_owned(), r#"{"n":6}"#.to_owned()));
+    bulk(&n, "cast", &docs).await;
+    for field in ["f", "h", "d", "s"] {
+        // 1.9, 1.2 and 1.5 are all 1, so `n` decides.
+        let sort =
+            format!(r#"[{{"{field}":{{"numeric_type":"long","order":"asc"}}}},{{"n":"desc"}}]"#);
+        let (st, v, raw) = n
+            .call_raw("POST", "/cast/_search", &format!(r#"{{"sort":{sort}}}"#))
+            .await;
+        assert_eq!(st, StatusCode::OK, "{raw}");
+        assert_eq!(hit_ids(&v), ["4", "3", "2", "1", "5", "6"], "{field}");
+        assert_eq!(
+            sort_arrays(&raw),
+            [
+                "[0,4]",
+                "[1,3]",
+                "[1,2]",
+                "[1,1]",
+                "[2,5]",
+                "[9223372036854775807,6]"
+            ],
+            "{field}"
+        );
+        for size in [1, 2, 4] {
+            let paged = page_ids(&n, "cast", &sort, size).await;
+            assert_eq!(paged, ["4", "3", "2", "1", "5", "6"], "{field} size {size}");
+        }
+        // As the only clause, equal values keep the order of the documents.
+        for missing in ["1", "1.7"] {
+            let body = format!(
+                r#"{{"sort":[{{"{field}":{{"numeric_type":"long","order":"asc","missing":{missing}}}}}]}}"#
+            );
+            let (st, v) = n.call("POST", "/cast/_search", &body).await;
+            assert_eq!(st, StatusCode::OK, "{v}");
+            assert_eq!(
+                hit_ids(&v),
+                ["4", "1", "2", "3", "6", "5"],
+                "{field} missing {missing}: {v}"
+            );
+        }
+        let body = format!(
+            r#"{{"size":3,"sort":[{{"{field}":{{"numeric_type":"long","order":"asc"}}}}]}}"#
+        );
+        let (st, v) = n.call("POST", "/cast/_search", &body).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(hit_ids(&v), ["4", "1", "2"], "{field}: {v}");
+    }
+    // Every value of a document is cast, then the mode is applied: 1 + 1 + 1.
+    bulk(
+        &n,
+        "cast",
+        &[("7".to_owned(), r#"{"d":[1.9,1.9,1.9],"n":7}"#.to_owned())],
+    )
+    .await;
+    let body = r#"{"query":{"term":{"n":7}},"sort":[{"d":{"numeric_type":"long","mode":"sum"}}]}"#;
+    let (st, v, raw) = n.call_raw("POST", "/cast/_search", body).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(sort_arrays(&raw), ["[3]"]);
+    n.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn numeric_type_of_dates_pages_over_many_windows_and_indices() {
+    let n = node().await;
+    for (index, kind) in [("ms", "date"), ("ns", "date_nanos")] {
+        let mapping = format!(
+            r#"{{"mappings":{{"properties":{{"t":{{"type":"{kind}"}},"n":{{"type":"long"}}}}}}}}"#
+        );
+        let (st, r) = n.call("PUT", &format!("/{index}"), &mapping).await;
+        assert_eq!(st, StatusCode::OK, "{r}");
+    }
+    // More than one window of 1024 documents, with the best values of both orders in the middle.
+    const DOCS: i64 = 3000;
+    let time = |k: i64| 1_600_000_000_000 + ((k * 7919) % DOCS) / 2;
+    for (index, rest) in [("ms", 0), ("ns", 1)] {
+        let docs: Vec<(String, String)> = (0..DOCS)
+            .filter(|k| k % 2 == rest)
+            .map(|k| (k.to_string(), format!(r#"{{"t":{},"n":{k}}}"#, time(k))))
+            .collect();
+        bulk(&n, index, &docs).await;
+    }
+    for (numeric_type, scale) in [("date_nanos", 1_000_000), ("date", 1)] {
+        for (order, indices) in [("asc", "ms,ns"), ("desc", "ms,ns"), ("desc", "ms")] {
+            let mut expected: Vec<i64> = (0..DOCS)
+                .filter(|k| indices != "ms" || k % 2 == 0)
+                .collect();
+            expected.sort_by_key(|&k| (if order == "asc" { time(k) } else { -time(k) }, k));
+            let expected: Vec<String> = expected.iter().map(ToString::to_string).collect();
+            let sort = format!(
+                r#"[{{"t":{{"numeric_type":"{numeric_type}","order":"{order}"}}}},{{"n":"asc"}}]"#
+            );
+            let (st, v) = n
+                .call(
+                    "POST",
+                    &format!("/{indices}/_search"),
+                    &format!(r#"{{"size":10,"sort":{sort}}}"#),
+                )
+                .await;
+            assert_eq!(st, StatusCode::OK, "{v}");
+            assert_eq!(hit_ids(&v), expected[..10], "{numeric_type} {order}");
+            let first: i64 = expected[0].parse().expect("number");
+            assert_eq!(
+                v["hits"]["hits"][0]["sort"][0],
+                json!(time(first) * scale),
+                "{numeric_type} {order}"
+            );
+            let paged = page_ids(&n, indices, &sort, 700).await;
+            assert_eq!(paged, expected, "{numeric_type} {order} {indices}");
+        }
+    }
+    // A date as text is read in the unit that the clause compares.
+    let body = r#"{"size":1,"sort":[{"t":{"numeric_type":"date_nanos"}},{"n":"asc"}],"search_after":["2020-09-13T12:26:40.001Z",-1]}"#;
+    let (st, v) = n.call("POST", "/ms/_search", body).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(
+        v["hits"]["hits"][0]["sort"][0],
+        json!(1_600_000_000_001_000_000_i64),
+        "{v}"
+    );
+    n.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn numeric_type_compares_scaled_floats_of_several_indices() {
+    let n = node().await;
+    for (index, factor) in [("s10", 10), ("s1000", 1000)] {
+        let mapping = format!(
+            r#"{{"mappings":{{"properties":{{"s":{{"type":"scaled_float","scaling_factor":{factor}}},"n":{{"type":"long"}}}}}}}}"#
+        );
+        let (st, r) = n.call("PUT", &format!("/{index}"), &mapping).await;
+        assert_eq!(st, StatusCode::OK, "{r}");
+    }
+    let doc = |k: i64, v: f64| (k.to_string(), format!(r#"{{"s":{v},"n":{k}}}"#));
+    bulk(&n, "s10", &[doc(1, 1.9), doc(2, 3.1), doc(3, 2.5)]).await;
+    bulk(&n, "s1000", &[doc(4, 1.2), doc(5, 2.9), doc(6, 3.7)]).await;
+    let sort = r#"[{"s":{"numeric_type":"long","order":"desc"}},{"n":"asc"}]"#;
+    let (st, v, raw) = n
+        .call_raw(
+            "POST",
+            "/s10,s1000/_search",
+            &format!(r#"{{"sort":{sort}}}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{raw}");
+    assert_eq!(hit_ids(&v), ["2", "6", "3", "5", "1", "4"], "{raw}");
+    assert_eq!(
+        sort_arrays(&raw),
+        ["[3,2]", "[3,6]", "[2,3]", "[2,5]", "[1,1]", "[1,4]"]
+    );
+    let paged = page_ids(&n, "s10,s1000", sort, 2).await;
+    assert_eq!(paged, ["2", "6", "3", "5", "1", "4"]);
+    n.shutdown().await;
+}

@@ -10,7 +10,7 @@
 <p align="center">
   <a href="https://github.com/emresimseeek/quorix/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/emresimseeek/quorix/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="https://github.com/emresimseeek/quorix/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/emresimseeek/quorix"></a>
-  <a href="LICENSE-MIT"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue"></a>
+  <a href="LICENSE-APACHE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
   <img alt="Rust 1.100.1" src="https://img.shields.io/badge/rust-1.100.1-orange">
 </p>
 
@@ -86,7 +86,7 @@ the details. Report security problems [privately](SECURITY.md). Changes are in
 
 ## License
 
-Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+Licensed under [Apache-2.0](LICENSE-APACHE).
 
 OpenSearch is a trademark of LF Projects, LLC and Apache Lucene is a trademark of the Apache Software Foundation.
 Quorix is independent and not affiliated with or endorsed by either.

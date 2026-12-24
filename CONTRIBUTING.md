@@ -72,4 +72,4 @@ For questions, design discussions, or help getting started, use [GitHub Discussi
 
 ## License
 
-By contributing to Quorix, you agree that your contributions will be dual-licensed under both the [MIT License](LICENSE-MIT) and the [Apache License, Version 2.0](LICENSE-APACHE).
+By contributing to Quorix, you agree that your contributions will be licensed under the [Apache License, Version 2.0](LICENSE-APACHE).

@@ -7,7 +7,7 @@ This guide describes Quorix's project goals, toolchain policy, workspace layout,
 ## Project Overview & Target Parity
 
 - **Mission:** From-scratch Rust implementation of OpenSearch `3.10.1` (`Lucene 10.6.0` compatibility handshake) with zero JVM overhead, lower memory footprint, higher throughput, and drop-in REST/client compatibility.
-- **License:** Dual `MIT OR Apache-2.0` ([`LICENSE-MIT`](LICENSE-MIT), [`LICENSE-APACHE`](LICENSE-APACHE)).
+- **License:** `Apache-2.0` ([`LICENSE-APACHE`](LICENSE-APACHE)).
 
 ---
 

@@ -15,6 +15,7 @@ pub mod coordinator;
 pub mod derived;
 pub mod explain;
 pub mod neural;
+mod numeric_type;
 pub mod percolator;
 pub mod pipeline;
 pub mod pipeline_script;

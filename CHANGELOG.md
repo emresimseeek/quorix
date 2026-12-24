@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - The Docker Compose files and the Helm chart use the released image `ghcr.io/emresimseeek/quorix:1.0.0` by default.
+- Quorix is licensed under Apache-2.0 only. Version 1.0.0 stays available under MIT or Apache-2.0.
 
 ### Fixed
 
@@ -18,6 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([#39](https://github.com/emresimseeek/quorix/issues/39)).
 - A copy of an index that had just been recovered could answer searches without documents that other nodes already
   showed, until its next refresh. No document was lost. A copy is now refreshed before it answers.
+- A sort with `numeric_type` compared the values before the conversion and only showed the converted ones. Values are now
+  converted first, so equal ones fall through to the next sort key and `search_after` continues at the right document
+  ([#40](https://github.com/emresimseeek/quorix/issues/40)).
 
 ## [1.0.0] - 2026-12-23
 

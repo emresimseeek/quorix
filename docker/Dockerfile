@@ -102,7 +102,7 @@ LABEL org.opencontainers.image.title="quorix" \
       org.opencontainers.image.version="${QUORIX_VERSION}" \
       org.opencontainers.image.ref.name="ghcr.io/emresimseeek/quorix:${QUORIX_VERSION}" \
       org.opencontainers.image.source="https://github.com/emresimseeek/quorix" \
-      org.opencontainers.image.licenses="MIT OR Apache-2.0" \
+      org.opencontainers.image.licenses="Apache-2.0" \
       io.quorix.runtime.libc="glibc-2.28" \
       io.quorix.runtime.seccomp="io_uring-fallback-safe"
 
