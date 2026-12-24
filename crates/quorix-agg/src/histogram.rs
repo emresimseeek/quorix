@@ -1383,6 +1383,7 @@ pub fn execute_histogram_agg(
     let offset = spec.offset;
     let has_sub_aggs = !sub_aggs.is_empty();
     let date_keys = crate::range_values::is_date_field(segments, &spec.field, sec);
+    let bool_keys = crate::range_values::is_boolean_field(segments, &spec.field, sec);
 
     let mut min_idx: Option<i64> = None;
     let mut max_idx: Option<i64> = None;
@@ -1571,7 +1572,11 @@ pub fn execute_histogram_agg(
         };
         out_buckets.push(HistogramBucket {
             key,
-            key_as_string: date_keys.then(|| format_epoch_millis(key as i64, &TimeZone::UTC)),
+            key_as_string: if bool_keys {
+                Some((key != 0.0).to_string())
+            } else {
+                date_keys.then(|| format_epoch_millis(key as i64, &TimeZone::UTC))
+            },
             doc_count,
             sub_aggs: sub_res,
         });

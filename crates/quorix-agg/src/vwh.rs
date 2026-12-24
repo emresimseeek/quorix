@@ -51,6 +51,11 @@ fn has_several_buckets(kind: &AggKind) -> bool {
         | AggKind::SignificantText(_)
         | AggKind::AdjacencyMatrix(_)
         | AggKind::Histogram(_)
+        // These collect as if there were several buckets, whatever they return.
+        | AggKind::Children(_)
+        | AggKind::Parent(_)
+        | AggKind::Sampler(_)
+        | AggKind::DiversifiedSampler(_)
         | AggKind::DateHistogram(_)
         | AggKind::AutoDateHistogram(_)
         | AggKind::Composite(_)
@@ -311,6 +316,18 @@ pub(crate) fn execute_variable_width_histogram(
     let max_buckets = ctx.max_buckets();
     if spec.buckets as u64 > max_buckets {
         return Err(illegal(format!("buckets must be less than {max_buckets}")));
+    }
+    let unsupported = segments.iter().find_map(|segment| {
+        let fid = segment.field_id_by_name(&spec.field, sec)?;
+        let info = segment.field_info(fid, sec)?;
+        matches!(info.field_type.as_str(), "date" | "date_nanos" | "boolean")
+            .then(|| info.field_type.clone())
+    });
+    if let Some(field_type) = unsupported {
+        return Err(illegal(format!(
+            "Field [{}] of type [{field_type}] is not supported for aggregation [variable_width_histogram]",
+            spec.field
+        )));
     }
     let shard_size = spec
         .shard_size

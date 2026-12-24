@@ -81,6 +81,20 @@ pub(crate) fn is_date_field(
     })
 }
 
+/// `true` when any segment maps `field` as a `boolean`.
+pub(crate) fn is_boolean_field(
+    segments: &[std::sync::Arc<dyn SegmentReader>],
+    field: &str,
+    sec: &SecurityContext,
+) -> bool {
+    segments.iter().any(|segment| {
+        segment
+            .field_id_by_name(field, sec)
+            .and_then(|fid| segment.field_info(fid, sec))
+            .is_some_and(|info| info.field_type == "boolean")
+    })
+}
+
 /// The documents of `segment` that hold at least one value of the range field `field`;
 /// `None` when it is not a range field there.
 pub(crate) fn docs_with_range_values(
@@ -170,18 +184,32 @@ pub(crate) fn for_each_range_doc(
     kind: RangeKind,
     sec: &SecurityContext,
     fill_mask: &mut dyn FnMut(usize, u32, &mut SelectionMask),
-    mut on_doc: impl FnMut(u32, &mut Vec<(f64, f64)>) -> QuorixResult<()>,
+    on_doc: impl FnMut(u32, &mut Vec<(f64, f64)>) -> QuorixResult<()>,
+) -> QuorixResult<()> {
+    let float32 = segment
+        .field_id_by_name(field, sec)
+        .and_then(|fid| segment.field_info(fid, sec))
+        .is_some_and(|i| i.field_type == "float_range");
+    let parse = |text: &str| parse_range(text, kind, float32);
+    for_each_doc_terms(seg_idx, segment, field, sec, fill_mask, parse, on_doc)
+}
+
+/// Calls `on_doc` with the parsed terms of every selected document, sorted and each once.
+fn for_each_doc_terms<T: PartialOrd + Clone>(
+    seg_idx: usize,
+    segment: &dyn SegmentReader,
+    field: &str,
+    sec: &SecurityContext,
+    fill_mask: &mut dyn FnMut(usize, u32, &mut SelectionMask),
+    parse: impl Fn(&str) -> Option<T>,
+    mut on_doc: impl FnMut(u32, &mut Vec<T>) -> QuorixResult<()>,
 ) -> QuorixResult<()> {
     let max_doc = segment.effective_live_docs(sec).max_doc();
     let Some(fid) = segment.field_id_by_name(field, sec) else {
         return Ok(());
     };
-    let float32 = segment
-        .field_info(fid, sec)
-        .is_some_and(|i| i.field_type == "float_range");
     let live = segment.effective_live_docs(sec);
-    let mut per_doc: std::collections::HashMap<u32, Vec<(f64, f64)>> =
-        std::collections::HashMap::new();
+    let mut per_doc: std::collections::HashMap<u32, Vec<T>> = std::collections::HashMap::new();
     if let (Some(dict), Some(postings)) = (segment.term_dict(fid, sec), segment.postings(fid, sec))
     {
         let mut iter = dict.iter_all();
@@ -189,7 +217,7 @@ pub(crate) fn for_each_range_doc(
             let Ok(text) = std::str::from_utf8(term) else {
                 continue;
             };
-            let Some(range) = parse_range(text, kind, float32) else {
+            let Some(range) = parse(text) else {
                 continue;
             };
             let mut cursor =
@@ -205,7 +233,7 @@ pub(crate) fn for_each_range_doc(
                     break;
                 }
                 if live.is_live(doc) {
-                    per_doc.entry(doc).or_default().push(range);
+                    per_doc.entry(doc).or_default().push(range.clone());
                 }
             }
         }
@@ -237,7 +265,7 @@ pub(crate) fn for_each_range_doc(
                             ranges.sort_by(|a, b| {
                                 a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
                             });
-                            // `[1,12)` and `[1,11]` are one value of a whole number field.
+                            // `[1,12)` and `[1,11]` are one range of a whole number field.
                             ranges.dedup();
                             on_doc(doc, &mut ranges)?;
                         }
@@ -277,8 +305,8 @@ pub(crate) fn is_range_value_metric(
     })
 }
 
-/// `value_count` and `cardinality` on a range field: every range of a document is one value and
-/// two ranges are the same value when both bounds are equal.
+/// `value_count` and `cardinality` on a range field: all ranges of a document are stored as one
+/// value, so two documents have the same value when they hold the same ranges.
 pub(crate) fn range_value_metric(
     spec: &crate::ast::MetricAggSpec,
     segments: &[std::sync::Arc<dyn SegmentReader>],
@@ -294,30 +322,47 @@ pub(crate) fn range_value_metric(
     };
     let mut count = 0_u64;
     let mut sketch = threshold.map(crate::cardinality::HllPlusPlus::new);
+    let mut add = |key: &[u8]| {
+        count = count.saturating_add(1);
+        if let Some(sk) = sketch.as_mut() {
+            sk.insert_bytes(key);
+        }
+    };
     for (seg_idx, segment) in segments.iter().enumerate() {
-        let Some(kind) = range_kind(segment.as_ref(), field, sec) else {
-            continue;
-        };
-        for_each_range_doc(
-            seg_idx,
-            segment.as_ref(),
-            field,
-            kind,
-            sec,
-            fill_mask,
-            |_, ranges| {
-                count = count.saturating_add(ranges.len() as u64);
-                if let Some(sk) = sketch.as_mut() {
-                    for &(from, to) in ranges.iter() {
-                        let mut key = [0_u8; 16];
-                        key[..8].copy_from_slice(&from.to_bits().to_le_bytes());
-                        key[8..].copy_from_slice(&to.to_bits().to_le_bytes());
-                        sk.insert_bytes(&key);
-                    }
-                }
-                Ok(())
-            },
-        )?;
+        let segment = segment.as_ref();
+        match range_kind(segment, field, sec) {
+            None => {}
+            // Addresses do not fit a number: their stored text is compared.
+            Some(RangeKind::Ip) => for_each_doc_terms(
+                seg_idx,
+                segment,
+                field,
+                sec,
+                fill_mask,
+                |text| Some(text.to_owned()),
+                |_, ranges| {
+                    add(ranges.join(";").as_bytes());
+                    Ok(())
+                },
+            )?,
+            Some(kind) => for_each_range_doc(
+                seg_idx,
+                segment,
+                field,
+                kind,
+                sec,
+                fill_mask,
+                |_, ranges| {
+                    let key: Vec<u8> = ranges
+                        .iter()
+                        .flat_map(|&(from, to)| [from.to_bits(), to.to_bits()])
+                        .flat_map(u64::to_le_bytes)
+                        .collect();
+                    add(&key);
+                    Ok(())
+                },
+            )?,
+        }
     }
     Ok(match sketch.as_mut() {
         Some(sk) => MetricResult::Cardinality {

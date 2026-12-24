@@ -72,6 +72,11 @@ fn collect_value_formats(tree: &AggTree, out: &mut Vec<(String, String)>) {
                     out.push((s.field.clone(), format));
                 }
             }
+            AggKind::Histogram(s) => {
+                if let Some(format) = own {
+                    out.push((s.field.clone(), format));
+                }
+            }
             AggKind::Metric(metric) => {
                 let (field, format) = match metric {
                     MetricAggSpec::Avg(s)
@@ -85,6 +90,7 @@ fn collect_value_formats(tree: &AggTree, out: &mut Vec<(String, String)>) {
                     }
                     MetricAggSpec::MedianAbsoluteDeviation(s) => (&s.field, s.format.clone()),
                     MetricAggSpec::Percentiles(s) => (&s.field, own),
+                    MetricAggSpec::WeightedAvg(s) => (&s.value.field, s.format.clone()),
                     MetricAggSpec::PercentileRanks(s) => (&s.field, own),
                     _ => (&String::new(), None),
                 };

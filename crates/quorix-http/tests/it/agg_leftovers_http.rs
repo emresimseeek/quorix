@@ -143,7 +143,7 @@ async fn search(n: &Node, body: Value) -> Value {
 }
 
 #[tokio::test]
-async fn value_count_and_cardinality_take_every_range_as_a_value() {
+async fn value_count_and_cardinality_take_the_ranges_of_a_document_as_one_value() {
     let n = node().await;
     index(
         &n,
@@ -165,7 +165,7 @@ async fn value_count_and_cardinality_take_every_range_as_a_value() {
         }}),
     )
     .await;
-    assert_eq!(out["aggregations"]["count"]["value"], 3);
+    assert_eq!(out["aggregations"]["count"]["value"], 2);
     assert_eq!(out["aggregations"]["distinct"]["value"], 2);
     n.shutdown().await;
 }
@@ -314,13 +314,14 @@ async fn keyed_histograms_keep_the_order_of_the_request() {
     )
     .await;
     // The text is read, since a parsed object has no order of its own.
-    let body = json!({"size": 0, "aggs": {"h": {
-        "histogram": {"field": "n", "interval": 2, "keyed": true, "order": {"_key": "desc"}}
-    }}})
-    .to_string();
-    let reply = n.send("POST", "/idx/_search", &body).await;
-    let text = String::from_utf8_lossy(&reply.body).into_owned();
-    let at = |key: &str| text.find(&format!("\"{key}\":{{")).expect("bucket");
-    assert!(at("4.0") < at("2.0") && at("2.0") < at("0.0"), "{text}");
+    let keyed = json!({"field": "n", "interval": 2, "keyed": true, "order": {"_key": "desc"}});
+    // `top_hits` makes the answer be read and written again.
+    for aggs in [json!({}), json!({"t": {"top_hits": {"size": 1}}})] {
+        let body = json!({"size": 0, "aggs": {"h": {"histogram": keyed, "aggs": aggs}}});
+        let reply = n.send("POST", "/idx/_search", &body.to_string()).await;
+        let text = String::from_utf8_lossy(&reply.body).into_owned();
+        let at = |key: &str| text.find(&format!("\"{key}\":{{")).expect("bucket");
+        assert!(at("4.0") < at("2.0") && at("2.0") < at("0.0"), "{text}");
+    }
     n.shutdown().await;
 }
