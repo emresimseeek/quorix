@@ -11303,7 +11303,10 @@ impl SingleNodeEngine {
                             ),
                         });
                     }
-                    if matches!(fm.field_type, FieldType::RankFeature | FieldType::RankFeatures) {
+                    if matches!(
+                        fm.field_type,
+                        FieldType::RankFeature | FieldType::RankFeatures
+                    ) {
                         return Err(rank_feature_fielddata_error(fm.field_type));
                     }
                     break;

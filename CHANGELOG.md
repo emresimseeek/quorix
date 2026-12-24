@@ -26,6 +26,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A sort with `numeric_type` compared the values before the conversion and only showed the converted ones. Values are now
   converted first, so equal ones fall through to the next sort key and `search_after` continues at the right document
   ([#40](https://github.com/emresimseeek/quorix/issues/40)).
+- Disjoint indices are now skipped before search execution when segment statistics prove they cannot match, while still
+  visiting indices needed for `global` or `min_doc_count: 0` aggregations, suggest, nested documents, or restricted DLS/FLS users.
+- `exists` now supports wildcard field names and objects containing a `constant_keyword` field; `regexp` and script `doc[...]`
+  access now read `constant_keyword` values.
+- `query_string` and `simple_query_string` now apply keyword field normalizers to wildcard, prefix, fuzzy, range and regexp
+  terms, forward `lenient` on `cross_fields` clauses, and preserve hyphenated dates on aliases.
+- `multi_match` with `most_fields` now respects `tie_breaker`; `match_phrase` rejects `slop` above `i32::MAX`.
+- Sorting or aggregating on `rank_feature` / `rank_features` fields is now rejected with the OpenSearch error.
+- By-query operations reject `max_docs: 0` and `max_docs < slices` as `illegal_argument_exception`, and `_reindex` rejects
+  the `scroll_size` query parameter.
+- Sort `numeric_type` now handles unscaled `missing` on `scaled_float`, unconverted numeric `missing` on date resolution casts,
+  long missing sentinels for `integer` cast to `long`/`date`, and unrounded `f64` precision for `float`/`half_float` cast to `double`.
 
 ## [1.0.0] - 2026-12-23
 

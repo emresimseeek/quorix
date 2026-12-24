@@ -92,7 +92,12 @@ pub(crate) fn expand(q: &ExistsQuery, mapping: &IndexMapping) -> QuorixResult<Op
         return Ok(holds_constant.then(|| constant_score(vec![Query::match_all()], q.boost)));
     }
     let underscore = q.field.starts_with('_');
-    let mut order = ["_feature", "_nested_path", "_data_stream_timestamp", "_field_names"];
+    let mut order = [
+        "_feature",
+        "_nested_path",
+        "_data_stream_timestamp",
+        "_field_names",
+    ];
     if underscore {
         order.swap(0, 1);
     }
