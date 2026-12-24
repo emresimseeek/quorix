@@ -10,11 +10,12 @@ use quorix_common::{
     BitsetView, CancellationToken, DlsFilter, FieldId, FixedBitset, FlsPolicy, PoolConfig,
     PrimaryTerm, SecurityContext, SegmentUlid, SeqNo, ThreadPoolRegistry, ThreadPoolRegistryConfig,
 };
+use quorix_index::lucene_shape::{Part, ShapeSpec};
 use quorix_index::{
     BkdNdFieldBuilder, BkdNdKeyKind, BkdSectionWriter, Coord2D, DlsBitsetProvider,
-    DocValuesSectionWriter, Envelope2D, FieldInfoEntry, FieldInfosProto, GeoBoundingBox, Geometry,
-    IdEntry, IdPrimaryIndexWriter, PointRelation, Polygon, QsegReader, QsegSegmentReader,
-    QsegWriter, SectionKind, SegmentReader, encode_geo_point,
+    DocValuesSectionWriter, FieldInfoEntry, FieldInfosProto, GeoBoundingBox, Geometry, IdEntry,
+    IdPrimaryIndexWriter, PointRelation, Polygon, QsegReader, QsegSegmentReader, QsegWriter,
+    SectionKind, SegmentReader, encode_geo_point,
 };
 use quorix_query::{
     AnalyzerRegistry, GeoBoundingBoxQuery, GeoDistanceQuery, GeoDistanceType, GeoDistanceUnit,
@@ -431,12 +432,12 @@ fn shape_4d_relations_intersects_disjoint_within_contains() {
     let coord = LocalSearchCoordinator::new(make_pools());
     let analyzers = AnalyzerRegistry::default();
     let sec = SecurityContext::unrestricted();
-    let q_env = Geometry::Envelope(Envelope2D {
+    let q_env = ShapeSpec::of(vec![Part::Rect {
         min_x: 0.0,
-        min_y: 0.0,
         max_x: 5.0,
+        min_y: 0.0,
         max_y: 5.0,
-    });
+    }]);
 
     let run = |relation: SpatialRelation| {
         let q = Query::GeoShape(GeoShapeQuery {

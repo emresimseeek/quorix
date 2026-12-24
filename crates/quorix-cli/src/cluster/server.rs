@@ -318,10 +318,7 @@ async fn run_http(core: &Arc<ClusterCore>, call: NodeCallContext) -> Result<(), 
         timeout,
         node_identity: head.node_identity,
     };
-    let answer = local
-        .run(&request)
-        .await
-        .map_err(|err| NodeCallError::from_quorix(&err, true))?;
+    let answer = local.run(&request).await?;
     let head = HttpAnswerHead {
         status: answer.status,
         headers: answer.headers,
