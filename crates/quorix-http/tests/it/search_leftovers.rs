@@ -207,6 +207,75 @@ async fn can_match_skips_disjoint_indices_and_respects_aggs() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn can_match_keeps_indices_whose_values_the_statistics_do_not_show() {
+    let n = node().await;
+    for index in ["ck_a", "ck_b"] {
+        put(
+            &n,
+            index,
+            json!({
+                "settings": {"number_of_shards": 1, "number_of_replicas": 0},
+                "mappings": {
+                    "properties": {
+                        "n": {"type": "long"},
+                        "ts": {"type": "date"},
+                        "flat": {"type": "flat_object"}
+                    },
+                    "derived": {
+                        "twice": {"type": "long", "script": "emit(doc['n'].value * 2)"}
+                    }
+                }
+            }),
+        )
+        .await;
+    }
+    bulk(
+        &n,
+        "ck_a",
+        &[("1", json!({"n": 1, "ts": "2024-01-10", "flat": {"k": "b"}}))],
+    )
+    .await;
+    // The second document has no date.
+    bulk(
+        &n,
+        "ck_b",
+        &[
+            ("2", json!({"n": 2, "ts": "2024-01-11", "flat": {"k": "c"}})),
+            ("3", json!({"n": 3, "flat": {"k": "d"}})),
+        ],
+    )
+    .await;
+    for (query, total) in [
+        (json!({"range": {"twice": {"gte": 2}}}), 3),
+        (json!({"range": {"flat.k": {"gte": "a"}}}), 3),
+        (json!({"range": {"_seq_no": {"gte": 0}}}), 3),
+        (json!({"range": {"n": {"gte": 1}}}), 3),
+        (json!({"range": {"ts": {"gte": "2024-01-11"}}}), 1),
+    ] {
+        let (status, reply) = search(
+            &n,
+            "/ck_a,ck_b/_search?pre_filter_shard_size=1",
+            json!({"query": query}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{query}: {reply}");
+        assert_eq!(reply["hits"]["total"]["value"], total, "{query}: {reply}");
+    }
+
+    // A document without the sort value comes after every date, also after a late cursor.
+    let (status, reply) = search(
+        &n,
+        "/ck_a,ck_b/_search?pre_filter_shard_size=1",
+        json!({"track_total_hits": false, "sort": [{"ts": "asc"}],
+               "search_after": [1_800_000_000_000_i64]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["hits"]["hits"][0]["_id"], "3", "{reply}");
+    n.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn exists_wildcard_and_object_with_constant_keyword() {
     let n = node().await;
     put(

@@ -5,7 +5,7 @@
 use std::ops::Bound;
 
 use quorix_agg::{AggKind, AggTree};
-use quorix_common::{FieldMapping, FieldType, SecurityContext};
+use quorix_common::{FieldMapping, FieldType, IndexMapping, SecurityContext};
 use quorix_index::{QsegSegmentReader, SegmentReader};
 use quorix_query::{Query, RangeBound, RangeQuery, RangeValue};
 use quorix_search::{SortField, SortMissing, SortOrder, SortSpec, SortValue};
@@ -79,11 +79,10 @@ fn query_has_nested(query: &Query) -> bool {
     }
 }
 
-/// Whether the user has document-level or field-level security restrictions on `index_name`.
-/// Skipping based on index-wide min/max stats must never reveal anything about hidden documents.
-fn has_dls_or_fls(sec: &SecurityContext, index_name: &str) -> bool {
-    let effective = sec.for_index(&[index_name]);
-    !effective.dls.is_unrestricted() || !effective.fls.is_unrestricted()
+/// Whether rules hide documents, fields or values of `index_name` from the user. The statistics
+/// cover all documents, so skipping by them would tell something about the hidden ones.
+fn hides_something(sec: &SecurityContext, index_name: &str) -> bool {
+    !sec.for_index(&[index_name]).hides_nothing()
 }
 
 /// Whether the request can end early on a query that matches nothing.
@@ -97,24 +96,44 @@ enum Bounds {
     Unknown,
     /// No document holds a value.
     Empty,
-    Span(i64, i64),
+    Span {
+        min: i64,
+        max: i64,
+        /// Every document holds a value.
+        complete: bool,
+    },
 }
 
 /// Segments of one index, with and without the rules of the user.
 struct IndexView<'a> {
     segments: Vec<&'a dyn SegmentReader>,
     readers: Vec<&'a QsegSegmentReader>,
+    mapping: Option<&'a IndexMapping>,
     sec: &'a SecurityContext,
 }
 
 impl IndexView<'_> {
+    /// Whether a segment without the field `name` holds no value of it. That is only sure for a
+    /// mapped date: derived fields, subfields of a `flat_object` and metadata fields have values
+    /// without being a field of the segment.
+    fn absent_means_empty(&self, name: &str) -> bool {
+        self.mapping
+            .and_then(|mapping| mapping.get_field_path(name))
+            .is_some_and(|f| matches!(f.field_type, FieldType::Date | FieldType::DateNanos))
+    }
+
     /// `dates_only`: OpenSearch rewrites a range to match nothing from the statistics of date
     /// fields only; a sort reads them of every whole number.
     fn bounds(&self, field: &str, dates_only: bool) -> Bounds {
         let mut span: Option<(i64, i64)> = None;
+        let mut complete = true;
         for (segment, reader) in self.segments.iter().zip(&self.readers) {
             let Some(fid) = segment.field_id_by_name(field, self.sec) else {
-                continue;
+                if self.absent_means_empty(field) {
+                    complete = false;
+                    continue;
+                }
+                return Bounds::Unknown;
             };
             let whole = segment.field_info(fid, self.sec).is_some_and(|info| {
                 if dates_only {
@@ -132,6 +151,8 @@ impl IndexView<'_> {
             if !whole {
                 return Bounds::Unknown;
             }
+            complete &=
+                stat.doc_count >= u64::from(segment.effective_live_docs(self.sec).max_doc());
             match (stat.min_i64, stat.max_i64) {
                 (Some(lo), Some(hi)) => {
                     span = Some(span.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))));
@@ -140,7 +161,11 @@ impl IndexView<'_> {
                 _ => return Bounds::Unknown,
             }
         }
-        span.map_or(Bounds::Empty, |(lo, hi)| Bounds::Span(lo, hi))
+        match span {
+            Some((min, max)) => Bounds::Span { min, max, complete },
+            None if self.segments.is_empty() || self.absent_means_empty(field) => Bounds::Empty,
+            None => Bounds::Unknown,
+        }
     }
 
     /// Whether the query matches nothing in this index.
@@ -186,7 +211,9 @@ impl IndexView<'_> {
         match self.bounds(&range.field, true) {
             Bounds::Unknown => false,
             Bounds::Empty => true,
-            Bounds::Span(lo, hi) => {
+            Bounds::Span {
+                min: lo, max: hi, ..
+            } => {
                 let (Some(lower), Some(upper)) =
                     (whole_bound(&range.lower), whole_bound(&range.upper))
                 else {
@@ -229,7 +256,8 @@ fn whole_bound(bound: &RangeBound) -> Option<Bound<i64>> {
 }
 
 /// Whether the first value of `search_after` leaves the index no hit to return: OpenSearch skips
-/// such a shard when the total is not tracked and no `missing` was asked for.
+/// such a shard when the total is not tracked and no `missing` was asked for. Documents without
+/// a value sort last, so every document must hold one.
 fn after_cursor_excludes(view: &IndexView<'_>, input: &CanMatchInput<'_>) -> bool {
     let (Some(spec), Some([SortValue::I64(after), ..])) = (input.sort.first(), input.search_after)
     else {
@@ -246,9 +274,13 @@ fn after_cursor_excludes(view: &IndexView<'_>, input: &CanMatchInput<'_>) -> boo
         return false;
     }
     match view.bounds(name, false) {
-        Bounds::Span(lo, hi) => match spec.order {
-            SortOrder::Desc => lo > *after,
-            SortOrder::Asc => hi < *after,
+        Bounds::Span {
+            min,
+            max,
+            complete: true,
+        } => match spec.order {
+            SortOrder::Desc => min > *after,
+            SortOrder::Asc => max < *after,
         },
         _ => false,
     }
@@ -306,14 +338,12 @@ pub(crate) fn filter_scope(
     let mut skipped_positions = Vec::new();
     for position in 0..scope.indices.len() {
         let index_name = &scope.indices[position];
-        if has_dls_or_fls(sec, index_name) {
+        if hides_something(sec, index_name) {
             kept.push(position);
             continue;
         }
-        let has_nested = state
-            .index_by_name(index_name)
-            .is_some_and(|meta| mapping_has_nested(&meta.mapping.fields));
-        if has_nested {
+        let mapping = state.index_by_name(index_name).map(|meta| &meta.mapping);
+        if mapping.is_some_and(|m| mapping_has_nested(&m.fields)) {
             kept.push(position);
             continue;
         }
@@ -327,6 +357,7 @@ pub(crate) fn filter_scope(
                 .iter()
                 .map(|r| r.as_ref())
                 .collect(),
+            mapping,
             sec,
         };
         let cannot_match =
