@@ -1410,8 +1410,6 @@ impl DwptPool {
             state.in_flight_flushes += 1;
             sealed.push(buf);
         }
-        // Segments follow the order of the requests that filled them, not the size of the buffers.
-        sealed.sort_by_key(DwptBuffer::flush_order_key);
         let generation = self.live_version_map.bump_nrt_generation();
         state.sealed_since_cut.clear();
         drop(state);

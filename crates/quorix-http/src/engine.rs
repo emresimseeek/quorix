@@ -5891,18 +5891,7 @@ impl SingleNodeEngine {
         let file_backed = state.sink.file_store().is_some();
         let mut newly_flushed: Vec<(SegmentUlid, u32, Arc<[u8]>, u128)> = Vec::new();
         let mut newly_persisted = false;
-        // The segments of this refresh join in the order of their documents' requests.
-        let mut in_order: Vec<SegmentUlid> = infos
-            .iter()
-            .map(|i| i.segment_ulid)
-            .filter(|u| flushed.contains(u))
-            .collect();
-        for &u in &flushed {
-            if !in_order.contains(&u) {
-                in_order.push(u);
-            }
-        }
-        for ulid in in_order.iter() {
+        for ulid in flushed.iter() {
             if state.registered_flushes.contains(ulid) || held_back.contains(ulid) {
                 continue;
             }
@@ -7285,32 +7274,25 @@ impl SingleNodeEngine {
         let workers = workers.min(pool.config().threads + 1).max(1);
         let chunk_size = inputs.len().div_ceil(workers);
         let chunks: Vec<&[BulkIndexInput<'_>]> = inputs.chunks(chunk_size).collect();
-        let tick = quorix_index::dwpt::next_flush_order_tick();
         let last = chunks.len() - 1;
         let mut parts: Vec<Option<Part>> = Vec::with_capacity(chunks.len());
-        for (chunk_idx, chunk) in chunks[..last].iter().enumerate() {
+        for chunk in &chunks[..last] {
             let owned: Vec<BulkIndexInput<'static>> =
                 chunk.iter().map(BulkIndexInput::to_static).collect();
             let worker_target = Arc::clone(target);
             parts.push(
-                pool.try_execute(move || {
-                    quorix_index::dwpt::with_flush_order(tick, chunk_idx as u64, || {
-                        run_bulk_worker(&worker_target, &owned, false)
-                    })
-                })
+                pool.try_execute(move || run_bulk_worker(&worker_target, &owned, false))
                     .ok()
                     .map(|handle| Part::Pooled(handle, chunk.len())),
             );
         }
         parts.push(None);
         // Rejected chunks and the last chunk run here while the pool works on the others.
-        for (chunk_idx, (part, chunk)) in parts.iter_mut().zip(&chunks).enumerate() {
+        for (part, chunk) in parts.iter_mut().zip(&chunks) {
             if part.is_none() {
                 *part = Some(Part::Ready(
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        quorix_index::dwpt::with_flush_order(tick, chunk_idx as u64, || {
-                            run_bulk_worker(target, chunk, false)
-                        })
+                        run_bulk_worker(target, chunk, false)
                     }))
                     .unwrap_or_else(|_| {
                         (0..chunk.len())
