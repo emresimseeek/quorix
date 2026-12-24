@@ -34,6 +34,11 @@ on:
         required: false
         default: "256"
         type: string
+      keep_symbols:
+        description: "Also upload the binaries with symbols and relocations"
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: release-pgo-bolt-${{ github.ref }}
@@ -132,6 +137,7 @@ jobs:
           QUORIX_TRAIN_DOCS: ${{ inputs.train_docs || '2000' }}
           QUORIX_TRAIN_ITERATIONS: ${{ inputs.train_iterations || '25' }}
           QUORIX_TRAIN_VECTOR_DOCS: ${{ inputs.train_vector_docs || '256' }}
+          QUORIX_KEEP_SYMBOLS: ${{ inputs.keep_symbols && '1' || '0' }}
         run: |
           docker run --rm \
             --user 0:0 \
@@ -143,6 +149,7 @@ jobs:
             -e QUORIX_TRAIN_DOCS \
             -e QUORIX_TRAIN_ITERATIONS \
             -e QUORIX_TRAIN_VECTOR_DOCS \
+            -e QUORIX_KEEP_SYMBOLS \
             -e GIT_CONFIG_COUNT=1 \
             -e GIT_CONFIG_KEY_0=safe.directory \
             -e GIT_CONFIG_VALUE_0=/workspace \
@@ -174,6 +181,7 @@ jobs:
           QUORIX_TRAIN_DOCS: ${{ inputs.train_docs || '2000' }}
           QUORIX_TRAIN_ITERATIONS: ${{ inputs.train_iterations || '25' }}
           QUORIX_TRAIN_VECTOR_DOCS: ${{ inputs.train_vector_docs || '256' }}
+          QUORIX_KEEP_SYMBOLS: ${{ inputs.keep_symbols && '1' || '0' }}
           QUORIX_AARCH64_TARGET_CPU: ${{ matrix.target_cpu }}
         run: |
           scripts/release/build-pgo-bolt.sh \
@@ -197,6 +205,15 @@ jobs:
             ${{ env.RELEASE_OUT_DIR }}/quorix-${{ matrix.target }}.sha256
           if-no-files-found: error
           retention-days: 30
+
+      - name: Upload binary with symbols
+        if: ${{ inputs.keep_symbols }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: quorix-symbols-${{ matrix.target }}
+          path: ${{ env.RELEASE_OUT_DIR }}/quorix-${{ matrix.target }}.symbols
+          if-no-files-found: error
+          retention-days: 7
 
   publish-manifest:
     name: Publish Combined SHA256SUMS
