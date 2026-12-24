@@ -351,7 +351,18 @@ impl SearchPipelineDefinition {
             .to_owned();
 
         let raw: RawPipelineDef<'_> = sonic_rs::serde::from_slice(trimmed)
-            .map_err(|e| parse_err(format!("failed to parse search pipeline [{id}]: {e}")))?;
+            .map_err(|e| {
+                let text = e.to_string();
+                match text
+                    .split_once("unknown field `")
+                    .and_then(|(_, rest)| rest.split_once('`'))
+                {
+                    Some((key, _)) => parse_err(format!(
+                        "pipeline [{id}] doesn't support one or more provided configuration parameters [{key}]"
+                    )),
+                    None => parse_err(format!("failed to parse search pipeline [{id}]: {text}")),
+                }
+            })?;
 
         let mut request_processors = Vec::with_capacity(raw.request_processors.len());
         for entry in raw.request_processors {
@@ -707,7 +718,7 @@ fn parse_request_processor(
                 script,
             })
         }
-        other => Err(illegal(format!("unknown request processor type [{other}]"))),
+        other => Err(illegal(format!("Invalid processor type {other}"))),
     }
 }
 
@@ -958,9 +969,7 @@ fn parse_phase_results_processor(
                 },
             })
         }
-        other => Err(illegal(format!(
-            "unknown phase_results processor type [{other}]"
-        ))),
+        other => Err(illegal(format!("Invalid processor type {other}"))),
     }
 }
 
@@ -1146,9 +1155,7 @@ fn parse_response_processor(
                 message_limit: raw.message_limit,
             })
         }
-        other => Err(illegal(format!(
-            "unknown response processor type [{other}]"
-        ))),
+        other => Err(illegal(format!("Invalid processor type {other}"))),
     }
 }
 

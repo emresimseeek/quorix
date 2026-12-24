@@ -4,6 +4,8 @@
 //! Uses streaming `parse_document_dedup` SAX parsing and `json_out` writers with zero JSON DOM
 //! allocations.
 
+use std::fmt::Write as _;
+
 use hyper::body::Bytes;
 use hyper::header::{CONTENT_TYPE, HeaderValue};
 use hyper::{Response, StatusCode};
@@ -32,7 +34,7 @@ pub(crate) async fn dispatch_cluster_alloc(
     ctx: &HttpRequestContext,
 ) -> Option<QuorixResult<Resp>> {
     match ctx.matched.route.operation_group {
-        "dangling_indices.list_dangling_indices" => Some(op_list_dangling(engine)),
+        "dangling_indices.list_dangling_indices" => Some(op_list_dangling(engine, info)),
         "dangling_indices.import_dangling_index" => Some(op_import_dangling(engine, ctx)),
         "dangling_indices.delete_dangling_index" => Some(op_delete_dangling(engine, ctx)),
         "cluster.allocation_explain" => Some(op_allocation_explain(engine, ctx)),
@@ -140,10 +142,14 @@ fn snapshot_of_cluster(view: &ClusterView) -> (Vec<NodeAllocationInfo>, Vec<Shar
     (nodes, placements)
 }
 
-fn op_list_dangling(engine: &SingleNodeEngine) -> QuorixResult<Resp> {
+fn op_list_dangling(engine: &SingleNodeEngine, info: &NodeHandshakeInfo) -> QuorixResult<Resp> {
     let list = engine.dangling_indices().list_dangling();
-    let mut out = Vec::with_capacity(64 + list.len() * 128);
-    out.extend_from_slice(b"{\"dangling_indices\":[");
+    let mut out = Vec::with_capacity(160 + list.len() * 128);
+    out.extend_from_slice(
+        b"{\"_nodes\":{\"total\":1,\"successful\":1,\"failed\":0},\"cluster_name\":",
+    );
+    write_json_str(&mut out, &info.cluster_name);
+    out.extend_from_slice(b",\"dangling_indices\":[");
     for (i, item) in list.iter().enumerate() {
         if i > 0 {
             out.push(b',');
@@ -235,13 +241,36 @@ fn op_allocation_explain(
     if !ctx.body.is_empty() {
         let mut pool = DocArenaPool::new();
         let parsed = parse_document_dedup(ctx.body.as_ref(), &mut pool)?;
-        if let Some(index) = arena_str(&parsed.root, "index") {
-            target = Some((
-                index.to_owned(),
-                arena_u32(&parsed.root, "shard").unwrap_or(0),
-                arena_bool(&parsed.root, "primary").unwrap_or(true),
+        if let Some(field) = parsed
+            .root
+            .iter()
+            .find(|field| !matches!(field.key, "index" | "shard" | "primary" | "current_node"))
+        {
+            return Err(unfit_content(
+                format!("[cluster/allocation/explain] unknown field [{}]", field.key),
+                None,
             ));
         }
+        let index = arena_str(&parsed.root, "index");
+        let shard = arena_u32(&parsed.root, "shard");
+        let primary = arena_bool(&parsed.root, "primary");
+        target = match (index, shard, primary) {
+            (Some(index), Some(shard), Some(primary)) => Some((index.to_owned(), shard, primary)),
+            (None, None, None) if parsed.root.get("current_node").is_none() => None,
+            _ => {
+                let missing = [
+                    (index.is_none(), "index"),
+                    (shard.is_none(), "shard"),
+                    (primary.is_none(), "primary"),
+                ];
+                let mut reason = "Validation Failed: ".to_owned();
+                for (number, (_, name)) in missing.iter().filter(|(absent, _)| *absent).enumerate()
+                {
+                    let _ = write!(reason, "{}: {name} must be specified;", number + 1);
+                }
+                return Err(QuorixError::ActionRequestValidation { reason });
+            }
+        };
     }
     let (index, shard, primary) = match target {
         Some(t) => t,
@@ -261,9 +290,18 @@ fn op_allocation_explain(
     };
     let known = view
         .index(&index)
-        .ok_or_else(|| QuorixError::IllegalArgument {
-            reason: format!("unable to find the index [{index}] to explain"),
+        .ok_or_else(|| QuorixError::IndexNotFound {
+            index: index.clone(),
+            index_uuid: None,
         })?;
+    if !known.routing.iter().any(|r| r.shard_id.as_u32() == shard) {
+        return Err(QuorixError::Typed {
+            status: 404,
+            error_type: "shard_not_found_exception".to_owned(),
+            reason: "no such shard".to_owned(),
+            caused_by: None,
+        });
+    }
     if !known
         .routing
         .iter()
@@ -402,8 +440,28 @@ fn op_reroute(
         }
     }
 
-    // Copies are placed by the cluster from `number_of_replicas`; a command cannot move them.
     let view = ClusterView::of(engine);
+    for command in &commands {
+        for node in command_nodes(command) {
+            if view.resolve_nodes(Some(node)).is_empty() {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!("failed to resolve [{node}], no matching nodes"),
+                });
+            }
+        }
+    }
+    // Copies are placed by the cluster from `number_of_replicas`; a command cannot move them. Only
+    // `explain` answers with the reason instead of a refusal, as OpenSearch does.
+    if let Some(command) = commands.first()
+        && !explain
+    {
+        let (name, index, shard) = command_target(command);
+        return Err(QuorixError::IllegalArgument {
+            reason: format!(
+                "[{name}] can't change the copies of [{index}][{shard}]: {FIXED_COPIES}"
+            ),
+        });
+    }
     let mut out = Vec::with_capacity(512);
     let uuid = view.cluster_uuid(&info.cluster_uuid);
     let metrics: Option<Vec<String>> = ctx.query.extra.get("metric").map(|raw| {
@@ -419,10 +477,12 @@ fn op_reroute(
     };
     out.extend_from_slice(b"{\"acknowledged\":true,\"state\":{\"cluster_uuid\":");
     write_json_str(&mut out, &uuid);
-    out.extend_from_slice(b",\"version\":");
-    write_u64(&mut out, view.state.state_version);
-    out.extend_from_slice(b",\"state_uuid\":");
-    write_json_str(&mut out, &uuid);
+    if want("version") {
+        out.extend_from_slice(b",\"version\":");
+        write_u64(&mut out, view.state.state_version);
+        out.extend_from_slice(b",\"state_uuid\":");
+        write_json_str(&mut out, &uuid);
+    }
     let manager = |out: &mut Vec<u8>| match view.manager_node() {
         Some(node) => write_json_str(out, node.id.as_str()),
         None => out.extend_from_slice(b"null"),
@@ -471,6 +531,44 @@ fn op_reroute(
     out.push(b'}');
     let _ = (dry_run, retry_failed);
     Ok(ok_json(StatusCode::OK, out))
+}
+
+const FIXED_COPIES: &str = "copies of an index follow its number_of_replicas and are placed by the cluster; change index.number_of_replicas instead of moving copies";
+
+/// The nodes that a command names, in the order in which OpenSearch looks for them.
+fn command_nodes(command: &RerouteCommand) -> Vec<&str> {
+    match command {
+        RerouteCommand::Move {
+            from_node, to_node, ..
+        } => vec![from_node, to_node],
+        RerouteCommand::Cancel { node, .. }
+        | RerouteCommand::AllocateReplica { node, .. }
+        | RerouteCommand::AllocateStalePrimary { node, .. }
+        | RerouteCommand::AllocateEmptyPrimary { node, .. } => vec![node],
+    }
+}
+
+fn command_target(command: &RerouteCommand) -> (&'static str, &str, u32) {
+    match command {
+        RerouteCommand::Move { index, shard, .. } => ("move_allocation", index, *shard),
+        RerouteCommand::Cancel { index, shard, .. } => ("cancel_allocation", index, *shard),
+        RerouteCommand::AllocateReplica { index, shard, .. } => ("allocate_replica", index, *shard),
+        RerouteCommand::AllocateStalePrimary { index, shard, .. } => {
+            ("allocate_stale_primary", index, *shard)
+        }
+        RerouteCommand::AllocateEmptyPrimary { index, shard, .. } => {
+            ("allocate_empty_primary", index, *shard)
+        }
+    }
+}
+
+fn unfit_content(reason: String, cause: Option<quorix_common::CausedBy>) -> QuorixError {
+    QuorixError::Parsing {
+        reason: format!("{}{reason}", crate::sax::parser::XCONTENT_PARSE_PREFIX),
+        line: None,
+        col: None,
+        caused_by: cause.map(Box::new),
+    }
 }
 
 fn write_command_explanation(out: &mut Vec<u8>, command: &RerouteCommand) {
@@ -555,7 +653,9 @@ fn write_command_explanation(out: &mut Vec<u8>, command: &RerouteCommand) {
     }
     out.extend_from_slice(b"},\"decisions\":[{\"decider\":");
     write_json_str(out, &format!("{name}_allocation_command"));
-    out.extend_from_slice(b",\"decision\":\"NO\",\"explanation\":\"copies of an index follow its number_of_replicas and are placed by the cluster; change index.number_of_replicas instead of moving copies\"}]}");
+    out.extend_from_slice(b",\"decision\":\"NO\",\"explanation\":");
+    write_json_str(out, FIXED_COPIES);
+    out.extend_from_slice(b"}]}");
 }
 
 fn parse_reroute_command(cmd_obj: &DedupObject<'_>) -> QuorixResult<RerouteCommand> {
@@ -598,9 +698,14 @@ fn parse_reroute_command(cmd_obj: &DedupObject<'_>) -> QuorixResult<RerouteComma
             accept_data_loss: arena_bool(a, "accept_data_loss").unwrap_or(false),
         });
     }
-    Err(QuorixError::IllegalArgument {
-        reason: "unsupported reroute command; expected move, cancel, allocate_replica, allocate_stale_primary, or allocate_empty_primary".to_owned(),
-    })
+    let name = cmd_obj.iter().next().map_or("", |field| field.key);
+    Err(unfit_content(
+        "[cluster_reroute] failed to parse field [commands]".to_owned(),
+        Some(quorix_common::CausedBy::new(
+            "named_object_not_found_exception",
+            format!("unknown field [{name}]"),
+        )),
+    ))
 }
 
 fn required_str(obj: &DedupObject<'_>, key: &str, cmd: &str) -> QuorixResult<String> {

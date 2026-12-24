@@ -237,7 +237,7 @@ pub fn check_date_text(meta: &IndexMetadata, field: &str, text: &str) -> QuorixR
     if !quorix_index::is_readable_date_format(format) {
         return Ok(());
     }
-    check_text(mapping.field_type, text, format, false)
+    check_text(mapping.field_type, text, format, false).map_err(QuorixError::query_creation_failed)
 }
 
 fn check_text(kind: FieldType, text: &str, format: &str, float: bool) -> QuorixResult<()> {

@@ -571,12 +571,24 @@ async fn op_put_component_template(
 ) -> QuorixResult<Resp> {
     let name = required_param(ctx, "name")?;
     let body = ctx.effective_body.clone();
+    let create = ctx
+        .query
+        .extra
+        .get("create")
+        .is_some_and(|value| value.is_empty() || value == "true");
     let engine = Arc::clone(engine);
     blocking(move || {
         let map = parse_body_object(&body)?;
+        crate::template_checks::check_component_keys(&map)?;
         if !map.contains_key("template") {
             return Err(QuorixError::IllegalArgument {
                 reason: "Required [template]".to_owned(),
+            });
+        }
+        let state = engine.metadata_store().current_state();
+        if create && state.component_template(&name).is_some() {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("component template [{name}] already exists"),
             });
         }
         let template = ComponentTemplate {
@@ -715,6 +727,7 @@ async fn op_put_index_template(
                 });
             }
         }
+        crate::template_checks::check_template_keys(map.get("template"), "index_template")?;
         if !map.contains_key("index_patterns") {
             return Err(QuorixError::IllegalArgument {
                 reason: "Required [index_patterns]".to_owned(),

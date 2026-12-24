@@ -1937,13 +1937,8 @@ impl<F> AdminHttpHandler<F> {
                     ("transient", ArenaValue::Object(obj)) => {
                         flatten_arena_object("", obj, &mut transient);
                     }
-                    (other, _) => {
-                        return Err(QuorixError::IllegalArgument {
-                            reason: format!(
-                                "unknown cluster settings section [{other}]; expected 'persistent' or 'transient'"
-                            ),
-                        });
-                    }
+                    // OpenSearch reads no other key either.
+                    _ => {}
                 }
             }
         }

@@ -10,6 +10,7 @@ use std::borrow::Cow;
 
 use quorix_common::{
     DocMappingGroup, FieldMapping, FieldType, IndexSettings, IndexUuid, PutMappingDelta,
+    QuorixError,
 };
 use quorix_index::{MappedValue, MappingEngine, parse_mapping_body, render_mapping_json};
 
@@ -355,7 +356,14 @@ fn ignore_malformed_coerce_ignore_above_and_null_value() {
             br#"{"count": "42"}"#,
         )
         .expect_err("coerce: false must reject string-to-long");
-    assert!(err.to_string().contains("coercion disabled"));
+    let QuorixError::MapperParsing {
+        caused_by: Some(cause),
+        ..
+    } = err
+    else {
+        panic!("unexpected error {err}");
+    };
+    assert_eq!(cause.reason, "Long value passed as String");
 
     // Explicit null triggers null_value substitution.
     let null_prep = engine

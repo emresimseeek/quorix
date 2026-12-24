@@ -1684,6 +1684,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
             SaxNode::Number(_) => value_error::Token::Int,
             SaxNode::Bool(true) => value_error::Token::True,
             SaxNode::Bool(false) => value_error::Token::False,
+            SaxNode::Null => value_error::Token::Null,
             _ => value_error::Token::Object,
         };
         let known = match err {

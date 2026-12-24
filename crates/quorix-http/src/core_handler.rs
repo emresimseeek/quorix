@@ -1751,10 +1751,8 @@ fn active_search_pipeline(
             engine
                 .get_search_pipeline(&id)
                 .map(Some)
-                .ok_or_else(|| QuorixError::ResourceNotFound {
-                    resource_type: "search_pipeline".to_owned(),
-                    reason: format!("search pipeline [{id}] is missing"),
-                    resource_id: id,
+                .ok_or_else(|| QuorixError::IllegalArgument {
+                    reason: format!("Pipeline {id} is not defined"),
                 })
         }
         _ => Ok(None),

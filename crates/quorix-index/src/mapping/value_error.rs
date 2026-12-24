@@ -16,6 +16,7 @@ pub(super) enum Token {
     True,
     False,
     Object,
+    Null,
 }
 
 impl Token {
@@ -27,6 +28,7 @@ impl Token {
             Self::True => "VALUE_TRUE",
             Self::False => "VALUE_FALSE",
             Self::Object => "START_OBJECT",
+            Self::Null => "VALUE_NULL",
         }
     }
 }
@@ -91,7 +93,7 @@ fn number_cause(field_type: FieldType, token: Token, text: &str, coerce: bool) -
     let whole = !matches!(class, "Double" | "Float");
     let number = text.trim().parse::<f64>().ok();
     match token {
-        Token::True | Token::False | Token::Object => {
+        Token::True | Token::False | Token::Object | Token::Null => {
             return cause(
                 "input_coercion_exception",
                 format!(
@@ -195,6 +197,9 @@ pub(super) fn cause_of(
             "mapper_parsing_exception",
             format!("error parsing field [{path}], expected an object but got {leaf}"),
         ),
+        FieldType::ConstantKeyword if token == Token::Null => {
+            argument(format!("constant keyword field [{path}] must have a value"))
+        }
         _ if token == Token::Object => cause(
             "illegal_state_exception",
             "Can't get text on a START_OBJECT",

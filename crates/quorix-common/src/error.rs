@@ -297,7 +297,11 @@ impl ShardSearchFailure {
         match self.cause.as_ref() {
             QuorixError::QueryShard {
                 cause: Some(cause), ..
-            } if matches!(**cause, QuorixError::Generic { .. }) => {
+            } if matches!(
+                **cause,
+                QuorixError::Generic { .. } | QuorixError::ParseException { .. }
+            ) =>
+            {
                 let inner = cause.to_envelope().error;
                 CausedBy::new(inner.error_type, inner.reason)
             }

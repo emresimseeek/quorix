@@ -4,7 +4,6 @@
 
 #![deny(unsafe_code)]
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use quorix_agg::{
@@ -539,20 +538,18 @@ fn joining_agg_result_shapes_and_empty_subaggs() {
     let sec = SecurityContext::unrestricted();
     let tree = parse_aggs(
         r#"{
-            "c": { "nested": { "path": "comments" } },
-            "r": { "reverse_nested": {} },
+            "c": { "nested": { "path": "comments" }, "aggs": { "r": { "reverse_nested": {} } } },
             "k": { "children": { "type": "answer" } },
             "p": { "parent": { "type": "answer" } }
         }"#,
     )
     .expect("parse");
     let res = execute_aggs(&tree, &[seg], &sec, None).expect("exec");
-    assert_eq!(res.len(), 4);
+    assert_eq!(res.len(), 3);
     let json = format_aggregations_json(&res).expect("json");
-    let parsed: BTreeMap<String, BTreeMap<String, serde_json::Value>> =
-        serde_json::from_str(&json).expect("valid json");
+    let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid json");
     assert_eq!(parsed["c"]["doc_count"], 3);
-    assert_eq!(parsed["r"]["doc_count"], 3);
+    assert_eq!(parsed["c"]["r"]["doc_count"], 3);
     // No join field values at all => children/parent buckets empty.
     assert_eq!(parsed["k"]["doc_count"], 0);
     assert_eq!(parsed["p"]["doc_count"], 0);

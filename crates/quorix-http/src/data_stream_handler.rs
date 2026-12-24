@@ -197,10 +197,16 @@ fn parse_rollover_body(body: &[u8]) -> QuorixResult<(RolloverConditions, Vec<u8>
                 }
                 other => {
                     return Err(QuorixError::Parsing {
-                        reason: format!("unknown rollover condition [{other}]"),
+                        reason: format!(
+                            "{}[rollover] failed to parse field [conditions]",
+                            crate::sax::parser::XCONTENT_PARSE_PREFIX
+                        ),
                         line: None,
                         col: None,
-                        caused_by: None,
+                        caused_by: Some(Box::new(quorix_common::CausedBy::new(
+                            "x_content_parse_exception",
+                            format!("[conditions] unknown field [{other}]"),
+                        ))),
                     });
                 }
             }

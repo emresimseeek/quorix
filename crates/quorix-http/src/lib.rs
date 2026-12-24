@@ -158,6 +158,7 @@ mod stats_model;
 mod stored_hit_fields;
 mod suggest_parse;
 mod tasks_api;
+mod template_checks;
 pub mod templates_handler;
 pub mod term_vectors;
 mod terms_lookup_body;

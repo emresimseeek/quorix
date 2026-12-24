@@ -1906,11 +1906,14 @@ fn validate_data_stream_timestamp(
     };
     if !valid {
         return Err(QuorixError::MapperParsing {
-            reason: format!(
-                "data stream [{data_stream}] requires valid timestamp field [{timestamp_field}]"
-            ),
+            reason: "failed to parse".to_owned(),
             index: Some(data_stream.to_owned()),
-            caused_by: None,
+            caused_by: Some(Box::new(quorix_common::CausedBy::new(
+                "illegal_argument_exception",
+                format!(
+                    "documents must contain a single-valued timestamp field '{timestamp_field}' of date type"
+                ),
+            ))),
         });
     }
     Ok(())
@@ -4042,7 +4045,7 @@ impl SingleNodeEngine {
             .collect()
     }
 
-    fn build_index_analyzer_registry(
+    pub(crate) fn build_index_analyzer_registry(
         &self,
         extra: &BTreeMap<String, String>,
     ) -> QuorixResult<Arc<AnalyzerRegistry>> {
@@ -4094,7 +4097,7 @@ impl SingleNodeEngine {
         Arc::new((*self.analyzers).clone())
     }
 
-    fn validate_mapping_analyzers(
+    pub(crate) fn validate_mapping_analyzers(
         &self,
         index_name: &str,
         mapping: &IndexMapping,
@@ -4650,6 +4653,11 @@ impl SingleNodeEngine {
     /// Creates a new data stream backed by a matching composable `_index_template` with
     /// `data_stream: Some(...)`.
     pub fn create_data_stream(&self, name: &str) -> QuorixResult<Arc<DataStreamMetadata>> {
+        if name.chars().any(char::is_uppercase) {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("data_stream [{name}] must be lowercase"),
+            });
+        }
         validate_index_name(name)?;
         let now_ms = current_unix_millis_i64();
         let state = self.store.current_state();
@@ -4658,7 +4666,7 @@ impl SingleNodeEngine {
                 resource_type: "data_stream".to_owned(),
                 resource_id: name.to_owned(),
                 index_uuid: None,
-                reason: format!("data stream [{name}] already exists"),
+                reason: format!("data_stream [{name}] already exists"),
             });
         }
         let (resolved, ds_spec) = validate_data_stream_template(&state, name)?;
@@ -4978,6 +4986,7 @@ impl SingleNodeEngine {
 
     /// Validates and persists a component template in the metadata WAL.
     pub fn put_component_template(&self, template: ComponentTemplate) -> QuorixResult<()> {
+        self.check_component_template(&template)?;
         validate_alias_map_filters(&template.template.aliases)?;
         self.store
             .apply_delta_sync(ClusterStateDelta::PutComponentTemplate(template))?;
@@ -5002,7 +5011,12 @@ impl SingleNodeEngine {
         Ok(())
     }
 
-    /// Refuses a template whose composed mapping breaks the mapping limits of its own settings.
+    pub(crate) fn read_index_settings(&self, body: &[u8]) -> QuorixResult<IndexSettings> {
+        parse_create_settings(body, self.default_replicas())
+    }
+
+    /// Refuses a template from which no index can be created or whose composed mapping breaks the
+    /// mapping limits of its own settings.
     fn check_template_mapping_limits(&self, template: &IndexTemplate) -> QuorixResult<()> {
         let Some(pattern) = template.index_patterns.first() else {
             return Ok(());
@@ -5028,12 +5042,7 @@ impl SingleNodeEngine {
             },
         };
         let merged = merge_create_index_body(&resolved, b"{}")?;
-        let Ok(mapping) = parse_create_index_mapping(&probe, &merged) else {
-            return Ok(());
-        };
-        let Ok(settings) = parse_create_settings(&merged, self.default_replicas()) else {
-            return Ok(());
-        };
+        let (mapping, settings) = self.check_composed_template(template, &merged)?;
         crate::mapping_limits::check_new_mapping(&mapping, &settings).map_err(invalid)
     }
 
@@ -5048,6 +5057,7 @@ impl SingleNodeEngine {
 
     /// Validates and persists a legacy `_template` entry in the metadata WAL.
     pub fn put_legacy_template(&self, template: LegacyIndexTemplate) -> QuorixResult<()> {
+        self.check_legacy_template(&template)?;
         validate_alias_map_filters(&template.aliases)?;
         self.store
             .apply_delta_sync(ClusterStateDelta::PutLegacyTemplate(template))?;
@@ -12060,9 +12070,9 @@ impl SingleNodeEngine {
             .is_some();
         if !exists {
             return Err(QuorixError::ResourceNotFound {
-                resource_type: "search_pipeline".to_owned(),
+                resource_type: String::new(),
                 resource_id: id.to_owned(),
-                reason: format!("search pipeline [{id}] is missing"),
+                reason: format!("pipeline [{id}] is missing"),
             });
         }
         self.remove_custom(crate::durable_state::KIND_SEARCH_PIPELINE, id)

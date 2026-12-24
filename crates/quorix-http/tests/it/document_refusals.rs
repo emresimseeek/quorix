@@ -117,7 +117,7 @@ async fn values_that_do_not_fit_are_refused_like_in_opensearch() {
             "[c] of type [constant_keyword]",
             "null",
             "illegal_argument_exception",
-            "constant keyword field [c] must have a value of [z]",
+            "constant keyword field [c] must have a value",
         ),
         (
             json!({"d": "x"}),

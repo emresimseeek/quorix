@@ -6113,11 +6113,11 @@ fn eval_term_window(
                 .as_deref()
                 .unwrap_or("strict_date_optional_time||epoch_millis");
             return Err(QuorixError::query_creation_failed(
-                QuorixError::IllegalArgument {
-                    reason: format!(
-                        "failed to parse date field [{term_str}] with format [{format}]"
-                    ),
-                },
+                QuorixError::date_parse_failed(
+                    &term_str,
+                    format,
+                    &quorix_index::date_text_failure(&term_str, format),
+                ),
             ));
         }
     }
@@ -7674,15 +7674,15 @@ fn eval_range_window(
                 | RangeBound::Excluded(crate::dsl::RangeValue::Keyword(s)) = bound
                 {
                     let format = ctx.segment.date_format(fid, ctx.sec);
+                    let format = format
+                        .as_deref()
+                        .unwrap_or("strict_date_optional_time||epoch_millis");
                     return Err(QuorixError::query_creation_failed(
-                        QuorixError::IllegalArgument {
-                            reason: format!(
-                                "failed to parse date field [{s}] with format [{}]",
-                                format
-                                    .as_deref()
-                                    .unwrap_or("strict_date_optional_time||epoch_millis")
-                            ),
-                        },
+                        QuorixError::date_parse_failed(
+                            s,
+                            format,
+                            &quorix_index::date_text_failure(s, format),
+                        ),
                     ));
                 }
             }

@@ -259,7 +259,7 @@ pub(crate) fn dispatch_cluster_extra(
 ) -> Option<QuorixResult<Resp>> {
     match ctx.matched.route.operation_group {
         "cluster.state" => Some(op_cluster_state(engine, info, ctx)),
-        "cluster.pending_tasks" => Some(op_pending_tasks(info)),
+        "cluster.pending_tasks" => Some(op_pending_tasks()),
         "cluster.post_voting_config_exclusions" => {
             Some(op_post_voting_config_exclusions(engine, ctx))
         }
@@ -421,10 +421,12 @@ fn op_cluster_state(
     let uuid = view.cluster_uuid(&info.cluster_uuid);
     out.extend_from_slice(b",\"cluster_uuid\":");
     write_json_str(&mut out, &uuid);
-    out.extend_from_slice(b",\"version\":");
-    write_u64(&mut out, state.state_version);
-    out.extend_from_slice(b",\"state_uuid\":");
-    write_json_str(&mut out, &state_uuid(&uuid, state.state_version));
+    if want("version") {
+        out.extend_from_slice(b",\"version\":");
+        write_u64(&mut out, state.state_version);
+        out.extend_from_slice(b",\"state_uuid\":");
+        write_json_str(&mut out, &state_uuid(&uuid, state.state_version));
+    }
 
     let manager_json = |out: &mut Vec<u8>| match view.manager_node() {
         Some(node) => write_json_str(out, node.id.as_str()),
@@ -581,13 +583,8 @@ fn write_cluster_coordination(
     out.extend_from_slice(b"]}");
 }
 
-fn op_pending_tasks(info: &NodeHandshakeInfo) -> QuorixResult<Resp> {
-    let mut out = Vec::with_capacity(96);
-    out.push(b'{');
-    write_key(&mut out, "cluster_name");
-    write_json_str(&mut out, &info.cluster_name);
-    out.extend_from_slice(b",\"tasks\":[]}");
-    Ok(ok_json(StatusCode::OK, out))
+fn op_pending_tasks() -> QuorixResult<Resp> {
+    Ok(ok_json(StatusCode::OK, b"{\"tasks\":[]}".to_vec()))
 }
 
 fn op_post_voting_config_exclusions(

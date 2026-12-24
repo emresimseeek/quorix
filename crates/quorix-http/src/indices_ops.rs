@@ -971,7 +971,8 @@ impl SingleNodeEngine {
         let mut total = 0u64;
         for name in targets {
             let _ = self.shard(name)?;
-            total += 1;
+            let meta = self.get_index_metadata(name)?;
+            total += u64::from(meta.settings.number_of_shards);
         }
         self.clear_request_cache();
         Ok(total)

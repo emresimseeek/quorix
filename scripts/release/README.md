@@ -29,6 +29,12 @@ LLVM BOLT (binary layout optimization), with enforced platform portability contr
 Each binary is checked by `scripts/release/verify-portability.sh`, stripped and written as
 `dist/release/quorix-<TARGET>` with a sibling `quorix-<TARGET>.sha256`.
 
+## Comparing Binaries
+
+`scripts/release/compare-binaries.py before=<BINARY> after=<BINARY>` runs the same ingest and queries against each binary
+in turns and prints the medians of clock and processor time. The workflow `BOLT Trial` uses it on the binaries with
+symbols of an earlier pipeline run to show what `llvm-bolt` adds after PGO.
+
 ## Prerequisites
 
 - Rust `1.100.1` with the `llvm-tools-preview` component (`llvm-profdata`).

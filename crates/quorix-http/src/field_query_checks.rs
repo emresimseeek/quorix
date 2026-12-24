@@ -237,6 +237,7 @@ pub(crate) fn check_field_queries(meta: &IndexMetadata, query: &Query) -> Quorix
                 } else if let Some(ScoreFunctionKind::FieldValueFactor(fvf)) = &func.kind
                     && fvf.missing.is_none()
                     && meta.mapping.get_field_path(&fvf.field).is_none()
+                    && fvf.field != "_seq_no"
                 {
                     return Err(query_shard(format!(
                         "Unable to find a field mapper for field [{}]. No 'missing' value defined.",

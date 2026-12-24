@@ -3586,7 +3586,7 @@ impl ClusterState {
                 resource_type: "data_stream".to_owned(),
                 resource_id: data_stream.name.clone(),
                 index_uuid: None,
-                reason: format!("data stream [{}] already exists", data_stream.name),
+                reason: format!("data_stream [{}] already exists", data_stream.name),
             });
         }
         if self.indices_by_name.contains_key(&data_stream.name) {
@@ -3973,7 +3973,7 @@ impl ClusterState {
             .collect();
         if matched.is_empty() {
             return Err(QuorixError::ResourceNotFound {
-                resource_type: "pipeline".to_owned(),
+                resource_type: String::new(),
                 resource_id: id.clone(),
                 reason: format!("pipeline [{id}] is missing"),
             });
@@ -4126,7 +4126,10 @@ pub fn custom_key(kind: &str, id: &str) -> String {
 }
 
 /// Alias names follow the rules of index names, except that upper case letters are allowed.
-fn validate_alias_name(alias: &str) -> QuorixResult<()> {
+///
+/// # Errors
+/// The rule that `alias` breaks.
+pub fn validate_alias_name(alias: &str) -> QuorixResult<()> {
     let invalid = |reason: String| {
         Err(QuorixError::ResourceAlreadyExists {
             resource_type: "index_or_alias".to_owned(),

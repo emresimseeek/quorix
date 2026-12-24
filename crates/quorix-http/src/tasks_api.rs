@@ -24,7 +24,7 @@ fn illegal(reason: impl Into<String>) -> QuorixError {
 
 fn not_found(task_id: &str, reason: String) -> QuorixError {
     QuorixError::ResourceNotFound {
-        resource_type: "task".to_owned(),
+        resource_type: String::new(),
         resource_id: task_id.to_owned(),
         reason,
     }

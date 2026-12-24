@@ -153,7 +153,11 @@ fn parse_script_request(body: &[u8]) -> QuorixResult<ScriptSource> {
         IngestValue::Str(source) => Ok(plain("painless".to_owned(), source.clone())),
         IngestValue::Object(script_obj) => {
             let lang = match script_obj.get("lang") {
-                None | Some(IngestValue::Null) => "painless".to_owned(),
+                None | Some(IngestValue::Null) => {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: "must specify lang for stored script".to_owned(),
+                    });
+                }
                 Some(IngestValue::Str(s)) => s.clone(),
                 Some(_) => {
                     return Err(QuorixError::Parsing {
@@ -240,13 +244,17 @@ fn op_put_script(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> Qu
     let id = required_param(ctx, "id")?;
     let context_param = ctx.matched.param("context");
     let explicit_context = match context_param {
-        Some(raw) => {
-            Some(
-                ScriptContext::from_name(raw).ok_or_else(|| QuorixError::IllegalArgument {
-                    reason: format!("unknown Painless script context [{raw}]"),
-                })?,
-            )
-        }
+        Some(raw) => Some(
+            ScriptContext::from_name(raw).ok_or_else(|| QuorixError::Typed {
+                status: 400,
+                error_type: "illegal_argument_exception".to_owned(),
+                reason: format!("failed to parse/compile stored script [{id}]"),
+                caused_by: Some(Box::new(quorix_common::CausedBy::new(
+                    "illegal_argument_exception",
+                    format!("Unknown context [{raw}]"),
+                ))),
+            })?,
+        ),
         None => None,
     };
 
@@ -335,9 +343,9 @@ fn op_delete_script(
         Ok(ack_ok())
     } else {
         Err(QuorixError::ResourceNotFound {
-            resource_type: "script".to_owned(),
+            resource_type: String::new(),
             resource_id: id.clone(),
-            reason: format!("script [{id}] doesn't exist"),
+            reason: format!("stored script [{id}] does not exist and cannot be deleted"),
         })
     }
 }

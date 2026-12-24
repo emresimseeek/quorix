@@ -52,7 +52,7 @@ pub use state::{
     IndexSettingsUpdate, JoinConfig, KnnCompressionLevel, KnnDataType, KnnEngine, KnnMethodName,
     KnnMethodParameters, KnnMethodSpec, KnnSpaceType, KnnVectorConfig, KnnVectorMode,
     MappingGroupRejection, MappingRejectionReason, MappingRootUpdate, PutMappingDelta,
-    ShardRouting, ShardState, StateTransition, stage_mapping_group,
+    ShardRouting, ShardState, StateTransition, stage_mapping_group, validate_alias_name,
 };
 pub use templates::{
     AliasAction, AliasDefinition, ComponentTemplate, DEFAULT_DATA_STREAM_TIMESTAMP_FIELD,

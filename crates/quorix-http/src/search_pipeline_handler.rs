@@ -93,11 +93,10 @@ fn op_get_pipeline(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> 
                 }
             }
             if matched.is_empty() && !has_wildcard {
-                return Err(QuorixError::ResourceNotFound {
-                    resource_type: "search_pipeline".to_owned(),
-                    resource_id: expr.to_owned(),
-                    reason: format!("search pipeline [{expr}] is missing"),
-                });
+                return Ok(json_response(
+                    StatusCode::NOT_FOUND,
+                    Bytes::from_static(b"{}"),
+                ));
             }
         }
     }

@@ -33,6 +33,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of wrong mappings have the text and the keys of OpenSearch. `index.blocks.read_only_allow_delete` answers `429`, and
   `_shard_stores` lists green shards only when they are asked for
   ([#84](https://github.com/emresimseeek/quorix/issues/84)).
+- Templates of all three kinds are checked when they are stored: mappings, settings and alias names from which no index can
+  be created and unknown keys are refused. `_cluster/reroute` no longer acknowledges a command that names an unknown node or
+  that is not carried out, `_cluster/allocation/explain` refuses incomplete questions, `_segments` and `_cache/clear` count
+  all shards, and errors of scripts, pipelines, data streams and unknown paths are those of OpenSearch
+  ([#91](https://github.com/emresimseeek/quorix/issues/91)).
 - A text that is no date is refused by `term`, `terms`, `match` and phrase queries on `date` fields, with the format of the
   field, and by `missing` of numeric aggregations. Geo grids refuse fields of other types, `reverse_nested` outside of
   `nested`, unknown keys in `ext`, and `after` keys without a source are refused

@@ -45,6 +45,11 @@ fn parse_repo_json(
             "repository name must not be empty".to_owned(),
         ));
     }
+    if name.contains([' ', '"', '*', '\\', '<', '|', ',', '>', '/', '?', '#']) {
+        return Err(RepositoryError::Invalid(format!(
+            "[{name}] must not contain the following characters [ , \", *, \\, <, |, ,, >, /, ?]"
+        )));
+    }
     let parsed = crate::snapshot::json::parse_snap_json(body).map_err(RepositoryError::Invalid)?;
     let raw_type = parsed
         .get("type")

@@ -70,7 +70,7 @@ fn param_u64(params: &BTreeMap<String, String>, name: &str) -> QuorixResult<Opti
             .parse::<u64>()
             .map(Some)
             .map_err(|_| QuorixError::IllegalArgument {
-                reason: format!("failed to parse integer value [{raw}] for parameter [{name}]"),
+                reason: format!("Failed to parse int parameter [{name}] with value [{raw}]"),
             }),
     }
 }
@@ -741,8 +741,12 @@ async fn op_segments(
         eng.segments_info(&targets)
     })
     .await?;
-    let total = infos.len() as u64;
     let view = crate::cluster_view::ClusterView::of(engine);
+    let total = infos
+        .iter()
+        .filter_map(|info| view.index(&info.index))
+        .map(|index| u64::from(index.number_of_shards))
+        .sum();
     let local_id = view.local.id.clone();
     let mut out = Vec::with_capacity(256);
     out.push(b'{');

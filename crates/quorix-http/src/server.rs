@@ -707,8 +707,6 @@ fn retype_parser_cause(error_type: &mut String, reason: &mut String) {
         *reason = stripped.to_owned();
     } else if reason == "geo context must be an object or string"
         || reason.starts_with("unsupported symbol [")
-        || reason.starts_with("failed to parse date field [")
-        || reason.starts_with("failed to create query: failed to parse date field [")
     {
         "parse_exception".clone_into(error_type);
     }
@@ -972,10 +970,10 @@ fn route_error_response(err: RouteError, method: &Method, uri: &Uri) -> Response
     match err {
         RouteError::NotFound => {
             let path = uri.path();
-            let first = path.trim_start_matches('/').split('/').next().unwrap_or("");
-            if first.starts_with('_') {
-                // OpenSearch treats an unrecognized top-level `_`-prefixed path as an invalid
-                // index expression and returns `400 invalid_index_name_exception`.
+            let first = path.trim_matches('/');
+            if first.starts_with('_') && !first.contains('/') {
+                // OpenSearch reads one unknown `_` segment as an index and refuses its name; longer
+                // paths have no handler.
                 error_response(&QuorixError::InvalidIndexName {
                     index: first.to_owned(),
                     reason: format!("Invalid index name [{first}], must not start with '_'."),
