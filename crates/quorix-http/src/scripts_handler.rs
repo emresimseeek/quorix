@@ -93,6 +93,26 @@ fn script_error_response(err: &ScriptError) -> Resp {
     error_envelope_response(&err.to_envelope())
 }
 
+fn script_runtime_error_response(
+    err: &ScriptError,
+    source: &str,
+    byte_offset: Option<u32>,
+) -> Resp {
+    let offset = byte_offset.and_then(|at| {
+        let at = at as usize;
+        source.get(..at).map(|head| head.chars().count())
+    });
+    let (kind, reason) = err.java_cause();
+    let failure = quorix_search::quorix_painless::script_failure(
+        "runtime error",
+        source,
+        "painless",
+        offset,
+        Some(quorix_common::CausedBy::new(kind, reason)),
+    );
+    error_envelope_response(&failure.to_envelope())
+}
+
 /// A parsed `PUT /_scripts/{id}` body.
 struct ScriptSource {
     lang: String,
@@ -509,7 +529,13 @@ fn op_execute_script(
         .execute(cache.slab_engine(), &mut arena, &inputs)
     {
         Ok(output) => output,
-        Err(err) => return Ok(script_error_response(&err)),
+        Err(err) => {
+            return Ok(script_runtime_error_response(
+                &err,
+                &source,
+                arena.error_offset(),
+            ));
+        }
     };
 
     let mut out = Vec::with_capacity(96);

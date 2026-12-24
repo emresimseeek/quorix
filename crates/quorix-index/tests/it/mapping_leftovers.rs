@@ -1,0 +1,191 @@
+//! Tests for `disable_objects` (#43) and percolator unmapped field checks (#42).
+
+use quorix_common::{IndexSettings, IndexUuid};
+use quorix_index::{
+    MappingEngine, parse_mapping_body, parse_put_mapping_delta, render_mapping_json,
+};
+
+#[test]
+fn disable_objects_keeps_flat_fields_side_by_side_and_renders() {
+    let mapping = parse_mapping_body(
+        "flat",
+        br#"{
+            "disable_objects": true,
+            "properties": {
+                "a": { "type": "keyword" },
+                "a.b": { "type": "keyword" }
+            }
+        }"#,
+    )
+    .expect("create mapping");
+    assert!(mapping.disable_objects);
+    assert!(mapping.fields.contains_key("a"));
+    assert!(mapping.fields.contains_key("a.b"));
+    assert!(mapping.get_field_path("a").is_some());
+    assert!(mapping.get_field_path("a.b").is_some());
+
+    let rendered = render_mapping_json(&mapping).expect("render");
+    let json: serde_json::Value = serde_json::from_str(&rendered).expect("render json");
+    assert_eq!(json["disable_objects"], true);
+    assert!(json["properties"]["a"].is_object());
+    assert!(json["properties"]["a.b"].is_object());
+}
+
+#[test]
+fn disable_objects_rejects_nested_object_child_and_mutation() {
+    let err = parse_mapping_body(
+        "flat",
+        br#"{
+            "disable_objects": true,
+            "properties": {
+                "nested_obj": { "properties": { "x": { "type": "keyword" } } }
+            }
+        }"#,
+    )
+    .expect_err("nested object child must be rejected");
+    assert!(
+        err.to_string().contains(
+            "Cannot add nested object field [nested_obj] when disable_objects is enabled"
+        )
+    );
+
+    let mapping = parse_mapping_body(
+        "flat",
+        br#"{ "disable_objects": true, "properties": { "a": { "type": "keyword" } } }"#,
+    )
+    .expect("create mapping");
+    let err = parse_put_mapping_delta(
+        "flat",
+        IndexUuid::from_bytes([0x43; 16]),
+        &mapping,
+        br#"{ "disable_objects": false }"#,
+    )
+    .expect_err("disable_objects must be immutable");
+    assert!(
+        err.to_string()
+            .contains("Cannot update parameter [disable_objects] from [true] to [false]")
+    );
+}
+
+#[test]
+fn percolator_rejects_unmapped_fields_unless_setting_enabled() {
+    let mapping = parse_mapping_body(
+        "perc",
+        br#"{
+            "properties": {
+                "query": { "type": "percolator" },
+                "title": { "type": "text" }
+            }
+        }"#,
+    )
+    .expect("create mapping");
+    let engine = MappingEngine::new();
+    let doc = br#"{ "query": { "match": { "missing_field": "hello" } } }"#;
+
+    let default_settings = IndexSettings::new(1, 0);
+    let err = engine
+        .prepare_document_with_settings("perc", &mapping, &default_settings, 0, doc)
+        .expect_err("unmapped field must be rejected");
+    let err_json = err.to_envelope().to_json_string().expect("error json");
+    assert!(
+        err_json
+            .contains("No field mapping can be found for the field with name [missing_field]"),
+        "got {err_json}"
+    );
+
+    let mut relaxed = IndexSettings::new(1, 0);
+    relaxed.extra.insert(
+        "index.percolator.map_unmapped_fields_as_text".to_owned(),
+        "true".to_owned(),
+    );
+    engine
+        .prepare_document_with_settings("perc", &mapping, &relaxed, 0, doc)
+        .expect("allowed when map_unmapped_fields_as_text is true");
+
+    // Replay / replicated write skips percolator validation even when the setting is off.
+    MappingEngine::new()
+        .with_validate_percolator(false)
+        .prepare_document_with_settings("perc", &mapping, &default_settings, 0, doc)
+        .expect("replayed record with unmapped percolator field must open");
+
+    // Subfields of a flat_object are accepted by percolator validation.
+    let flat_mapping = parse_mapping_body(
+        "perc_flat",
+        br#"{
+            "properties": {
+                "query": { "type": "percolator" },
+                "labels": { "type": "flat_object" }
+            }
+        }"#,
+    )
+    .expect("create flat mapping");
+    let flat_doc = br#"{ "query": { "term": { "labels.env": "prod" } } }"#;
+    engine
+        .prepare_document_with_settings("perc_flat", &flat_mapping, &default_settings, 0, flat_doc)
+        .expect("flat_object subfield is accepted in percolator query");
+}
+
+#[test]
+fn disable_objects_document_indexing_stages_flat_leaves() {
+    let engine = MappingEngine::new();
+    let settings = IndexSettings::new(1, 0);
+
+    // Root disable_objects with dotted keys and real nested JSON objects.
+    let root_mapping =
+        parse_mapping_body("flat_root", br#"{ "disable_objects": true }"#).expect("root mapping");
+    let prep = engine
+        .prepare_document_with_settings(
+            "flat_root",
+            &root_mapping,
+            &settings,
+            0,
+            br#"{ "a": "one", "a.b": "two", "nested": { "x": 1, "y": { "z": 2 } } }"#,
+        )
+        .expect("index doc with root disable_objects");
+    let delta = prep.discovered_delta.expect("dynamic delta");
+    let names: Vec<&str> = delta.fields.iter().map(|f| f.name.as_str()).collect();
+    assert!(names.contains(&"a"), "got {names:?}");
+    assert!(names.contains(&"a.b"), "got {names:?}");
+    assert!(names.contains(&"nested.x"), "got {names:?}");
+    assert!(names.contains(&"nested.y.z"), "got {names:?}");
+    assert!(
+        !names.contains(&"nested"),
+        "must not stage intermediate object: {names:?}"
+    );
+
+    // Object-level disable_objects with strict and false dynamic modes.
+    let strict_mapping = parse_mapping_body(
+        "flat_strict",
+        br#"{
+            "properties": {
+                "meta": {
+                    "type": "object",
+                    "disable_objects": true,
+                    "dynamic": "strict",
+                    "properties": {
+                        "k.v": { "type": "keyword" }
+                    }
+                }
+            }
+        }"#,
+    )
+    .expect("strict mapping");
+    engine
+        .prepare_document_with_settings(
+            "flat_strict",
+            &strict_mapping,
+            &settings,
+            0,
+            br#"{ "meta": { "k": { "v": "ok" } } }"#,
+        )
+        .expect("mapped flat leaf accepted under strict");
+    engine
+        .prepare_document_with_settings(
+            "flat_strict",
+            &strict_mapping,
+            &settings,
+            0,
+            br#"{ "meta": { "other": { "x": 1 } } }"#,
+        )
+        .expect_err("unmapped flat leaf rejected under strict");
+}

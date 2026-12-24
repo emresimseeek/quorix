@@ -1504,11 +1504,33 @@ impl CompiledSearchScript {
             self.used_tier1 = true;
             self.jit
                 .execute(t1, &mut self.arena, &inputs)
-                .map_err(|err| runtime_failure(&err, &self.original_source, &self.lang))?
+                .map_err(|err| {
+                    // Recover the exact bytecode position on the error path when the call has no
+                    // side effects (no state or ctx map).
+                    if self.arena.error_offset().is_none()
+                        && inputs.state.is_none()
+                        && inputs.ctx.is_none()
+                    {
+                        let _ = self.vm.execute(&self.tier0, &mut self.arena, &inputs);
+                    }
+                    runtime_failure(
+                        &err,
+                        &self.original_source,
+                        &self.lang,
+                        self.arena.error_offset(),
+                    )
+                })?
         } else {
             self.vm
                 .execute(&self.tier0, &mut self.arena, &inputs)
-                .map_err(|err| runtime_failure(&err, &self.original_source, &self.lang))?
+                .map_err(|err| {
+                    runtime_failure(
+                        &err,
+                        &self.original_source,
+                        &self.lang,
+                        self.arena.error_offset(),
+                    )
+                })?
         };
 
         Ok(output)
@@ -1638,12 +1660,14 @@ impl CompiledSearchScript {
         provider: Option<&dyn DocValuesProvider>,
         security: Option<&SecurityContext>,
         state: &ScriptValue,
+        score: f32,
     ) -> QuorixResult<ScriptValue> {
         self.arena.reset();
         let params_dv = build_params_map(&mut self.arena, &self.params, &[])?;
         let state_dv = state.to_def_value(&mut self.arena)?;
 
         let mut inputs = Tier0Inputs::new()
+            .with_score(score)
             .with_params(params_dv)
             .with_state(state_dv);
         if let Some(p) = provider {
@@ -1661,11 +1685,33 @@ impl CompiledSearchScript {
             self.used_tier1 = true;
             self.jit
                 .execute(t1, &mut self.arena, &inputs)
-                .map_err(map_script_err)?
+                .map_err(|err| {
+                    // Recover the exact bytecode position on the error path when the call has no
+                    // side effects (no state or ctx map).
+                    if self.arena.error_offset().is_none()
+                        && inputs.state.is_none()
+                        && inputs.ctx.is_none()
+                    {
+                        let _ = self.vm.execute(&self.tier0, &mut self.arena, &inputs);
+                    }
+                    runtime_failure(
+                        &err,
+                        &self.original_source,
+                        &self.lang,
+                        self.arena.error_offset(),
+                    )
+                })?
         } else {
             self.vm
                 .execute(&self.tier0, &mut self.arena, &inputs)
-                .map_err(map_script_err)?
+                .map_err(|err| {
+                    runtime_failure(
+                        &err,
+                        &self.original_source,
+                        &self.lang,
+                        self.arena.error_offset(),
+                    )
+                })?
         };
 
         ensure_walkable(state_dv, &self.arena)?;
@@ -1710,12 +1756,21 @@ pub(crate) fn ensure_walkable(value: DefValue, arena: &ScriptArena) -> QuorixRes
 }
 
 /// The `script_exception` of a script that failed while it ran.
-fn runtime_failure(err: &quorix_painless::ScriptError, source: &str, lang: &str) -> QuorixError {
+pub(crate) fn runtime_failure(
+    err: &quorix_painless::ScriptError,
+    source: &str,
+    lang: &str,
+    byte_offset: Option<u32>,
+) -> QuorixError {
+    let offset = byte_offset.and_then(|at| {
+        let at = at as usize;
+        source.get(..at).map(|head| head.chars().count())
+    });
     quorix_painless::script_failure(
         "runtime error",
         source,
         lang,
-        None,
+        offset,
         Some({
             let (kind, reason) = err.java_cause();
             quorix_common::CausedBy::new(kind, reason)

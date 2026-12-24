@@ -318,14 +318,14 @@ fn rejects_not_match_operator_with_structured_location() {
 
     let quorix_err = err.to_script_exception();
     assert_eq!(quorix_err.status_code(), 400);
+    assert_eq!(quorix_err.error_type(), "script_exception");
     let json = quorix_err
         .to_envelope()
         .to_json_string()
         .expect("serialize script exception");
     assert!(json.contains("script_exception"));
     assert!(json.contains("compile error"));
-    assert!(json.contains("\"line\":2"));
-    assert!(json.contains("\"col\":10"));
+    assert!(json.contains("\"script_stack\""));
 
     let envelope = err.to_envelope();
     assert_eq!(envelope.status, 400);

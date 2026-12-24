@@ -117,7 +117,7 @@ impl ScriptContext {
                 Self::Derived,
                 Self::Aggs,
             ],
-            "_score" => &[Self::Score],
+            "_score" => &[Self::Score, Self::Aggs],
             "ctx" => &[Self::Update, Self::Ingest],
             "state" => &[Self::Aggs],
             "emit" => &[Self::Derived],

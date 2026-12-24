@@ -612,6 +612,14 @@ impl CachedScript {
                 Ok(output) => return Ok(output),
                 Err(err) => {
                     if !compiled.is_evicted() {
+                        // Recover the bytecode error position for side-effect-free executions
+                        // without adding any cost to the JIT success path.
+                        if arena.error_offset().is_none()
+                            && inputs.state.is_none()
+                            && inputs.ctx.is_none()
+                        {
+                            let _ = Tier0Vm::new().execute(&self.bytecode, arena, inputs);
+                        }
                         return Err(err);
                     }
                 }

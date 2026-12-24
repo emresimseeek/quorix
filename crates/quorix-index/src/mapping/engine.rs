@@ -416,14 +416,34 @@ enum ParseStep {
 ///
 /// Floating-point JSON literals dynamically infer **`FieldType::Float`** (matching OpenSearch
 /// 3.10.1 default dynamic mapping behavior).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct MappingEngine;
+#[derive(Debug, Clone, Copy)]
+pub struct MappingEngine {
+    validate_percolator: bool,
+}
+
+impl Default for MappingEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl MappingEngine {
     /// Creates a new [`MappingEngine`].
     #[must_use]
     pub const fn new() -> Self {
-        Self
+        Self {
+            validate_percolator: true,
+        }
+    }
+
+    /// Enables or disables index-time validation of unmapped fields in stored percolator queries.
+    ///
+    /// Replicated writes, WAL replay, and recovery disable this check so records accepted by a
+    /// primary or written by an older version always open.
+    #[must_use]
+    pub const fn with_validate_percolator(mut self, validate: bool) -> Self {
+        self.validate_percolator = validate;
+        self
     }
 
     /// Streams, validates, coerces, and flattens `raw_json` against `mapping` using a fresh
@@ -520,6 +540,7 @@ impl MappingEngine {
             index_name,
             mapping,
             settings,
+            validate_percolator: self.validate_percolator,
             raw_str,
             scratch,
             staged: BTreeMap::new(),
@@ -672,6 +693,7 @@ struct EvalContext<'m, 'r, 's> {
     index_name: &'m str,
     mapping: &'m IndexMapping,
     settings: &'m IndexSettings,
+    validate_percolator: bool,
     raw_str: &'r str,
     scratch: &'s MappingScratch,
     staged: BTreeMap<String, FieldMapping>,
@@ -706,6 +728,8 @@ struct EvalFrame {
     effective_dynamic: DynamicMappingMode,
     entry_idx: u32,
     depth: usize,
+    /// Byte length of the enclosing `disable_objects` scope in `parent_path` (`0` for root).
+    flat_scope_len: Option<usize>,
 }
 
 /// Name used for a parent path in error texts: the document root is `_doc`.
@@ -725,6 +749,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
             effective_dynamic: self.mapping.dynamic,
             entry_idx: head,
             depth: 1,
+            flat_scope_len: self.mapping.disable_objects.then_some(0),
         }];
 
         while let Some(frame) = stack.last_mut() {
@@ -740,6 +765,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
             let parent_ctx = ctx_of(&parent_path);
             let parent_dynamic = frame.effective_dynamic;
             let parent_depth = frame.depth;
+            let flat_scope_len = frame.flat_scope_len;
 
             if raw_key.is_empty() {
                 return Err(mapper_err(
@@ -748,7 +774,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                 ));
             }
 
-            if raw_key.contains('.') {
+            if flat_scope_len.is_none() && raw_key.contains('.') {
                 let segments: Vec<&str> = raw_key.split('.').collect();
                 if segments.iter().any(|s| s.is_empty()) {
                     if raw_key.bytes().all(|b| b == b'.') {
@@ -770,6 +796,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                     &parent_path,
                     parent_dynamic,
                     parent_depth,
+                    flat_scope_len,
                     &segments,
                     entry.value,
                     &mut stack,
@@ -779,6 +806,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                     &parent_path,
                     parent_dynamic,
                     parent_depth,
+                    flat_scope_len,
                     &[raw_key],
                     entry.value,
                     &mut stack,
@@ -795,6 +823,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
         base_path: &str,
         base_dynamic: DynamicMappingMode,
         base_depth: usize,
+        flat_scope_len: Option<usize>,
         segments: &[&str],
         value_node_idx: u32,
         stack: &mut Vec<EvalFrame>,
@@ -848,18 +877,29 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
         }
 
         self.check_depth_limit(cur_depth)?;
-        let leaf_key = segments[segments.len() - 1];
+        let raw_leaf = segments[segments.len() - 1];
         let mut full_path = std::mem::take(&mut self.path_buf);
         full_path.clear();
         if !cur_path.is_empty() {
             full_path.push_str(&cur_path);
             full_path.push('.');
         }
-        full_path.push_str(leaf_key);
+        full_path.push_str(raw_leaf);
+        let leaf_key = match flat_scope_len {
+            Some(0) => full_path.as_str(),
+            Some(scope_len) => full_path.get(scope_len + 1..).unwrap_or(raw_leaf),
+            None => raw_leaf,
+        };
+        let parent_ctx = match flat_scope_len {
+            Some(0) => "_doc",
+            Some(scope_len) => full_path.get(..scope_len).unwrap_or(ctx_of(&cur_path)),
+            None => ctx_of(&cur_path),
+        };
         let result = self.apply_value_at_leaf(
-            ctx_of(&cur_path),
+            parent_ctx,
             cur_dynamic,
             cur_depth,
+            flat_scope_len,
             leaf_key,
             &full_path,
             value_node_idx,
@@ -889,6 +929,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
         parent_ctx: &str,
         parent_dynamic: DynamicMappingMode,
         cur_depth: usize,
+        flat_scope_len: Option<usize>,
         leaf_key: &str,
         full_path: &str,
         value_node_idx: u32,
@@ -903,6 +944,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
             parent_ctx,
             parent_dynamic,
             cur_depth,
+            flat_scope_len,
             leaf_key,
             full_path,
             stack,
@@ -918,6 +960,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
         parent_ctx: &str,
         parent_dynamic: DynamicMappingMode,
         cur_depth: usize,
+        flat_scope_len: Option<usize>,
         leaf_key: &str,
         full_path: &str,
         stack: &mut Vec<EvalFrame>,
@@ -1003,11 +1046,17 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                                 }
                                 let obj_dynamic = existing.dynamic.unwrap_or(parent_dynamic);
                                 let next_depth = cur_depth.saturating_add(1);
+                                let child_flat = if existing.disable_objects == Some(true) {
+                                    Some(full_path.len())
+                                } else {
+                                    flat_scope_len
+                                };
                                 deferred_frames.push(EvalFrame {
                                     parent_path: Rc::from(full_path),
                                     effective_dynamic: obj_dynamic,
                                     entry_idx: head,
                                     depth: next_depth,
+                                    flat_scope_len: child_flat,
                                 });
                             }
                             FieldType::FlatObject => {
@@ -1016,11 +1065,17 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                             FieldType::Nested => {
                                 let obj_dynamic = existing.dynamic.unwrap_or(parent_dynamic);
                                 let next_depth = cur_depth.saturating_add(1);
+                                let child_flat = if existing.disable_objects == Some(true) {
+                                    Some(full_path.len())
+                                } else {
+                                    flat_scope_len
+                                };
                                 deferred_frames.push(EvalFrame {
                                     parent_path: Rc::from(full_path),
                                     effective_dynamic: obj_dynamic,
                                     entry_idx: head,
                                     depth: next_depth,
+                                    flat_scope_len: child_flat,
                                 });
                             }
                             ft if is_range_field_type(ft) => {
@@ -1046,10 +1101,47 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                                     );
                                 }
                             }
-                            FieldType::XyPoint
-                            | FieldType::XyShape
-                            | FieldType::Percolator
-                            | FieldType::Join => {
+                            FieldType::Percolator => {
+                                let map_unmapped_as_text = self
+                                    .settings
+                                    .extra
+                                    .get("index.percolator.map_unmapped_fields_as_text")
+                                    .or_else(|| {
+                                        self.settings
+                                            .extra
+                                            .get("percolator.map_unmapped_fields_as_text")
+                                    })
+                                    .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+                                if self.validate_percolator && !map_unmapped_as_text {
+                                    let mut json = String::new();
+                                    self.node_json(SaxNode::Object { head }, &mut json, 0);
+                                    if let Some(name) =
+                                        super::percolator_fields::first_unmapped_field(
+                                            &json,
+                                            |name| {
+                                                self.mapping.get_field_path(name).is_some()
+                                                    || super::codecs::is_flat_object_ancestor(
+                                                        self.mapping,
+                                                        name,
+                                                    )
+                                                    .is_some()
+                                            },
+                                        )
+                                    {
+                                        return Err(super::percolator_fields::unmapped_error(
+                                            self.index_name,
+                                            &name,
+                                        ));
+                                    }
+                                }
+                                if existing.indexed || existing.doc_values {
+                                    self.record_emitted(
+                                        full_path,
+                                        MappedValue::Keyword(Cow::Borrowed("{}")),
+                                    );
+                                }
+                            }
+                            FieldType::XyPoint | FieldType::XyShape | FieldType::Join => {
                                 if existing.indexed || existing.doc_values {
                                     self.record_emitted(
                                         full_path,
@@ -1066,6 +1158,16 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                                 ));
                             }
                         }
+                    } else if flat_scope_len.is_some() {
+                        // Inside `disable_objects`, never stage an intermediate object;
+                        // recurse so leaves are staged with their flat dotted name.
+                        deferred_frames.push(EvalFrame {
+                            parent_path: Rc::from(full_path),
+                            effective_dynamic: parent_dynamic,
+                            entry_idx: head,
+                            depth: cur_depth.saturating_add(1),
+                            flat_scope_len,
+                        });
                     } else {
                         let allowed = parent_dynamic.allows_templates()
                             && self
@@ -1109,6 +1211,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                                             effective_dynamic: obj_dynamic,
                                             entry_idx: head,
                                             depth: cur_depth.saturating_add(1),
+                                            flat_scope_len: None,
                                         });
                                     }
                                 } else {
@@ -1118,6 +1221,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                                         effective_dynamic: DynamicMappingMode::True,
                                         entry_idx: head,
                                         depth: cur_depth.saturating_add(1),
+                                        flat_scope_len: None,
                                     });
                                 }
                             }
@@ -3104,13 +3208,50 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
         }
     }
 
+    /// Splits `dotted_path` into `(object_segments, leaf_name)` respecting `disable_objects`.
+    fn split_path_for_disable_objects<'a>(&self, dotted_path: &'a str) -> (Vec<&'a str>, &'a str) {
+        if self.mapping.disable_objects {
+            return (Vec::new(), dotted_path);
+        }
+        let mut parents = Vec::new();
+        let mut rest = dotted_path;
+        let mut existing_map = &self.mapping.fields;
+        let mut staged_map = Some(&self.staged);
+        while let Some((head, tail)) = rest.split_once('.') {
+            let field = staged_map
+                .and_then(|m| m.get(head))
+                .or_else(|| existing_map.get(head));
+            if let Some(fm) = field
+                && fm.disable_objects == Some(true)
+            {
+                parents.push(head);
+                return (parents, tail);
+            }
+            parents.push(head);
+            if let Some(fm) = existing_map.get(head) {
+                existing_map = &fm.sub_fields;
+            } else {
+                // No further mapped ancestor can have `disable_objects`.
+                let mut iter = tail.split('.');
+                let mut parts: Vec<&'a str> = iter.by_ref().collect();
+                if let Some(leaf) = parts.pop() {
+                    parents.extend(parts);
+                    return (parents, leaf);
+                }
+                return (parents, tail);
+            }
+            staged_map = staged_map
+                .and_then(|m| m.get(head))
+                .map(|fm| &fm.sub_fields);
+            rest = tail;
+        }
+        (parents, rest)
+    }
+
     fn mark_path_multi_valued(&mut self, dotted_path: &str) -> QuorixResult<()> {
-        let segments: Vec<&str> = dotted_path.split('.').collect();
-        let Some(first) = segments.first().copied() else {
-            return Ok(());
-        };
-        if segments.len() == 1 {
-            if let Some(field) = self.staged.get_mut(first) {
+        let (parents, leaf) = self.split_path_for_disable_objects(dotted_path);
+        if parents.is_empty() {
+            if let Some(field) = self.staged.get_mut(leaf) {
                 if !matches!(
                     field.field_type,
                     FieldType::FlatObject | FieldType::SearchAsYouType
@@ -3119,7 +3260,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                 }
                 return Ok(());
             }
-            if let Some(existing) = self.mapping.fields.get(first) {
+            if let Some(existing) = self.mapping.fields.get(leaf) {
                 if matches!(
                     existing.field_type,
                     FieldType::FlatObject | FieldType::SearchAsYouType
@@ -3128,11 +3269,12 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                 }
                 let mut shell = field_shell_from_existing(existing);
                 shell.multi_valued = true;
-                self.staged.insert(first.to_owned(), shell);
+                self.staged.insert(leaf.to_owned(), shell);
             }
             return Ok(());
         }
 
+        let first = parents[0];
         let mut was_staged = true;
         let mut node = if let Some(staged_root) = self.staged.remove(first) {
             staged_root
@@ -3149,19 +3291,46 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
             return Ok(());
         };
 
+        let mut tail_segs: Vec<&str> = parents[1..].to_vec();
+        tail_segs.push(leaf);
         let cur_existing = self.mapping.fields.get(first);
         // A change without content would be found again in every try to write the document.
-        if mark_sub_path_multi_valued(&mut node, cur_existing, &segments[1..]) || was_staged {
+        if mark_sub_path_multi_valued(&mut node, cur_existing, &tail_segs) || was_staged {
             self.staged.insert(first.to_owned(), node);
         }
         Ok(())
     }
 
     fn lookup_staged(&self, dotted_path: &str) -> Option<&FieldMapping> {
+        if self.mapping.disable_objects {
+            if let Some(flat) = self.staged.get(dotted_path) {
+                return Some(flat);
+            }
+            if let Some((flat_name, sub_name)) = dotted_path.rsplit_once('.')
+                && let Some(flat) = self.staged.get(flat_name)
+            {
+                return flat.sub_fields.get(sub_name);
+            }
+            return None;
+        }
         let mut segments = dotted_path.split('.');
-        let mut cur = self.staged.get(segments.next()?)?;
+        let first = segments.next()?;
+        let mut cur = self.staged.get(first)?;
+        let mut rest = dotted_path.get(first.len() + 1..).unwrap_or("");
         for seg in segments {
+            if cur.disable_objects == Some(true) {
+                if let Some(flat) = cur.sub_fields.get(rest) {
+                    return Some(flat);
+                }
+                if let Some((flat_name, sub_name)) = rest.rsplit_once('.')
+                    && let Some(flat) = cur.sub_fields.get(flat_name)
+                {
+                    return flat.sub_fields.get(sub_name);
+                }
+                return None;
+            }
             cur = cur.sub_fields.get(seg)?;
+            rest = rest.split_once('.').map_or("", |(_, tail)| tail);
         }
         Some(cur)
     }
@@ -3296,8 +3465,8 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
             self.check_nested_limit(dotted_path, &leaf)?;
         }
         let leaf_count = leaf.field_count();
-        let segments: Vec<&str> = dotted_path.split('.').collect();
-        if segments.len() == 1 {
+        let (parents, leaf_name) = self.split_path_for_disable_objects(dotted_path);
+        if parents.is_empty() {
             if self.current_field_count.saturating_add(leaf_count)
                 > self.settings.total_fields_limit
             {
@@ -3310,11 +3479,11 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                 ));
             }
             self.current_field_count = self.current_field_count.saturating_add(leaf_count);
-            self.staged.insert(segments[0].to_owned(), leaf);
+            self.staged.insert(leaf_name.to_owned(), leaf);
             return Ok(());
         }
 
-        let first = segments[0];
+        let first = parents[0];
         let mut new_objects = 0usize;
         let mut root = self.take_or_shell_root(first)?;
         if !self.mapping.fields.contains_key(first) {
@@ -3323,7 +3492,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
         {
             let mut cur = &mut root;
             let mut existing_cur = self.mapping.fields.get(first);
-            for &seg in &segments[1..segments.len() - 1] {
+            for &seg in &parents[1..] {
                 let next_existing = existing_cur.and_then(|e| e.sub_fields.get(seg));
                 if !cur.sub_fields.contains_key(seg) {
                     let child = match next_existing {
@@ -3351,7 +3520,6 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                 ));
             }
             self.current_field_count = self.current_field_count.saturating_add(total_added);
-            let leaf_name = segments[segments.len() - 1];
             cur.sub_fields.insert(leaf_name.to_owned(), leaf);
         }
         self.staged.insert(first.to_owned(), root);
@@ -3441,6 +3609,7 @@ fn field_shell_from_existing(existing: &FieldMapping) -> FieldMapping {
         join: None,
         include_in_parent: None,
         include_in_root: None,
+        disable_objects: existing.disable_objects,
         sub_fields: BTreeMap::new(),
     }
 }

@@ -14,6 +14,7 @@ mod date_pattern;
 pub mod derived;
 pub mod engine;
 mod join;
+mod percolator_fields;
 pub mod schema;
 pub mod text_params;
 

@@ -1023,6 +1023,9 @@ pub struct FieldMapping {
     /// `include_in_root` of a `nested` field (`None` when omitted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_in_root: Option<bool>,
+    /// `disable_objects` of an `object` or `nested` field: paths below it are flat leaf names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_objects: Option<bool>,
     /// Multi-fields or nested child fields in canonical alphabetical order.
     #[serde(default)]
     pub sub_fields: BTreeMap<String, FieldMapping>,
@@ -1082,6 +1085,7 @@ impl FieldMapping {
             join: None,
             include_in_parent: None,
             include_in_root: None,
+            disable_objects: None,
             sub_fields: BTreeMap::new(),
         }
     }
@@ -1519,6 +1523,9 @@ pub struct IndexMapping {
     /// Whether every write and read must name a routing (`_routing.required`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub routing_required: bool,
+    /// `disable_objects` at the root: every path is a flat leaf name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disable_objects: bool,
     /// Top-level field mappings in canonical alphabetical order.
     #[serde(default)]
     pub fields: BTreeMap<String, FieldMapping>,
@@ -1537,6 +1544,7 @@ impl IndexMapping {
             dynamic_templates: Vec::new(),
             source_enabled: true,
             routing_required: false,
+            disable_objects: false,
             fields: BTreeMap::new(),
         }
     }
@@ -1603,17 +1611,41 @@ impl IndexMapping {
         if dotted_path.is_empty() {
             return None;
         }
+        if self.disable_objects {
+            if let Some(flat) = self.fields.get(dotted_path) {
+                return Some(flat);
+            }
+            if let Some((flat_name, sub_name)) = dotted_path.rsplit_once('.')
+                && let Some(flat) = self.fields.get(flat_name)
+            {
+                return flat.sub_fields.get(sub_name);
+            }
+            return None;
+        }
         let mut segments = dotted_path.split('.');
         let first = segments.next()?;
         if first.is_empty() {
             return None;
         }
         let mut current = self.fields.get(first)?;
+        let mut rest = dotted_path.get(first.len() + 1..).unwrap_or("");
         for seg in segments {
             if seg.is_empty() {
                 return None;
             }
+            if current.disable_objects == Some(true) {
+                if let Some(flat) = current.sub_fields.get(rest) {
+                    return Some(flat);
+                }
+                if let Some((flat_name, sub_name)) = rest.rsplit_once('.')
+                    && let Some(flat) = current.sub_fields.get(flat_name)
+                {
+                    return flat.sub_fields.get(sub_name);
+                }
+                return None;
+            }
             current = current.sub_fields.get(seg)?;
+            rest = rest.split_once('.').map_or("", |(_, tail)| tail);
         }
         Some(current)
     }
@@ -2807,6 +2839,7 @@ impl ClusterState {
                 routing_required: root
                     .and_then(|r| r.routing_required)
                     .unwrap_or(existing_meta.mapping.routing_required),
+                disable_objects: existing_meta.mapping.disable_objects,
                 fields: accepted_fields,
             },
             shards: Arc::clone(&existing_meta.shards),
@@ -4328,6 +4361,15 @@ fn merge_field_mapping(
         return Err(MappingRejectionReason::IncompatibleParameters {
             field: path.to_owned(),
             detail: format!("path cannot change from [{existing_ap}] to [{incoming_ap}]"),
+        });
+    }
+
+    if let Some(flag) = incoming.disable_objects
+        && flag != existing.disable_objects.unwrap_or(false)
+    {
+        return Err(MappingRejectionReason::IncompatibleParameters {
+            field: path.to_owned(),
+            detail: "the [disable_objects] setting is immutable after index creation".to_owned(),
         });
     }
 

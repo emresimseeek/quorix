@@ -571,6 +571,8 @@ pub struct FunctionChunk {
     pub register_count: u16,
     /// Instruction stream.
     pub instructions: Vec<Instruction>,
+    /// Source offset (bytes) reported when the instruction at the same index fails.
+    pub positions: Vec<u32>,
 }
 
 /// Register index alias.
@@ -794,10 +796,30 @@ enum LValue {
     },
 }
 
+/// Where a failing expression is reported: member accesses and calls at their `.`, every other
+/// expression at its first character.
+fn expr_error_offset(expr: &TypedExpr) -> u32 {
+    let at = match &expr.kind {
+        TypedExprKind::Member { property, .. } => (expr.span.position + expr.span.length)
+            .saturating_sub(property.len() + 1)
+            .max(expr.span.position),
+        TypedExprKind::Call { callee, .. } => match &callee.kind {
+            TypedExprKind::Member { property, .. } => (callee.span.position + callee.span.length)
+                .saturating_sub(property.len() + 1)
+                .max(callee.span.position),
+            _ => expr.span.position,
+        },
+        _ => expr.span.position,
+    };
+    u32::try_from(at).unwrap_or(u32::MAX)
+}
+
 struct Lowering<'a, 'p> {
     pool: &'p mut Pool,
     functions: &'a HashMap<(String, usize), UserFunction>,
     instructions: Vec<Instruction>,
+    positions: Vec<u32>,
+    cur_pos: u32,
     next_reg: u16,
     scopes: Vec<HashMap<String, VarBinding>>,
     loops: Vec<LoopContext>,
@@ -816,6 +838,8 @@ impl<'a, 'p> Lowering<'a, 'p> {
             pool,
             functions,
             instructions: Vec::new(),
+            positions: Vec::new(),
+            cur_pos: 0,
             next_reg: 0,
             scopes: vec![HashMap::new()],
             loops: Vec::new(),
@@ -826,11 +850,13 @@ impl<'a, 'p> Lowering<'a, 'p> {
 
     fn finish(self, name: &str, arity: usize, span: Span) -> CompileResult<FunctionChunk> {
         let _ = span;
+        debug_assert_eq!(self.instructions.len(), self.positions.len());
         Ok(FunctionChunk {
             name: name.to_owned(),
             arity,
             register_count: self.next_reg,
             instructions: self.instructions,
+            positions: self.positions,
         })
     }
 
@@ -863,6 +889,7 @@ impl<'a, 'p> Lowering<'a, 'p> {
     fn emit(&mut self, instr: Instruction) -> u32 {
         let pc = u32::try_from(self.instructions.len()).unwrap_or(u32::MAX);
         self.instructions.push(instr);
+        self.positions.push(self.cur_pos);
         pc
     }
 
@@ -1417,6 +1444,14 @@ impl<'a, 'p> Lowering<'a, 'p> {
     // ------------------------------------------------------------------
 
     fn compile_expr(&mut self, expr: &TypedExpr) -> CompileResult<u16> {
+        let previous = self.cur_pos;
+        self.cur_pos = expr_error_offset(expr);
+        let result = self.compile_expr_inner(expr);
+        self.cur_pos = previous;
+        result
+    }
+
+    fn compile_expr_inner(&mut self, expr: &TypedExpr) -> CompileResult<u16> {
         match &expr.kind {
             TypedExprKind::Literal(literal) => self.compile_literal(literal, expr.span),
             TypedExprKind::Ident { name } => self.compile_ident(name, expr.span),
@@ -2287,7 +2322,10 @@ impl<'a, 'p> Lowering<'a, 'p> {
             )?;
             self.coerce_to_new(computed, &lvalue_type(&lvalue), span)?
         };
+        let previous = self.cur_pos;
+        self.cur_pos = expr_error_offset(target);
         self.store_stored_value(&lvalue, final_value)?;
+        self.cur_pos = previous;
         // Return a copy of the stored value so the expression result is stable.
         let result = self.alloc_reg(span)?;
         self.emit(Instruction::Move {

@@ -35,8 +35,9 @@ use crate::string_utf16::{PainlessString, utf16_len};
 use crate::value::{ChunkHandle, DefValue, ValueTag};
 use crate::vm_ctx::{DEFAULT_MAX_CALL_DEPTH, SCRIPT_OK, ScriptHelperVtable, ScriptVmCtx};
 
-/// Default fuel budget (loop back-edges / iterations) for one script execution.
-pub const DEFAULT_FUEL_LIMIT: i64 = 100_000;
+/// Default fuel budget (loop back-edges / iterations) for one script execution; the limit of a
+/// single loop in OpenSearch.
+pub const DEFAULT_FUEL_LIMIT: i64 = 1_000_000;
 /// Upper bound for a single `new arrays[size]` allocation request.
 pub const MAX_ARRAY_SIZE: usize = 1_000_000;
 
@@ -391,6 +392,8 @@ impl<'a, 'i> Executor<'a, 'i> {
                     return Ok(value);
                 }
                 Err(err) => {
+                    self.arena
+                        .set_error_offset(chunk.positions.get(pc).copied());
                     self.handle_error(err)?;
                 }
             }
@@ -1693,6 +1696,10 @@ impl<'a, 'i> Executor<'a, 'i> {
             ("Double", "NaN") => RegValue::F64(f64::NAN),
             ("Boolean", "TRUE") => RegValue::Bool(true),
             ("Boolean", "FALSE") => RegValue::Bool(false),
+            ("Character", name) => match crate::character::static_int_field(name) {
+                Some(v) => RegValue::I32(v),
+                None => return Err(ScriptError::IllegalArgument),
+            },
             _ => return Err(ScriptError::IllegalArgument),
         };
         Ok(value)
@@ -2420,6 +2427,7 @@ impl<'a, 'i> Executor<'a, 'i> {
             "Math" => self.invoke_math_static(&site.method, &site.return_type, args),
             "System" => Ok(RegValue::I64(crate::system_clock::read(&site.method)?)),
             "String" => self.invoke_string_static(&site.method, args),
+            "Character" => self.invoke_character_static(&site.method, args),
             "Integer" => self.invoke_integer_static(&site.method, args),
             "Long" => self.invoke_long_static(&site.method, args),
             "Float" => self.invoke_float_static(&site.method, args),
@@ -2877,6 +2885,41 @@ impl<'a, 'i> Executor<'a, 'i> {
                 "unsupported String static method '{method}'"
             ))),
         }
+    }
+
+    fn invoke_character_static(
+        &mut self,
+        method: &str,
+        args: &[RegValue],
+    ) -> Result<RegValue, ScriptError> {
+        let a = self.to_i32(arg_at(args, 0)?)?;
+        if args.len() == 1 {
+            if let Some(b) = crate::character::bool_method(method, a) {
+                return Ok(RegValue::Bool(b));
+            }
+            if let Some(v) = crate::character::int_method_1(method, a) {
+                return Ok(RegValue::I32(v));
+            }
+            return match method {
+                "valueOf" => Ok(RegValue::I32(a & 0xFFFF)),
+                "toString" => Ok(RegValue::Def(
+                    self.arena.alloc_str(&crate::character::char_to_string(a))?,
+                )),
+                _ => Err(ScriptError::IllegalArgumentMessage(format!(
+                    "unsupported static method Character.{method}"
+                ))),
+            };
+        }
+        let b = self.to_i32(arg_at(args, 1)?)?;
+        if method == "isSurrogatePair" {
+            return Ok(RegValue::Bool(crate::character::is_surrogate_pair(a, b)));
+        }
+        if let Some(v) = crate::character::int_method_2(method, a, b) {
+            return Ok(RegValue::I32(v));
+        }
+        Err(ScriptError::IllegalArgumentMessage(format!(
+            "unsupported static method Character.{method}"
+        )))
     }
 
     fn invoke_integer_static(

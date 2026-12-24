@@ -32,6 +32,7 @@ use crate::ast::{
     TermsBucket, TermsResult, format_optional_value,
 };
 use crate::metrics::WelfordState;
+use crate::traits::AggContext;
 
 /// Specification for OpenSearch `scripted_metric` aggregation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -179,6 +180,7 @@ pub fn execute_scripted_metric_agg<F>(
     spec: &ScriptedMetricSpec,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
+    ctx: AggContext<'_>,
     mut fill_mask: F,
 ) -> QuorixResult<ScriptValue>
 where
@@ -200,7 +202,7 @@ where
         let mut state = ScriptValue::Object(BTreeMap::new());
         if let Some(ref init_s) = init_spec {
             let mut init_compiled = CompiledSearchScript::compile(init_s, ScriptContext::Aggs)?;
-            state = init_compiled.eval_state_mutating(None, None, &state)?;
+            state = init_compiled.eval_state_mutating(None, None, &state, 0.0)?;
         }
 
         let mut map_compiled = CompiledSearchScript::compile(&map_spec, ScriptContext::Aggs)?;
@@ -228,7 +230,12 @@ where
                     return;
                 }
                 match bridge.with_provider(|provider| {
-                    map_compiled.eval_state_mutating(Some(provider), Some(sec), &cur_state)
+                    map_compiled.eval_state_mutating(
+                        Some(provider),
+                        Some(sec),
+                        &cur_state,
+                        ctx.score(seg_idx, doc_id),
+                    )
                 }) {
                     Ok(next) => cur_state = next,
                     Err(e) => err = Some(e),
@@ -351,6 +358,7 @@ pub fn execute_script_metric_agg<F>(
     format: Option<&str>,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
+    ctx: AggContext<'_>,
     mut fill_mask: F,
 ) -> QuorixResult<MetricResult>
 where
@@ -385,7 +393,8 @@ where
                 if !bridge.load_doc(doc_id) {
                     return;
                 }
-                match compiled.eval_value_on_bridge(&bridge, sec, 0.0, None) {
+                match compiled.eval_value_on_bridge(&bridge, sec, ctx.score(seg_idx, doc_id), None)
+                {
                     Ok(ScriptValue::Null) => {}
                     Ok(val) => {
                         let Some(v) = val.as_f64() else {
@@ -473,6 +482,7 @@ pub fn execute_script_cardinality_agg<F>(
     script: &ScriptSpec,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
+    ctx: AggContext<'_>,
     mut fill_mask: F,
 ) -> QuorixResult<MetricResult>
 where
@@ -502,7 +512,8 @@ where
                 if !bridge.load_doc(doc_id) {
                     return;
                 }
-                match compiled.eval_value_on_bridge(&bridge, sec, 0.0, None) {
+                match compiled.eval_value_on_bridge(&bridge, sec, ctx.score(seg_idx, doc_id), None)
+                {
                     Ok(ScriptValue::Null) => {}
                     Ok(ScriptValue::Bool(b)) => {
                         distinct.insert(b.to_string());
@@ -543,6 +554,7 @@ pub fn execute_script_terms_agg<F>(
     min_doc_count: u64,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
+    ctx: AggContext<'_>,
     fill_mask: F,
 ) -> QuorixResult<TermsResult>
 where
@@ -558,6 +570,7 @@ where
         },
         segments,
         sec,
+        ctx,
         fill_mask,
     )
 }
@@ -582,6 +595,7 @@ pub fn execute_script_terms_agg_ordered<F>(
     params: ScriptTermsParams<'_>,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
+    ctx: AggContext<'_>,
     mut fill_mask: F,
 ) -> QuorixResult<TermsResult>
 where
@@ -619,7 +633,8 @@ where
                 if !bridge.load_doc(doc_id) {
                     return;
                 }
-                match compiled.eval_value_on_bridge(&bridge, sec, 0.0, None) {
+                match compiled.eval_value_on_bridge(&bridge, sec, ctx.score(seg_idx, doc_id), None)
+                {
                     Ok(ScriptValue::Null) => {}
                     Ok(val) => {
                         if let Some(key) = val.to_sort_string() {
@@ -703,6 +718,7 @@ where
 }
 
 /// Executes a `histogram` aggregation with a Painless `script` value source.
+#[allow(clippy::too_many_arguments)]
 pub fn execute_script_histogram_agg<F>(
     script: &ScriptSpec,
     interval: f64,
@@ -710,6 +726,7 @@ pub fn execute_script_histogram_agg<F>(
     min_doc_count: u64,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
+    ctx: AggContext<'_>,
     mut fill_mask: F,
 ) -> QuorixResult<HistogramResult>
 where
@@ -744,7 +761,8 @@ where
                 if !bridge.load_doc(doc_id) {
                     return;
                 }
-                match compiled.eval_value_on_bridge(&bridge, sec, 0.0, None) {
+                match compiled.eval_value_on_bridge(&bridge, sec, ctx.score(seg_idx, doc_id), None)
+                {
                     Ok(ScriptValue::Null) => {}
                     Ok(val) => {
                         let Some(v) = val.as_f64() else {

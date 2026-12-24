@@ -6,6 +6,7 @@ pub mod allowlist;
 pub mod arena;
 pub mod ast;
 pub mod bytecode;
+pub mod character;
 pub mod context;
 pub mod doc_values_bridge;
 pub mod error;

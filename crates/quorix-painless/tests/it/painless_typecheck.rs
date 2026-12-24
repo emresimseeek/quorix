@@ -678,14 +678,13 @@ fn context_forbidden_globals_and_return_constraints_fail_at_compile_time() {
         assert_compile_error("return state.x;", context, &["state"]);
     }
 
-    // _score is only valid in Score.
+    // _score is only valid in Score and Aggs.
     for context in [
         ScriptContext::Filter,
         ScriptContext::Field,
         ScriptContext::Derived,
         ScriptContext::Update,
         ScriptContext::Ingest,
-        ScriptContext::Aggs,
         ScriptContext::PainlessTest,
     ] {
         assert_compile_error("return _score;", context, &["_score"]);

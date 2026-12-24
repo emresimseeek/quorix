@@ -21,7 +21,7 @@ use quorix_query::{
 
 use crate::ast::{AggKind, AggSpec, AggTree, CompositeSourceSpec, MetricAggSpec, ValueSourceExt};
 use crate::field_names as names;
-use crate::traits::AggMemoryTracker;
+use crate::traits::{AggContext, AggMemoryTracker};
 
 /// Marks the name of a column built here, so it cannot clash with a mapped field.
 const COLUMN_PREFIX: &str = "\u{1}value_source:";
@@ -93,6 +93,7 @@ pub(crate) fn prepare<F>(
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
     tracker: &mut AggMemoryTracker<'_>,
+    ctx: AggContext<'_>,
     fill_mask: &mut F,
 ) -> QuorixResult<Option<Prepared>>
 where
@@ -118,7 +119,9 @@ where
         };
         let mut columns = Vec::with_capacity(defs.len());
         for (at, def) in defs.iter().enumerate() {
-            let column = build_column(segment.as_ref(), sec, def, &docs, max_doc, at)?;
+            let column = build_column(segment.as_ref(), sec, def, &docs, max_doc, at, &|doc| {
+                ctx.score(seg_idx, doc)
+            })?;
             tracker.reserve(column.column.heap_bytes() as u64)?;
             columns.push(column);
         }
@@ -574,6 +577,7 @@ fn build_column(
     docs: &Docs,
     max_doc: u32,
     at: usize,
+    score_of: &dyn Fn(u32) -> f32,
 ) -> QuorixResult<OverlayColumn> {
     let field_id = def
         .field
@@ -620,7 +624,7 @@ fn build_column(
                                 script.eval_on_provider(
                                     Some(provider),
                                     Some(sec),
-                                    0.0,
+                                    score_of(doc),
                                     &extra,
                                     None,
                                 )
@@ -630,7 +634,13 @@ fn build_column(
                     } else {
                         let out = bridge
                             .with_provider(|provider| {
-                                script.eval_on_provider(Some(provider), Some(sec), 0.0, &[], None)
+                                script.eval_on_provider(
+                                    Some(provider),
+                                    Some(sec),
+                                    score_of(doc),
+                                    &[],
+                                    None,
+                                )
                             })
                             .map_err(|err| name_bytes_source(err, def.hint))?;
                         push_script_value(&out, &mut values)?;
