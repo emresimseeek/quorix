@@ -1324,8 +1324,23 @@ fn compute_phrase_scoring<'a>(
                 .doc_count
                 .max(term_dfs.iter().copied().max().unwrap_or(0))
                 .max(1);
-            for df in term_dfs {
-                total_idf += f64::from(compute_idf(eff_doc_count, df.min(eff_doc_count)) as f32);
+            // A single position with multiple terms (synonyms) is a Lucene SynonymQuery:
+            // blend with max document frequency and summed term frequency instead of summing IDFs.
+            if slots.len() == 1 && !expand_last_prefix && term_dfs.len() > 1 {
+                let blended_df = term_dfs.iter().copied().max().unwrap_or(0);
+                let sum_ttf: u64 = term_counts[counts_before..]
+                    .iter()
+                    .map(|&(_, ttf)| ttf)
+                    .fold(0, u64::saturating_add);
+                term_counts.truncate(counts_before);
+                term_counts.push((blended_df, sum_ttf));
+                total_idf +=
+                    f64::from(compute_idf(eff_doc_count, blended_df.min(eff_doc_count)) as f32);
+            } else {
+                for df in term_dfs {
+                    total_idf +=
+                        f64::from(compute_idf(eff_doc_count, df.min(eff_doc_count)) as f32);
+                }
             }
         }
     }
