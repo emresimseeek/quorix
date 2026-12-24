@@ -3967,6 +3967,7 @@ impl<'a> AggParser<'a> {
         let mut window = 5_usize;
         let mut predict: Option<usize> = None;
         let mut model = "simple".to_owned();
+        let mut minimize = false;
         let mut alpha: Option<f64> = None;
         let mut beta: Option<f64> = None;
         let mut gamma: Option<f64> = None;
@@ -4031,15 +4032,7 @@ impl<'a> AggParser<'a> {
                 }
                 "model" => model = self.read_string()?,
                 "minimize" => {
-                    let minimize = self.read_bool_value("minimize")?;
-                    if minimize && matches!(model.as_str(), "simple" | "linear") {
-                        return Err(QuorixError::IllegalArgument {
-                            reason: format!(
-                                "Model [{model}] does not support minimization in moving_avg aggregation [{}]",
-                                self.agg_name
-                            ),
-                        });
-                    }
+                    minimize = self.read_bool_value("minimize")?;
                 }
                 "settings" => {
                     self.expect_byte(b'{', "`{` starting moving_avg settings")?;
@@ -4083,6 +4076,14 @@ impl<'a> AggParser<'a> {
         let buckets_path = buckets_path.ok_or_else(|| {
             self.error_at_prev("Missing required field [buckets_path] for movingAvg aggregation")
         })?;
+        if minimize && matches!(model.as_str(), "simple" | "linear") {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "Model [{model}] does not support minimization in moving_avg aggregation [{}]",
+                    self.agg_name
+                ),
+            });
+        }
         let holt_winters_only =
             gamma.is_some() || period.is_some() || season_type.is_some() || pad.is_some();
         let builtin = match model.as_str() {
@@ -6910,4 +6911,46 @@ fn docvalue_field_names(raw: &str) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod validation_tests {
+    use super::*;
+
+    #[test]
+    fn bucket_counts_and_moving_avg_minimize_table() {
+        let cases = [
+            (r#"{"t":{"terms":{"field":"k","size":0}}}"#, false),
+            (r#"{"t":{"terms":{"field":"k","shard_size":0}}}"#, false),
+            (r#"{"t":{"terms":{"field":"k","size":-1}}}"#, false),
+            (
+                r#"{"t":{"multi_terms":{"terms":[{"field":"k"}],"size":0}}}"#,
+                false,
+            ),
+            (
+                r#"{"t":{"significant_terms":{"field":"k","size":0}}}"#,
+                false,
+            ),
+            (
+                r#"{"t":{"significant_text":{"field":"t","size":0}}}"#,
+                false,
+            ),
+            (
+                r#"{"d":{"date_histogram":{"field":"ts","fixed_interval":"1d"},"aggs":{"m":{"avg":{"field":"n"}},"mv":{"moving_avg":{"buckets_path":"m","minimize":true,"model":"holt"}}}}}"#,
+                true,
+            ),
+            (
+                r#"{"d":{"date_histogram":{"field":"ts","fixed_interval":"1d"},"aggs":{"m":{"avg":{"field":"n"}},"mv":{"moving_avg":{"buckets_path":"m","minimize":true,"model":"simple"}}}}}"#,
+                false,
+            ),
+            (
+                r#"{"d":{"date_histogram":{"field":"ts","fixed_interval":"1d"},"aggs":{"m":{"avg":{"field":"n"}},"mv":{"moving_avg":{"buckets_path":"m","model":"linear","minimize":true}}}}}"#,
+                false,
+            ),
+        ];
+        for (json, should_ok) in cases {
+            let res = parse_aggs_bytes(json.as_bytes());
+            assert_eq!(res.is_ok(), should_ok, "case: {json} -> {res:?}");
+        }
+    }
 }

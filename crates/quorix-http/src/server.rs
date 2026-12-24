@@ -648,6 +648,9 @@ fn retype_parser_cause(error_type: &mut String, reason: &mut String) {
     if let Some(stripped) = reason.strip_prefix(crate::sax::parser::XCONTENT_PARSE_PREFIX) {
         "x_content_parse_exception".clone_into(error_type);
         *reason = stripped.to_owned();
+    } else if let Some(stripped) = reason.strip_prefix("__input_coercion: ") {
+        "input_coercion_exception".clone_into(error_type);
+        *reason = stripped.to_owned();
     } else if reason == "geo context must be an object or string"
         || reason.starts_with("unsupported symbol [")
     {

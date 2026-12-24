@@ -1394,7 +1394,7 @@ impl<'de> QueryParser<'de> {
         };
         if what == "slop" && v > i32::MAX as u32 {
             return Err(self.error_at_prev(format!(
-                "invalid {what} integer [{v}]: exceeds maximum 32-bit integer value"
+                "__input_coercion: Numeric value ({v}) out of range of `int` (-2147483648 - 2147483647)"
             )));
         }
         Ok(v)
@@ -3358,7 +3358,7 @@ impl<'de> QueryParser<'de> {
                 "[dis_max] query does not support parameter [{other}]"
             ))),
         })?;
-        if !has_queries {
+        if !has_queries || queries.is_empty() {
             return Err(self.error_at_prev("[dis_max] query requires [queries] parameter"));
         }
         Ok(Query::DisMax(DisMaxQuery {

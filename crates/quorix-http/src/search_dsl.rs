@@ -420,8 +420,9 @@ fn parse_sort_value(
                         .ok_or_else(|| parse_err("[_script] sort requires [script]"))?;
                     let script = parse_script_from_arena(script_val)?;
                     let sort_type = match opts.get("type").and_then(ArenaValue::as_str) {
-                        Some("number") | None => quorix_search::ScriptSortType::Number,
+                        Some("number") => quorix_search::ScriptSortType::Number,
                         Some("string") => quorix_search::ScriptSortType::String,
+                        None => return Err(illegal("Required [type]")),
                         Some(other) => {
                             return Err(illegal(format!(
                                 "invalid [_script] sort type [{other}] (expected [number] or [string])"
@@ -1380,14 +1381,12 @@ pub fn parse_search_request_with_limit(
         // `search_after` needs final `sort` specs; reparse its slot with the resolved sort.
         if let Some(ArenaValue::Array(items)) = doc.root.get("search_after") {
             let specs = request.sort.clone();
-            let eff: Vec<SortSpec> = if specs.is_empty() {
-                vec![SortSpec::score_desc()]
-            } else {
-                specs
-            };
+            if specs.is_empty() {
+                return Err(illegal("Sort must contain at least one field."));
+            }
             let mut cursor = Vec::with_capacity(items.len());
             for (i, item) in items.iter().enumerate() {
-                cursor.push(scalar_to_sort_value(item, eff.get(i))?);
+                cursor.push(scalar_to_sort_value(item, specs.get(i))?);
             }
             request.search_after = Some(cursor);
         }

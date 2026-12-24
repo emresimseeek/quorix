@@ -167,8 +167,8 @@ fn check_intervals_text_only(meta: &IndexMetadata, field: &str) -> QuorixResult<
         return Err(QuorixError::query_creation_failed(
             QuorixError::IllegalArgument {
                 reason: format!(
-                    "Can only use interval queries on text fields - not on [{field}] which is of type [{:?}]",
-                    f.field_type
+                    "Can only use interval queries on text fields - not on [{field}] which is of type [{}]",
+                    f.field_type.as_str()
                 ),
             },
         ));

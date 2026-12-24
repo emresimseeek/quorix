@@ -2054,7 +2054,7 @@ impl Run {
         let sec = self.sec.clone();
         let plan = Arc::clone(&self.plan);
         if plan.remote.is_some() {
-            return self.run_remote(started).await;
+            return self.run_remote(started, keep).await;
         }
         let view = tokio::task::spawn_blocking({
             let (engine, sec, plan) = (Arc::clone(&engine), sec.clone(), Arc::clone(&plan));
@@ -2176,11 +2176,11 @@ impl Run {
             dest_indices = outcome.dest_indices;
         }
 
-        self.finish_run(started, failures, dest_indices).await
+        self.finish_run(started, failures, dest_indices, keep).await
     }
 
     /// `_reindex` from a remote cluster: one worker, reading through a scroll.
-    async fn run_remote(&self, started: Instant) -> QuorixResult<Outcome> {
+    async fn run_remote(&self, started: Instant, keep: bool) -> QuorixResult<Outcome> {
         let handle = Handle::current();
         let engine = Arc::clone(&self.engine);
         let sec = self.sec.clone();
@@ -2216,7 +2216,7 @@ impl Run {
         })
         .await
         .map_err(|e| internal(format!("engine task failed: {e}")))??;
-        self.finish_run(started, outcome.failures, outcome.dest_indices)
+        self.finish_run(started, outcome.failures, outcome.dest_indices, keep)
             .await
     }
 
@@ -2226,6 +2226,7 @@ impl Run {
         started: Instant,
         failures: Vec<(Value, u16)>,
         dest_indices: BTreeSet<String>,
+        keep: bool,
     ) -> QuorixResult<Outcome> {
         let plan = Arc::clone(&self.plan);
         let cancelled = self.live.main.cancel.is_cancelled();
