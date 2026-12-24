@@ -836,9 +836,9 @@ mod tests {
             (
                 "fragment_offset",
                 r#"{"term":{"t":"water"}}"#,
-                r#""fragment_size":20,"fragment_offset":4,"fields":{"t":{}}"#,
+                r#""fields":{"t":{"fragment_size":20,"fragment_offset":4}}"#,
                 "t",
-                vec!["red fire <1>water</> stone", "fires red <1>water</>"],
+                vec!["red fire <1>water</> stone. Blue", "fires red <1>water</>"],
             ),
             (
                 "matched_fields",
