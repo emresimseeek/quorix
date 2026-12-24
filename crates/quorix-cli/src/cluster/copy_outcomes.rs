@@ -13,6 +13,8 @@ pub struct CopyReport {
     pub node: NodeId,
     /// `true` for a copy of the in-sync set, `false` for one whose recovery has started.
     pub in_sync: bool,
+    /// `true` for a copy in recovery that was named in [`Targets::joining`](super::tracker::Targets).
+    pub joining: bool,
     /// The answer or the reason there is none.
     pub result: Result<ApplyReply, CopyCallError>,
 }
@@ -26,6 +28,9 @@ pub struct Verdict {
     pub failed: Vec<(NodeId, QuorixError)>,
     /// Copies in recovery whose recovery was cancelled.
     pub cancelled: Vec<NodeId>,
+    /// Joining copies that missed the operations, with the reason: the write may only be
+    /// acknowledged after they were failed through the leader.
+    pub missed_joining: Vec<(NodeId, QuorixError)>,
     /// Set when a copy knows a higher primary term than this node: it is no longer the primary.
     pub higher_term: Option<u64>,
 }
@@ -41,19 +46,19 @@ pub fn settle(tracker: &ShardTracker, reports: Vec<CopyReport>) -> Verdict {
         let CopyReport {
             node,
             in_sync,
+            joining,
             result,
         } = report;
         match result {
             Ok(reply) if reply.buffered => {
+                let reason = "the copy is still being recovered and did not apply the operations";
+                let error = QuorixError::ServiceUnavailable {
+                    reason: reason.to_owned(),
+                };
                 if in_sync {
-                    verdict.failed.push((
-                        node,
-                        QuorixError::ServiceUnavailable {
-                            reason:
-                                "the copy is still being recovered and did not apply the operations"
-                                    .to_owned(),
-                        },
-                    ));
+                    verdict.failed.push((node, error));
+                } else if joining {
+                    verdict.missed_joining.push((node, error));
                 }
             }
             Ok(reply) => {
@@ -70,6 +75,7 @@ pub fn settle(tracker: &ShardTracker, reports: Vec<CopyReport>) -> Verdict {
                 verdict.higher_term = Some(verdict.higher_term.map_or(known, |t| t.max(known)));
             }
             Err(err) if in_sync => verdict.failed.push((node, err.into_error())),
+            Err(err) if joining => verdict.missed_joining.push((node, err.into_error())),
             Err(_) => {
                 tracker.cancel_recovering_target(&node);
                 verdict.cancelled.push(node);
@@ -138,6 +144,7 @@ mod tests {
         CopyReport {
             node: node(id),
             in_sync,
+            joining: false,
             result,
         }
     }
@@ -200,5 +207,24 @@ mod tests {
         );
         assert_eq!(verdict.failed.len(), 1);
         assert_eq!(verdict.higher_term, Some(5));
+    }
+
+    #[test]
+    fn a_write_that_misses_a_joining_copy_does_not_just_cancel_it() {
+        for result in [fault(FaultKind::NoLocalCopy, 0), buffered()] {
+            let tracker = tracker();
+            assert!(tracker.begin_join(&node("c"), 2));
+            let mut missed = report("c", false, result);
+            missed.joining = true;
+            let verdict = settle(&tracker, vec![missed]);
+            assert!(verdict.cancelled.is_empty());
+            assert!(verdict.failed.is_empty());
+            assert_eq!(verdict.missed_joining.len(), 1);
+            // Later writes still go to it.
+            assert_eq!(tracker.targets().joining, vec![node("c")]);
+            // Once it was failed they do not.
+            tracker.mark_failed(&node("c"), 7);
+            assert!(tracker.targets().recovering.is_empty());
+        }
     }
 }

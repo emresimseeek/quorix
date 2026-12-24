@@ -136,6 +136,7 @@ impl Replicator {
                     CopyReport {
                         node,
                         in_sync: true,
+                        joining: false,
                         result,
                     }
                 },

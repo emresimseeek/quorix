@@ -10,6 +10,7 @@
 //! is in this file.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant as StdInstant};
 
@@ -27,7 +28,7 @@ use super::repl_wire::{
     RecoveryFinalizeRequest, RecoveryReadReply, RecoveryReadRequest, RecoveryReleaseReply,
     RecoveryReleaseRequest, RecoveryStartReply, RecoveryStartRequest,
 };
-use super::tracker::{NO_CHECKPOINT, Phase, RecoveryPhase, ShardTracker, TrackerRefusal, Trackers};
+use super::tracker::{NO_CHECKPOINT, Phase, ShardTracker, TrackerRefusal, Trackers, WriteBlock};
 
 /// Sources a node serves at the same time, at most.
 const MAX_SOURCES: usize = 256;
@@ -320,6 +321,33 @@ async fn wait_for_no_writes(tracker: &ShardTracker, deadline: Instant) -> bool {
     }
 }
 
+/// Runs `commit`, the proposal of `CopyStarted` for `target`, while writes are blocked, and
+/// keeps them blocked until the tracker counts the copy as in sync: a write before that could
+/// miss the copy and still be acknowledged. When `limit` comes first, or the result of the
+/// commit is unknown, the block ends and every write needs the copy until the state settles it
+/// (see [`ShardTracker::begin_join`]).
+async fn commit_join(
+    tracker: &ShardTracker,
+    target: &NodeId,
+    term: u64,
+    block: WriteBlock,
+    limit: Instant,
+    commit: impl Future<Output = QuorixResult<()>>,
+) -> QuorixResult<()> {
+    if !tracker.begin_join(target, term) {
+        return Err(not_primary(tracker.name()));
+    }
+    commit.await?;
+    let mut changes = tracker.subscribe();
+    while tracker.awaits_join(target, term) {
+        if !matches!(timeout_at(limit, changes.changed()).await, Ok(Ok(()))) {
+            break;
+        }
+    }
+    drop(block);
+    Ok(())
+}
+
 /// The sources that this node serves, keyed by recovery handle.
 pub struct RecoveryService {
     pub core: Arc<ClusterCore>,
@@ -597,15 +625,6 @@ impl RecoveryService {
                 fault: None,
             });
         }
-        if live
-            .tracker
-            .recovering_copies()
-            .iter()
-            .all(|(node, copy)| *node != live.target || copy.phase != RecoveryPhase::Started)
-        {
-            drop(block);
-            return Err(not_primary(&name));
-        }
         let delta = ClusterStateDelta::CopyStarted {
             index_uuid: live.uuid,
             node_id: live.target.clone(),
@@ -615,13 +634,14 @@ impl RecoveryService {
             .saturating_duration_since(Instant::now())
             .min(self.core.settings.manager_timeout)
             .max(Duration::from_millis(1));
-        let committed = self
-            .core
-            .raft
-            .apply_delta_at_leader(delta, &self.core.forwarder, timeout)
-            .await;
-        drop(block);
-        committed?;
+        let commit = async {
+            self.core
+                .raft
+                .apply_delta_at_leader(delta, &self.core.forwarder, timeout)
+                .await
+                .map(drop)
+        };
+        commit_join(&live.tracker, &live.target, live.term, block, limit, commit).await?;
         Ok(RecoveryFinalizeReply {
             started: true,
             global_checkpoint: live.tracker.global_checkpoint(),
@@ -877,5 +897,104 @@ mod tests {
         // The write of the new epoch is still running and did not matter.
         assert_eq!(tracker.writes_in_flight(), 1);
         drop(new_write);
+    }
+
+    /// The state of [`active_tracker`] after the `CopyStarted` of `b`.
+    fn joined_state() -> IndexAllocation {
+        IndexAllocation {
+            primary_term: 2,
+            primary: Some(node("a")),
+            in_sync: vec![node("a"), node("b")],
+            recovering: Vec::new(),
+        }
+    }
+
+    fn far() -> Instant {
+        Instant::now() + Duration::from_secs(60)
+    }
+
+    #[tokio::test]
+    async fn writes_stay_out_until_the_primary_counts_the_new_copy() {
+        let tracker = active_tracker(uuid());
+        tracker.add_recovering_target(&node("b")).expect("added");
+        let block = tracker.block_writes();
+        let finalize = {
+            let tracker = Arc::clone(&tracker);
+            tokio::spawn(async move {
+                let committed = async { Ok(()) };
+                commit_join(&tracker, &node("b"), 2, block, far(), committed).await
+            })
+        };
+        // The commit is done, the state is not applied: a write now could miss the copy.
+        tokio::task::yield_now().await;
+        assert!(!finalize.is_finished());
+        assert!(tracker.begin_write(Duration::ZERO).is_err());
+        tracker.apply_state(&joined_state(), 2);
+        finalize.await.expect("task").expect("committed");
+        let write = tracker.begin_write(Duration::ZERO).expect("open again");
+        assert_eq!(tracker.targets().in_sync, vec![node("b")]);
+        assert!(tracker.targets().joining.is_empty());
+        drop(write);
+    }
+
+    #[tokio::test]
+    async fn a_copy_whose_commit_is_unknown_is_needed_by_every_write_until_the_state_says() {
+        let tracker = active_tracker(uuid());
+        tracker.add_recovering_target(&node("b")).expect("added");
+        let block = tracker.block_writes();
+        let unknown = async {
+            Err(QuorixError::Timeout {
+                reason: "unknown".to_owned(),
+            })
+        };
+        let result = commit_join(&tracker, &node("b"), 2, block, far(), unknown).await;
+        assert!(result.is_err());
+        assert_eq!(tracker.targets().joining, vec![node("b")]);
+        // A recovery that is given up does not take the copy out of the writes.
+        tracker.cancel_recovering_target(&node("b"));
+        assert_eq!(tracker.targets().recovering, vec![node("b")]);
+        assert_eq!(tracker.targets().joining, vec![node("b")]);
+        // Neither does a suspension: the proposal of this term can still be committed.
+        tracker.suspend();
+        let recovering = IndexAllocation {
+            in_sync: vec![node("a")],
+            recovering: vec![node("b")],
+            ..joined_state()
+        };
+        tracker.apply_state(&recovering, 2);
+        tracker
+            .activate(2, &recovering, 2, -1, -1)
+            .expect("active again");
+        assert_eq!(tracker.targets().joining, vec![node("b")]);
+        // A state without the copy settles it.
+        let gone = IndexAllocation {
+            recovering: Vec::new(),
+            ..recovering
+        };
+        tracker.apply_state(&gone, 3);
+        assert!(tracker.targets().joining.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_block_that_runs_out_leaves_the_copy_needed() {
+        let tracker = active_tracker(uuid());
+        tracker.add_recovering_target(&node("b")).expect("added");
+        let block = tracker.block_writes();
+        let committed = async { Ok(()) };
+        commit_join(&tracker, &node("b"), 2, block, Instant::now(), committed)
+            .await
+            .expect("committed");
+        assert!(tracker.begin_write(Duration::ZERO).is_ok());
+        assert_eq!(tracker.targets().joining, vec![node("b")]);
+    }
+
+    #[tokio::test]
+    async fn a_primary_that_was_deposed_proposes_nothing() {
+        let tracker = active_tracker(uuid());
+        tracker.add_recovering_target(&node("b")).expect("added");
+        let block = tracker.block_writes();
+        let never = async { panic!("nothing is proposed") };
+        let result = commit_join(&tracker, &node("b"), 1, block, far(), never).await;
+        assert!(result.is_err());
     }
 }

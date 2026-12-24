@@ -125,8 +125,11 @@ pub struct Targets {
     pub global_checkpoint: i64,
     /// In-sync copies other than this node.
     pub in_sync: Vec<NodeId>,
-    /// Copies whose recovery has started.
+    /// Copies whose recovery has started, and the ones in `joining`.
     pub recovering: Vec<NodeId>,
+    /// Copies that the cluster state may list in sync at any moment (their `CopyStarted` was
+    /// proposed): a write that misses one is not acknowledged before the copy is failed.
+    pub joining: Vec<NodeId>,
 }
 
 #[derive(Debug)]
@@ -149,6 +152,9 @@ struct Inner {
     lost: BTreeSet<NodeId>,
     /// Copies the state lists in sync although they are in `lost`; `CopyFailed` is still due.
     pending_failures: BTreeSet<NodeId>,
+    /// Copies whose `CopyStarted` was proposed, with the term of the proposal. Kept over a
+    /// suspension: the proposal can still be committed while the term lasts.
+    joining: BTreeMap<NodeId, u64>,
     primary_local: i64,
     global: i64,
     epoch: u64,
@@ -170,6 +176,7 @@ impl Inner {
             failed: BTreeMap::new(),
             lost: BTreeSet::new(),
             pending_failures: BTreeSet::new(),
+            joining: BTreeMap::new(),
             primary_local: NO_CHECKPOINT,
             global: NO_CHECKPOINT,
             epoch: 0,
@@ -250,6 +257,10 @@ impl Inner {
                 });
             recovering.insert(node.clone(), copy);
         }
+        // Once the state lists a copy in sync, or not at all, the proposal is settled.
+        let term = self.term;
+        self.joining
+            .retain(|node, proposed| *proposed == term && alloc.recovering.contains(node));
         self.in_sync = in_sync;
         self.recovering = recovering;
     }
@@ -553,8 +564,16 @@ impl ShardTracker {
             recovering: inner
                 .recovering
                 .iter()
-                .filter(|(_, copy)| copy.phase == RecoveryPhase::Started)
+                .filter(|(node, copy)| {
+                    copy.phase == RecoveryPhase::Started || inner.joining.contains_key(node)
+                })
                 .map(|(node, _)| node.clone())
+                .collect(),
+            joining: inner
+                .recovering
+                .keys()
+                .filter(|node| inner.joining.contains_key(node))
+                .cloned()
                 .collect(),
         }
     }
@@ -592,6 +611,33 @@ impl ShardTracker {
         }
         self.touch(&mut inner);
         Ok(epoch)
+    }
+
+    /// Notes that the `CopyStarted` of `node` is about to be proposed in `term`. From now on
+    /// writes need the copy until the state settles the proposal. `false` when this node does
+    /// not serve the recovery of the copy any more.
+    #[must_use]
+    pub fn begin_join(&self, node: &NodeId, term: u64) -> bool {
+        let mut inner = self.lock();
+        let serves = inner.phase == Phase::Active
+            && inner.term == term
+            && inner
+                .recovering
+                .get(node)
+                .is_some_and(|copy| copy.phase == RecoveryPhase::Started);
+        if serves {
+            inner.joining.insert(node.clone(), term);
+            self.touch(&mut inner);
+        }
+        serves
+    }
+
+    /// `true` while this node is the active primary of `term` and the state it applied still
+    /// lists `node` as recovering: the set of copies a write reads does not count it yet.
+    #[must_use]
+    pub fn awaits_join(&self, node: &NodeId, term: u64) -> bool {
+        let inner = self.lock();
+        inner.phase == Phase::Active && inner.term == term && inner.recovering.contains_key(node)
     }
 
     /// Takes a copy out of the set that writes go to (its recovery failed or was cancelled).
@@ -732,6 +778,12 @@ impl ShardTracker {
         let mut inner = self.lock();
         inner.in_sync.remove(node);
         inner.failed.insert(node.clone(), state_version);
+        inner.joining.remove(node);
+        // A joining copy is still listed here; it gets nothing until it starts again.
+        if let Some(copy) = inner.recovering.get_mut(node) {
+            copy.phase = RecoveryPhase::Listed;
+            copy.local_checkpoint = NO_CHECKPOINT;
+        }
         let raised = inner.raise_global();
         self.touch(&mut inner);
         raised

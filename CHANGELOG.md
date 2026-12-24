@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A write that arrives while a new copy of an index is becoming in sync can no longer be acknowledged without
+  reaching that copy.
 - `terms` with `min_doc_count: 0` on a numeric field returns a bucket for every value, also for those that no
   document of the bucket matched ([#62](https://github.com/emresimseeek/quorix/issues/62)).
 - `avg`, `sum`, `min`, `max`, `stats`, `extended_stats` and `median_absolute_deviation` refuse fields without numbers
