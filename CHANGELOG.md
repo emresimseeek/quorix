@@ -44,6 +44,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A script is compiled once per segment and not again for every 1,024 documents, and a script with long loops runs as native
   code on small indices too. Scripts also reuse their working memory between documents, and a regular expression is compiled
   once ([#75](https://github.com/emresimseeek/quorix/issues/75)).
+- Scripts that only calculate with fields, `params`, `_score` and `Math` run without the interpreter, and a keyword that many
+  documents share is read once ([#75](https://github.com/emresimseeek/quorix/issues/75)).
 - `more_like_this` reads a text with the analyzer of its first field and searches a word in the field where it is most
   frequent; `max_query_terms` and `minimum_should_match` count per field and per kind of source as in OpenSearch
   ([#38](https://github.com/emresimseeek/quorix/issues/38)).

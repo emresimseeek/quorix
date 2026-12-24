@@ -659,6 +659,7 @@ async fn plain_scripts_answer_like_the_interpreter() {
 
     let params = json!({"w": 3, "x": 1.5, "y": true, "s": "blue", "name": "i"});
     let script = |source: &str| json!({"source": source, "params": params});
+    let mut answered = 0;
     for source in &sources {
         let slow = format!("for (int zz = 0; zz < 1; zz++) {{ }} {source}");
         for index in ["whole", "gaps"] {
@@ -694,7 +695,14 @@ async fn plain_scripts_answer_like_the_interpreter() {
             }
             let (plain, looped) = answers.split_at(3);
             assert_eq!(plain, looped, "{source} on {index}");
+            answered += usize::from(plain[0].0 == StatusCode::OK);
         }
     }
+    // Most scripts have a value for every document of the first index.
+    assert!(
+        answered > sources.len() * 2 / 3,
+        "{answered} of {}",
+        sources.len()
+    );
     node.shutdown().await;
 }

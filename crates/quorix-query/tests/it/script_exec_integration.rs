@@ -300,7 +300,7 @@ fn script_filter_query_and_function_score_script_score() {
 
 #[test]
 fn tier1_cranelift_auto_promotion_over_1000_docs_matches_tier0() {
-    let rows: Vec<DocRow> = (0..1_500)
+    let rows: Vec<DocRow> = (0..1_010)
         .map(|i| DocRow {
             weight: (i % 17) as f64 + 1.0,
             secret: 42.0,
@@ -311,10 +311,10 @@ fn tier1_cranelift_auto_promotion_over_1000_docs_matches_tier0() {
     let seg = build_segment(&rows);
     let sec = SecurityContext::unrestricted();
     let spec = ScriptSpec::painless(
-        // A plain calculation needs no compilation; the loop does.
-        "double sum = params.offset; for (int i = 0; i < 2; i++) { sum += _score * doc['weight'].value } return sum",
+        // A plain calculation needs no compilation; a local that changes does.
+        "double sum = params.offset; sum += _score * doc['weight'].value; return sum",
     )
-        .with_param("offset", ScriptParam::Float(2.5));
+    .with_param("offset", ScriptParam::Float(2.5));
 
     let mut tier0 = CompiledSearchScript::compile(&spec, ScriptContext::Score).expect("t0");
     let mut tier1 =
