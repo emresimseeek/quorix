@@ -251,6 +251,22 @@ impl<T: Clone> Sources<T> {
     }
 }
 
+/// `major.minor.patch` of a node version; `None` when it does not start like that.
+fn release_of(version: &str) -> Option<[u64; 3]> {
+    let core = version.split(['-', '+']).next()?;
+    let mut parts = core.split('.').map(|part| part.parse::<u64>().ok());
+    Some([parts.next()??, parts.next()??, parts.next()??])
+}
+
+/// Whether a node of `reader` can open the files that a node of `writer` made. An older version
+/// may not know their format; it would also fail to start with them later.
+fn reads_files_of(reader: &str, writer: &str) -> bool {
+    match (release_of(reader), release_of(writer)) {
+        (Some(reader), Some(writer)) => reader >= writer,
+        _ => true,
+    }
+}
+
 fn timeout_error(what: &str) -> QuorixError {
     QuorixError::Timeout {
         reason: format!("timed out while {what}"),
@@ -444,6 +460,18 @@ impl RecoveryService {
                 reason: format!(
                     "this node serves primary term [{term}] of [{name}], the copy asked for [{}]",
                     request.primary_term
+                ),
+            });
+        }
+        // During a rolling upgrade a copy waits until its node is upgraded too.
+        let own = env!("CARGO_PKG_VERSION");
+        if let Some(node) = self.core.state().node(&target)
+            && !reads_files_of(&node.version, own)
+        {
+            return Err(QuorixError::ServiceUnavailable {
+                reason: format!(
+                    "node [{}] runs version [{}] and cannot read the files of [{name}] from version [{own}]; the copy starts when the node is upgraded",
+                    node.name, node.version
                 ),
             });
         }
@@ -713,6 +741,15 @@ mod tests {
             .activate(2, &allocation, 1, -1, -1)
             .expect("the tracker becomes active");
         tracker
+    }
+
+    #[test]
+    fn files_go_to_nodes_of_the_same_or_a_newer_version() {
+        assert!(reads_files_of("1.0.2", "1.0.2"));
+        assert!(reads_files_of("1.0.10", "1.0.9"));
+        assert!(!reads_files_of("1.0.1", "1.0.2"));
+        assert!(!reads_files_of("1.9.9", "2.0.0-rc.1"));
+        assert!(reads_files_of("custom", "1.0.2"));
     }
 
     #[test]

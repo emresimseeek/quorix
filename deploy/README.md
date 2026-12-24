@@ -218,6 +218,10 @@ let it retry or use several nodes. For an upgrade replace the binary or image be
 `--set cluster.updatePartition=3` together with the new `image.tag`, then lower it to 2, 1 and 0, waiting for
 `green` after each step; with the default `0` Kubernetes goes on as soon as a pod has joined.
 
+A node never gets index files from a node of a newer version. If a node that still runs the old version crashes or
+gets a new copy during the upgrade, that copy waits and the cluster stays `yellow`. `_cat/shards` then shows only
+replicas on nodes with the old version as not started: go on and upgrade one of these nodes next.
+
 ## Backup
 
 Use the snapshot API. A repository of type `fs` is a directory that every node can write to under the same

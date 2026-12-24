@@ -19,6 +19,8 @@ may want to go back.
 - Registering a snapshot repository (`PUT /_snapshot/{repository}`) now verifies every cluster manager and data node
   unless `verify=false` and fails with `repository_verification_exception` if any node cannot reach it. While some nodes
   still run an older version, use `verify=false` ([#51](https://github.com/emresimseeek/quorix/issues/51)).
+- The files of an index are no longer copied to a node of an older version, which may not be able to read them. During an
+  update a copy that such a node has to build again starts when that node is updated; until then the index is `yellow`.
 
 ### Fixed
 
