@@ -388,11 +388,17 @@ pub(crate) fn check_field_queries(meta: &IndexMetadata, query: &Query) -> Quorix
                     && !df.contains('*')
                 {
                     check_field_query(meta, "term", df)?;
+                    if is_range_field_type(meta, df) {
+                        check_field_value(meta, df, &q.query)?;
+                    }
                 }
                 for field_spec in &q.fields {
                     let field = strip_field_boost(field_spec);
                     if !field.contains('*') {
                         check_field_query(meta, "term", field)?;
+                        if is_range_field_type(meta, field) {
+                            check_field_value(meta, field, &q.query)?;
+                        }
                     }
                 }
             }
@@ -408,6 +414,9 @@ pub(crate) fn check_field_queries(meta: &IndexMetadata, query: &Query) -> Quorix
                     let field = strip_field_boost(field_spec);
                     if !field.contains('*') {
                         check_field_query(meta, kind, field)?;
+                        if is_range_field_type(meta, field) {
+                            check_field_value(meta, field, &q.query)?;
+                        }
                     }
                 }
             }

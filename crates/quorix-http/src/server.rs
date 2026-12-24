@@ -653,6 +653,7 @@ fn retype_parser_cause(error_type: &mut String, reason: &mut String) {
         *reason = stripped.to_owned();
     } else if reason == "geo context must be an object or string"
         || reason.starts_with("unsupported symbol [")
+        || reason.contains("failed to parse date field [")
     {
         "parse_exception".clone_into(error_type);
     }
