@@ -19,6 +19,7 @@ pub mod routing;
 pub mod security;
 pub mod simd;
 pub mod similarity_model;
+pub mod sort_mode;
 pub mod suggest;
 pub mod thread_pool;
 

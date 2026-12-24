@@ -4145,8 +4145,13 @@ impl<'de> QueryParser<'de> {
             return Err(self.error_at_prev("[slop] not allowed for type [bool_prefix]"));
         }
 
-        // `most_fields` adds the scores of the fields unless a tie breaker says otherwise.
-        if !tie_breaker_set && query_type == MultiMatchType::MostFields {
+        // These types add the scores of the fields unless a tie breaker says otherwise.
+        if !tie_breaker_set
+            && matches!(
+                query_type,
+                MultiMatchType::MostFields | MultiMatchType::BoolPrefix
+            )
+        {
             tie_breaker = 1.0;
         }
 

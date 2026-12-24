@@ -31,9 +31,9 @@ use crate::bmw::{
 use crate::cbo::{QueryCostStats, optimize_query};
 use crate::dsl::{
     BoolQuery, BoostingQuery, ConstantScoreQuery, DisMaxQuery, ExistsQuery, FunctionScoreQuery,
-    FuzzyQuery, IdsQuery, KnnQuery, MatchOperator, MatchQuery, MultiMatchType, PrefixQuery, Query,
-    RangeBound, RangeQuery, RegexpQuery, ScoreFunctionKind, TermQuery, TermValue, TermsQuery,
-    TermsSetQuery, WildcardQuery, ZeroTermsQuery, required_text_clauses,
+    FuzzyQuery, IdsQuery, KnnQuery, MatchOperator, MatchQuery, PrefixQuery, Query, RangeBound,
+    RangeQuery, RegexpQuery, ScoreFunctionKind, TermQuery, TermValue, TermsQuery, TermsSetQuery,
+    WildcardQuery, ZeroTermsQuery, required_text_clauses,
 };
 use crate::function_score::{
     ScoreModeAccum, combine_boost_mode, eval_decay_window, eval_fvf_window,
@@ -1204,9 +1204,6 @@ fn lower_multi_field_queries(
     match query {
         Query::MultiMatch(ref q) => {
             crate::multi_field::check_numeric_fields_accept_text(q, segments, sec)?;
-            if q.query_type == MultiMatchType::CrossFields {
-                return Ok(query);
-            }
             match rewrite_multi_match(q, segments, sec)? {
                 Some(rewritten) => {
                     lower_multi_field_queries(rewritten, shard_stats, segments, sec, analyzers)

@@ -1453,6 +1453,18 @@ pub fn parse_search_request_with_limit(
     };
 
     apply_params(params, &mut request, &mut omit_total)?;
+    // The best score first is what a search does without a sort: its hits show no sort values.
+    if let [only] = request.sort.as_slice()
+        && only.field == SortField::Score
+        && only.order == SortOrder::Desc
+    {
+        request.sort.clear();
+        if request.search_after.is_some() {
+            return Err(QuorixError::IllegalArgument {
+                reason: "Sort must contain at least one field.".to_owned(),
+            });
+        }
+    }
     match params.get("search_type").map(String::as_str) {
         None | Some("query_then_fetch") => {}
         Some("dfs_query_then_fetch") => request.dfs_statistics = true,
@@ -1626,7 +1638,10 @@ fn apply_body(
                     .as_bool()
                     .ok_or_else(|| parse_err("[track_scores] must be a boolean"))?;
             }
-            "_source" => request.source_filter = parse_source_value(value)?,
+            "_source" => {
+                request.source_filter = parse_source_value(value)?;
+                request.source_requested = true;
+            }
             "stored_fields" => request.stored_fields = Some(string_list(value, "stored_fields")?),
             "docvalue_fields" => request.docvalue_fields = docvalue_fields(value)?,
             "terminate_after" => {
@@ -1881,6 +1896,7 @@ fn apply_params(
         || params.contains_key("_source_exclude")
     {
         request.source_filter = source_filter_from_params(params, SourceFilter::All);
+        request.source_requested = true;
         if let SourceFilter::Filtered { includes, excludes } = &request.source_filter
             && let Some(both) = includes.iter().find(|inc| excludes.contains(inc))
         {
@@ -3118,6 +3134,22 @@ mod tests {
 
     fn no_params() -> BTreeMap<String, String> {
         BTreeMap::new()
+    }
+
+    #[test]
+    fn a_sort_by_the_best_score_is_no_sort() {
+        let parse = |body: &str| parse_search_request(body.as_bytes(), &BTreeMap::new());
+        for body in [r#"{"sort": ["_score"]}"#, r#"{"sort": {"_score": "desc"}}"#] {
+            assert!(parse(body).expect("sort").request.sort.is_empty(), "{body}");
+        }
+        for (body, clauses) in [
+            (r#"{"sort": [{"_score": "asc"}]}"#, 1),
+            (r#"{"sort": ["_score", "_doc"]}"#, 2),
+        ] {
+            let sort = parse(body).expect("sort").request.sort;
+            assert_eq!(sort.len(), clauses, "{body}");
+        }
+        assert!(parse(r#"{"sort": ["_score"], "search_after": [1.0]}"#).is_err());
     }
 
     #[test]

@@ -2241,6 +2241,10 @@ impl SearchRun<'_> {
                 ("script_fields", raw(&spec.script_fields)),
                 ("fields", raw(&spec.fields)),
                 ("docvalue_fields", raw(&spec.docvalue_fields_raw)),
+                (
+                    "stored_fields",
+                    spec.stored_names().map(|names| serde_json::json!(names)),
+                ),
             ] {
                 if let Some(value) = value {
                     body[key] = value;

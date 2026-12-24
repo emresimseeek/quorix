@@ -281,9 +281,7 @@ fn check_field(meta: &IndexMetadata, field: &str) -> QuorixResult<()> {
             });
         }
         if mapping.field_type == FieldType::Text && !quorix_index::field_params(mapping).fielddata {
-            return fail(format!(
-                "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{field}] in order to load field data by uninverting the inverted index. Note that this can use significant memory."
-            ));
+            return fail(no_text_fielddata(field));
         }
         return Ok(());
     }
@@ -294,4 +292,11 @@ fn check_field(meta: &IndexMetadata, field: &str) -> QuorixResult<()> {
         "Field [{field}] is not mapped on [[{}/{}]] and cannot be used as a source of random numbers.",
         meta.name, meta.uuid
     ))
+}
+
+/// Why a text field without `fielddata` cannot give its values to a sort or an aggregation.
+pub(crate) fn no_text_fielddata(field: &str) -> String {
+    format!(
+        "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{field}] in order to load field data by uninverting the inverted index. Note that this can use significant memory."
+    )
 }

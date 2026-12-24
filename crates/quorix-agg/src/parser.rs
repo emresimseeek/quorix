@@ -5,6 +5,7 @@
 //! type, or unknown-aggregation error is returned as [`QuorixError::Parsing`] with 1-based `line`
 //! and `col` coordinates.
 
+use quorix_common::sort_mode::SortMode;
 use quorix_common::{QuorixError, QuorixResult};
 use sonic_rs::{
     Read,
@@ -4428,6 +4429,25 @@ impl<'a> AggParser<'a> {
         }
     }
 
+    fn parse_top_sort_mode(&mut self) -> QuorixResult<SortMode> {
+        let s = self.read_string()?;
+        Ok(match s.to_ascii_lowercase().as_str() {
+            "min" => SortMode::Min,
+            "max" => SortMode::Max,
+            "sum" => SortMode::Sum,
+            "avg" => SortMode::Avg,
+            "median" => SortMode::Median,
+            _ => {
+                return Err(names::failed_field(
+                    "field_sort",
+                    "mode",
+                    "illegal_argument_exception",
+                    format!("Unknown SortMode [{s}]"),
+                ));
+            }
+        })
+    }
+
     /// A `sort` value of `top_hits`: one string or object, or an array of them.
     fn parse_top_sort_array(&mut self, depth: usize) -> QuorixResult<Vec<TopSortSpec>> {
         self.check_depth(depth)?;
@@ -4504,6 +4524,7 @@ impl<'a> AggParser<'a> {
                                 TopSortOrder::Asc
                             };
                             let mut missing = None;
+                            let mut mode = None;
                             let mut first_opt = true;
                             loop {
                                 match self.peek_ws() {
@@ -4527,6 +4548,9 @@ impl<'a> AggParser<'a> {
                                 match opt_key.as_str() {
                                     "order" => order = self.parse_top_sort_order()?,
                                     "missing" => missing = Some(self.parse_top_sort_missing()?),
+                                    "mode" if field != "_score" => {
+                                        mode = Some(self.parse_top_sort_mode()?);
+                                    }
                                     other if field == "_score" => {
                                         return Err(names::unknown_field(
                                             "_score",
@@ -4550,6 +4574,7 @@ impl<'a> AggParser<'a> {
                                 field,
                                 order,
                                 missing,
+                                mode,
                             });
                         }
                         _ => {
@@ -4743,6 +4768,16 @@ impl<'a> AggParser<'a> {
         // `_source` is off when script fields are asked for and no filter is given.
         if spec.script_fields.is_some() && !source_explicit {
             spec.source = TopHitsSourceSpec::None;
+        }
+        // Stored fields replace the source, unless the request asks for the source as well.
+        if let Some(names) = &spec.stored_fields {
+            if names.iter().any(|name| name == "_source") {
+                if spec.source == TopHitsSourceSpec::None {
+                    spec.source = TopHitsSourceSpec::All;
+                }
+            } else if !source_explicit {
+                spec.source = TopHitsSourceSpec::None;
+            }
         }
         Ok(spec)
     }

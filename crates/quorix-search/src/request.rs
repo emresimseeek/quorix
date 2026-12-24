@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+pub use quorix_common::sort_mode::SortMode;
 use quorix_query::{
     Bm25Params, GeoDistanceType, GeoDistanceUnit, GeoPoint, HybridFusionConfig, Query, ScriptSpec,
     TrackTotalHits,
@@ -147,29 +148,11 @@ pub enum SortMissing {
     Custom(SortValue),
 }
 
-/// Aggregation mode applied when a sorted field has multiple values per document.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SortMode {
-    /// Select the minimum value (OpenSearch default for [`SortOrder::Asc`]).
-    Min,
-    /// Select the maximum value (OpenSearch default for [`SortOrder::Desc`]).
-    Max,
-    /// Sum of all values (numeric multi-value sorts).
-    Sum,
-    /// Average of all values (used by `_geo_distance` and numeric multi-value sorts).
-    Avg,
-    /// Median of all values (used by `_geo_distance` and numeric multi-value sorts).
-    Median,
-}
-
-impl SortMode {
-    /// Returns the OpenSearch default [`SortMode`] for `order`.
-    #[must_use]
-    pub const fn default_for(order: SortOrder) -> Self {
-        match order {
-            SortOrder::Asc => Self::Min,
-            SortOrder::Desc => Self::Max,
-        }
+/// The [`SortMode`] a sort in `order` uses when the request names none.
+const fn default_mode(order: SortOrder) -> SortMode {
+    match order {
+        SortOrder::Asc => SortMode::Min,
+        SortOrder::Desc => SortMode::Max,
     }
 }
 
@@ -242,7 +225,7 @@ impl SortSpec {
             field,
             order,
             missing: SortMissing::default(),
-            mode: SortMode::default_for(order),
+            mode: default_mode(order),
             nested: None,
             scaled_float_factor: None,
             unmapped_type: None,
@@ -286,7 +269,7 @@ impl SortSpec {
     #[must_use]
     pub fn with_order(mut self, order: SortOrder) -> Self {
         self.order = order;
-        self.mode = SortMode::default_for(order);
+        self.mode = default_mode(order);
         self
     }
 
@@ -411,6 +394,8 @@ pub struct SearchRequest {
     pub dfs_statistics: bool,
     /// `_source` filtering policy.
     pub source_filter: SourceFilter,
+    /// Whether the request has a `_source` clause, as opposed to the default filter.
+    pub source_requested: bool,
     /// Optional `stored_fields` selection (supports `["_none_"]`, `["_source"]`, field names).
     pub stored_fields: Option<Vec<String>>,
     /// Doc Values fields to return in `hit.fields`.
@@ -517,6 +502,7 @@ impl SearchRequest {
             track_scores: false,
             dfs_statistics: false,
             source_filter: SourceFilter::All,
+            source_requested: false,
             stored_fields: None,
             docvalue_fields: Vec::new(),
             script_fields: std::collections::BTreeMap::new(),
@@ -555,20 +541,29 @@ impl SearchRequest {
     /// Returns `true` when `_source` should be omitted for this request.
     #[must_use]
     pub fn should_omit_source(&self) -> bool {
-        if matches!(self.source_filter, SourceFilter::None) {
-            return true;
-        }
         if let Some(ref sf) = self.stored_fields {
             if sf.iter().any(|f| f == "_none_") {
                 return true;
             }
-            if !sf.iter().any(|f| f == "_source")
-                && (!sf.is_empty() || self.source_filter == SourceFilter::All)
-            {
+            // A `_source` clause of its own shows the source beside the stored fields.
+            if sf.iter().any(|f| f == "_source") {
+                return false;
+            }
+            if !self.source_requested {
                 return true;
             }
         }
-        false
+        matches!(self.source_filter, SourceFilter::None)
+    }
+
+    /// The filter of the source that is shown: `_source` among the stored fields shows it even
+    /// when the `_source` clause is `false`.
+    #[must_use]
+    pub const fn shown_source(&self) -> &SourceFilter {
+        match &self.source_filter {
+            SourceFilter::None => &SourceFilter::All,
+            filter => filter,
+        }
     }
 }
 

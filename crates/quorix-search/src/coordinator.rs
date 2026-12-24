@@ -1537,7 +1537,7 @@ fn fetch_hits(
     let return_scores =
         request.sort.is_empty() || sort_needs_score(&request.sort) || request.track_scores;
     let omit_source = request.should_omit_source();
-    let projector = SourceProjector::compile(&request.source_filter, sec)?;
+    let projector = SourceProjector::compile(request.shown_source(), sec)?;
 
     // Group winning doc_ids by segment for single batched `fetch_stored_sources` per segment.
     let need_raw_source = !request.script_fields.is_empty()

@@ -22,6 +22,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([#50](https://github.com/emresimseeek/quorix/issues/50)).
 - The documentation of the Helm chart names the step that raising one node to three needs: the first pod has to be
   deleted once, else the new pods wait for it forever ([#47](https://github.com/emresimseeek/quorix/issues/47)).
+- `range`, `date_range`, `ip_range` and numeric `terms` aggregations count a document once in a bucket, also when several of
+  its values fall into it ([#73](https://github.com/emresimseeek/quorix/issues/73)).
+- `multi_match` with `cross_fields` also searches the keyword, number and date fields of its list, and `bool_prefix` adds
+  the scores of its fields or uses its `tie_breaker` ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- `top_hits` takes the `mode` of a sort and reads a field with several values like the sort of a search does
+  ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- `_source` beside `stored_fields` shows the source, `stored_fields` takes patterns such as `*`, and `top_hits` follows both
+  ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- A search that sorts by `_score` alone returns no `sort` values, like one without a sort
+  ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- Aggregations refuse a field type they cannot read with `400`, also on an index without documents, and statistics of a
+  boolean field show their values as booleans ([#38](https://github.com/emresimseeek/quorix/issues/38)).
 
 ## [1.0.2] - 2026-12-24
 

@@ -11106,9 +11106,7 @@ impl SingleNodeEngine {
                             FieldType::Text | FieldType::MatchOnlyText | FieldType::SearchAsYouType,
                         ) if !fielddata => {
                             return Err(QuorixError::IllegalArgument {
-                                reason: format!(
-                                    "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{name}] in order to load field data by uninverting the inverted index. Note that this can use significant memory."
-                                ),
+                                reason: crate::field_query_checks::no_text_fielddata(name),
                             });
                         }
                         Some(kind @ (FieldType::GeoPoint | FieldType::GeoShape)) => {
@@ -11234,10 +11232,7 @@ impl SingleNodeEngine {
                     if !self.fielddata_enabled_for_targets(targets, &spec.field) =>
                 {
                     return Err(QuorixError::IllegalArgument {
-                        reason: format!(
-                            "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{}] in order to load field data by uninverting the inverted index. Note that this can use significant memory.",
-                            spec.field
-                        ),
+                        reason: crate::field_query_checks::no_text_fielddata(&spec.field),
                     });
                 }
                 FieldType::FlatObject => {
@@ -11423,9 +11418,7 @@ impl SingleNodeEngine {
                     ) && !quorix_index::field_params(fm).fielddata
                     {
                         return Err(QuorixError::IllegalArgument {
-                            reason: format!(
-                                "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{field}] in order to load field data by uninverting the inverted index. Note that this can use significant memory."
-                            ),
+                            reason: crate::field_query_checks::no_text_fielddata(&field),
                         });
                     }
                     if fm.field_type == FieldType::FlatObject {
@@ -13956,6 +13949,99 @@ fn declared_fields(
     out
 }
 
+/// Refuses a sort of `top_hits` that would have to calculate with text.
+fn check_top_hits_modes(
+    hits: &quorix_agg::TopHitsSpec,
+    mapping: &IndexMapping,
+) -> QuorixResult<()> {
+    use quorix_search::SortMode;
+    for sort in &hits.sort {
+        let calculated = matches!(
+            sort.mode,
+            Some(SortMode::Sum | SortMode::Avg | SortMode::Median)
+        );
+        if calculated
+            && lookup_mapping_field(mapping, &sort.field).is_some_and(|field| {
+                matches!(
+                    field.field_type,
+                    FieldType::Keyword
+                        | FieldType::ConstantKeyword
+                        | FieldType::Wildcard
+                        | FieldType::Ip
+                )
+            })
+        {
+            return Err(QuorixError::QueryShard {
+                reason: "we only support AVG, MEDIAN and SUM on number based fields".to_owned(),
+                cause: None,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Refuses an aggregation on a field type it cannot read, also where no document holds the field.
+fn check_agg_field_type(
+    spec: &quorix_agg::AggSpec,
+    mapping: &IndexMapping,
+    derived: &BTreeMap<String, quorix_index::DerivedFieldSpec>,
+    sec: &SecurityContext,
+) -> QuorixResult<()> {
+    use FieldType as T;
+    use quorix_agg::{AggKind, MetricAggSpec};
+    let (agg, field) = match &spec.kind {
+        AggKind::Terms(t) => ("terms", &t.field),
+        AggKind::RareTerms(t) => ("rare_terms", &t.field),
+        AggKind::SignificantTerms(t) => ("significant_terms", &t.field),
+        AggKind::Histogram(h) => ("histogram", &h.field),
+        AggKind::Metric(MetricAggSpec::Percentiles(m)) => ("percentiles", &m.field),
+        AggKind::Metric(MetricAggSpec::PercentileRanks(m)) => ("percentile_ranks", &m.field),
+        AggKind::Metric(MetricAggSpec::GeoBounds(m)) => ("geo_bounds", &m.field),
+        AggKind::Metric(MetricAggSpec::MedianAbsoluteDeviation(m)) => {
+            ("median_absolute_deviation", &m.field)
+        }
+        _ => return Ok(()),
+    };
+    if !spec.value_sources.is_empty() || derived.contains_key(field) || !sec.is_field_allowed(field)
+    {
+        return Ok(());
+    }
+    let Some(field_mapping) = lookup_mapping_field(mapping, field) else {
+        return Ok(());
+    };
+    let kind = field_mapping.field_type;
+    if agg == "median_absolute_deviation" {
+        // The other types are refused with those of the plain metrics.
+        if matches!(kind, T::Text | T::MatchOnlyText | T::SearchAsYouType)
+            && !quorix_index::field_params(field_mapping).fielddata
+        {
+            return Err(QuorixError::IllegalArgument {
+                reason: crate::field_query_checks::no_text_fielddata(field),
+            });
+        }
+        return Ok(());
+    }
+    let geo = matches!(kind, T::GeoPoint | T::GeoShape);
+    let range = matches!(
+        kind,
+        T::IntegerRange | T::FloatRange | T::LongRange | T::DoubleRange | T::DateRange | T::IpRange
+    );
+    let refused = match agg {
+        "geo_bounds" => !geo && !matches!(kind, T::Text | T::MatchOnlyText | T::Binary),
+        "histogram" => geo,
+        _ => geo || range,
+    };
+    if refused {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!(
+                "Field [{field}] of type [{}] is not supported for aggregation [{agg}]",
+                kind.as_str()
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Refuses what the mapping alone decides: a metric over a field without numbers, also where no
 /// document holds the field, and `variable_width_histogram` below a `missing` of an unmapped
 /// field, which collects like several buckets.
@@ -14023,6 +14109,10 @@ fn check_aggs_against_mapping(
                     ),
                 });
             }
+        }
+        check_agg_field_type(spec, mapping, derived, sec)?;
+        if let AggKind::Metric(MetricAggSpec::TopHits(hits)) = &spec.kind {
+            check_top_hits_modes(hits, mapping)?;
         }
         if let AggKind::Metric(MetricAggSpec::GeoCentroid(gc)) = &spec.kind
             && let Some(meta) = lookup_mapping_field(mapping, &gc.field)

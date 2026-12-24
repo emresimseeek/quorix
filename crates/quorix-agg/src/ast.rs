@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use indexmap::IndexMap;
+use quorix_common::sort_mode::SortMode;
 use serde::{Deserialize, Serialize};
 
 /// Default `sigma` multiplier for `extended_stats` standard deviation bounds.
@@ -1711,6 +1712,10 @@ pub struct TopSortSpec {
     /// Optional missing-value placement (`_first` / `_last`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missing: Option<TopSortMissing>,
+    /// Which of several values of a document counts; the smallest of an ascending sort and the
+    /// largest of a descending one when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<SortMode>,
 }
 
 impl TopSortSpec {
@@ -1721,7 +1726,17 @@ impl TopSortSpec {
             field: field.into(),
             order,
             missing: None,
+            mode: None,
         }
+    }
+
+    /// The mode the sort reads a document with several values with.
+    #[must_use]
+    pub fn effective_mode(&self) -> SortMode {
+        self.mode.unwrap_or(match self.order {
+            TopSortOrder::Asc => SortMode::Min,
+            TopSortOrder::Desc => SortMode::Max,
+        })
     }
 }
 
@@ -1795,14 +1810,23 @@ pub struct TopHitsSpec {
 impl TopHitsSpec {
     /// The hits need data that only the search layer can compute.
     #[must_use]
-    pub const fn needs_search_layer(&self) -> bool {
-        self.explain
+    pub fn needs_search_layer(&self) -> bool {
+        self.stored_names().is_some()
+            || self.explain
             || self.highlight.is_some()
             || self.script_fields.is_some()
             || self.fields.is_some()
             || self.docvalue_fields_raw.is_some()
             || self.version
             || self.seq_no_primary_term
+    }
+
+    /// The `stored_fields` when they name fields and not only the source.
+    #[must_use]
+    pub fn stored_names(&self) -> Option<&[String]> {
+        self.stored_fields.as_deref().filter(|names| {
+            names.iter().any(|name| name != "_source") && !names.iter().any(|name| name == "_none_")
+        })
     }
 }
 
@@ -2529,16 +2553,16 @@ pub struct ExtendedStatsResult {
     pub sum_as_string: Option<AsString>,
     /// Optional formatted `sum_of_squares`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub sum_of_squares_as_string: Option<String>,
+    pub sum_of_squares_as_string: Option<AsString>,
     /// Optional formatted `variance`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub variance_as_string: Option<String>,
+    pub variance_as_string: Option<AsString>,
     /// Optional formatted `variance_population`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub variance_population_as_string: Option<String>,
+    pub variance_population_as_string: Option<AsString>,
     /// Optional formatted `variance_sampling`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub variance_sampling_as_string: Option<String>,
+    pub variance_sampling_as_string: Option<AsString>,
     /// Optional formatted `std_deviation`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub std_deviation_as_string: Option<String>,

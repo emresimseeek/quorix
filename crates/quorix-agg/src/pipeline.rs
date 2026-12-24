@@ -1696,10 +1696,13 @@ fn execute_sibling_pipeline(
                     max_as_string: format_optional_value(max, fmt).map(AsString::from),
                     avg_as_string: format_optional_value(avg, fmt).map(AsString::from),
                     sum_as_string: format_optional_value(Some(sum), fmt).map(AsString::from),
-                    sum_of_squares_as_string: format_optional_value(sum_of_squares, fmt),
-                    variance_as_string: format_optional_value(var_pop, fmt),
-                    variance_population_as_string: format_optional_value(var_pop, fmt),
-                    variance_sampling_as_string: format_optional_value(var_samp, fmt),
+                    sum_of_squares_as_string: format_optional_value(sum_of_squares, fmt)
+                        .map(AsString::from),
+                    variance_as_string: format_optional_value(var_pop, fmt).map(AsString::from),
+                    variance_population_as_string: format_optional_value(var_pop, fmt)
+                        .map(AsString::from),
+                    variance_sampling_as_string: format_optional_value(var_samp, fmt)
+                        .map(AsString::from),
                     std_deviation_as_string: format_optional_value(std_pop, fmt),
                     std_deviation_population_as_string: format_optional_value(std_pop, fmt),
                     std_deviation_sampling_as_string: format_optional_value(std_samp, fmt),

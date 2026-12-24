@@ -37,6 +37,7 @@ use crate::ast::{
     TermsOrderDir, TermsOrderKey, TermsResult,
 };
 use crate::executor::execute_sub_aggs;
+use crate::histogram::DocBucketDedup;
 use crate::match_source::{MatchSource, matches_or_none};
 use crate::parallel::{MonotonicDocCursor, should_parallelize};
 use crate::traits::{AggContext, AggMemoryTracker};
@@ -1974,6 +1975,7 @@ fn execute_numeric_terms(
     let mut reserved_keys = 0_usize;
     let key_entry_bytes = (core::mem::size_of::<AnyBucketKey>() + 16) as u64;
     let mut mask = SelectionMask::new_empty();
+    let mut dedup = DocBucketDedup::default();
 
     for (seg_idx, segment) in segments.iter().enumerate() {
         let max_doc = segment.effective_live_docs(sec).max_doc();
@@ -2023,6 +2025,7 @@ fn execute_numeric_terms(
             continue;
         };
 
+        dedup.start_segment(segment.as_ref(), &spec.field, sec);
         let mut base_doc = 0_u32;
         while base_doc < max_doc {
             mask.clear_all();
@@ -2045,6 +2048,9 @@ fn execute_numeric_terms(
                                     present_mask[rel >> 6] |= 1_u64 << (rel & 63);
                                 }
                                 for &v in vals {
+                                    if !dedup.first_time(doc_id, v) {
+                                        continue;
+                                    }
                                     let nk = if unify_f64 {
                                         NumericBucketKey::from_f64(v as f64)
                                     } else if is_date {
@@ -2071,6 +2077,9 @@ fn execute_numeric_terms(
                                     present_mask[rel >> 6] |= 1_u64 << (rel & 63);
                                 }
                                 for &v in vals {
+                                    if !dedup.first_time(doc_id, v as i64) {
+                                        continue;
+                                    }
                                     let k = AnyBucketKey::Numeric(if unify_f64 {
                                         NumericBucketKey::from_f64(v as f64)
                                     } else {
@@ -2094,6 +2103,9 @@ fn execute_numeric_terms(
                                     present_mask[rel >> 6] |= 1_u64 << (rel & 63);
                                 }
                                 for &v in vals {
+                                    if !dedup.first_time(doc_id, v.to_bits() as i64) {
+                                        continue;
+                                    }
                                     let k = AnyBucketKey::Numeric(NumericBucketKey::from_f64(v));
                                     *counts.entry(k.clone()).or_insert(0) += 1;
                                     if collect_docs {
@@ -2113,6 +2125,9 @@ fn execute_numeric_terms(
                                     present_mask[rel >> 6] |= 1_u64 << (rel & 63);
                                 }
                                 for &v in vals {
+                                    if !dedup.first_time(doc_id, i64::from(v)) {
+                                        continue;
+                                    }
                                     let k = AnyBucketKey::Numeric(NumericBucketKey::Bool(v));
                                     *counts.entry(k.clone()).or_insert(0) += 1;
                                     if collect_docs {

@@ -4,10 +4,12 @@
 use std::collections::BTreeMap;
 
 use quorix_common::QuorixResult;
+use quorix_common::metadata::{FieldMapping, IndexMapping};
 use quorix_search::FieldValue;
 use serde_json::Value;
 
 use crate::engine::{EngineSearchResult, SearchScope};
+use crate::fetch_fields::simple_match;
 
 fn is_value(name: &str) -> bool {
     !matches!(name, "_source" | "_routing" | "_none_" | "_id")
@@ -32,7 +34,7 @@ pub(crate) fn populate(
     if wanted.is_empty() {
         return Ok(());
     }
-    let mut stored: BTreeMap<usize, Vec<&str>> = BTreeMap::new();
+    let mut stored: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     for hit in &mut result.response.hits {
         let Some(&index) = scope.snapshot.owners.get(hit.segment_index) else {
             continue;
@@ -42,15 +44,7 @@ pub(crate) fn populate(
         };
         let fields = stored.entry(index).or_insert_with(|| {
             let mapping = shard.mapping_snapshot.load();
-            wanted
-                .iter()
-                .copied()
-                .filter(|name| {
-                    mapping
-                        .get_field_path(name)
-                        .is_some_and(|field| field.stored || field.store == Some(true))
-                })
-                .collect()
+            stored_names(&mapping, &wanted)
         });
         if fields.is_empty() {
             continue;
@@ -84,13 +78,40 @@ pub(crate) fn populate(
             };
             // A field that is also a doc value field lists its stored values first.
             let mut values: Vec<FieldValue> = values;
-            if let Some(existing) = hit.fields.remove(*name) {
+            if let Some(existing) = hit.fields.remove(name) {
                 values.extend(existing);
             }
-            hit.fields.insert((*name).to_owned(), values);
+            hit.fields.insert(name.clone(), values);
         }
     }
     Ok(())
+}
+
+/// The stored fields of `mapping` that `wanted`, names or patterns with `*`, ask for.
+fn stored_names(mapping: &IndexMapping, wanted: &[&str]) -> Vec<String> {
+    fn walk(
+        prefix: &str,
+        fields: &BTreeMap<String, FieldMapping>,
+        wanted: &[&str],
+        out: &mut Vec<String>,
+    ) {
+        for (name, field) in fields {
+            let path = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}.{name}")
+            };
+            if (field.stored || field.store == Some(true))
+                && wanted.iter().any(|pattern| simple_match(pattern, &path))
+            {
+                out.push(path.clone());
+            }
+            walk(&path, &field.sub_fields, wanted, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk("", &mapping.fields, wanted, &mut out);
+    out
 }
 
 fn value_of(value: &Value) -> Option<FieldValue> {
