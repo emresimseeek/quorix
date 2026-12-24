@@ -15,7 +15,8 @@ use std::sync::{Arc, RwLock};
 use hashbrown::HashMap as HashBrownMap;
 
 use quorix_common::{
-    FieldId, FieldMapping, FieldType, IndexMapping, QuorixError, QuorixResult, SegmentUlid,
+    BitsetView, FieldId, FieldMapping, FieldType, IndexMapping, QuorixError, QuorixResult,
+    SegmentUlid,
 };
 use quorix_index::bkd::{
     BkdKeyKind, BkdNdFieldBuilder, BkdNdKeyKind, BkdSectionWriter, encode_geo_point,
@@ -462,6 +463,11 @@ fn add_inverted_sections(
         let emit_positions = field.kind() == DwptFieldKind::Text && arena.position_count() > 0;
         let has_freqs = field.kind() != DwptFieldKind::Text || field.text_options().freqs;
         let mut entries: Vec<(Vec<u8>, TermMeta)> = Vec::with_capacity(arena.term_count());
+        // Documents with a value; a field with one value per document has as many as postings.
+        let mut field_docs = 0_u64;
+        let mut seen = field
+            .is_multi_valued()
+            .then(|| quorix_common::FixedBitset::new_empty(doc_count));
         for term_id in arena.sorted_term_ids() {
             let Some(term) = arena.term_str(term_id) else {
                 continue;
@@ -490,6 +496,10 @@ fn add_inverted_sections(
             if inputs.is_empty() {
                 continue;
             }
+            match &mut seen {
+                Some(seen) => inputs.iter().for_each(|input| seen.set(input.doc_id)),
+                None => field_docs += inputs.len() as u64,
+            }
             let posting_meta = postings.write_term(&inputs, has_freqs).map_err(internal)?;
             let mut meta = TermMeta::from(&posting_meta);
             if emit_positions && !doc_spans.is_empty() {
@@ -508,10 +518,15 @@ fn add_inverted_sections(
         if entries.is_empty() {
             continue;
         }
+        let field_docs = match (field.kind(), &seen) {
+            (DwptFieldKind::Text, _) => u64::from(field.docs_with_field()),
+            (_, Some(seen)) => u64::from(seen.count_ones()),
+            (_, None) => field_docs,
+        };
         term_dict
             .write_field(
                 field.field_id().as_u32(),
-                u64::from(doc_count),
+                field_docs,
                 entries.iter().map(|(k, m)| (k.as_slice(), *m)),
             )
             .map_err(internal)?;

@@ -159,6 +159,7 @@ mod stored_hit_fields;
 mod suggest_parse;
 mod tasks_api;
 pub mod templates_handler;
+pub mod term_vectors;
 mod terms_lookup_body;
 mod terms_lookup_fetch;
 pub mod tls_handler;

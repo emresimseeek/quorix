@@ -3,6 +3,7 @@
 //!
 //! Strictly 100% safe Rust (`#![deny(unsafe_code)]`, zero `unsafe` blocks).
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::rc::Rc;
 
@@ -11,9 +12,7 @@ use quorix_query::{AnalyzerRegistry, analyze_suggest_tokens};
 use serde::{Deserialize, Serialize};
 
 use crate::suggest::phrase::DirectGeneratorSpec;
-use crate::suggest::spell::{
-    FieldTerms, ShardTerms, SpellMode, SpellSettings, TermStat, suggest_similar,
-};
+use crate::suggest::spell::{FieldTerms, SpellMode, SpellSettings, TermStat, suggest_similar};
 
 /// Smoothing model of the word scorer.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -87,8 +86,8 @@ impl CandidateSet {
 }
 
 /// One direct candidate generator.
-pub(crate) struct DirectGenerator {
-    pub terms: Rc<FieldTerms>,
+pub(crate) struct DirectGenerator<'a> {
+    pub terms: Rc<FieldTerms<'a>>,
     pub mode: SpellMode,
     pub settings: SpellSettings,
     pub size: usize,
@@ -99,21 +98,20 @@ pub(crate) struct DirectGenerator {
     non_error_likelihood: f64,
 }
 
-impl DirectGenerator {
+impl<'a> DirectGenerator<'a> {
     pub(crate) fn new(
-        terms: Rc<FieldTerms>,
+        terms: Rc<FieldTerms<'a>>,
         spec: &DirectGeneratorSpec,
-        max_doc: i64,
         non_error_likelihood: f64,
-    ) -> Self {
+    ) -> QuorixResult<Self> {
         let thr = spec.min_doc_freq;
         let plateau = if thr >= 1.0 {
             thr as i64
         } else {
-            (max_doc as f32 * thr) as i64
+            (terms.max_doc as f32 * thr) as i64
         };
-        Self {
-            sum_total_term_freq: terms.sum_total_term_freq.unwrap_or(max_doc),
+        Ok(Self {
+            sum_total_term_freq: terms.totals()?.sum_total_term_freq,
             terms,
             mode: spec.suggest_mode,
             settings: SpellSettings {
@@ -132,7 +130,7 @@ impl DirectGenerator {
             post_filter: spec.post_filter.clone(),
             frequency_plateau: plateau,
             non_error_likelihood,
-        }
+        })
     }
 
     fn score(&self, stat: TermStat, error_score: f64) -> f64 {
@@ -140,16 +138,16 @@ impl DirectGenerator {
             * ((stat.total_term_freq as f64 + 1.0) / (self.sum_total_term_freq as f64 + 1.0))
     }
 
-    fn stat_of(&self, term: &str) -> TermStat {
-        self.terms.get(term).unwrap_or(TermStat {
+    fn stat_of(&self, term: &str) -> QuorixResult<TermStat> {
+        Ok(self.terms.get(term)?.unwrap_or(TermStat {
             doc_freq: 0,
             total_term_freq: 0,
-        })
+        }))
     }
 
     fn term_stats(&self, term: &str, analyzers: &AnalyzerRegistry) -> QuorixResult<TermStat> {
         let filtered = self.pre_filtered(term, analyzers)?;
-        Ok(self.stat_of(&filtered))
+        self.stat_of(&filtered)
     }
 
     fn pre_filtered(&self, term: &str, analyzers: &AnalyzerRegistry) -> QuorixResult<String> {
@@ -191,7 +189,6 @@ impl DirectGenerator {
     fn draw_candidates(
         &self,
         set: &mut CandidateSet,
-        max_doc: i64,
         analyzers: &AnalyzerRegistry,
     ) -> QuorixResult<()> {
         let term = self.pre_filtered(&set.original.term, analyzers)?;
@@ -205,10 +202,10 @@ impl DirectGenerator {
                 settings.threshold_frequency = threshold as f32;
             }
         }
-        let words = suggest_similar(&self.terms, max_doc, &term, self.size, self.mode, &settings);
+        let words = suggest_similar(&self.terms, &term, self.size, self.mode, &settings)?;
         let mut out = Vec::with_capacity(words.len());
         for word in words {
-            let stat = self.stat_of(&word.string);
+            let stat = self.stat_of(&word.string)?;
             let distance = f64::from(word.score);
             let candidate = Candidate {
                 score: self.score(stat, distance),
@@ -235,7 +232,7 @@ impl DirectGenerator {
         };
         for token in analyze_suggest_tokens(analyzers, name, &candidate.term)? {
             if token.pos_inc > 0 && token.term == candidate.term {
-                let stat = self.stat_of(&token.term);
+                let stat = self.stat_of(&token.term)?;
                 out.push(Candidate {
                     score: self.score(candidate.stat, candidate.string_distance),
                     term: token.term,
@@ -267,7 +264,10 @@ fn java_round(x: f64) -> i64 {
 
 /// Scores one word of a path given the words before it.
 pub(crate) struct WordScorer<'a> {
-    terms: &'a FieldTerms,
+    terms: &'a FieldTerms<'a>,
+    /// First term that could not be read. The search for corrections goes on and its caller
+    /// asks for it at the end.
+    failed: RefCell<Option<QuorixError>>,
     vocabulary: i64,
     num_terms: i64,
     real_word_likelihood: f64,
@@ -277,12 +277,11 @@ pub(crate) struct WordScorer<'a> {
 
 impl<'a> WordScorer<'a> {
     pub(crate) fn new(
-        terms: &'a FieldTerms,
-        shard: &ShardTerms<'_>,
+        terms: &'a FieldTerms<'a>,
         real_word_likelihood: f64,
         separator: &'a str,
         model: SmoothingModel,
-    ) -> Self {
+    ) -> QuorixResult<Self> {
         let model = match model {
             SmoothingModel::LinearInterpolation {
                 trigram_lambda,
@@ -298,29 +297,31 @@ impl<'a> WordScorer<'a> {
             }
             other => other,
         };
-        Self {
-            vocabulary: terms.sum_total_term_freq.unwrap_or(shard.max_doc),
+        let totals = terms.totals()?;
+        Ok(Self {
+            vocabulary: totals.sum_total_term_freq,
             // Lucene reports the term count of a field only when the index has one segment.
-            num_terms: if shard.single_leaf {
-                terms.len() as i64
+            num_terms: if terms.single_leaf {
+                totals.terms
             } else {
-                shard.max_doc
+                terms.max_doc
             },
             terms,
+            failed: RefCell::new(None),
             real_word_likelihood,
             separator,
             model,
-        }
+        })
     }
 
     fn frequency(&self, term: &str) -> i64 {
-        self.terms.get(term).map_or(0, |s| {
-            if self.terms.sum_total_term_freq.is_some() {
-                s.total_term_freq
-            } else {
-                s.doc_freq
+        match self.terms.get(term) {
+            Ok(stat) => stat.map_or(0, |s| s.total_term_freq),
+            Err(error) => {
+                self.failed.borrow_mut().get_or_insert(error);
+                0
             }
-        })
+        }
     }
 
     fn join(&self, parts: &[&str]) -> String {
@@ -579,9 +580,8 @@ pub(crate) struct CheckerParams {
 /// Finds the best corrections of `tokens`.
 pub(crate) fn get_corrections(
     tokens: &[quorix_query::SuggestToken],
-    gens: &[DirectGenerator],
+    gens: &[DirectGenerator<'_>],
     analyzers: &AnalyzerRegistry,
-    shard: &ShardTerms<'_>,
     scorer: &WordScorer<'_>,
     params: &CheckerParams,
 ) -> QuorixResult<CheckResult> {
@@ -631,7 +631,7 @@ pub(crate) fn get_corrections(
     }
     for set in &mut sets {
         for gen_ in gens {
-            gen_.draw_candidates(set, shard.max_doc, analyzers)?;
+            gen_.draw_candidates(set, analyzers)?;
         }
         if set.candidates.len() > params.num_corrections {
             set.candidates
@@ -662,6 +662,9 @@ pub(crate) fn get_corrections(
     };
     let mut path: Vec<&Candidate> = sets.iter().map(|s| &s.original).collect();
     search.find(&sets, &mut path, 0, num_misspellings.max(1), 0.0);
+    if let Some(error) = scorer.failed.take() {
+        return Err(error);
+    }
     let mut corrections = search.top;
     corrections.sort_by(|a, b| cmp_corrections(b, a));
     Ok(CheckResult {

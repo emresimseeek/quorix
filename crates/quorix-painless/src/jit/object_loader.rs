@@ -221,6 +221,10 @@ fn build_host_isa() -> CodeSlabResult<OwnedTargetIsa> {
             flag_builder
                 .set("use_colocated_libcalls", "false")
                 .map_err(|err| format!("Cranelift flag error: {err}"))?;
+            // The default is no optimization at all.
+            flag_builder
+                .set("opt_level", "speed")
+                .map_err(|err| format!("Cranelift flag error: {err}"))?;
             if cfg!(target_arch = "x86_64") {
                 flag_builder
                     .set("is_pic", "true")

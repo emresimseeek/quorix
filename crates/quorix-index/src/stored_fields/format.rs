@@ -703,7 +703,7 @@ impl StoredFieldsHeader {
         let expected_data_offset = u64::from(block_count)
             .checked_mul(BLOCK_INDEX_ENTRY_LEN as u64)
             .and_then(|len| expected_index_offset.checked_add(len))
-            .ok_or(StoredFieldsError::InvalidHeaderBounds {
+            .ok_or_else(|| StoredFieldsError::InvalidHeaderBounds {
                 reason: "expected data_offset overflow".to_owned(),
             })?;
         if data_offset != expected_data_offset {

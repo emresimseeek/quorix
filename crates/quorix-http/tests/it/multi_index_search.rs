@@ -247,6 +247,7 @@ async fn point_in_time_search_supports_all_options() {
     });
     let (status, found) = node.call("POST", "/_search", &body.to_string()).await;
     assert_eq!(status, StatusCode::OK, "{found}");
+    assert_eq!(found["pit_id"], pit["id"]);
     assert_eq!(ids(&found), ["0", "2", "4"]);
     assert_eq!(found["hits"]["hits"][0]["_index"], "a1");
     assert_eq!(found["hits"]["hits"][0]["_version"], 1);
@@ -731,6 +732,8 @@ async fn keyword_indices_take_no_part_in_the_statistics_of_a_text_field() {
             json!({"match_phrase": {"m": "red blue"}}),
             &[("ka10", 0.4494)],
         ),
+        // The shard of `kb` has no positions and fails, but only after the statistics.
+        (json!({"span_term": {"m": "red"}}), &[("ka0", 0.4092)]),
     ] {
         let body = json!({"size": 30, "_source": false, "query": query}).to_string();
         let path = "/ka,kb/_search?search_type=dfs_query_then_fetch";

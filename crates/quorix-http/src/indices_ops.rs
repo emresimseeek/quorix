@@ -1,17 +1,14 @@
-//! extended Indices, `_field_caps`, `_validate/query`, `_explain`, and
-//! `_termvectors` / `_mtermvectors` engine operations.
+//! extended Indices, `_field_caps`, `_validate/query` and `_explain` engine operations.
 //!
 //! All methods operate strictly over [`SingleNodeEngine`] with zero `unsafe`,
 //! zero `sonic_rs::Value` / `serde_json::Value` DOM allocations, and fail-closed
-//! [`SecurityContext`] FLS filtering on `_field_caps`, `_mapping/field/{fields}`,
-//! and `_termvectors` / `_mtermvectors`.
+//! [`SecurityContext`] FLS filtering on `_field_caps` and `_mapping/field/{fields}`.
 
 #![deny(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use quorix_analysis::{AnalyzeRequest, AnalyzeText};
 use quorix_common::{
     ClusterStateDelta, FieldMapping, FieldType, IndexMetadata, IndexSettings, IndexSettingsUpdate,
     QuorixError, QuorixResult, SecurityContext, wildcard_match,
@@ -22,7 +19,6 @@ use quorix_search::{ScoreExplanation, explain_hit};
 
 use crate::engine::{RefreshPolicy, SingleNodeEngine, WriteOptions, validate_index_name};
 use crate::json_out::{write_i64, write_key, write_u64};
-use crate::sax::{ArenaValue, DocArenaPool, parse_document_dedup};
 
 /// Sentinel prefix used on `QuorixError::IllegalArgument` when rejecting ops on a closed index
 /// so [`crate::admin_handler::UnifiedHttpHandler`] can emit the exact OpenSearch
@@ -268,7 +264,6 @@ pub struct FieldCapEntry {
     pub field_type: String,
     pub searchable: bool,
     pub aggregatable: bool,
-    pub metadata_field: bool,
     pub indices: Vec<String>,
     pub non_searchable_indices: Vec<String>,
     pub non_aggregatable_indices: Vec<String>,
@@ -328,64 +323,6 @@ pub struct ExplainDocResult {
     pub id: String,
     pub matched: bool,
     pub explanation: ScoreExplanation,
-}
-
-/// Single term entry for `_termvectors` / `_mtermvectors`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TermVectorTerm {
-    pub term: String,
-    pub term_freq: u64,
-    pub doc_freq: Option<u64>,
-    pub ttf: Option<u64>,
-    pub tokens: Vec<TermVectorToken>,
-}
-
-/// Single token occurrence for `_termvectors` / `_mtermvectors`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TermVectorToken {
-    pub position: u32,
-    pub start_offset: u32,
-    pub end_offset: u32,
-    /// Base64 payload when the field stores payloads.
-    pub payload: Option<String>,
-}
-
-/// Per-field term vector output.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FieldTermVector {
-    pub field: String,
-    pub doc_count: u64,
-    pub sum_total_term_freq: u64,
-    pub sum_doc_freq: u64,
-    pub terms: Vec<TermVectorTerm>,
-}
-
-/// Result of `_termvectors` for a single document.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TermVectorsResult {
-    pub index: String,
-    pub id: Option<String>,
-    pub version: Option<u64>,
-    pub found: bool,
-    pub took_ms: u64,
-    pub term_vectors: Vec<FieldTermVector>,
-}
-
-/// Request options for `_termvectors` / `_mtermvectors`.
-#[derive(Debug, Clone)]
-pub struct TermVectorsRequest {
-    pub index: String,
-    pub id: Option<String>,
-    /// `routing` of the request.
-    pub routing: Option<String>,
-    pub inline_doc: Option<Vec<u8>>,
-    pub fields: Option<Vec<String>>,
-    pub positions: bool,
-    pub offsets: bool,
-    pub payloads: bool,
-    pub field_statistics: bool,
-    pub term_statistics: bool,
-    pub realtime: bool,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -711,54 +648,26 @@ fn build_resize_create_body(
     Ok((bytes, blocks))
 }
 
-fn build_metadata_fields() -> [(&'static str, &'static str, bool, bool); 6] {
+fn build_metadata_fields() -> [(&'static str, &'static str, bool, bool); 12] {
     [
+        (
+            "_data_stream_timestamp",
+            "_data_stream_timestamp",
+            false,
+            false,
+        ),
+        ("_doc_count", "long", false, false),
+        ("_feature", "_feature", false, false),
+        ("_field_names", "_field_names", true, false),
         ("_id", "_id", true, true),
+        ("_ignored", "_ignored", true, false),
         ("_index", "_index", true, true),
+        ("_nested_path", "_nested_path", true, false),
+        ("_routing", "_routing", true, false),
         ("_seq_no", "_seq_no", true, true),
-        ("_primary_term", "_primary_term", true, true),
         ("_source", "_source", false, false),
-        ("_version", "_version", true, true),
+        ("_version", "_version", false, false),
     ]
-}
-
-fn extract_string_field_values(val: &ArenaValue<'_>, out: &mut Vec<String>) {
-    match val {
-        ArenaValue::Str(s) => out.push((*s).to_owned()),
-        ArenaValue::Number(n) => out.push(n.as_raw_str().to_owned()),
-        ArenaValue::Bool(b) => out.push(if *b {
-            "true".to_owned()
-        } else {
-            "false".to_owned()
-        }),
-        ArenaValue::Array(items) => {
-            for item in items.iter() {
-                extract_string_field_values(item, out);
-            }
-        }
-        ArenaValue::Null | ArenaValue::Object(_) => {}
-    }
-}
-
-fn flatten_doc_text_fields<'a>(
-    prefix: &str,
-    obj: &crate::sax::DedupObject<'a>,
-    out: &mut BTreeMap<String, Vec<String>>,
-) {
-    for field in obj.iter() {
-        let key = if prefix.is_empty() {
-            field.key.to_owned()
-        } else {
-            format!("{prefix}.{}", field.key)
-        };
-        match &field.value {
-            ArenaValue::Object(child) => flatten_doc_text_fields(&key, child, out),
-            other => {
-                let entry = out.entry(key).or_default();
-                extract_string_field_values(other, entry);
-            }
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1230,7 +1139,6 @@ impl SingleNodeEngine {
             non_searchable_indices: BTreeSet<String>,
             aggregatable_indices: BTreeSet<String>,
             non_aggregatable_indices: BTreeSet<String>,
-            metadata_field: bool,
             meta: BTreeMap<String, BTreeSet<String>>,
         }
 
@@ -1249,7 +1157,6 @@ impl SingleNodeEngine {
                 .or_default()
                 .entry(ftype.to_owned())
                 .or_default();
-            acc.metadata_field = true;
             for idx in &all_indices {
                 if searchable {
                     acc.searchable_indices.insert(idx.clone());
@@ -1382,7 +1289,6 @@ impl SingleNodeEngine {
                         field_type: ftype,
                         searchable,
                         aggregatable,
-                        metadata_field: acc.metadata_field,
                         indices: indices.into_iter().collect(),
                         non_searchable_indices: acc.non_searchable_indices.into_iter().collect(),
                         non_aggregatable_indices: acc
@@ -1612,302 +1518,6 @@ impl SingleNodeEngine {
             id: id.to_owned(),
             matched,
             explanation,
-        })
-    }
-
-    /// Computes real-time analyzed term vectors for a stored document (`id`) or inline document
-    /// (`inline_doc`), strictly honoring FLS via `sec`.
-    pub fn term_vectors(
-        &self,
-        req: &TermVectorsRequest,
-        sec: &SecurityContext,
-    ) -> QuorixResult<TermVectorsResult> {
-        let shard = self.shard(&req.index)?;
-        let routing = self.read_routing(&req.index, req.routing.as_deref())?;
-        let sec = self.index_security(sec, &shard.name);
-        // Rules are applied to segments: a user with rules sees refreshed documents only.
-        let limited = if sec.access.is_some() && !sec.hides_nothing() {
-            let scope = Arc::new(self.open_targets(std::slice::from_ref(&shard.name))?);
-            Some(self.limit_scope(scope, &sec)?)
-        } else {
-            None
-        };
-        let limited_doc = match (&limited, &req.id) {
-            (Some(_), Some(id)) if req.inline_doc.is_none() => {
-                self.get_limited_doc(&shard.name, id, &sec)?
-            }
-            _ => None,
-        };
-        let (index_name, doc_count, meta, doc_opt) = {
-            let mut state = Self::lock(&shard);
-            check_read_allowed(&state.metadata)?;
-            let index_name = shard.name.clone();
-            let doc_count: u64 = state.segments.iter().map(|s| u64::from(s.doc_count)).sum();
-            let meta = Arc::clone(&state.metadata);
-            let doc_opt = if let Some(inline) = &req.inline_doc {
-                Some((None, inline.clone()))
-            } else if limited.is_some() {
-                limited_doc.map(|doc| (Some(doc.version), doc.source.to_vec()))
-            } else if let Some(id) = &req.id {
-                crate::routing_ops::check_read(&meta, id, routing.as_deref())?;
-                Self::read_locked(
-                    &shard,
-                    &mut state,
-                    id,
-                    req.realtime,
-                    &SecurityContext::unrestricted(),
-                )?
-                .filter(|doc| {
-                    !crate::routing_ops::misrouted(
-                        &meta,
-                        id,
-                        doc.routing.as_deref(),
-                        routing.as_deref(),
-                    )
-                })
-                .map(|doc| (Some(doc.version), doc.source.to_vec()))
-            } else {
-                None
-            };
-            (index_name, doc_count, meta, doc_opt)
-        };
-
-        let Some((version, source_bytes)) = doc_opt else {
-            return Ok(TermVectorsResult {
-                index: index_name,
-                id: req.id.clone(),
-                version: None,
-                found: false,
-                took_ms: 0,
-                term_vectors: Vec::new(),
-            });
-        };
-
-        let mut arena = DocArenaPool::new();
-        let parsed = parse_document_dedup(&source_bytes, &mut arena)?;
-        let mut flat_values: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        flatten_doc_text_fields("", &parsed.root, &mut flat_values);
-
-        let index_analyzers = self.analyzers_for_index(&index_name);
-        let mut term_vectors = Vec::new();
-        for (field, values) in flat_values {
-            // Hidden and masked fields have no term vectors.
-            if !sec.can_access_field_unmasked(&field) {
-                continue;
-            }
-            if let Some(filter) = &req.fields
-                && !matches_any_glob(&field, filter)
-            {
-                continue;
-            }
-            let analyzer_name = meta
-                .mapping
-                .get_field_path(&field)
-                .and_then(|fm| fm.analyzer.clone())
-                .unwrap_or_else(|| {
-                    if meta
-                        .mapping
-                        .get_field_path(&field)
-                        .is_some_and(|fm| matches!(fm.field_type, FieldType::Keyword))
-                    {
-                        "keyword".to_owned()
-                    } else {
-                        "standard".to_owned()
-                    }
-                });
-
-            let stores_payload = req.payloads
-                && meta
-                    .mapping
-                    .get_field_path(&field)
-                    .and_then(quorix_index::field_term_vector)
-                    .is_some_and(|mode| mode.contains("payloads"))
-                && index_analyzers.stores_type_payload(&analyzer_name);
-            let mut by_term: BTreeMap<String, Vec<TermVectorToken>> = BTreeMap::new();
-            let mut sum_ttf = 0u64;
-            let mut base_pos = 0u32;
-            let mut base_offset = 0u32;
-            for val in &values {
-                let analyze_req = AnalyzeRequest {
-                    text: Some(AnalyzeText::Single(val.clone())),
-                    analyzer: Some(analyzer_name.clone()),
-                    tokenizer: None,
-                    filter: None,
-                    char_filter: None,
-                    field: None,
-                    normalizer: None,
-                    explain: Some(false),
-                    attributes: None,
-                };
-                if let Ok(resp) = index_analyzers.analyze(&analyze_req)
-                    && let Some(tokens) = resp.tokens
-                {
-                    let mut max_pos = base_pos;
-                    for tok in tokens {
-                        let payload = stores_payload.then(|| {
-                            crate::xcontent::base64::encode_base64(tok.token_type.as_bytes())
-                        });
-                        let pos = base_pos.saturating_add(tok.position);
-                        if pos >= max_pos {
-                            max_pos = pos.saturating_add(1);
-                        }
-                        let token_entry = TermVectorToken {
-                            position: pos,
-                            start_offset: base_offset.saturating_add(tok.start_offset),
-                            end_offset: base_offset.saturating_add(tok.end_offset),
-                            payload,
-                        };
-                        by_term.entry(tok.token).or_default().push(token_entry);
-                        sum_ttf += 1;
-                    }
-                    base_pos = max_pos;
-                }
-                base_offset = base_offset.saturating_add(val.len() as u32 + 1);
-            }
-
-            let (
-                index_stats_doc_freq,
-                index_stats_ttf,
-                index_sum_doc_freq,
-                index_sum_ttf,
-                index_doc_count,
-            ) = if req.field_statistics || req.term_statistics {
-                let mut term_df: BTreeMap<String, u64> = BTreeMap::new();
-                let mut term_ttf: BTreeMap<String, u64> = BTreeMap::new();
-                let mut total_docs_with_field = 0u64;
-                let raw_sec = SecurityContext::unrestricted();
-                let all_sources: Vec<Vec<u8>> = if let Some((scope, sec)) = &limited {
-                    let mut srcs = Vec::new();
-                    for seg in &scope.snapshot.segments {
-                        let ids: Vec<u32> = (0..seg.effective_live_docs(sec).max_doc()).collect();
-                        let fetched =
-                            futures_lite_block_on_stored_sources(seg.as_ref(), &ids, sec)?;
-                        srcs.extend(fetched.into_iter().flatten().map(|s| s.to_vec()));
-                    }
-                    srcs
-                } else {
-                    let state = Self::lock(&shard);
-                    let mut srcs = Vec::new();
-                    for seg in &state.segments {
-                        let n = seg.doc_count;
-                        if n == 0 {
-                            continue;
-                        }
-                        let ids: Vec<u32> = (0..n).collect();
-                        if let Ok(fetched) = futures_lite_block_on_stored_sources(
-                            seg.reader.as_ref(),
-                            &ids,
-                            &raw_sec,
-                        ) {
-                            for s in fetched.into_iter().flatten() {
-                                srcs.push(s.to_vec());
-                            }
-                        }
-                    }
-                    if req.realtime {
-                        let vmap = shard.pool.live_version_map();
-                        for (pid, p) in &state.pending {
-                            if !vmap.get(pid).is_some_and(|e| e.deleted) {
-                                srcs.push(p.source.to_vec());
-                            }
-                        }
-                    }
-                    srcs
-                };
-                let mut scan_arena = DocArenaPool::new();
-                for src_bytes in &all_sources {
-                    let Ok(doc_parsed) = parse_document_dedup(src_bytes, &mut scan_arena) else {
-                        continue;
-                    };
-                    let mut doc_fields: BTreeMap<String, Vec<String>> = BTreeMap::new();
-                    flatten_doc_text_fields("", &doc_parsed.root, &mut doc_fields);
-                    let Some(fvals) = doc_fields.get(&field) else {
-                        continue;
-                    };
-                    total_docs_with_field += 1;
-                    let mut seen_in_doc: BTreeSet<String> = BTreeSet::new();
-                    for fv in fvals {
-                        let a_req = AnalyzeRequest {
-                            text: Some(AnalyzeText::Single(fv.clone())),
-                            analyzer: Some(analyzer_name.clone()),
-                            tokenizer: None,
-                            filter: None,
-                            char_filter: None,
-                            field: None,
-                            normalizer: None,
-                            explain: Some(false),
-                            attributes: None,
-                        };
-                        if let Ok(resp) = index_analyzers.analyze(&a_req)
-                            && let Some(tokens) = resp.tokens
-                        {
-                            for tok in tokens {
-                                *term_ttf.entry(tok.token.clone()).or_insert(0) += 1;
-                                if seen_in_doc.insert(tok.token.clone()) {
-                                    *term_df.entry(tok.token).or_insert(0) += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-                let sdf: u64 = term_df.values().sum();
-                let sttf: u64 = term_ttf.values().sum();
-                (term_df, term_ttf, sdf, sttf, total_docs_with_field)
-            } else {
-                (BTreeMap::new(), BTreeMap::new(), 0, 0, doc_count)
-            };
-
-            let mut terms = Vec::with_capacity(by_term.len());
-            for (term, tokens) in by_term {
-                let term_freq = tokens.len() as u64;
-                let kept_tokens = if req.positions || req.offsets {
-                    tokens
-                } else {
-                    Vec::new()
-                };
-                let doc_freq = req
-                    .term_statistics
-                    .then(|| index_stats_doc_freq.get(&term).copied().unwrap_or(1));
-                let ttf = req
-                    .term_statistics
-                    .then(|| index_stats_ttf.get(&term).copied().unwrap_or(term_freq));
-                terms.push(TermVectorTerm {
-                    term,
-                    term_freq,
-                    doc_freq,
-                    ttf,
-                    tokens: kept_tokens,
-                });
-            }
-            let _ = sum_ttf;
-            term_vectors.push(FieldTermVector {
-                field,
-                doc_count: if req.field_statistics {
-                    index_doc_count.max(1)
-                } else {
-                    0
-                },
-                sum_total_term_freq: if req.field_statistics {
-                    index_sum_ttf
-                } else {
-                    0
-                },
-                sum_doc_freq: if req.field_statistics {
-                    index_sum_doc_freq
-                } else {
-                    0
-                },
-                terms,
-            });
-        }
-
-        Ok(TermVectorsResult {
-            index: index_name,
-            id: req.id.clone(),
-            version,
-            found: true,
-            took_ms: 0,
-            term_vectors,
         })
     }
 

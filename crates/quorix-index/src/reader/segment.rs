@@ -1404,6 +1404,12 @@ impl fmt::Debug for QsegSegmentReader {
 }
 
 impl QsegSegmentReader {
+    /// Bytes of the segment file.
+    #[must_use]
+    pub fn file_len(&self) -> u64 {
+        self.inner.qseg.file_len()
+    }
+
     /// Minimum and maximum of a field over every document the segment was written with,
     /// deleted ones included. `None` when the segment holds no such statistics.
     #[must_use]
@@ -1905,7 +1911,7 @@ impl SegmentReader for QsegSegmentReader {
         }
         let section = BkdSectionReader::open_from_qseg(&self.inner.qseg).ok()?;
         // Checksum and inner tree were verified once at open time.
-        let field_reader = section.field_unverified(field_id).ok()??;
+        let field_reader = section.field_verified_before(field_id).ok()??;
         let live_docs = self.effective_live_docs(sec);
         Some(ScopedBkdReader::new(field_reader, live_docs, sec.has_dls()))
     }
@@ -1918,7 +1924,7 @@ impl SegmentReader for QsegSegmentReader {
         }
         let section = BkdSectionReader::open_from_qseg(&self.inner.qseg).ok()?;
         // Checksum and inner tree were verified once at open time.
-        let field_reader = section.nd_field_unverified(field_id).ok()??;
+        let field_reader = section.nd_field_verified_before(field_id).ok()??;
         let live_docs = self.effective_live_docs(sec);
         Some(ScopedBkdNdReader::new(
             field_reader,

@@ -1,5 +1,5 @@
 //! HTTP handlers and unified dispatcher for all remaining `indices.*` operations
-//! plus `field_caps`, `explain`, `termvectors`, and `mtermvectors`.
+//! plus `field_caps` and `explain`.
 //!
 //! Uses streaming `sonic-rs` SAX parsing ([`crate::sax`]) and zero-DOM JSON writers
 //! ([`crate::json_out`]) exclusively.
@@ -16,14 +16,14 @@ use quorix_index::render_mapping_json;
 use quorix_search::ScoreExplanation;
 
 use crate::engine::SingleNodeEngine;
-use crate::indices_ops::{FieldCapEntry, TermVectorsRequest, TermVectorsResult};
+use crate::indices_ops::FieldCapEntry;
 use crate::json_out::{write_bool, write_f32, write_json_str, write_key, write_u64};
-use crate::sax::{ArenaValue, DocArenaPool, parse_document_dedup};
+use crate::sax::{DocArenaPool, parse_document_dedup};
 use crate::server::{FullBytesBody, HttpRequestContext, json_response};
 
-type Resp = Response<FullBytesBody>;
+pub(crate) type Resp = Response<FullBytesBody>;
 
-async fn blocking<T, Fun>(f: Fun) -> QuorixResult<T>
+pub(crate) async fn blocking<T, Fun>(f: Fun) -> QuorixResult<T>
 where
     T: Send + 'static,
     Fun: FnOnce() -> QuorixResult<T> + Send + 'static,
@@ -37,11 +37,11 @@ where
     }
 }
 
-fn ok_json(status: StatusCode, body: Vec<u8>) -> Resp {
+pub(crate) fn ok_json(status: StatusCode, body: Vec<u8>) -> Resp {
     json_response(status, Bytes::from(body))
 }
 
-fn required_param(ctx: &HttpRequestContext, name: &str) -> QuorixResult<String> {
+pub(crate) fn required_param(ctx: &HttpRequestContext, name: &str) -> QuorixResult<String> {
     ctx.matched
         .param(name)
         .map(str::to_owned)
@@ -143,82 +143,6 @@ fn write_explanation(out: &mut Vec<u8>, exp: &ScoreExplanation) {
     out.extend_from_slice(b"]}");
 }
 
-fn write_term_vectors_result(out: &mut Vec<u8>, res: &TermVectorsResult) {
-    out.extend_from_slice(b"{\"_index\":");
-    write_json_str(out, &res.index);
-    if let Some(id) = &res.id {
-        out.extend_from_slice(b",\"_id\":");
-        write_json_str(out, id);
-    }
-    if let Some(ver) = res.version {
-        out.extend_from_slice(b",\"_version\":");
-        write_u64(out, ver);
-    } else if !res.found {
-        out.extend_from_slice(b",\"_version\":0");
-    }
-    out.extend_from_slice(b",\"found\":");
-    write_bool(out, res.found);
-    out.extend_from_slice(b",\"took\":");
-    write_u64(out, res.took_ms);
-    if !res.found {
-        out.push(b'}');
-        return;
-    }
-    out.extend_from_slice(b",\"term_vectors\":{");
-    for (fi, ftv) in res.term_vectors.iter().enumerate() {
-        if fi > 0 {
-            out.push(b',');
-        }
-        write_key(out, &ftv.field);
-        out.extend_from_slice(b"{\"field_statistics\":{\"sum_doc_freq\":");
-        write_u64(out, ftv.sum_doc_freq);
-        out.extend_from_slice(b",\"doc_count\":");
-        write_u64(out, ftv.doc_count);
-        out.extend_from_slice(b",\"sum_ttf\":");
-        write_u64(out, ftv.sum_total_term_freq);
-        out.extend_from_slice(b"},\"terms\":{");
-        for (ti, term) in ftv.terms.iter().enumerate() {
-            if ti > 0 {
-                out.push(b',');
-            }
-            write_key(out, &term.term);
-            out.extend_from_slice(b"{\"term_freq\":");
-            write_u64(out, term.term_freq);
-            if let Some(df) = term.doc_freq {
-                out.extend_from_slice(b",\"doc_freq\":");
-                write_u64(out, df);
-            }
-            if let Some(ttf) = term.ttf {
-                out.extend_from_slice(b",\"ttf\":");
-                write_u64(out, ttf);
-            }
-            if !term.tokens.is_empty() {
-                out.extend_from_slice(b",\"tokens\":[");
-                for (ki, tok) in term.tokens.iter().enumerate() {
-                    if ki > 0 {
-                        out.push(b',');
-                    }
-                    out.extend_from_slice(b"{\"position\":");
-                    write_u64(out, u64::from(tok.position));
-                    out.extend_from_slice(b",\"start_offset\":");
-                    write_u64(out, u64::from(tok.start_offset));
-                    out.extend_from_slice(b",\"end_offset\":");
-                    write_u64(out, u64::from(tok.end_offset));
-                    if let Some(payload) = &tok.payload {
-                        out.extend_from_slice(b",\"payload\":");
-                        write_json_str(out, payload);
-                    }
-                    out.push(b'}');
-                }
-                out.push(b']');
-            }
-            out.push(b'}');
-        }
-        out.extend_from_slice(b"}}");
-    }
-    out.extend_from_slice(b"}}");
-}
-
 /// Extracts the inner `query` JSON slice from a body (`{"query": {...}}` or raw query object),
 /// returning `{"match_all":{}}` if empty. Uses zero DOM allocations.
 fn extract_query_json_slice(ctx: &HttpRequestContext) -> QuorixResult<String> {
@@ -251,246 +175,6 @@ fn extract_query_json_slice(ctx: &HttpRequestContext) -> QuorixResult<String> {
     Ok("{\"match_all\":{}}".to_owned())
 }
 
-type InlineDocAndFields = (Option<Vec<u8>>, Option<Vec<String>>);
-
-/// Extracts the `doc` object raw JSON bytes from a `_termvectors` request body if present.
-fn extract_inline_doc_and_fields(body: &[u8]) -> QuorixResult<InlineDocAndFields> {
-    if body.iter().all(u8::is_ascii_whitespace) {
-        return Ok((None, None));
-    }
-    let mut arena = DocArenaPool::new();
-    let parsed = parse_document_dedup(body, &mut arena)?;
-    let inline_doc = parsed.root.get("doc").map(|val| {
-        let mut out = Vec::new();
-        crate::json_out::write_arena_value(&mut out, val);
-        out
-    });
-    let fields = parsed.root.get("fields").and_then(|val| match val {
-        ArenaValue::Array(items) => {
-            let mut list = Vec::with_capacity(items.len());
-            for item in items.iter() {
-                if let ArenaValue::Str(s) = item {
-                    list.push((*s).to_owned());
-                }
-            }
-            Some(list)
-        }
-        ArenaValue::Str(s) => Some(split_csv(Some(s))),
-        _ => None,
-    });
-    Ok((inline_doc, fields))
-}
-
-/// Fields an item of `docs` of a multi term vectors request may carry.
-const MTV_ITEM_KEYS: &[&str] = &[
-    "_index",
-    "_id",
-    "doc",
-    "fields",
-    "field_statistics",
-    "offsets",
-    "positions",
-    "payloads",
-    "preference",
-    "routing",
-    "term_statistics",
-    "version",
-    "version_type",
-    "filter",
-    "per_field_analyzer",
-    "realtime",
-];
-
-#[allow(clippy::too_many_arguments)]
-fn parse_mtermvectors_requests(
-    default_index: Option<&str>,
-    body: &[u8],
-    default_positions: bool,
-    default_offsets: bool,
-    default_field_stats: bool,
-    default_term_stats: bool,
-    default_realtime: bool,
-    default_routing: Option<&str>,
-) -> QuorixResult<Vec<TermVectorsRequest>> {
-    if body.iter().all(u8::is_ascii_whitespace) {
-        return Ok(Vec::new());
-    }
-    let default_payloads = true;
-    let mut arena = DocArenaPool::new();
-    let parsed = parse_document_dedup(body, &mut arena)?;
-    let mut reqs = Vec::new();
-    if let Some(ArenaValue::Array(docs)) = parsed.root.get("docs") {
-        for item in docs.iter() {
-            let ArenaValue::Object(obj) = item else {
-                continue;
-            };
-            for field in obj.iter() {
-                if !MTV_ITEM_KEYS.contains(&field.key) {
-                    return Err(QuorixError::Parsing {
-                        reason: format!(
-                            "failed to parse term vectors request. unknown field [{}]",
-                            field.key
-                        ),
-                        line: None,
-                        col: None,
-                        caused_by: None,
-                    });
-                }
-            }
-            let index = obj
-                .get("_index")
-                .and_then(|v| match v {
-                    ArenaValue::Str(s) => Some(*s),
-                    _ => None,
-                })
-                .or(default_index)
-                .ok_or_else(|| QuorixError::IllegalArgument {
-                    reason: "mtermvectors item missing required [_index]".to_owned(),
-                })?
-                .to_owned();
-            let id = obj.get("_id").and_then(|v| match v {
-                ArenaValue::Str(s) => Some((*s).to_owned()),
-                _ => None,
-            });
-            let routing = obj
-                .get("routing")
-                .and_then(|v| match v {
-                    ArenaValue::Str(s) => Some((*s).to_owned()),
-                    _ => None,
-                })
-                .or_else(|| default_routing.map(str::to_owned));
-            let inline_doc = obj.get("doc").map(|v| {
-                let mut buf = Vec::new();
-                crate::json_out::write_arena_value(&mut buf, v);
-                buf
-            });
-            let fields = obj.get("fields").and_then(|v| match v {
-                ArenaValue::Array(arr) => {
-                    let mut list = Vec::new();
-                    for f in arr.iter() {
-                        if let ArenaValue::Str(s) = f {
-                            list.push((*s).to_owned());
-                        }
-                    }
-                    Some(list)
-                }
-                ArenaValue::Str(s) => Some(split_csv(Some(s))),
-                _ => None,
-            });
-            let term_statistics = obj
-                .get("term_statistics")
-                .and_then(ArenaValue::as_bool)
-                .unwrap_or(default_term_stats);
-            let field_statistics = obj
-                .get("field_statistics")
-                .and_then(ArenaValue::as_bool)
-                .unwrap_or(default_field_stats);
-            let positions = obj
-                .get("positions")
-                .and_then(ArenaValue::as_bool)
-                .unwrap_or(default_positions);
-            let offsets = obj
-                .get("offsets")
-                .and_then(ArenaValue::as_bool)
-                .unwrap_or(default_offsets);
-            let payloads = obj
-                .get("payloads")
-                .and_then(ArenaValue::as_bool)
-                .unwrap_or(default_payloads);
-            let realtime = obj
-                .get("realtime")
-                .and_then(ArenaValue::as_bool)
-                .unwrap_or(default_realtime);
-            reqs.push(TermVectorsRequest {
-                index,
-                id,
-                routing,
-                inline_doc,
-                fields,
-                positions,
-                offsets,
-                payloads,
-                field_statistics,
-                term_statistics,
-                realtime,
-            });
-        }
-    } else if let Some(ArenaValue::Array(ids)) = parsed.root.get("ids") {
-        let index = default_index
-            .ok_or_else(|| QuorixError::IllegalArgument {
-                reason: "mtermvectors with [ids] requires an index in the URL path".to_owned(),
-            })?
-            .to_owned();
-        let params_obj = parsed.root.get("parameters").and_then(|v| match v {
-            ArenaValue::Object(o) => Some(o),
-            _ => None,
-        });
-        let fields = params_obj
-            .and_then(|o| o.get("fields"))
-            .and_then(|v| match v {
-                ArenaValue::Array(arr) => {
-                    let mut list = Vec::new();
-                    for f in arr.iter() {
-                        if let ArenaValue::Str(s) = f {
-                            list.push((*s).to_owned());
-                        }
-                    }
-                    Some(list)
-                }
-                ArenaValue::Str(s) => Some(split_csv(Some(s))),
-                _ => None,
-            });
-        let term_statistics = params_obj
-            .and_then(|o| o.get("term_statistics"))
-            .and_then(ArenaValue::as_bool)
-            .unwrap_or(default_term_stats);
-        let field_statistics = params_obj
-            .and_then(|o| o.get("field_statistics"))
-            .and_then(ArenaValue::as_bool)
-            .unwrap_or(default_field_stats);
-        let positions = params_obj
-            .and_then(|o| o.get("positions"))
-            .and_then(ArenaValue::as_bool)
-            .unwrap_or(default_positions);
-        let offsets = params_obj
-            .and_then(|o| o.get("offsets"))
-            .and_then(ArenaValue::as_bool)
-            .unwrap_or(default_offsets);
-        let payloads = params_obj
-            .and_then(|o| o.get("payloads"))
-            .and_then(ArenaValue::as_bool)
-            .unwrap_or(default_payloads);
-        let realtime = params_obj
-            .and_then(|o| o.get("realtime"))
-            .and_then(ArenaValue::as_bool)
-            .unwrap_or(default_realtime);
-        for item in ids.iter() {
-            if let ArenaValue::Str(id) = item {
-                reqs.push(TermVectorsRequest {
-                    index: index.clone(),
-                    id: Some((*id).to_owned()),
-                    routing: params_obj
-                        .and_then(|o| o.get("routing"))
-                        .and_then(|v| match v {
-                            ArenaValue::Str(s) => Some((*s).to_owned()),
-                            _ => None,
-                        })
-                        .or_else(|| default_routing.map(str::to_owned)),
-                    inline_doc: None,
-                    fields: fields.clone(),
-                    positions,
-                    offsets,
-                    payloads,
-                    field_statistics,
-                    term_statistics,
-                    realtime,
-                });
-            }
-        }
-    }
-    Ok(reqs)
-}
-
 /// Dispatches all remaining `indices.*` operations plus `field_caps`, `explain`,
 /// `termvectors`, and `mtermvectors`.
 ///
@@ -518,8 +202,8 @@ pub async fn dispatch_indices_extended(
         "indices.get_upgrade" => Some(op_get_upgrade(engine, ctx).await),
         "field_caps" => Some(op_field_caps(engine, ctx).await),
         "explain" => Some(op_explain(engine, ctx).await),
-        "termvectors" => Some(op_termvectors(engine, ctx).await),
-        "mtermvectors" => Some(op_mtermvectors(engine, ctx).await),
+        "termvectors" => Some(crate::term_vectors::op_termvectors(engine, ctx).await),
+        "mtermvectors" => Some(crate::term_vectors::op_mtermvectors(engine, ctx).await),
         _ => None,
     }
 }
@@ -1325,24 +1009,11 @@ async fn op_field_caps(
     ctx: &HttpRequestContext,
 ) -> QuorixResult<Resp> {
     let expr = ctx.matched.param("index").map(str::to_owned);
-    let mut patterns = split_csv(ctx.query.extra.get("fields").map(String::as_str));
-    if patterns.is_empty() && !ctx.effective_body.iter().all(u8::is_ascii_whitespace) {
-        let mut arena = DocArenaPool::new();
-        if let Ok(parsed) = parse_document_dedup(&ctx.effective_body, &mut arena)
-            && let Some(val) = parsed.root.get("fields")
-        {
-            match val {
-                ArenaValue::Array(items) => {
-                    for item in items.iter() {
-                        if let ArenaValue::Str(s) = item {
-                            patterns.push((*s).to_owned());
-                        }
-                    }
-                }
-                ArenaValue::Str(s) => patterns.extend(split_csv(Some(s))),
-                _ => {}
-            }
-        }
+    let patterns = split_csv(ctx.query.extra.get("fields").map(String::as_str));
+    if patterns.is_empty() {
+        return Err(QuorixError::IllegalArgument {
+            reason: "specified fields can't be null or empty".to_owned(),
+        });
     }
     for key in ctx.query.extra.keys() {
         if !matches!(
@@ -1378,13 +1049,16 @@ async fn op_field_caps(
     let (indices, mut caps) = blocking(move || {
         let mut targets = eng.resolve_indices(expr.as_deref(), false, true)?;
         if let Some(query) = index_filter {
-            // An index stays when the filter matches at least one of its documents.
+            // An index leaves when the filter can match nothing in it. A filter that merely finds
+            // no document keeps it.
             let mut kept = Vec::with_capacity(targets.len());
             for target in targets {
                 let request = quorix_search::CountRequest::new(query.clone());
                 let hits =
                     eng.count_with_security(std::slice::from_ref(&target), &request, &sec)?;
-                if hits.response.count > 0 {
+                if hits.response.count > 0
+                    || !crate::can_match::matches_nothing(&eng, &target, &query, &sec)?
+                {
                     kept.push(target);
                 }
             }
@@ -1425,9 +1099,15 @@ fn index_filter_from_body(body: &[u8]) -> QuorixResult<Option<quorix_query::Quer
         return Ok(None);
     }
     let mut arena = DocArenaPool::new();
-    let Ok(parsed) = parse_document_dedup(body, &mut arena) else {
-        return Ok(None);
-    };
+    let parsed = parse_document_dedup(body, &mut arena)?;
+    if let Some(other) = parsed.root.iter().find(|f| f.key != "index_filter") {
+        return Err(QuorixError::Parsing {
+            reason: format!("request does not support [{}]", other.key),
+            line: None,
+            col: None,
+            caused_by: None,
+        });
+    }
     let Some(filter) = parsed.root.get("index_filter") else {
         return Ok(None);
     };
@@ -1467,7 +1147,6 @@ fn add_unmapped_field_caps(
                     field_type: "unmapped".to_owned(),
                     searchable: false,
                     aggregatable: false,
-                    metadata_field: false,
                     indices: missing,
                     non_searchable_indices: Vec::new(),
                     non_aggregatable_indices: Vec::new(),
@@ -1492,9 +1171,6 @@ fn write_field_cap_entry(
     write_bool(out, entry.searchable);
     out.extend_from_slice(b",\"aggregatable\":");
     write_bool(out, entry.aggregatable);
-    if entry.metadata_field {
-        out.extend_from_slice(b",\"metadata_field\":true");
-    }
     if multiple_types {
         out.extend_from_slice(b",\"indices\":");
         write_string_array(out, &entry.indices);
@@ -1597,6 +1273,19 @@ async fn op_explain(
 ) -> QuorixResult<Resp> {
     let index = required_param(ctx, "index")?;
     let id = required_param(ctx, "id")?;
+    let has_query = if ctx.effective_body.trim_ascii().is_empty() {
+        ctx.query.extra.get("q").is_some_and(|q| !q.is_empty())
+    } else {
+        let mut arena = DocArenaPool::new();
+        // What cannot be read is reported below.
+        parse_document_dedup(&ctx.effective_body, &mut arena)
+            .map_or(true, |parsed| parsed.root.iter().next().is_some())
+    };
+    if !has_query {
+        return Err(QuorixError::ActionRequestValidation {
+            reason: "Validation Failed: 1: query is missing;".to_owned(),
+        });
+    }
     let query_dsl = extract_query_json_slice(ctx)?;
     let eng = Arc::clone(engine);
     let sec = ctx.security_context.clone();
@@ -1731,124 +1420,5 @@ async fn op_get_upgrade(
         out.extend_from_slice(b",\"oldest_lucene_segment_version\":\"10.6.0\"}");
     }
     out.push(b'}');
-    Ok(ok_json(StatusCode::OK, out))
-}
-
-async fn op_termvectors(
-    engine: &Arc<SingleNodeEngine>,
-    ctx: &HttpRequestContext,
-) -> QuorixResult<Resp> {
-    let index = required_param(ctx, "index")?;
-    let id = ctx.matched.param("id").map(str::to_owned);
-    let positions = param_bool(&ctx.query.extra, "positions", true)?;
-    let offsets = param_bool(&ctx.query.extra, "offsets", true)?;
-    let payloads = param_bool(&ctx.query.extra, "payloads", true)?;
-    let field_statistics = param_bool(&ctx.query.extra, "field_statistics", true)?;
-    let term_statistics = param_bool(&ctx.query.extra, "term_statistics", false)?;
-    let realtime = param_bool(&ctx.query.extra, "realtime", true)?;
-    let query_fields = ctx.query.extra.get("fields").map(|s| split_csv(Some(s)));
-    let (inline_doc, body_fields) = extract_inline_doc_and_fields(&ctx.effective_body)?;
-    let req = TermVectorsRequest {
-        index,
-        id,
-        routing: ctx.query.extra.get("routing").cloned(),
-        inline_doc,
-        fields: body_fields.or(query_fields),
-        positions,
-        offsets,
-        payloads,
-        field_statistics,
-        term_statistics,
-        realtime,
-    };
-    let eng = Arc::clone(engine);
-    let sec = ctx.security_context.clone();
-    let res = blocking(move || eng.term_vectors(&req, &sec)).await?;
-    let mut out = Vec::with_capacity(256);
-    write_term_vectors_result(&mut out, &res);
-    Ok(ok_json(StatusCode::OK, out))
-}
-
-async fn op_mtermvectors(
-    engine: &Arc<SingleNodeEngine>,
-    ctx: &HttpRequestContext,
-) -> QuorixResult<Resp> {
-    let default_index = ctx.matched.param("index").map(str::to_owned);
-    let positions = param_bool(&ctx.query.extra, "positions", true)?;
-    let offsets = param_bool(&ctx.query.extra, "offsets", true)?;
-    let field_statistics = param_bool(&ctx.query.extra, "field_statistics", true)?;
-    let term_statistics = param_bool(&ctx.query.extra, "term_statistics", false)?;
-    let realtime = param_bool(&ctx.query.extra, "realtime", true)?;
-    let ids_body;
-    let body: &[u8] = match ctx.query.extra.get("ids") {
-        Some(ids) if ctx.effective_body.iter().all(u8::is_ascii_whitespace) => {
-            let list: Vec<&str> = ids.split(',').map(str::trim).collect();
-            ids_body = serde_json::json!({ "ids": list }).to_string();
-            ids_body.as_bytes()
-        }
-        _ => &ctx.effective_body,
-    };
-    let reqs = parse_mtermvectors_requests(
-        default_index.as_deref(),
-        body,
-        positions,
-        offsets,
-        field_statistics,
-        term_statistics,
-        realtime,
-        ctx.query.extra.get("routing").map(String::as_str),
-    )?;
-    let eng = Arc::clone(engine);
-    let sec = ctx.security_context.clone();
-    let results = blocking(move || {
-        let mut list = Vec::with_capacity(reqs.len());
-        for req in &reqs {
-            crate::access::check_expression(
-                &eng,
-                &sec,
-                &req.index,
-                &["indices:data/read/mtv[shard]"],
-            )?;
-            list.push(match eng.term_vectors(req, &sec) {
-                Ok(done) => Ok(done),
-                // An unknown index fails that document only.
-                Err(
-                    err @ (QuorixError::IndexNotFound { .. } | QuorixError::RoutingMissing { .. }),
-                ) => Err((req.index.clone(), req.id.clone(), err)),
-                Err(err) => return Err(err),
-            });
-        }
-        Ok(list)
-    })
-    .await?;
-    let error_trace = ctx.query.error_trace;
-    let mut out = Vec::with_capacity(256);
-    out.extend_from_slice(b"{\"docs\":[");
-    for (i, res) in results.iter().enumerate() {
-        if i > 0 {
-            out.push(b',');
-        }
-        match res {
-            Ok(res) => write_term_vectors_result(&mut out, res),
-            Err((index, id, err)) => {
-                out.extend_from_slice(b"{\"_index\":");
-                write_json_str(&mut out, index);
-                if let Some(id) = id {
-                    out.extend_from_slice(b",\"_id\":");
-                    write_json_str(&mut out, id);
-                }
-                out.extend_from_slice(b",\"error\":");
-                out.extend_from_slice(&crate::doc_reads::item_error_json(
-                    err,
-                    index,
-                    error_trace,
-                    false,
-                    true,
-                ));
-                out.push(b'}');
-            }
-        }
-    }
-    out.extend_from_slice(b"]}");
     Ok(ok_json(StatusCode::OK, out))
 }

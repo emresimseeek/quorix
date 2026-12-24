@@ -988,27 +988,6 @@ pub(crate) extern "C" fn helper_unbox(
     })
 }
 
-/// `extern "C"` helper: guarded 32-bit integer division/remainder.
-pub(crate) extern "C" fn helper_div_i32(
-    ctx_ptr: *mut ScriptVmCtx,
-    left: i32,
-    right: i32,
-    is_rem: i32,
-) -> i32 {
-    with_host(ctx_ptr, |ctx, _runtime| {
-        if right == 0 {
-            return ctx.set_error(ScriptError::DivisionByZero);
-        }
-        let value = if is_rem != 0 {
-            left.wrapping_rem(right)
-        } else {
-            left.wrapping_div(right)
-        };
-        ctx.ret_val = DefValue::from_i32(value);
-        SCRIPT_OK
-    })
-}
-
 /// `extern "C"` helper: guarded 64-bit integer division/remainder.
 pub(crate) extern "C" fn helper_div_i64(
     ctx_ptr: *mut ScriptVmCtx,

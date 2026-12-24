@@ -1,4 +1,4 @@
-//! Request parsing of the `phrase` suggester with the validation and error texts of OpenSearch.
+//! Request parsing of the `phrase`, `completion` and `term` suggesters with the validation and error texts of OpenSearch.
 
 use std::collections::BTreeMap;
 
@@ -6,6 +6,7 @@ use quorix_common::{CausedBy, QuorixError, QuorixResult};
 use quorix_search::{
     CollateOptions, CompletionFuzzy, CompletionSuggestSpec, DirectGeneratorSpec, PhraseSuggestSpec,
     RawContext, SmoothingModel, SpellDistance, SpellMode, SpellSort, SuggestHighlight,
+    TermSuggestSpec,
 };
 use serde_json::{Map, Value};
 
@@ -101,6 +102,120 @@ fn as_text(value: &Value) -> String {
         Value::String(s) => s.clone(),
         other => other.to_string(),
     }
+}
+
+fn as_mode(value: &Value) -> QuorixResult<SpellMode> {
+    match as_text(value).to_lowercase().as_str() {
+        "missing" => Ok(SpellMode::Missing),
+        "popular" => Ok(SpellMode::Popular),
+        "always" => Ok(SpellMode::Always),
+        other => Err(illegal(format!("Illegal suggest mode {other}"))),
+    }
+}
+
+fn as_sort(value: &Value) -> QuorixResult<SpellSort> {
+    match as_text(value).to_uppercase().as_str() {
+        "SCORE" => Ok(SpellSort::Score),
+        "FREQUENCY" => Ok(SpellSort::Frequency),
+        other => Err(illegal(format!(
+            "No enum constant org.opensearch.search.suggest.SortBy.{other}"
+        ))),
+    }
+}
+
+fn as_distance(value: &Value) -> QuorixResult<SpellDistance> {
+    match as_text(value).to_lowercase().as_str() {
+        "internal" => Ok(SpellDistance::Internal),
+        "damerau_levenshtein" => Ok(SpellDistance::DamerauLevenshtein),
+        "levenshtein" => Ok(SpellDistance::Levenshtein),
+        "jaro_winkler" => Ok(SpellDistance::JaroWinkler),
+        "ngram" => Ok(SpellDistance::NGram),
+        other => Err(illegal(format!("Illegal distance option {other}"))),
+    }
+}
+
+/// Reads a number of a term suggester and refuses it below `min`.
+fn at_least(value: &Value, min: i32, text: &str) -> QuorixResult<i32> {
+    match i32::try_from(as_int(value)?) {
+        Ok(n) if n >= min => Ok(n),
+        _ => Err(illegal(text)),
+    }
+}
+
+/// Reads a frequency: a share of the documents, or a whole number of them.
+fn as_frequency(value: &Value, name: &str) -> QuorixResult<f32> {
+    let n = as_f32(value)?;
+    if n < 0.0 {
+        Err(illegal(format!("{name} must be positive")))
+    } else if n > 1.0 && n.fract() != 0.0 {
+        Err(illegal(format!(
+            "if {name} is greater than 1, it must not be a fraction"
+        )))
+    } else {
+        Ok(n)
+    }
+}
+
+/// Parses the `term` object of a suggest clause.
+pub(crate) fn parse_term_suggester(value: &Value) -> QuorixResult<TermSuggestSpec> {
+    let Value::Object(object) = value else {
+        return Err(parsing("suggestion does not support [term]"));
+    };
+    let mut spec = TermSuggestSpec::default();
+    let mut field = None;
+    for (key, value) in object {
+        if matches!(value, Value::Object(_) | Value::Array(_) | Value::Null) {
+            return Err(parsing(format!(
+                "suggester[term] parsing failed on [{key}]"
+            )));
+        }
+        match key.as_str() {
+            "field" => field = Some(as_text(value)),
+            "analyzer" => spec.analyzer = Some(as_text(value)),
+            "size" => spec.size = at_least(value, 1, "size must be positive")? as usize,
+            "shard_size" => {
+                spec.shard_size = Some(at_least(value, 1, "shardSize must be positive")? as usize);
+            }
+            "suggest_mode" => spec.suggest_mode = as_mode(value)?,
+            "accuracy" => {
+                spec.accuracy = as_f32(value)?;
+                if !(0.0..=1.0).contains(&spec.accuracy) {
+                    return Err(illegal("accuracy must be between 0 and 1"));
+                }
+            }
+            "sort" => spec.sort = as_sort(value)?,
+            "string_distance" => spec.string_distance = as_distance(value)?,
+            "max_edits" => {
+                let text = "maxEdits must be between 1 and 2";
+                spec.max_edits = at_least(value, 1, text)?;
+                if spec.max_edits > 2 {
+                    return Err(illegal(text));
+                }
+            }
+            "max_inspections" => {
+                spec.max_inspections = at_least(value, 0, "maxInspections must be positive")?;
+            }
+            "max_term_freq" => spec.max_term_freq = as_frequency(value, "maxTermFreq")?,
+            "prefix_length" => {
+                spec.prefix_length = at_least(value, 0, "prefixLength must be positive")?;
+            }
+            "min_word_length" => {
+                spec.min_word_length =
+                    at_least(value, 1, "minWordLength must be greater or equal to 1")?;
+            }
+            "min_doc_freq" => spec.min_doc_freq = as_frequency(value, "minDocFreq")?,
+            _ => {
+                return Err(parsing(format!(
+                    "suggester[term] doesn't support field [{key}]"
+                )));
+            }
+        }
+    }
+    spec.field = field.ok_or_else(|| parsing("the required field option [field] is missing"))?;
+    if spec.field.is_empty() {
+        return Err(illegal("suggestion field name is empty"));
+    }
+    Ok(spec)
 }
 
 /// Parses the `phrase` object of a suggest clause.
@@ -221,14 +336,7 @@ fn parse_generator(object: &Map<String, Value>) -> QuorixResult<DirectGeneratorS
             "field" => field = Some(as_text(value)),
             "pre_filter" => g.pre_filter = Some(as_text(value)),
             "post_filter" => g.post_filter = Some(as_text(value)),
-            "suggest_mode" => {
-                g.suggest_mode = match as_text(value).to_lowercase().as_str() {
-                    "missing" => SpellMode::Missing,
-                    "popular" => SpellMode::Popular,
-                    "always" => SpellMode::Always,
-                    other => return Err(illegal(format!("Illegal suggest mode {other}"))),
-                };
-            }
+            "suggest_mode" => g.suggest_mode = as_mode(value)?,
             "min_doc_freq" => g.min_doc_freq = as_f32(value)?,
             "accuracy" => g.accuracy = as_f32(value)?,
             "size" => {
@@ -238,27 +346,8 @@ fn parse_generator(object: &Map<String, Value>) -> QuorixResult<DirectGeneratorS
                 }
                 g.size = size as usize;
             }
-            "sort" => {
-                g.sort = match as_text(value).to_uppercase().as_str() {
-                    "SCORE" => SpellSort::Score,
-                    "FREQUENCY" => SpellSort::Frequency,
-                    other => {
-                        return Err(illegal(format!(
-                            "No enum constant org.opensearch.search.suggest.SortBy.{other}"
-                        )));
-                    }
-                };
-            }
-            "string_distance" => {
-                g.string_distance = match as_text(value).to_lowercase().as_str() {
-                    "internal" => SpellDistance::Internal,
-                    "damerau_levenshtein" => SpellDistance::DamerauLevenshtein,
-                    "levenshtein" => SpellDistance::Levenshtein,
-                    "jaro_winkler" => SpellDistance::JaroWinkler,
-                    "ngram" => SpellDistance::NGram,
-                    other => return Err(illegal(format!("Illegal distance option {other}"))),
-                };
-            }
+            "sort" => g.sort = as_sort(value)?,
+            "string_distance" => g.string_distance = as_distance(value)?,
             "max_inspections" => g.max_inspections = as_int(value)? as i32,
             "max_term_freq" => g.max_term_freq = as_f32(value)?,
             "max_edits" => {
@@ -615,4 +704,48 @@ pub(crate) fn parse_completion_suggester(value: &Value) -> QuorixResult<Completi
     }
     spec.field = field.ok_or_else(|| parsing("the required field option [field] is missing"))?;
     Ok(spec)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_term_suggester_is_read_like_opensearch_does() {
+        let spec = parse_term_suggester(&json!({
+            "field": "body", "suggest_mode": "ALWAYS", "sort": "Frequency", "size": "3",
+            "string_distance": "jaro_winkler", "max_term_freq": 7,
+        }))
+        .expect("valid");
+        assert_eq!(spec.suggest_mode, SpellMode::Always);
+        assert_eq!(spec.sort, SpellSort::Frequency);
+        assert_eq!(spec.string_distance, SpellDistance::JaroWinkler);
+        assert_eq!((spec.size, spec.max_term_freq), (3, 7.0));
+
+        for (body, reason) in [
+            (json!({}), "the required field option [field] is missing"),
+            (json!({"field": "f", "size": 0}), "size must be positive"),
+            (
+                json!({"field": "f", "accuracy": 1.5}),
+                "accuracy must be between 0 and 1",
+            ),
+            (
+                json!({"field": "f", "max_edits": 3}),
+                "maxEdits must be between 1 and 2",
+            ),
+            (
+                json!({"field": "f", "min_doc_freq": 1.5}),
+                "if minDocFreq is greater than 1, it must not be a fraction",
+            ),
+            (
+                json!({"field": "f", "transpositions": true}),
+                "suggester[term] doesn't support field [transpositions]",
+            ),
+        ] {
+            let error = parse_term_suggester(&body).expect_err(reason);
+            assert!(error.to_string().contains(reason), "{body}: {error}");
+        }
+    }
 }

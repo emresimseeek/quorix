@@ -80,6 +80,22 @@ pub fn percent_encode(text: &str) -> String {
     out
 }
 
+/// Gives the parameter `name` of the query another value.
+#[must_use]
+pub fn replace_parameter(path_and_query: &str, name: &str, to: &str) -> String {
+    let Some((path, query)) = path_and_query.split_once('?') else {
+        return path_and_query.to_owned();
+    };
+    let parts: Vec<String> = query
+        .split('&')
+        .map(|part| match part.split_once('=') {
+            Some((key, _)) if key == name => format!("{name}={}", percent_encode(to)),
+            _ => part.to_owned(),
+        })
+        .collect();
+    format!("{path}?{}", parts.join("&"))
+}
+
 /// Replaces the path segment whose decoded value is `from` by `to`.
 #[must_use]
 pub fn replace_path_id(path_and_query: &str, from: &str, to: &str) -> String {
@@ -217,6 +233,19 @@ mod tests {
         assert_eq!(query_value(Some("a=1&b"), "b"), Some(""));
         assert_eq!(query_value(Some("a=1"), "scroll"), None);
         assert_eq!(query_value(None, "a"), None);
+    }
+
+    #[test]
+    fn a_parameter_gets_another_value() {
+        assert_eq!(
+            replace_parameter(
+                "/_search/scroll?scroll=1m&scroll_id=n1~a",
+                "scroll_id",
+                "a="
+            ),
+            "/_search/scroll?scroll=1m&scroll_id=a%3D"
+        );
+        assert_eq!(replace_parameter("/a", "b", "c"), "/a");
     }
 
     #[test]

@@ -50,6 +50,8 @@ Environment:
   QUORIX_TRAIN_DOCS         Documents per workload (training default: 2000)
   QUORIX_TRAIN_ITERATIONS   Query repetitions per workload step (default: 25)
   QUORIX_AARCH64_TARGET_CPU aarch64 Linux CPU baseline (default: neoverse-n1)
+  QUORIX_KEEP_SYMBOLS       1: also write quorix-<target>.symbols, the binary with symbols and
+                            relocations, to examine its size or to try llvm-bolt on it
   SOURCE_DATE_EPOCH         Reproducible timestamp (default: last git commit timestamp)
 
 Prerequisites:
@@ -183,6 +185,11 @@ BIN_PATH="${BIN_DIR}/quorix"
 PGO_PROFILE_DIR="${CARGO_TARGET_DIR}/pgo-profiles"
 BOLT_PROFILE_DIR="${CARGO_TARGET_DIR}/bolt-profiles"
 
+KEEP_SYMBOLS="${QUORIX_KEEP_SYMBOLS:-0}"
+if [[ "${KEEP_SYMBOLS}" == "1" ]]; then
+  LINK_FLAGS+=("-C link-arg=-Wl,--emit-relocs")
+fi
+
 BASE_RUSTFLAGS="-C target-cpu=${TARGET_CPU} --remap-path-prefix=${REPO_ROOT}=/usr/src/quorix"
 for flag in "${LINK_FLAGS[@]}"; do
   BASE_RUSTFLAGS="${BASE_RUSTFLAGS} ${flag}"
@@ -288,6 +295,9 @@ stage_llvm_bolt() {
   # The check needs the symbols: it tells runtime-dispatched AVX-512 kernels by their names.
   if [[ "${SKIP_VERIFY}" -eq 0 ]]; then
     run "${VERIFY_SCRIPT}" --binary "${final}" --target "${TARGET}"
+  fi
+  if [[ "${KEEP_SYMBOLS}" == "1" ]]; then
+    run cp "${final}" "${final}.symbols"
   fi
   run strip --strip-unneeded "${final}"
 

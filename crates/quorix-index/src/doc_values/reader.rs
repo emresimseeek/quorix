@@ -1900,7 +1900,7 @@ impl<'a> NumericColumnReader<'a> {
         let block_bytes = self.raw_block_bytes(block_idx)?;
         let hdr_arr: &[u8; NUMERIC_BLOCK_HEADER_LEN] = block_bytes
             .get(..NUMERIC_BLOCK_HEADER_LEN)
-            .ok_or(DocValuesError::CorruptBlock {
+            .ok_or_else(|| DocValuesError::CorruptBlock {
                 block_idx,
                 reason: "truncated single-valued block header".to_owned(),
             })?
@@ -1921,7 +1921,7 @@ impl<'a> NumericColumnReader<'a> {
                 let bmp_end = NUMERIC_BLOCK_HEADER_LEN + PRESENCE_BITMAP_BYTES;
                 let bmp_arr: &[u8; PRESENCE_BITMAP_BYTES] = block_bytes
                     .get(NUMERIC_BLOCK_HEADER_LEN..bmp_end)
-                    .ok_or(DocValuesError::CorruptBlock {
+                    .ok_or_else(|| DocValuesError::CorruptBlock {
                         block_idx,
                         reason: "truncated 512B presence bitmap".to_owned(),
                     })?
@@ -1937,20 +1937,19 @@ impl<'a> NumericColumnReader<'a> {
         };
         let payload_end = payload_start
             .checked_add(header.payload_len as usize)
-            .ok_or(DocValuesError::CorruptBlock {
+            .ok_or_else(|| DocValuesError::CorruptBlock {
                 block_idx,
                 reason: "block payload end overflow".to_owned(),
             })?;
-        let payload =
-            block_bytes
-                .get(payload_start..payload_end)
-                .ok_or(DocValuesError::CorruptBlock {
-                    block_idx,
-                    reason: format!(
-                        "truncated block payload: need {payload_end} bytes, got {}",
-                        block_bytes.len()
-                    ),
-                })?;
+        let payload = block_bytes.get(payload_start..payload_end).ok_or_else(|| {
+            DocValuesError::CorruptBlock {
+                block_idx,
+                reason: format!(
+                    "truncated block payload: need {payload_end} bytes, got {}",
+                    block_bytes.len()
+                ),
+            }
+        })?;
         Ok(SingleBlockView {
             header,
             presence,
@@ -1966,7 +1965,7 @@ impl<'a> NumericColumnReader<'a> {
         let block_bytes = self.raw_block_bytes(block_idx)?;
         let hdr_arr: &[u8; MULTI_VALUED_BLOCK_HEADER_LEN] = block_bytes
             .get(..MULTI_VALUED_BLOCK_HEADER_LEN)
-            .ok_or(DocValuesError::CorruptBlock {
+            .ok_or_else(|| DocValuesError::CorruptBlock {
                 block_idx,
                 reason: "truncated multi-valued block header".to_owned(),
             })?
@@ -1996,7 +1995,7 @@ impl<'a> NumericColumnReader<'a> {
                 let bmp_end = MULTI_VALUED_BLOCK_HEADER_LEN + PRESENCE_BITMAP_BYTES;
                 let bmp_arr: &[u8; PRESENCE_BITMAP_BYTES] = block_bytes
                     .get(MULTI_VALUED_BLOCK_HEADER_LEN..bmp_end)
-                    .ok_or(DocValuesError::CorruptBlock {
+                    .ok_or_else(|| DocValuesError::CorruptBlock {
                         block_idx,
                         reason: "truncated multi-valued 512B presence bitmap".to_owned(),
                     })?
@@ -2015,34 +2014,33 @@ impl<'a> NumericColumnReader<'a> {
         let counts_end =
             counts_start
                 .checked_add(counts_len)
-                .ok_or(DocValuesError::CorruptBlock {
+                .ok_or_else(|| DocValuesError::CorruptBlock {
                     block_idx,
                     reason: "multi-valued counts end overflow".to_owned(),
                 })?;
-        let counts_bp =
-            block_bytes
-                .get(counts_start..counts_end)
-                .ok_or(DocValuesError::CorruptBlock {
-                    block_idx,
-                    reason: "truncated multi-valued counts stream".to_owned(),
-                })?;
+        let counts_bp = block_bytes.get(counts_start..counts_end).ok_or_else(|| {
+            DocValuesError::CorruptBlock {
+                block_idx,
+                reason: "truncated multi-valued counts stream".to_owned(),
+            }
+        })?;
 
         let table_start = counts_end
             .checked_next_multiple_of(DOC_VALUES_ALIGN)
-            .ok_or(DocValuesError::CorruptBlock {
+            .ok_or_else(|| DocValuesError::CorruptBlock {
                 block_idx,
                 reason: "multi-valued sub-block table alignment overflow".to_owned(),
             })?;
         let sub_count = header.sub_block_count as usize;
         let table_padded =
-            padded_offset_table_bytes(sub_count).ok_or(DocValuesError::CorruptBlock {
+            padded_offset_table_bytes(sub_count).ok_or_else(|| DocValuesError::CorruptBlock {
                 block_idx,
                 reason: "multi-valued sub-block table size overflow".to_owned(),
             })?;
         let table_end =
             table_start
                 .checked_add(table_padded)
-                .ok_or(DocValuesError::CorruptBlock {
+                .ok_or_else(|| DocValuesError::CorruptBlock {
                     block_idx,
                     reason: "multi-valued sub-block table end overflow".to_owned(),
                 })?;
@@ -2120,7 +2118,7 @@ impl<'a> NumericColumnReader<'a> {
         let sub_bytes = &block.block_bytes[s..e];
         let hdr_arr: &[u8; NUMERIC_BLOCK_HEADER_LEN] = sub_bytes
             .get(..NUMERIC_BLOCK_HEADER_LEN)
-            .ok_or(DocValuesError::CorruptBlock {
+            .ok_or_else(|| DocValuesError::CorruptBlock {
                 block_idx,
                 reason: "truncated multi-valued sub-block header".to_owned(),
             })?
@@ -2143,16 +2141,16 @@ impl<'a> NumericColumnReader<'a> {
         }
         let payload_end = NUMERIC_BLOCK_HEADER_LEN
             .checked_add(header.payload_len as usize)
-            .ok_or(DocValuesError::CorruptBlock {
+            .ok_or_else(|| DocValuesError::CorruptBlock {
                 block_idx,
                 reason: "multi-valued sub-block payload end overflow".to_owned(),
             })?;
-        let payload = sub_bytes.get(NUMERIC_BLOCK_HEADER_LEN..payload_end).ok_or(
-            DocValuesError::CorruptBlock {
+        let payload = sub_bytes
+            .get(NUMERIC_BLOCK_HEADER_LEN..payload_end)
+            .ok_or_else(|| DocValuesError::CorruptBlock {
                 block_idx,
                 reason: "truncated multi-valued sub-block payload".to_owned(),
-            },
-        )?;
+            })?;
         Ok((header, payload))
     }
 
@@ -2174,14 +2172,13 @@ impl<'a> NumericColumnReader<'a> {
         let bp_off = chunk_byte_offset(&block.header.count_bit_widths, first_chunk);
         let widths = &block.header.count_bit_widths[first_chunk..end_chunk];
         let bp_bytes: usize = widths.iter().map(|&bw| encoded_bytes(bw)).sum();
-        let slice =
-            block
-                .counts_bp
-                .get(bp_off..bp_off + bp_bytes)
-                .ok_or(DocValuesError::CorruptBlock {
-                    block_idx,
-                    reason: "truncated multi-valued counts sub-batch".to_owned(),
-                })?;
+        let slice = block
+            .counts_bp
+            .get(bp_off..bp_off + bp_bytes)
+            .ok_or_else(|| DocValuesError::CorruptBlock {
+                block_idx,
+                reason: "truncated multi-valued counts sub-batch".to_owned(),
+            })?;
         let base = block.header.sub_batch_base_offsets[sub_batch];
         self.codec
             .unpack_doc_ids_batch(base, widths, slice, &mut unpacked[..count_chunks])?;
@@ -2293,13 +2290,12 @@ impl<'a> NumericColumnReader<'a> {
                     .skip(first_chunk)
                 {
                     let len = encoded_bytes(bw);
-                    let slice =
-                        payload
-                            .get(bp_off..bp_off + len)
-                            .ok_or(DocValuesError::CorruptBlock {
-                                block_idx,
-                                reason: format!("truncated SIMD-BP128 chunk {chunk_idx}"),
-                            })?;
+                    let slice = payload.get(bp_off..bp_off + len).ok_or_else(|| {
+                        DocValuesError::CorruptBlock {
+                            block_idx,
+                            reason: format!("truncated SIMD-BP128 chunk {chunk_idx}"),
+                        }
+                    })?;
                     self.codec.unpack_raw(bw, slice, &mut buf)?;
                     bp_off += len;
                     let c_base = chunk_idx * BLOCK_LEN;
@@ -2329,12 +2325,12 @@ impl<'a> NumericColumnReader<'a> {
                     .skip(first_chunk)
                 {
                     let len = encoded_bytes(bw);
-                    let slice = ord_bytes.get(bp_off..bp_off + len).ok_or(
+                    let slice = ord_bytes.get(bp_off..bp_off + len).ok_or_else(|| {
                         DocValuesError::CorruptBlock {
                             block_idx,
                             reason: format!("truncated TABLE_DICT chunk {chunk_idx}"),
-                        },
-                    )?;
+                        }
+                    })?;
                     self.codec.unpack_raw(bw, slice, &mut buf)?;
                     bp_off += len;
                     let c_base = chunk_idx * BLOCK_LEN;
@@ -2390,13 +2386,12 @@ impl<'a> NumericColumnReader<'a> {
                     .skip(first_chunk)
                 {
                     let len = encoded_bytes(bw);
-                    let slice =
-                        payload
-                            .get(bp_off..bp_off + len)
-                            .ok_or(DocValuesError::CorruptBlock {
-                                block_idx,
-                                reason: format!("truncated SIMD-BP128 chunk {chunk_idx}"),
-                            })?;
+                    let slice = payload.get(bp_off..bp_off + len).ok_or_else(|| {
+                        DocValuesError::CorruptBlock {
+                            block_idx,
+                            reason: format!("truncated SIMD-BP128 chunk {chunk_idx}"),
+                        }
+                    })?;
                     self.codec.unpack_raw(bw, slice, &mut buf)?;
                     bp_off += len;
                     let c_base = chunk_idx * BLOCK_LEN;
@@ -2431,12 +2426,12 @@ impl<'a> NumericColumnReader<'a> {
                     .skip(first_chunk)
                 {
                     let len = encoded_bytes(bw);
-                    let slice = ord_bytes.get(bp_off..bp_off + len).ok_or(
+                    let slice = ord_bytes.get(bp_off..bp_off + len).ok_or_else(|| {
                         DocValuesError::CorruptBlock {
                             block_idx,
                             reason: format!("truncated TABLE_DICT chunk {chunk_idx}"),
-                        },
-                    )?;
+                        }
+                    })?;
                     self.codec.unpack_raw(bw, slice, &mut buf)?;
                     bp_off += len;
                     let c_base = chunk_idx * BLOCK_LEN;
@@ -2504,12 +2499,12 @@ impl<'a> NumericColumnReader<'a> {
                     .skip(first_chunk)
                 {
                     let len = encoded_bytes(bw);
-                    let slice = ord_bytes.get(bp_off..bp_off + len).ok_or(
+                    let slice = ord_bytes.get(bp_off..bp_off + len).ok_or_else(|| {
                         DocValuesError::CorruptBlock {
                             block_idx,
                             reason: format!("truncated TABLE_DICT chunk {chunk_idx}"),
-                        },
-                    )?;
+                        }
+                    })?;
                     self.codec.unpack_raw(bw, slice, &mut buf)?;
                     bp_off += len;
                     let c_base = chunk_idx * BLOCK_LEN;
@@ -2572,13 +2567,12 @@ impl<'a> NumericColumnReader<'a> {
                     .skip(first_chunk)
                 {
                     let len = encoded_bytes(bw);
-                    let slice =
-                        payload
-                            .get(bp_off..bp_off + len)
-                            .ok_or(DocValuesError::CorruptBlock {
-                                block_idx,
-                                reason: format!("truncated SIMD-BP128 chunk {chunk_idx}"),
-                            })?;
+                    let slice = payload.get(bp_off..bp_off + len).ok_or_else(|| {
+                        DocValuesError::CorruptBlock {
+                            block_idx,
+                            reason: format!("truncated SIMD-BP128 chunk {chunk_idx}"),
+                        }
+                    })?;
                     self.codec.unpack_raw(bw, slice, &mut buf)?;
                     bp_off += len;
                     let c_base = chunk_idx * BLOCK_LEN;
@@ -2878,17 +2872,21 @@ impl<'a> NumericColumnReader<'a> {
             }
             NumericEncoding::TableDict => {
                 let dlen = usize::from(header.dict_len);
-                let dict_bytes = payload
-                    .get(..dlen * 8)
-                    .ok_or(DocValuesError::CorruptBlock {
-                        block_idx,
-                        reason: "truncated TABLE_DICT dictionary".to_owned(),
-                    })?;
+                let dict_bytes =
+                    payload
+                        .get(..dlen * 8)
+                        .ok_or_else(|| DocValuesError::CorruptBlock {
+                            block_idx,
+                            reason: "truncated TABLE_DICT dictionary".to_owned(),
+                        })?;
                 let ord_off = table_dict_ordinals_offset(header.dict_len);
-                let ord_bytes = payload.get(ord_off..).ok_or(DocValuesError::CorruptBlock {
-                    block_idx,
-                    reason: "truncated TABLE_DICT ordinal stream".to_owned(),
-                })?;
+                let ord_bytes =
+                    payload
+                        .get(ord_off..)
+                        .ok_or_else(|| DocValuesError::CorruptBlock {
+                            block_idx,
+                            reason: "truncated TABLE_DICT ordinal stream".to_owned(),
+                        })?;
                 let chunks = self.unpack_selected_sub_batch_chunks(
                     header,
                     ord_bytes,
@@ -2940,13 +2938,12 @@ impl<'a> NumericColumnReader<'a> {
                 }
                 let byte_start = base_idx * 8;
                 let byte_end = byte_start + valid_docs * 8;
-                let src =
-                    payload
-                        .get(byte_start..byte_end)
-                        .ok_or(DocValuesError::CorruptBlock {
-                            block_idx,
-                            reason: "truncated RAW_64B sub-batch payload".to_owned(),
-                        })?;
+                let src = payload.get(byte_start..byte_end).ok_or_else(|| {
+                    DocValuesError::CorruptBlock {
+                        block_idx,
+                        reason: "truncated RAW_64B sub-batch payload".to_owned(),
+                    }
+                })?;
                 if cfg!(target_endian = "little")
                     && let Ok(typed) = bytemuck::try_cast_slice::<u8, i64>(src)
                 {
@@ -3049,17 +3046,21 @@ impl<'a> NumericColumnReader<'a> {
             }
             NumericEncoding::TableDict => {
                 let dlen = usize::from(header.dict_len);
-                let dict_bytes = payload
-                    .get(..dlen * 8)
-                    .ok_or(DocValuesError::CorruptBlock {
-                        block_idx,
-                        reason: "truncated TABLE_DICT dictionary".to_owned(),
-                    })?;
+                let dict_bytes =
+                    payload
+                        .get(..dlen * 8)
+                        .ok_or_else(|| DocValuesError::CorruptBlock {
+                            block_idx,
+                            reason: "truncated TABLE_DICT dictionary".to_owned(),
+                        })?;
                 let ord_off = table_dict_ordinals_offset(header.dict_len);
-                let ord_bytes = payload.get(ord_off..).ok_or(DocValuesError::CorruptBlock {
-                    block_idx,
-                    reason: "truncated TABLE_DICT ordinal stream".to_owned(),
-                })?;
+                let ord_bytes =
+                    payload
+                        .get(ord_off..)
+                        .ok_or_else(|| DocValuesError::CorruptBlock {
+                            block_idx,
+                            reason: "truncated TABLE_DICT ordinal stream".to_owned(),
+                        })?;
                 let chunks = self.unpack_selected_sub_batch_chunks(
                     header,
                     ord_bytes,
@@ -3106,13 +3107,12 @@ impl<'a> NumericColumnReader<'a> {
                 }
                 let byte_start = base_idx * 8;
                 let byte_end = byte_start + valid_docs * 8;
-                let src =
-                    payload
-                        .get(byte_start..byte_end)
-                        .ok_or(DocValuesError::CorruptBlock {
-                            block_idx,
-                            reason: "truncated RAW_64B sub-batch payload".to_owned(),
-                        })?;
+                let src = payload.get(byte_start..byte_end).ok_or_else(|| {
+                    DocValuesError::CorruptBlock {
+                        block_idx,
+                        reason: "truncated RAW_64B sub-batch payload".to_owned(),
+                    }
+                })?;
                 if cfg!(target_endian = "little")
                     && let Ok(typed) = bytemuck::try_cast_slice::<u8, u64>(src)
                 {
@@ -3184,17 +3184,21 @@ impl<'a> NumericColumnReader<'a> {
             }
             NumericEncoding::TableDict => {
                 let dlen = usize::from(header.dict_len);
-                let dict_bytes = payload
-                    .get(..dlen * 8)
-                    .ok_or(DocValuesError::CorruptBlock {
-                        block_idx,
-                        reason: "truncated TABLE_DICT dictionary".to_owned(),
-                    })?;
+                let dict_bytes =
+                    payload
+                        .get(..dlen * 8)
+                        .ok_or_else(|| DocValuesError::CorruptBlock {
+                            block_idx,
+                            reason: "truncated TABLE_DICT dictionary".to_owned(),
+                        })?;
                 let ord_off = table_dict_ordinals_offset(header.dict_len);
-                let ord_bytes = payload.get(ord_off..).ok_or(DocValuesError::CorruptBlock {
-                    block_idx,
-                    reason: "truncated TABLE_DICT ordinal stream".to_owned(),
-                })?;
+                let ord_bytes =
+                    payload
+                        .get(ord_off..)
+                        .ok_or_else(|| DocValuesError::CorruptBlock {
+                            block_idx,
+                            reason: "truncated TABLE_DICT ordinal stream".to_owned(),
+                        })?;
                 let chunks = self.unpack_selected_sub_batch_chunks(
                     header,
                     ord_bytes,
@@ -3241,13 +3245,12 @@ impl<'a> NumericColumnReader<'a> {
                 }
                 let byte_start = base_idx * 8;
                 let byte_end = byte_start + valid_docs * 8;
-                let src =
-                    payload
-                        .get(byte_start..byte_end)
-                        .ok_or(DocValuesError::CorruptBlock {
-                            block_idx,
-                            reason: "truncated RAW_64B sub-batch payload".to_owned(),
-                        })?;
+                let src = payload.get(byte_start..byte_end).ok_or_else(|| {
+                    DocValuesError::CorruptBlock {
+                        block_idx,
+                        reason: "truncated RAW_64B sub-batch payload".to_owned(),
+                    }
+                })?;
                 if cfg!(target_endian = "little")
                     && let Ok(typed) = bytemuck::try_cast_slice::<u8, f64>(src)
                 {
@@ -3308,42 +3311,41 @@ impl<'a> NumericColumnReader<'a> {
 
             // Pre-decode TABLE_DICT sortable lookup table once per 4096-doc block.
             let mut dict_sortable = [0_u64; 64];
-            let ord_bytes = if enc == NumericEncoding::TableDict {
-                let dlen = usize::from(header.dict_len);
-                let dict_bytes =
-                    block
-                        .payload
-                        .get(..dlen * 8)
-                        .ok_or(DocValuesError::CorruptBlock {
+            let ord_bytes =
+                if enc == NumericEncoding::TableDict {
+                    let dlen = usize::from(header.dict_len);
+                    let dict_bytes = block.payload.get(..dlen * 8).ok_or_else(|| {
+                        DocValuesError::CorruptBlock {
                             block_idx,
                             reason: "truncated TABLE_DICT dictionary".to_owned(),
-                        })?;
-                for (slot, raw) in dict_sortable[..dlen]
-                    .iter_mut()
-                    .zip(dict_bytes.as_chunks::<8>().0)
-                {
-                    let bytes: [u8; 8] = *raw;
-                    let raw_u64 = u64::from_le_bytes(bytes);
-                    *slot = match self.column_kind {
-                        ColumnKind::NumericI64 | ColumnKind::DateMillis => {
-                            i64_to_sortable_u64(raw_u64 as i64)
                         }
-                        ColumnKind::NumericU64 => raw_u64,
-                        ColumnKind::NumericF64 => f64_to_sortable_u64(f64::from_bits(raw_u64)),
-                        _ => raw_u64,
-                    };
-                }
-                let ord_off = table_dict_ordinals_offset(header.dict_len);
-                block
-                    .payload
-                    .get(ord_off..)
-                    .ok_or(DocValuesError::CorruptBlock {
-                        block_idx,
-                        reason: "truncated TABLE_DICT ordinal stream".to_owned(),
-                    })?
-            } else {
-                &[]
-            };
+                    })?;
+                    for (slot, raw) in dict_sortable[..dlen]
+                        .iter_mut()
+                        .zip(dict_bytes.as_chunks::<8>().0)
+                    {
+                        let bytes: [u8; 8] = *raw;
+                        let raw_u64 = u64::from_le_bytes(bytes);
+                        *slot = match self.column_kind {
+                            ColumnKind::NumericI64 | ColumnKind::DateMillis => {
+                                i64_to_sortable_u64(raw_u64 as i64)
+                            }
+                            ColumnKind::NumericU64 => raw_u64,
+                            ColumnKind::NumericF64 => f64_to_sortable_u64(f64::from_bits(raw_u64)),
+                            _ => raw_u64,
+                        };
+                    }
+                    let ord_off = table_dict_ordinals_offset(header.dict_len);
+                    block
+                        .payload
+                        .get(ord_off..)
+                        .ok_or_else(|| DocValuesError::CorruptBlock {
+                            block_idx,
+                            reason: "truncated TABLE_DICT ordinal stream".to_owned(),
+                        })?
+                } else {
+                    &[]
+                };
 
             for sub_batch in 0..num_sub {
                 let sub_start = sub_batch * (SELECTION_MASK_DOCS as usize);
@@ -3514,12 +3516,12 @@ impl<'a> NumericColumnReader<'a> {
                     NumericEncoding::Raw64B => {
                         let byte_start = sub_start * 8;
                         let byte_end = byte_start + valid_docs * 8;
-                        let src = block.payload.get(byte_start..byte_end).ok_or(
+                        let src = block.payload.get(byte_start..byte_end).ok_or_else(|| {
                             DocValuesError::CorruptBlock {
                                 block_idx,
                                 reason: "truncated RAW_64B sub-batch payload".to_owned(),
-                            },
-                        )?;
+                            }
+                        })?;
                         let mut lo = u64::MAX;
                         let mut hi = 0_u64;
                         let mut any = false;
@@ -3740,13 +3742,12 @@ impl<'a> NumericColumnReader<'a> {
             let widths = &header.chunk_bit_widths[run_start..chunk];
             let bp_off = chunk_byte_offset(&header.chunk_bit_widths, run_start);
             let needed: usize = widths.iter().map(|&bw| encoded_bytes(bw)).sum();
-            let slice =
-                bp_bytes
-                    .get(bp_off..bp_off + needed)
-                    .ok_or(DocValuesError::CorruptBlock {
-                        block_idx,
-                        reason: "truncated SIMD-BP128 sub-batch payload".to_owned(),
-                    })?;
+            let slice = bp_bytes.get(bp_off..bp_off + needed).ok_or_else(|| {
+                DocValuesError::CorruptBlock {
+                    block_idx,
+                    reason: "truncated SIMD-BP128 sub-batch payload".to_owned(),
+                }
+            })?;
             let dst_start = run_start - first_chunk;
             self.codec.unpack_raw_batch(
                 widths,
@@ -3775,12 +3776,13 @@ impl<'a> NumericColumnReader<'a> {
         let bp_off = chunk_byte_offset(&header.chunk_bit_widths, first_chunk);
         let widths = &header.chunk_bit_widths[first_chunk..end_chunk];
         let needed: usize = widths.iter().map(|&bw| encoded_bytes(bw)).sum();
-        let slice = bp_bytes
-            .get(bp_off..bp_off + needed)
-            .ok_or(DocValuesError::CorruptBlock {
-                block_idx,
-                reason: "truncated SIMD-BP128 sub-batch payload".to_owned(),
-            })?;
+        let slice =
+            bp_bytes
+                .get(bp_off..bp_off + needed)
+                .ok_or_else(|| DocValuesError::CorruptBlock {
+                    block_idx,
+                    reason: "truncated SIMD-BP128 sub-batch payload".to_owned(),
+                })?;
         self.codec
             .unpack_raw_batch(widths, slice, &mut out[..count_chunks])?;
         Ok(out)

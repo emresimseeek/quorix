@@ -1,108 +1,81 @@
-//! Direct `term` suggester over segment `TERM_DICT_FST` (`ScopedTermDict`).
+//! The `term` suggester: corrections for each token of a text, out of the terms of one field.
 //!
 //! Strictly 100% safe Rust (`#![deny(unsafe_code)]`, zero `unsafe` blocks).
 
-use std::cmp::Ordering;
 use std::sync::Arc;
 
-use hashbrown::HashMap;
-use quorix_common::{InternalSystemPrivilege, QuorixError, QuorixResult, SecurityContext};
+use quorix_common::{QuorixError, QuorixResult, SecurityContext};
 use quorix_index::SegmentReader;
-use quorix_query::{AnalyzerRegistry, analyze_phrase_tokens, bounded_edit_distance};
+use quorix_query::{AnalyzerRegistry, analyze_suggest_tokens};
 use serde::{Deserialize, Serialize};
 
+use crate::suggest::spell::{
+    ShardTerms, SpellDistance, SpellMode, SpellSettings, SpellSort, suggest_similar,
+};
 use crate::suggest::{SuggestOption, SuggestResultEntry};
 
 /// Default maximum suggestions per token.
 pub const DEFAULT_TERM_SIZE: usize = 5;
 
 /// Controls when suggestions are emitted for an input term.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SuggestMode {
-    /// Only suggest corrections for terms not present in the index (`doc_freq == 0`).
-    #[default]
-    Missing,
-    /// Only suggest terms whose document frequency strictly exceeds the input term's.
-    Popular,
-    /// Always suggest candidate corrections regardless of input frequency.
-    Always,
-}
+pub type SuggestMode = SpellMode;
 
 /// Ranking order for `term` suggester options.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SuggestSort {
-    /// Rank by string similarity score DESC, frequency DESC, text ASC.
-    #[default]
-    Score,
-    /// Rank by frequency DESC, string similarity score DESC, text ASC.
-    Frequency,
-}
+pub type SuggestSort = SpellSort;
 
 /// Request specification for an OpenSearch `term` suggester.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TermSuggestSpec {
     /// Target indexed field.
     pub field: String,
-    /// Analyzer used to tokenize input text (default `"standard"`).
-    #[serde(default = "default_analyzer")]
-    pub analyzer: String,
+    /// Analyzer of the text; the search analyzer of the field when absent.
+    pub analyzer: Option<String>,
     /// Maximum suggestions returned per token (default `5`).
-    #[serde(default = "default_term_size")]
     pub size: usize,
+    /// Suggestions each index hands in (default: `size`, at least `5`).
+    pub shard_size: Option<usize>,
     /// Controls when suggestions are generated (`missing`, `popular`, `always`).
-    #[serde(default)]
     pub suggest_mode: SuggestMode,
     /// Ranking order (`score` or `frequency`).
-    #[serde(default)]
     pub sort: SuggestSort,
-    /// Maximum Levenshtein / Damerau-Levenshtein edit distance (`0..=2`, default `2`).
-    #[serde(default = "default_max_edits")]
-    pub max_edits: usize,
-    /// Leading exact prefix length required (default `1`).
-    #[serde(default = "default_prefix_length")]
-    pub prefix_length: usize,
-    /// Minimum input token length eligible for suggestion (default `4`).
-    #[serde(default = "default_min_word_length")]
-    pub min_word_length: usize,
-    /// Minimum document frequency threshold (`>= 1.0` absolute, `< 1.0` fraction of total docs).
-    #[serde(default = "default_min_doc_freq")]
-    pub min_doc_freq: f64,
-    /// Maximum term frequency threshold (`>= 1.0` absolute, `< 1.0` fraction of total docs).
-    #[serde(default = "default_max_term_freq")]
-    pub max_term_freq: f64,
-    /// Lowercase input terms before matching (default `true`).
-    #[serde(default = "default_true")]
-    pub lowercase_terms: bool,
-    /// Treat adjacent character swaps as 1 edit (default `true`).
-    #[serde(default = "default_true")]
-    pub transpositions: bool,
+    /// How the score of a suggestion is measured.
+    pub string_distance: SpellDistance,
+    /// Lowest score of a suggestion (default `0.5`).
+    pub accuracy: f32,
+    /// Maximum edit distance, `1` or `2` (default `2`).
+    pub max_edits: i32,
+    /// How many candidates are looked at for each suggestion (default `5`).
+    pub max_inspections: i32,
+    /// Leading characters that have to be equal (default `1`).
+    pub prefix_length: i32,
+    /// Shortest token that gets suggestions (default `4`).
+    pub min_word_length: i32,
+    /// Lowest document frequency of a suggestion, absolute or a fraction of the documents.
+    pub min_doc_freq: f32,
+    /// Tokens more frequent than this get no suggestions, absolute or a fraction.
+    pub max_term_freq: f32,
 }
 
-fn default_analyzer() -> String {
-    "standard".to_owned()
-}
-const fn default_term_size() -> usize {
-    DEFAULT_TERM_SIZE
-}
-const fn default_max_edits() -> usize {
-    2
-}
-const fn default_prefix_length() -> usize {
-    1
-}
-const fn default_min_word_length() -> usize {
-    4
-}
-const fn default_min_doc_freq() -> f64 {
-    0.0
-}
-const fn default_max_term_freq() -> f64 {
-    0.01
-}
-const fn default_true() -> bool {
-    true
+impl Default for TermSuggestSpec {
+    fn default() -> Self {
+        Self {
+            field: String::new(),
+            analyzer: None,
+            size: DEFAULT_TERM_SIZE,
+            shard_size: None,
+            suggest_mode: SuggestMode::Missing,
+            sort: SuggestSort::Score,
+            string_distance: SpellDistance::Internal,
+            accuracy: 0.5,
+            max_edits: 2,
+            max_inspections: 5,
+            prefix_length: 1,
+            min_word_length: 4,
+            min_doc_freq: 0.0,
+            max_term_freq: 0.01,
+        }
+    }
 }
 
 impl TermSuggestSpec {
@@ -111,17 +84,7 @@ impl TermSuggestSpec {
     pub fn new(field: impl Into<String>) -> Self {
         Self {
             field: field.into(),
-            analyzer: default_analyzer(),
-            size: DEFAULT_TERM_SIZE,
-            suggest_mode: SuggestMode::Missing,
-            sort: SuggestSort::Score,
-            max_edits: 2,
-            prefix_length: 1,
-            min_word_length: 4,
-            min_doc_freq: 0.0,
-            max_term_freq: 0.01,
-            lowercase_terms: true,
-            transpositions: true,
+            ..Self::default()
         }
     }
 
@@ -148,73 +111,144 @@ impl TermSuggestSpec {
 
     /// Sets `max_edits`.
     #[must_use]
-    pub const fn with_max_edits(mut self, max_edits: usize) -> Self {
+    pub const fn with_max_edits(mut self, max_edits: i32) -> Self {
         self.max_edits = max_edits;
         self
     }
 
     /// Sets `prefix_length`.
     #[must_use]
-    pub const fn with_prefix_length(mut self, prefix_length: usize) -> Self {
+    pub const fn with_prefix_length(mut self, prefix_length: i32) -> Self {
         self.prefix_length = prefix_length;
         self
     }
 
     /// Sets `min_word_length`.
     #[must_use]
-    pub const fn with_min_word_length(mut self, min_word_length: usize) -> Self {
+    pub const fn with_min_word_length(mut self, min_word_length: i32) -> Self {
         self.min_word_length = min_word_length;
         self
     }
 
     /// Sets `min_doc_freq`.
     #[must_use]
-    pub const fn with_min_doc_freq(mut self, min_doc_freq: f64) -> Self {
+    pub const fn with_min_doc_freq(mut self, min_doc_freq: f32) -> Self {
         self.min_doc_freq = min_doc_freq;
         self
     }
 
     /// Sets `max_term_freq`.
     #[must_use]
-    pub const fn with_max_term_freq(mut self, max_term_freq: f64) -> Self {
+    pub const fn with_max_term_freq(mut self, max_term_freq: f32) -> Self {
         self.max_term_freq = max_term_freq;
         self
     }
 }
 
-/// Collects live, DLS/FLS-scoped `(term -> total_doc_freq)` across `segments` for `field`.
-pub(crate) fn collect_field_term_freqs(
+/// Runs the term suggester over the segments of one index. `default_analyzer` names the search
+/// analyzer of a field.
+pub(crate) fn run_term_index(
+    text: &str,
+    spec: &TermSuggestSpec,
     segments: &[Arc<dyn SegmentReader>],
-    field: &str,
+    analyzers: &AnalyzerRegistry,
     sec: &SecurityContext,
-) -> QuorixResult<(HashMap<String, u64>, u64)> {
-    let priv_token = InternalSystemPrivilege::acquire_audited_internal("quorix-search::suggest");
-    let mut freqs: HashMap<String, u64> = HashMap::new();
-    let mut total_docs = 0_u64;
+    default_analyzer: &dyn Fn(&str) -> Option<String>,
+) -> QuorixResult<Vec<SuggestResultEntry>> {
+    if !sec.can_access_field_unmasked(&spec.field) {
+        return Err(QuorixError::Forbidden {
+            reason: format!("FLS denied access to suggest field [{}]", spec.field),
+        });
+    }
+    let analyzer = spec
+        .analyzer
+        .clone()
+        .or_else(|| default_analyzer(&spec.field))
+        .unwrap_or_else(|| "standard".to_owned());
+    let settings = SpellSettings {
+        accuracy: spec.accuracy,
+        sort: spec.sort,
+        distance: spec.string_distance,
+        max_edits: spec.max_edits.clamp(1, 2),
+        max_inspections: spec.max_inspections,
+        max_term_freq: spec.max_term_freq,
+        prefix_length: spec.prefix_length,
+        min_word_length: spec.min_word_length,
+        threshold_frequency: spec.min_doc_freq,
+    };
+    let shard_size = spec.shard_size.unwrap_or_else(|| spec.size.max(5));
+    let shard = ShardTerms::new(segments, sec);
+    let terms = shard.field(&spec.field)?;
+    let mut entries = Vec::new();
+    for token in analyze_suggest_tokens(analyzers, &analyzer, text)? {
+        let words = match &terms {
+            Some(terms) => {
+                suggest_similar(terms, &token.term, shard_size, spec.suggest_mode, &settings)?
+            }
+            None => Vec::new(),
+        };
+        entries.push(SuggestResultEntry {
+            text: token.term,
+            offset: token.start_offset,
+            length: token.end_offset.saturating_sub(token.start_offset),
+            options: words
+                .into_iter()
+                .map(|word| SuggestOption {
+                    text: word.string,
+                    score: word.score,
+                    freq: Some(u64::try_from(word.freq).unwrap_or(0)),
+                    collate_match: None,
+                    highlighted: None,
+                    id: None,
+                    index: None,
+                    payload: None,
+                    contexts: None,
+                })
+                .collect(),
+        });
+    }
+    Ok(entries)
+}
 
-    for seg in segments {
-        total_docs = total_docs.saturating_add(u64::from(seg.doc_count_internal(&priv_token)));
-        let Some(field_id) = seg.field_id_by_name(field, sec) else {
-            continue;
-        };
-        let Some(dict) = seg.term_dict(field_id, sec) else {
-            continue;
-        };
-        let mut iter = dict.iter_all();
-        while let Some((term_bytes, meta)) = iter.next_ref()? {
-            let Ok(term_str) = std::str::from_utf8(term_bytes) else {
-                continue;
-            };
-            let df = dict.live_doc_freq(&meta)?;
-            if df > 0 {
-                *freqs.entry(term_str.to_owned()).or_insert(0) += u64::from(df);
+/// Merges the answers of several indexes: the same suggestion adds its frequencies.
+pub(crate) fn reduce_term(
+    outcomes: Vec<Vec<SuggestResultEntry>>,
+    spec: &TermSuggestSpec,
+) -> Vec<SuggestResultEntry> {
+    let several = outcomes.len() > 1;
+    let mut outcomes = outcomes.into_iter();
+    let mut merged = outcomes.next().unwrap_or_default();
+    for outcome in outcomes {
+        for (entry, other) in merged.iter_mut().zip(outcome) {
+            for option in other.options {
+                match entry.options.iter_mut().find(|o| o.text == option.text) {
+                    Some(known) => {
+                        known.score = known.score.max(option.score);
+                        known.freq = Some(known.freq.unwrap_or(0) + option.freq.unwrap_or(0));
+                    }
+                    None => entry.options.push(option),
+                }
             }
         }
     }
-    Ok((freqs, total_docs))
+    for entry in &mut merged {
+        if several {
+            entry.options.sort_by(|a, b| {
+                let by_score = b.score.total_cmp(&a.score);
+                let by_freq = b.freq.cmp(&a.freq);
+                let by_text = a.text.as_bytes().cmp(b.text.as_bytes());
+                match spec.sort {
+                    SuggestSort::Score => by_score.then(by_freq).then(by_text),
+                    SuggestSort::Frequency => by_freq.then(by_score).then(by_text),
+                }
+            });
+        }
+        entry.options.truncate(spec.size);
+    }
+    merged
 }
 
-/// Executes a direct `term` suggester across `segments` for `text`.
+/// Executes a `term` suggester across `segments` of one index for `text`.
 pub fn execute_term_suggest(
     text: &str,
     spec: &TermSuggestSpec,
@@ -222,147 +256,61 @@ pub fn execute_term_suggest(
     analyzers: &AnalyzerRegistry,
     sec: &SecurityContext,
 ) -> QuorixResult<Vec<SuggestResultEntry>> {
-    if !sec.can_access_field_unmasked(&spec.field) {
-        return Err(QuorixError::Forbidden {
-            reason: format!("FLS denied access to suggest field [{}]", spec.field),
-        });
-    }
+    let outcome = run_term_index(text, spec, segments, analyzers, sec, &|_| None)?;
+    Ok(reduce_term(vec![outcome], spec))
+}
 
-    let (term_freqs, total_docs) = collect_field_term_freqs(segments, &spec.field, sec)?;
-    let tokens = analyze_phrase_tokens(analyzers, &spec.analyzer, text)?;
-    let mut results = Vec::with_capacity(tokens.len());
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let min_df = resolve_threshold(spec.min_doc_freq, total_docs);
-    let max_tf = if spec.max_term_freq <= 0.0 {
-        u64::MAX
-    } else if spec.max_term_freq >= 1.0 {
-        spec.max_term_freq.floor() as u64
-    } else {
-        // Fractional threshold: apply against total_docs, floored to at least 1 for small shards.
-        ((spec.max_term_freq * total_docs as f64).floor() as u64).max(1)
-    };
-
-    let mut search_from = 0usize;
-    for tok in tokens {
-        let term = if spec.lowercase_terms {
-            tok.term.to_lowercase()
-        } else {
-            tok.term.clone()
-        };
-        let (offset_utf16, length_utf16) = find_token_utf16_span(text, &term, &mut search_from);
-
-        let options = suggest_single_term(&term, spec, &term_freqs, min_df, max_tf);
-        results.push(SuggestResultEntry {
-            text: tok.term,
-            offset: offset_utf16,
-            length: length_utf16,
+    fn entry(options: &[(&str, f32, u64)]) -> Vec<SuggestResultEntry> {
+        let options = options
+            .iter()
+            .map(|&(text, score, freq)| SuggestOption {
+                text: text.to_owned(),
+                score,
+                freq: Some(freq),
+                collate_match: None,
+                highlighted: None,
+                id: None,
+                index: None,
+                payload: None,
+                contexts: None,
+            })
+            .collect();
+        vec![SuggestResultEntry {
+            text: "serach".to_owned(),
+            offset: 0,
+            length: 6,
             options,
-        });
+        }]
     }
 
-    Ok(results)
-}
-
-/// Generates ranked candidate corrections for a single analyzed `term` using pre-collected freqs.
-pub(crate) fn suggest_single_term(
-    term: &str,
-    spec: &TermSuggestSpec,
-    term_freqs: &HashMap<String, u64>,
-    min_df: u64,
-    max_tf: u64,
-) -> Vec<SuggestOption> {
-    let char_len = term.chars().count();
-    if spec.size == 0 || char_len < spec.min_word_length {
-        return Vec::new();
-    }
-
-    let input_df = term_freqs.get(term).copied().unwrap_or(0);
-    if input_df > max_tf {
-        return Vec::new();
-    }
-    if spec.suggest_mode == SuggestMode::Missing && input_df > 0 {
-        return Vec::new();
-    }
-
-    let max_edits = spec.max_edits.min(2);
-    let q_chars: Vec<char> = term.chars().collect();
-    let pfx_len = spec.prefix_length.min(q_chars.len());
-    let prefix: String = q_chars[..pfx_len].iter().collect();
-
-    let mut candidates: Vec<(String, f32, u64)> = Vec::new();
-    for (cand, &df) in term_freqs {
-        if df < min_df || cand == term {
-            continue;
-        }
-        if spec.suggest_mode == SuggestMode::Popular && df <= input_df {
-            continue;
-        }
-        if !cand.starts_with(&prefix) {
-            continue;
-        }
-        let c_chars: Vec<char> = cand.chars().collect();
-        if let Some(dist) =
-            bounded_edit_distance(&q_chars, &c_chars, max_edits, spec.transpositions)
-            && dist > 0
-        {
-            let shorter = q_chars.len().min(c_chars.len()).max(1) as f32;
-            let score = (1.0 - (dist as f32 / shorter)).max(0.0);
-            candidates.push((cand.clone(), score, df));
-        }
-    }
-
-    match spec.sort {
-        SuggestSort::Score => candidates.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(Ordering::Equal)
-                .then_with(|| b.2.cmp(&a.2))
-                .then_with(|| a.0.cmp(&b.0))
-        }),
-        SuggestSort::Frequency => candidates.sort_by(|a, b| {
-            b.2.cmp(&a.2)
-                .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal))
-                .then_with(|| a.0.cmp(&b.0))
-        }),
-    }
-
-    candidates
-        .into_iter()
-        .take(spec.size)
-        .map(|(text, score, freq)| SuggestOption {
-            text,
-            score,
-            freq: Some(freq),
-            collate_match: None,
-            highlighted: None,
-            id: None,
-            index: None,
-            payload: None,
-            contexts: None,
-        })
-        .collect()
-}
-
-fn resolve_threshold(val: f64, total_docs: u64) -> u64 {
-    if val <= 0.0 {
-        0
-    } else if val >= 1.0 {
-        val.floor() as u64
-    } else {
-        (val * total_docs as f64).ceil() as u64
-    }
-}
-
-fn find_token_utf16_span(text: &str, token: &str, search_from: &mut usize) -> (usize, usize) {
-    let lower = text.to_lowercase();
-    let start_byte = lower
-        .get(*search_from..)
-        .and_then(|slice| slice.find(token).map(|rel| *search_from + rel));
-    if let Some(b) = start_byte {
-        let offset = text[..b].encode_utf16().count();
-        let len = token.encode_utf16().count();
-        *search_from = b + token.len();
-        (offset, len)
-    } else {
-        (0, token.encode_utf16().count())
+    #[test]
+    fn indexes_add_the_frequencies_of_a_suggestion() {
+        let outcomes = || {
+            vec![
+                entry(&[("search", 0.75, 2), ("sera", 0.5, 4)]),
+                entry(&[("search", 0.75, 3), ("seraph", 0.75, 1)]),
+            ]
+        };
+        let texts = |spec: &TermSuggestSpec| -> Vec<(String, Option<u64>)> {
+            let merged = reduce_term(outcomes(), spec);
+            let options = merged[0].options.iter();
+            options.map(|o| (o.text.clone(), o.freq)).collect()
+        };
+        let spec = TermSuggestSpec::new("body").with_size(2);
+        assert_eq!(
+            texts(&spec),
+            [
+                ("search".to_owned(), Some(5)),
+                ("seraph".to_owned(), Some(1))
+            ]
+        );
+        assert_eq!(
+            texts(&spec.with_sort(SuggestSort::Frequency)),
+            [("search".to_owned(), Some(5)), ("sera".to_owned(), Some(4))]
+        );
     }
 }

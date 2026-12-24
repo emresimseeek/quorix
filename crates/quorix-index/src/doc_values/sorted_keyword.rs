@@ -356,7 +356,7 @@ impl FrontCodedDictHeader {
         let total_expected = FRONT_CODED_DICT_HEADER_LEN
             .checked_add(offsets_len)
             .and_then(|v| v.checked_add(blocks_len_usize))
-            .ok_or(DocValuesError::InvalidHeaderBounds {
+            .ok_or_else(|| DocValuesError::InvalidHeaderBounds {
                 reason: "front-coded dict total length overflow".to_owned(),
             })?;
         if bytes.len() != total_expected {
@@ -568,15 +568,14 @@ impl SortedKeywordColumnHeader {
                 ),
             });
         }
-        let dict_end =
-            dict_offset
-                .checked_add(dict_len)
-                .ok_or(DocValuesError::InvalidHeaderBounds {
-                    reason: "sorted keyword dict end overflow".to_owned(),
-                })?;
+        let dict_end = dict_offset.checked_add(dict_len).ok_or_else(|| {
+            DocValuesError::InvalidHeaderBounds {
+                reason: "sorted keyword dict end overflow".to_owned(),
+            }
+        })?;
         let expected_ord_off = dict_end
             .checked_next_multiple_of(DOC_VALUES_ALIGN as u64)
-            .ok_or(DocValuesError::InvalidHeaderBounds {
+            .ok_or_else(|| DocValuesError::InvalidHeaderBounds {
                 reason: "sorted keyword ord_blocks_offset overflow".to_owned(),
             })?;
         if ord_blocks_offset != expected_ord_off {
@@ -591,11 +590,11 @@ impl SortedKeywordColumnHeader {
                 reason: "empty sorted keyword column must have ord_blocks_len=0".to_owned(),
             });
         }
-        let total_expected = ord_blocks_offset.checked_add(ord_blocks_len).ok_or(
-            DocValuesError::InvalidHeaderBounds {
+        let total_expected = ord_blocks_offset
+            .checked_add(ord_blocks_len)
+            .ok_or_else(|| DocValuesError::InvalidHeaderBounds {
                 reason: "sorted keyword column total length overflow".to_owned(),
-            },
-        )?;
+            })?;
         if col_bytes.len() as u64 != total_expected {
             return Err(DocValuesError::SectionTooShort {
                 actual_len: col_bytes.len(),
@@ -1102,18 +1101,19 @@ impl<'a> FrontCodedDict<'a> {
                 })?;
             pos += used;
             let anchor_len = anchor_len_u32 as usize;
-            let anchor_end = pos
-                .checked_add(anchor_len)
-                .ok_or(DocValuesError::CorruptBlock {
-                    block_idx: b,
-                    reason: "anchor term length overflow".to_owned(),
-                })?;
-            let anchor = block
-                .get(pos..anchor_end)
-                .ok_or(DocValuesError::CorruptBlock {
-                    block_idx: b,
-                    reason: "truncated front-coded dict anchor term".to_owned(),
-                })?;
+            let anchor_end =
+                pos.checked_add(anchor_len)
+                    .ok_or_else(|| DocValuesError::CorruptBlock {
+                        block_idx: b,
+                        reason: "anchor term length overflow".to_owned(),
+                    })?;
+            let anchor =
+                block
+                    .get(pos..anchor_end)
+                    .ok_or_else(|| DocValuesError::CorruptBlock {
+                        block_idx: b,
+                        reason: "truncated front-coded dict anchor term".to_owned(),
+                    })?;
             pos = anchor_end;
             if anchor_len_u32 > header.max_term_len {
                 return Err(DocValuesError::CorruptBlock {
@@ -1170,24 +1170,24 @@ impl<'a> FrontCodedDict<'a> {
                 }
                 let suffix_end =
                     pos.checked_add(suffix_len)
-                        .ok_or(DocValuesError::CorruptBlock {
+                        .ok_or_else(|| DocValuesError::CorruptBlock {
                             block_idx: b,
                             reason: "suffix length overflow".to_owned(),
                         })?;
-                let suffix = block
-                    .get(pos..suffix_end)
-                    .ok_or(DocValuesError::CorruptBlock {
-                        block_idx: b,
-                        reason: format!("truncated front-coded dict suffix at slot {j}"),
-                    })?;
-                pos = suffix_end;
-                let term_len_u32 =
-                    shared_u32
-                        .checked_add(suffix_len_u32)
-                        .ok_or(DocValuesError::CorruptBlock {
+                let suffix =
+                    block
+                        .get(pos..suffix_end)
+                        .ok_or_else(|| DocValuesError::CorruptBlock {
                             block_idx: b,
-                            reason: "reconstructed term length overflow".to_owned(),
+                            reason: format!("truncated front-coded dict suffix at slot {j}"),
                         })?;
+                pos = suffix_end;
+                let term_len_u32 = shared_u32.checked_add(suffix_len_u32).ok_or_else(|| {
+                    DocValuesError::CorruptBlock {
+                        block_idx: b,
+                        reason: "reconstructed term length overflow".to_owned(),
+                    }
+                })?;
                 if term_len_u32 > header.max_term_len {
                     return Err(DocValuesError::CorruptBlock {
                         block_idx: b,

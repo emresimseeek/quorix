@@ -678,6 +678,160 @@ async fn document_field_and_masking_rules_apply_to_every_read() {
     server.stop().await;
 }
 
+/// Term vectors and suggesters count only the words that the user may see.
+#[tokio::test]
+async fn term_vectors_and_suggesters_follow_the_rules_of_a_user() {
+    let server = SecuredServer::start().await;
+    server.seed_documents().await;
+    server
+        .admin(
+            "PUT",
+            "/notes",
+            r#"{"mappings":{"properties":{
+                "text":{"type":"text"},"dept":{"type":"keyword"},"mail":{"type":"keyword"},
+                "secret":{"type":"text","copy_to":"all","fields":{"raw":{"type":"keyword"}}},
+                "all":{"type":"text"}}}}"#,
+        )
+        .await;
+    for (id, text, dept) in [(1, "open word", "eng"), (2, "open hidden word", "ops")] {
+        let body = json!({"text": text, "dept": dept, "secret": "classified",
+                          "mail": "ada@example.org"});
+        server
+            .admin(
+                "PUT",
+                &format!("/notes/_doc/{id}?refresh=true"),
+                &body.to_string(),
+            )
+            .await;
+    }
+    server.add_user(
+        "limited",
+        json!({
+            "cluster_permissions": ["cluster_composite_ops"],
+            "index_permissions": [{
+                "index_patterns": ["notes"],
+                "dls": r#"{"term":{"dept":"eng"}}"#,
+                "fls": ["~secret"],
+                "masked_fields": ["mail"],
+                "allowed_actions": ["read"],
+            }],
+        }),
+    );
+    let user = "limited";
+    let all = r#"{"fields":["*"],"term_statistics":true}"#;
+
+    let (status, answer) = server
+        .call(user, "POST", "/notes/_termvectors/2", all)
+        .await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["found"], false, "{answer}");
+
+    let (status, answer) = server
+        .call(user, "POST", "/notes/_termvectors/1", all)
+        .await;
+    assert_eq!(status, 200, "{answer}");
+    let text = answer.to_string();
+    assert!(!text.contains("classified"), "{answer}");
+    assert!(!text.contains("example.org"), "{answer}");
+    let field = &answer["term_vectors"]["text"];
+    assert_eq!(field["terms"]["open"]["doc_freq"], 1, "{answer}");
+    assert_eq!(
+        field["field_statistics"],
+        json!({"sum_doc_freq": 2, "doc_count": 1, "sum_ttf": 2})
+    );
+
+    // A document of the request cannot ask how often a word is used in hidden documents or fields.
+    let probe = r#"{"doc":{"text":"hidden","secret":"classified"},"fields":["*"],
+                    "term_statistics":true}"#;
+    let (status, answer) = server
+        .call(user, "POST", "/notes/_termvectors", probe)
+        .await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(
+        answer["term_vectors"]["text"]["terms"]["hidden"]["doc_freq"], 0,
+        "{answer}"
+    );
+    assert!(!answer.to_string().contains("classified"), "{answer}");
+
+    // The index of the body needs the same right as the one of the address.
+    let (status, answer) = server
+        .call(
+            user,
+            "POST",
+            "/notes/_termvectors/1",
+            r#"{"_index":"staff","fields":["name"]}"#,
+        )
+        .await;
+    assert_eq!(status, 403, "{answer}");
+    let (_, answer) = server
+        .call(
+            user,
+            "POST",
+            "/notes/_mtermvectors",
+            r#"{"docs":[{"_index":"staff","_id":"1","fields":["name"]}]}"#,
+        )
+        .await;
+    assert!(!answer.to_string().contains("ada"), "{answer}");
+
+    // The suggesters answer as if the hidden documents were not there, scores included.
+    let mapping =
+        r#"{"mappings":{"properties":{"text":{"type":"text"},"dept":{"type":"keyword"}}}}"#;
+    let seen = ["open word order", "open window", "word order"];
+    let hidden = [
+        "open open open words",
+        "opal wordy border border",
+        "opan word",
+    ];
+    for index in ["mixed", "visible"] {
+        server.admin("PUT", &format!("/{index}"), mapping).await;
+        for (id, text) in seen.iter().chain(&hidden).enumerate() {
+            let dept = if id < seen.len() { "eng" } else { "ops" };
+            if index == "visible" && dept == "ops" {
+                continue;
+            }
+            let body = json!({"text": text, "dept": dept}).to_string();
+            server
+                .admin("PUT", &format!("/{index}/_doc/{id}"), &body)
+                .await;
+        }
+        server
+            .admin("POST", &format!("/{index}/_refresh"), "")
+            .await;
+    }
+    server.add_user(
+        "partial",
+        json!({
+            "index_permissions": [{
+                "index_patterns": ["mixed"],
+                "dls": r#"{"term":{"dept":"eng"}}"#,
+                "allowed_actions": ["read"],
+            }],
+        }),
+    );
+    for smoothing in [
+        r#"{"stupid_backoff":{}}"#,
+        r#"{"laplace":{}}"#,
+        r#"{"linear":{"trigram_lambda":0.4,"bigram_lambda":0.3,"unigram_lambda":0.3}}"#,
+    ] {
+        let ask = format!(
+            r#"{{"size":0,"suggest":{{"text":"opan wird ordar",
+                "p":{{"phrase":{{"field":"text","confidence":0,"max_errors":3,"size":10,
+                    "smoothing":{smoothing},"direct_generator":[
+                        {{"field":"text","suggest_mode":"always","min_word_length":1}}]}}}},
+                "t":{{"term":{{"field":"text","suggest_mode":"always"}}}}}}}}"#
+        );
+        let (status, limited) = server.call("partial", "POST", "/mixed/_search", &ask).await;
+        assert_eq!(status, 200, "{limited}");
+        let (_, expected) = server.call("admin", "POST", "/visible/_search", &ask).await;
+        assert_ne!(expected["suggest"]["p"][0]["options"], json!([]));
+        assert_eq!(limited["suggest"], expected["suggest"], "{smoothing}");
+        let (_, everything) = server.call("admin", "POST", "/mixed/_search", &ask).await;
+        assert_ne!(everything["suggest"], expected["suggest"], "{smoothing}");
+    }
+
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn forbidden_indices_can_be_skipped() {
     let server = SecuredServer::start().await;

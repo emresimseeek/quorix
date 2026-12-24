@@ -391,19 +391,35 @@ impl<'a> ScopedTermDict<'a> {
         if matches!(self.live_docs, EffectiveLiveDocs::AllLive { .. }) {
             return Ok(meta.doc_freq);
         }
+        Ok(self.count_live(meta)?.0)
+    }
+
+    /// Returns the document frequency and the total term frequency of `meta` over the live and
+    /// DLS-permitted documents. A field without frequencies counts each document once.
+    pub fn live_term_freqs(&self, meta: &TermMeta) -> QuorixResult<(u32, u64)> {
+        let (docs, freqs) = if matches!(self.live_docs, EffectiveLiveDocs::AllLive { .. }) {
+            (meta.doc_freq, meta.total_term_freq)
+        } else {
+            self.count_live(meta)?
+        };
+        Ok((docs, if meta.has_freqs() { freqs } else { docs.into() }))
+    }
+
+    fn count_live(&self, meta: &TermMeta) -> QuorixResult<(u32, u64)> {
         let Some(postings) = self.postings else {
-            return Ok(0);
+            return Ok((0, 0));
         };
         let scoped = ScopedPostings::new(self.field_id, postings, self.live_docs);
         let mut cursor = scoped.open_cursor_from_term_meta(meta)?;
-        let mut count = 0u32;
+        let (mut docs, mut freqs) = (0_u32, 0_u64);
         while cursor.next_doc() != NO_MORE_DOCS {
-            count = count.saturating_add(1);
+            docs = docs.saturating_add(1);
+            freqs = freqs.saturating_add(cursor.freq().into());
         }
         if let Some(err) = cursor.error() {
             return Err(err.clone().into());
         }
-        Ok(count)
+        Ok((docs, freqs))
     }
 }
 

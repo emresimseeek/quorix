@@ -904,7 +904,7 @@ pub fn unpack_chunk_128(
     let len = encoded_bytes(bw);
     let slice = bp_bytes
         .get(off..off + len)
-        .ok_or(DocValuesError::CorruptBlock {
+        .ok_or_else(|| DocValuesError::CorruptBlock {
             block_idx: 0,
             reason: format!("truncated SIMD-BP128 chunk {chunk_idx}"),
         })?;

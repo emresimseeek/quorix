@@ -781,6 +781,14 @@ impl<F> CoreHttpHandler<F> {
         let sec = ctx.security_context.clone();
         let result = blocking(move || {
             let started = Instant::now();
+            if payload.is_empty() {
+                return Err(QuorixError::Parsing {
+                    reason: "request body or source parameter is required".to_owned(),
+                    line: None,
+                    col: None,
+                    caused_by: None,
+                });
+            }
             let items = match parse_msearch_items(&payload) {
                 Ok(items) => items,
                 Err(err @ QuorixError::Parsing { .. }) => {
@@ -804,6 +812,11 @@ impl<F> CoreHttpHandler<F> {
             if items.is_empty() {
                 return Err(QuorixError::ActionRequestValidation {
                     reason: "Validation Failed: 1: no requests added;".to_owned(),
+                });
+            }
+            if param_num::<i32>(&params, "max_concurrent_searches")?.is_some_and(|n| n < 1) {
+                return Err(QuorixError::IllegalArgument {
+                    reason: "maxConcurrentSearchRequests must be positive".to_owned(),
                 });
             }
             let mut out = Vec::with_capacity(2048);
@@ -1363,6 +1376,10 @@ fn validate_search_options(
         errors.add_if(
             expr.is_some_and(|e| !e.is_empty()),
             "[indices] cannot be used with point in time",
+        );
+        errors.add_if(
+            names_index_options(params)?,
+            "[indicesOptions] cannot be used with point in time",
         );
         errors.add_if(
             params.contains_key("routing"),
@@ -2408,6 +2425,20 @@ impl Drop for ScrollState {
     }
 }
 
+/// Whether the parameters change how names of indices are resolved.
+fn names_index_options(params: &BTreeMap<String, String>) -> QuorixResult<bool> {
+    let states = params.get("expand_wildcards").map(String::as_str);
+    Ok(param_bool(params, "ignore_unavailable", false)?
+        || !param_bool(params, "allow_no_indices", true)?
+        || !param_bool(params, "ignore_throttled", true)?
+        || states.is_some_and(|states| states != "open"))
+}
+
+/// The key and the id that a search with a point in time repeats in its answer.
+fn pit_id(request: &SearchRequest) -> Option<(&str, &str)> {
+    request.pit.as_ref().map(|pit| ("pit_id", pit.id.as_str()))
+}
+
 /// Returns the next page of a scroll search.
 pub(crate) fn run_scroll(
     engine: &SingleNodeEngine,
@@ -2468,7 +2499,9 @@ pub(crate) fn run_scroll(
     result.failures.extend(page_failures);
     result.response.max_score = state.max_score;
     result.suggest_json.clone_from(&state.suggest_json);
-    write_search_response(out, &result, false, None, Some(scroll_id));
+    // Without a new time the context ends with this page, so it names no id.
+    let next = keep_alive.map(|_| ("_scroll_id", scroll_id));
+    write_search_response(out, &result, false, None, next);
     Ok(())
 }
 
@@ -2772,7 +2805,7 @@ pub(crate) fn run_search(
         failures.extend(suggest_failures);
         result.failures = failures;
         result.suggest_json = Some(suggest_json);
-        write_search_response(out, &result, parsed.omit_total, status, None);
+        write_search_response(out, &result, parsed.omit_total, status, pit_id(&request));
         return Ok(());
     }
 
@@ -3065,7 +3098,10 @@ pub(crate) fn run_search(
         &result,
         parsed.omit_total,
         status,
-        scroll_id.as_deref(),
+        scroll_id
+            .as_deref()
+            .map(|id| ("_scroll_id", id))
+            .or_else(|| pit_id(&request)),
     );
     if let Some(key) = request_cache_key
         && result.failures.is_empty()

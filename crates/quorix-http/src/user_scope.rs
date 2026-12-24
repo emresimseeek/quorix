@@ -110,6 +110,7 @@ impl SingleNodeEngine {
             snapshot: Arc::new(snapshot),
             request_derived: Arc::clone(&scope.request_derived),
             stats_groups: scope.stats_groups.clone(),
+            counted: scope.counted.clone(),
         };
         Ok((Arc::new(limited), sec.enforced_by_segments()))
     }

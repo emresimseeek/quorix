@@ -355,6 +355,57 @@ fn verifier_rejects_explicit_cranelift_trap_opcode() {
 }
 
 #[test]
+fn whole_number_division_parity() {
+    let ints = [
+        i64::from(i32::MIN),
+        i64::from(i32::MIN) + 1,
+        -46_341,
+        -3,
+        -1,
+        1,
+        2,
+        3,
+        7,
+        46_341,
+        i64::from(i32::MAX) - 1,
+        i64::from(i32::MAX),
+    ];
+    let longs = [
+        i64::from(i32::MIN) - 1,
+        i64::from(i32::MIN),
+        -1,
+        3,
+        i64::from(i32::MAX) + 1,
+        9_007_199_254_740_993,
+        i64::MAX,
+        -i64::MAX,
+    ];
+    let mut cases = Vec::new();
+    for (kind, values) in [("int", ints.as_slice()), ("long", longs.as_slice())] {
+        for a in values {
+            for b in values {
+                cases.push((kind, *a, *b));
+            }
+        }
+    }
+    for (kind, a, b) in cases {
+        for op in ["/", "%"] {
+            // The operands change in the loop, so nothing is known about them at compile time.
+            let source = format!(
+                "{kind} a = 0; {kind} b = 0; \
+                 for (int i = 0; i < 2; i++) {{ a = ({kind}) {a}L; b = ({kind}) {b}L }} \
+                 return a {op} b"
+            );
+            assert_output_parity(
+                &source,
+                ScriptContext::PainlessTest,
+                &Tier0Inputs::default(),
+            );
+        }
+    }
+}
+
+#[test]
 fn error_exits_parity() {
     assert_eq!(
         check_error("int x = 0; return 1 / x;", ScriptContext::PainlessTest),

@@ -5,7 +5,7 @@
 use std::ops::Bound;
 
 use quorix_agg::{AggKind, AggTree};
-use quorix_common::{FieldMapping, FieldType, IndexMapping, SecurityContext};
+use quorix_common::{FieldMapping, FieldType, IndexMapping, QuorixResult, SecurityContext};
 use quorix_index::{QsegSegmentReader, SegmentReader};
 use quorix_query::{Query, RangeBound, RangeQuery, RangeValue};
 use quorix_search::{SortField, SortMissing, SortOrder, SortSpec, SortValue};
@@ -168,6 +168,37 @@ impl IndexView<'_> {
         }
     }
 
+    /// [`Self::disjoint`], and leaves over fields that the index does not map or without values.
+    fn rewrites_to_nothing(&self, query: &Query) -> bool {
+        let unmapped = |field: &str| {
+            !field.starts_with('_')
+                && self
+                    .mapping
+                    .is_some_and(|mapping| mapping.get_field_path(field).is_none())
+        };
+        match query {
+            Query::Term(term) => unmapped(&term.field) || self.disjoint(query),
+            Query::Terms(terms) => {
+                terms.values.is_empty() || unmapped(&terms.field) || self.disjoint(query)
+            }
+            Query::Exists(exists) => unmapped(&exists.field) || self.disjoint(query),
+            Query::Range(range) => unmapped(&range.field) || self.disjoint(query),
+            Query::Ids(ids) => ids.values.is_empty(),
+            Query::ConstantScore(constant) => self.rewrites_to_nothing(&constant.filter),
+            Query::Bool(b) => {
+                b.must
+                    .iter()
+                    .chain(&b.filter)
+                    .any(|clause| self.rewrites_to_nothing(clause))
+                    || b.must.is_empty()
+                        && b.filter.is_empty()
+                        && !b.should.is_empty()
+                        && b.should.iter().all(|c| self.rewrites_to_nothing(c))
+            }
+            _ => self.disjoint(query),
+        }
+    }
+
     /// Whether the query matches nothing in this index.
     fn disjoint(&self, query: &Query) -> bool {
         match query {
@@ -285,6 +316,29 @@ fn after_cursor_excludes(view: &IndexView<'_>, input: &CanMatchInput<'_>) -> boo
         },
         _ => false,
     }
+}
+
+/// Whether OpenSearch would rewrite `query` to match nothing in `index`: ranges of dates outside
+/// of the index, fields it does not map, `match_none`. Only asked when the query found nothing.
+pub(crate) fn matches_nothing(
+    engine: &SingleNodeEngine,
+    index: &str,
+    query: &Query,
+    sec: &SecurityContext,
+) -> QuorixResult<bool> {
+    // The answer must not tell that hidden documents exist.
+    if hides_something(sec, index) {
+        return Ok(true);
+    }
+    let scope = engine.open_targets(std::slice::from_ref(&index.to_owned()))?;
+    let state = engine.store.current_state();
+    let view = IndexView {
+        segments: scope.snapshot.segments.iter().map(|s| s.as_ref()).collect(),
+        readers: scope.snapshot.readers.iter().map(|r| r.as_ref()).collect(),
+        mapping: state.index_by_name(index).map(|meta| &meta.mapping),
+        sec,
+    };
+    Ok(view.rewrites_to_nothing(query))
 }
 
 /// Pre-filters `scope` to the indices that may match `input`, returning both the kept positions

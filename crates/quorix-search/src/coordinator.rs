@@ -586,7 +586,11 @@ impl LocalSearchCoordinator {
         } else {
             // Scores that use the statistics of all indices read the segments of every index.
             let all_segments: Vec<&dyn SegmentReader> = if request.dfs_statistics {
-                segments.iter().map(Arc::as_ref).collect()
+                segments
+                    .iter()
+                    .chain(&request.counted_segments.0)
+                    .map(Arc::as_ref)
+                    .collect()
             } else {
                 Vec::new()
             };

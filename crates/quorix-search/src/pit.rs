@@ -92,10 +92,11 @@ pub fn delete_pit(
 ) -> QuorixResult<DeletePitResponse> {
     let mut pits = Vec::with_capacity(pit_ids.len());
     for pit_id in pit_ids {
-        let successful = registry.remove_pit(pit_id, sec)?;
+        // One that is gone already counts as closed, as in OpenSearch.
+        registry.remove_pit(pit_id, sec)?;
         pits.push(DeletePitEntry {
             pit_id: pit_id.clone(),
-            successful,
+            successful: true,
         });
     }
     Ok(DeletePitResponse { pits })
