@@ -3859,8 +3859,8 @@ impl CompetitivePruningState {
     }
 }
 
-/// Key for per-segment cached shape query bitsets (`field`, `relation`, `Query` node address).
-type ShapeCacheKey = (String, u8, usize);
+/// Key for per-segment cached shape query bitsets (`field`, `relation`, `ShapeSpec::cache_id`).
+type ShapeCacheKey = (String, u8, u64);
 
 #[derive(Default)]
 pub(crate) struct SharedFilterCaches {
@@ -4241,11 +4241,7 @@ fn eval_query_window(
             Ok(())
         }
         Query::GeoShape(q) => {
-            let key: ShapeCacheKey = (
-                q.field.clone(),
-                q.relation as u8,
-                std::ptr::from_ref(q) as usize,
-            );
+            let key: ShapeCacheKey = (q.field.clone(), q.relation as u8, q.shape.cache_id());
             let bitset = if let Some(cached) = ctx.shape_bitsets.get(&key) {
                 Arc::clone(cached)
             } else {
@@ -4272,11 +4268,7 @@ fn eval_query_window(
             Ok(())
         }
         Query::XyShape(q) => {
-            let key: ShapeCacheKey = (
-                q.field.clone(),
-                q.relation as u8,
-                std::ptr::from_ref(q) as usize,
-            );
+            let key: ShapeCacheKey = (q.field.clone(), q.relation as u8, q.shape.cache_id());
             let bitset = if let Some(cached) = ctx.shape_bitsets.get(&key) {
                 Arc::clone(cached)
             } else {
@@ -7557,18 +7549,6 @@ fn eval_range_window(
         ctx.scratch.filter_memo.range_insert(&key, &bitset);
         ctx.range_bitsets.insert(key, Arc::clone(&bitset));
         *out_mask = slice_cached_bitset(&bitset, base_doc, active_mask);
-    } else if let Some(nd) = ctx.segment.bkd_nd(fid, ctx.sec) {
-        // Fallback: multi-dimensional BKD fields (`geo_shape`, `xy_shape`, `geo_point`, `ip`).
-        let mut win = [0_u64; MICRO_BATCH_WORDS];
-        nd.intersect_query_window_1024(
-            base_doc,
-            |_min_b, _max_b| quorix_index::PointRelation::CellInsideQuery,
-            |_key| true,
-            &mut win,
-        )?;
-        let mut mask = SelectionMask::from_words(win);
-        mask.and_assign(active_mask);
-        *out_mask = mask;
     } else if let (Some(dict), Some(postings)) = (
         ctx.segment.term_dict(fid, ctx.sec),
         ctx.segment.postings(fid, ctx.sec),

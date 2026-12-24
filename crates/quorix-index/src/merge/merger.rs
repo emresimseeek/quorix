@@ -1043,7 +1043,7 @@ fn compact_segments_with_remaps(
     let mut ids_slot: Option<QuorixResult<(IdsOutput, Duration)>> = None;
     {
         let (failed, budget_ref, field_infos) = (&failed, &*budget, &merged_field_infos);
-        let legacy_shape_fields = collect_legacy_shape_fields(inputs);
+        let legacy_shape_fields = collect_legacy_shape_fields(inputs)?;
         let jobs: Vec<Box<dyn FnOnce() + Send + '_>> = vec![
             Box::new(|| {
                 run_section(failed, &mut stored_slot, || {
@@ -1813,18 +1813,16 @@ struct DvFieldMergePlan {
     multi_valued: bool,
 }
 
-fn collect_legacy_shape_fields(inputs: &[MergeSegmentInput]) -> std::collections::BTreeSet<u32> {
+fn collect_legacy_shape_fields(
+    inputs: &[MergeSegmentInput],
+) -> QuorixResult<std::collections::BTreeSet<u32>> {
     let mut fields = std::collections::BTreeSet::new();
     for input in inputs {
         if input.qseg.section_entry(SectionKind::BkdPoints).is_none() {
             continue;
         }
-        let Ok(payload) = input.qseg.verify_section(SectionKind::BkdPoints) else {
-            continue;
-        };
-        let Ok(reader) = BkdSectionReader::open(payload) else {
-            continue;
-        };
+        let payload = input.qseg.verify_section(SectionKind::BkdPoints)?;
+        let reader = BkdSectionReader::open(payload)?;
         for entry in reader.field_entries() {
             if matches!(
                 BkdNdKeyKind::try_from_u8(entry.key_kind),
@@ -1834,7 +1832,7 @@ fn collect_legacy_shape_fields(inputs: &[MergeSegmentInput]) -> std::collections
             }
         }
     }
-    fields
+    Ok(fields)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2170,7 +2168,12 @@ fn merge_bkd_nd_field(
             };
             let input = &inputs[seg_idx];
             if input.qseg.section_entry(SectionKind::DocValues).is_none() {
-                continue;
+                return Err(QuorixError::StorageCorruption {
+                    reason: format!(
+                        "legacy shape field_id {field_id_raw} cannot be converted: DOC_VALUES section missing"
+                    ),
+                    caused_by: None,
+                });
             }
             let dv_raw = input.qseg.verify_section(SectionKind::DocValues)?;
             let dv_bytes = decode_doc_values_bytes(dv_raw)?;
@@ -2180,10 +2183,21 @@ fn merge_bkd_nd_field(
                 .iter()
                 .find(|e| e.field_id == field_id_raw)
             else {
-                continue;
+                return Err(QuorixError::StorageCorruption {
+                    reason: format!(
+                        "legacy shape field_id {field_id_raw} cannot be converted: keyword column missing from DOC_VALUES"
+                    ),
+                    caused_by: None,
+                });
             };
             if entry.kind()? != ColumnKind::SortedKeyword {
-                continue;
+                return Err(QuorixError::StorageCorruption {
+                    reason: format!(
+                        "legacy shape field_id {field_id_raw} cannot be converted: expected SortedKeyword column, got {:?}",
+                        entry.kind()?
+                    ),
+                    caused_by: None,
+                });
             }
             let start = entry.data_offset as usize;
             let end = (entry.data_offset + entry.data_len) as usize;
@@ -2204,16 +2218,14 @@ fn merge_bkd_nd_field(
                     continue;
                 }
                 ords.clear();
-                if kw.doc_ordinals(old_doc as u32, &mut ords).is_err() || ords.is_empty() {
+                kw.doc_ordinals(old_doc as u32, &mut ords)?;
+                if ords.is_empty() {
                     continue;
                 }
                 let mut doc_refused = false;
                 for &ord in &ords {
                     text.clear();
-                    if kw.dict().decode_ord_into(ord, &mut text).is_err() {
-                        doc_refused = true;
-                        continue;
-                    }
+                    kw.dict().decode_ord_into(ord, &mut text)?;
                     let Ok(s) = std::str::from_utf8(&text) else {
                         doc_refused = true;
                         continue;

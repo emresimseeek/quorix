@@ -58,8 +58,21 @@ pub enum Part {
 }
 
 /// The component of a query shape, built once and shared by the clones of the query.
-#[derive(Clone, Default)]
-pub struct Prepared(std::sync::Arc<std::sync::OnceLock<Result<QueryShape, String>>>);
+#[derive(Clone)]
+pub struct Prepared {
+    id: u64,
+    cell: std::sync::Arc<std::sync::OnceLock<Result<QueryShape, String>>>,
+}
+
+impl Default for Prepared {
+    fn default() -> Self {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self {
+            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            cell: std::sync::Arc::new(std::sync::OnceLock::new()),
+        }
+    }
+}
 
 impl std::fmt::Debug for Prepared {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -135,7 +148,13 @@ impl ShapeSpec {
     #[must_use]
     pub fn component(&self, coder: Coder) -> &Result<QueryShape, String> {
         self.prepared
-            .0
+            .cell
             .get_or_init(|| QueryShape::new(&self.parts, coder))
+    }
+
+    /// Monotonic identifier unique to this shape instance for per-segment query caching.
+    #[must_use]
+    pub fn cache_id(&self) -> u64 {
+        self.prepared.id
     }
 }
