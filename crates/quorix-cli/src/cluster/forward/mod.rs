@@ -23,11 +23,11 @@ use std::time::Duration;
 
 use quorix_common::{
     BoxFuture, ClusterState, IndexUuid, MetadataStore, NO_LEADER_ERROR_TYPE,
-    NOT_PRIMARY_ERROR_TYPE, NodeId, QuorixError,
+    NOT_PRIMARY_ERROR_TYPE, NodeId, OsRng, QuorixError, SystemClock,
 };
 use quorix_http::cluster_service::{NodeHttpRequest, NodeHttpResponse};
 use quorix_http::{FullBytesBody, HttpHandler, HttpRequestContext, Response, error_response};
-use quorix_index::{FlakeIdGenerator, OsRng, SystemClock, resolve_template};
+use quorix_index::{FlakeIdGenerator, resolve_template};
 use quorix_transport::NodeCallError;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
