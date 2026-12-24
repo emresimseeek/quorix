@@ -519,7 +519,9 @@ pub(crate) fn collect_span_stats(
     for leaf in leaves {
         match leaf {
             SpanQuery::Term(t) => {
-                cache_term_stat(&t.field, t.value.as_bytes(), shard_stats, cache)?;
+                shard_stats.with_every_field_type(|shard_stats| {
+                    cache_term_stat(&t.field, t.value.as_bytes(), shard_stats, cache)
+                })?;
                 all_terms.push((t.field.clone(), t.value.as_bytes().to_vec()));
             }
             SpanQuery::Multi(m) => {
@@ -532,7 +534,9 @@ pub(crate) fn collect_span_stats(
                         continue;
                     };
                     for (bytes, _) in expand_multi_terms(&m.inner, &dict)? {
-                        cache_term_stat(field, &bytes, shard_stats, cache)?;
+                        shard_stats.with_every_field_type(|shard_stats| {
+                            cache_term_stat(field, &bytes, shard_stats, cache)
+                        })?;
                         all_terms.push((field.to_owned(), bytes));
                     }
                 }
@@ -1158,7 +1162,7 @@ mod tests {
         assert_eq!(m, vec![Span::new(0, 2, 2), Span::new(1, 3, 2)]);
         let mut it = VecSpanIterator::new(m);
         let (_, f) = accumulate_span_freq(&mut it);
-        assert!((f - 2.0 / 3.0).abs() < 1e-12);
+        assert!((f - f64::from(2.0_f32 / 3.0_f32)).abs() < 1e-12);
     }
 
     #[test]

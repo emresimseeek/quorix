@@ -797,6 +797,8 @@ fn extract_clause(
         }
         Query::QueryString(q) => {
             let matches_any = !require_field_match
+                // Without any field the query searches all of them.
+                || (q.default_field.is_none() && q.fields.is_empty())
                 || q.default_field
                     .as_deref()
                     .is_some_and(|f| field_matches(f, field, require_field_match))
@@ -811,6 +813,7 @@ fn extract_clause(
         }
         Query::SimpleQueryString(q) => {
             let matches_any = !require_field_match
+                || q.fields.is_empty()
                 || q.fields
                     .iter()
                     .any(|f| field_matches(f, field, require_field_match));

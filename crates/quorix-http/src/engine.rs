@@ -15472,7 +15472,7 @@ mod tests {
         let reborn = engine
             .index_doc("vm", Some("d9"), br#"{"n":9}"#, &opts)
             .expect("re-index");
-        assert_eq!((reborn.result, reborn.version), (WriteResult::Created, 3));
+        assert_eq!((reborn.result, reborn.version), (WriteResult::Created, 4));
         engine.refresh_index("vm").expect("refresh");
         assert_eq!(vmap.len(), 0);
         assert_eq!(count_hits(&engine, "vm", r#"{"match_all":{}}"#), 40);

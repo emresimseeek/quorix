@@ -320,6 +320,15 @@ impl QueryStringParseOptions {
         }
     }
 
+    /// The field a quoted phrase searches: with the suffix when there is such a field.
+    fn quoted_field(&self, field: &str) -> String {
+        self.quote_field_suffix
+            .as_deref()
+            .map(|suffix| format!("{field}{suffix}"))
+            .filter(|name| self.may_name(name))
+            .unwrap_or_else(|| field.to_owned())
+    }
+
     /// Whether a clause may address the field `name`. Without a list of fields every name is
     /// allowed; with one, a hidden or unknown field matches nothing.
     fn may_name(&self, name: &str) -> bool {
@@ -388,10 +397,23 @@ pub struct SimpleQueryStringParseOptions {
     pub minimum_should_match: Option<MinimumShouldMatch>,
     /// Optional suffix appended to field names for phrase clauses.
     pub quote_field_suffix: Option<String>,
+    /// Names of the fields that exist; the suffix is only used for one of them.
+    pub visible_fields: Vec<String>,
     /// Skips fields that cannot take the text instead of failing.
     pub lenient: bool,
     /// Outer boost multiplier.
     pub boost: f32,
+}
+
+impl SimpleQueryStringParseOptions {
+    /// The field a quoted phrase searches: with the suffix when there is such a field.
+    fn quoted_field(&self, field: &str) -> String {
+        self.quote_field_suffix
+            .as_deref()
+            .map(|suffix| format!("{field}{suffix}"))
+            .filter(|name| self.visible_fields.is_empty() || self.visible_fields.contains(name))
+            .unwrap_or_else(|| field.to_owned())
+    }
 }
 
 impl Default for SimpleQueryStringParseOptions {
@@ -407,6 +429,7 @@ impl Default for SimpleQueryStringParseOptions {
             fuzzy_transpositions: true,
             minimum_should_match: None,
             quote_field_suffix: None,
+            visible_fields: Vec::new(),
             lenient: false,
             boost: 1.0,
         }
@@ -590,6 +613,12 @@ pub fn parse_simple_query_string(
         fuzzy_transpositions: q.fuzzy_transpositions,
         minimum_should_match: q.minimum_should_match.clone(),
         quote_field_suffix: q.quote_field_suffix.clone(),
+        visible_fields: q
+            .quote_field_suffix
+            .iter()
+            .flat_map(|_| list_permitted_fields(segments, sec))
+            .map(|(name, _, _)| name)
+            .collect(),
         lenient: q.is_lenient(),
         boost: q.boost,
     };
@@ -1319,11 +1348,7 @@ impl<'a> QsParser<'a> {
                     self.opts.tie_breaker,
                     boost,
                     |f, fb| {
-                        let target = if let Some(ref suf) = self.opts.quote_field_suffix {
-                            format!("{f}{suf}")
-                        } else {
-                            f.to_owned()
-                        };
+                        let target = self.opts.quoted_field(f);
                         match self.opts.query_type {
                             MultiMatchType::PhrasePrefix => {
                                 Query::MatchPhrasePrefix(MatchPhrasePrefixQuery {
@@ -1954,11 +1979,7 @@ impl<'a> SqsParser<'a> {
             0.0,
             1.0,
             |f, fb| {
-                let target = if let Some(ref suf) = self.opts.quote_field_suffix {
-                    format!("{f}{suf}")
-                } else {
-                    f.to_owned()
-                };
+                let target = self.opts.quoted_field(f);
                 Query::MatchPhrase(MatchPhraseQuery {
                     field: target,
                     query: text.clone(),

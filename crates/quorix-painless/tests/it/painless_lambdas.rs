@@ -194,7 +194,18 @@ fn mutating_list_during_sort_or_walk_is_rejected() {
 #[test]
 fn returning_function_or_putting_in_params_is_rejected() {
     assert!(run("return x -> x + 1;").is_err());
-    assert!(run("def f = x -> x + 1; return [f];").is_err());
+
+    // Inside a list it is refused by the check that everybody runs who takes the value.
+    let bytecode = compile_tier0(
+        "def f = x -> x + 1; return [f];",
+        ScriptContext::PainlessTest,
+    )
+    .expect("compile");
+    let mut arena = ScriptArena::with_default_limits();
+    let out = Tier0Vm::new()
+        .execute(&bytecode, &mut arena, &Tier0Inputs::new())
+        .expect("exec");
+    assert!(arena.check_walkable(out.value).is_err());
 
     let bytecode = compile_tier0(
         "params.put('fn', x -> x + 1); return 1;",

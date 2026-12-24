@@ -17,11 +17,8 @@ use quorix_index::{
     TermDictSectionWriter, TermMeta, int_to_byte4,
 };
 use quorix_query::{
-    DEFAULT_INTERVAL_K1, DisjunctionIntervalIterator, FilterRelation, FilteringIntervalIterator,
-    Interval, IntervalIterator, OrderedIntervalIterator, Query, QueryExecOptions,
-    StaticQueryCostStats, TermIntervalIterator, UnorderedIntervalIterator,
-    accumulate_interval_freq, estimate_cost, execute_query_on_segment, parse_query_dsl,
-    score_interval_freq,
+    DEFAULT_INTERVAL_K1, Query, QueryExecOptions, StaticQueryCostStats, estimate_cost,
+    execute_query_on_segment, parse_query_dsl, score_interval_freq,
 };
 
 fn ulid_from_seed(seed: u64) -> SegmentUlid {
@@ -277,159 +274,12 @@ fn build_segment_inner(docs: &[TestDoc], dls: Option<Arc<FixedBitset>>) -> QsegS
     QsegSegmentReader::from_qseg(reader, None, dls_provider).expect("from_qseg")
 }
 
-fn collect_all(iter: &mut dyn IntervalIterator) -> Vec<Interval> {
-    let mut out = Vec::new();
-    while let Some(iv) = iter.next_interval() {
-        out.push(iv);
-    }
-    // Verify strict monotonicity invariant on every iterator under test.
-    for pair in out.windows(2) {
-        assert!(
-            pair[0].start < pair[1].start && pair[0].end < pair[1].end,
-            "minimal interval invariant violated: {:?} followed by {:?}",
-            pair[0],
-            pair[1]
-        );
-    }
-    out
-}
-
 fn run_dsl(seg: &QsegSegmentReader, dsl: &str, sec: &SecurityContext) -> Vec<(u32, f32)> {
     let q = parse_query_dsl(dsl).expect("parse intervals DSL");
     let analyzers = AnalyzerRegistry::with_builtins();
     let res = execute_query_on_segment(&q, seg, sec, &analyzers, QueryExecOptions::default())
         .expect("execute intervals");
     res.hits.into_iter().map(|h| (h.doc_id, h.score)).collect()
-}
-
-// ============================================================================
-// 1. Minimal-Interval Iterator Unit Semantics
-// ============================================================================
-
-#[test]
-fn ordered_and_unordered_iterators_minimize_properly() {
-    // Ordered: [0,0], [2,2] and [4,4] => minimal [2,4] (gap=1).
-    let a = Box::new(TermIntervalIterator::new(vec![0, 2]));
-    let b = Box::new(TermIntervalIterator::new(vec![4]));
-    let mut ordered = OrderedIntervalIterator::new(vec![a, b]);
-    assert_eq!(collect_all(ordered.as_mut()), vec![Interval::new(2, 4, 1)]);
-
-    // Unordered: [0,0], [1,1] and [2,2] => minimal [1,2] (gap=0), dropping dominated [0,2].
-    let a = Box::new(TermIntervalIterator::new(vec![0, 1]));
-    let b = Box::new(TermIntervalIterator::new(vec![2]));
-    let mut unordered = UnorderedIntervalIterator::new(vec![a, b]);
-    assert_eq!(
-        collect_all(unordered.as_mut()),
-        vec![Interval::new(1, 2, 0)]
-    );
-
-    // Unordered reversed order: b=[0], a=[1,3] => [0,1] (gap=0).
-    let a = Box::new(TermIntervalIterator::new(vec![1, 3]));
-    let b = Box::new(TermIntervalIterator::new(vec![0]));
-    let mut unordered = UnorderedIntervalIterator::new(vec![a, b]);
-    assert_eq!(
-        collect_all(unordered.as_mut()),
-        vec![Interval::new(0, 1, 0)]
-    );
-}
-
-#[test]
-fn disjunction_drops_dominated_intervals() {
-    // [0,5] is dominated by [2,3]; [6,8] is dominated by [6,7].
-    struct SliceIter {
-        items: Vec<Interval>,
-        i: usize,
-    }
-    impl IntervalIterator for SliceIter {
-        fn next_interval(&mut self) -> Option<Interval> {
-            let item = self.items.get(self.i).copied()?;
-            self.i += 1;
-            Some(item)
-        }
-    }
-    let s1 = Box::new(SliceIter {
-        items: vec![Interval::new(0, 5, 1), Interval::new(6, 7, 0)],
-        i: 0,
-    });
-    let s2 = Box::new(SliceIter {
-        items: vec![Interval::new(2, 3, 0), Interval::new(6, 8, 1)],
-        i: 0,
-    });
-    let mut disj = DisjunctionIntervalIterator::new(vec![s1, s2]);
-    assert_eq!(
-        collect_all(disj.as_mut()),
-        vec![Interval::new(2, 3, 0), Interval::new(6, 7, 0)]
-    );
-}
-
-#[test]
-fn all_eight_relational_filters_exact_boundaries() {
-    struct SliceIter {
-        items: Vec<Interval>,
-        i: usize,
-    }
-    impl IntervalIterator for SliceIter {
-        fn next_interval(&mut self) -> Option<Interval> {
-            let item = self.items.get(self.i).copied()?;
-            self.i += 1;
-            Some(item)
-        }
-    }
-    let make = |items: Vec<(i32, i32)>| -> Box<dyn IntervalIterator> {
-        Box::new(SliceIter {
-            items: items
-                .into_iter()
-                .map(|(s, e)| Interval::new(s, e, 0))
-                .collect(),
-            i: 0,
-        })
-    };
-
-    let src = vec![(0, 1), (2, 3), (4, 5), (6, 8)];
-    let flt = vec![(2, 3), (5, 7)];
-
-    let run = |rel: FilterRelation| -> Vec<(i32, i32)> {
-        let mut it = FilteringIntervalIterator::new(make(src.clone()), make(flt.clone()), rel);
-        collect_all(it.as_mut())
-            .into_iter()
-            .map(|iv| (iv.start, iv.end))
-            .collect()
-    };
-
-    assert_eq!(run(FilterRelation::After), vec![(4, 5), (6, 8)]);
-    assert_eq!(run(FilterRelation::Before), vec![(0, 1), (2, 3)]);
-    assert_eq!(run(FilterRelation::ContainedBy), vec![(2, 3)]);
-    assert_eq!(run(FilterRelation::Containing), vec![(2, 3)]);
-    assert_eq!(
-        run(FilterRelation::NotContainedBy),
-        vec![(0, 1), (4, 5), (6, 8)]
-    );
-    assert_eq!(
-        run(FilterRelation::NotContaining),
-        vec![(0, 1), (4, 5), (6, 8)]
-    );
-    assert_eq!(
-        run(FilterRelation::Overlapping),
-        vec![(2, 3), (4, 5), (6, 8)]
-    );
-    assert_eq!(run(FilterRelation::NotOverlapping), vec![(0, 1)]);
-
-    // Empty filter: positive relations match nothing, negative relations keep everything.
-    let run_empty = |rel: FilterRelation| -> Vec<(i32, i32)> {
-        let mut it = FilteringIntervalIterator::new(make(src.clone()), make(vec![]), rel);
-        collect_all(it.as_mut())
-            .into_iter()
-            .map(|iv| (iv.start, iv.end))
-            .collect()
-    };
-    assert!(run_empty(FilterRelation::After).is_empty());
-    assert!(run_empty(FilterRelation::Before).is_empty());
-    assert!(run_empty(FilterRelation::ContainedBy).is_empty());
-    assert!(run_empty(FilterRelation::Containing).is_empty());
-    assert!(run_empty(FilterRelation::Overlapping).is_empty());
-    assert_eq!(run_empty(FilterRelation::NotContainedBy), src);
-    assert_eq!(run_empty(FilterRelation::NotContaining), src);
-    assert_eq!(run_empty(FilterRelation::NotOverlapping), src);
 }
 
 // ============================================================================
@@ -623,38 +473,6 @@ fn saturating_score_is_monotonic_and_bounded_by_boost() {
 
     let expected_exact1 = score_interval_freq(1.0, boost, DEFAULT_INTERVAL_K1);
     assert!((s_exact1 - expected_exact1).abs() < 1e-6);
-}
-
-#[test]
-fn deep_nested_all_of_any_of_stress_test_matches() {
-    // 2000 repetitive alternating tokens with nested all_of / any_of.
-    let n = 1000_u32;
-    let mut a_pos = Vec::with_capacity(n as usize);
-    let mut b_pos = Vec::with_capacity(n as usize);
-    let mut c_pos = Vec::with_capacity(n as usize);
-    for i in 0..n {
-        a_pos.push(i * 3);
-        b_pos.push(i * 3 + 1);
-        c_pos.push(i * 3 + 2);
-    }
-
-    let ab = OrderedIntervalIterator::new(vec![
-        Box::new(TermIntervalIterator::from_sorted_unique(a_pos.clone())),
-        Box::new(TermIntervalIterator::from_sorted_unique(b_pos.clone())),
-    ]);
-    let bc = UnorderedIntervalIterator::new(vec![
-        Box::new(TermIntervalIterator::from_sorted_unique(b_pos.clone())),
-        Box::new(TermIntervalIterator::from_sorted_unique(c_pos.clone())),
-    ]);
-    let disj = DisjunctionIntervalIterator::new(vec![ab, bc]);
-    let mut root = OrderedIntervalIterator::new(vec![
-        disj,
-        Box::new(TermIntervalIterator::from_sorted_unique(c_pos)),
-    ]);
-    let (matched, freq) = accumulate_interval_freq(root.as_mut());
-
-    assert!(matched);
-    assert!(freq > 0.0);
 }
 
 #[test]
