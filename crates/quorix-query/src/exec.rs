@@ -5794,10 +5794,11 @@ pub(crate) fn term_pattern_type_error(kind: &str, field: &str, field_type: &str)
     } else {
         field_type
     };
-    QuorixError::IllegalArgument {
+    QuorixError::QueryShard {
         reason: format!(
             "Can only use {kind} queries on keyword and text fields - not on [{field}] which is of type [{field_type}]"
         ),
+        cause: None,
     }
 }
 

@@ -5,6 +5,130 @@
 use quorix_common::{IndexMetadata, QuorixError, QuorixResult};
 use quorix_query::{Query, RangeBound, RangeValue, ScoreFunctionKind, TermValue};
 
+/// Checks a single `(kind, field, field_type)` pair against OpenSearch's field-type query rules.
+///
+/// Covers `geo_point`, `geo_shape`, `binary`, and pattern/phrase-prefix/fuzzy type restrictions in
+/// one table so every leaf query and multi-field query shares the exact same error type and text.
+fn check_field_query(meta: &IndexMetadata, kind: &str, field: &str) -> QuorixResult<()> {
+    let Some(ft) = meta.mapping.get_field_path(field).map(|f| f.field_type) else {
+        return Ok(());
+    };
+    use quorix_common::FieldType;
+    match (ft, kind) {
+        (FieldType::GeoPoint | FieldType::GeoShape, "fuzzy") => Err(QuorixError::QueryShard {
+            reason: format!(
+                "failed to create query: Can only use fuzzy queries on keyword and text fields - not on [{field}] which is of type [{}]",
+                ft.as_str()
+            ),
+            cause: None,
+        }),
+        (
+            FieldType::GeoPoint | FieldType::GeoShape,
+            "regexp" | "prefix" | "wildcard",
+        ) => Err(QuorixError::QueryShard {
+            reason: format!(
+                "Can only use {kind} queries on keyword and text fields - not on [{field}] which is of type [{}]",
+                ft.as_str()
+            ),
+            cause: None,
+        }),
+        (FieldType::GeoPoint | FieldType::GeoShape, "phrase prefix") => {
+            Err(QuorixError::QueryShard {
+                reason: format!(
+                    "failed to create query: Can only use phrase prefix queries on text fields - not on [{field}] which is of type [{}]",
+                    ft.as_str()
+                ),
+                cause: None,
+            })
+        }
+        (
+            FieldType::GeoPoint | FieldType::GeoShape,
+            "term" | "terms" | "match" | "match_phrase" | "match_bool_prefix",
+        ) => Err(QuorixError::QueryShard {
+            reason: format!(
+                "Geometry fields do not support exact searching, use dedicated geometry queries instead: [{field}]"
+            ),
+            cause: None,
+        }),
+        (FieldType::Binary, "fuzzy") => Err(QuorixError::QueryShard {
+            reason: format!(
+                "failed to create query: Can only use fuzzy queries on keyword and text fields - not on [{field}] which is of type [{}]",
+                ft.as_str()
+            ),
+            cause: None,
+        }),
+        (FieldType::Binary, "regexp" | "prefix" | "wildcard") => Err(QuorixError::QueryShard {
+            reason: format!(
+                "Can only use {kind} queries on keyword and text fields - not on [{field}] which is of type [{}]",
+                ft.as_str()
+            ),
+            cause: None,
+        }),
+        (FieldType::Binary, "phrase prefix") => Err(QuorixError::QueryShard {
+            reason: format!(
+                "failed to create query: Can only use phrase prefix queries on text fields - not on [{field}] which is of type [{}]",
+                ft.as_str()
+            ),
+            cause: None,
+        }),
+        (
+            FieldType::Binary,
+            "term" | "terms" | "match" | "match_phrase" | "match_bool_prefix",
+        ) => Err(QuorixError::QueryShard {
+            reason: "Binary fields do not support searching".to_owned(),
+            cause: None,
+        }),
+        (_, "phrase prefix") if ft != FieldType::Text && ft != FieldType::MatchOnlyText => {
+            Err(QuorixError::QueryShard {
+                reason: format!(
+                    "failed to create query: Can only use phrase prefix queries on text fields - not on [{field}] which is of type [{}]",
+                    ft.as_str()
+                ),
+                cause: None,
+            })
+        }
+        (_, "fuzzy")
+            if !matches!(
+                ft,
+                FieldType::Text | FieldType::Keyword | FieldType::MatchOnlyText
+            ) =>
+        {
+            Err(QuorixError::QueryShard {
+                reason: format!(
+                    "failed to create query: Can only use fuzzy queries on keyword and text fields - not on [{field}] which is of type [{}]",
+                    ft.as_str()
+                ),
+                cause: None,
+            })
+        }
+        (_, "regexp" | "prefix" | "wildcard")
+            if !matches!(
+                ft,
+                FieldType::Text
+                    | FieldType::Keyword
+                    | FieldType::ConstantKeyword
+                    | FieldType::Wildcard
+                    | FieldType::FlatObject
+                    | FieldType::MatchOnlyText
+            ) =>
+        {
+            Err(QuorixError::QueryShard {
+                reason: format!(
+                    "Can only use {kind} queries on keyword and text fields - not on [{field}] which is of type [{}]",
+                    ft.as_str()
+                ),
+                cause: None,
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Strips optional field boost suffix (`^2.0`) when checking a multi-field spec.
+fn strip_field_boost(spec: &str) -> &str {
+    spec.split_once('^').map_or(spec, |(name, _)| name)
+}
+
 /// Fails when a `random_score` function of `query` names a field that cannot feed it.
 pub(crate) fn check_field_queries(meta: &IndexMetadata, query: &Query) -> QuorixResult<()> {
     match query {
@@ -108,42 +232,64 @@ pub(crate) fn check_field_queries(meta: &IndexMetadata, query: &Query) -> Quorix
                 }
             }
         }
-        Query::Fuzzy(q)
-            if meta
-                .mapping
-                .get_field_path(&q.field)
-                .is_some_and(|f| f.field_type == quorix_common::FieldType::ConstantKeyword) =>
-        {
-            return Err(QuorixError::query_creation_failed(
-                QuorixError::IllegalArgument {
-                    reason: format!(
-                        "Can only use fuzzy queries on keyword and text fields - not on [{}] which is of type [constant_keyword]",
-                        q.field
-                    ),
-                },
-            ));
+        Query::Term(q) => {
+            check_field_query(meta, "term", &q.field)?;
+            if is_unsigned_long(meta, &q.field) {
+                check_unsigned_term(&q.value)?;
+            } else if q.field == "_seq_no" {
+                check_seq_no_term(&q.value)?;
+            }
         }
-        Query::MatchPhrasePrefix(q) => check_text_only(meta, &q.field, "phrase prefix")?,
+        Query::Terms(q) => {
+            check_field_query(meta, "terms", &q.field)?;
+            if is_unsigned_long(meta, &q.field) {
+                // OpenSearch reads a negative whole number of a `terms` list as its two's complement
+                // and does not refuse it.
+                for value in q
+                    .values
+                    .iter()
+                    .filter(|v| !matches!(v, TermValue::Int(i) if *i < 0))
+                {
+                    check_unsigned_term(value)?;
+                }
+            } else if q.field == "_seq_no" {
+                for value in &q.values {
+                    check_seq_no_term(value)?;
+                }
+            }
+        }
+        Query::Match(q) => {
+            check_field_query(meta, "match", &q.field)?;
+            if q.field == "_seq_no" {
+                check_seq_no_text(&q.query)?;
+            }
+        }
+        Query::MatchPhrase(q) => {
+            check_field_query(meta, "match_phrase", &q.field)?;
+        }
+        Query::MatchBoolPrefix(q) => {
+            check_field_query(meta, "match_bool_prefix", &q.field)?;
+        }
+        Query::MultiMatch(q) => {
+            let kind = match q.query_type {
+                quorix_query::MultiMatchType::Phrase => "match_phrase",
+                quorix_query::MultiMatchType::PhrasePrefix => "phrase prefix",
+                quorix_query::MultiMatchType::BoolPrefix => "match_bool_prefix",
+                _ => "match",
+            };
+            for field_spec in &q.fields {
+                let field = strip_field_boost(field_spec);
+                if !field.contains('*') {
+                    check_field_query(meta, kind, field)?;
+                }
+            }
+        }
+        Query::Prefix(q) => check_field_query(meta, "prefix", &q.field)?,
+        Query::Wildcard(q) => check_field_query(meta, "wildcard", &q.field)?,
+        Query::Regexp(q) => check_field_query(meta, "regexp", &q.field)?,
+        Query::Fuzzy(q) => check_field_query(meta, "fuzzy", &q.field)?,
+        Query::MatchPhrasePrefix(q) => check_field_query(meta, "phrase prefix", &q.field)?,
         Query::Intervals(q) => check_intervals_text_only(meta, &q.field)?,
-        Query::Term(q) if is_unsigned_long(meta, &q.field) => check_unsigned_term(&q.value)?,
-        Query::Terms(q) if is_unsigned_long(meta, &q.field) => {
-            // OpenSearch reads a negative whole number of a `terms` list as its two's complement
-            // and does not refuse it.
-            for value in q
-                .values
-                .iter()
-                .filter(|v| !matches!(v, TermValue::Int(i) if *i < 0))
-            {
-                check_unsigned_term(value)?;
-            }
-        }
-        Query::Term(q) if q.field == "_seq_no" => check_seq_no_term(&q.value)?,
-        Query::Terms(q) if q.field == "_seq_no" => {
-            for value in &q.values {
-                check_seq_no_term(value)?;
-            }
-        }
-        Query::Match(q) if q.field == "_seq_no" => check_seq_no_text(&q.query)?,
         _ => {}
     }
     Ok(())
