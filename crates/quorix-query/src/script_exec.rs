@@ -506,6 +506,8 @@ pub struct SegmentDocValuesBridge<'a> {
     index_name: String,
     live_docs: EffectiveLiveDocs<'a>,
     fields: Vec<BridgeFieldEntry<'a>>,
+    /// FLS-permitted `constant_keyword` fields that carry one value for every live document.
+    constants: Vec<(String, String)>,
     current_doc_live: bool,
     current_doc_id: u32,
     segment: &'a dyn SegmentReader,
@@ -521,13 +523,21 @@ impl<'a> SegmentDocValuesBridge<'a> {
         field_names: &[String],
     ) -> Self {
         let live_docs = segment.effective_live_docs(sec);
+        let constant_map = segment.constant_keywords(sec);
         let mut fields = Vec::with_capacity(field_names.len());
+        let mut constants = Vec::new();
         for name in field_names {
             let Some(field_id) = segment.field_id_by_name(name, sec) else {
-                // Absent or FLS-denied: fail closed by omitting.
+                // Constant keywords may exist in the mapping without a segment field id.
+                if let Some((_, value)) = constant_map.iter().find(|(k, _)| k == name) {
+                    constants.push((name.clone(), value.clone()));
+                }
                 continue;
             };
             let Some(reader) = segment.doc_values(field_id, sec) else {
+                if let Some((_, value)) = constant_map.iter().find(|(k, _)| k == name) {
+                    constants.push((name.clone(), value.clone()));
+                }
                 continue;
             };
             let field_type = segment
@@ -555,6 +565,7 @@ impl<'a> SegmentDocValuesBridge<'a> {
             index_name: "index".to_owned(),
             live_docs,
             fields,
+            constants,
             current_doc_live: false,
             current_doc_id: 0,
             segment,
@@ -694,10 +705,17 @@ impl<'a> SegmentDocValuesBridge<'a> {
                 }
             })
             .collect();
+        let const_slices: Vec<&str> = self
+            .constants
+            .iter()
+            .map(|(_, value)| value.as_str())
+            .collect();
         let view = DocValuesView {
             index_name: &self.index_name,
             fields: &self.fields,
             kw_slices: &kw_slices,
+            constants: &self.constants,
+            const_slices: &const_slices,
             is_live: self.current_doc_live,
             doc_id: self.current_doc_id,
             segment: self.segment,
@@ -711,6 +729,8 @@ struct DocValuesView<'b, 'a> {
     index_name: &'b str,
     fields: &'b [BridgeFieldEntry<'a>],
     kw_slices: &'b [Vec<&'b str>],
+    constants: &'b [(String, String)],
+    const_slices: &'b [&'b str],
     is_live: bool,
     doc_id: u32,
     segment: &'b dyn SegmentReader,
@@ -804,13 +824,22 @@ impl DocValuesProvider for DocValuesView<'_, '_> {
             .iter()
             .find(|entry| entry.name == field)
             .map(|entry| entry.kind)
+            .or_else(|| {
+                self.constants
+                    .iter()
+                    .any(|(name, _)| name == field)
+                    .then_some(DocValuesFieldKind::Keyword)
+            })
     }
 
     fn field_values(&self, field: &str) -> Option<DocValuesRef<'_>> {
         if !self.is_live {
             return None;
         }
-        let idx = self.fields.iter().position(|entry| entry.name == field)?;
+        let Some(idx) = self.fields.iter().position(|entry| entry.name == field) else {
+            let cidx = self.constants.iter().position(|(name, _)| name == field)?;
+            return Some(DocValuesRef::Keyword(&self.const_slices[cidx..=cidx]));
+        };
         let entry = &self.fields[idx];
         match entry.kind {
             DocValuesFieldKind::NumericLong => {

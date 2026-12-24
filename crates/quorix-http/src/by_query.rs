@@ -776,6 +776,29 @@ fn parse_common(params: &BTreeMap<String, String>) -> QuorixResult<Common> {
     })
 }
 
+/// `max_docs` must cover at least one document per slice when slicing is requested (or 1 when
+/// unsliced).
+fn check_max_docs_for_slices(
+    max_docs: Option<i64>,
+    slices: Option<SlicesRequest>,
+) -> QuorixResult<()> {
+    let Some(max) = max_docs else {
+        return Ok(());
+    };
+    if max == -1 {
+        return Ok(());
+    }
+    let slice_count = match slices {
+        None => 1,
+        Some(SlicesRequest::Count(n)) => i64::try_from(n).unwrap_or(i64::MAX),
+        Some(SlicesRequest::Auto) => return Ok(()),
+    };
+    if max >= 0 && max < slice_count {
+        return Err(illegal("[max_docs] should be >= [slices]"));
+    }
+    Ok(())
+}
+
 fn finish_validation(
     mut errors: Vec<String>,
     max_docs: Option<i64>,
@@ -857,6 +880,7 @@ fn parse_by_query(
     if kind == Kind::Delete && !has_query {
         errors.push("query is missing".to_owned());
     }
+    check_max_docs_for_slices(max_docs, common.slices)?;
     let errors = finish_validation(
         errors,
         max_docs,
@@ -1129,6 +1153,11 @@ fn parse_reindex(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> QuorixR
         };
     }
     let common = parse_common(params)?;
+    if params.contains_key("scroll_size") {
+        return Err(illegal(
+            "request [/_reindex] contains unrecognized parameter: [scroll_size]",
+        ));
+    }
     if let Some(n) = common.url_max_docs {
         set_max_docs(&mut max_docs, n)?;
     }
@@ -1138,6 +1167,7 @@ fn parse_reindex(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> QuorixR
     let source_hides = source.get("_source") == Some(&Value::Bool(false));
     let batch = source.get("size").and_then(Value::as_i64);
     let sliced = !matches!(common.slices, None | Some(SlicesRequest::Count(1)));
+    check_max_docs_for_slices(max_docs, common.slices)?;
     let mut errors = finish_validation(
         Vec::new(),
         max_docs,

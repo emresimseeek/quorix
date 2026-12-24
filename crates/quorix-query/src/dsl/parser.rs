@@ -1382,11 +1382,21 @@ impl<'de> QueryParser<'de> {
                     reason: format!("[has_child] requires non-negative '{what}' field"),
                 });
             }
+            Some(b'-') if what == "slop" => {
+                return Err(QuorixError::IllegalArgument {
+                    reason: "No negative slop allowed.".to_owned(),
+                });
+            }
             Some(_) => {
                 return Err(self.error_at_prev(format!("expected non-negative integer {what}")));
             }
             None => return Err(self.error(format!("unexpected EOF while parsing {what}"))),
         };
+        if what == "slop" && v > i32::MAX as u32 {
+            return Err(self.error_at_prev(format!(
+                "invalid {what} integer [{v}]: exceeds maximum 32-bit integer value"
+            )));
+        }
         Ok(v)
     }
 
@@ -4025,6 +4035,7 @@ impl<'de> QueryParser<'de> {
         let mut fields: Vec<String> = Vec::new();
         let mut query_type = MultiMatchType::BestFields;
         let mut tie_breaker = 0.0_f32;
+        let mut tie_breaker_set = false;
         let mut operator = MatchOperator::Or;
         let mut minimum_should_match: Option<MinimumShouldMatch> = None;
         let mut slop = 0_u32;
@@ -4068,6 +4079,7 @@ impl<'de> QueryParser<'de> {
             }
             "tie_breaker" => {
                 tie_breaker = this.parse_f32_finite("tie_breaker")?;
+                tie_breaker_set = true;
                 Ok(())
             }
             "operator" => {
@@ -4131,6 +4143,11 @@ impl<'de> QueryParser<'de> {
         }
         if slop != 0 && query_type == MultiMatchType::BoolPrefix {
             return Err(self.error_at_prev("[slop] not allowed for type [bool_prefix]"));
+        }
+
+        // `most_fields` adds the scores of the fields unless a tie breaker says otherwise.
+        if !tie_breaker_set && query_type == MultiMatchType::MostFields {
+            tie_breaker = 1.0;
         }
 
         Ok(Query::MultiMatch(MultiMatchQuery {
@@ -4365,7 +4382,18 @@ impl<'de> QueryParser<'de> {
     ) -> QuorixResult<bool> {
         match key {
             "fuzziness" => params.fuzziness = Some(self.parse_fuzziness_value()?),
-            "prefix_length" => params.prefix_length = self.parse_usize_value("prefix_length")?,
+            "prefix_length" => {
+                if self.peek_ws() == Some(b'-') {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: if query == "multi_match" {
+                            "No negative prefix length allowed.".to_owned()
+                        } else {
+                            format!("[{query}] requires prefix length to be non-negative.")
+                        },
+                    });
+                }
+                params.prefix_length = self.parse_usize_value("prefix_length")?;
+            }
             "max_expansions" => {
                 params.max_expansions = self.parse_usize_value("max_expansions")?;
                 if params.max_expansions == 0 {
@@ -4613,6 +4641,13 @@ impl<'de> QueryParser<'de> {
                         Ok(())
                     }
                     "prefix_length" => {
+                        if p.peek_ws() == Some(b'-') {
+                            return Err(QuorixError::query_creation_failed(
+                                QuorixError::IllegalArgument {
+                                    reason: "prefixLength cannot be negative.".to_owned(),
+                                },
+                            ));
+                        }
                         prefix_length = p.parse_usize_value("prefix_length")?;
                         Ok(())
                     }

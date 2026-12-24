@@ -26,6 +26,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A sort with `numeric_type` compared the values before the conversion and only showed the converted ones. Values are now
   converted first, so equal ones fall through to the next sort key and `search_after` continues at the right document
   ([#40](https://github.com/emresimseeek/quorix/issues/40)).
+- `percentiles` and `percentile_ranks` with the `hdr` method counted only the last index of a search over several indices
+  ([#61](https://github.com/emresimseeek/quorix/issues/61)).
+- A search over many indices leaves out those that cannot match, decided from the smallest and largest value of a date
+  field and from `constant_keyword` values. Before, every index was searched, and counted once more to report
+  `_shards.skipped` ([#44](https://github.com/emresimseeek/quorix/issues/44)).
+- A sort with `numeric_type` reads a `missing` number, documents without a value and `float` values like OpenSearch, and
+  refuses `date_nanos` on fields that are no dates ([#56](https://github.com/emresimseeek/quorix/issues/56)).
+- `exists` accepts a wildcard in the field name and finds objects that hold a `constant_keyword`; `regexp` and
+  `doc[...]` in scripts read `constant_keyword` fields.
+- `query_string` and `simple_query_string` apply the normalizer of a keyword field to wildcard, prefix, fuzzy, range and
+  regular expression terms.
+- `multi_match` with `most_fields` uses `tie_breaker`, and a `slop` above the integer range is refused.
+- Sorting or aggregating on a `rank_feature` field is refused.
+- By-query operations refuse a `max_docs` below the number of slices, and `_reindex` refuses `scroll_size`.
 - `histogram`, `date_histogram` and `auto_date_histogram` counted a document several times when several of its values
   fell into the same bucket.
 - `value_count` and `cardinality` on a range field returned `0`.
@@ -38,8 +52,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `scripted_metric` did not resolve stored scripts, and a parameter named both by the aggregation and by one of its scripts is
   now an error.
 - `top_hits` below a `nested` aggregation ignored `fields`, `docvalue_fields` and `script_fields`.
-- `percentiles`, `percentile_ranks` and `median_absolute_deviation` on a date field refuse a `format` that is no date format, such as `#.00`, like the other statistics.
-- `histogram` and `date_histogram` with `keyed: true` return their buckets in the requested order, not sorted as text (#57). Not yet with `meta`, `typed_keys`, `top_hits` or indices on several nodes.
+- `percentiles`, `percentile_ranks` and `median_absolute_deviation` on a date field refuse a `format` that is no date
+  format, such as `#.00`, like the other statistics.
+- `histogram` and `date_histogram` with `keyed: true` return their buckets in the requested order. Together with `meta`,
+  `typed_keys` or `top_hits`, and over several nodes, they are still sorted as text
+  ([#57](https://github.com/emresimseeek/quorix/issues/57)).
 
 ## [1.0.0] - 2026-12-23
 

@@ -646,3 +646,45 @@ async fn empty_single_buckets_return_their_sub_aggregations() {
     assert_eq!(index["d"]["value_as_string"], "1970-01-01", "{v}");
     n.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hdr_percentiles_across_multiple_indices() {
+    let n = node().await;
+    let mapping = json!({
+        "settings": {"number_of_replicas": 0},
+        "mappings": {"properties": {"n": {"type": "integer"}}}
+    });
+    for (index, range) in [("hdr_a", 0..=7_i64), ("hdr_b", 100..=103_i64)] {
+        put(&n, index, mapping.clone()).await;
+        let docs: Vec<(String, String)> = range
+            .map(|v| (v.to_string(), json!({"n": v}).to_string()))
+            .collect();
+        bulk(&n, index, &docs).await;
+    }
+    let (status, v) = search(
+        &n,
+        "hdr_a,hdr_b",
+        json!({
+            "size": 0,
+            "aggs": {
+                "p": {
+                    "percentiles": {
+                        "field": "n",
+                        "hdr": {"number_of_significant_value_digits": 2}
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let values = &v["aggregations"]["p"]["values"];
+    assert_eq!(values["1.0"], json!(0.0), "{v}");
+    assert_eq!(values["5.0"], json!(0.0), "{v}");
+    assert_eq!(values["25.0"], json!(2.0078125), "{v}");
+    assert_eq!(values["50.0"], json!(5.0234375), "{v}");
+    assert_eq!(values["75.0"], json!(100.4921875), "{v}");
+    assert_eq!(values["95.0"], json!(103.4921875), "{v}");
+    assert_eq!(values["99.0"], json!(103.4921875), "{v}");
+    n.shutdown().await;
+}

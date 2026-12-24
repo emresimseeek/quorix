@@ -2800,9 +2800,35 @@ pub(crate) fn run_search(
     let named_scores = params
         .get("include_named_queries_score")
         .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let can_match = crate::can_match::filter_scope(
+        engine,
+        &scope,
+        &crate::can_match::CanMatchInput {
+            query: &request.query,
+            aggs: parsed.aggs.as_ref(),
+            has_suggest: parsed.suggest.is_some(),
+            pre_filter_shard_size: params
+                .get("pre_filter_shard_size")
+                .and_then(|v| v.parse::<u32>().ok()),
+            total_shards,
+            dfs: request.dfs_statistics,
+            sort: &request.sort,
+            search_after: request.search_after.as_deref(),
+            omit_total: parsed.omit_total,
+        },
+        sec,
+    );
+    let (open_scope, exec_scope) = if can_match.kept.len() == scope.indices.len() {
+        (open_scope, Arc::clone(&scope))
+    } else {
+        (
+            Arc::new(open_scope.restrict(&can_match.kept)),
+            Arc::new(scope.restrict(&can_match.kept)),
+        )
+    };
     let run = SearchRun {
         engine,
-        scope: &scope,
+        scope: &exec_scope,
         parsed: &parsed,
         named_queries: &named_queries,
         named_scores,
@@ -2836,7 +2862,7 @@ pub(crate) fn run_search(
         Ok(())
     })?;
     // What the rest of the request reads is what did not fail.
-    let open_scope = if kept_after.len() == scope.indices.len() {
+    let open_scope = if kept_after.len() == exec_scope.indices.len() {
         open_scope
     } else {
         Arc::new(open_scope.restrict(&kept_after))
@@ -2854,18 +2880,7 @@ pub(crate) fn run_search(
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(crate::reduce_phases::DEFAULT_BATCH);
     result.num_reduce_phases = crate::reduce_phases::phases(total_shards as usize, batch);
-    result.shards_skipped = crate::can_match::skipped_shards(
-        engine,
-        &scope,
-        &request.query,
-        parsed.aggs.as_ref(),
-        parsed.suggest.is_some(),
-        params
-            .get("pre_filter_shard_size")
-            .and_then(|v| v.parse::<u32>().ok()),
-        total_shards,
-        sec,
-    );
+    result.shards_skipped = can_match.skipped;
     if let Some(suggest) = &parsed.suggest {
         let suggest_started = std::time::Instant::now();
         let (suggest_json, suggest_failures) =

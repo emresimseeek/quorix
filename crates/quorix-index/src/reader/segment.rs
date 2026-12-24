@@ -1404,6 +1404,18 @@ impl fmt::Debug for QsegSegmentReader {
 }
 
 impl QsegSegmentReader {
+    /// Minimum and maximum of a field over every document the segment was written with,
+    /// deleted ones included. `None` when the segment holds no such statistics.
+    #[must_use]
+    pub fn field_min_max(&self, field_id: FieldId) -> Option<&crate::qseg::FieldMinMaxStats> {
+        self.inner
+            .qseg
+            .footer()
+            .min_max_stats
+            .iter()
+            .find(|stat| stat.field_id == field_id.as_u32())
+    }
+
     /// Opens a segment from `io`, mapping immutable sections via `mmap_read_only` and opening
     /// `QSTF` stored fields through a non-`mmap` buffered [`StoredFieldsReader`].
     pub async fn open_from_storage<S: StorageIo>(

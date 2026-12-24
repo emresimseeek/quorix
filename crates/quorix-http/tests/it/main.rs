@@ -49,6 +49,7 @@ mod scaled_float_values;
 mod scripted_update_and_ingest;
 mod scripts_api;
 mod search_fixes_http;
+mod search_leftovers;
 mod search_pipeline_http;
 mod search_profile;
 mod search_review;
