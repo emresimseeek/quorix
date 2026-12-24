@@ -776,12 +776,24 @@ fn parse_common(params: &BTreeMap<String, String>) -> QuorixResult<Common> {
     })
 }
 
-/// `max_docs: 0` cannot be spread over the one slice of a request that is not sliced.
+/// `max_docs` must cover at least one document per slice when slicing is requested (or 1 when
+/// unsliced).
 fn check_max_docs_for_slices(
     max_docs: Option<i64>,
     slices: Option<SlicesRequest>,
 ) -> QuorixResult<()> {
-    if max_docs == Some(0) && matches!(slices, None | Some(SlicesRequest::Count(1))) {
+    let Some(max) = max_docs else {
+        return Ok(());
+    };
+    if max == -1 {
+        return Ok(());
+    }
+    let slice_count = match slices {
+        None => 1,
+        Some(SlicesRequest::Count(n)) => i64::try_from(n).unwrap_or(i64::MAX),
+        Some(SlicesRequest::Auto) => return Ok(()),
+    };
+    if max >= 0 && max < slice_count {
         return Err(illegal("[max_docs] should be >= [slices]"));
     }
     Ok(())
@@ -1141,6 +1153,11 @@ fn parse_reindex(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> QuorixR
         };
     }
     let common = parse_common(params)?;
+    if params.contains_key("scroll_size") {
+        return Err(illegal(
+            "request [/_reindex] contains unrecognized parameter: [scroll_size]",
+        ));
+    }
     if let Some(n) = common.url_max_docs {
         set_max_docs(&mut max_docs, n)?;
     }
