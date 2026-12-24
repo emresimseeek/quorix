@@ -1337,15 +1337,34 @@ pub fn extract_docvalue_fields(
         let is_date_nanos = field_type == Some("date_nanos");
         let mut vals = Vec::new();
         if is_geo_point {
+            if spec
+                .format
+                .as_deref()
+                .is_some_and(|f| f != "use_field_mapping")
+            {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!(
+                        "Field [{}] of type [geo_point] does not support custom formats",
+                        spec.field
+                    ),
+                });
+            }
             let base_doc = doc_id & !((MICRO_BATCH_DOCS as u32) - 1);
             let rel = (doc_id - base_doc) as usize;
             let mut mask = SelectionMask::new_empty();
             mask.set(rel);
+            let mut texts = Vec::new();
             dv.for_each_batch_1024_geo_points(base_doc, mask.as_words(), |_d, doc_pts| {
-                for &(lat, lon) in doc_pts {
-                    vals.push(FieldValue::GeoPoint { lat, lon });
-                }
+                let shown = quorix_painless::stdlib_math::java_double_to_string;
+                texts.extend(
+                    doc_pts
+                        .iter()
+                        .map(|(lat, lon)| format!("{}, {}", shown(*lat), shown(*lon))),
+                );
             })?;
+            // The values are sorted as texts.
+            texts.sort_unstable();
+            vals.extend(texts.into_iter().map(FieldValue::Keyword));
         } else {
             match dv.column_kind() {
                 ColumnKind::NumericI64 => {

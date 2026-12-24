@@ -34,6 +34,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `_shard_stores` lists green shards only when they are asked for
   ([#84](https://github.com/emresimseeek/quorix/issues/84)).
 - YAML answers start with `---`.
+- `geo_point`: a geohash stands for the lower left corner of its cell instead of the center; `{"geohash": …}`, longer
+  geohashes and a third coordinate are accepted, unknown keys are refused, and `ignore_malformed` wraps coordinates outside
+  of the range around. `docvalue_fields` returns `"lat, lon"`, and errors name the cause. Documents that are indexed already
+  keep their points until they are indexed again ([#86](https://github.com/emresimseeek/quorix/issues/86)).
 - The request cache keeps the answers of filtered aliases apart from those of their index and of other aliases.
 - Requests that OpenSearch refuses are refused: `_msearch` without the last newline or with an unknown key in a header,
   unknown keys and missing ids when a scroll or a point in time is read or closed, index options beside a point in time,

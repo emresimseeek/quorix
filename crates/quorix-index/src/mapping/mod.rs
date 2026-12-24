@@ -13,6 +13,7 @@ pub mod date_format_check;
 mod date_pattern;
 pub mod derived;
 pub mod engine;
+pub mod geo_point;
 mod join;
 mod percolator_fields;
 pub mod schema;

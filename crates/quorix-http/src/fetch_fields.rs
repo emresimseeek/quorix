@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use quorix_common::{
     FieldMapping, FieldType, IndexMapping, QuorixError, QuorixResult, SecurityContext,
 };
+use quorix_index::mapping::geo_point::{PointRules, PointValue, read_points};
 use quorix_search::FieldValue;
 use serde_json::{Map, Number, Value};
 
@@ -935,61 +936,32 @@ fn coordinate(value: &Value) -> Option<f64> {
     }
 }
 
-fn geo_point(value: &Value) -> Result<(f64, f64), String> {
-    let bad = || format!("unsupported geo point [{}]", java_to_string(value));
-    let (lat, lon) = match value {
-        Value::Object(map) => {
-            if let Some(Value::String(hash)) = map.get("geohash") {
-                quorix_index::geohash_center(hash).ok_or_else(bad)?
-            } else {
-                (
-                    map.get("lat").and_then(coordinate).ok_or_else(bad)?,
-                    map.get("lon").and_then(coordinate).ok_or_else(bad)?,
-                )
-            }
-        }
-        Value::String(text) => {
-            let text = text.trim();
-            if let Some(body) = text
-                .strip_prefix("POINT")
-                .or_else(|| text.strip_prefix("point"))
-            {
-                let body = body.trim().trim_start_matches('(').trim_end_matches(')');
-                let mut parts = body.split_whitespace();
-                let lon = parts.next().and_then(|v| v.parse().ok()).ok_or_else(bad)?;
-                let lat = parts.next().and_then(|v| v.parse().ok()).ok_or_else(bad)?;
-                (lat, lon)
-            } else {
-                quorix_index::parse_lat_lon(text)
-                    .or_else(|| quorix_index::geohash_center(text))
-                    .ok_or_else(bad)?
-            }
-        }
-        Value::Array(items) if items.len() >= 2 => (
-            items.get(1).and_then(coordinate).ok_or_else(bad)?,
-            items.first().and_then(coordinate).ok_or_else(bad)?,
+fn point_value(value: &Value) -> PointValue<'_> {
+    match value {
+        Value::Null => PointValue::Null,
+        Value::Bool(value) => PointValue::Bool(*value),
+        Value::Number(number) => PointValue::Number(number.as_f64().unwrap_or(f64::INFINITY)),
+        Value::String(text) => PointValue::Text(text),
+        Value::Array(items) => PointValue::Array(items.iter().map(point_value).collect()),
+        Value::Object(entries) => PointValue::Object(
+            entries
+                .iter()
+                .map(|(key, value)| (key.as_str(), point_value(value)))
+                .collect(),
         ),
-        _ => return Err(bad()),
-    };
-    if !(-90.0..=90.0).contains(&lat) {
-        return Err(format!("illegal latitude value [{lat}] for geo_point"));
     }
-    if !(-180.0..=180.0).contains(&lon) {
-        return Err(format!("illegal longitude value [{lon}] for geo_point"));
-    }
-    Ok((lat, lon))
 }
 
 fn geo_points(value: &Value, format: &str) -> Result<Vec<FieldValue>, String> {
-    let points: Vec<&Value> = match value {
-        Value::Array(items) if items.first().is_some_and(Value::is_number) => vec![value],
-        Value::Array(items) => items.iter().collect(),
-        Value::Null => Vec::new(),
-        other => vec![other],
+    // What a document of an older version holds is read like it was then.
+    let rules = PointRules {
+        ignore_z: true,
+        ignore_malformed: true,
+        lenient: true,
     };
+    let points = read_points("geo_point", &point_value(value), rules).points;
     let mut out = Vec::with_capacity(points.len());
-    for point in points {
-        let (lat, lon) = geo_point(point)?;
+    for (lat, lon) in points {
         out.push(match format {
             "geojson" => FieldValue::GeoPoint { lat, lon },
             "wkt" => FieldValue::Keyword(format!("POINT ({})", wkt_pair(lon, lat))),

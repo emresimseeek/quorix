@@ -6448,22 +6448,10 @@ impl<'de> QueryParser<'de> {
                 }
             }
             Some(b'"') => {
-                let s = self.read_string_after_quote()?;
-                if let Some((lat_s, lon_s)) = s.split_once(',') {
-                    let lat = lat_s.trim().parse::<f64>().map_err(|_| {
-                        self.error_at_prev(format!("invalid geo_point latitude in [{s}]"))
-                    })?;
-                    let lon = lon_s.trim().parse::<f64>().map_err(|_| {
-                        self.error_at_prev(format!("invalid geo_point longitude in [{s}]"))
-                    })?;
-                    Ok(crate::geo::GeoPoint::new(lat, lon))
-                } else {
-                    let bbox = crate::geo::decode_geohash_bbox(&s)?;
-                    Ok(crate::geo::GeoPoint::new(
-                        (bbox.min_lat + bbox.max_lat) * 0.5,
-                        (bbox.min_lon + bbox.max_lon) * 0.5,
-                    ))
-                }
+                let text = self.read_string_after_quote()?;
+                quorix_index::mapping::geo_point::parse_point_text(&text, true)
+                    .map(|(lat, lon)| crate::geo::GeoPoint::new(lat, lon))
+                    .map_err(|cause| self.error_at_prev(cause.reason))
             }
             Some(_) => {
                 Err(self.error_at_prev("expected geo_point object, [lon, lat] array, or string"))

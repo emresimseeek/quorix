@@ -45,7 +45,8 @@ use crate::mapping::date::{
     parse_strict_iso_date,
 };
 use crate::mapping::date_pattern::parse_date_format_bounds;
-use crate::mapping::schema::{field_date_format, field_positive_score_impact};
+use crate::mapping::geo_point::{PointRules, PointValue, Points, read_points};
+use crate::mapping::schema::{field_date_format, field_ignore_z, field_positive_score_impact};
 use crate::mapping::value_error;
 
 /// Maximum JSON container nesting depth accepted before returning `400 parsing_exception`.
@@ -1110,7 +1111,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                                 self.emit_range_object(full_path, existing, head)?;
                             }
                             FieldType::GeoPoint => {
-                                self.emit_geo_point_object(full_path, existing, head)?;
+                                self.emit_geo_point_node(full_path, existing, node_idx)?;
                             }
                             FieldType::Completion => {
                                 self.emit_completion_object(full_path, existing, head)?;
@@ -2256,12 +2257,23 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
             )),
             FieldType::GeoPoint => {
                 let s = self.scalar_as_cow(node);
-                if !is_valid_geo_point_str(s.as_ref()) {
-                    return fail_or_skip(format!(
-                        "failed to parse field [{full_path}] of type [geo_point] in value [{s}]"
-                    ));
+                let rules = self.point_rules(field);
+                let read = read_points(full_path, &PointValue::Text(s.as_ref()), rules);
+                match (read.points.first(), read.failure) {
+                    (Some((lat, lon)), _) => Ok(Some(MappedValue::Keyword(Cow::Owned(format!(
+                        "{lat},{lon}"
+                    ))))),
+                    (None, cause) => {
+                        if self.ignores_malformed(field) {
+                            *ignored = true;
+                            return Ok(None);
+                        }
+                        let cause = cause.unwrap_or_else(|| {
+                            quorix_common::CausedBy::new("parse_exception", "geo_point expected")
+                        });
+                        Err(geo_point_failed(self.index_name, full_path, cause))
+                    }
                 }
-                Ok(Some(MappedValue::Keyword(s)))
             }
             FieldType::GeoShape | FieldType::XyShape | FieldType::XyPoint => {
                 let s = self.scalar_as_cow(node);
@@ -2750,24 +2762,24 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
         field: &FieldMapping,
         node_idx: u32,
     ) -> QuorixResult<()> {
-        let points = match self.parse_geo_points_node(full_path, node_idx) {
-            Ok(points) => points,
-            Err(err) => {
-                if field
-                    .ignore_malformed
-                    .unwrap_or(self.settings.ignore_malformed)
-                {
-                    self.record_ignored(full_path);
-                    return Ok(());
-                }
-                return Err(err);
+        let node = self.scratch.nodes[node_idx as usize];
+        let mut read = self.geo_points(full_path, field, node_idx);
+        if let Some(cause) = read.failure {
+            if !self.ignores_malformed(field) {
+                return Err(geo_point_failed(self.index_name, full_path, cause));
             }
-        };
-        if points.is_empty() {
-            return Ok(());
+            self.record_ignored(full_path);
+            if read.points.is_empty() {
+                return Ok(());
+            }
         }
         if field.indexed || field.doc_values {
-            for (lat, lon) in points {
+            if read.points.len() > 1 {
+                // Doc values are read in this order.
+                read.points
+                    .sort_by_key(|(lat, lon)| crate::bkd::encode_geo_point_order(*lat, *lon));
+            }
+            for (lat, lon) in read.points {
                 self.record_emitted(
                     full_path,
                     MappedValue::Keyword(Cow::Owned(format!("{lat},{lon}"))),
@@ -2775,7 +2787,6 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
             }
         }
         // A completion multi-field takes the text of the value, a geohash for instance.
-        let node = self.scratch.nodes[node_idx as usize];
         if let SaxNode::Str(_) = node {
             for (name, sub) in &field.sub_fields {
                 if sub.field_type == FieldType::Completion {
@@ -2788,109 +2799,102 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
         Ok(())
     }
 
-    fn parse_geo_points_node(
-        &self,
-        full_path: &str,
-        node_idx: u32,
-    ) -> QuorixResult<Vec<(f64, f64)>> {
-        let node = self.scratch.nodes[node_idx as usize];
-        match node {
-            SaxNode::Str(span) => {
-                let s = self.scratch.resolve_str(span, self.raw_str);
-                parse_geo_point_string(s).map(|pt| vec![pt]).ok_or_else(|| {
-                    mapper_err(
-                        self.index_name,
-                        format!(
-                            "failed to parse field [{full_path}] of type [geo_point] in value [{s}]"
-                        ),
-                    )
-                })
-            }
-            SaxNode::Object { head, .. } => {
-                let mut lat_node = None;
-                let mut lon_node = None;
-                let mut type_node = None;
-                let mut coordinates_node = None;
-                let mut cursor = head;
-                while cursor != NONE_IDX {
-                    let entry = self.scratch.obj_entries[cursor as usize];
-                    cursor = entry.next;
-                    let key = self.scratch.resolve_str(entry.key, self.raw_str);
-                    match key {
-                        "lat" => lat_node = Some(entry.value),
-                        "lon" => lon_node = Some(entry.value),
-                        "type" => type_node = Some(entry.value),
-                        "coordinates" => coordinates_node = Some(entry.value),
-                        _ => {}
-                    }
+    fn ignores_malformed(&self, field: &FieldMapping) -> bool {
+        field
+            .ignore_malformed
+            .unwrap_or(self.settings.ignore_malformed)
+    }
+
+    fn point_rules(&self, field: &FieldMapping) -> PointRules {
+        PointRules {
+            ignore_z: field_ignore_z(field),
+            ignore_malformed: self.ignores_malformed(field),
+            lenient: !self.validate_percolator,
+        }
+    }
+
+    fn geo_points(&self, full_path: &str, field: &FieldMapping, node_idx: u32) -> Points {
+        if let Some(point) = self.plain_point(node_idx) {
+            return Points {
+                points: vec![point],
+                failure: None,
+            };
+        }
+        let value = self.point_value(node_idx, 0);
+        read_points(full_path, &value, self.point_rules(field))
+    }
+
+    /// The common forms `{"lat": 1, "lon": 2}` and `[2, 1]` with coordinates inside of the range.
+    fn plain_point(&self, node_idx: u32) -> Option<(f64, f64)> {
+        let number = |idx: u32| match self.scratch.nodes[idx as usize] {
+            SaxNode::Number(_) => self.node_as_f64(idx),
+            _ => None,
+        };
+        let (lat, lon) = match self.scratch.nodes[node_idx as usize] {
+            SaxNode::Object { head } if head != NONE_IDX => {
+                let first = self.scratch.obj_entries[head as usize];
+                if first.next == NONE_IDX {
+                    return None;
                 }
-                if let (Some(la), Some(lo)) = (lat_node, lon_node) {
-                    let lat = self.node_as_f64(la);
-                    let lon = self.node_as_f64(lo);
-                    if let (Some(lat), Some(lon)) = (lat, lon)
-                        && valid_lat_lon(lat, lon)
-                    {
-                        return Ok(vec![(lat, lon)]);
-                    }
-                } else if let (Some(ty), Some(coords)) = (type_node, coordinates_node) {
-                    let ty_node = self.scratch.nodes[ty as usize];
-                    if let SaxNode::Str(span) = ty_node {
-                        let ty_str = self.scratch.resolve_str(span, self.raw_str);
-                        if ty_str.eq_ignore_ascii_case("point") {
-                            return self.parse_geo_points_node(full_path, coords);
-                        }
-                    }
+                let second = self.scratch.obj_entries[first.next as usize];
+                if second.next != NONE_IDX {
+                    return None;
                 }
-                Err(mapper_err(
-                    self.index_name,
-                    format!(
-                        "failed to parse field [{full_path}] of type [geo_point]: expected valid lat/lon"
-                    ),
-                ))
+                let first_key = self.scratch.resolve_str(first.key, self.raw_str);
+                let second_key = self.scratch.resolve_str(second.key, self.raw_str);
+                match (first_key, second_key) {
+                    ("lat", "lon") => (number(first.value)?, number(second.value)?),
+                    ("lon", "lat") => (number(second.value)?, number(first.value)?),
+                    _ => return None,
+                }
             }
+            SaxNode::Array { head, .. } if head != NONE_IDX => {
+                let first = self.scratch.arr_items[head as usize];
+                if first.next == NONE_IDX {
+                    return None;
+                }
+                let second = self.scratch.arr_items[first.next as usize];
+                if second.next != NONE_IDX {
+                    return None;
+                }
+                (number(second.value)?, number(first.value)?)
+            }
+            _ => return None,
+        };
+        ((-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon)).then_some((lat, lon))
+    }
+
+    fn point_value(&self, node_idx: u32, depth: usize) -> PointValue<'_> {
+        /// Points nest lists and objects only a few levels deep.
+        const DEEPEST: usize = 8;
+        match self.scratch.nodes[node_idx as usize] {
+            SaxNode::Null => PointValue::Null,
+            SaxNode::Bool(value) => PointValue::Bool(value),
+            SaxNode::Number(_) => {
+                PointValue::Number(self.node_as_f64(node_idx).unwrap_or(f64::INFINITY))
+            }
+            SaxNode::Str(span) => PointValue::Text(self.scratch.resolve_str(span, self.raw_str)),
             SaxNode::Array { head, .. } => {
                 let mut items = Vec::new();
                 let mut cursor = head;
-                while cursor != NONE_IDX {
+                while cursor != NONE_IDX && depth < DEEPEST {
                     let item = self.scratch.arr_items[cursor as usize];
-                    items.push(item.value);
+                    items.push(self.point_value(item.value, depth + 1));
                     cursor = item.next;
                 }
-                items.retain(|item| !matches!(self.scratch.nodes[*item as usize], SaxNode::Null));
-                if items.is_empty() {
-                    return Ok(Vec::new());
-                }
-                if items.len() == 2
-                    && matches!(self.scratch.nodes[items[0] as usize], SaxNode::Number(_))
-                    && matches!(self.scratch.nodes[items[1] as usize], SaxNode::Number(_))
-                {
-                    // GeoJSON / OpenSearch `[lon, lat]` array form.
-                    let lon = self.node_as_f64(items[0]);
-                    let lat = self.node_as_f64(items[1]);
-                    if let (Some(lat), Some(lon)) = (lat, lon)
-                        && valid_lat_lon(lat, lon)
-                    {
-                        return Ok(vec![(lat, lon)]);
-                    }
-                    return Err(mapper_err(
-                        self.index_name,
-                        format!(
-                            "failed to parse field [{full_path}] of type [geo_point]: invalid [lon, lat] coordinates"
-                        ),
-                    ));
-                }
-                let mut out = Vec::new();
-                for item in items {
-                    out.extend(self.parse_geo_points_node(full_path, item)?);
-                }
-                Ok(out)
+                PointValue::Array(items)
             }
-            _ => Err(mapper_err(
-                self.index_name,
-                format!(
-                    "failed to parse field [{full_path}] of type [geo_point]: expected valid lat/lon"
-                ),
-            )),
+            SaxNode::Object { head } => {
+                let mut entries = Vec::new();
+                let mut cursor = head;
+                while cursor != NONE_IDX && depth < DEEPEST {
+                    let entry = self.scratch.obj_entries[cursor as usize];
+                    let key = self.scratch.resolve_str(entry.key, self.raw_str);
+                    entries.push((key, self.point_value(entry.value, depth + 1)));
+                    cursor = entry.next;
+                }
+                PointValue::Object(entries)
+            }
         }
     }
 
@@ -3031,64 +3035,6 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                 }
                 out.push('}');
             }
-        }
-    }
-
-    fn emit_geo_point_object(
-        &mut self,
-        full_path: &str,
-        field: &FieldMapping,
-        head_entry: u32,
-    ) -> QuorixResult<()> {
-        let mut lat: Option<f64> = None;
-        let mut lon: Option<f64> = None;
-        let mut entry_idx = head_entry;
-        while entry_idx != NONE_IDX {
-            let entry = self.scratch.obj_entries[entry_idx as usize];
-            entry_idx = entry.next;
-            let key = self.scratch.resolve_str(entry.key, self.raw_str);
-            let node = self.scratch.nodes[entry.value as usize];
-            let parsed = self.scalar_as_cow(node).trim().parse::<f64>().ok();
-            match key {
-                "lat" => lat = parsed,
-                "lon" => lon = parsed,
-                _ => {}
-            }
-        }
-        let valid = match (lat, lon) {
-            (Some(la), Some(lo))
-                if la.is_finite()
-                    && lo.is_finite()
-                    && (-90.0..=90.0).contains(&la)
-                    && (-180.0..=180.0).contains(&lo) =>
-            {
-                Some((la, lo))
-            }
-            _ => None,
-        };
-        match valid {
-            Some((la, lo)) => {
-                if field.indexed || field.doc_values {
-                    self.record_emitted(
-                        full_path,
-                        MappedValue::Keyword(Cow::Owned(format!("{la},{lo}"))),
-                    );
-                }
-                Ok(())
-            }
-            None if field
-                .ignore_malformed
-                .unwrap_or(self.settings.ignore_malformed) =>
-            {
-                self.record_ignored(full_path);
-                Ok(())
-            }
-            None => Err(mapper_err(
-                self.index_name,
-                format!(
-                    "failed to parse field [{full_path}] of type [geo_point]: expected valid lat/lon"
-                ),
-            )),
         }
     }
 
@@ -4003,96 +3949,6 @@ fn instantiate_field_recursive(
     out
 }
 
-fn valid_lat_lon(lat: f64, lon: f64) -> bool {
-    lat.is_finite()
-        && lon.is_finite()
-        && (-90.0..=90.0).contains(&lat)
-        && (-180.0..=180.0).contains(&lon)
-}
-
-fn parse_geo_point_string(raw: &str) -> Option<(f64, f64)> {
-    let trimmed = raw.trim();
-    if let Some((lat_s, lon_s)) = trimmed.split_once(',') {
-        let lat = lat_s.trim().parse::<f64>().ok()?;
-        let lon = lon_s.trim().parse::<f64>().ok()?;
-        if valid_lat_lon(lat, lon) {
-            return Some((lat, lon));
-        }
-        return None;
-    }
-    // WKT `POINT (lon lat)` (case-insensitive, optional Z/M suffix and parentheses).
-    let upper = trimmed.to_ascii_uppercase();
-    if let Some(rest) = upper.strip_prefix("POINT") {
-        let rest = rest
-            .trim()
-            .trim_end_matches("ZM")
-            .trim_end_matches('Z')
-            .trim_end_matches('M');
-        if let Some(inner) = rest.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
-            let mut parts = inner.split_whitespace();
-            let lon = parts.next()?.parse::<f64>().ok()?;
-            let lat = parts.next()?.parse::<f64>().ok()?;
-            if valid_lat_lon(lat, lon) {
-                return Some((lat, lon));
-            }
-        }
-        return None;
-    }
-    decode_geohash_center(trimmed)
-}
-
-fn decode_geohash_center(hash: &str) -> Option<(f64, f64)> {
-    const BASE32: &[u8; 32] = b"0123456789bcdefghjkmnpqrstuvwxyz";
-    let hash = hash.trim().to_ascii_lowercase();
-    let len = hash.len();
-    if len == 0 || len > 12 {
-        return None;
-    }
-    let mut lat_min = -90.0_f64;
-    let mut lat_max = 90.0_f64;
-    let mut lon_min = -180.0_f64;
-    let mut lon_max = 180.0_f64;
-    let mut is_lon = true;
-    for ch in hash.bytes() {
-        let idx = BASE32.iter().position(|&b| b == ch)? as u8;
-        for bit in (0..5).rev() {
-            let value = (idx >> bit) & 1;
-            if is_lon {
-                let mid = (lon_min + lon_max) / 2.0;
-                if value == 1 {
-                    lon_min = mid;
-                } else {
-                    lon_max = mid;
-                }
-            } else {
-                let mid = (lat_min + lat_max) / 2.0;
-                if value == 1 {
-                    lat_min = mid;
-                } else {
-                    lat_max = mid;
-                }
-            }
-            is_lon = !is_lon;
-        }
-    }
-    let lat = (lat_min + lat_max) / 2.0;
-    let lon = (lon_min + lon_max) / 2.0;
-    valid_lat_lon(lat, lon).then_some((lat, lon))
-}
-
-fn is_valid_geo_point_str(s: &str) -> bool {
-    let Some((lat_s, lon_s)) = s.split_once(',') else {
-        return false;
-    };
-    let (Ok(lat), Ok(lon)) = (lat_s.trim().parse::<f64>(), lon_s.trim().parse::<f64>()) else {
-        return false;
-    };
-    lat.is_finite()
-        && lon.is_finite()
-        && (-90.0..=90.0).contains(&lat)
-        && (-180.0..=180.0).contains(&lon)
-}
-
 fn is_null_or_empty_array(node_idx: u32, scratch: &MappingScratch) -> bool {
     let mut stack = vec![node_idx];
     while let Some(idx) = stack.pop() {
@@ -4647,6 +4503,18 @@ fn sonic_parsing_error(input: &[u8], err: &sonic_rs::Error) -> QuorixError {
         line: Some(line),
         col: Some(col),
         caused_by: None,
+    }
+}
+
+fn geo_point_failed(
+    index_name: &str,
+    full_path: &str,
+    cause: quorix_common::CausedBy,
+) -> QuorixError {
+    QuorixError::MapperParsing {
+        reason: format!("failed to parse field [{full_path}] of type [geo_point]"),
+        index: Some(index_name.to_owned()),
+        caused_by: Some(Box::new(cause)),
     }
 }
 

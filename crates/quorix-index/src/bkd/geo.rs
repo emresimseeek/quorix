@@ -82,9 +82,6 @@ fn quantize_ceil(value: f64, floor: u32, scale: f64) -> u32 {
 #[must_use]
 #[inline]
 pub fn dequantize_lat(encoded: u32) -> f64 {
-    if encoded == u32::MAX {
-        return MAX_LATITUDE;
-    }
     let signed = (encoded ^ I32_SIGN_BIT) as i32;
     (f64::from(signed) * LAT_DECODE).clamp(MIN_LATITUDE, MAX_LATITUDE)
 }
@@ -93,11 +90,19 @@ pub fn dequantize_lat(encoded: u32) -> f64 {
 #[must_use]
 #[inline]
 pub fn dequantize_lon(encoded: u32) -> f64 {
-    if encoded == u32::MAX {
-        return MAX_LONGITUDE;
-    }
     let signed = (encoded ^ I32_SIGN_BIT) as i32;
     (f64::from(signed) * LON_DECODE).clamp(MIN_LONGITUDE, MAX_LONGITUDE)
+}
+
+/// Sorts points like Lucene's `LatLonDocValuesField`: by latitude, then by the bits of the longitude,
+/// where the eastern half comes first.
+#[must_use]
+#[inline]
+pub fn encode_geo_point_order(lat: f64, lon: f64) -> (u32, u32) {
+    (
+        quantize_lat(lat).unwrap_or(0),
+        quantize_lon(lon).unwrap_or(0) ^ I32_SIGN_BIT,
+    )
 }
 
 /// Encodes `(lat, lon)` as an 8-byte 2D big-endian key `[lat_u32_be, lon_u32_be]`.

@@ -22,8 +22,8 @@ pub use format::{
 pub use geo::{
     GeoBoundingBox, MAX_LATITUDE, MAX_LONGITUDE, MIN_LATITUDE, MIN_LONGITUDE, XyBoundingBox,
     decode_f32_ordered, decode_geo_point, decode_xy_point, dequantize_lat, dequantize_lon,
-    encode_f32_ordered, encode_geo_point, encode_xy_point, quantize_lat, quantize_lon,
-    split_dateline_bbox,
+    encode_f32_ordered, encode_geo_point, encode_geo_point_order, encode_xy_point, quantize_lat,
+    quantize_lon, split_dateline_bbox,
 };
 pub use geometry::{
     Coord2D, Envelope2D, Geometry, Polygon, Triangle2D, encode_geo_bbox_4d, encode_geometry_4d,
