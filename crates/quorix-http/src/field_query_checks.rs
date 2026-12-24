@@ -1,9 +1,16 @@
 //! Checks of queries against the mapping of an index that OpenSearch makes while it builds the
-//! query of a shard: the `field` of `random_score` functions and the values compared with
-//! `_seq_no`.
+//! query of a shard: supported query kinds per field type, value parsing for range/boolean/numeric
+//! fields, the `field` of `random_score` functions, and the values compared with `_seq_no`.
 
-use quorix_common::{IndexMetadata, QuorixError, QuorixResult};
-use quorix_query::{Query, RangeBound, RangeValue, ScoreFunctionKind, TermValue};
+use quorix_common::{FieldType, IndexMetadata, QuorixError, QuorixResult};
+use quorix_query::{MultiMatchType, Query, RangeBound, RangeValue, ScoreFunctionKind, TermValue};
+
+fn query_shard(reason: impl Into<String>) -> QuorixError {
+    QuorixError::QueryShard {
+        reason: reason.into(),
+        cause: None,
+    }
+}
 
 /// Checks a single `(kind, field, field_type)` pair against OpenSearch's field-type query rules.
 ///
@@ -13,79 +20,22 @@ fn check_field_query(meta: &IndexMetadata, kind: &str, field: &str) -> QuorixRes
     let Some(ft) = meta.mapping.get_field_path(field).map(|f| f.field_type) else {
         return Ok(());
     };
-    use quorix_common::FieldType;
     match (ft, kind) {
-        (FieldType::GeoPoint | FieldType::GeoShape, "fuzzy") => Err(QuorixError::QueryShard {
-            reason: format!(
-                "failed to create query: Can only use fuzzy queries on keyword and text fields - not on [{field}] which is of type [{}]",
-                ft.as_str()
-            ),
-            cause: None,
-        }),
-        (
-            FieldType::GeoPoint | FieldType::GeoShape,
-            "regexp" | "prefix" | "wildcard",
-        ) => Err(QuorixError::QueryShard {
-            reason: format!(
-                "Can only use {kind} queries on keyword and text fields - not on [{field}] which is of type [{}]",
-                ft.as_str()
-            ),
-            cause: None,
-        }),
-        (FieldType::GeoPoint | FieldType::GeoShape, "phrase prefix") => {
-            Err(QuorixError::QueryShard {
-                reason: format!(
-                    "failed to create query: Can only use phrase prefix queries on text fields - not on [{field}] which is of type [{}]",
-                    ft.as_str()
-                ),
-                cause: None,
-            })
-        }
         (
             FieldType::GeoPoint | FieldType::GeoShape,
             "term" | "terms" | "match" | "match_phrase" | "match_bool_prefix",
-        ) => Err(QuorixError::QueryShard {
-            reason: format!(
-                "Geometry fields do not support exact searching, use dedicated geometry queries instead: [{field}]"
-            ),
-            cause: None,
-        }),
-        (FieldType::Binary, "fuzzy") => Err(QuorixError::QueryShard {
-            reason: format!(
-                "failed to create query: Can only use fuzzy queries on keyword and text fields - not on [{field}] which is of type [{}]",
-                ft.as_str()
-            ),
-            cause: None,
-        }),
-        (FieldType::Binary, "regexp" | "prefix" | "wildcard") => Err(QuorixError::QueryShard {
-            reason: format!(
-                "Can only use {kind} queries on keyword and text fields - not on [{field}] which is of type [{}]",
-                ft.as_str()
-            ),
-            cause: None,
-        }),
-        (FieldType::Binary, "phrase prefix") => Err(QuorixError::QueryShard {
-            reason: format!(
-                "failed to create query: Can only use phrase prefix queries on text fields - not on [{field}] which is of type [{}]",
-                ft.as_str()
-            ),
-            cause: None,
-        }),
+        ) => Err(query_shard(format!(
+            "Geometry fields do not support exact searching, use dedicated geometry queries instead: [{field}]"
+        ))),
         (
             FieldType::Binary,
             "term" | "terms" | "match" | "match_phrase" | "match_bool_prefix",
-        ) => Err(QuorixError::QueryShard {
-            reason: "Binary fields do not support searching".to_owned(),
-            cause: None,
-        }),
+        ) => Err(query_shard("Binary fields do not support searching")),
         (_, "phrase prefix") if ft != FieldType::Text && ft != FieldType::MatchOnlyText => {
-            Err(QuorixError::QueryShard {
-                reason: format!(
-                    "failed to create query: Can only use phrase prefix queries on text fields - not on [{field}] which is of type [{}]",
-                    ft.as_str()
-                ),
-                cause: None,
-            })
+            Err(query_shard(format!(
+                "failed to create query: Can only use phrase prefix queries on text fields - not on [{field}] which is of type [{}]",
+                ft.as_str()
+            )))
         }
         (_, "fuzzy")
             if !matches!(
@@ -93,13 +43,10 @@ fn check_field_query(meta: &IndexMetadata, kind: &str, field: &str) -> QuorixRes
                 FieldType::Text | FieldType::Keyword | FieldType::MatchOnlyText
             ) =>
         {
-            Err(QuorixError::QueryShard {
-                reason: format!(
-                    "failed to create query: Can only use fuzzy queries on keyword and text fields - not on [{field}] which is of type [{}]",
-                    ft.as_str()
-                ),
-                cause: None,
-            })
+            Err(query_shard(format!(
+                "failed to create query: Can only use fuzzy queries on keyword and text fields - not on [{field}] which is of type [{}]",
+                ft.as_str()
+            )))
         }
         (_, "regexp" | "prefix" | "wildcard")
             if !matches!(
@@ -112,13 +59,10 @@ fn check_field_query(meta: &IndexMetadata, kind: &str, field: &str) -> QuorixRes
                     | FieldType::MatchOnlyText
             ) =>
         {
-            Err(QuorixError::QueryShard {
-                reason: format!(
-                    "Can only use {kind} queries on keyword and text fields - not on [{field}] which is of type [{}]",
-                    ft.as_str()
-                ),
-                cause: None,
-            })
+            Err(query_shard(format!(
+                "Can only use {kind} queries on keyword and text fields - not on [{field}] which is of type [{}]",
+                ft.as_str()
+            )))
         }
         _ => Ok(()),
     }
@@ -128,7 +72,6 @@ fn check_field_value(meta: &IndexMetadata, field: &str, text: &str) -> QuorixRes
     let Some(ft) = meta.mapping.get_field_path(field).map(|f| f.field_type) else {
         return Ok(());
     };
-    use quorix_common::FieldType;
     let trimmed = text.trim();
     match ft {
         FieldType::Integer
@@ -366,9 +309,9 @@ pub(crate) fn check_field_queries(meta: &IndexMetadata, query: &Query) -> Quorix
         Query::MultiMatch(q) => {
             if q.lenient != Some(true) {
                 let kind = match q.query_type {
-                    quorix_query::MultiMatchType::Phrase => "match_phrase",
-                    quorix_query::MultiMatchType::PhrasePrefix => "phrase prefix",
-                    quorix_query::MultiMatchType::BoolPrefix => "match_bool_prefix",
+                    MultiMatchType::Phrase => "match_phrase",
+                    MultiMatchType::PhrasePrefix => "phrase prefix",
+                    MultiMatchType::BoolPrefix => "match_bool_prefix",
                     _ => "match",
                 };
                 for field_spec in &q.fields {
