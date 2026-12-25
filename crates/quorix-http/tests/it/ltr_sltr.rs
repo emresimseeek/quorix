@@ -307,9 +307,13 @@ async fn sltr_rescore_linear_xgboost_ranklib_and_ltr_log() {
         .await;
     assert_eq!(st, StatusCode::OK, "ranklib search: {resp}");
     let hits = resp["hits"]["hits"].as_array().expect("hits");
-    assert_eq!(hits[0]["_id"], "3");
-    assert!((hits[0]["_score"].as_f64().unwrap() - 1.8).abs() < 1e-5);
-    let log = hits[0]["fields"]["_ltrlog"][0]["mylog"]
+    // Documents 1 and 3 have a rating above 3.5 and tie at 1.8, so index order decides.
+    let ids: Vec<_> = hits.iter().filter_map(|h| h["_id"].as_str()).collect();
+    assert_eq!(ids, ["1", "3", "2"]);
+    for hit in &hits[..2] {
+        assert!((hit["_score"].as_f64().unwrap() - 1.8).abs() < 1e-5);
+    }
+    let log = hits[1]["fields"]["_ltrlog"][0]["mylog"]
         .as_array()
         .expect("mylog");
     let body_entry = log
