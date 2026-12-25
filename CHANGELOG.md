@@ -463,6 +463,9 @@ First release of Quorix, a Rust server compatible with the OpenSearch 3.10.1 RES
 
 Answers were compared with OpenSearch 3.10.1; what still differs is listed in the open issues. The main points:
 
+- In a cluster, an index restored from a snapshot refuses writes and builds no replicas when the original index had
+  changed its primary, for example after a node restart. Restart the node that holds the restored copy, once for each
+  change ([#116](https://github.com/emresimseeek/quorix/issues/116)).
 - An index is not split over nodes, so one node must hold all of it, and merged searches over indices on
   different nodes support the common options only ([#1](https://github.com/emresimseeek/quorix/issues/1)).
 - `date_histogram` and `histogram` ignore an `order` by a sub-aggregation
