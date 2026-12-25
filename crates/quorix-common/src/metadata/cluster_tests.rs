@@ -5,7 +5,8 @@ use std::collections::BTreeSet;
 use super::{
     ClusterNode, ClusterState, ClusterStateDelta, IndexAllocation, IndexMapping, IndexMetadata,
     IndexSettings, IndexSettingsUpdate, PLACEMENT_VERSION, SHARD_PLACEMENT_VERSION,
-    SPLIT_INDICES_ENABLED, ShardState, derive_shards_units, reported_placement_version,
+    SPLIT_INDICES_ENABLED, ShardState, cluster::derive_shards_units, reported_placement_version,
+    should_split_new_index, should_split_new_index_with,
 };
 use crate::error::QuorixError;
 use crate::ids::{IndexUuid, NodeId};
@@ -2261,7 +2262,7 @@ fn all_orders_of_join_leave_started_failed_move_for_two_units_on_three_nodes() {
         let mut state = start.clone();
         let mut replay = Vec::new();
         let mut had_primary = BTreeSet::new();
-        for op in order {
+        for &op in &order {
             let meta = &state.indices[&uuid];
             let delta = match op {
                 Op::Join => ClusterStateDelta::NodeJoined {
@@ -2422,6 +2423,7 @@ fn replanned_cost_in_steps_for_5000_units() {
                 moves: Vec::new(),
                 recovery_ids: Default::default(),
                 copied_from: Default::default(),
+                converting: Vec::new(),
             });
         }
         let mut iter = allocs.into_iter();
@@ -2963,7 +2965,7 @@ fn convert_layout_refuses_invalid_states_and_repeat_and_omits_empty_converting()
     );
 
     let settled = finish_unit_recoveries(created);
-    let json_before = serde_json::to_string(&settled.indices[&index(3)]).expect("serialize");
+    let json_before = serde_json::to_string(&*settled.indices[&index(3)]).expect("serialize");
     assert!(!json_before.contains("\"converting\""));
 
     // Closed index is refused.
@@ -3049,7 +3051,7 @@ fn convert_layout_refuses_invalid_states_and_repeat_and_omits_empty_converting()
             .iter()
             .all(|s| s.state == ShardState::Initializing)
     );
-    let json_conv = serde_json::to_string(conv_meta).expect("serialize converting");
+    let json_conv = serde_json::to_string(&**conv_meta).expect("serialize converting");
     assert!(json_conv.contains("\"converting\""));
 
     // Repeat ConvertLayout is refused as already split.
@@ -3113,7 +3115,7 @@ fn convert_layout_refuses_invalid_states_and_repeat_and_omits_empty_converting()
             .unit_allocations()
             .all(|(_, a)| !a.is_converting())
     );
-    let json_done = serde_json::to_string(done_meta).expect("serialize done");
+    let json_done = serde_json::to_string(&**done_meta).expect("serialize done");
     assert!(!json_done.contains("\"converting\""));
 }
 
