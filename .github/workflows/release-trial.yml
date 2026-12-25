@@ -1,0 +1,397 @@
+name: Release Trial
+
+# Manual pre-release trial covering rolling upgrade and failover, opening data from an older
+# release, and side-by-side comparison against OpenSearch 3.10.1.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Candidate branch, tag, or commit to build and test"
+        required: true
+        default: "main"
+        type: string
+      old_version:
+        description: "Previous image tag in ghcr.io/emresimseeek/quorix"
+        required: false
+        default: "1.0.2"
+        type: string
+      rounds:
+        description: "Fault rounds after the rolling upgrade"
+        required: false
+        default: "8"
+        type: string
+      seeds:
+        description: "JSON array of integer fault seeds"
+        required: false
+        default: "[1,2,3,4]"
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build candidate binary and image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
+
+      - name: Checkout candidate ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Record candidate commit
+        run: |
+          sha="$(git rev-parse HEAD)"
+          echo "Candidate commit: $sha" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15
+        with:
+          toolchain: 1.100.1
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # Build inside Debian 12 so glibc symbols stay <= 2.36 for distroless/cc-debian12.
+      # Workspace, CARGO_HOME, and RUSTUP_HOME are mounted at identical paths with the runner UID
+      # so rust-cache restores and saves cleanly on the host.
+      - name: Build release binary (glibc 2.36 baseline)
+        run: |
+          set -euo pipefail
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          rustup_home="${RUSTUP_HOME:-$HOME/.rustup}"
+          mkdir -p "$cargo_home" "$rustup_home" "$GITHUB_WORKSPACE/target" image-bin/amd64 image-bin/data
+
+          docker build -t quorix-trial-cc:bookworm - <<'DOCKERFILE'
+          FROM debian:bookworm-20261123-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+          RUN apt-get update && apt-get install -y --no-install-recommends \
+            ca-certificates gcc g++ libc6-dev make binutils pkg-config && \
+            rm -rf /var/lib/apt/lists/*
+          DOCKERFILE
+
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
+            -v "$cargo_home:$cargo_home" \
+            -v "$rustup_home:$rustup_home" \
+            -w "$GITHUB_WORKSPACE" \
+            -e HOME="$HOME" \
+            -e USER=runner \
+            -e CARGO_HOME="$cargo_home" \
+            -e RUSTUP_HOME="$rustup_home" \
+            -e CARGO_TERM_COLOR=always \
+            -e PATH="$cargo_home/bin:/usr/local/bin:/usr/bin:/bin" \
+            quorix-trial-cc:bookworm \
+            bash -euo pipefail -c '
+              cargo build --release --locked -p quorix-cli --bin quorix
+              cp target/release/quorix image-bin/amd64/quorix
+              strip --strip-unneeded image-bin/amd64/quorix
+              image-bin/amd64/quorix --version
+            '
+
+          max_glibc="$(objdump -T image-bin/amd64/quorix | grep -oE "GLIBC_[0-9.]+" | sort -uV | tail -n1 || true)"
+          echo "max glibc symbol: ${max_glibc:-none}"
+          if [ -n "$max_glibc" ]; then
+            ver="${max_glibc#GLIBC_}"
+            python3 -c 'import sys; v=tuple(int(x) for x in sys.argv[1].split(".")); sys.exit(0 if v <= (2, 36) else 1)' "$ver" \
+              || { echo "ERROR: binary requires $max_glibc (> GLIBC_2.36)" >&2; exit 1; }
+          fi
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build candidate container image from prebuilt binary
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64
+          outputs: type=docker,dest=${{ runner.temp }}/quorix-candidate.tar
+          tags: quorix-trial:candidate
+          build-args: |
+            QUORIX_VERSION=trial
+            QUORIX_BINARY=prebuilt
+
+      - name: Upload candidate binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: quorix-binary
+          path: image-bin/amd64/quorix
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload candidate image
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: quorix-image
+          path: ${{ runner.temp }}/quorix-candidate.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  failover:
+    name: Failover and rolling upgrade (seed ${{ matrix.seed }})
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: ${{ fromJSON(inputs.seeds) }}
+    steps:
+      - name: Checkout trial scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download candidate image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: quorix-image
+          path: ${{ runner.temp }}/image
+
+      - name: Load candidate image and pull old image
+        env:
+          OLD_VERSION: ${{ inputs.old_version }}
+        run: |
+          set -euo pipefail
+          [[ "$OLD_VERSION" =~ ^[0-9A-Za-z._-]+$ ]] || { echo "invalid old_version" >&2; exit 1; }
+          docker load --input "$RUNNER_TEMP/image/quorix-candidate.tar"
+          docker pull "ghcr.io/emresimseeek/quorix:${OLD_VERSION}"
+
+      - name: Run failover and rolling-upgrade trial
+        env:
+          OLD_VERSION: ${{ inputs.old_version }}
+          ROUNDS: ${{ inputs.rounds }}
+          SEED: ${{ matrix.seed }}
+        run: |
+          set -euo pipefail
+          [[ "$OLD_VERSION" =~ ^[0-9A-Za-z._-]+$ ]] || { echo "invalid old_version" >&2; exit 1; }
+          [[ "$ROUNDS" =~ ^[0-9]+$ ]] || { echo "invalid rounds" >&2; exit 1; }
+          [[ "$SEED" =~ ^[0-9]+$ ]] || { echo "invalid seed" >&2; exit 1; }
+          mkdir -p "$RUNNER_TEMP/trial-logs"
+          python3 -u scripts/trial/failover.py \
+            --seed "$SEED" \
+            --rounds "$ROUNDS" \
+            --old-image "ghcr.io/emresimseeek/quorix:${OLD_VERSION}" \
+            --new-image "quorix-trial:candidate" \
+            --compose-file scripts/trial/compose.cluster.yml \
+            --project quorix-trial \
+            --log-dir "$RUNNER_TEMP/trial-logs" \
+            --keep-on-fail
+
+      - name: Collect node logs on failure
+        if: failure()
+        env:
+          OLD_VERSION: ${{ inputs.old_version }}
+        run: |
+          set -uo pipefail
+          mkdir -p "$RUNNER_TEMP/trial-logs"
+          export IMG1="ghcr.io/emresimseeek/quorix:${OLD_VERSION}"
+          export IMG2="$IMG1"
+          export IMG3="$IMG1"
+          export IMG4="quorix-trial:candidate"
+          dc=(docker compose -p quorix-trial -f scripts/trial/compose.cluster.yml)
+          "${dc[@]}" ps -a > "$RUNNER_TEMP/trial-logs/compose-ps.txt" 2>&1 || true
+          docker stats --no-stream > "$RUNNER_TEMP/trial-logs/docker-stats.txt" 2>&1 || true
+          for n in 1 2 3 4; do
+            "${dc[@]}" logs --no-color "quorix-$n" > "$RUNNER_TEMP/trial-logs/quorix-$n.log" 2>&1 || true
+          done
+
+      - name: Upload node logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: failover-logs-seed-${{ matrix.seed }}
+          path: ${{ runner.temp }}/trial-logs/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Tear down trial cluster
+        if: always()
+        env:
+          OLD_VERSION: ${{ inputs.old_version }}
+        run: |
+          export IMG1="ghcr.io/emresimseeek/quorix:${OLD_VERSION}"
+          export IMG2="$IMG1"
+          export IMG3="$IMG1"
+          export IMG4="quorix-trial:candidate"
+          docker compose -p quorix-trial -f scripts/trial/compose.cluster.yml down -v || true
+
+  old-data:
+    name: Open old release data
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout trial scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download candidate binary
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: quorix-binary
+          path: ${{ runner.temp }}/bin
+
+      - name: Run old-data compatibility check
+        env:
+          OLD_VERSION: ${{ inputs.old_version }}
+        run: |
+          set -euo pipefail
+          [[ "$OLD_VERSION" =~ ^[0-9A-Za-z._-]+$ ]] || { echo "invalid old_version" >&2; exit 1; }
+          chmod 0755 "$RUNNER_TEMP/bin/quorix"
+          docker pull "ghcr.io/emresimseeek/quorix:${OLD_VERSION}"
+          python3 -u scripts/trial/old_data.py \
+            --old-image "ghcr.io/emresimseeek/quorix:${OLD_VERSION}" \
+            --new-binary "$RUNNER_TEMP/bin/quorix" \
+            --work-dir "$RUNNER_TEMP/old-data"
+
+      - name: Upload server logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: old-data-logs
+          path: |
+            ${{ runner.temp }}/old-data/old-server.log
+            ${{ runner.temp }}/old-data/new-server.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  compare:
+    name: Compare with OpenSearch 3.10.1
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout trial scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download candidate binary
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: quorix-binary
+          path: ${{ runner.temp }}/bin
+
+      - name: Start OpenSearch 3.10.1 and candidate Quorix
+        run: |
+          set -euo pipefail
+          chmod 0755 "$RUNNER_TEMP/bin/quorix"
+          mkdir -p "$RUNNER_TEMP/compare-data" "$RUNNER_TEMP/compare-logs"
+
+          current_map="$(sysctl -n vm.max_map_count)"
+          if [ "$current_map" -lt 262144 ]; then
+            sudo sysctl -w vm.max_map_count=262144
+          fi
+
+          docker rm -f quorix-compare-os >/dev/null 2>&1 || true
+          docker run -d \
+            --name quorix-compare-os \
+            -e discovery.type=single-node \
+            -e DISABLE_SECURITY_PLUGIN=true \
+            -e DISABLE_INSTALL_DEMO_CONFIG=true \
+            -e OPENSEARCH_JAVA_OPTS="-Xms1g -Xmx1g" \
+            -p 127.0.0.1:19200:9200 \
+            opensearchproject/opensearch:3.10.1@sha256:02358b2be62b268a404a54581184d027ac0dfa8f875be15fe4c4fa3f8884f464
+
+          "$RUNNER_TEMP/bin/quorix" \
+            -E network.host=127.0.0.1 \
+            -E http.port=19201 \
+            -E transport.port=19301 \
+            -E transport.control_port=19302 \
+            -E path.data="$RUNNER_TEMP/compare-data" \
+            >"$RUNNER_TEMP/compare-logs/quorix.log" 2>&1 &
+          echo $! >"$RUNNER_TEMP/quorix.pid"
+
+          python3 -u -c '
+          import subprocess, sys, time
+          sys.path.insert(0, "scripts/trial")
+          from common import http_call, wait_until
+
+          os_ok = wait_until(
+              "opensearch ready",
+              lambda: (
+                  subprocess.run(
+                      ["docker", "inspect", "-f", "{{.State.Running}}", "quorix-compare-os"],
+                      capture_output=True, text=True,
+                  ).stdout.strip() != "true"
+                  or http_call("http://127.0.0.1:19200", "GET", "/_cluster/health", timeout=2.0)[0] == 200
+              ),
+              limit=180.0,
+          )
+          running = subprocess.run(
+              ["docker", "inspect", "-f", "{{.State.Running}}", "quorix-compare-os"],
+              capture_output=True, text=True,
+          ).stdout.strip() == "true"
+          if not os_ok or not running:
+              sys.exit("OpenSearch container failed to start")
+
+          pid = int(open(sys.argv[1]).read().strip())
+          def q_alive():
+              import os
+              try:
+                  os.kill(pid, 0)
+                  return True
+              except OSError:
+                  return False
+          q_ok = wait_until(
+              "quorix ready",
+              lambda: (not q_alive()) or http_call("http://127.0.0.1:19201", "GET", "/", timeout=2.0)[0] == 200,
+              limit=120.0,
+          )
+          if not q_ok or not q_alive():
+              sys.exit("Quorix process failed to start")
+          ' "$RUNNER_TEMP/quorix.pid"
+
+      - name: Run OpenSearch comparison suites
+        run: |
+          set -euo pipefail
+          python3 -u scripts/trial/compare.py \
+            --quorix http://127.0.0.1:19201 \
+            --opensearch http://127.0.0.1:19200 \
+            --expected scripts/trial/expected-differences.json \
+            --out "$RUNNER_TEMP/compare-results.json"
+
+      - name: Stop servers and collect logs
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/compare-logs"
+          if [ -f "$RUNNER_TEMP/quorix.pid" ]; then
+            pid="$(cat "$RUNNER_TEMP/quorix.pid")"
+            kill "$pid" 2>/dev/null || true
+            for _ in $(seq 1 30); do
+              kill -0 "$pid" 2>/dev/null || break
+              sleep 0.5
+            done
+            kill -9 "$pid" 2>/dev/null || true
+          fi
+          docker logs quorix-compare-os > "$RUNNER_TEMP/compare-logs/opensearch.log" 2>&1 || true
+          docker rm -f quorix-compare-os >/dev/null 2>&1 || true
+
+      - name: Upload comparison results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: compare-results
+          path: ${{ runner.temp }}/compare-results.json
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload server logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: compare-logs
+          path: ${{ runner.temp }}/compare-logs/
+          if-no-files-found: ignore
+          retention-days: 7
