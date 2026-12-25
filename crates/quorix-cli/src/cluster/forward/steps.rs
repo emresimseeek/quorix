@@ -1642,9 +1642,7 @@ impl ForwardingHandler {
                     String::from_utf8_lossy(&found.hits_object())
                 ));
             }
-            if let Err(err) = merge_collapse_inner_hits(hit, &members) {
-                return Err(err);
-            }
+            merge_collapse_inner_hits(hit, &members)?;
         }
         Ok(())
     }
@@ -2041,6 +2039,120 @@ fn merge_collapse_inner_hits(hit: &mut String, members: &[String]) -> Result<(),
     Ok(())
 }
 
+/// Whether the aggregations of the request need more buckets than they may, on any copy.
+fn has_too_many_buckets(answer: &NodeHttpResponse) -> bool {
+    String::from_utf8_lossy(&answer.body).contains("\"too_many_buckets_exception\"")
+}
+
+/// The type and reason of an error answer of a node.
+fn error_of_answer(answer: &NodeHttpResponse) -> (String, String) {
+    super::error_of(&String::from_utf8_lossy(&answer.body))
+}
+
+fn all_failed(status: u16, reason: &str, failures: &[Value]) -> Failed {
+    let kind = "search_phase_execution_exception";
+    let causes: Vec<&Value> = failures.iter().filter_map(|f| f.get("reason")).collect();
+    (
+        status,
+        json!({"error": {"root_cause": causes, "type": kind, "reason": reason, "phase": "query",
+            "grouped": true, "failed_shards": failures}, "status": status}),
+    )
+}
+
+/// Merges suggestions returned by the query steps of all nodes.
+pub(super) fn merge_suggest(
+    request: &quorix_search::SuggestRequest,
+    typed_keys: bool,
+    answered: &mut [Answered],
+) -> Result<Option<String>, Failed> {
+    let mut responses = Vec::new();
+    let mut sources = BTreeMap::new();
+    for answer in answered {
+        if let Some(part) = answer.reply.suggest.take() {
+            sources.extend(part.sources);
+            responses.push(quorix_search::SuggestResponse {
+                suggest: part.suggest,
+                shard_failures: Vec::new(),
+                phrase_cutoffs: part.cutoffs,
+            });
+        }
+    }
+    if responses.is_empty() {
+        return Ok(None);
+    }
+    let merged = quorix_search::merge_suggest_responses(request, responses);
+    let json =
+        quorix_http::SingleNodeEngine::render_suggest_json(request, &merged, typed_keys, &sources)
+            .map_err(|err| error_body(err.status_code(), err.error_type(), &err.to_string()))?;
+    Ok(Some(json))
+}
+
+/// What the merge says of the whole result.
+pub(super) fn fill(out: &mut Rendered, plan: &Plan, merged: &Merged) {
+    out.total = (!plan.omit_total).then_some(merged.total);
+    out.max_score = merged.max_score;
+    out.timed_out |= merged.timed_out;
+    // The collection of hits stops when only aggregations are asked for and there are hits.
+    out.terminated_early = merged.terminated_early
+        || (merged.total.value > 0 && plan.aggs.as_ref().is_some_and(AggsPlan::no_hits));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_collapse_inner_hits_merges_with_query_inner_hits() {
+        let mut hit = r#"{"_id":"1","inner_hits":{"nested_items":{"hits":{"total":{"value":1}}}}}"#
+            .to_owned();
+        let members = vec![r#""top_group":{"hits":{"total":{"value":2}}}"#.to_owned()];
+        merge_collapse_inner_hits(&mut hit, &members).expect("merge ok");
+        let parsed: Value = serde_json::from_str(&hit).expect("valid json");
+        assert_eq!(
+            parsed["inner_hits"]["nested_items"]["hits"]["total"]["value"],
+            1
+        );
+        assert_eq!(
+            parsed["inner_hits"]["top_group"]["hits"]["total"]["value"],
+            2
+        );
+        assert_eq!(hit.matches("\"inner_hits\"").count(), 1);
+
+        let mut spaced =
+            r#"{"_id":"2","_source":{"big":1e400},"inner_hits" : {"q":{"hits":{"total":{"value":1}}}}}"#
+                .to_owned();
+        merge_collapse_inner_hits(&mut spaced, &members).expect("spaced merge ok");
+        assert!(spaced.contains("1e400"), "{spaced}");
+        assert!(spaced.contains("\"q\":"), "{spaced}");
+        assert!(spaced.contains("\"top_group\":"), "{spaced}");
+        assert_eq!(spaced.matches("\"inner_hits\"").count(), 1);
+
+        let mut in_source =
+            r#"{"_id":"3","_source":{"note":"x \"inner_hits\": y","n":1.0}}"#.to_owned();
+        merge_collapse_inner_hits(&mut in_source, &members).expect("in-source append ok");
+        assert!(in_source.contains(r#""n":1.0"#), "{in_source}");
+        assert!(
+            in_source.contains(r#","inner_hits":{"top_group":"#),
+            "{in_source}"
+        );
+    }
+
+    #[test]
+    fn body_with_pit_sets_node_pit_id() {
+        let pit = json!({"id": "m.cross", "keep_alive": "1m"});
+        let by_node = BTreeMap::from([("n1".to_owned(), "node-pit-1".to_owned())]);
+        let node = NodeId::new("n1").expect("id");
+        let updated = body_with_pit(
+            r#"{"query":{"match_all":{}}}"#,
+            &node,
+            Some((&pit, &by_node)),
+        );
+        let parsed: Value = serde_json::from_str(&updated).expect("valid json");
+        assert_eq!(parsed["pit"]["id"], "node-pit-1");
+        assert_eq!(parsed["pit"]["keep_alive"], "1m");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2417,62 +2529,4 @@ mod tests {
         ];
         assert!(kept_agg_indices(&names, &answered, &failures).is_empty());
     }
-}
-
-/// Whether the aggregations of the request need more buckets than they may, on any copy.
-fn has_too_many_buckets(answer: &NodeHttpResponse) -> bool {
-    String::from_utf8_lossy(&answer.body).contains("\"too_many_buckets_exception\"")
-}
-
-/// The type and reason of an error answer of a node.
-fn error_of_answer(answer: &NodeHttpResponse) -> (String, String) {
-    super::error_of(&String::from_utf8_lossy(&answer.body))
-}
-
-fn all_failed(status: u16, reason: &str, failures: &[Value]) -> Failed {
-    let kind = "search_phase_execution_exception";
-    let causes: Vec<&Value> = failures.iter().filter_map(|f| f.get("reason")).collect();
-    (
-        status,
-        json!({"error": {"root_cause": causes, "type": kind, "reason": reason, "phase": "query",
-            "grouped": true, "failed_shards": failures}, "status": status}),
-    )
-}
-
-/// Merges suggestions returned by the query steps of all nodes.
-pub(super) fn merge_suggest(
-    request: &quorix_search::SuggestRequest,
-    typed_keys: bool,
-    answered: &mut [Answered],
-) -> Result<Option<String>, Failed> {
-    let mut responses = Vec::new();
-    let mut sources = BTreeMap::new();
-    for answer in answered {
-        if let Some(part) = answer.reply.suggest.take() {
-            sources.extend(part.sources);
-            responses.push(quorix_search::SuggestResponse {
-                suggest: part.suggest,
-                shard_failures: Vec::new(),
-                phrase_cutoffs: part.cutoffs,
-            });
-        }
-    }
-    if responses.is_empty() {
-        return Ok(None);
-    }
-    let merged = quorix_search::merge_suggest_responses(request, responses);
-    let json =
-        quorix_http::SingleNodeEngine::render_suggest_json(request, &merged, typed_keys, &sources)
-            .map_err(|err| error_body(err.status_code(), err.error_type(), &err.to_string()))?;
-    Ok(Some(json))
-}
-
-/// What the merge says of the whole result.
-pub(super) fn fill(out: &mut Rendered, plan: &Plan, merged: &Merged) {
-    out.total = (!plan.omit_total).then_some(merged.total);
-    out.max_score = merged.max_score;
-    out.timed_out |= merged.timed_out;
-    // The collection of hits stops when only aggregations are asked for and there are hits.
-    out.terminated_early = merged.terminated_early
-        || (merged.total.value > 0 && plan.aggs.as_ref().is_some_and(AggsPlan::no_hits));
 }
