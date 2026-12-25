@@ -104,7 +104,9 @@ impl CoreGoldenSuite {
                 DiffMaskConfig::default()
                     .mask_key("size_in_bytes")
                     .mask_key("external_total")
-                    .mask_key("total"),
+                    .mask_key("external_total_time_in_millis")
+                    .mask_key("total")
+                    .mask_key("total_time_in_millis"),
             ),
         );
 

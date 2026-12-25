@@ -732,7 +732,8 @@ async fn node_holding_only_unit_two_refuses_other_units_and_serves_reads() {
     assert_eq!(bulk_resp["items"][1]["index"]["status"], 201);
     assert_eq!(engine.index_stats("tri").expect("stats").docs_count, 1);
 
-    // Reads, routed search to unit 0 (empty, not unit 2), _search_shards, and _field_caps work.
+    // A search over all units answers with the local one. A search routed to unit 0 is refused, so
+    // that it is asked of another node instead of answering that nothing matches.
     let (s_all, r_all) = node
         .send("POST", "/tri/_search", r#"{"query":{"match_all":{}}}"#)
         .await;
@@ -746,8 +747,11 @@ async fn node_holding_only_unit_two_refuses_other_units_and_serves_reads() {
             r#"{"query":{"match_all":{}}}"#,
         )
         .await;
-    assert_eq!(s_r0, StatusCode::OK);
-    assert!(hit_ids(&r_r0).is_empty());
+    assert_eq!(s_r0, StatusCode::SERVICE_UNAVAILABLE, "{r_r0}");
+    assert_eq!(
+        r_r0["error"]["type"], "no_shard_available_action_exception",
+        "{r_r0}"
+    );
 
     assert_eq!(
         node.send("GET", "/tri/_search_shards", "").await.0,

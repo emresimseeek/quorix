@@ -1339,7 +1339,14 @@ mod tests {
             }
         );
 
-        // Once b is no longer converting (failed away), its old whole <uuid>/0 is discarded.
+        // Once a is ready and b is failed away, b's old whole <uuid>/0 is discarded.
+        state = state
+            .apply_delta_pure(ClusterStateDelta::ConversionReady {
+                index_uuid: uuid,
+                node_id: nid("a"),
+            })
+            .expect("a ready")
+            .next_state;
         state = state
             .apply_delta_pure(ClusterStateDelta::CopyFailed {
                 index_uuid: uuid,
@@ -1356,13 +1363,6 @@ mod tests {
             LayoutAction::DiscardAndRecover
         );
         // Sole remaining copy with a whole layout keeps its files and fails only that index.
-        state = state
-            .apply_delta_pure(ClusterStateDelta::ConversionReady {
-                index_uuid: uuid,
-                node_id: nid("a"),
-            })
-            .expect("a ready")
-            .next_state;
         let ready_meta = state.index_by_uuid(&uuid).expect("ready").clone();
         assert_eq!(
             reconcile_disk_layout(DiskShardLayout::Whole, &ready_meta, &nid("a")),

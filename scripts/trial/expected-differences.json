@@ -1,0 +1,727 @@
+{
+  "scores": [],
+  "ingest": [
+    {
+      "case": "dissect {\"field\": \"log\", \"pattern\": \"abc\"}",
+      "path": "[0]",
+      "reason": "OpenSearch returns HTTP 500 on a dissect pattern with no delimiters; Quorix returns 400"
+    },
+    {
+      "case": "edge {\"html_strip\": {\"field\": \"a\"}} {\"a\": [\"A\", null]}",
+      "path": "[1]",
+      "reason": "OpenSearch throws null_pointer_exception on null list element; Quorix returns illegal_argument_exception"
+    },
+    {
+      "case": "edge {\"join\": {\"field\": \"a\", \"separator\": \"$1-\"}} {\"a\": [null, 1]}",
+      "path": "[1]",
+      "reason": "OpenSearch throws null_pointer_exception on null list element; Quorix returns illegal_argument_exception"
+    },
+    {
+      "case": "edge {\"lowercase\": {\"field\": \"a\"}} {\"a\": [\"A\", null]}",
+      "path": "[1]",
+      "reason": "OpenSearch throws null_pointer_exception on null list element; Quorix returns illegal_argument_exception"
+    },
+    {
+      "case": "edge {\"trim\": {\"field\": \"a\"}} {\"a\": [\"A\", null]}",
+      "path": "[1]",
+      "reason": "OpenSearch throws null_pointer_exception on null list element; Quorix returns illegal_argument_exception"
+    },
+    {
+      "case": "edge {\"uppercase\": {\"field\": \"a\"}} {\"a\": [\"A\", null]}",
+      "path": "[1]",
+      "reason": "OpenSearch throws null_pointer_exception on null list element; Quorix returns illegal_argument_exception"
+    },
+    {
+      "case": "edge {\"urldecode\": {\"field\": \"a\"}} {\"a\": [\"A\", null]}",
+      "path": "[1]",
+      "reason": "OpenSearch throws null_pointer_exception on null list element; Quorix returns illegal_argument_exception"
+    },
+    {
+      "case": "gsub {\"field\": \"s\", \"pattern\": \"(\", \"replacement\": \"\"}",
+      "path": "[1].error.reason",
+      "reason": "Regex syntax wording differs between Rust regex and Java Pattern; status and error type match"
+    },
+    {
+      "case": "if error",
+      "path": "[1].docs[0].error.caused_by.reason",
+      "reason": "OpenSearch leaks Java null_pointer_exception message text; status and error type match"
+    },
+    {
+      "case": "remove {\"exclude_field\": [\"u\", \"l\"]}",
+      "path": "[1].docs[0].doc",
+      "reason": "OpenSearch RemoveProcessor fails when calling removeField on literal dotted key dot.ted"
+    },
+    {
+      "case": "remove_by_pattern {\"exclude_field_pattern\": [\"u\"]}",
+      "path": "[1].docs[0].doc",
+      "reason": "OpenSearch RemoveByPatternProcessor fails when calling removeField on literal dotted key dot.ted"
+    },
+    {
+      "case": "script {\"source\": \"ctx.o.nope.x = 1\"}",
+      "path": "[1].docs[0].error.caused_by.reason",
+      "reason": "OpenSearch leaks Java null_pointer_exception message text; status and error type match"
+    },
+    {
+      "case": "script {\"source\": \"foo(\"}",
+      "path": "[1].error.caused_by.reason",
+      "reason": "Script parse error wording only; status and error type match"
+    },
+    {
+      "case": "script {}",
+      "path": "[0]",
+      "reason": "OpenSearch returns HTTP 500 when script processor lacks source; Quorix returns 400"
+    }
+  ],
+  "params": [],
+  "analysis": [
+    {
+      "case": "snowball *",
+      "path": "[1].error.caused_by",
+      "reason": "OpenSearch leaks Java class_not_found_exception (org.tartarus.snowball.ext.*) in caused_by; status and error type match"
+    },
+    {
+      "case": "stemmer *",
+      "path": "[1].error.caused_by",
+      "reason": "OpenSearch leaks Java class_not_found_exception (org.tartarus.snowball.ext.*) in caused_by; status and error type match"
+    }
+  ],
+  "mapping": [
+    {
+      "case": "create alias *",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for invalid alias mapping; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create annotated_text *",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for unsupported annotated_text field type; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create constant_keyword *",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for invalid constant_keyword mapping; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create derived format=*",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for invalid derived parameter in properties; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create derived ignore_malformed=*",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for invalid derived parameter in properties; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create flat_object *",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for unknown flat_object parameters; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create geo_point *",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for unknown geo_point parameters; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create geo_shape *",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for unknown geo_shape parameters; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create integer_range *",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for invalid integer_range parameters; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create ip_range *",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for invalid ip_range parameters; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create join *",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for unknown join parameters; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create knn_vector without needed",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for missing knn_vector dimension; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create murmur3 *",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for unsupported murmur3 field type; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create nested *",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for unknown nested parameters; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create object *",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for unknown object parameters; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create percolator *",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for unknown percolator parameters; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create point *",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for unsupported point field type; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create scaled_float without needed",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for missing scaling_factor; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create star_tree *",
+      "path": "[1].error.reason",
+      "reason": "OpenSearch throws NullPointerException or parameter errors on star_tree inside properties; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create token_count null_value=*",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for invalid token_count null_value; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create token_count without needed",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for missing token_count analyzer; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create xy_point *",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for invalid xy_point parameters; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create * include_in_parent=true",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for include_in_parent on non-object mappers; status 400 and mapper_parsing_exception match"
+    }
+  ],
+  "mapping_values": [
+    {
+      "case": "create name *",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for invalid field names; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create {\"k\": {\"type\": \"keyword\"}, \"_all\": {\"enabled\": false}}",
+      "path": "[1].error.reason",
+      "reason": "JSON vs Java map formatting wording only; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create {\"k\": {\"type\": \"keyword\"}, \"_id\": {}}",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for unconfigurable _id metadata field; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create {\"k\": {\"type\": \"keyword\"}, \"_index\": {}}",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for unconfigurable _index metadata field; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create {\"k\": {\"type\": \"keyword\"}, \"_meta\": 5}",
+      "path": "[1].error.reason",
+      "reason": "OpenSearch leaks Java ClassCastException message; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create {\"k\": {\"type\": \"keyword\"}, \"_size\": {\"enabled\": true}}",
+      "path": "[1].error.reason",
+      "reason": "JSON vs Java map formatting wording only; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create {\"k\": {\"type\": \"keyword\"}, \"_source\": {\"enabled\": \"x\"}}",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for non-boolean _source.enabled; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create {\"k\": {\"type\": \"keyword\"}, \"a\": {\"foo\": 1}}",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for field missing type with unknown parameter; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create {\"k\": {\"type\": \"keyword\"}, \"a\": {\"type\": \"alias\", \"path\": *}}",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for invalid alias path or unsupported alias parameter; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create {\"k\": {\"type\": \"keyword\"}, \"a\": {\"type\": \"constant_keyword\", \"value\": *}}",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for non-string or null constant_keyword value; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create {\"k\": {\"type\": \"keyword\"}, \"a\": {\"type\": \"date\", \"format\": [\"yyyy\", \"epoch_millis\"]}}",
+      "path": "[1].error.reason",
+      "reason": "JSON vs Java list formatting wording only; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create {\"k\": {\"type\": \"keyword\"}, \"a\": {\"type\": \"geo_point\", \"null_value\": {\"lat\": 91, \"lon\": 2}}}",
+      "path": "[1].error.reason",
+      "reason": "Number formatting [91] vs [91.0] wording only; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create {\"k\": {\"type\": \"keyword\"}, \"a\": {\"type\": \"join\", \"relations\": 5}}",
+      "path": "[1].error.reason",
+      "reason": "OpenSearch leaks Java class name in error text; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create {\"k\": {\"type\": \"keyword\"}, \"a\": {\"type\": \"keyword\", \"ignore_above\": 1.5}}",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for non-integer ignore_above; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create {\"k\": {\"type\": \"keyword\"}, \"a\": {\"type\": \"knn_vector\", \"dimension\": \"x\"}}",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for non-integer dimension; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create {\"k\": {\"type\": \"keyword\"}, \"a\": {\"type\": \"knn_vector\", \"dimension\": 0}}",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for zero dimension; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create {\"k\": {\"type\": \"keyword\"}, \"a\": {\"type\": \"knn_vector\", \"dimension\": 3, \"compression_level\": \"3x\"}}",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for invalid compression_level; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create {\"k\": {\"type\": \"keyword\"}, \"a\": {\"type\": \"knn_vector\", \"dimension\": 3, \"data_type\": \"foo\"}}",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for invalid data_type; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create {\"k\": {\"type\": \"keyword\"}, \"a\": {\"type\": \"knn_vector\", \"dimension\": 3, \"method\": *}}",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for invalid knn_vector method definition; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create {\"k\": {\"type\": \"keyword\"}, \"a\": {\"type\": \"knn_vector\", \"dimension\": 3, \"mode\": \"foo\"}}",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for invalid knn_vector mode; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create {\"k\": {\"type\": \"keyword\"}, \"a\": {\"type\": \"knn_vector\", \"dimension\": 3, \"space_type\": \"foo\"}}",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for invalid knn_vector space_type; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create {\"k\": {\"type\": \"keyword\"}, \"a\": {\"type\": \"object\", \"dynamic\": \"foo\"}}",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for invalid dynamic value; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create {\"k\": {\"type\": \"keyword\"}, \"a\": {\"type\": \"object\", \"enabled\": \"x\"}}",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for non-boolean enabled; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create {\"k\": {\"type\": \"keyword\"}, \"a\": {\"type\": \"object\", \"properties\": []}}",
+      "path": "[0]",
+      "reason": "OpenSearch returns HTTP 500 on properties: []; Quorix returns 400"
+    },
+    {
+      "case": "create {\"k\": {\"type\": \"keyword\"}, \"a\": {\"type\": \"object\", \"properties\": {\"b\": {}}}}",
+      "path": "[1].error.reason",
+      "reason": "Full path vs leaf name wording only; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create {\"k\": {\"type\": \"keyword\"}, \"a\": {\"type\": \"scaled_float\", \"scaling_factor\": *}}",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for invalid scaling_factor; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create {\"k\": {\"type\": \"keyword\"}, \"a\": {\"type\": \"text\", \"analyzer\": 5}}",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for non-string analyzer; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create {\"k\": {\"type\": \"keyword\"}, \"a\": {\"type\": \"text\", \"fields\": 5}}",
+      "path": "[1].error.reason",
+      "reason": "OpenSearch leaks Java class name in error text; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create {\"k\": {\"type\": \"keyword\"}, \"a\": {\"type\": \"text\", \"fields\": {\"b*}}}",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for invalid multi-field definitions; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create {\"k\": {\"type\": \"keyword\"}, \"a\": {\"type\": \"text\", \"index\": *}}",
+      "path": "[1].error.reason",
+      "reason": "Serde position wording only for non-boolean index; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create {\"k\": {\"type\": \"keyword\"}, \"a\": {\"type\": \"text\", \"meta\": *}}",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for invalid meta type; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create {\"k\": {\"type\": \"keyword\"}, \"a\": {\"type\": \"text\", \"term_vector\": \"x\"}}",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for unsupported term_vector value; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create {\"k\": {\"type\": \"keyword\"}, \"a\": {\"type\": 5}}",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for non-string field type; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create {\"k\": {\"type\": \"keyword\"}, \"composite\": {}}",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for unsupported composite root parameter; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create {\"k\": {\"type\": \"keyword\"}, \"date_detection\": \"x\"}",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for non-boolean date_detection; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create {\"k\": {\"type\": \"keyword\"}, \"derived\": {\"d\": {\"type\": \"nope\", \"script\": \"emit('a')\"}}}",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for unsupported derived field type; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create {\"k\": {\"type\": \"keyword\"}, \"dynamic\": \"*\"}",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for invalid dynamic mode; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "create {\"k\": {\"type\": \"keyword\"}, \"dynamic_templates\": *}",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for invalid dynamic_templates definitions; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "settings {\"analysis\": {\"analyzer\": {\"a\": {\"tokenizer\": *}}}}",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for unknown tokenizer or filter in index analysis; status and error type match"
+    },
+    {
+      "case": "settings update {\"analysis\": {\"analyzer\": {\"a\": {\"tokenizer\": \"standard\", \"filter\": [\"nope\"]}}}}",
+      "path": "[1].error.reason",
+      "reason": "Order of non-dynamic setting names in error text only; status and error type match"
+    },
+    {
+      "case": "settings update {\"codec\": \"zstd_no_dict\", \"codec.compression_level\": 3}",
+      "path": "[1].error.reason",
+      "reason": "Order of non-dynamic setting names in error text only; status and error type match"
+    },
+    {
+      "case": "settings update {\"number_of_routing_shards\": 4, \"number_of_shards\": 2}",
+      "path": "[1].error.reason",
+      "reason": "Order of non-dynamic setting names in error text only; status and error type match"
+    },
+    {
+      "case": "settings update {\"sort.field\": [\"k\", \"n\"], \"sort.order\": [\"desc\", \"asc\"]}",
+      "path": "[1].error.reason",
+      "reason": "Order of non-dynamic setting names in error text only; status and error type match"
+    },
+    {
+      "case": "settings update {\"sort.field\": [\"k\", \"n\"], \"sort.order\": [\"desc\"]}",
+      "path": "[1].error.reason",
+      "reason": "Order of non-dynamic setting names in error text only; status and error type match"
+    },
+    {
+      "case": "update {\"foo\": 1}",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for unknown root mapping parameter; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "update {\"properties\": {\"al\": {\"type\": \"keyword\"}}}",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for alias-to-keyword conflict; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "update {\"properties\": {\"d\": {\"type\": \"date\", \"format\": \"yyyy\"}}}",
+      "path": "[1].error.reason",
+      "reason": "Default format text wording only; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "update {\"properties\": {\"k\": {\"type\": \"alias\", \"path\": \"n\"}}}",
+      "path": "[1].error.reason",
+      "reason": "Error wording [alias] vs [FieldAliasMapper] only; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "update {\"properties\": {\"ne\": {\"properties\": {\"q\": {\"type\": \"long\"}}}}}",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for nested-to-object conflict; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "update {\"properties\": {\"ne\": {\"type\": \"nested\", \"include_in_root\": true}}}",
+      "path": "[0]",
+      "reason": "OpenSearch returns HTTP 500 on nested include_in_root update; Quorix returns 400"
+    },
+    {
+      "case": "update {\"properties\": {\"ne\": {\"type\": \"object\"}}}",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for nested-to-object conflict; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "update {\"properties\": {\"o\": {\"enabled\": false}}}",
+      "path": "[0]",
+      "reason": "OpenSearch returns HTTP 500 on object enabled: false update; Quorix returns 400"
+    },
+    {
+      "case": "update {\"properties\": {\"o\": {\"type\": \"keyword\"}}}",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for object-to-keyword conflict; status 400 and mapper_parsing_exception match"
+    },
+    {
+      "case": "update {\"properties\": {\"o\": {\"type\": \"nested\"}}}",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for object-to-nested conflict; status 400 and mapper_parsing_exception match"
+    }
+  ],
+  "geoquery": [
+    {
+      "case": "aggs geohash 0",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for invalid geohash precision; status and error type match"
+    },
+    {
+      "case": "aggs geohash 13",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for invalid geohash precision; status and error type match"
+    },
+    {
+      "case": "aggs geohash x",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for non-numeric geohash precision; status and error type match"
+    },
+    {
+      "case": "aggs geotile 30",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for invalid geotile precision; status and error type match"
+    },
+    {
+      "case": "aggs geotile x",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for non-numeric geotile precision; status and error type match"
+    },
+    {
+      "case": "aggs no origin",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for missing geo_distance origin; status and error type match"
+    },
+    {
+      "case": "box opt unknown",
+      "path": "[1].error.col",
+      "reason": "Parse error column number differs due to JSON formatting"
+    },
+    {
+      "case": "dist keyword",
+      "path": "[1].error.failed_shards[0].reason.reason",
+      "reason": "OpenSearch leaks Java class name KeywordFieldType@... in error text; status and error type match"
+    },
+    {
+      "case": "dist no distance",
+      "path": "[1].error.col",
+      "reason": "Parse error column number differs due to JSON formatting"
+    },
+    {
+      "case": "dist two",
+      "path": "[1].error.col",
+      "reason": "Parse error column number differs due to JSON formatting"
+    },
+    {
+      "case": "dist unknown",
+      "path": "[1].error.col",
+      "reason": "Parse error column number differs due to JSON formatting"
+    },
+    {
+      "case": "distance {\"lat\":52,\"lon\":13,\"x\":1}",
+      "path": "[1].error.col",
+      "reason": "Parse error column number differs due to JSON formatting"
+    },
+    {
+      "case": "distance {\"type\":\"Point\",\"coordinates\":[13,52]}",
+      "path": "[1].error.col",
+      "reason": "Parse error column number differs due to JSON formatting"
+    },
+    {
+      "case": "poly not list",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for non-array geo_polygon points; status and error type match"
+    },
+    {
+      "case": "poly unknown",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for unknown geo_polygon field; status and error type match"
+    },
+    {
+      "case": "sort 5",
+      "path": "[0]",
+      "reason": "OpenSearch returns HTTP 500 on numeric _geo_distance point; Quorix returns 400"
+    },
+    {
+      "case": "sort \"52,13\"",
+      "path": "[1].hits.hits[*].sort[0]",
+      "reason": "Floating-point rounding in last digits of haversine distance"
+    },
+    {
+      "case": "sort \"POINT (13 52)\"",
+      "path": "[1].hits.hits[*].sort[0]",
+      "reason": "Floating-point rounding in last digits of haversine distance"
+    },
+    {
+      "case": "sort \"u33\"",
+      "path": "[1].hits.hits[*].sort[0]",
+      "reason": "Floating-point rounding in last digits of haversine distance"
+    },
+    {
+      "case": "sort \"u33dc0\"",
+      "path": "[1].hits.hits[*].sort[0]",
+      "reason": "Floating-point rounding in last digits of haversine distance"
+    },
+    {
+      "case": "sort \"x\"",
+      "path": "[1].hits.hits[*].sort[0]",
+      "reason": "Floating-point rounding in last digits of haversine distance"
+    },
+    {
+      "case": "sort [\"13\",\"52\"]",
+      "path": "[1].hits.hits[*].sort[0]",
+      "reason": "Floating-point rounding near zero (~2.26e-13 vs 2.26e-13)"
+    },
+    {
+      "case": "sort [13,52]",
+      "path": "[1].hits.hits[*].sort[0]",
+      "reason": "Floating-point rounding in last digits of haversine distance"
+    },
+    {
+      "case": "sort {\"geohash\":\"u33\"}",
+      "path": "[1].hits.hits[*].sort[0]",
+      "reason": "Floating-point rounding in last digits of haversine distance"
+    },
+    {
+      "case": "sort {\"lat\":\"52\",\"lon\":\"13\"}",
+      "path": "[1].hits.hits[*].sort[0]",
+      "reason": "Floating-point rounding in last digits of haversine distance"
+    },
+    {
+      "case": "sort {\"lat\":52,\"lon\":13}",
+      "path": "[1].hits.hits[*].sort[0]",
+      "reason": "Floating-point rounding in last digits of haversine distance"
+    },
+    {
+      "case": "sort {\"type\":\"Point\",\"coordinates\":[13,52]}",
+      "path": "[1].hits.hits[*].sort[0]",
+      "reason": "Floating-point rounding in last digits of haversine distance"
+    },
+    {
+      "case": "sortopt asc",
+      "path": "[1].hits.hits[*].sort[0]",
+      "reason": "Floating-point rounding in last digits of haversine distance"
+    },
+    {
+      "case": "sortopt desc m",
+      "path": "[1].hits.hits[*].sort[0]",
+      "reason": "Floating-point rounding in last digits of haversine distance"
+    },
+    {
+      "case": "sortopt flat list",
+      "path": "[1].hits.hits[*].sort[0]",
+      "reason": "Floating-point rounding in last digits of haversine distance"
+    },
+    {
+      "case": "sortopt keyword",
+      "path": "[0]",
+      "reason": "OpenSearch returns HTTP 500 on _geo_distance sort over keyword field; Quorix returns 400"
+    },
+    {
+      "case": "sortopt many",
+      "path": "[1].hits.hits[*].sort[0]",
+      "reason": "Floating-point rounding in last digits of haversine distance"
+    },
+    {
+      "case": "sortopt many geohash",
+      "path": "[1].hits.hits[*].sort[0]",
+      "reason": "Floating-point rounding in last digits of haversine distance"
+    },
+    {
+      "case": "sortopt mode",
+      "path": "[1].hits.hits[*].sort[0]",
+      "reason": "Floating-point rounding in last digits of haversine distance"
+    },
+    {
+      "case": "sortopt objects",
+      "path": "[1].hits.hits[*].sort[0]",
+      "reason": "Floating-point rounding in last digits of haversine distance"
+    },
+    {
+      "case": "sortopt pairs",
+      "path": "[1].hits.hits[*].sort[0]",
+      "reason": "Floating-point rounding in last digits of haversine distance"
+    },
+    {
+      "case": "sortopt type",
+      "path": "[1].hits.hits[*].sort[0]",
+      "reason": "OpenSearch GeoDistanceSortBuilder fast path ignores distance_type=plane and uses haversine"
+    },
+    {
+      "case": "sortopt unit bad",
+      "path": "[1].error.reason",
+      "reason": "Error wording only for unknown geo distance unit; status and error type match"
+    },
+    {
+      "case": "sortopt unmapped",
+      "path": "[1].error.failed_shards[0].reason.reason",
+      "reason": "Error wording only for unmapped _geo_distance sort field; status and error type match"
+    }
+  ],
+  "explain": [
+    {
+      "case": "fs_exp explain",
+      "path": "/1/value",
+      "reason": "Single-ULP float rounding (0.05775961 vs 0.057759613)"
+    },
+    {
+      "case": "fs_fvf explain",
+      "path": "/1/value",
+      "reason": "Single-ULP float rounding (0.047040753 vs 0.047040757)"
+    },
+    {
+      "case": "fs_gauss explain",
+      "path": "/1/value",
+      "reason": "Single-ULP float rounding (0.028879805 vs 0.028879806)"
+    },
+    {
+      "case": "fs_rand0 explain",
+      "path": "/value",
+      "reason": "OpenSearch RandomScoreFunctionBuilder seeds from nowInMillis() when seed is omitted"
+    },
+    {
+      "case": "gsh explain",
+      "path": "/description",
+      "reason": "OpenSearch AbstractGeometryQueryBuilder leaves uninitialized boost=0.0f (^0.0)"
+    },
+    {
+      "case": "gsh text",
+      "path": "/description",
+      "reason": "OpenSearch AbstractGeometryQueryBuilder leaves uninitialized boost=0.0f (^0.0)"
+    },
+    {
+      "case": "phrase_prefix explain",
+      "path": "/1/description",
+      "reason": "Unordered expansion term order ((fox foxes) vs (foxes fox))"
+    },
+    {
+      "case": "terms_set explain",
+      "path": "/1/description",
+      "reason": "Unordered term list order ([t:red, t:fox] vs [t:fox, t:red])"
+    },
+    {
+      "case": "terms_set text",
+      "path": "/description",
+      "reason": "Unordered term list order ([t:red, t:fox] vs [t:fox, t:red])"
+    },
+    {
+      "case": "tsf text",
+      "path": "/description",
+      "reason": "Unordered term list order ([t:red, t:fox] vs [t:fox, t:red])"
+    }
+  ],
+  "ltr": []
+}

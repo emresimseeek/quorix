@@ -36,8 +36,10 @@ finish() {
     { kubectl get events --sort-by=.lastTimestamp | tail -30; } >&2 || true
     for pod in $(kubectl get pods -o name 2>/dev/null); do echo "-- $pod" >&2; kubectl logs --tail=30 "$pod" >&2 || true; done
   fi
+  # The snapshots belong to the user of the container, so only the cluster can delete them.
+  docker exec "$CLUSTER-worker" find /shared -mindepth 1 -delete >/dev/null 2>&1 || true
   kind delete cluster --name "$CLUSTER" >/dev/null 2>&1 || true
-  rm -rf "$work"
+  rm -rf "$work" || true
   exit $code
 }
 trap finish EXIT

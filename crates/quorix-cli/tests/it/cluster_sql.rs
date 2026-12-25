@@ -483,9 +483,9 @@ async fn lost_node_fails_without_partial_answer_and_replica_serves_query() {
             )
             .await;
     }
-    ok(cluster.node("a"), None, "POST", "/_refresh", "").await;
     let lost = cluster.wait_in_sync("no_rep", 1).await;
     cluster.wait_in_sync("with_rep", 2).await;
+    ok(cluster.node("a"), None, "POST", "/_refresh", "").await;
 
     cluster.stop(lost).await;
 
@@ -512,6 +512,152 @@ async fn lost_node_fails_without_partial_answer_and_replica_serves_query() {
     )
     .await;
     assert_eq!(survived["total"], 5, "{survived}");
+
+    cluster.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cursor_pagination_works_over_remote_tables_and_stays_bound_to_user() {
+    let (cluster, admin_auth) = bootstrap_secure_cluster("sql-cursor").await;
+    let coord = cluster.node("a");
+
+    ok(
+        coord,
+        Some(&admin_auth),
+        "PUT",
+        "/cur_idx",
+        &json!({
+            "settings": { "number_of_shards": 1, "number_of_replicas": 0 },
+            "mappings": { "properties": { "id": { "type": "long" } } }
+        })
+        .to_string(),
+    )
+    .await;
+    let mut bulk = String::new();
+    for i in 0..5_i64 {
+        bulk.push_str(&format!("{{\"index\":{{\"_id\":\"c-{i}\"}}}}\n"));
+        bulk.push_str(&format!("{{\"id\":{i}}}\n"));
+    }
+    ok(
+        coord,
+        Some(&admin_auth),
+        "POST",
+        "/cur_idx/_bulk?refresh=true",
+        &bulk,
+    )
+    .await;
+    let holder = cluster.wait_in_sync("cur_idx", 1).await;
+    let holder_prefix = format!("{}~", cluster.id(holder).as_str());
+
+    let role = json!({
+        "index_permissions": [{
+            "index_patterns": ["cur_idx"],
+            "allowed_actions": ["indices:data/read/search"]
+        }]
+    });
+    let alice = create_security_user(
+        &cluster,
+        &admin_auth,
+        "alice",
+        "AlicePass1!",
+        "cur_role",
+        role.clone(),
+    )
+    .await;
+    let bob = create_security_user(
+        &cluster,
+        &admin_auth,
+        "bob",
+        "BobPass1!",
+        "cur_role_b",
+        role,
+    )
+    .await;
+
+    let page1 = ok(
+        coord,
+        Some(&alice),
+        "POST",
+        "/_plugins/_sql",
+        &json!({
+            "query": "SELECT id FROM cur_idx ORDER BY id ASC",
+            "fetch_size": 2
+        })
+        .to_string(),
+    )
+    .await;
+    let cursor = page1["cursor"].as_str().expect("cursor").to_owned();
+    assert!(
+        cursor.starts_with(&holder_prefix),
+        "expected holder prefix {holder_prefix}: {cursor}"
+    );
+
+    // Foreign user cannot fetch or close Alice's cursor from another node.
+    let (bob_status, _) = send(
+        cluster.node("b"),
+        Some(&bob),
+        "POST",
+        "/_plugins/_sql",
+        &json!({ "cursor": cursor }).to_string(),
+        &[],
+    )
+    .await;
+    assert_eq!(bob_status, 400);
+    let bob_close = ok(
+        cluster.node("b"),
+        Some(&bob),
+        "POST",
+        "/_plugins/_sql/close",
+        &json!({ "cursor": cursor }).to_string(),
+    )
+    .await;
+    assert_eq!(bob_close["succeeded"], false);
+
+    let mut seen: Vec<i64> = page1["datarows"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|r| r[0].as_i64().expect("id"))
+        .collect();
+    let mut next = Some(cursor);
+    while let Some(tok) = next {
+        let page = ok(
+            cluster.node("b"),
+            Some(&alice),
+            "POST",
+            "/_plugins/_sql",
+            &json!({ "cursor": tok }).to_string(),
+        )
+        .await;
+        for row in page["datarows"].as_array().expect("rows") {
+            seen.push(row[0].as_i64().expect("id"));
+        }
+        next = page["cursor"].as_str().map(str::to_owned);
+    }
+    assert_eq!(seen, vec![0, 1, 2, 3, 4]);
+
+    let opened = ok(
+        coord,
+        Some(&alice),
+        "POST",
+        "/_plugins/_sql",
+        &json!({
+            "query": "SELECT id FROM cur_idx ORDER BY id ASC",
+            "fetch_size": 2
+        })
+        .to_string(),
+    )
+    .await;
+    let close_tok = opened["cursor"].as_str().expect("cursor").to_owned();
+    let closed = ok(
+        cluster.node("b"),
+        Some(&alice),
+        "POST",
+        "/_plugins/_sql/close",
+        &json!({ "cursor": close_tok }).to_string(),
+    )
+    .await;
+    assert_eq!(closed["succeeded"], true);
 
     cluster.shutdown().await;
 }

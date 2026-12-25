@@ -120,3 +120,25 @@ Manual dispatch:
 ```bash
 gh workflow run release-pgo-bolt.yml -f train_docs=2000 -f train_iterations=25
 ```
+
+## Release trial
+
+`.github/workflows/release-trial.yml` runs on `workflow_dispatch` only and exercises a candidate
+ref before a release on `ubuntu-24.04` runners:
+
+- `build`: compiles `quorix` in release mode against a Debian 12 (glibc 2.36) baseline and builds
+  the container image from the prebuilt binary.
+- `failover`: runs a matrix over fault seeds with rolling upgrade from `old_version`, kills,
+  pauses, stops, network disconnects, a fourth node, and a full restart, verifying every node
+  against a strict acknowledged-write ledger (`acked`, `seq`, `maybe`).
+- `old-data`: writes legacy indices, mappings, settings, and templates with the previous release
+  image, opens the data directory with the candidate binary, and checks each expected status and
+  hit count.
+- `compare`: runs the side-by-side suites in `scripts/trial/` against OpenSearch 3.10.1 (1 GB heap,
+  security off). Unlisted differences fail the job; listed entries in
+  `scripts/trial/expected-differences.json` that now match are printed as notes. Every run uploads
+  `compare-results.json` in the same format so the allowlist can be maintained from its output.
+
+```bash
+gh workflow run release-trial.yml -f ref=main -f old_version=1.0.2 -f rounds=8 -f seeds='[1,2,3,4]'
+```

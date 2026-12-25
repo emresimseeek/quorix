@@ -1235,6 +1235,9 @@ mod bind_tests {
             Some(Arc::clone(&persistence) as Arc<dyn NodePersistence>),
         )
         .expect("engine");
+        engine.set_cluster(Arc::new(
+            quorix_http::cluster_service::StandaloneCluster::new(node_id.clone()),
+        ));
         engine
             .create_index(
                 "conv",

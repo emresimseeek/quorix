@@ -281,8 +281,11 @@ impl ForwardingHandler {
         let closes = ctx.method.as_str() == "DELETE";
         let every = ids.iter().any(|id| id == "_all") || ctx.uri.path().ends_with("/_all");
         if closes {
-            return (every || ids.iter().any(|id| is_cross(id)))
-                .then_some(self.close(ctx, kind, ids, every).await);
+            // Closing here and again on the node of the cursor would report nothing as freed.
+            if !every && !ids.iter().any(|id| is_cross(id)) {
+                return None;
+            }
+            return Some(self.close(ctx, kind, ids, every).await);
         }
         let id = ids.iter().find(|id| is_cross(id))?;
         Some(self.scroll_page(ctx, id).await)

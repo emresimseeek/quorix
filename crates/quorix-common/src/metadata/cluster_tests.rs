@@ -2851,6 +2851,15 @@ fn should_split_gate_and_create_split_deltas_keep_apply_pure() {
         );
     }
     v2 = step(&v2, set_placement(&v2));
+    // The switch to version 1 forgets what the nodes reported, so they announce themselves again.
+    for name in ["a", "b", "c"] {
+        v2 = step(
+            &v2,
+            ClusterStateDelta::NodeJoined {
+                node: node_v(name, true, SHARD_PLACEMENT_VERSION),
+            },
+        );
+    }
     v2 = step(
         &v2,
         ClusterStateDelta::SetPlacementVersion {

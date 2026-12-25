@@ -2,13 +2,16 @@
 //! query datasource CRUD store, and SQL/PPL stats/settings service.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use quorix_common::{
-    BreakerKind, CircuitBreakerRegistry, MemoryReservation, QuorixError, QuorixResult,
+    BreakerKind, CircuitBreakerRegistry, MemoryReservation, OsRng, QuorixError, QuorixResult,
+    QuorixRng, SecurityContext,
 };
+use quorix_search::ContextOwner;
 
 use datafusion::arrow::array::{
     Array, ArrayRef, BooleanArray, Date32Array, Date64Array, DictionaryArray, Float32Array,
@@ -861,6 +864,8 @@ struct CursorEntry {
     pages: Vec<RecordBatch>,
     next_page: usize,
     total_rows: usize,
+    owner: ContextOwner,
+    security_epoch: u64,
     expires_at: Instant,
     keep_alive: Duration,
     _reservation: Option<MemoryReservation>,
@@ -868,7 +873,6 @@ struct CursorEntry {
 
 /// Thread-safe JDBC cursor pagination manager.
 pub struct SqlCursorManager {
-    next_id: AtomicU64,
     cursors: RwLock<BTreeMap<String, CursorEntry>>,
 }
 
@@ -883,20 +887,20 @@ impl SqlCursorManager {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            next_id: AtomicU64::new(1),
             cursors: RwLock::new(BTreeMap::new()),
         }
     }
 
     /// Slices `batches` into `fetch_size`-row pages, returns the first page plus an optional
-    /// opaque cursor token if additional pages remain.
+    /// opaque cursor token bound to `sec` if additional pages remain.
     pub fn create_cursor(
         &self,
         batches: Vec<RecordBatch>,
         fetch_size: usize,
         keep_alive: Duration,
+        sec: &SecurityContext,
     ) -> (Option<String>, Vec<RecordBatch>, usize) {
-        self.create_cursor_inner(batches, fetch_size, keep_alive, None)
+        self.create_cursor_inner(batches, fetch_size, keep_alive, sec, None)
             .unwrap_or((None, Vec::new(), 0))
     }
 
@@ -907,9 +911,10 @@ impl SqlCursorManager {
         batches: Vec<RecordBatch>,
         fetch_size: usize,
         keep_alive: Duration,
+        sec: &SecurityContext,
         breaker: &CircuitBreakerRegistry,
     ) -> QuorixResult<(Option<String>, Vec<RecordBatch>, usize)> {
-        self.create_cursor_inner(batches, fetch_size, keep_alive, Some(breaker))
+        self.create_cursor_inner(batches, fetch_size, keep_alive, sec, Some(breaker))
     }
 
     fn create_cursor_inner(
@@ -917,6 +922,7 @@ impl SqlCursorManager {
         batches: Vec<RecordBatch>,
         fetch_size: usize,
         keep_alive: Duration,
+        sec: &SecurityContext,
         breaker: Option<&CircuitBreakerRegistry>,
     ) -> QuorixResult<(Option<String>, Vec<RecordBatch>, usize)> {
         let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
@@ -941,8 +947,13 @@ impl SqlCursorManager {
             None => None,
         };
 
-        let id_num = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let cursor_id = format!("n:quorix-cursor-{id_num:016x}");
+        let mut rand_bytes = [0u8; 16];
+        OsRng::new().fill_bytes(&mut rand_bytes);
+        let mut hex = String::with_capacity(32);
+        for b in rand_bytes {
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        let cursor_id = format!("n:quorix-cursor-{hex}");
         let now = Instant::now();
 
         let mut map = self.cursors.write().unwrap_or_else(|p| p.into_inner());
@@ -953,6 +964,8 @@ impl SqlCursorManager {
                 pages,
                 next_page: 1,
                 total_rows,
+                owner: ContextOwner::from_security(sec),
+                security_epoch: sec.security_epoch,
                 expires_at: now + keep_alive,
                 keep_alive,
                 _reservation: reservation,
@@ -961,16 +974,22 @@ impl SqlCursorManager {
         Ok((Some(cursor_id), first_page, total_rows))
     }
 
-    /// Advances an active cursor and returns `(page_batches, next_cursor, total_rows)`.
+    /// Advances an active cursor owned by `sec` and returns `(page_batches, next_cursor, total_rows)`.
+    /// A caller that does not match the creator's user, tenant, and security epoch receives the
+    /// same error as an unknown id, without advancing or extending the cursor.
     pub fn fetch_next(
         &self,
         cursor_id: &str,
+        sec: &SecurityContext,
     ) -> Result<(Vec<RecordBatch>, Option<String>, usize), CursorError> {
         let now = Instant::now();
         let mut map = self.cursors.write().unwrap_or_else(|p| p.into_inner());
         let Some(entry) = map.get_mut(cursor_id) else {
             return Err(CursorError::NotFound(cursor_id.to_owned()));
         };
+        if !entry.owner.matches(sec) || entry.security_epoch != sec.security_epoch {
+            return Err(CursorError::NotFound(cursor_id.to_owned()));
+        }
         if entry.expires_at <= now {
             map.remove(cursor_id);
             return Err(CursorError::Expired(cursor_id.to_owned()));
@@ -990,9 +1009,15 @@ impl SqlCursorManager {
         }
     }
 
-    /// Closes and removes a cursor. Returns `true` if the cursor existed and was removed.
-    pub fn close_cursor(&self, cursor_id: &str) -> bool {
+    /// Closes and removes a cursor owned by `sec`. Returns `false` for unknown or foreign ids.
+    pub fn close_cursor(&self, cursor_id: &str, sec: &SecurityContext) -> bool {
         let mut map = self.cursors.write().unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = map.get(cursor_id) else {
+            return false;
+        };
+        if !entry.owner.matches(sec) || entry.security_epoch != sec.security_epoch {
+            return false;
+        }
         map.remove(cursor_id).is_some()
     }
 
@@ -1798,19 +1823,59 @@ mod tests {
     #[test]
     fn jdbc_cursor_paginates_and_closes() {
         let mgr = SqlCursorManager::new();
+        let sec = SecurityContext::unrestricted();
         let (cursor, page1, total) =
-            mgr.create_cursor(vec![sample_batch()], 2, Duration::from_secs(86_400));
+            mgr.create_cursor(vec![sample_batch()], 2, Duration::from_secs(86_400), &sec);
         assert_eq!(total, 3);
         assert_eq!(page1[0].num_rows(), 2);
         let cursor = cursor.expect("expected cursor");
-        let (page2, next, _) = mgr.fetch_next(&cursor).expect("page 2");
+        assert!(cursor.starts_with("n:quorix-cursor-"));
+        assert_eq!(cursor.len(), "n:quorix-cursor-".len() + 32);
+        let (page2, next, _) = mgr.fetch_next(&cursor, &sec).expect("page 2");
         assert_eq!(page2[0].num_rows(), 1);
         assert!(next.is_none());
         assert_eq!(mgr.active_count(), 0);
         assert!(matches!(
-            mgr.fetch_next(&cursor),
+            mgr.fetch_next(&cursor, &sec),
             Err(CursorError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn jdbc_cursor_rejects_foreign_user_tenant_and_epoch() {
+        use quorix_common::{Principal, Tenant};
+
+        let mgr = SqlCursorManager::new();
+        let alice = SecurityContext::new(Principal::new("alice"), Tenant::Global, 1);
+        let bob = SecurityContext::new(Principal::new("bob"), Tenant::Global, 1);
+        let alice_other_tenant = SecurityContext::new(
+            Principal::new("alice"),
+            Tenant::Custom("team-b".to_owned()),
+            1,
+        );
+        let alice_new_epoch = SecurityContext::new(Principal::new("alice"), Tenant::Global, 2);
+
+        let (cursor, _, _) =
+            mgr.create_cursor(vec![sample_batch()], 1, Duration::from_secs(60), &alice);
+        let cursor = cursor.expect("cursor");
+        let (cursor2, _, _) =
+            mgr.create_cursor(vec![sample_batch()], 1, Duration::from_secs(60), &alice);
+        assert_ne!(cursor, cursor2.expect("cursor2"));
+
+        let missing = mgr.fetch_next("n:quorix-cursor-00000000000000000000000000000000", &bob);
+        let missing_msg = missing.expect_err("missing").to_string();
+        for foreign in [&bob, &alice_other_tenant, &alice_new_epoch] {
+            let err = mgr.fetch_next(&cursor, foreign).expect_err("foreign fetch");
+            assert!(matches!(err, CursorError::NotFound(ref id) if id == &cursor));
+            assert!(missing_msg.contains("not found or already closed"));
+            assert!(!mgr.close_cursor(&cursor, foreign));
+        }
+
+        // Foreign calls must not advance or remove Alice's cursor.
+        let (page2, next, _) = mgr.fetch_next(&cursor, &alice).expect("alice page 2");
+        assert_eq!(page2[0].num_rows(), 1);
+        assert!(next.is_some());
+        assert!(mgr.close_cursor(&cursor, &alice));
     }
 
     #[test]
