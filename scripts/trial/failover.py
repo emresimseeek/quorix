@@ -174,6 +174,18 @@ def main() -> int:
             print(f"  docker {' '.join(cmd)} node {idx} failed ({res.returncode}): {res.stderr.strip()[:240]}", flush=True)
         return res
 
+    def is_running(idx: int) -> bool:
+        cmd = ["docker", "inspect", "-f", "{{.State.Running}}", container_name(idx)]
+        return subprocess.run(cmd, capture_output=True, text=True).stdout.strip() != "false"
+
+    def print_states() -> None:
+        for idx in (1, 2, 3, 4):
+            cmd = ["docker", "inspect", "-f", "{{json .State}}", container_name(idx)]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            state = json.loads(res.stdout) if res.returncode == 0 else {"Error": res.stderr.strip()}
+            state.pop("Health", None)
+            print(f"  state of node {idx}: {json.dumps(state)}", flush=True)
+
     def check_images(nodes: tuple[int, ...], expected_ref: str) -> int:
         img_res = subprocess.run(
             ["docker", "image", "inspect", "-f", "{{.Id}}", expected_ref],
@@ -1248,11 +1260,18 @@ def main() -> int:
     print("restart everything", flush=True)
     resume_writers()
     time.sleep(1)
-    dc("kill", "-s", "KILL")
+    kill_res = dc("kill", "-s", "KILL")
+    if kill_res.returncode != 0:
+        print("full kill reported:", kill_res.stderr[-300:], flush=True)
+    # `up` skips a container that is still listed as running, so every node has to be down first.
+    if not wait_until("all nodes down", lambda: not any(is_running(j) for j in (1, 2, 3, 4)), limit=60):
+        print_states()
+        return finish(bad + 1, threads)
     restart_res = dc("up", "-d", "--wait")
     if restart_res.returncode != 0:
         bad += 1
-        print("full restart failed:", restart_res.stderr[-300:], flush=True)
+        print("full restart failed:", restart_res.stderr[-1500:], flush=True)
+        print_states()
     if not wait_until("green after full crash", lambda: all(is_green(j, require_idle=True) for j in (1, 2, 3, 4)), limit=args.wait_limit):
         bad += 1
     if bad == 0:
