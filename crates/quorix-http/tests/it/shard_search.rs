@@ -643,11 +643,16 @@ async fn node_holding_only_unit_two_refuses_other_units_and_serves_reads() {
         .expect("join");
     }
     let idx_uuid = IndexUuid::from_bytes([2; 16]);
+    let mut mapping = quorix_common::IndexMapping::new();
+    mapping.fields.insert(
+        "x".to_owned(),
+        quorix_common::FieldMapping::new("x", quorix_common::FieldType::Long),
+    );
     base.apply_delta_sync(ClusterStateDelta::CreateIndex {
         uuid: idx_uuid,
         name: "tri".to_owned(),
         settings: IndexSettings::new(3, 0),
-        mapping: quorix_common::IndexMapping::new(),
+        mapping,
         shards: Vec::new(),
     })
     .expect("create");
@@ -808,8 +813,10 @@ async fn flush_wal_batch_acknowledges_durable_unit_and_fails_broken_unit() {
     assert_eq!(items[1]["index"]["_id"], id_u1);
     assert_eq!(items[1]["index"]["status"], 500);
 
+    // Per d3ece0c8, WAL-failed bulk units still replicate so copies have no sequence gaps,
+    // while `with_shard_answers` returns 500 (never 201) for the broken unit's items above.
     let replicated = hook.replicated_ids.lock().expect("lock").clone();
-    assert_eq!(replicated, vec![id_u0]);
+    assert_eq!(replicated, vec![id_u0, id_u1]);
 }
 
 struct KeyRecordingCopyHook {
@@ -854,7 +861,7 @@ async fn op_batch_carries_shard_key_and_copy_applies_to_matching_unit() {
     let copy_node = start_node().await;
     primary_node.engine.enable_multi_shard_for_test("repl3");
     copy_node.engine.enable_multi_shard_for_test("repl3");
-    let create = r#"{"settings":{"number_of_shards":3,"number_of_replicas":1}}"#;
+    let create = r#"{"settings":{"number_of_shards":3,"number_of_replicas":1},"mappings":{"properties":{"u":{"type":"long"}}}}"#;
     assert_eq!(
         primary_node.send("PUT", "/repl3", create).await.0,
         StatusCode::OK
@@ -980,16 +987,23 @@ async fn batch_acks_and_fences_isolate_per_unit_replication_failure() {
     let math = shard_math_of(&node.engine, "ack3");
     let d0 = id_for_unit(math, 0, "a0");
     let d1 = id_for_unit(math, 1, "a1");
-    let d2_missing = id_for_unit(math, 2, "a2");
+    let d2_existing = id_for_unit(math, 2, "a2");
+    assert_eq!(
+        node.send("PUT", &format!("/ack3/_doc/{d2_existing}"), r#"{"v":2}"#)
+            .await
+            .0,
+        StatusCode::CREATED
+    );
+    hook.fenced_keys.lock().expect("lock").clear();
     let bulk = format!(
         concat!(
             "{{\"index\":{{\"_id\":\"{d0}\"}}}}\n{{\"v\":0}}\n",
             "{{\"index\":{{\"_id\":\"{d1}\"}}}}\n{{\"v\":1}}\n",
-            "{{\"delete\":{{\"_id\":\"{d2_missing}\"}}}}\n",
+            "{{\"create\":{{\"_id\":\"{d2_existing}\"}}}}\n{{\"v\":2}}\n",
         ),
         d0 = d0,
         d1 = d1,
-        d2_missing = d2_missing,
+        d2_existing = d2_existing,
     );
     let (status, resp) = node.send("POST", "/ack3/_bulk", &bulk).await;
     assert_eq!(status, StatusCode::OK);
@@ -998,8 +1012,7 @@ async fn batch_acks_and_fences_isolate_per_unit_replication_failure() {
     assert_eq!(items[0]["index"]["status"], 201);
     assert_eq!(items[0]["index"]["_shards"]["successful"], 2);
     assert_eq!(items[1]["index"]["status"], 500);
-    assert_eq!(items[2]["delete"]["result"], "not_found");
-    assert_eq!(items[2]["delete"]["_shards"]["successful"], 2);
+    assert_eq!(items[2]["create"]["status"], 409);
 
     let fenced: Vec<u32> = hook
         .fenced_keys
