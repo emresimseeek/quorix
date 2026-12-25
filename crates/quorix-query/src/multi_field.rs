@@ -239,10 +239,11 @@ pub fn expand_fields(
                 }
             }
         } else {
-            // Exact field lookup — works for any FieldId and enforces FLS via field_id_by_name.
-            let present = segments
-                .iter()
-                .any(|seg| seg.field_id_by_name(&parsed.pattern, sec).is_some());
+            // `_id` and `_index` are present on every document even without a field entry.
+            let present = matches!(parsed.pattern.as_str(), "_id" | "_index")
+                || segments
+                    .iter()
+                    .any(|seg| seg.field_id_by_name(&parsed.pattern, sec).is_some());
             if present {
                 insert_field(parsed.pattern, parsed.boost);
             }
@@ -491,6 +492,9 @@ fn split_cross_fields(
 
 /// Whether `field` is analyzed text; a field that no segment knows counts as text.
 fn holds_text(field: &str, segments: &[&dyn SegmentReader], sec: &SecurityContext) -> bool {
+    if matches!(field, "_id" | "_index" | "_routing" | "_quorix_routing") {
+        return false;
+    }
     segments
         .iter()
         .find_map(|segment| segment.field_info(segment.field_id_by_name(field, sec)?, sec))

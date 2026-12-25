@@ -6,6 +6,7 @@ mod cluster_by_query_auth;
 mod cluster_jobs;
 mod cluster_jobs_secure;
 mod cluster_nodes;
+mod cluster_refresh;
 mod cluster_replication;
 mod cluster_retry;
 mod cluster_safety;

@@ -448,9 +448,6 @@ fn mapping_explicit_schema_validation_and_rendering_round_trip() {
     assert_eq!(additive.groups.len(), 1);
 
     for bad in [
-        r#"{"properties":{"title":{"type":"text","analyzer":"whitespace"}}}"#,
-        r#"{"properties":{"count":{"type":"long","doc_values":false}}}"#,
-        r#"{"properties":{"count":{"type":"long","index":false}}}"#,
         r#"{"properties":{"meta":{"type":"object","enabled":false}}}"#,
         r#"{"properties":{"x":{"type":"nonexistent"}}}"#,
         r#"{"properties":{"x":{"type":"text","unknown_param":1}}}"#,
@@ -461,6 +458,9 @@ fn mapping_explicit_schema_validation_and_rendering_round_trip() {
         assert_eq!(err.error_type(), "mapper_parsing_exception");
     }
     for conflict in [
+        r#"{"properties":{"title":{"type":"text","analyzer":"whitespace"}}}"#,
+        r#"{"properties":{"count":{"type":"long","doc_values":false}}}"#,
+        r#"{"properties":{"count":{"type":"long","index":false}}}"#,
         r#"{"properties":{"count":{"type":"text"}}}"#,
         r#"{"properties":{"code":{"type":"long"}}}"#,
     ] {

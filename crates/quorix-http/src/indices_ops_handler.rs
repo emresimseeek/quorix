@@ -12,7 +12,7 @@ use std::sync::Arc;
 use hyper::body::Bytes;
 use hyper::{Response, StatusCode};
 use quorix_common::{QuorixError, QuorixResult, SecurityContext};
-use quorix_index::render_mapping_json;
+use quorix_index::render_mapping_json_with_analyzers;
 use quorix_search::ScoreExplanation;
 use quorix_search::response::ExactNumber;
 
@@ -405,23 +405,12 @@ async fn op_forcemerge(
     let opts =
         crate::index_expr::options_of(ctx, quorix_index::IndicesOptions::strict_expand_open())?;
     let eng = Arc::clone(engine);
-    let work = move || -> QuorixResult<serde_json::Value> {
+    let run = move || -> QuorixResult<crate::indices_ops::BroadcastShardsResult> {
         let state = eng.metadata_store().current_state();
-        let mut targets = quorix_index::resolve_indices_with(&state, expr.as_deref(), &opts)?;
-        crate::cluster_view::ClusterView::of(&eng).retain_held(&mut targets);
-        eng.forcemerge_indices(&targets, max_num_segments, only_expunge_deletes, flush)?;
-        let view = crate::cluster_view::ClusterView::of(&eng);
-        view.retain_counted(&mut targets);
-        let counts = view.health(Some(&targets)).counts;
-        let (total, ok) = if primary_only {
-            (counts.active_primary, counts.active_primary)
-        } else {
-            (
-                counts.active + counts.initializing + counts.unassigned,
-                counts.active,
-            )
-        };
-        Ok(serde_json::json!({"_shards": {"total": total, "successful": ok, "failed": 0}}))
+        let targets = quorix_index::resolve_indices_with(&state, expr.as_deref(), &opts)?;
+        crate::indices_ops::run_broadcast_shards(&eng, &targets, primary_only, true, |shard| {
+            eng.forcemerge_shard(shard, max_num_segments, only_expunge_deletes, flush)
+        })
     };
     if !wait {
         let shown = ctx.matched.param("index").unwrap_or_default();
@@ -434,18 +423,17 @@ async fn op_forcemerge(
             "indices:admin/forcemerge",
             description,
             Vec::new(),
-            work,
+            move || run().map(|result| result.to_json()),
         );
         return Ok(ok_json(
             StatusCode::OK,
             serde_json::to_vec(&crate::admin_task::started(&id)).unwrap_or_default(),
         ));
     }
-    let body = blocking(work).await?;
-    Ok(ok_json(
-        StatusCode::OK,
-        serde_json::to_vec(&body).unwrap_or_default(),
-    ))
+    let result = blocking(run).await?;
+    let mut out = Vec::with_capacity(64);
+    result.write_json(&mut out);
+    Ok(ok_json(result.status_code(), out))
 }
 
 async fn op_clear_cache(
@@ -454,17 +442,23 @@ async fn op_clear_cache(
 ) -> QuorixResult<Resp> {
     let expr = ctx.matched.param("index").map(str::to_owned);
     let eng = Arc::clone(engine);
-    let total = blocking(move || {
-        let mut targets = eng.resolve_indices(expr.as_deref(), false, true)?;
-        crate::cluster_view::ClusterView::of(&eng).retain_held(&mut targets);
-        eng.clear_cache(&targets)
+    let result = blocking(move || {
+        let targets = eng.resolve_indices(expr.as_deref(), false, true)?;
+        let mut cleared = false;
+        let result =
+            crate::indices_ops::run_broadcast_shards(&eng, &targets, false, false, |_| {
+                cleared = true;
+                Ok(())
+            })?;
+        if cleared || targets.is_empty() {
+            eng.clear_request_cache();
+        }
+        Ok(result)
     })
     .await?;
     let mut out = Vec::with_capacity(64);
-    out.push(b'{');
-    write_shards_header(&mut out, total, total);
-    out.push(b'}');
-    Ok(ok_json(StatusCode::OK, out))
+    result.write_json(&mut out);
+    Ok(ok_json(result.status_code(), out))
 }
 
 fn write_recovery_node(out: &mut Vec<u8>, node: &quorix_common::ClusterNode) {
@@ -1022,9 +1016,16 @@ async fn op_get_field_mapping(
         eng.field_mappings(&targets, &patterns, &sec)
     })
     .await?;
+    let state = engine.metadata_store().current_state();
     let mut out = Vec::with_capacity(256);
     out.push(b'{');
     for (i, (index_name, fields)) in result.iter().enumerate() {
+        let (has_ds, has_dsq) = state
+            .index_by_name(index_name)
+            .map(|meta| {
+                crate::templates_handler::default_search_analyzer_flags(&meta.settings.extra)
+            })
+            .unwrap_or((false, false));
         if i > 0 {
             out.push(b',');
         }
@@ -1041,8 +1042,8 @@ async fn op_get_field_mapping(
             write_key(&mut out, &fm.name);
             let mut single = quorix_common::IndexMapping::new();
             single.fields.insert(fm.name.clone(), fm.clone());
-            // Extract inner property mapping via render_mapping_json.
-            let rendered = render_mapping_json(&single)?;
+            // Extract inner property mapping via render_mapping_json_with_analyzers.
+            let rendered = render_mapping_json_with_analyzers(&single, has_ds, has_dsq)?;
             if let Some(start) = rendered.find("\"properties\":{\"")
                 && let Some(val_start) = rendered[start + 13..].find(':')
             {

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Representative PGO + BOLT training driver for Quorix.
+# Representative PGO training driver for Quorix.
 #
 # Starts a temporary instrumented `quorix` node, then exercises:
 #   - `big5` bulk ingest + text/term/range/date_histogram/composite/query_string queries
@@ -8,7 +8,7 @@
 #   - Painless `script_score` queries over numeric doc values
 #
 # The node receives SIGTERM and is allowed to drain before the script exits so that
-# profile data (`.profraw` for PGO, `.fdata` for BOLT) is flushed to disk.
+# profile data (`.profraw` for PGO) is flushed to disk.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -16,7 +16,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 CONFIG_FILE="${REPO_ROOT}/config/quorix.yml.example"
 
 QUORIX_BIN="${QUORIX_BIN:-}"
-WORK_DIR="${REPO_ROOT}/target/pgo-bolt/training"
+WORK_DIR="${REPO_ROOT}/target/pgo/training"
 PROFILE_DIR=""
 PORT="${QUORIX_TRAIN_PORT:-19200}"
 DOCS="${QUORIX_TRAIN_DOCS:-2000}"
@@ -32,7 +32,7 @@ Usage: scripts/release/pgo-training-workload.sh --quorix-bin <PATH> [options]
 Options:
   --quorix-bin <PATH>   Instrumented quorix binary to train (required)
   --work-dir <DIR>      Temporary node data/log directory
-                        (default: target/pgo-bolt/training)
+                        (default: target/pgo/training)
   --profile-dir <DIR>   Directory for LLVM_PROFILE_FILE .profraw output (optional)
   --port <PORT>         HTTP port for the temporary node (default: 19200)
   --docs <N>            Documents for big5/http_logs workloads (default: 2000)
@@ -146,7 +146,7 @@ cleanup() {
   local status=$?
   trap - EXIT INT TERM
   if [[ -n "${NODE_PID}" ]] && kill -0 "${NODE_PID}" 2>/dev/null; then
-    # Graceful SIGTERM drain flushes PGO/BOLT profiles on exit.
+    # Graceful SIGTERM drain flushes PGO profiles on exit.
     kill -TERM "${NODE_PID}" 2>/dev/null || true
     local waited=0
     while kill -0 "${NODE_PID}" 2>/dev/null && [[ "${waited}" -lt 300 ]]; do

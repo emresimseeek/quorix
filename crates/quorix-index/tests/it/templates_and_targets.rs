@@ -591,3 +591,152 @@ fn a_template_used_by_a_data_stream_cannot_be_deleted() {
         .apply_delta_sync(template("empty", &[], None))
         .unwrap();
 }
+
+#[test]
+fn dynamic_templates_merge_v2_and_v1_order() {
+    let store = make_store();
+    store
+        .apply_delta_sync(ClusterStateDelta::PutComponentTemplate(ComponentTemplate {
+            name: "c1".to_owned(),
+            template: TemplateBody {
+                settings_json: None,
+                mappings_json: Some(
+                    json!({"dynamic_templates": [
+                        {"a": {"match": "a1*", "mapping": {"type": "keyword"}}},
+                        {"b": {"match": "b1*", "mapping": {"type": "text"}}}
+                    ]})
+                    .to_string(),
+                ),
+                aliases: BTreeMap::new(),
+            },
+            version: None,
+            meta_json: None,
+            allow_auto_create: None,
+        }))
+        .unwrap();
+    store
+        .apply_delta_sync(ClusterStateDelta::PutComponentTemplate(ComponentTemplate {
+            name: "c2".to_owned(),
+            template: TemplateBody {
+                settings_json: None,
+                mappings_json: Some(
+                    json!({"dynamic_templates": [
+                        {"b": {"match": "b2*", "mapping": {"type": "long"}}},
+                        {"c": {"match": "c1*", "mapping": {"type": "date"}}}
+                    ]})
+                    .to_string(),
+                ),
+                aliases: BTreeMap::new(),
+            },
+            version: None,
+            meta_json: None,
+            allow_auto_create: None,
+        }))
+        .unwrap();
+    store
+        .apply_delta_sync(ClusterStateDelta::PutIndexTemplate(IndexTemplate {
+            name: "v2".to_owned(),
+            index_patterns: vec!["v2-*".to_owned()],
+            priority: 100,
+            composed_of: vec!["c1".to_owned(), "c2".to_owned()],
+            template: TemplateBody {
+                settings_json: None,
+                mappings_json: Some(
+                    json!({"dynamic_templates": [
+                        {"a": {"match": "a2*", "mapping": {"type": "boolean"}}},
+                        {"d": {"match": "d1*", "mapping": {"type": "object", "dynamic": true}}}
+                    ]})
+                    .to_string(),
+                ),
+                aliases: BTreeMap::new(),
+            },
+            version: None,
+            meta_json: None,
+            allow_auto_create: None,
+            data_stream: None,
+        }))
+        .unwrap();
+
+    let state = store.metadata_store_state();
+    let v2 = resolve_template(&state, "v2-idx").expect("v2 match");
+    let merged_bytes = merge_create_index_body(
+        &v2,
+        br#"{"mappings":{"dynamic_templates":[{"c":{"match":"c2*","mapping":{"type":"double"}}},{"e":{"match":"e1*","mapping":{"type":"integer"}}}]}}"#,
+    )
+    .unwrap();
+    let merged: Value = serde_json::from_slice(&merged_bytes).unwrap();
+    assert_eq!(
+        merged["mappings"]["dynamic_templates"],
+        json!([
+            {"a": {"match": "a2*", "mapping": {"type": "boolean"}}},
+            {"b": {"match": "b2*", "mapping": {"type": "long"}}},
+            {"c": {"match": "c2*", "mapping": {"type": "double"}}},
+            {"d": {"match": "d1*", "mapping": {"type": "object", "dynamic": true}}},
+            {"e": {"match": "e1*", "mapping": {"type": "integer"}}}
+        ])
+    );
+    let empty_req =
+        merge_create_index_body(&v2, br#"{"mappings":{"dynamic_templates":[]}}"#).unwrap();
+    let empty_val: Value = serde_json::from_slice(&empty_req).unwrap();
+    assert_eq!(
+        empty_val["mappings"]["dynamic_templates"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+
+    // Legacy v1 templates merge descending by order with mergeDefaults; request stays first.
+    store
+        .apply_delta_sync(ClusterStateDelta::PutLegacyTemplate(LegacyIndexTemplate {
+            name: "leg-low".to_owned(),
+            index_patterns: vec!["v1-*".to_owned()],
+            order: 1,
+            settings_json: None,
+            mappings_json: Some(
+                json!({"dynamic_templates": [
+                    {"a": {"match": "a1*", "unmatch": "au*", "mapping": {"type": "keyword", "ignore_above": 64}}},
+                    {"b": {"match": "b1*", "mapping": {"type": "text"}}}
+                ]})
+                .to_string(),
+            ),
+            aliases: BTreeMap::new(),
+            version: None,
+        }))
+        .unwrap();
+    store
+        .apply_delta_sync(ClusterStateDelta::PutLegacyTemplate(LegacyIndexTemplate {
+            name: "leg-high".to_owned(),
+            index_patterns: vec!["v1-*".to_owned()],
+            order: 10,
+            settings_json: None,
+            mappings_json: Some(
+                json!({"dynamic_templates": [
+                    {"b": {"match": "b2*", "mapping": {"type": "long"}}},
+                    {"c": {"match": "c1*", "mapping": {"type": "date"}}}
+                ]})
+                .to_string(),
+            ),
+            aliases: BTreeMap::new(),
+            version: None,
+        }))
+        .unwrap();
+
+    let state = store.metadata_store_state();
+    let v1 = resolve_template(&state, "v1-idx").expect("v1 match");
+    let v1_bytes = merge_create_index_body(
+        &v1,
+        br#"{"mappings":{"dynamic_templates":[{"a":{"match":"a_req*","mapping":{"type":"boolean"}}},{"d":{"match":"d1*","mapping":{"type":"double"}}}]}}"#,
+    )
+    .unwrap();
+    let v1_val: Value = serde_json::from_slice(&v1_bytes).unwrap();
+    assert_eq!(
+        v1_val["mappings"]["dynamic_templates"],
+        json!([
+            {"a": {"match": "a_req*", "unmatch": "au*", "mapping": {"type": "boolean", "ignore_above": 64}}},
+            {"d": {"match": "d1*", "mapping": {"type": "double"}}},
+            {"b": {"match": "b2*", "mapping": {"type": "long"}}},
+            {"c": {"match": "c1*", "mapping": {"type": "date"}}}
+        ])
+    );
+}

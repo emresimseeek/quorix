@@ -6886,8 +6886,17 @@ impl<'a> AggParser<'a> {
             match key.as_str() {
                 "field" => field = Some(self.read_string()?),
                 "origin" | "center" | "point" | "por" => {
-                    origin =
-                        Some(self.parse_geo_distance_origin("geo_distance.origin", depth + 1)?);
+                    origin = Some(
+                        self.parse_geo_distance_origin("geo_distance.origin", depth + 1)
+                            .map_err(|err| {
+                                names::failed_field(
+                                    "geo_distance",
+                                    &key,
+                                    err.error_type(),
+                                    err.formatted_reason().into_owned(),
+                                )
+                            })?,
+                    );
                 }
                 "unit" => {
                     let u = self.read_string()?;
@@ -7266,6 +7275,45 @@ mod validation_tests {
         for (json, should_ok) in cases {
             let res = parse_aggs_bytes(json.as_bytes());
             assert_eq!(res.is_ok(), should_ok, "case: {json} -> {res:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_geo_distance_origin_is_x_content_parse_exception() {
+        for origin in [
+            r#""52,13,4""#,
+            r#""U33""#,
+            r#"5"#,
+            r#"null"#,
+            r#"{}"#,
+            r#"{"lat":52}"#,
+            r#"{"geohash":"u33"}"#,
+            r#"{"type":"Point","coordinates":[13,52]}"#,
+        ] {
+            let raw = format!(
+                r#"{{"a":{{"geo_distance":{{"field":"g","origin":{origin},"ranges":[{{"to":10}}]}}}}}}"#
+            );
+            let err = parse_aggs_bytes(raw.as_bytes()).unwrap_err();
+            let QuorixError::Parsing {
+                reason, caused_by, ..
+            } = err
+            else {
+                panic!("expected Parsing for origin={origin}, got {err:?}");
+            };
+            assert!(
+                reason.starts_with(
+                    "__x_content_parse: [geo_distance] failed to parse field [origin]"
+                ),
+                "origin={origin}: {reason}"
+            );
+            assert!(caused_by.is_some(), "origin={origin}: missing caused_by");
+            if origin == r#""52,13,4""# {
+                assert_eq!(
+                    caused_by.as_deref().map(|c| c.error_type.as_str()),
+                    Some("parse_exception"),
+                    "origin={origin}: {caused_by:?}"
+                );
+            }
         }
     }
 }

@@ -330,3 +330,129 @@ async fn mapping_http_round_trip_and_flat_object_limit() {
 
     n.shutdown().await;
 }
+
+#[tokio::test]
+async fn sparse_vector_method_round_trip_and_neural_sparse_search() {
+    let n = node().await;
+
+    let created = n
+        .send(
+            "PUT",
+            "/sv",
+            r#"{"settings":{"index.sparse":true},"mappings":{"properties":{"a":{"type":"sparse_vector","method":{"name":"seismic","parameters":{"approximate_threshold":1}}}}}}"#,
+        )
+        .await;
+    assert_eq!(
+        created.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&created.body)
+    );
+
+    let map = n.send("GET", "/sv/_mapping", "").await;
+    assert_eq!(map.status, StatusCode::OK);
+    assert_eq!(
+        map.json()["sv"]["mappings"]["properties"]["a"],
+        serde_json::json!({"type":"sparse_vector","method":{"name":"seismic","parameters":{"approximate_threshold":1}}})
+    );
+    let settings = n.send("GET", "/sv/_settings", "").await;
+    assert_eq!(settings.json()["sv"]["settings"]["index"]["sparse"], "true");
+    let upd_sparse = n
+        .send("PUT", "/sv/_settings", r#"{"index.sparse":false}"#)
+        .await;
+    assert_eq!(upd_sparse.status, StatusCode::BAD_REQUEST);
+
+    let put_doc = n
+        .send(
+            "PUT",
+            "/sv/_doc/1?refresh=true",
+            r#"{"a":{"rust":1.8,"fast":0.9}}"#,
+        )
+        .await;
+    assert_eq!(
+        put_doc.status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&put_doc.body)
+    );
+
+    let hits = n
+        .send(
+            "POST",
+            "/sv/_search",
+            r#"{"query":{"neural_sparse":{"a":{"query_tokens":{"rust":2.0}}}}}"#,
+        )
+        .await;
+    assert_eq!(
+        hits.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&hits.body)
+    );
+    let hj = hits.json();
+    assert_eq!(hj["hits"]["total"]["value"], 1);
+    assert_eq!(hj["hits"]["hits"][0]["_id"], "1");
+
+    let tpl = n
+        .send(
+            "PUT",
+            "/_index_template/sv_tpl",
+            r#"{"index_patterns":["svt-*"],"template":{"mappings":{"properties":{"a":{"type":"sparse_vector","method":{"name":"seismic"}}}}}}"#,
+        )
+        .await;
+    assert_eq!(
+        tpl.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&tpl.body)
+    );
+
+    let tpl_idx = n.send("PUT", "/svt-1", "{}").await;
+    assert_eq!(
+        tpl_idx.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&tpl_idx.body)
+    );
+    let tpl_map = n.send("GET", "/svt-1/_mapping", "").await;
+    assert_eq!(
+        tpl_map.json()["svt-1"]["mappings"]["properties"]["a"],
+        serde_json::json!({"type":"sparse_vector","method":{"name":"seismic","parameters":{}}})
+    );
+
+    let upd = n
+        .send(
+            "PUT",
+            "/sv/_mapping",
+            r#"{"properties":{"b":{"type":"sparse_vector","method":{"name":"seismic"}}}}"#,
+        )
+        .await;
+    assert_eq!(
+        upd.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&upd.body)
+    );
+    let upd_map = n.send("GET", "/sv/_mapping", "").await;
+    assert_eq!(
+        upd_map.json()["sv"]["mappings"]["properties"]["b"],
+        serde_json::json!({"type":"sparse_vector","method":{"name":"seismic","parameters":{}}})
+    );
+
+    let no_method = n
+        .send(
+            "PUT",
+            "/sv_bad",
+            r#"{"mappings":{"properties":{"a":{"type":"sparse_vector"}}}}"#,
+        )
+        .await;
+    assert_eq!(no_method.status, StatusCode::BAD_REQUEST);
+    assert!(
+        no_method.json()["error"]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("[sparse_vector] requires [method] parameter")
+    );
+
+    n.shutdown().await;
+}

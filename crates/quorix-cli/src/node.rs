@@ -236,6 +236,9 @@ impl QuorixNode {
         quorix_http::set_reindex_remote_allowlist(config.reindex_remote_allowlist.clone());
         engine.set_remote_cluster_allowlist(config.remote_cluster_allowlist.clone());
         engine.set_remote_cluster_credentials(config.remote_cluster_credentials.clone());
+        if let Some(ref value) = config.auto_create_index {
+            engine.set_node_auto_create_index(value.clone())?;
+        }
         for remote in config.remote_clusters.values() {
             engine.register_static_remote_cluster(remote.clone())?;
         }

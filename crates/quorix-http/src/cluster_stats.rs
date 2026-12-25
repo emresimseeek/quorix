@@ -67,7 +67,9 @@ fn visit_mapping(
 }
 
 fn mapping_of(meta: &IndexMetadata) -> Value {
-    quorix_index::render_mapping_json(&meta.mapping)
+    let (has_ds, has_dsq) =
+        crate::templates_handler::default_search_analyzer_flags(&meta.settings.extra);
+    quorix_index::render_mapping_json_with_analyzers(&meta.mapping, has_ds, has_dsq)
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or(Value::Null)

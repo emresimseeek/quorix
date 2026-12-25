@@ -42,7 +42,10 @@ use self::http_parts::{
     node_request, parse_duration, percent_encode, prefix_local, query_value, replace_parameter,
     replace_path_id, to_response,
 };
-use self::placement::{WriteTarget, copies_of, copy_holders, read_node, write_index, write_target};
+use self::placement::{
+    WriteTarget, broadcast_plan_for_state, copies_of, copy_holders, read_node, write_index,
+    write_target,
+};
 use self::table::{Plan, RequestView, answer_cursor, decide};
 use super::core::ClusterCore;
 use super::loopback::FORWARD_HEADER;
@@ -336,7 +339,10 @@ impl ForwardingHandler {
     async fn to_primary(&self, ctx: HttpRequestContext, target: &str) -> Response<FullBytesBody> {
         let query = ctx.uri.query().map(str::to_owned);
         let deadline = Self::deadline(query.as_deref(), &["timeout"], WRITE_TIMEOUT);
+        let require_alias =
+            query_value(query.as_deref(), "require_alias").is_some_and(|v| v == "true");
         if matches!(ctx.matched.route.operation_group, "index" | "create")
+            && !require_alias
             && let Some(response) = self.ensure_index(&ctx, target, deadline).await
         {
             return response;
@@ -466,7 +472,27 @@ impl ForwardingHandler {
         if name.contains(['*', ',', '/', ' ', '?', '#']) {
             return None;
         }
-        let data_stream = resolve_template(&state, name).is_some_and(|t| t.data_stream.is_some());
+        // Leave refused auto-creation to the local engine so it returns index_not_found_exception
+        // without aborting unrelated bulk items.
+        if self
+            .engine
+            .check_auto_create_in_state(&state, name)
+            .is_err()
+        {
+            return None;
+        }
+        self.create_index_at_leader(base, &state, name, deadline)
+            .await
+    }
+
+    async fn create_index_at_leader(
+        &self,
+        base: &NodeHttpRequest,
+        state: &ClusterState,
+        name: &str,
+        deadline: Instant,
+    ) -> Option<Response<FullBytesBody>> {
+        let data_stream = resolve_template(state, name).is_some_and(|t| t.data_stream.is_some());
         let path = if data_stream {
             format!("/_data_stream/{}", percent_encode(name))
         } else {
@@ -641,9 +667,23 @@ impl ForwardingHandler {
         ctx: HttpRequestContext,
         indices: Option<String>,
     ) -> Response<FullBytesBody> {
+        let group = ctx.matched.route.operation_group;
         let state = self.core.state();
-        let copies = copies_of(&state, indices.as_deref());
+        let is_broadcast = matches!(
+            group,
+            "indices.refresh" | "indices.flush" | "indices.forcemerge" | "indices.clear_cache"
+        );
         let all: Vec<NodeId> = state.nodes.keys().cloned().collect();
+        if is_broadcast {
+            let primary_only = group == "indices.forcemerge"
+                && query_value(ctx.uri.query(), "primary_only") == Some("true");
+            let plan =
+                broadcast_plan_for_state(&state, indices.as_deref(), &all, primary_only, |n| {
+                    is_present(&state, n)
+                });
+            return self.fan_out_broadcast(ctx, plan).await;
+        }
+        let copies = copies_of(&state, indices.as_deref());
         let holders = copy_holders(&copies, &all, |n| is_present(&state, n));
         let me = self.me().clone();
         if holders.iter().all(|n| *n == me) {
@@ -721,6 +761,87 @@ impl ForwardingHandler {
                 (None, Some(a)) => to_response(a, None),
                 (None, None) => Self::unavailable("no node answered"),
             },
+        }
+    }
+
+    async fn fan_out_broadcast(
+        &self,
+        ctx: HttpRequestContext,
+        plan: placement::BroadcastPlan,
+    ) -> Response<FullBytesBody> {
+        let me = self.me().clone();
+        let run_local = plan.holders.is_empty() || plan.holders.contains(&me);
+        let request = (!plan.holders.iter().all(|n| *n == me))
+            .then(|| node_request(&ctx, Self::call_timeout(Instant::now() + READ_WAIT)));
+        let mut calls = JoinSet::new();
+        if let Some(request) = request {
+            for node in plan.holders.iter().filter(|n| **n != me) {
+                let core = Arc::clone(&self.core);
+                let node = node.clone();
+                let request = request.clone();
+                calls.spawn(
+                    async move { (node.clone(), call_node_http(&core, &node, request).await) },
+                );
+            }
+        }
+        let mut outcomes: Vec<(NodeId, fanout::BroadcastNodeOutcome)> = Vec::new();
+        let mut raw_responses: Vec<Option<Response<FullBytesBody>>> = Vec::new();
+        if run_local {
+            let local = self.inner.handle(ctx).await;
+            let status = local.status().as_u16();
+            let (parts, body) = local.into_parts();
+            let bytes = body.into_bytes().to_vec();
+            raw_responses.push(Some(Response::from_parts(
+                parts,
+                FullBytesBody::new(bytes.clone()),
+            )));
+            outcomes.push((
+                me,
+                fanout::BroadcastNodeOutcome::Http {
+                    status,
+                    body: bytes,
+                },
+            ));
+        }
+        while let Some(joined) = calls.join_next().await {
+            match joined {
+                Ok((node, Ok(answer))) => {
+                    let status = answer.status;
+                    let bytes = answer.body.to_vec();
+                    raw_responses.push(Some(to_response(answer, None)));
+                    outcomes.push((
+                        node,
+                        fanout::BroadcastNodeOutcome::Http {
+                            status,
+                            body: bytes,
+                        },
+                    ));
+                }
+                Ok((node, Err(err))) => {
+                    let converted = call_error(&err);
+                    raw_responses.push(None);
+                    outcomes.push((
+                        node,
+                        fanout::BroadcastNodeOutcome::CallError {
+                            status: converted.status_code(),
+                            error_type: converted.error_type().to_owned(),
+                            reason: converted.formatted_reason().into_owned(),
+                        },
+                    ));
+                }
+                Err(_) => {}
+            }
+        }
+        match fanout::merge_broadcast_responses(&plan, &outcomes) {
+            fanout::BroadcastMerge::Shards { status, body } => Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .body(FullBytesBody::new(body))
+                .unwrap_or_else(|_| Self::unavailable("failed to build broadcast response")),
+            fanout::BroadcastMerge::PassThrough(idx) => raw_responses
+                .get_mut(idx)
+                .and_then(Option::take)
+                .unwrap_or_else(|| Self::unavailable("no node answered")),
         }
     }
 
@@ -860,16 +981,42 @@ impl ForwardingHandler {
         if actions.is_empty() {
             return self.run_local(ctx, None).await;
         }
-        let mut creates: Vec<&str> = actions
-            .iter()
-            .filter(|a| matches!(a.op, "index" | "create"))
-            .filter_map(|a| a.index.as_deref())
-            .collect();
-        creates.sort_unstable();
-        creates.dedup();
-        for name in creates {
-            if let Some(response) = self.ensure_index(&ctx, name, deadline).await {
-                return response;
+        let url_require_alias =
+            query_value(query.as_deref(), "require_alias").is_some_and(|v| v == "true");
+        let mut creates: BTreeMap<&str, bool> = BTreeMap::new();
+        for action in &actions {
+            if matches!(action.op, "index" | "create")
+                && let Some(name) = action.index.as_deref()
+            {
+                let req_alias = action.require_alias.unwrap_or(url_require_alias);
+                creates
+                    .entry(name)
+                    .and_modify(|v| *v |= req_alias)
+                    .or_insert(req_alias);
+            }
+        }
+        if !creates.is_empty() {
+            let state = self.core.state();
+            let base = node_request(&ctx, Self::call_timeout(deadline));
+            let mut policy = None;
+            for (name, req_alias) in creates {
+                if req_alias
+                    || write_index(&state, name).is_some()
+                    || name.is_empty()
+                    || name.starts_with(['_', '-', '+'])
+                    || name.contains(['*', ',', '/', ' ', '?', '#'])
+                {
+                    continue;
+                }
+                let auto_create =
+                    policy.get_or_insert_with(|| self.engine.auto_create_policy(&state));
+                if auto_create.as_ref().is_ok_and(|p| p.check(name).is_ok())
+                    && let Some(response) = self
+                        .create_index_at_leader(&base, &state, name, deadline)
+                        .await
+                {
+                    return response;
+                }
             }
         }
         {

@@ -124,8 +124,11 @@ pub(crate) fn compile_regex_with_flags(
         .multi_line(multi_line)
         .dot_matches_new_line(dot_all)
         .ignore_whitespace(ignore_ws);
-    builder.build().map_err(|err| QuorixError::IllegalArgument {
+    builder.build().map_err(|err| QuorixError::Typed {
+        status: 400,
+        error_type: "pattern_syntax_exception".to_owned(),
         reason: format!("{context}: invalid regex [{pattern}]: {err}"),
+        caused_by: None,
     })
 }
 
@@ -835,8 +838,289 @@ fn next_icu_segment_token<'a>(
     None
 }
 
-/// OpenSearch 3.10.1 `thai` tokenizer backed by `icu_segmenter::WordSegmenter` dictionary
-/// segmentation for Thai text plus standard segmentation for non-Thai alphanumeric tokens.
+fn is_thai_dict(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0E01}'..='\u{0E2E}'
+            | '\u{0E30}'..='\u{0E3A}'
+            | '\u{0E40}'..='\u{0E44}'
+            | '\u{0E47}'..='\u{0E4E}'
+    )
+}
+
+fn is_thai_ignore(ch: char) -> bool {
+    use icu_properties::props::GeneralCategory as G;
+    !is_thai_dict(ch)
+        && matches!(
+            general_category(ch),
+            G::NonspacingMark | G::EnclosingMark | G::Format
+        )
+}
+
+fn is_thai_kanji(ch: char) -> bool {
+    ch == '\u{3005}'
+        || ('\u{4E00}'..='\u{9FA5}').contains(&ch)
+        || ('\u{F900}'..='\u{FA2D}').contains(&ch)
+}
+
+fn is_thai_kata(ch: char) -> bool {
+    ('\u{30A1}'..='\u{30FA}').contains(&ch)
+}
+
+fn is_thai_hira(ch: char) -> bool {
+    ('\u{3041}'..='\u{3094}').contains(&ch)
+}
+
+fn is_thai_cjk_diacrit(ch: char) -> bool {
+    ('\u{3099}'..='\u{309C}').contains(&ch)
+}
+
+fn is_thai_letter(ch: char) -> bool {
+    use icu_properties::props::GeneralCategory as G;
+    if is_thai_dict(ch)
+        || is_thai_kanji(ch)
+        || is_thai_kata(ch)
+        || is_thai_hira(ch)
+        || is_thai_cjk_diacrit(ch)
+    {
+        return false;
+    }
+    matches!(
+        general_category(ch),
+        G::UppercaseLetter
+            | G::LowercaseLetter
+            | G::TitlecaseLetter
+            | G::ModifierLetter
+            | G::OtherLetter
+            | G::SpacingMark
+    )
+}
+
+fn is_thai_digit(ch: char) -> bool {
+    use icu_properties::props::GeneralCategory as G;
+    matches!(
+        general_category(ch),
+        G::DecimalNumber | G::LetterNumber | G::OtherNumber
+    )
+}
+
+fn is_thai_mid_word(ch: char) -> bool {
+    use icu_properties::props::GeneralCategory as G;
+    matches!(ch, '\u{00AD}' | '\u{2027}' | '"' | '\'' | '.')
+        || general_category(ch) == G::DashPunctuation
+}
+
+fn is_thai_mid_num(ch: char) -> bool {
+    matches!(ch, '"' | '\'' | ',' | '\u{066B}' | '.')
+}
+
+fn is_java_letter_or_digit(ch: char) -> bool {
+    use icu_properties::props::GeneralCategory as G;
+    matches!(
+        general_category(ch),
+        G::UppercaseLetter
+            | G::LowercaseLetter
+            | G::TitlecaseLetter
+            | G::ModifierLetter
+            | G::OtherLetter
+            | G::DecimalNumber
+    )
+}
+
+fn skip_thai_ignore(s: &str, mut pos: usize) -> usize {
+    while let Some(ch) = s[pos..].chars().next() {
+        if is_thai_ignore(ch) {
+            pos += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+/// Consumes a `<word>` run from OpenJDK's `BreakIteratorRules_th` starting at `pos`:
+/// `(<let>+(<mid-word><let>+)*){<danda>}`. Returns `None` if `s[pos..]` does not start with `<let>`.
+fn take_thai_word(s: &str, mut pos: usize) -> Option<usize> {
+    let first = s[pos..].chars().next()?;
+    if !is_thai_letter(first) {
+        return None;
+    }
+    pos += first.len_utf8();
+    loop {
+        let next_pos = skip_thai_ignore(s, pos);
+        if let Some(ch) = s[next_pos..].chars().next() {
+            if is_thai_letter(ch) {
+                pos = next_pos + ch.len_utf8();
+                continue;
+            }
+            if is_thai_mid_word(ch) {
+                let after_mid = skip_thai_ignore(s, next_pos + ch.len_utf8());
+                if let Some(after_ch) = s[after_mid..].chars().next()
+                    && is_thai_letter(after_ch)
+                {
+                    pos = after_mid + after_ch.len_utf8();
+                    continue;
+                }
+            }
+            if matches!(ch, '\u{0964}' | '\u{0965}') {
+                pos = next_pos + ch.len_utf8();
+            }
+        }
+        return Some(pos);
+    }
+}
+
+/// Consumes a `<number>` run from OpenJDK's `BreakIteratorRules_th` starting at `pos`:
+/// `(<dgt>+(<mid-num><dgt>+)*)`. Returns `None` if `s[pos..]` does not start with `<dgt>`.
+fn take_thai_number(s: &str, mut pos: usize) -> Option<usize> {
+    let first = s[pos..].chars().next()?;
+    if !is_thai_digit(first) {
+        return None;
+    }
+    pos += first.len_utf8();
+    loop {
+        let next_pos = skip_thai_ignore(s, pos);
+        if let Some(ch) = s[next_pos..].chars().next() {
+            if is_thai_digit(ch) {
+                pos = next_pos + ch.len_utf8();
+                continue;
+            }
+            if is_thai_mid_num(ch) {
+                let after_mid = skip_thai_ignore(s, next_pos + ch.len_utf8());
+                if let Some(after_ch) = s[after_mid..].chars().next()
+                    && is_thai_digit(after_ch)
+                {
+                    pos = after_mid + after_ch.len_utf8();
+                    continue;
+                }
+            }
+        }
+        return Some(pos);
+    }
+}
+
+/// Matches Lucene `ThaiTokenizer` (OpenJDK `BreakIteratorRules_th` + `isLetterOrDigit` check on
+/// the first code point of each segment), using ICU4X dictionary segmentation for Thai runs.
+fn next_thai_token<'a>(
+    segmenter: WordSegmenterBorrowed<'static>,
+    input: &'a str,
+    cursor: &mut TokenizerCursor,
+) -> Option<TokenRef<'a>> {
+    while cursor.byte_pos < input.len() {
+        let start = cursor.byte_pos;
+        let ch = input[start..].chars().next()?;
+
+        if is_thai_dict(ch) {
+            let mut run_end = start + ch.len_utf8();
+            while let Some(next_ch) = input[run_end..].chars().next() {
+                if is_thai_dict(next_ch) {
+                    run_end += next_ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            // Include optional paiyannoi/maiyamok suffixes that belong to the Thai run.
+            if let Some('\u{0E2F}') = input[run_end..].chars().next() {
+                run_end += '\u{0E2F}'.len_utf8();
+            }
+            if let Some('\u{0E46}') = input[run_end..].chars().next() {
+                run_end += '\u{0E46}'.len_utf8();
+            }
+            let slice = &input[start..run_end];
+            let mut prev = 0usize;
+            for boundary in segmenter.segment_str(slice) {
+                if boundary <= prev {
+                    continue;
+                }
+                let seg_start = start + prev;
+                let seg_end = start + boundary;
+                prev = boundary;
+                let seg = &input[seg_start..seg_end];
+                if seg.chars().next().is_some_and(is_java_letter_or_digit) {
+                    let start_utf16 = cursor.advance_utf16(input, seg_start);
+                    let end_utf16 = cursor.advance_utf16(input, seg_end);
+                    cursor.byte_pos = seg_end;
+                    return Some(TokenRef {
+                        text: seg,
+                        start_utf16,
+                        end_utf16,
+                        pos_inc: 1,
+                        pos_len: 1,
+                        kind: TokenKind::Word,
+                    });
+                }
+            }
+            let _ = cursor.advance_utf16(input, run_end);
+            cursor.byte_pos = run_end;
+            continue;
+        }
+
+        // OpenJDK `BreakIteratorRules_th`: `{<word>}(<number><word>)*{<number>}`
+        let end = if let Some(mut p) = take_thai_word(input, start) {
+            while let Some(num_end) = take_thai_number(input, p) {
+                p = take_thai_word(input, num_end).unwrap_or(num_end);
+            }
+            p
+        } else if let Some(mut p) = take_thai_number(input, start) {
+            while let Some(word_end) = take_thai_word(input, p) {
+                p = take_thai_number(input, word_end).unwrap_or(word_end);
+            }
+            p
+        } else if is_thai_kata(ch) || is_thai_cjk_diacrit(ch) {
+            let mut p = start + ch.len_utf8();
+            while let Some(c) = input[p..].chars().next() {
+                if is_thai_kata(c) || is_thai_cjk_diacrit(c) {
+                    p += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            p
+        } else if is_thai_hira(ch) {
+            let mut p = start + ch.len_utf8();
+            while let Some(c) = input[p..].chars().next() {
+                if is_thai_hira(c) || is_thai_cjk_diacrit(c) {
+                    p += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            p
+        } else if is_thai_kanji(ch) {
+            let mut p = start + ch.len_utf8();
+            while let Some(c) = input[p..].chars().next() {
+                if is_thai_kanji(c) {
+                    p += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            p
+        } else {
+            start + ch.len_utf8()
+        };
+
+        if is_java_letter_or_digit(ch) {
+            let start_utf16 = cursor.advance_utf16(input, start);
+            let end_utf16 = cursor.advance_utf16(input, end);
+            cursor.byte_pos = end;
+            return Some(TokenRef {
+                text: &input[start..end],
+                start_utf16,
+                end_utf16,
+                pos_inc: 1,
+                pos_len: 1,
+                kind: TokenKind::Word,
+            });
+        }
+        let _ = cursor.advance_utf16(input, end);
+        cursor.byte_pos = end;
+    }
+    None
+}
+
+/// OpenSearch 3.10.1 `thai` tokenizer matching Lucene `ThaiTokenizer`: dictionary segmentation for
+/// Thai text and OpenJDK `BreakIteratorRules_th` word/number rules for non-Thai tokens.
 #[derive(Clone, Copy)]
 pub struct ThaiTokenizer {
     segmenter: WordSegmenterBorrowed<'static>,
@@ -866,7 +1150,7 @@ impl ThaiTokenizer {
 
 impl Tokenizer for ThaiTokenizer {
     fn next_token<'a>(&self, input: &'a str, cursor: &mut TokenizerCursor) -> Option<TokenRef<'a>> {
-        next_icu_segment_token(self.segmenter, input, cursor, true)
+        next_thai_token(self.segmenter, input, cursor)
     }
 }
 
@@ -1954,5 +2238,49 @@ impl Tokenizer for CharGroupTokenizer {
             pos_len: 1,
             kind: TokenKind::Word,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thai_tokenizer_keeps_hyphenated_and_dotted_words() {
+        let tok = ThaiTokenizer::new();
+        let input =
+            "The Quick-Brown foxes' 2 didn't e-mail: john.doe@example.com a_b Wi-Fi XML2PDF 3.14";
+        let mut cursor = TokenizerCursor::default();
+        let mut out = Vec::new();
+        while let Some(t) = tok.next_token(input, &mut cursor) {
+            out.push(t.text);
+        }
+        assert_eq!(
+            out,
+            vec![
+                "The",
+                "Quick-Brown",
+                "foxes",
+                "2",
+                "didn't",
+                "e-mail",
+                "john.doe",
+                "example.com",
+                "a",
+                "b",
+                "Wi-Fi",
+                "XML2PDF",
+                "3.14",
+            ]
+        );
+    }
+
+    #[test]
+    fn pattern_tokenizer_invalid_regex_returns_pattern_syntax_exception() {
+        let err = PatternTokenizer::new("(", None, -1).unwrap_err();
+        assert_eq!(
+            err.to_envelope().error.error_type,
+            "pattern_syntax_exception"
+        );
     }
 }

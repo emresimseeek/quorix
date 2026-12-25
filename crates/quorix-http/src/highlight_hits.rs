@@ -1,7 +1,7 @@
 //! The `highlight` of the hits of a search: which fields are highlighted, which texts they hold
 //! and with which analyzers they are read.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use quorix_common::{FieldMapping, FieldType, IndexMetadata, QuorixError, QuorixResult};
 use quorix_common::{SecurityContext, wildcard_match};
@@ -91,6 +91,33 @@ fn collect_strings(value: &Value, out: &mut Vec<String>) {
         Value::Array(items) => items.iter().for_each(|item| collect_strings(item, out)),
         _ => {}
     }
+}
+
+/// For each `copy_to` target, the set of source paths OpenSearch reads (target plus every source
+/// field copying into it), mirroring `FieldTypeLookup.sourcePaths`.
+fn copy_to_sources(meta: &IndexMetadata) -> HashMap<String, BTreeSet<String>> {
+    fn walk(
+        prefix: &str,
+        fields: &BTreeMap<String, FieldMapping>,
+        out: &mut HashMap<String, BTreeSet<String>>,
+    ) {
+        for (name, field) in fields {
+            let path = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}.{name}")
+            };
+            for target in &field.copy_to {
+                out.entry(target.clone())
+                    .or_insert_with(|| BTreeSet::from([target.clone()]))
+                    .insert(path.clone());
+            }
+            walk(&path, &field.sub_fields, out);
+        }
+    }
+    let mut out = HashMap::new();
+    walk("", &meta.mapping.fields, &mut out);
+    out
 }
 
 /// The values at `path` of a document, looking through arrays of objects.
@@ -248,6 +275,7 @@ pub(crate) fn compute_highlights(
             crate::index_settings::DEFAULT_MAX_ANALYZED_OFFSET,
         );
         let source_enabled = meta.as_ref().is_none_or(|m| m.mapping.source_enabled);
+        let copied = meta.as_deref().map(copy_to_sources).unwrap_or_default();
         let mut loaded: BTreeMap<&str, Vec<String>> = BTreeMap::new();
         for field in expanded.fields.keys() {
             let located = mapped(field);
@@ -260,9 +288,26 @@ pub(crate) fn compute_highlights(
                 Some(l) if !in_source => l.source_path.as_str(),
                 _ => field.as_str(),
             };
-            let segments: Vec<&str> = path.split('.').collect();
             let mut values = Vec::new();
-            values_at(&source, &segments, &mut values);
+            if !in_source && let Some(sources) = copied.get(path) {
+                // OpenSearch `SourceValueFetcher` returns empty if any copy_to path is absent.
+                let mut complete = true;
+                for src_path in sources {
+                    let segments: Vec<&str> = src_path.split('.').collect();
+                    let before = values.len();
+                    values_at(&source, &segments, &mut values);
+                    if values.len() == before {
+                        complete = false;
+                        break;
+                    }
+                }
+                if !complete {
+                    values.clear();
+                }
+            } else {
+                let segments: Vec<&str> = path.split('.').collect();
+                values_at(&source, &segments, &mut values);
+            }
             // A keyword value beyond `ignore_above` was never indexed, so it is not shown.
             if let Some(l) = &located
                 && l.mapping.field_type == FieldType::Keyword

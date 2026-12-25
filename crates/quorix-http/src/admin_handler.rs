@@ -18,7 +18,7 @@ use quorix_analysis::AnalyzeRequest;
 use quorix_common::{
     BoxFuture, IndexMetadata, IndexSettings, IndexSettingsUpdate, QuorixError, QuorixResult,
 };
-use quorix_index::render_mapping_json;
+use quorix_index::render_mapping_json_with_analyzers;
 
 use crate::core_handler::{CoreHttpHandler, NotImplementedHandler};
 use crate::engine::{ClusterSettings, NodeStats, SingleNodeEngine};
@@ -438,11 +438,8 @@ pub(crate) fn write_settings_map(
                 .or_insert_with(|| Node::Map(BTreeMap::new()));
             if let Node::Map(sub) = entry {
                 insert(sub, tail, val);
-            } else {
-                let mut sub = BTreeMap::new();
-                insert(&mut sub, tail, val);
-                *entry = Node::Map(sub);
             }
+            // Keep an existing scalar leaf (e.g. `index.codec` beside `index.codec.compression_level`).
         } else {
             map.insert(path, Node::Leaf(val));
         }
@@ -506,6 +503,8 @@ pub(crate) fn index_settings_to_dotted(meta: &IndexMetadata) -> BTreeMap<String,
             "index.refresh_interval".to_owned(),
             quote(&format_refresh_interval(s.refresh_interval_ms)),
         );
+    } else if s.extra.contains_key("__quorix_refresh_interval_null") {
+        map.insert("index.refresh_interval".to_owned(), "null".to_owned());
     }
     if s.total_fields_limit != quorix_common::DEFAULT_TOTAL_FIELDS_LIMIT {
         map.insert(
@@ -535,7 +534,7 @@ pub(crate) fn index_settings_to_dotted(meta: &IndexMetadata) -> BTreeMap<String,
     {
         fn flatten(prefix: &str, value: &serde_json::Value, out: &mut BTreeMap<String, String>) {
             match value {
-                serde_json::Value::Object(map) if !map.is_empty() => {
+                serde_json::Value::Object(map) => {
                     for (k, v) in map {
                         flatten(&format!("{prefix}.{k}"), v, out);
                     }
@@ -556,6 +555,13 @@ pub(crate) fn index_settings_to_dotted(meta: &IndexMetadata) -> BTreeMap<String,
         for (k, v) in &analysis {
             flatten(&format!("index.analysis.{k}"), v, &mut map);
         }
+    }
+    if s.extra.get("index.knn").is_some_and(|v| v == "true") {
+        // OpenSearch k-NN overrides these merge policy defaults on k-NN indices.
+        map.entry("index.merge.policy.floor_segment".to_owned())
+            .or_insert_with(|| quote("2mb"));
+        map.entry("index.merge.policy.max_merge_at_once".to_owned())
+            .or_insert_with(|| quote("10"));
     }
     map
 }
@@ -730,6 +736,9 @@ fn parse_index_settings_update(body: &[u8]) -> QuorixResult<IndexSettingsUpdate>
             ("refresh_interval", Some(raw)) => {
                 let s = unquote_json_scalar(&raw);
                 update.refresh_interval_ms = Some(parse_refresh_interval_ms(&s)?);
+                update
+                    .extra
+                    .insert("__quorix_refresh_interval_null".to_owned(), None);
                 update.extra.insert(
                     "__quorix_refresh_interval_explicit".to_owned(),
                     Some("true".to_owned()),
@@ -737,6 +746,9 @@ fn parse_index_settings_update(body: &[u8]) -> QuorixResult<IndexSettingsUpdate>
             }
             ("refresh_interval", None) => {
                 update.refresh_interval_ms = Some(quorix_common::DEFAULT_REFRESH_INTERVAL_MS);
+                update
+                    .extra
+                    .insert("__quorix_refresh_interval_null".to_owned(), None);
                 update
                     .extra
                     .insert("__quorix_refresh_interval_explicit".to_owned(), None);
@@ -982,12 +994,6 @@ fn sanitize_mapping_properties(props: &mut serde_json::Value) {
             .and_then(serde_json::Value::as_str)
             .unwrap_or("")
             .to_owned();
-        if matches!(ty.as_str(), "keyword" | "constant_keyword")
-            && let Some(v) = obj.get("ignore_above").and_then(serde_json::Value::as_i64)
-            && v < 0
-        {
-            obj.insert("ignore_above".to_owned(), serde_json::json!(0));
-        }
         if matches!(ty.as_str(), "text" | "match_only_text")
             && obj.get("doc_values").and_then(serde_json::Value::as_bool) == Some(true)
         {
@@ -1107,9 +1113,18 @@ impl<F> AdminHttpHandler<F> {
         let meta = blocking(move || engine.create_index(&index, &body))
             .await
             .map_err(mapping_refused)?;
-        let shards_acknowledged = self
-            .await_active_copies(&meta.name, explicit, timeout)
-            .await;
+        let wanted = explicit.or_else(|| {
+            meta.settings
+                .extra
+                .get("index.write.wait_for_active_shards")
+                .or_else(|| meta.settings.extra.get("write.wait_for_active_shards"))
+                .and_then(|raw| {
+                    crate::cluster_health::parse_active_shards(raw)
+                        .ok()
+                        .flatten()
+                })
+        });
+        let shards_acknowledged = self.await_active_copies(&meta.name, wanted, timeout).await;
         let mut out = Vec::with_capacity(96);
         out.extend_from_slice(b"{\"acknowledged\":true,\"shards_acknowledged\":");
         write_bool(&mut out, shards_acknowledged);
@@ -1285,7 +1300,9 @@ impl<F> AdminHttpHandler<F> {
             }
             out.extend_from_slice(b",\"mappings\":");
             let visible = self.engine.visible_mapping(&ctx.security_context, meta);
-            let mapping_json = render_mapping_json(&visible)?;
+            let (has_ds, has_dsq) =
+                crate::templates_handler::default_search_analyzer_flags(&meta.settings.extra);
+            let mapping_json = render_mapping_json_with_analyzers(&visible, has_ds, has_dsq)?;
             if data_stream_of.contains_key(&meta.name) {
                 let mut mapping: serde_json::Value =
                     serde_json::from_str(&mapping_json).unwrap_or_else(|_| serde_json::json!({}));
@@ -1352,7 +1369,9 @@ impl<F> AdminHttpHandler<F> {
             write_key(&mut out, &meta.name);
             out.extend_from_slice(b"{\"mappings\":");
             let visible = self.engine.visible_mapping(&ctx.security_context, meta);
-            let rendered = render_mapping_json(&visible)?;
+            let (has_ds, has_dsq) =
+                crate::templates_handler::default_search_analyzer_flags(&meta.settings.extra);
+            let rendered = render_mapping_json_with_analyzers(&visible, has_ds, has_dsq)?;
             if data_stream_backings.contains(&meta.name) {
                 let mut mapping: serde_json::Value =
                     serde_json::from_str(&rendered).unwrap_or_else(|_| serde_json::json!({}));
@@ -1392,7 +1411,8 @@ impl<F> AdminHttpHandler<F> {
                 &engine.metadata_store().current_state(),
                 Some(&expr),
                 &opts,
-            )?;
+            )
+            .map_err(crate::doc_checks::missing_index_expression)?;
             for name in targets {
                 engine.update_mapping(&name, &body)?;
             }
@@ -1510,24 +1530,20 @@ impl<F> AdminHttpHandler<F> {
         let opts =
             crate::index_expr::options_of(ctx, quorix_index::IndicesOptions::strict_expand_open())?;
         let engine = Arc::clone(&self.engine);
-        let names = blocking(move || {
-            let mut targets = quorix_index::resolve_indices_with(
+        let result = blocking(move || {
+            let targets = quorix_index::resolve_indices_with(
                 &engine.metadata_store().current_state(),
                 expr.as_deref(),
                 &opts,
             )?;
-            crate::cluster_view::ClusterView::of(&engine).retain_held(&mut targets);
-            for name in &targets {
-                engine.refresh_index(name)?;
-            }
-            Ok(targets)
+            crate::indices_ops::run_broadcast_shards(&engine, &targets, false, true, |shard| {
+                engine.refresh_shard(shard)
+            })
         })
         .await?;
         let mut out = Vec::with_capacity(64);
-        out.push(b'{');
-        write_shards_header(&mut out, &self.engine, &names);
-        out.push(b'}');
-        Ok(ok_json(StatusCode::OK, out))
+        result.write_json(&mut out);
+        Ok(ok_json(result.status_code(), out))
     }
 
     async fn op_indices_flush(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
@@ -1543,24 +1559,20 @@ impl<F> AdminHttpHandler<F> {
         let opts =
             crate::index_expr::options_of(ctx, quorix_index::IndicesOptions::strict_expand_open())?;
         let engine = Arc::clone(&self.engine);
-        let names = blocking(move || {
-            let mut targets = quorix_index::resolve_indices_with(
+        let result = blocking(move || {
+            let targets = quorix_index::resolve_indices_with(
                 &engine.metadata_store().current_state(),
                 expr.as_deref(),
                 &opts,
             )?;
-            crate::cluster_view::ClusterView::of(&engine).retain_held(&mut targets);
-            for name in &targets {
-                engine.flush_index(name)?;
-            }
-            Ok(targets)
+            crate::indices_ops::run_broadcast_shards(&engine, &targets, false, true, |shard| {
+                engine.flush_shard(shard)
+            })
         })
         .await?;
         let mut out = Vec::with_capacity(64);
-        out.push(b'{');
-        write_shards_header(&mut out, &self.engine, &names);
-        out.push(b'}');
-        Ok(ok_json(StatusCode::OK, out))
+        result.write_json(&mut out);
+        Ok(ok_json(result.status_code(), out))
     }
 
     async fn op_indices_stats(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
@@ -1887,6 +1899,7 @@ impl<F> AdminHttpHandler<F> {
                 &settings,
                 &self.info.cluster_name,
                 &self.engine.local_node().attributes,
+                self.engine.node_auto_create_index().as_deref(),
             );
             if !defaults.is_empty() {
                 out.extend_from_slice(b",\"defaults\":");
@@ -3514,5 +3527,81 @@ mod tests {
         .expect("flat");
         assert_eq!(flat.number_of_replicas, Some(3));
         assert_eq!(flat.total_fields_limit, Some(2000));
+    }
+
+    #[test]
+    fn settings_readback_preserves_codec_leaf_null_refresh_and_knn_defaults() {
+        let mut map = BTreeMap::new();
+        map.insert("index.codec".to_owned(), "\"zstd_no_dict\"".to_owned());
+        map.insert(
+            "index.codec.compression_level".to_owned(),
+            "\"3\"".to_owned(),
+        );
+        let mut nested = Vec::new();
+        write_settings_map(&mut nested, &map, false);
+        assert_eq!(
+            std::str::from_utf8(&nested).expect("utf8"),
+            r#"{"index":{"codec":"zstd_no_dict"}}"#
+        );
+
+        let mut settings = IndexSettings::new(1, 0);
+        settings.extra.insert(
+            "__quorix_refresh_interval_null".to_owned(),
+            "true".to_owned(),
+        );
+        settings.extra.insert(
+            "__quorix_analysis".to_owned(),
+            r#"{"analyzer":{"a":{}},"foo":{}}"#.to_owned(),
+        );
+        settings
+            .extra
+            .insert("index.knn".to_owned(), "true".to_owned());
+        let meta = IndexMetadata {
+            uuid: quorix_common::IndexUuid::from_bytes([2; 16]),
+            name: "idx".to_owned(),
+            settings,
+            mapping: quorix_common::IndexMapping::new(),
+            shards: Arc::from([]),
+            allocation: Default::default(),
+        };
+        let dotted = index_settings_to_dotted(&meta);
+        assert_eq!(
+            dotted.get("index.refresh_interval").map(String::as_str),
+            Some("null")
+        );
+        assert!(!dotted.keys().any(|k| k.starts_with("index.analysis")));
+        assert_eq!(
+            dotted
+                .get("index.merge.policy.floor_segment")
+                .map(String::as_str),
+            Some("\"2mb\"")
+        );
+        assert_eq!(
+            dotted
+                .get("index.merge.policy.max_merge_at_once")
+                .map(String::as_str),
+            Some("\"10\"")
+        );
+    }
+
+    #[test]
+    fn static_update_validates_values_before_dynamic_check() {
+        assert!(
+            parse_index_settings_update(br#"{"number_of_shards":0}"#)
+                .unwrap_err()
+                .to_string()
+                .contains("must be >= 1")
+        );
+        assert!(
+            parse_index_settings_update(br#"{"codec.compression_level":99}"#)
+                .unwrap_err()
+                .to_string()
+                .contains("must be <= 6")
+        );
+        let update =
+            parse_index_settings_update(br#"{"number_of_shards":2,"codec.compression_level":2}"#)
+                .expect("valid static values parse so engine checks dynamic flag");
+        assert!(update.extra.contains_key("number_of_shards"));
+        assert!(update.extra.contains_key("codec.compression_level"));
     }
 }

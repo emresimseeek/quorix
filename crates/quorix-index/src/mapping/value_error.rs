@@ -202,7 +202,7 @@ pub(super) fn cause_of(
         }
         _ if token == Token::Object => cause(
             "illegal_state_exception",
-            "Can't get text on a START_OBJECT",
+            "Can't get text on a START_OBJECT at 1:1",
         ),
         FieldType::Date | FieldType::DateNanos if text.is_empty() => {
             argument("cannot parse empty date")

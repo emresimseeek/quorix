@@ -7,6 +7,16 @@
       "reason": "OpenSearch returns HTTP 500 on a dissect pattern with no delimiters; Quorix returns 400"
     },
     {
+      "case": "foreach {\"field\": \"nope\", \"processor\": {\"trim\": {\"field\": \"_ingest._value\"}}}",
+      "path": "[0]",
+      "reason": "OpenSearch ForEachProcessor leaks uncaught IllegalArgumentException as HTTP 400; Quorix returns HTTP 200 with a doc error"
+    },
+    {
+      "case": "foreach {\"field\": \"o\", \"processor\": {\"uppercase\": {\"field\": \"_ingest._value\"}}}",
+      "path": "[0]",
+      "reason": "OpenSearch ForEachProcessor leaks uncaught IllegalArgumentException as HTTP 400; Quorix returns HTTP 200 with a doc error"
+    },
+    {
       "case": "edge {\"html_strip\": {\"field\": \"a\"}} {\"a\": [\"A\", null]}",
       "path": "[1]",
       "reason": "OpenSearch throws null_pointer_exception on null list element; Quorix returns illegal_argument_exception"
@@ -74,6 +84,16 @@
   ],
   "params": [],
   "analysis": [
+    {
+      "case": "filter min_hash",
+      "path": "[1].tokens[*].token",
+      "reason": "Rust text cannot hold unpaired UTF-16 surrogates produced by min_hash"
+    },
+    {
+      "case": "filter ws min_hash",
+      "path": "[1].tokens[*].token",
+      "reason": "Rust text cannot hold unpaired UTF-16 surrogates produced by min_hash"
+    },
     {
       "case": "snowball *",
       "path": "[1].error.caused_by",
@@ -404,6 +424,11 @@
       "reason": "Order of non-dynamic setting names in error text only; status and error type match"
     },
     {
+      "case": "settings update {\"codec\": \"default\", \"codec.compression_level\": 3}",
+      "path": "[1].error.reason",
+      "reason": "Order of non-dynamic setting names in error text only; status and error type match"
+    },
+    {
       "case": "settings update {\"codec\": \"zstd_no_dict\", \"codec.compression_level\": 3}",
       "path": "[1].error.reason",
       "reason": "Order of non-dynamic setting names in error text only; status and error type match"
@@ -616,6 +641,11 @@
       "reason": "Floating-point rounding in last digits of haversine distance"
     },
     {
+      "case": "sortopt coerce",
+      "path": "[1].hits.hits[*].sort[0]",
+      "reason": "Floating-point rounding from SloppyMath vs IEEE cos/asin in haversine distance"
+    },
+    {
       "case": "sortopt desc m",
       "path": "[1].hits.hits[*].sort[0]",
       "reason": "Floating-point rounding in last digits of haversine distance"
@@ -661,11 +691,6 @@
       "reason": "OpenSearch GeoDistanceSortBuilder fast path ignores distance_type=plane and uses haversine"
     },
     {
-      "case": "sortopt unit bad",
-      "path": "[1].error.reason",
-      "reason": "Error wording only for unknown geo distance unit; status and error type match"
-    },
-    {
       "case": "sortopt unmapped",
       "path": "[1].error.failed_shards[0].reason.reason",
       "reason": "Error wording only for unmapped _geo_distance sort field; status and error type match"
@@ -703,6 +728,26 @@
       "reason": "OpenSearch AbstractGeometryQueryBuilder leaves uninitialized boost=0.0f (^0.0)"
     },
     {
+      "case": "gsh_p explain",
+      "path": "/description",
+      "reason": "OpenSearch AbstractGeometryQueryBuilder leaves uninitialized boost=0.0f (^0.0) and rewrites geo_point bbox to FieldExistsQuery"
+    },
+    {
+      "case": "gsh_p text",
+      "path": "/description",
+      "reason": "OpenSearch AbstractGeometryQueryBuilder leaves uninitialized boost=0.0f (^0.0)"
+    },
+    {
+      "case": "has_child explain",
+      "path": "/description",
+      "reason": "Lucene GlobalOrdinalsWithScoreQuery.W.explain omits checking the parent filter, matching child doc 4"
+    },
+    {
+      "case": "has_parent explain",
+      "path": "/value",
+      "reason": "Lucene GlobalOrdinalsWithScoreQuery.W.explain omits checking the child filter, matching parent docs 1 and 2"
+    },
+    {
       "case": "phrase_prefix explain",
       "path": "/1/description",
       "reason": "Unordered expansion term order ((fox foxes) vs (foxes fox))"
@@ -716,6 +761,16 @@
       "case": "terms_set text",
       "path": "/description",
       "reason": "Unordered term list order ([t:red, t:fox] vs [t:fox, t:red])"
+    },
+    {
+      "case": "ts_ul explain",
+      "path": "/description",
+      "reason": "OpenSearch omits the field name and reverses order for unsigned_long terms doc-values query (: [8, 7])"
+    },
+    {
+      "case": "ts_ul text",
+      "path": "/description",
+      "reason": "OpenSearch omits the field name and reverses order for unsigned_long terms doc-values query (: [8, 7])"
     },
     {
       "case": "tsf text",

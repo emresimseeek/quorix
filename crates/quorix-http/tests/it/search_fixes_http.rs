@@ -879,3 +879,263 @@ async fn scores_match_opensearch_93() {
     }
     n.shutdown().await;
 }
+
+/// Parity checks for `_id`/`_index`/`_routing` query families, keyword wildcard normalization,
+/// ASCII-only wildcard folding, and `copy_to` highlight `sourcePaths` (#108).
+#[tokio::test(flavor = "multi_thread")]
+async fn metadata_queries_keyword_wildcards_and_copy_to_highlight_108() {
+    let n = node().await;
+    put(
+        &n,
+        "q108",
+        json!({
+            "settings": {
+                "number_of_shards": 1,
+                "number_of_replicas": 0,
+                "analysis": {
+                    "analyzer": {
+                        "fold_a": {
+                            "type": "custom",
+                            "tokenizer": "standard",
+                            "filter": ["lowercase", "asciifolding"]
+                        }
+                    },
+                    "normalizer": {
+                        "fold_n": {
+                            "type": "custom",
+                            "filter": ["lowercase", "asciifolding"]
+                        }
+                    }
+                }
+            },
+            "mappings": {
+                "properties": {
+                    "label": {
+                        "type": "text",
+                        "analyzer": "fold_a",
+                        "fields": {"keyword": {"type": "keyword", "normalizer": "fold_n"}}
+                    },
+                    "tag": {
+                        "type": "text",
+                        "analyzer": "fold_a",
+                        "fields": {"keyword": {"type": "keyword", "normalizer": "fold_n"}}
+                    },
+                    "place": {"type": "text", "fields": {"keyword": {"type": "keyword"}}},
+                    "src_code": {"type": "keyword", "copy_to": "dst_search"},
+                    "dst_search": {"type": "text", "analyzer": "fold_a"}
+                }
+            }
+        }),
+    )
+    .await;
+    let (st, _) = n
+        .call(
+            "PUT",
+            "/q108/_doc/d1?routing=rt1&refresh=true",
+            r#"{"label":"Rüya","tag":"Ruya.Test","place":"İsland","src_code":"REF-42"}"#,
+        )
+        .await;
+    assert!(st == StatusCode::OK || st == StatusCode::CREATED);
+    let (st, _) = n
+        .call(
+            "PUT",
+            "/q108/_doc/d2?routing=rt2&refresh=true",
+            r#"{"label":"Bora","tag":"bora.test","place":"island","dst_search":"REF-42 9"}"#,
+        )
+        .await;
+    assert!(st == StatusCode::OK || st == StatusCode::CREATED);
+    let (st, _) = n
+        .call(
+            "PUT",
+            "/q108/_doc/d3?routing=rt3&refresh=true",
+            r#"{"label":"Deniz","tag":"deniz.test","place":"valley","src_code":"REF-42","dst_search":"REF-42 9"}"#,
+        )
+        .await;
+    assert!(st == StatusCode::OK || st == StatusCode::CREATED);
+
+    // Allowed `_id`, `_index`, and `_routing` queries.
+    for (label, q, expected_ids) in [
+        ("match _id", json!({"match": {"_id": "d1"}}), vec!["d1"]),
+        (
+            "match _id untokenized",
+            json!({"match": {"_id": "d1 d2"}}),
+            vec![],
+        ),
+        (
+            "match_phrase _id",
+            json!({"match_phrase": {"_id": "d1"}}),
+            vec!["d1"],
+        ),
+        (
+            "multi_match _id",
+            json!({"multi_match": {"query": "d1", "fields": ["_id"]}}),
+            vec!["d1"],
+        ),
+        (
+            "query_string _id",
+            json!({"query_string": {"query": "_id:d1"}}),
+            vec!["d1"],
+        ),
+        (
+            "query_string default_field _id",
+            json!({"query_string": {"default_field": "_id", "query": "d1"}}),
+            vec!["d1"],
+        ),
+        (
+            "query_string _id wildcard lenient",
+            json!({"query_string": {"query": "_id:d*"}}),
+            vec![],
+        ),
+        (
+            "simple_query_string _id",
+            json!({"simple_query_string": {"fields": ["_id"], "query": "d1"}}),
+            vec!["d1"],
+        ),
+        (
+            "term _id ci verbatim",
+            json!({"term": {"_id": {"value": "d1", "case_insensitive": true}}}),
+            vec!["d1"],
+        ),
+        (
+            "multi_match _index",
+            json!({"multi_match": {"query": "q108", "fields": ["_index"]}}),
+            vec!["d1", "d2", "d3"],
+        ),
+        (
+            "prefix _index",
+            json!({"prefix": {"_index": "q10"}}),
+            vec!["d1", "d2", "d3"],
+        ),
+        (
+            "wildcard _index ci",
+            json!({"wildcard": {"_index": {"value": "Q10*", "case_insensitive": true}}}),
+            vec!["d1", "d2", "d3"],
+        ),
+        (
+            "query_string _index regexp lenient",
+            json!({"query_string": {"query": "_index:/q10.*/"}}),
+            vec![],
+        ),
+        (
+            "match _routing",
+            json!({"match": {"_routing": "rt1"}}),
+            vec!["d1"],
+        ),
+        (
+            "prefix _routing",
+            json!({"prefix": {"_routing": "rt1"}}),
+            vec!["d1"],
+        ),
+        (
+            "wildcard _routing",
+            json!({"wildcard": {"_routing": "rt*"}}),
+            vec!["d1", "d2", "d3"],
+        ),
+        (
+            "regexp _routing",
+            json!({"regexp": {"_routing": "rt1"}}),
+            vec!["d1"],
+        ),
+        (
+            "match_bool_prefix _id",
+            json!({"match_bool_prefix": {"_id": "d"}}),
+            vec![],
+        ),
+        (
+            "match_bool_prefix _index",
+            json!({"match_bool_prefix": {"_index": "q10"}}),
+            vec![],
+        ),
+        (
+            "match_bool_prefix _routing",
+            json!({"match_bool_prefix": {"_routing": "rt"}}),
+            vec![],
+        ),
+    ] {
+        let (st, v) = search(&n, "q108", json!({"query": q, "sort": [{"_id": "asc"}]})).await;
+        assert_eq!(st, StatusCode::OK, "{label}: {v}");
+        let ids: Vec<&str> = v["hits"]["hits"]
+            .as_array()
+            .expect("hits")
+            .iter()
+            .map(|h| h["_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, expected_ids, "{label}: {v}");
+    }
+
+    // Refused metadata queries.
+    for (label, q) in [
+        ("prefix _id", json!({"prefix": {"_id": "d"}})),
+        ("wildcard _id", json!({"wildcard": {"_id": "d*"}})),
+        ("regexp _id", json!({"regexp": {"_id": "d.*"}})),
+        ("fuzzy _id", json!({"fuzzy": {"_id": "d2"}})),
+        (
+            "match_phrase_prefix _id",
+            json!({"match_phrase_prefix": {"_id": "d"}}),
+        ),
+        (
+            "sqs prefix _id",
+            json!({"simple_query_string": {"fields": ["_id"], "query": "d*"}}),
+        ),
+        ("match _id empty", json!({"match": {"_id": ""}})),
+        ("regexp _index", json!({"regexp": {"_index": "q10.*"}})),
+        ("fuzzy _index", json!({"fuzzy": {"_index": "q10"}})),
+        (
+            "match_phrase_prefix _index",
+            json!({"match_phrase_prefix": {"_index": "q10"}}),
+        ),
+        (
+            "match_phrase_prefix _routing",
+            json!({"match_phrase_prefix": {"_routing": "rt"}}),
+        ),
+    ] {
+        let (st, v) = search(&n, "q108", json!({"query": q})).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{label}: {v}");
+    }
+
+    // Keyword wildcard normalizes `*rüya*`, text wildcard does not.
+    let (_, kw) = search(
+        &n,
+        "q108",
+        json!({"query": {"wildcard": {"tag.keyword": {"value": "*rüya*"}}}}),
+    )
+    .await;
+    assert_eq!(kw["hits"]["total"]["value"], 1, "{kw}");
+    assert_eq!(kw["hits"]["hits"][0]["_score"], 1.0, "{kw}");
+    let (_, txt) = search(
+        &n,
+        "q108",
+        json!({"query": {"wildcard": {"label": {"value": "*rüya*"}}}}),
+    )
+    .await;
+    assert_eq!(txt["hits"]["total"]["value"], 0, "{txt}");
+
+    // Case-insensitive wildcard on a standard text field folds ASCII only.
+    let (_, ci) = search(
+        &n,
+        "q108",
+        json!({"query": {"wildcard": {"place": {"value": "*\u{0130}sland*", "case_insensitive": true}}}}),
+    )
+    .await;
+    assert_eq!(ci["hits"]["total"]["value"], 0, "{ci}");
+
+    // Highlighting a copy_to target follows OpenSearch `sourcePaths`: both paths must be present.
+    let (st, hl) = search(
+        &n,
+        "q108",
+        json!({
+            "query": {"match": {"dst_search": {"query": "REF-42", "operator": "and"}}},
+            "sort": [{"_id": "asc"}],
+            "_source": false,
+            "highlight": {"fields": {"dst_search": {}}}
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{hl}");
+    let hits = hl["hits"]["hits"].as_array().expect("hits");
+    assert_eq!(hits.len(), 3, "{hl}");
+    assert!(hits[0].get("highlight").is_none(), "d1: {hits:?}");
+    assert!(hits[1].get("highlight").is_none(), "d2: {hits:?}");
+    assert!(hits[2].get("highlight").is_some(), "d3: {hits:?}");
+    n.shutdown().await;
+}

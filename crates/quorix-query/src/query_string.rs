@@ -138,7 +138,11 @@ fn list_permitted_fields(
 
 #[inline]
 fn is_searchable_field_type(field_type: &str, indexed: bool) -> bool {
-    indexed && matches!(field_type, "text" | "keyword" | "match_only_text" | "")
+    indexed
+        && matches!(
+            field_type,
+            "text" | "keyword" | "match_only_text" | "wildcard" | "boolean" | ""
+        )
 }
 
 /// Expands `fields` / `default_field` specifications (supporting `field^boost` and `*`/`?`
@@ -225,8 +229,8 @@ pub fn expand_query_string_fields(
                 }
             }
         } else {
-            // `_index` is a field of every document, answered per index.
-            let present = parsed.pattern == "_index"
+            // `_id` and `_index` exist on every document.
+            let present = matches!(parsed.pattern.as_str(), "_id" | "_index")
                 || segments.iter().any(|seg| {
                     seg.field_id_by_name(&parsed.pattern, sec).is_some()
                         || seg
@@ -458,7 +462,7 @@ pub fn parse_query_string(
     let visible_aliases = named_fields(&lex_query_string(&q.query)?)
         .filter(|name| {
             !visible_fields.iter().any(|field| field == name)
-                && (*name == "_index"
+                && (matches!(*name, "_id" | "_index")
                     || segments
                         .iter()
                         .any(|segment| segment.field_id_by_name(name, sec).is_some()))

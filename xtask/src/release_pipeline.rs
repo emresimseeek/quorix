@@ -1,4 +1,4 @@
-//! Validation for the release PGO + LLVM BOLT pipeline (`cargo xtask verify-release-pipeline`).
+//! Validation for the release PGO pipeline (`cargo xtask verify-release-pipeline`).
 //!
 //! Checks the release scripts, workflow trigger/structure,
 //! portability output parsers, and runs a live portability audit against a locally built
@@ -11,18 +11,17 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-const WORKFLOW_REL_PATH: &str = ".github/workflows/release-pgo-bolt.yml";
+const WORKFLOW_REL_PATH: &str = ".github/workflows/release-pgo.yml";
 const MAX_GLIBC: (u32, u32) = (2, 28);
 
 const RELEASE_SCRIPTS: &[(&str, &[&str])] = &[
     (
-        "scripts/release/build-pgo-bolt.sh",
+        "scripts/release/build-pgo.sh",
         &[
             "set -euo pipefail",
             "instrument",
             "train",
             "pgo-optimize",
-            "llvm-bolt",
             "x86_64-unknown-linux-gnu",
             "aarch64-unknown-linux-gnu",
             "x86_64-unknown-linux-musl",
@@ -30,8 +29,6 @@ const RELEASE_SCRIPTS: &[(&str, &[&str])] = &[
             "JEMALLOC_SYS_WITH_LG_PAGE=16",
             "cargo pgo instrument build",
             "cargo pgo optimize build",
-            "cargo pgo bolt build --with-pgo",
-            "cargo pgo bolt optimize --with-pgo",
             "SOURCE_DATE_EPOCH",
             "--locked",
             "verify-portability.sh",
@@ -65,7 +62,7 @@ const RELEASE_SCRIPTS: &[(&str, &[&str])] = &[
     (
         "scripts/release/README.md",
         &[
-            "scripts/release/build-pgo-bolt.sh",
+            "scripts/release/build-pgo.sh",
             "scripts/release/pgo-training-workload.sh",
             "scripts/release/verify-portability.sh",
             "cargo xtask verify-release-pipeline",
@@ -178,12 +175,11 @@ pub fn validate_release_workflow_yaml(content: &str) -> Result<(), String> {
         "aarch64-unknown-linux-gnu",
         "x86_64-unknown-linux-musl",
         "manylinux_2_28",
-        "scripts/release/build-pgo-bolt.sh",
+        "scripts/release/build-pgo.sh",
         "scripts/release/verify-portability.sh",
         "cargo xtask verify-release-pipeline",
         "cargo-pgo",
         "llvm-tools-preview",
-        "llvm-bolt",
         "actions/upload-artifact@",
         "sha256",
     ];
@@ -706,7 +702,7 @@ mod tests {
             text.push_str(&format!("          - target: {target}\n"));
         }
         text.push_str(
-            "    steps:\n      - run: scripts/release/build-pgo-bolt.sh\n      - run: scripts/release/verify-portability.sh\n      - run: cargo xtask verify-release-pipeline\n      - run: cargo install cargo-pgo\n      - run: rustup component add llvm-tools-preview\n      - run: apt-get install llvm-bolt\n      - run: echo manylinux_2_28 sha256\n      - uses: actions/upload-artifact@v4\n",
+            "    steps:\n      - run: scripts/release/build-pgo.sh\n      - run: scripts/release/verify-portability.sh\n      - run: cargo xtask verify-release-pipeline\n      - run: cargo install cargo-pgo\n      - run: rustup component add llvm-tools-preview\n      - run: echo manylinux_2_28 sha256\n      - uses: actions/upload-artifact@v4\n",
         );
         text
     }

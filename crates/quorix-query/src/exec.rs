@@ -1878,10 +1878,12 @@ fn lower_multi_field_queries(
         | Query::Terms(_)
         | Query::Match(_)
         | Query::MatchPhrase(_)
+        | Query::MatchPhrasePrefix(_)
         | Query::MatchBoolPrefix(_)
         | Query::Prefix(_)
         | Query::Wildcard(_)
         | Query::Regexp(_)
+        | Query::Fuzzy(_)
         | Query::Exists(_)
         | Query::Range(_) => {
             let lowered = crate::typed_lower::lower_typed_leaf(query, segments, sec)?;
@@ -1892,7 +1894,6 @@ fn lower_multi_field_queries(
             }
             crate::multi_term::rewrite_to_terms(lowered, segments, shard_stats, sec)
         }
-        Query::Fuzzy(_) => crate::multi_term::rewrite_to_terms(query, segments, shard_stats, sec),
         Query::MoreLikeThis(ref q) => {
             let rewritten = crate::specialized::rewrite_more_like_this(
                 q,
@@ -6275,8 +6276,9 @@ fn eval_sltr_window(
                     &mut scores,
                     ctx,
                 )?;
+                let factor = if feature.is_script { 1.0 } else { q.boost };
                 matched.for_each_active(|rel| {
-                    values[usize::from(rel) * count + at] = scores.0[usize::from(rel)] * q.boost;
+                    values[usize::from(rel) * count + at] = scores.0[usize::from(rel)] * factor;
                 });
             } else if let Some(expr) = &feature.derived {
                 surviving.for_each_active(|rel| {
@@ -6476,6 +6478,9 @@ fn sanitize_query_string_lowered(
 ) -> Query {
     match query {
         Query::Wildcard(ref w) => {
+            if w.field == "_id" {
+                return Query::MatchNone(crate::dsl::MatchNoneQuery {});
+            }
             if let Some((ft, _)) = qs_field_type(&w.field, segments, sec)
                 && !matches!(
                     ft,
@@ -6493,6 +6498,9 @@ fn sanitize_query_string_lowered(
             query
         }
         Query::Prefix(ref p) => {
+            if p.field == "_id" {
+                return Query::MatchNone(crate::dsl::MatchNoneQuery {});
+            }
             if let Some((ft, _)) = qs_field_type(&p.field, segments, sec)
                 && !matches!(
                     ft,
@@ -6508,6 +6516,12 @@ fn sanitize_query_string_lowered(
                 return Query::MatchNone(crate::dsl::MatchNoneQuery {});
             }
             query
+        }
+        Query::Regexp(ref r) if matches!(r.field.as_str(), "_id" | "_index") => {
+            Query::MatchNone(crate::dsl::MatchNoneQuery {})
+        }
+        Query::Fuzzy(ref f) if matches!(f.field.as_str(), "_id" | "_index") => {
+            Query::MatchNone(crate::dsl::MatchNoneQuery {})
         }
         Query::Range(ref r) => {
             if let Some((ft, df)) = qs_field_type(&r.field, segments, sec)
@@ -6567,11 +6581,11 @@ fn sanitize_query_string_lowered(
 }
 
 pub(crate) fn term_pattern_type_error(kind: &str, field: &str, field_type: &str) -> QuorixError {
-    // `_seq_no` is read like a `long` but is a field type of its own.
-    let field_type = if field == "_seq_no" {
-        "_seq_no"
-    } else {
-        field_type
+    // `_seq_no` is read like a `long` and `_routing` is stored under an internal name.
+    let (field, field_type) = match field {
+        "_seq_no" => ("_seq_no", "_seq_no"),
+        "_quorix_routing" => ("_routing", "_routing"),
+        _ => (field, field_type),
     };
     QuorixError::QueryShard {
         reason: format!(
@@ -11009,6 +11023,7 @@ impl PreparedShardPlan {
                     analyzers,
                     QueryExecOptions::default(),
                 )?;
+                let factor = if feature.is_script { 1.0 } else { sltr.boost };
                 for ((seg_idx, win), positions) in &windows {
                     let Some(segment) = segments.get(*seg_idx) else {
                         continue;
@@ -11029,7 +11044,7 @@ impl PreparedShardPlan {
                                     && (rel as usize) < MICRO_BATCH_DOCS
                                     && mask.is_set(rel as usize)
                                 {
-                                    out[pos][at] = scores.0[rel as usize] * sltr.boost;
+                                    out[pos][at] = scores.0[rel as usize] * factor;
                                 }
                             }
                             Ok(())

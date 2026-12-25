@@ -91,7 +91,7 @@ impl RaftDeltaReply {
         };
         Self::Err {
             kind,
-            message: err.to_string(),
+            message: err.formatted_reason().into_owned(),
             resource,
             index_uuid,
         }
@@ -275,4 +275,24 @@ fn clone_sorted<V: Clone>(map: &CoarseMap<String, Arc<V>>) -> BTreeMap<String, V
 
 fn arc_values<V>(map: BTreeMap<String, V>) -> CoarseMap<String, Arc<V>> {
     map.into_iter().map(|(k, v)| (k, Arc::new(v))).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_error_keeps_reason_without_type_prefix() {
+        let err = QuorixError::IllegalArgument {
+            reason: "alias [swap] has more than one write index [swap-a,swap-b]".to_owned(),
+        };
+        let reply = RaftDeltaReply::from_error(&err);
+        let restored = reply.into_result().expect_err("expected error");
+        assert_eq!(restored.status_code(), 400);
+        assert_eq!(restored.error_type(), "illegal_argument_exception");
+        assert_eq!(
+            restored.formatted_reason(),
+            "alias [swap] has more than one write index [swap-a,swap-b]"
+        );
+    }
 }

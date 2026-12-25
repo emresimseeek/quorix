@@ -487,7 +487,216 @@ pub(crate) fn interval_text(
         IntervalRule::Prefix(r) => format!("MultiTerm({}*)", r.prefix),
         IntervalRule::Wildcard(r) => format!("MultiTerm({})", r.pattern),
         IntervalRule::Fuzzy(r) => format!("MultiTerm({})", r.term),
-        IntervalRule::Regexp(r) => format!("MultiTerm({})", r.pattern),
+        IntervalRule::Regexp(r) => format!("MultiTerm({})", lucene_regexp_text(&r.pattern)),
+    }
+}
+
+/// Formats a pattern the way Lucene's `RegExp.toString()` does (for example `fo.*` -> `"fo"(.)*`).
+fn lucene_regexp_text(pattern: &str) -> String {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut parser = RegexpTextParser {
+        chars: &chars,
+        pos: 0,
+    };
+    parser.parse_union().unwrap_or_else(|| pattern.to_owned())
+}
+
+struct RegexpTextParser<'a> {
+    chars: &'a [char],
+    pos: usize,
+}
+
+impl RegexpTextParser<'_> {
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let ch = self.peek()?;
+        self.pos += 1;
+        Some(ch)
+    }
+
+    fn parse_union(&mut self) -> Option<String> {
+        let mut left = self.parse_intersection()?;
+        while self.peek() == Some('|') {
+            self.bump();
+            let right = self.parse_intersection()?;
+            left = format!("({left}|{right})");
+        }
+        Some(left)
+    }
+
+    fn parse_intersection(&mut self) -> Option<String> {
+        let mut left = self.parse_concat()?;
+        while self.peek() == Some('&') {
+            self.bump();
+            let right = self.parse_concat()?;
+            left = format!("({left}&{right})");
+        }
+        Some(left)
+    }
+
+    fn parse_concat(&mut self) -> Option<String> {
+        let mut out = String::new();
+        let mut literal = String::new();
+        let flush = |literal: &mut String, out: &mut String| {
+            if !literal.is_empty() {
+                if literal.chars().count() == 1 {
+                    out.push('\\');
+                    out.push_str(literal);
+                } else {
+                    out.push('"');
+                    out.push_str(literal);
+                    out.push('"');
+                }
+                literal.clear();
+            }
+        };
+        while let Some(ch) = self.peek() {
+            if matches!(ch, '|' | '&' | ')') {
+                break;
+            }
+            if let Some(single) = self.try_single_char_atom() {
+                let repeated = format!("\\{single}");
+                if let Some(wrapped) = self.apply_repeat(&repeated) {
+                    flush(&mut literal, &mut out);
+                    out.push_str(&wrapped);
+                } else {
+                    literal.push(single);
+                }
+            } else {
+                flush(&mut literal, &mut out);
+                let part = self.parse_complex_atom()?;
+                if let Some(wrapped) = self.apply_repeat(&part) {
+                    out.push_str(&wrapped);
+                } else {
+                    out.push_str(&part);
+                }
+            }
+        }
+        flush(&mut literal, &mut out);
+        Some(out)
+    }
+
+    fn try_single_char_atom(&mut self) -> Option<char> {
+        match self.peek()? {
+            '\\' => {
+                self.bump();
+                self.bump()
+            }
+            '.' | '@' | '#' | '(' | '[' | '~' | '"' | '*' | '+' | '?' | '{' => None,
+            ch => {
+                self.bump();
+                Some(ch)
+            }
+        }
+    }
+
+    fn parse_complex_atom(&mut self) -> Option<String> {
+        match self.bump()? {
+            '.' => Some(".".to_owned()),
+            '@' => Some("@".to_owned()),
+            '#' => Some("#".to_owned()),
+            '(' => {
+                let inner = self.parse_union()?;
+                if self.bump()? != ')' {
+                    return None;
+                }
+                Some(inner)
+            }
+            '"' => {
+                let mut s = String::new();
+                while let Some(ch) = self.bump() {
+                    if ch == '"' {
+                        return Some(format!("\"{s}\""));
+                    }
+                    s.push(ch);
+                }
+                None
+            }
+            '~' => {
+                let inner = self.parse_complex_or_single()?;
+                Some(format!("~({inner})"))
+            }
+            '[' => {
+                let mut out = String::from("[");
+                if self.peek() == Some('^') {
+                    return None;
+                }
+                while let Some(ch) = self.bump() {
+                    if ch == ']' {
+                        out.push(']');
+                        return Some(out);
+                    }
+                    let start = if ch == '\\' { self.bump()? } else { ch };
+                    out.push('\\');
+                    out.push(start);
+                    if self.peek() == Some('-') {
+                        self.bump();
+                        let end = match self.bump()? {
+                            '\\' => self.bump()?,
+                            other => other,
+                        };
+                        out.push('-');
+                        out.push('\\');
+                        out.push(end);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn parse_complex_or_single(&mut self) -> Option<String> {
+        if let Some(ch) = self.try_single_char_atom() {
+            Some(format!("\\{ch}"))
+        } else {
+            self.parse_complex_atom()
+        }
+    }
+
+    fn apply_repeat(&mut self, base: &str) -> Option<String> {
+        let mut current: Option<String> = None;
+        loop {
+            let next = match self.peek() {
+                Some('?') => {
+                    self.bump();
+                    format!("({})?", current.as_deref().unwrap_or(base))
+                }
+                Some('*') => {
+                    self.bump();
+                    format!("({})*", current.as_deref().unwrap_or(base))
+                }
+                Some('+') => {
+                    self.bump();
+                    format!("({}){{1,}}", current.as_deref().unwrap_or(base))
+                }
+                Some('{') => {
+                    self.bump();
+                    let mut spec = String::new();
+                    while let Some(ch) = self.bump() {
+                        if ch == '}' {
+                            break;
+                        }
+                        spec.push(ch);
+                    }
+                    let inner = current.as_deref().unwrap_or(base);
+                    if let Some((min, max)) = spec.split_once(',') {
+                        if max.is_empty() {
+                            format!("({inner}){{{min},}}")
+                        } else {
+                            format!("({inner}){{{min},{max}}}")
+                        }
+                    } else {
+                        format!("({inner}){{{spec},{spec}}}")
+                    }
+                }
+                _ => return current,
+            };
+            current = Some(next);
+        }
     }
 }
 

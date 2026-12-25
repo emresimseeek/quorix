@@ -52,8 +52,9 @@ use quorix_index::{
     SegmentMergeInfo, SegmentReader, TargetOptions, TieredMergePolicy, VersionType,
     evaluate_rollover_conditions, format_backing_index_name, format_rollover_alias_index_name,
     is_valid_timestamp_i64, is_valid_timestamp_str, merge_create_index_body,
-    parse_create_index_mapping, parse_create_index_mapping_lenient, parse_put_mapping_delta,
-    resolve_field_alias, resolve_targets, resolve_template, validate_data_stream_template,
+    parse_create_index_mapping, parse_create_index_mapping_from_template,
+    parse_create_index_mapping_lenient, parse_put_mapping_delta_with_knn, resolve_field_alias,
+    resolve_targets, resolve_template, validate_data_stream_template,
 };
 use quorix_query::{BoolQuery, Query, TotalHits, TotalHitsRelation, parse_query_dsl};
 use quorix_search::{
@@ -3020,6 +3021,7 @@ pub struct SingleNodeEngine {
     /// that the last scan of the indices for the rollup setting saw; zero before the first scan.
     pub(crate) rollup_flag_seen: AtomicU64,
     pub(crate) cluster_settings: RwLock<ClusterSettings>,
+    pub(crate) node_auto_create_index: RwLock<Option<String>>,
     pub(crate) allocation: crate::allocation::Ledger,
     pub(crate) async_searches: crate::async_search::AsyncSearchStore,
     pub(crate) coordinator: LocalSearchCoordinator,
@@ -3124,6 +3126,25 @@ impl SingleNodeEngine {
     /// Sets `cluster.remote.allowlist` for runtime-configured remote cluster addresses.
     pub fn set_remote_cluster_allowlist(&self, patterns: Vec<String>) {
         self.remote_cluster_runtime.set_allowlist(patterns);
+    }
+
+    /// Sets the node-level default for `action.auto_create_index`.
+    pub fn set_node_auto_create_index(&self, value: String) -> QuorixResult<()> {
+        crate::cluster_settings::parse_auto_create_value(&value)?;
+        *self
+            .node_auto_create_index
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Some(value);
+        Ok(())
+    }
+
+    /// Returns the node-level default for `action.auto_create_index`, if configured.
+    #[must_use]
+    pub fn node_auto_create_index(&self) -> Option<String> {
+        self.node_auto_create_index
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     /// Sets credentials loaded from node config file or environment for remote clusters.
@@ -3452,34 +3473,6 @@ impl SingleNodeEngine {
         crate::indices_ops::check_write_allowed(meta)
     }
 
-    /// Up-front write-block check for `_bulk` targets (returns top-level 403 cluster_block).
-    pub(crate) fn check_bulk_write_target(&self, index: &str) -> QuorixResult<()> {
-        let state = self.store.current_state();
-        let target_name = if let Some(ds) = state.data_stream(index) {
-            ds.current_write_index()
-                .map(str::to_owned)
-                .unwrap_or_else(|| index.to_owned())
-        } else {
-            // An alias without a write index fails the item, not the whole request.
-            match self.resolve_write_alias_target(index) {
-                Ok(target) => target.unwrap_or_else(|| index.to_owned()),
-                Err(QuorixError::IllegalArgument { .. }) => return Ok(()),
-                Err(err) => return Err(err),
-            }
-        };
-        let shard = self
-            .indices
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&target_name)
-            .cloned();
-        if let Some(shard) = shard {
-            let guard = Self::lock(&shard);
-            self.check_write_blocks(&guard.metadata)?;
-        }
-        Ok(())
-    }
-
     /// Creates an engine with default thread pools sized to available cores.
     pub fn new() -> QuorixResult<Arc<Self>> {
         let cores = std::thread::available_parallelism().map_or(2, std::num::NonZero::get);
@@ -3595,6 +3588,7 @@ impl SingleNodeEngine {
             persistence,
             indices: RwLock::new(BTreeMap::new()),
             cluster_settings: RwLock::new(ClusterSettings::default()),
+            node_auto_create_index: RwLock::new(None),
             allocation: crate::allocation::Ledger::new(),
             async_searches: crate::async_search::AsyncSearchStore::default(),
             coordinator: LocalSearchCoordinator::new(Arc::clone(&pools)),
@@ -4211,7 +4205,10 @@ impl SingleNodeEngine {
                             "analyzer [{analyzer}] has not been configured in mappings"
                         ),
                         index: Some(index_name.to_owned()),
-                        caused_by: None,
+                        caused_by: Some(Box::new(quorix_common::CausedBy::new(
+                            "illegal_argument_exception",
+                            format!("analyzer [{analyzer}] has not been configured in mappings"),
+                        ))),
                     });
                 }
                 if let Some(analyzer) = quorix_index::field_search_analyzer(field)
@@ -4222,7 +4219,10 @@ impl SingleNodeEngine {
                             "analyzer [{analyzer}] has not been configured in mappings"
                         ),
                         index: Some(index_name.to_owned()),
-                        caused_by: None,
+                        caused_by: Some(Box::new(quorix_common::CausedBy::new(
+                            "illegal_argument_exception",
+                            format!("analyzer [{analyzer}] has not been configured in mappings"),
+                        ))),
                     });
                 }
                 if !field.sub_fields.is_empty() {
@@ -4336,6 +4336,11 @@ impl SingleNodeEngine {
             (
                 parse_create_index_mapping(name, &merged_body)?,
                 parse_create_settings(&merged_body, self.default_replicas())?,
+            )
+        } else if strict {
+            (
+                parse_create_index_mapping_from_template(name, &merged_body)?,
+                parse_create_settings_lenient(&merged_body, self.default_replicas())?,
             )
         } else {
             (
@@ -4854,7 +4859,7 @@ impl SingleNodeEngine {
             .clone()
             .unwrap_or_else(|| quorix_common::DEFAULT_DATA_STREAM_TIMESTAMP_FIELD.to_owned());
         let merged_body = merge_create_index_body(&resolved, b"")?;
-        let mut mapping = parse_create_index_mapping_lenient(name, &merged_body)?;
+        let mut mapping = parse_create_index_mapping_from_template(name, &merged_body)?;
         ensure_timestamp_field_mapping(&mut mapping, &timestamp_field);
         let mut settings = parse_create_settings_lenient(&merged_body, self.default_replicas())?;
         quorix_index::resolve_field_similarities(
@@ -4998,7 +5003,7 @@ impl SingleNodeEngine {
             };
             let (mut mapping, mut settings) = if resolved.is_some() {
                 (
-                    parse_create_index_mapping_lenient(&new_backing_index, &merged_body)?,
+                    parse_create_index_mapping_from_template(&new_backing_index, &merged_body)?,
                     parse_create_settings_lenient(&merged_body, self.default_replicas())?,
                 )
             } else {
@@ -5321,7 +5326,13 @@ impl SingleNodeEngine {
     pub fn update_mapping(&self, name: &str, body: &[u8]) -> QuorixResult<Arc<IndexMetadata>> {
         let meta = self.index_metadata_from_state(name)?;
         crate::indices_ops::check_metadata_write_allowed(&meta)?;
-        let mut delta = parse_put_mapping_delta(name, meta.uuid, &meta.mapping, body)?;
+        let index_knn = meta
+            .settings
+            .extra
+            .get("index.knn")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        let mut delta =
+            parse_put_mapping_delta_with_knn(name, meta.uuid, &meta.mapping, body, index_knn)?;
         for group in &delta.groups {
             Self::validate_mapping_normalizers(name, &group.fields, &meta.settings.extra)?;
             crate::mapping_limits::check_update(&group.fields, &meta.settings)?;
@@ -5434,21 +5445,43 @@ impl SingleNodeEngine {
                     ),
                 });
             }
-        } else if let Some(key) = update
-            .extra
-            .keys()
-            .find(|key| crate::index_settings::is_final(key))
-        {
-            return Err(QuorixError::IllegalArgument {
-                reason: format!(
-                    "final index setting [{}], not updateable",
-                    if key.starts_with("index.") {
+        } else {
+            if let Some(key) = update
+                .extra
+                .keys()
+                .find(|key| crate::index_settings::is_final(key))
+            {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!(
+                        "final index setting [{}], not updateable",
+                        if key.starts_with("index.") {
+                            key.clone()
+                        } else {
+                            format!("index.{key}")
+                        }
+                    ),
+                });
+            }
+            let codec = update
+                .extra
+                .get("index.codec")
+                .or_else(|| update.extra.get("codec"))
+                .and_then(Option::as_deref)
+                .or_else(|| meta.settings.extra.get("index.codec").map(String::as_str));
+            for (key, value) in &update.extra {
+                if let Some(raw) = value.as_deref()
+                    && !crate::index_settings::is_dynamic(key)
+                    && !key.starts_with("__quorix_")
+                {
+                    let full = if key.starts_with("index.") {
                         key.clone()
                     } else {
                         format!("index.{key}")
-                    }
-                ),
-            });
+                    };
+                    crate::setting_values::validate_value_with_context(&full, raw, codec, false)?;
+                    crate::knn_handler::validate_knn_index_setting(key, raw)?;
+                }
+            }
         }
         if update.number_of_replicas.is_none()
             && ["index.auto_expand_replicas", "auto_expand_replicas"]
@@ -5796,14 +5829,18 @@ impl SingleNodeEngine {
     /// Refreshes `name`, making all buffered writes and tombstones visible to search.
     pub fn refresh_index(&self, name: &str) -> QuorixResult<()> {
         let shard = self.shard(name)?;
+        self.refresh_shard(&shard)
+    }
+
+    pub(crate) fn refresh_shard(&self, shard: &Arc<IndexShard>) -> QuorixResult<()> {
         let needs_compaction = {
-            let mut state = Self::lock(&shard);
+            let mut state = Self::lock(shard);
             crate::indices_ops::check_not_closed(&state.metadata)?;
-            Self::refresh_locked(&shard, &mut state, self.persistence.as_deref())?;
+            Self::refresh_locked(shard, &mut state, self.persistence.as_deref())?;
             Self::background_merge_wanted(&state)
         };
         if needs_compaction {
-            self.maybe_spawn_background_compaction(&shard);
+            self.maybe_spawn_background_compaction(shard);
         }
         Ok(())
     }
@@ -5823,19 +5860,23 @@ impl SingleNodeEngine {
     /// Flushes `name` (persists any newly flushed `.qseg` bundles and `commit_<gen>.qmeta`).
     pub fn flush_index(&self, name: &str) -> QuorixResult<()> {
         let shard = self.shard(name)?;
+        self.flush_shard(&shard)
+    }
+
+    pub(crate) fn flush_shard(&self, shard: &Arc<IndexShard>) -> QuorixResult<()> {
         let flush_started = Instant::now();
         let needs_compaction = {
-            let mut state = Self::lock(&shard);
+            let mut state = Self::lock(shard);
             crate::indices_ops::check_not_closed(&state.metadata)?;
             // An explicit flush also makes the deletes durable, so the WAL does not have to
             // replay them.
-            Self::refresh_locked_with(&shard, &mut state, self.persistence.as_deref(), true)?;
+            Self::refresh_locked_with(shard, &mut state, self.persistence.as_deref(), true)?;
             shard.flush_total.fetch_add(1, Ordering::Relaxed);
             shard.stats.on_flush(flush_started.elapsed());
             Self::background_merge_wanted(&state)
         };
         if needs_compaction {
-            self.maybe_spawn_background_compaction(&shard);
+            self.maybe_spawn_background_compaction(shard);
         }
         Ok(())
     }
@@ -7635,6 +7676,7 @@ impl SingleNodeEngine {
         if let Some(tpl) = resolve_template(&state, name)
             && tpl.data_stream.is_some()
         {
+            self.check_auto_create_in_state(&state, name)?;
             if !effective_create_only {
                 return Err(QuorixError::IllegalArgument {
                     reason: DATA_STREAM_CREATE_ONLY_ERR.to_owned(),
@@ -8494,6 +8536,19 @@ impl SingleNodeEngine {
             .zip(nested_field_vecs.iter())
             .map(|((raw, depth, _, _), fvec)| (raw.as_slice(), *depth, fvec.as_slice()))
             .collect();
+        let stored_buf: Option<Bytes> = {
+            let m = shard.mapping_snapshot.load();
+            if m.source_includes.is_empty() && m.source_excludes.is_empty() {
+                None
+            } else {
+                let filter = quorix_search::SourceFilter::Filtered {
+                    includes: m.source_includes.clone(),
+                    excludes: m.source_excludes.clone(),
+                };
+                crate::core_handler::project(&filter, &Bytes::copy_from_slice(canonical))?
+            }
+        };
+        let stored_source: &[u8] = stored_buf.as_deref().unwrap_or(canonical);
         let doc = DwptDocument {
             id: doc_id,
             op_type: if create_only {
@@ -8504,7 +8559,7 @@ impl SingleNodeEngine {
             concurrency,
             primary_term,
             fields: &fields,
-            raw_source: canonical,
+            raw_source: stored_source,
         };
         let _write = pool.begin_write();
         let wal_record = |seq_no: SeqNo, term: PrimaryTerm, version: u64| -> QuorixResult<()> {
@@ -8588,7 +8643,7 @@ impl SingleNodeEngine {
         state.pending.insert(
             res.id.clone(),
             PendingDoc {
-                source: Bytes::copy_from_slice(canonical),
+                source: stored_buf.unwrap_or_else(|| Bytes::copy_from_slice(canonical)),
                 routing: routing.map(str::to_owned),
             },
         );
@@ -13822,6 +13877,11 @@ pub(crate) fn lookup_mapping_field<'a>(
     mapping: &'a IndexMapping,
     path: &str,
 ) -> Option<&'a FieldMapping> {
+    if path.ends_with('.')
+        && let Some(exact) = mapping.fields.get(path)
+    {
+        return Some(exact);
+    }
     let mut parts = path.split('.');
     let first = parts.next()?;
     let mut cur = mapping.fields.get(first)?;

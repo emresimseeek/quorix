@@ -13,12 +13,14 @@ use quorix_common::{
     ClusterStateDelta, FieldMapping, FieldType, IndexMetadata, IndexSettings, IndexSettingsUpdate,
     QuorixError, QuorixResult, SecurityContext, wildcard_match,
 };
-use quorix_index::{SegmentReader, render_mapping_json};
+use quorix_index::{SegmentReader, render_mapping_json_with_analyzers};
 use quorix_query::{Query, parse_query_dsl};
 use quorix_search::ScoreExplanation;
 
-use crate::engine::{RefreshPolicy, SingleNodeEngine, WriteOptions, validate_index_name};
-use crate::json_out::{write_i64, write_key, write_u64};
+use crate::engine::{
+    IndexShard, RefreshPolicy, SingleNodeEngine, WriteOptions, validate_index_name,
+};
+use crate::json_out::{write_i64, write_json_str, write_key, write_u64};
 
 /// Sentinel prefix used on `QuorixError::IllegalArgument` when rejecting ops on a closed index
 /// so [`crate::admin_handler::UnifiedHttpHandler`] can emit the exact OpenSearch
@@ -160,6 +162,168 @@ pub(crate) fn check_delete_index_allowed(meta: &IndexMetadata) -> QuorixResult<(
 pub struct ForceMergeOutcome {
     pub shards_total: u64,
     pub shards_successful: u64,
+}
+
+/// One shard failure returned inside `_shards.failures` for broadcast maintenance operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ShardOpFailure {
+    pub(crate) index: String,
+    pub(crate) shard: u32,
+    pub(crate) node: String,
+    pub(crate) status: u16,
+    pub(crate) error_type: String,
+    pub(crate) reason: String,
+}
+
+/// Outcome of a broadcast shard maintenance operation (`_refresh`, `_flush`, `_forcemerge`,
+/// `_cache/clear`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct BroadcastShardsResult {
+    pub(crate) total: u64,
+    pub(crate) successful: u64,
+    pub(crate) failures: Vec<ShardOpFailure>,
+}
+
+impl BroadcastShardsResult {
+    /// Returns HTTP 200 unless at least one real shard failure occurred.
+    pub(crate) fn status_code(&self) -> hyper::StatusCode {
+        self.failures
+            .first()
+            .and_then(|f| hyper::StatusCode::from_u16(f.status).ok())
+            .unwrap_or(hyper::StatusCode::OK)
+    }
+
+    /// Writes `{"_shards":{"total":...,"successful":...,"failed":...[,"failures":[...]]}}`.
+    pub(crate) fn write_json(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(b"{\"_shards\":{\"total\":");
+        write_u64(out, self.total);
+        out.extend_from_slice(b",\"successful\":");
+        write_u64(out, self.successful);
+        out.extend_from_slice(b",\"failed\":");
+        write_u64(out, self.failures.len() as u64);
+        if !self.failures.is_empty() {
+            out.extend_from_slice(b",\"failures\":[");
+            for (i, failure) in self.failures.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                out.extend_from_slice(b"{\"shard\":");
+                write_u64(out, u64::from(failure.shard));
+                out.extend_from_slice(b",\"index\":");
+                write_json_str(out, &failure.index);
+                out.extend_from_slice(b",\"node\":");
+                write_json_str(out, &failure.node);
+                out.extend_from_slice(b",\"reason\":{\"type\":");
+                write_json_str(out, &failure.error_type);
+                out.extend_from_slice(b",\"reason\":");
+                write_json_str(out, &failure.reason);
+                out.extend_from_slice(b"}}");
+            }
+            out.push(b']');
+        }
+        out.extend_from_slice(b"}}");
+    }
+
+    /// Converts the result to a JSON value for asynchronous task results.
+    pub(crate) fn to_json(&self) -> serde_json::Value {
+        let mut out = Vec::with_capacity(96);
+        self.write_json(&mut out);
+        serde_json::from_slice(&out).unwrap_or_else(|_| {
+            serde_json::json!({
+                "_shards": {
+                    "total": self.total,
+                    "successful": self.successful,
+                    "failed": self.failures.len(),
+                }
+            })
+        })
+    }
+}
+
+/// Errors that match OpenSearch `TransportActions.isShardNotAvailableException`: the copy is not
+/// started here or disappeared, so it is skipped rather than reported as a shard failure.
+fn is_shard_not_available(err: &QuorixError) -> bool {
+    matches!(
+        err,
+        QuorixError::NoLocalCopy { .. }
+            | QuorixError::IndexNotFound { .. }
+            | QuorixError::NoShardAvailable { .. }
+    )
+}
+
+/// Runs `op` on every started (or relocating) local shard copy of `targets`. Missing or unstarted
+/// copies are skipped so one missing index never hides the results of the other indices on this
+/// node; real per-shard errors are recorded in `_shards.failures`.
+pub(crate) fn run_broadcast_shards<F>(
+    engine: &SingleNodeEngine,
+    targets: &[String],
+    primary_only: bool,
+    reject_closed: bool,
+    mut op: F,
+) -> QuorixResult<BroadcastShardsResult>
+where
+    F: FnMut(&Arc<IndexShard>) -> QuorixResult<()>,
+{
+    let view = crate::cluster_view::ClusterView::of(engine);
+    if reject_closed {
+        for name in targets {
+            if let Some(meta) = view.state.index_by_name(name) {
+                check_not_closed(meta)?;
+            }
+        }
+    }
+    let mut result = BroadcastShardsResult {
+        total: view.local_primary_total_copies(targets, primary_only),
+        successful: 0,
+        failures: Vec::new(),
+    };
+    let node_id = view.local.id.as_str().to_owned();
+    for name in targets {
+        let shard_ids: Vec<u32> = match view.started_shards_on_local(name, primary_only) {
+            Some(ids) if ids.is_empty() => continue,
+            Some(ids) => ids,
+            None => {
+                let count = view
+                    .index(name)
+                    .map_or(1, |index| index.number_of_shards.max(1));
+                (0..count).collect()
+            }
+        };
+        let shard = match engine.shard(name) {
+            Ok(shard) => shard,
+            Err(err) if is_shard_not_available(&err) => continue,
+            Err(err) => {
+                for shard_id in shard_ids {
+                    result.failures.push(ShardOpFailure {
+                        index: name.clone(),
+                        shard: shard_id,
+                        node: node_id.clone(),
+                        status: err.status_code(),
+                        error_type: err.error_type().to_owned(),
+                        reason: err.formatted_reason().into_owned(),
+                    });
+                }
+                continue;
+            }
+        };
+        match op(&shard) {
+            Ok(()) => result.successful += shard_ids.len() as u64,
+            Err(err) if is_shard_not_available(&err) => {}
+            Err(err) => {
+                for shard_id in shard_ids {
+                    result.failures.push(ShardOpFailure {
+                        index: name.clone(),
+                        shard: shard_id,
+                        node: node_id.clone(),
+                        status: err.status_code(),
+                        error_type: err.error_type().to_owned(),
+                        reason: err.formatted_reason().into_owned(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(result)
 }
 
 /// Result of `indices.resolve_index`.
@@ -673,9 +837,15 @@ fn build_resize_create_body(
     }
     let mut body = Map::new();
     body.insert("settings".into(), Value::Object(settings));
+    let (has_ds, has_dsq) = crate::templates_handler::default_search_analyzer_flags(&src.extra);
     body.insert(
         "mappings".into(),
-        serde_json::from_str(&render_mapping_json(&source_meta.mapping)?).unwrap_or(Value::Null),
+        serde_json::from_str(&render_mapping_json_with_analyzers(
+            &source_meta.mapping,
+            has_ds,
+            has_dsq,
+        )?)
+        .unwrap_or(Value::Null),
     );
     if let Some(aliases) = &request.aliases {
         body.insert("aliases".into(), aliases.clone());

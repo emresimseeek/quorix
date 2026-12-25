@@ -37,9 +37,50 @@ pub(super) fn boundaries_u16(text: &str, scanner: BoundaryScanner) -> Vec<i64> {
             }
         }
         out.sort_unstable();
+    } else if scanner == BoundaryScanner::Word {
+        adjust_jdk_word_boundaries(text, &mut out);
     }
     out.dedup();
     out
+}
+
+/// Adjusts ICU4X word breaks to match OpenJDK `BreakIterator.getWordInstance(Locale.ROOT)`:
+/// curly quotes and mid-word punctuation outside `[:Pd::Pc:\u00ad\u2027"'\\.]` split words, while
+/// dashes (`Pd`) between alphanumeric characters keep them joined.
+fn adjust_jdk_word_boundaries(text: &str, out: &mut Vec<i64>) {
+    let chars: Vec<(i64, char)> = text
+        .chars()
+        .scan(0_i64, |units, ch| {
+            let start = *units;
+            *units += ch.len_utf16() as i64;
+            Some((start, ch))
+        })
+        .collect();
+    let mut drop_offsets: Vec<i64> = Vec::new();
+    for (idx, &(pos, ch)) in chars.iter().enumerate() {
+        let len = ch.len_utf16() as i64;
+        match ch {
+            '\u{003A}' | '\u{00B7}' | '\u{055A}' | '\u{2018}' | '\u{2019}' | '\u{201B}'
+            | '\u{201C}' | '\u{201D}' | '\u{2024}' | '\u{2032}' | '\u{FF07}' => {
+                out.push(pos);
+                out.push(pos + len);
+            }
+            '-' | '\u{2010}' | '\u{2011}' | '\u{2013}' | '\u{2014}'
+                if idx > 0
+                    && idx + 1 < chars.len()
+                    && chars[idx - 1].1.is_alphanumeric()
+                    && chars[idx + 1].1.is_alphanumeric() =>
+            {
+                drop_offsets.push(pos);
+                drop_offsets.push(pos + len);
+            }
+            _ => {}
+        }
+    }
+    if !drop_offsets.is_empty() {
+        out.retain(|off| !drop_offsets.contains(off));
+    }
+    out.sort_unstable();
 }
 
 /// Last break before `offset`, or the first one.

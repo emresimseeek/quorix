@@ -1,7 +1,7 @@
-# Release PGO + LLVM BOLT Pipeline
+# Release PGO Pipeline
 
-Reproducible release builds for `quorix` using cargo-pgo (profile-guided optimization) and
-LLVM BOLT (binary layout optimization), with enforced platform portability contracts.
+Reproducible release builds for `quorix` using cargo-pgo (profile-guided optimization), with
+enforced platform portability contracts.
 
 ## Targets
 
@@ -13,7 +13,7 @@ LLVM BOLT (binary layout optimization), with enforced platform portability contr
 
 ## Pipeline Stages
 
-`scripts/release/build-pgo-bolt.sh` runs four reproducible stages:
+`scripts/release/build-pgo.sh` runs three reproducible stages:
 
 1. **instrument** — `cargo pgo instrument build` with `-Cprofile-generate` and deterministic
    flags (`SOURCE_DATE_EPOCH`, `--remap-path-prefix`, `-C target-cpu=...`).
@@ -22,24 +22,14 @@ LLVM BOLT (binary layout optimization), with enforced platform portability contr
    workloads, then drains it with `SIGTERM` to flush profiles.
 3. **pgo-optimize** — `cargo pgo optimize build` merges `.profraw` and rebuilds with
    `-Cprofile-use`.
-4. **llvm-bolt** — `cargo pgo bolt build --with-pgo`, a BOLT training pass using the same
-   workload driver, then `cargo pgo bolt optimize --with-pgo`. `--skip-bolt` leaves this stage out; the
-   release does so, because the build container has no package with `llvm-bolt`.
 
 Each binary is checked by `scripts/release/verify-portability.sh`, stripped and written as
 `dist/release/quorix-<TARGET>` with a sibling `quorix-<TARGET>.sha256`.
-
-## Comparing Binaries
-
-`scripts/release/compare-binaries.py before=<BINARY> after=<BINARY>` runs the same ingest and queries against each binary
-in turns and prints the medians of clock and processor time. The workflow `BOLT Trial` uses it on the binaries with
-symbols of an earlier pipeline run to show what `llvm-bolt` adds after PGO.
 
 ## Prerequisites
 
 - Rust `1.100.1` with the `llvm-tools-preview` component (`llvm-profdata`).
 - `cargo-pgo`: `cargo install cargo-pgo --version 0.3.0 --locked`.
-- `llvm-bolt` and `merge-fdata` from a recent LLVM build, unless `--skip-bolt` is given.
 - `python3` and `curl` for the training workload.
 - Linux glibc targets must build inside a glibc 2.28 environment such as
   `quay.io/pypa/manylinux_2_28_x86_64` or `quay.io/pypa/manylinux_2_28_aarch64`.
@@ -49,22 +39,22 @@ symbols of an earlier pipeline run to show what `llvm-bolt` adds after PGO.
 
 ```bash
 # x86_64 Linux glibc (run inside manylinux_2_28)
-scripts/release/build-pgo-bolt.sh \
+scripts/release/build-pgo.sh \
   --target x86_64-unknown-linux-gnu \
   --out-dir dist/release
 
 # aarch64 Linux glibc (run inside manylinux_2_28_aarch64)
-JEMALLOC_SYS_WITH_LG_PAGE=16 scripts/release/build-pgo-bolt.sh \
+JEMALLOC_SYS_WITH_LG_PAGE=16 scripts/release/build-pgo.sh \
   --target aarch64-unknown-linux-gnu \
   --out-dir dist/release
 
 # x86_64 Linux musl static
-scripts/release/build-pgo-bolt.sh \
+scripts/release/build-pgo.sh \
   --target x86_64-unknown-linux-musl \
   --out-dir dist/release
 
-# Dry run to inspect all four stage commands
-scripts/release/build-pgo-bolt.sh --target x86_64-unknown-linux-gnu --dry-run
+# Dry run to inspect all three stage commands
+scripts/release/build-pgo.sh --target x86_64-unknown-linux-gnu --dry-run
 ```
 
 Useful environment overrides: `QUORIX_TRAIN_DOCS`, `QUORIX_TRAIN_ITERATIONS`,
@@ -110,7 +100,7 @@ live portability check against a local `quorix` binary when one is present
 
 ## CI Workflow
 
-`.github/workflows/release-pgo-bolt.yml` has no automatic triggers: it runs on `workflow_dispatch`
+`.github/workflows/release-pgo.yml` has no automatic triggers: it runs on `workflow_dispatch`
 or when called from `release.yml` on a version tag. It fans out across all three targets, builds inside
 `manylinux_2_28` containers for glibc targets, runs portability verification, verifies
 SHA-256 checksums, and uploads per-target binaries plus a combined `SHA256SUMS` artifact.
@@ -118,7 +108,7 @@ SHA-256 checksums, and uploads per-target binaries plus a combined `SHA256SUMS` 
 Manual dispatch:
 
 ```bash
-gh workflow run release-pgo-bolt.yml -f train_docs=2000 -f train_iterations=25
+gh workflow run release-pgo.yml -f train_docs=2000 -f train_iterations=25
 ```
 
 ## Release trial

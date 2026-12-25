@@ -54,11 +54,7 @@ fn date_format_of(
 /// Glob match with `*` (any run), `?` (one character) and `\\` escapes, over whole strings.
 pub(crate) fn glob_matches(pattern: &str, text: &str, case_insensitive: bool) -> bool {
     fn fold(c: char, ci: bool) -> char {
-        if ci {
-            c.to_lowercase().next().unwrap_or(c)
-        } else {
-            c
-        }
+        if ci { c.to_ascii_lowercase() } else { c }
     }
     let pat: Vec<char> = pattern.chars().collect();
     let txt: Vec<char> = text.chars().collect();
@@ -170,6 +166,57 @@ fn normalizer_of(
         let fid = segment.field_id_by_name(field, sec)?;
         segment.keyword_normalizer(fid, sec)
     })
+}
+
+/// Normalizes literal runs of a wildcard pattern with `filters`, leaving `*`, `?` and `\x`
+/// escapes verbatim (mirrors OpenSearch `StringFieldType.normalizeWildcardPattern`).
+pub(crate) fn normalize_wildcard_pattern<'a>(pattern: &'a str, filters: &str) -> Cow<'a, str> {
+    if filters.is_empty() {
+        return Cow::Borrowed(pattern);
+    }
+    let bytes = pattern.as_bytes();
+    let mut out = String::with_capacity(pattern.len());
+    let mut changed = false;
+    let mut run_start = 0_usize;
+    let mut i = 0_usize;
+    let flush = |chunk: &str, out: &mut String, changed: &mut bool| {
+        if !chunk.is_empty() {
+            let norm = quorix_index::apply_normalizer_filters(filters, Cow::Borrowed(chunk));
+            if matches!(norm, Cow::Owned(_)) {
+                *changed = true;
+            }
+            out.push_str(&norm);
+        }
+    };
+    while i < bytes.len() {
+        match bytes[i] {
+            b'*' | b'?' => {
+                flush(&pattern[run_start..i], &mut out, &mut changed);
+                out.push(bytes[i] as char);
+                i += 1;
+                run_start = i;
+            }
+            b'\\' => {
+                flush(&pattern[run_start..i], &mut out, &mut changed);
+                let end = if i + 1 < bytes.len() {
+                    let ch = pattern[i + 1..].chars().next().map_or(0, char::len_utf8);
+                    i + 1 + ch
+                } else {
+                    bytes.len()
+                };
+                out.push_str(&pattern[i..end]);
+                i = end;
+                run_start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    flush(&pattern[run_start..], &mut out, &mut changed);
+    if changed {
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(pattern)
+    }
 }
 
 /// Literal `text` read the way the normalizer of `field` indexes values, borrowed when the
@@ -564,7 +611,30 @@ pub(crate) fn lower_typed_leaf(
         return Ok(lowered);
     }
     reject_unfit_text(&query, segments, sec)?;
+    if let Some(meta_answer) = lower_metadata_leaf(&query)? {
+        return Ok(meta_answer);
+    }
     match &query {
+        Query::Prefix(q) => {
+            if let Some(filters) = normalizer_of(&q.field, segments, sec)
+                && let Cow::Owned(normal) =
+                    quorix_index::apply_normalizer_filters(&filters, Cow::Borrowed(&q.value))
+            {
+                let mut out = q.clone();
+                out.value = normal;
+                return Ok(Query::Prefix(out));
+            }
+        }
+        Query::Wildcard(q) => {
+            // OpenSearch normalizes wildcard patterns on keyword fields even with `case_insensitive`.
+            if let Some(filters) = normalizer_of(&q.field, segments, sec)
+                && let Cow::Owned(normal) = normalize_wildcard_pattern(&q.value, &filters)
+            {
+                let mut out = q.clone();
+                out.value = normal;
+                return Ok(Query::Wildcard(out));
+            }
+        }
         Query::Term(q) => {
             let Some(field_type) = field_type_of(&q.field, segments, sec) else {
                 return Ok(query);
@@ -757,6 +827,75 @@ fn exact_leaf(
         return Some(term_leaf(field, token, boost));
     }
     None
+}
+
+/// Handles `_id`, `_index`, and `_routing` (mapped internally to `_quorix_routing`) query rules
+/// matching OpenSearch 3.10.1's `IdFieldMapper`, `IndexFieldMapper`, and `RoutingFieldMapper`.
+fn lower_metadata_leaf(query: &Query) -> QuorixResult<Option<Query>> {
+    let phrase_prefix_err = |field: &str| {
+        Err(QuorixError::query_creation_failed(
+            QuorixError::QueryShard {
+                reason: format!(
+                    "Can only use phrase prefix queries on text fields - not on [{field}] which is of type [{field}]"
+                ),
+                cause: None,
+            },
+        ))
+    };
+    let pattern_err = |kind: &str, field: &str| {
+        Err(QuorixError::query_creation_failed(
+            crate::exec::term_pattern_type_error(kind, field, field),
+        ))
+    };
+    match query {
+        Query::Match(q) if q.field == "_id" => {
+            if q.query.is_empty() {
+                return Err(QuorixError::query_creation_failed(
+                    QuorixError::IllegalArgument {
+                        reason: "Ids can't be empty".to_owned(),
+                    },
+                ));
+            }
+            Ok(Some(Query::Ids(crate::dsl::IdsQuery {
+                values: vec![q.query.clone()],
+                boost: q.boost,
+            })))
+        }
+        Query::MatchPhrase(q) if q.field == "_id" => {
+            if q.query.is_empty() {
+                return Err(QuorixError::query_creation_failed(
+                    QuorixError::IllegalArgument {
+                        reason: "Ids can't be empty".to_owned(),
+                    },
+                ));
+            }
+            Ok(Some(Query::Ids(crate::dsl::IdsQuery {
+                values: vec![q.query.clone()],
+                boost: q.boost,
+            })))
+        }
+        Query::MatchPhrasePrefix(q) => match q.field.as_str() {
+            "_id" => phrase_prefix_err("_id"),
+            "_index" => phrase_prefix_err("_index"),
+            "_routing" | "_quorix_routing" => phrase_prefix_err("_routing"),
+            _ => Ok(None),
+        },
+        Query::MatchBoolPrefix(q)
+            if matches!(
+                q.field.as_str(),
+                "_id" | "_index" | "_routing" | "_quorix_routing"
+            ) =>
+        {
+            Ok(Some(Query::match_none()))
+        }
+        Query::Prefix(q) if q.field == "_id" => pattern_err("prefix", "_id"),
+        Query::Wildcard(q) if q.field == "_id" => pattern_err("wildcard", "_id"),
+        Query::Regexp(q) if q.field == "_id" => pattern_err("regexp", "_id"),
+        Query::Regexp(q) if q.field == "_index" => pattern_err("regexp", "_index"),
+        Query::Fuzzy(q) if q.field == "_id" => pattern_err("fuzzy", "_id"),
+        Query::Fuzzy(q) if q.field == "_index" => pattern_err("fuzzy", "_index"),
+        _ => Ok(None),
+    }
 }
 
 fn lower_match(

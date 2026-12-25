@@ -5,8 +5,27 @@ use quorix_common::QuorixError;
 
 /// Whether `err`, raised while the search body was parsed, is one OpenSearch raises on the shards.
 pub(crate) fn raised_on_shards(err: &QuorixError) -> bool {
-    matches!(err, QuorixError::IllegalArgument { reason }
-        if reason.starts_with("Failed to parse rewrite_method ["))
+    match err {
+        QuorixError::IllegalArgument { reason } => {
+            let is_geo_box_range = (reason.starts_with("top latitude is invalid: ")
+                || reason.starts_with("bottom latitude is invalid: ")
+                || reason.starts_with("left longitude is invalid: ")
+                || reason.starts_with("right longitude is invalid: "))
+                && !reason.ends_with(": NaN");
+            reason.starts_with("Failed to parse rewrite_method [")
+                || reason == "couldn't validate latitude/ longitude values"
+                || is_geo_box_range
+                || ((reason.starts_with("illegal latitude value [")
+                    || reason.starts_with("illegal longitude value ["))
+                    && reason.ends_with(" for [geo_polygon]"))
+        }
+        QuorixError::ParseException { reason, .. } => {
+            (reason.starts_with("illegal latitude value [")
+                || reason.starts_with("illegal longitude value ["))
+                && reason.contains(" for [GeoDistanceSort] for field [")
+        }
+        _ => false,
+    }
 }
 
 /// The failure the shards report for a parse failure that [`raised_on_shards`] accepts.
@@ -29,5 +48,22 @@ mod tests {
         }));
         let failure = shard_failure(rewrite);
         assert!(matches!(failure, QuorixError::QueryShard { .. }));
+        assert!(raised_on_shards(&QuorixError::IllegalArgument {
+            reason: "top latitude is invalid: 95.0".to_owned(),
+        }));
+        assert!(!raised_on_shards(&QuorixError::IllegalArgument {
+            reason: "right longitude is invalid: NaN".to_owned(),
+        }));
+        assert!(raised_on_shards(&QuorixError::IllegalArgument {
+            reason: "couldn't validate latitude/ longitude values".to_owned(),
+        }));
+        assert!(raised_on_shards(&QuorixError::IllegalArgument {
+            reason: "illegal latitude value [91.0] for [geo_polygon]".to_owned(),
+        }));
+        assert!(raised_on_shards(&QuorixError::ParseException {
+            reason: "illegal longitude value [181.0] for [GeoDistanceSort] for field [g]."
+                .to_owned(),
+            caused_by: None,
+        }));
     }
 }
