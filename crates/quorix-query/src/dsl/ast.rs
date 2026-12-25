@@ -1353,6 +1353,8 @@ impl ScoreFunctionKind {
 pub struct ScoreFunction {
     /// Optional filter restricting which documents this function applies to.
     pub filter: Option<Query>,
+    /// Optional `_name` of `filter`, emitted in `function_score` explanations.
+    pub filter_name: Option<String>,
     /// Optional constant weight (multiplies `kind` score if present, otherwise stands alone).
     pub weight: Option<f32>,
     /// Optional concrete scoring function (`random_score`, `field_value_factor`, or decay).
@@ -1373,7 +1375,10 @@ impl ScoreFunction {
             (Some(a), Some(b)) => a.canonical_eq(b),
             _ => false,
         };
-        filter_eq && self.weight.map(f32::to_bits) == other.weight.map(f32::to_bits) && kind_eq
+        filter_eq
+            && self.filter_name == other.filter_name
+            && self.weight.map(f32::to_bits) == other.weight.map(f32::to_bits)
+            && kind_eq
     }
 }
 

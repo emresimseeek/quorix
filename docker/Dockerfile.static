@@ -6,7 +6,7 @@
 # Note: `ort` (ONNX Runtime dynamic dlopen) MUST remain disabled on musl static builds.
 # Runs as numeric non-root UID/GID 1000:1000 FROM scratch.
 
-ARG QUORIX_VERSION=1.0.4
+ARG QUORIX_VERSION=1.0.5
 
 # ---------------------------------------------------------------------------------------
 # Stage 1: static musl build stage

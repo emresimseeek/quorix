@@ -515,10 +515,20 @@ fn parse_sort_value(
                                         "Only geohashes of type string supported for field [{other}]"
                                     )));
                                 }
-                                _ => {
-                                    return Err(parse_err(format!(
-                                        "[_geo_distance] does not support [{other}]"
+                                _ if matches!(opt.value, ArenaValue::Null) => {
+                                    return Err(illegal(format!(
+                                        "[_geo_distance] does not support null value for [{other}]"
                                     )));
+                                }
+                                _ => {
+                                    return Err(QuorixError::Parsing {
+                                        reason: format!(
+                                            "[_geo_distance] does not support [{other}]"
+                                        ),
+                                        line: Some(1),
+                                        col: None,
+                                        caused_by: None,
+                                    });
                                 }
                             },
                         }
@@ -587,7 +597,11 @@ fn parse_sort_value(
                         match mode.to_ascii_lowercase().as_str() {
                             "min" => geo_spec = geo_spec.with_mode(SortMode::Min),
                             "max" => geo_spec = geo_spec.with_mode(SortMode::Max),
-                            "sum" => geo_spec = geo_spec.with_mode(SortMode::Sum),
+                            "sum" => {
+                                return Err(illegal(
+                                    "sort_mode [sum] isn't supported for sorting by geo distance",
+                                ));
+                            }
                             "avg" => geo_spec = geo_spec.with_mode(SortMode::Avg),
                             "median" => geo_spec = geo_spec.with_mode(SortMode::Median),
                             _ => {}

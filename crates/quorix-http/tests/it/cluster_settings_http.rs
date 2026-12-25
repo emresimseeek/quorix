@@ -74,6 +74,10 @@ fn breakers() -> CircuitBreakerRegistry {
 }
 
 async fn node() -> Node {
+    node_with_auto_create(None).await
+}
+
+async fn node_with_auto_create(auto_create: Option<&str>) -> Node {
     let config = HttpServerConfig::default()
         .with_bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
         .with_header_read_timeout(Duration::from_secs(5));
@@ -83,6 +87,11 @@ async fn node() -> Node {
         .expect("bind");
     let addr = server.local_addr();
     let engine = SingleNodeEngine::new().expect("engine");
+    if let Some(value) = auto_create {
+        engine
+            .set_node_auto_create_index(value.to_owned())
+            .expect("node default");
+    }
     let handler = Arc::new(UnifiedHttpHandler::new(engine, info));
     let handle = server.start(handler);
     Node {
@@ -510,6 +519,107 @@ async fn auto_create_index_decides_which_writes_create_indices() {
         error_of(&bad).1,
         "Can't parse [logs-*,] for setting [action.auto_create_index] must be either [true, false, or a comma separated list of index patterns]"
     );
+    n.shutdown().await;
+}
+
+#[tokio::test]
+async fn auto_create_index_applies_to_bulk_node_default_and_data_streams() {
+    let n = node_with_auto_create(Some("+logs-*,-*")).await;
+    assert_eq!(n.put("/kept", "{}").await.status, StatusCode::OK);
+    let defaults = n.get("/_cluster/settings?include_defaults=true").await;
+    assert_eq!(
+        defaults.json()["defaults"]["action"]["auto_create_index"],
+        json!("+logs-*,-*")
+    );
+
+    // Data stream template does not bypass action.auto_create_index.
+    let tpl = n
+        .put(
+            "/_index_template/ds-tpl",
+            r#"{"index_patterns":["metrics-*"],"data_stream":{},"priority":500}"#,
+        )
+        .await;
+    assert_eq!(tpl.status, StatusCode::OK, "{}", tpl.text());
+
+    // Node default allows logs-*, refuses other and metrics-1.
+    let bulk = n
+        .post(
+            "/_bulk",
+            concat!(
+                r#"{"index":{"_index":"swap","_id":"1"}}"#,
+                "\n",
+                r#"{"a":1}"#,
+                "\n",
+                r#"{"create":{"_index":"metrics-1","_id":"2"}}"#,
+                "\n",
+                r#"{"@timestamp":"2026-01-01T00:00:00Z"}"#,
+                "\n",
+                r#"{"index":{"_index":"logs-ok","_id":"3"}}"#,
+                "\n",
+                r#"{"a":3}"#,
+                "\n",
+                r#"{"index":{"_index":"kept","_id":"4"}}"#,
+                "\n",
+                r#"{"a":4}"#,
+                "\n",
+                r#"{"index":{"_index":"logs-ra","_id":"5","require_alias":true}}"#,
+                "\n",
+                r#"{"a":5}"#,
+                "\n",
+            ),
+        )
+        .await;
+    assert_eq!(bulk.status, StatusCode::OK, "{}", bulk.text());
+    let body = bulk.json();
+    assert_eq!(body["errors"], json!(true), "{body}");
+    assert_eq!(body["items"][0]["index"]["status"], json!(404));
+    assert_eq!(
+        body["items"][0]["index"]["error"]["type"],
+        json!("index_not_found_exception")
+    );
+    assert_eq!(body["items"][1]["create"]["status"], json!(404));
+    assert_eq!(body["items"][2]["index"]["status"], json!(201));
+    assert_eq!(body["items"][3]["index"]["status"], json!(201));
+    assert_eq!(body["items"][4]["index"]["status"], json!(404));
+    assert!(
+        body["items"][4]["index"]["error"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("require_alias")
+    );
+    assert_eq!(
+        n.send("HEAD", "/swap", "").await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        n.send("HEAD", "/metrics-1", "").await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        n.send("HEAD", "/logs-ra", "").await.status,
+        StatusCode::NOT_FOUND
+    );
+
+    // Persistent false overrides node default, and resetting falls back to node default.
+    set(&n, r#"{"persistent":{"action.auto_create_index":false}}"#).await;
+    let upd = n
+        .post(
+            "/logs-new/_update/1",
+            r#"{"doc":{"a":1},"doc_as_upsert":true}"#,
+        )
+        .await;
+    assert_eq!(upd.status, StatusCode::NOT_FOUND, "{}", upd.text());
+    let reindex = n
+        .post(
+            "/_reindex",
+            r#"{"source":{"index":"kept"},"dest":{"index":"logs-new"}}"#,
+        )
+        .await;
+    assert_eq!(reindex.status, StatusCode::NOT_FOUND, "{}", reindex.text());
+
+    set(&n, r#"{"persistent":{"action.auto_create_index":null}}"#).await;
+    let allowed = n.put("/logs-again/_doc/1", r#"{"a":1}"#).await;
+    assert_eq!(allowed.status, StatusCode::CREATED, "{}", allowed.text());
     n.shutdown().await;
 }
 

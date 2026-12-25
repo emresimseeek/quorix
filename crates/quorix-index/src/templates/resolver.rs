@@ -76,13 +76,16 @@ pub fn resolve_template(state: &ClusterState, index_name: &str) -> Option<Resolv
     let mut aliases: BTreeMap<String, AliasDefinition> = BTreeMap::new();
     let mut matched_legacy = Vec::with_capacity(legacy.len());
 
-    for tpl in legacy {
+    for tpl in &legacy {
         matched_legacy.push(tpl.name.clone());
         merge_opt_settings(&mut settings, tpl.settings_json.as_deref());
-        merge_opt_json_obj(&mut mappings, tpl.mappings_json.as_deref());
         for (alias_name, def) in &tpl.aliases {
             aliases.insert(alias_name.clone(), def.clone());
         }
+    }
+    // OpenSearch applies legacy templates from highest order down to lowest using mergeDefaults.
+    for tpl in legacy.iter().rev() {
+        merge_opt_v1_mapping(&mut mappings, tpl.mappings_json.as_deref());
     }
 
     Some(ResolvedTemplate {
@@ -108,7 +111,7 @@ pub fn resolve_composable(state: &ClusterState, tpl: &IndexTemplate) -> Resolved
     for comp_name in &tpl.composed_of {
         if let Some(comp) = state.component_template(comp_name) {
             merge_opt_settings(&mut settings, comp.template.settings_json.as_deref());
-            merge_opt_json_obj(&mut mappings, comp.template.mappings_json.as_deref());
+            merge_opt_v2_mapping(&mut mappings, comp.template.mappings_json.as_deref());
             for (alias_name, def) in &comp.template.aliases {
                 aliases.insert(alias_name.clone(), def.clone());
             }
@@ -119,7 +122,7 @@ pub fn resolve_composable(state: &ClusterState, tpl: &IndexTemplate) -> Resolved
     }
 
     merge_opt_settings(&mut settings, tpl.template.settings_json.as_deref());
-    merge_opt_json_obj(&mut mappings, tpl.template.mappings_json.as_deref());
+    merge_opt_v2_mapping(&mut mappings, tpl.template.mappings_json.as_deref());
     for (alias_name, def) in &tpl.template.aliases {
         aliases.insert(alias_name.clone(), def.clone());
     }
@@ -235,7 +238,13 @@ pub fn merge_create_index_body(
     if let Some(tpl_mappings) = &resolved.mappings_json {
         let mut base = parse_json_object(tpl_mappings)?;
         if let Some(Value::Object(req_mappings)) = explicit_obj.remove("mappings") {
-            deep_merge_maps(&mut base, req_mappings);
+            if resolved.source_name.is_some() {
+                merge_v2_mapping_maps(&mut base, req_mappings);
+            } else {
+                let mut content = req_mappings;
+                merge_v1_mapping_defaults(&mut content, base);
+                base = content;
+            }
         }
         explicit_obj.insert("mappings".to_owned(), Value::Object(base));
     }
@@ -258,7 +267,7 @@ fn parse_json_object(raw: &str) -> QuorixResult<Map<String, Value>> {
     }
 }
 
-fn merge_opt_json_obj(target: &mut Option<Map<String, Value>>, raw: Option<&str>) {
+fn merge_opt_v2_mapping(target: &mut Option<Map<String, Value>>, raw: Option<&str>) {
     let Some(raw) = raw else {
         return;
     };
@@ -269,8 +278,136 @@ fn merge_opt_json_obj(target: &mut Option<Map<String, Value>>, raw: Option<&str>
         return;
     };
     match target {
-        Some(base) => deep_merge_maps(base, overlay),
+        Some(base) => merge_v2_mapping_maps(base, overlay),
         None => *target = Some(overlay),
+    }
+}
+
+fn merge_opt_v1_mapping(target: &mut Option<Map<String, Value>>, raw: Option<&str>) {
+    let Some(raw) = raw else {
+        return;
+    };
+    if raw.trim().is_empty() {
+        return;
+    }
+    let Ok(Value::Object(defaults)) = serde_json::from_str::<Value>(raw) else {
+        return;
+    };
+    match target {
+        Some(content) => merge_v1_mapping_defaults(content, defaults),
+        None => *target = Some(defaults),
+    }
+}
+
+fn single_entry_key(value: &Value) -> Option<&str> {
+    let Value::Object(map) = value else {
+        return None;
+    };
+    (map.len() == 1)
+        .then(|| map.keys().next().map(String::as_str))
+        .flatten()
+}
+
+fn all_single_entry_objects(items: &[Value]) -> bool {
+    items.iter().all(|v| single_entry_key(v).is_some())
+}
+
+/// Merges `overlay` onto `base` matching `RootObjectMapper.doMerge` with `MergeReason.INDEX_TEMPLATE`:
+/// `dynamic_templates` entries are replaced in place by name and new names are appended.
+fn merge_v2_mapping_maps(base: &mut Map<String, Value>, overlay: Map<String, Value>) {
+    for (k, v) in overlay {
+        if k == "dynamic_templates"
+            && let Some(Value::Array(base_arr)) = base.get_mut(&k)
+            && let Value::Array(overlay_arr) = v
+        {
+            merge_dynamic_templates_v2(base_arr, overlay_arr);
+            continue;
+        }
+        match (base.get_mut(&k), v) {
+            (Some(Value::Object(base_sub)), Value::Object(overlay_sub)) => {
+                deep_merge_maps(base_sub, overlay_sub);
+            }
+            (_, val) => {
+                base.insert(k, val);
+            }
+        }
+    }
+}
+
+fn merge_dynamic_templates_v2(base: &mut Vec<Value>, overlay: Vec<Value>) {
+    let mut merged: Vec<Value> = Vec::with_capacity(base.len() + overlay.len());
+    for entry in base.drain(..).chain(overlay) {
+        let key = single_entry_key(&entry).map(str::to_owned);
+        if let Some(key) = key.as_deref()
+            && let Some(slot) = merged
+                .iter_mut()
+                .find(|existing| single_entry_key(existing) == Some(key))
+        {
+            *slot = entry;
+        } else {
+            merged.push(entry);
+        }
+    }
+    *base = merged;
+}
+
+/// Merges legacy v1 template defaults into `content`, matching `XContentHelper.mergeDefaults`.
+fn merge_v1_mapping_defaults(content: &mut Map<String, Value>, defaults: Map<String, Value>) {
+    for (k, def_val) in defaults {
+        match content.get_mut(&k) {
+            None => {
+                content.insert(k, def_val);
+            }
+            Some(Value::Object(c_map)) if def_val.is_object() => {
+                let Value::Object(d_map) = def_val else {
+                    unreachable!();
+                };
+                merge_v1_mapping_defaults(c_map, d_map);
+            }
+            Some(Value::Array(c_arr)) if def_val.is_array() => {
+                let Value::Array(d_arr) = def_val else {
+                    unreachable!();
+                };
+                if all_single_entry_objects(c_arr) && all_single_entry_objects(&d_arr) {
+                    let mut merged: Vec<Value> = Vec::with_capacity(c_arr.len() + d_arr.len());
+                    for entry in c_arr.drain(..) {
+                        let key = single_entry_key(&entry).map(str::to_owned);
+                        if let Some(key) = key.as_deref()
+                            && let Some(slot) =
+                                merged.iter_mut().find(|e| single_entry_key(e) == Some(key))
+                        {
+                            *slot = entry;
+                        } else {
+                            merged.push(entry);
+                        }
+                    }
+                    for d_entry in d_arr {
+                        let key = single_entry_key(&d_entry).map(str::to_owned);
+                        if let Some(key) = key.as_deref()
+                            && let Some(Value::Object(existing_map)) =
+                                merged.iter_mut().find(|e| single_entry_key(e) == Some(key))
+                        {
+                            let Value::Object(d_map) = d_entry else {
+                                unreachable!();
+                            };
+                            merge_v1_mapping_defaults(existing_map, d_map);
+                        } else {
+                            merged.push(d_entry);
+                        }
+                    }
+                    *c_arr = merged;
+                } else {
+                    let mut merged = d_arr;
+                    for item in c_arr.drain(..) {
+                        if !merged.contains(&item) {
+                            merged.push(item);
+                        }
+                    }
+                    *c_arr = merged;
+                }
+            }
+            Some(_) => {}
+        }
     }
 }
 

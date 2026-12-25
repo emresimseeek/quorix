@@ -826,12 +826,19 @@ pub(crate) fn validate_value(key: &str, raw: &str) -> QuorixResult<()> {
 /// Validates a setting value from an index-create request.
 pub(crate) fn validate_create_value(key: &str, raw: &str, codec: Option<&str>) -> QuorixResult<()> {
     if CREATE_PRIVATE.contains(&key) {
-        if key == "index.version.created" && raw.trim().parse::<i32>().is_err() {
-            return Err(illegal_arg_caused(
-                format!("Failed to parse value [{raw}] for setting [{key}]"),
-                "number_format_exception",
-                format!("For input string: \"{raw}\""),
-            ));
+        if key == "index.version.created" {
+            if raw.trim().parse::<i32>().is_err() {
+                return Err(illegal_arg_caused(
+                    format!("Failed to parse value [{raw}] for setting [{key}]"),
+                    "number_format_exception",
+                    format!("For input string: \"{raw}\""),
+                ));
+            }
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "Validation Failed: 1: private index setting [{key}] can not be set explicitly;"
+                ),
+            });
         }
         return Err(validation_err(format!(
             "Validation Failed: 1: private index setting [{key}] can not be set explicitly;"
@@ -877,7 +884,7 @@ pub(crate) fn validate_value_with_context(
             Ok(())
         }
         Kind::VersionCreated => validate_int(key, raw, None, None),
-        Kind::CodecCompressionLevel => validate_codec_compression_level(key, raw, codec),
+        Kind::CodecCompressionLevel => validate_codec_compression_level(key, raw, codec, is_create),
     }
 }
 
@@ -1319,11 +1326,20 @@ fn validate_compound_format(raw: &str) -> QuorixResult<()> {
     Ok(())
 }
 
-fn validate_codec_compression_level(key: &str, raw: &str, codec: Option<&str>) -> QuorixResult<()> {
+fn validate_codec_compression_level(
+    key: &str,
+    raw: &str,
+    codec: Option<&str>,
+    is_create: bool,
+) -> QuorixResult<()> {
+    validate_int(key, raw, Some(1), Some(6))?;
     let Some(codec) = codec else {
-        return Err(settings_err(format!(
-            "missing required setting [index.codec] for setting [{key}]"
-        )));
+        if is_create {
+            return Err(settings_err(format!(
+                "missing required setting [index.codec] for setting [{key}]"
+            )));
+        }
+        return Ok(());
     };
     let codec_norm = codec.trim().to_ascii_lowercase();
     if !matches!(codec_norm.as_str(), "zstd" | "zstd_no_dict") {
@@ -1331,7 +1347,7 @@ fn validate_codec_compression_level(key: &str, raw: &str, codec: Option<&str>) -
             reason: format!("Compression level cannot be set for the {codec} codec."),
         });
     }
-    validate_int(key, raw, Some(1), Some(6))
+    Ok(())
 }
 
 #[cfg(test)]

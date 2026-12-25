@@ -106,11 +106,21 @@ impl Normalizer<'_> {
 
     fn walk(&mut self, query: &mut Query) {
         match query {
-            Query::Wildcard(q) if !q.case_insensitive => {
-                if let Cow::Owned(owned) = self.rule_for(&q.field).apply(&q.value) {
-                    q.value = owned;
+            Query::Wildcard(q) => match self.rule_for(&q.field) {
+                FieldNormalization::Filters(filters) => {
+                    if let Cow::Owned(owned) =
+                        crate::typed_lower::normalize_wildcard_pattern(&q.value, filters)
+                    {
+                        q.value = owned;
+                    }
                 }
-            }
+                rule if !q.case_insensitive => {
+                    if let Cow::Owned(owned) = rule.apply(&q.value) {
+                        q.value = owned;
+                    }
+                }
+                _ => {}
+            },
             // A pattern keeps its escapes, so a regular expression matches without case instead.
             Query::Regexp(q) if self.rule_for(&q.field).lowercases() => q.case_insensitive = true,
             Query::Prefix(q) => {

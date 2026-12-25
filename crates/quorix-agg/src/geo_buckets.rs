@@ -334,13 +334,31 @@ where
     }
 }
 
-/// Cells with the same count come in descending order of their number. The text of a geohash and
-/// of an H3 cell sorts like the number; the column and row of a tile have to be read.
-fn cell_order(key: &str) -> (u64, u64, &str) {
+/// Signed 64-bit sort key matching OpenSearch `Geohash.longEncode` and
+/// `BaseGeoGridBucket.compareTo` (precision 12 fills bits 63..4, so `'h'..'z'` sort negative).
+fn geohash_sort_key(key: &str) -> Option<i64> {
+    let len = key.len();
+    if !(1..=12).contains(&len) {
+        return None;
+    }
+    let mut bits = 0_u64;
+    for b in key.bytes() {
+        let idx = GEOHASH_BASE32.iter().position(|&c| c == b)? as u64;
+        bits = (bits << 5) | idx;
+    }
+    Some(((bits << 4) | (len as u64)) as i64)
+}
+
+/// Cells with the same count come in descending order of their number. Geohashes follow
+/// OpenSearch's signed `longEncode` order; H3 cells sort lexicographically; tiles are parsed.
+fn cell_order(key: &str) -> (i64, u64, u64, &str) {
     let mut parts = key.split('/').skip(1).map(str::parse::<u64>);
     match (parts.next(), parts.next()) {
-        (Some(Ok(x)), Some(Ok(y))) => (x, y, key),
-        _ => (0, 0, key),
+        (Some(Ok(x)), Some(Ok(y))) => (0, x, y, key),
+        _ => match geohash_sort_key(key) {
+            Some(h) => (h, 0, 0, key),
+            None => (0, 0, 0, key),
+        },
     }
 }
 
@@ -578,4 +596,21 @@ pub(crate) fn run_doc_list_sub_aggs(
             cursor.fill_window(base_doc, m);
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn geohash_precision_12_uses_signed_long_order() {
+        assert_eq!(
+            compare_cells(("81b2gkkn4z55", 1), ("xcz8us7yjphg", 1)),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            compare_cells(("xcz8u", 1), ("81b2g", 1)),
+            std::cmp::Ordering::Less
+        );
+    }
 }

@@ -106,9 +106,9 @@ impl GeoDistanceType {
         match s {
             "arc" => Ok(Self::Arc),
             "plane" => Ok(Self::Plane),
-            other => Err(parsing_err(format!(
-                "unknown geo distance_type [{other}]; expected [arc] or [plane]"
-            ))),
+            other => Err(QuorixError::IllegalArgument {
+                reason: format!("No geo distance for [{other}]"),
+            }),
         }
     }
 }
@@ -141,9 +141,9 @@ impl GeoDistanceUnit {
             "yd" | "yard" | "yards" => Ok(Self::Yards),
             "ft" | "foot" | "feet" => Ok(Self::Feet),
             "nmi" | "nm" | "nauticalmile" | "nauticalmiles" => Ok(Self::NauticalMiles),
-            other => Err(parsing_err(format!(
-                "unknown geo distance unit [{other}]; supported: m, km, mi, yd, ft, nmi"
-            ))),
+            other => Err(QuorixError::IllegalArgument {
+                reason: format!("No distance unit match [{other}]"),
+            }),
         }
     }
 
@@ -196,9 +196,12 @@ pub fn parse_distance_str_with_unit(raw: &str, default_unit: GeoDistanceUnit) ->
         .unwrap_or(trimmed.len());
     let num_str = trimmed[..split].trim();
     let unit_str = trimmed[split..].trim();
-    let value: f64 = num_str
-        .parse()
-        .map_err(|_| parsing_err(format!("invalid geo distance value [{raw}]")))?;
+    let value: f64 = num_str.parse().map_err(|_| QuorixError::Typed {
+        status: 400,
+        error_type: "number_format_exception".to_owned(),
+        reason: format!("For input string: \"{raw}\""),
+        caused_by: None,
+    })?;
     if !value.is_finite() || value < 0.0 {
         return Err(QuorixError::IllegalArgument {
             reason: if value < 0.0 {
@@ -735,8 +738,9 @@ pub fn eval_geo_bounding_box_window(
         return Ok(());
     }
     let bbox = query.to_bbox().map_err(|e| match e {
-        QuorixError::Parsing { reason, .. } => QuorixError::IllegalArgument {
+        QuorixError::Parsing { reason, .. } => QuorixError::QueryShard {
             reason: format!("failed to create query: {reason}"),
+            cause: None,
         },
         other => other,
     })?;
@@ -828,19 +832,21 @@ pub fn eval_geo_distance_window(
         return Ok(());
     };
     if !quorix_index::mapping::geo_point::is_valid_lat(query.point.lat) {
-        return Err(QuorixError::IllegalArgument {
+        return Err(QuorixError::QueryShard {
             reason: format!(
                 "failed to create query: invalid latitude {}; must be between -90.0 and 90.0",
                 quorix_painless::stdlib_math::java_double_to_string(query.point.lat)
             ),
+            cause: None,
         });
     }
     if !quorix_index::mapping::geo_point::is_valid_lon(query.point.lon) {
-        return Err(QuorixError::IllegalArgument {
+        return Err(QuorixError::QueryShard {
             reason: format!(
                 "failed to create query: invalid longitude {}; must be between -180.0 and 180.0",
                 quorix_painless::stdlib_math::java_double_to_string(query.point.lon)
             ),
+            cause: None,
         });
     }
     if matches!(
@@ -1750,6 +1756,34 @@ mod tests {
         assert!((GeoDistanceUnit::Miles.from_meters(1_609.344) - 1.0).abs() < 1e-9);
         assert!(parse_distance_str("-5km").is_err());
         assert!(parse_distance_str("10parsecs").is_err());
+        assert_eq!(
+            GeoDistanceUnit::parse("x")
+                .unwrap_err()
+                .to_envelope()
+                .error
+                .error_type,
+            "illegal_argument_exception"
+        );
+        assert_eq!(
+            GeoDistanceUnit::parse("x").unwrap_err().formatted_reason(),
+            "No distance unit match [x]"
+        );
+        assert_eq!(
+            GeoDistanceType::parse("foo")
+                .unwrap_err()
+                .to_envelope()
+                .error
+                .error_type,
+            "illegal_argument_exception"
+        );
+        assert_eq!(
+            parse_distance_str_with_unit("x", GeoDistanceUnit::Meters)
+                .unwrap_err()
+                .to_envelope()
+                .error
+                .error_type,
+            "number_format_exception"
+        );
     }
 
     #[test]

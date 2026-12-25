@@ -519,7 +519,7 @@ impl SmError {
     #[must_use]
     pub const fn error_type(&self) -> &'static str {
         match self {
-            Self::NotFound(_) => "resource_not_found_exception",
+            Self::NotFound(_) => "status_exception",
             Self::AlreadyExists(_) => "resource_already_exists_exception",
             Self::Invalid(_) => "illegal_argument_exception",
             Self::Snapshot(e) => e.error_type(),
@@ -530,7 +530,7 @@ impl SmError {
 impl fmt::Display for SmError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotFound(name) => write!(f, "Snapshot management policy [{name}] not found"),
+            Self::NotFound(_) => f.write_str("Snapshot management policy not found"),
             Self::AlreadyExists(name) => {
                 write!(f, "Snapshot management policy [{name}] already exists")
             }

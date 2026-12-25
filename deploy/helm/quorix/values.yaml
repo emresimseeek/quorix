@@ -14,7 +14,7 @@ fullnameOverride: ""
 image:
   # The released image, for x86_64 and arm64. Set your own repository here to use another one.
   repository: ghcr.io/emresimseeek/quorix
-  tag: "1.0.4"
+  tag: "1.0.5"
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []

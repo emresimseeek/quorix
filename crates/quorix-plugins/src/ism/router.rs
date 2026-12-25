@@ -297,6 +297,11 @@ impl IsmPluginRouter {
                 let status = if result.created { 201 } else { 200 };
                 json_response(status, &result.policy.to_envelope_json())
             }
+            Err(QuorixError::ResourceNotFound { .. }) => error_response(
+                404,
+                "status_exception",
+                &format!("Policy {policy_id} is not found"),
+            ),
             Err(err) => quorix_error(&err),
         }
     }
@@ -304,11 +309,7 @@ impl IsmPluginRouter {
     fn handle_get_policy(&self, policy_id: &str) -> PluginResponse {
         match self.engine.get_policy(policy_id) {
             Some(policy) => json_response(200, &policy.to_envelope_json()),
-            None => error_response(
-                404,
-                "resource_not_found_exception",
-                &format!("policy [{policy_id}] not found"),
-            ),
+            None => error_response(404, "status_exception", "Policy not found"),
         }
     }
 
@@ -334,6 +335,11 @@ impl IsmPluginRouter {
                 body.insert("result", JsonValue::string("deleted"));
                 json_response(200, &body)
             }
+            Err(QuorixError::ResourceNotFound { .. }) => error_response(
+                404,
+                "status_exception",
+                &format!("Policy {policy_id} is not found"),
+            ),
             Err(err) => quorix_error(&err),
         }
     }
@@ -694,5 +700,47 @@ fn quorix_error(err: &QuorixError) -> PluginResponse {
     match envelope.to_json_string() {
         Ok(body) => PluginResponse::json(envelope.status, body.into_bytes()),
         Err(_) => error_response(envelope.status, err.error_type(), &format!("{err}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_policy_returns_status_exception() {
+        let router = IsmPluginRouter::default();
+        let sec = SecurityContext::unrestricted();
+        let get = router.dispatch_request(
+            PluginRequest {
+                method: "GET".to_owned(),
+                path: "/_plugins/_ism/policies/missing".to_owned(),
+                query: Default::default(),
+                path_params: Default::default(),
+                headers: Default::default(),
+                body: Vec::new(),
+            },
+            &sec,
+        );
+        assert_eq!(get.status, 404);
+        let body = String::from_utf8(get.body).expect("utf8");
+        assert!(body.contains("\"status_exception\""), "{body}");
+        assert!(body.contains("\"Policy not found\""), "{body}");
+
+        let del = router.dispatch_request(
+            PluginRequest {
+                method: "DELETE".to_owned(),
+                path: "/_plugins/_ism/policies/missing".to_owned(),
+                query: Default::default(),
+                path_params: Default::default(),
+                headers: Default::default(),
+                body: Vec::new(),
+            },
+            &sec,
+        );
+        assert_eq!(del.status, 404);
+        let body = String::from_utf8(del.body).expect("utf8");
+        assert!(body.contains("\"status_exception\""), "{body}");
+        assert!(body.contains("\"Policy missing is not found\""), "{body}");
     }
 }

@@ -59,6 +59,20 @@ pub const FIELD_META_DATE_FORMAT: &str = "__quorix_date_format";
 pub const FIELD_META_TERM_VECTOR: &str = "__quorix_term_vector";
 /// Reserved meta key for the `rank_feature` `positive_score_impact` parameter.
 pub const FIELD_META_POSITIVE_SCORE_IMPACT: &str = "__quorix_positive_score_impact";
+/// Reserved meta key for explicit `locale` on date/range fields.
+pub const FIELD_META_LOCALE: &str = "__quorix_locale";
+/// Reserved meta key for explicit `print_format` on date/date_nanos/date_range fields.
+pub const FIELD_META_PRINT_FORMAT: &str = "__quorix_print_format";
+/// Reserved meta key for explicit `skip_list` on numeric/date/token_count fields.
+pub const FIELD_META_SKIP_LIST: &str = "__quorix_skip_list";
+/// Reserved meta key for explicit `enable_position_increments` on `token_count` fields.
+pub const FIELD_META_ENABLE_POSITION_INCREMENTS: &str = "__quorix_enable_position_increments";
+/// Reserved meta key for negative `ignore_above` values (e.g. `-1`) on keyword/wildcard fields.
+pub(crate) const FIELD_META_IGNORE_ABOVE_NEG: &str = "__quorix_ignore_above_neg";
+/// Reserved meta key for placeholder analyzer names (e.g. `"{name}"`) inside dynamic templates.
+pub(crate) const FIELD_META_ANALYZER_TEMPLATE: &str = "__quorix_analyzer_template";
+/// Reserved meta key marking an explicitly provided top-level `space_type` on `knn_vector`.
+pub(crate) const FIELD_META_KNN_SPACE_EXPLICIT: &str = "__quorix_knn_space_explicit";
 /// Valid `term_vector` values of a text field.
 pub const TERM_VECTOR_VALUES: [&str; 7] = [
     "no",
@@ -320,26 +334,40 @@ fn build_completion_contexts(
     }
     let mut out: Vec<CompletionContextDef> = Vec::with_capacity(raw.len());
     for def in raw {
-        let name = def.name.clone().ok_or_else(|| {
-            mapper_err(
-                index_name,
-                "Failed to parse mapping [_doc]: missing [name] in context mapping",
-            )
+        let name = def.name.clone().ok_or_else(|| QuorixError::MapperParsing {
+            reason: "Failed to parse mapping [_doc]: missing [name] in context mapping".to_owned(),
+            index: Some(index_name.to_owned()),
+            caused_by: Some(Box::new(CausedBy::new(
+                "parse_exception",
+                "missing [name] in context mapping",
+            ))),
         })?;
-        let kind_text = def.kind.as_deref().ok_or_else(|| {
-            mapper_err(
-                index_name,
-                "Failed to parse mapping [_doc]: missing [type] in context mapping",
-            )
-        })?;
+        let kind_text = def
+            .kind
+            .as_deref()
+            .ok_or_else(|| QuorixError::MapperParsing {
+                reason: "Failed to parse mapping [_doc]: missing [type] in context mapping"
+                    .to_owned(),
+                index: Some(index_name.to_owned()),
+                caused_by: Some(Box::new(CausedBy::new(
+                    "parse_exception",
+                    "missing [type] in context mapping",
+                ))),
+            })?;
         let kind = match kind_text.to_ascii_lowercase().as_str() {
             "category" => CompletionContextKind::Category,
             "geo" => CompletionContextKind::Geo,
             _ => {
-                return Err(mapper_err(
-                    index_name,
-                    format!("Failed to parse mapping [_doc]: No context type for [{kind_text}]"),
-                ));
+                return Err(QuorixError::MapperParsing {
+                    reason: format!(
+                        "Failed to parse mapping [_doc]: No context type for [{kind_text}]"
+                    ),
+                    index: Some(index_name.to_owned()),
+                    caused_by: Some(Box::new(CausedBy::new(
+                        "illegal_argument_exception",
+                        format!("No context type for [{kind_text}]"),
+                    ))),
+                });
             }
         };
         if out.iter().any(|d| d.name == name) {
@@ -523,20 +551,19 @@ where
     }
 }
 
-fn deserialize_opt_u32_lenient<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+fn deserialize_opt_i64_lenient<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
 where
     D: Deserializer<'de>,
 {
     match Option::<serde_json::Value>::deserialize(deserializer)? {
         None | Some(serde_json::Value::Null) => Ok(None),
         Some(serde_json::Value::Number(n)) => n
-            .as_u64()
-            .and_then(|v| u32::try_from(v).ok())
+            .as_i64()
             .map(Some)
             .ok_or_else(|| serde::de::Error::custom(format!("invalid integer value [{n}]"))),
         Some(serde_json::Value::String(s)) => s
             .trim()
-            .parse::<u32>()
+            .parse::<i64>()
             .map(Some)
             .map_err(|_| serde::de::Error::custom(format!("For input string: \"{s}\""))),
         Some(other) => Err(serde::de::Error::custom(format!(
@@ -692,7 +719,7 @@ where
     deserializer.deserialize_any(NullValueVisitor)
 }
 
-/// `null_value` as rendered back: same JSON type as sent.
+/// `null_value` as rendered back: coerced to the JSON type OpenSearch emits for the field.
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 enum RenderedNullValue<'a> {
@@ -702,6 +729,45 @@ enum RenderedNullValue<'a> {
     Float(f64),
     Bool(bool),
     Point { x: f64, y: f64 },
+    GeoPoint { lat: f64, lon: f64 },
+}
+
+fn parse_geo_point_null_value(text: &str) -> Option<(f64, f64)> {
+    let trimmed = text.trim();
+    if trimmed.starts_with('{')
+        && let Ok(serde_json::Value::Object(obj)) = serde_json::from_str(trimmed)
+        && let (Some(lat), Some(lon)) = (
+            obj.get("lat").and_then(serde_json::Value::as_f64),
+            obj.get("lon").and_then(serde_json::Value::as_f64),
+        )
+    {
+        return Some((lat, lon));
+    }
+    super::geo_point::parse_point_text(trimmed, true).ok()
+}
+
+fn null_value_type_determined_by_field(field_type: FieldType, text: &str) -> bool {
+    match field_type {
+        FieldType::Boolean => matches!(text, "true" | "false"),
+        FieldType::Byte | FieldType::Short | FieldType::Integer | FieldType::Long => {
+            text.trim().parse::<i64>().is_ok()
+        }
+        FieldType::UnsignedLong => text.trim().parse::<u64>().is_ok(),
+        FieldType::HalfFloat | FieldType::Float | FieldType::Double | FieldType::ScaledFloat => {
+            text.trim().parse::<f64>().is_ok_and(f64::is_finite)
+        }
+        FieldType::Keyword
+        | FieldType::Wildcard
+        | FieldType::Date
+        | FieldType::DateNanos
+        | FieldType::Ip
+        | FieldType::GeoPoint => true,
+        FieldType::XyPoint => super::shape_field::xy_point_text(text, true).is_some_and(|pair| {
+            pair.split_once(',')
+                .is_some_and(|(x, y)| x.parse::<f64>().is_ok() && y.parse::<f64>().is_ok())
+        }),
+        _ => false,
+    }
 }
 
 fn render_null_value(field: &FieldMapping) -> Option<RenderedNullValue<'_>> {
@@ -712,6 +778,43 @@ fn render_null_value(field: &FieldMapping) -> Option<RenderedNullValue<'_>> {
         && let (Ok(x), Ok(y)) = (x.parse::<f64>(), y.parse::<f64>())
     {
         return Some(RenderedNullValue::Point { x, y });
+    }
+    if field.field_type == FieldType::GeoPoint {
+        return parse_geo_point_null_value(text)
+            .map(|(lat, lon)| RenderedNullValue::GeoPoint { lat, lon })
+            .or(Some(RenderedNullValue::Str(text)));
+    }
+    match field.field_type {
+        FieldType::Boolean => match text {
+            "true" => return Some(RenderedNullValue::Bool(true)),
+            "false" => return Some(RenderedNullValue::Bool(false)),
+            _ => {}
+        },
+        FieldType::Byte | FieldType::Short | FieldType::Integer | FieldType::Long => {
+            if let Ok(v) = text.trim().parse::<i64>() {
+                return Some(RenderedNullValue::Int(v));
+            }
+        }
+        FieldType::UnsignedLong => {
+            if let Ok(v) = text.trim().parse::<u64>() {
+                return Some(RenderedNullValue::UInt(v));
+            }
+        }
+        FieldType::HalfFloat | FieldType::Float | FieldType::Double | FieldType::ScaledFloat => {
+            if let Ok(v) = text.trim().parse::<f64>()
+                && v.is_finite()
+            {
+                return Some(RenderedNullValue::Float(v));
+            }
+        }
+        FieldType::Keyword
+        | FieldType::Wildcard
+        | FieldType::Date
+        | FieldType::DateNanos
+        | FieldType::Ip => {
+            return Some(RenderedNullValue::Str(text));
+        }
+        _ => {}
     }
     let sent_as = field
         .meta
@@ -760,7 +863,7 @@ struct RawDynamicTemplateDef {
     path_match: Option<String>,
     #[serde(default)]
     path_unmatch: Option<String>,
-    mapping: RawFieldDef,
+    mapping: serde_json::Value,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -787,7 +890,7 @@ struct RawMappingBody {
     #[serde(default, rename = "_meta")]
     _meta: Option<BTreeMap<String, serde_json::Value>>,
     #[serde(default, rename = "_field_names")]
-    _field_names: Option<IgnoredAny>,
+    field_names: Option<RawFieldNamesMapping>,
     #[serde(default, rename = "_doc_count")]
     _doc_count: Option<IgnoredAny>,
     #[serde(default, rename = "include_in_all")]
@@ -808,9 +911,9 @@ fn parse_routing_mapping(raw: Option<&serde_json::Value>) -> QuorixResult<Option
         return Ok(None);
     };
     let Some(object) = raw.as_object() else {
-        return Err(QuorixError::IllegalArgument {
-            reason: "[_parent] must be an object containing [type]".to_owned(),
-        });
+        return Err(refuse_mapper(
+            "[_parent] must be an object containing [type]".to_owned(),
+        ));
     };
     let mut required = None;
     for (key, value) in object {
@@ -827,15 +930,21 @@ fn parse_routing_mapping(raw: Option<&serde_json::Value>) -> QuorixResult<Option
                 let shown = other
                     .as_str()
                     .map_or_else(|| other.to_string(), str::to_owned);
-                return Err(QuorixError::IllegalArgument {
-                    reason: format!(
-                        "Failed to parse value [{shown}] as only [true] or [false] are allowed."
-                    ),
-                });
+                return Err(refuse_mapper(format!(
+                    "Failed to parse value [{shown}] as only [true] or [false] are allowed."
+                )));
             }
         });
     }
     Ok(required)
+}
+
+/// The `_field_names` object of a mapping.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawFieldNamesMapping {
+    #[serde(default)]
+    enabled: Option<bool>,
 }
 
 /// The `_source` object of a mapping.
@@ -931,8 +1040,8 @@ struct RawFieldDef {
     max_shingle_size: Option<u32>,
     #[serde(default)]
     store: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_opt_u32_lenient")]
-    ignore_above: Option<u32>,
+    #[serde(default, deserialize_with = "deserialize_opt_i64_lenient")]
+    ignore_above: Option<i64>,
     #[serde(default, deserialize_with = "deserialize_opt_nullable_string")]
     analyzer: Option<Option<String>>,
     #[serde(default)]
@@ -1085,6 +1194,13 @@ struct RenderedContextDef {
 }
 
 #[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum RenderedTemplateMapping<'a> {
+    Raw(&'a serde_json::value::RawValue),
+    Parsed(Box<RenderedFieldDef<'a>>),
+}
+
+#[derive(Debug, Serialize)]
 struct RenderedDynamicTemplateDef<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     match_mapping_type: Option<&'a str>,
@@ -1098,7 +1214,7 @@ struct RenderedDynamicTemplateDef<'a> {
     path_match: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     path_unmatch: Option<&'a str>,
-    mapping: RenderedFieldDef<'a>,
+    mapping: RenderedTemplateMapping<'a>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1123,7 +1239,17 @@ struct RenderedDerivedFieldDef<'a> {
 }
 
 #[derive(Debug, Serialize)]
-struct RenderedSource {
+struct RenderedSource<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enabled: Option<bool>,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    includes: &'a [String],
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    excludes: &'a [String],
+}
+
+#[derive(Debug, Serialize)]
+struct RenderedFieldNames {
     enabled: bool,
 }
 
@@ -1143,13 +1269,17 @@ struct RenderedMappingBody<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     numeric_detection: Option<bool>,
     #[serde(rename = "_source", skip_serializing_if = "Option::is_none")]
-    source: Option<RenderedSource>,
+    source: Option<RenderedSource<'a>>,
+    #[serde(rename = "_field_names", skip_serializing_if = "Option::is_none")]
+    field_names: Option<RenderedFieldNames>,
+    #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
+    meta: Option<BTreeMap<String, serde_json::Value>>,
     #[serde(rename = "_routing", skip_serializing_if = "Option::is_none")]
     routing: Option<RenderedRouting>,
     #[serde(skip_serializing_if = "Option::is_none")]
     disable_objects: Option<bool>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    dynamic_templates: Vec<BTreeMap<&'a str, RenderedDynamicTemplateDef<'a>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dynamic_templates: Option<Vec<BTreeMap<&'a str, RenderedDynamicTemplateDef<'a>>>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     derived: BTreeMap<&'a str, RenderedDerivedFieldDef<'a>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -1179,7 +1309,7 @@ struct RenderedFieldDef<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     store: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    ignore_above: Option<u32>,
+    ignore_above: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     analyzer: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1188,6 +1318,14 @@ struct RenderedFieldDef<'a> {
     term_vector: Option<&'a str>,
     #[serde(rename = "format", skip_serializing_if = "Option::is_none")]
     date_format: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    locale: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    print_format: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skip_list: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enable_position_increments: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     search_analyzer: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1275,17 +1413,119 @@ struct RenderedIndexEntry<'a> {
     mappings: RenderedMappingBody<'a>,
 }
 
+/// Returns `true` when the raw create-index JSON enables `index.knn`.
+fn settings_knn_enabled(json: &[u8]) -> bool {
+    let Ok(root) = serde_json::from_slice::<serde_json::Value>(json) else {
+        return false;
+    };
+    let Some(settings) = root.get("settings").and_then(serde_json::Value::as_object) else {
+        return false;
+    };
+    let as_flag = |v: &serde_json::Value| match v {
+        serde_json::Value::Bool(b) => Some(*b),
+        serde_json::Value::String(s) if s.eq_ignore_ascii_case("true") => Some(true),
+        serde_json::Value::String(s) if s.eq_ignore_ascii_case("false") => Some(false),
+        _ => None,
+    };
+    settings
+        .get("index.knn")
+        .or_else(|| settings.get("knn"))
+        .or_else(|| settings.get("index").and_then(|i| i.get("knn")))
+        .and_then(as_flag)
+        .unwrap_or(false)
+}
+
+fn classify_mapping_parse_error(
+    index_name: &str,
+    json: &[u8],
+    err: &serde_json::Error,
+    is_update: bool,
+) -> QuorixError {
+    if let Some(unknown) = unknown_parameter_error(index_name, json, err) {
+        return unknown;
+    }
+    if let Ok(root) = serde_json::from_slice::<serde_json::Value>(json) {
+        let mappings = if is_update {
+            Some(&root)
+        } else {
+            root.get("mappings")
+        };
+        if let Some(obj) = mappings.and_then(serde_json::Value::as_object) {
+            if is_update
+                && let Some(props) = obj.get("properties")
+                && !props.is_object()
+                && !props.is_null()
+            {
+                return QuorixError::ParseException {
+                    reason: "Failed to parse mapping [_doc]: Expected map for [properties] but got a value".to_owned(),
+                    caused_by: None,
+                };
+            }
+            if is_update
+                && obj.contains_key("dynamic")
+                && (err.to_string().contains("DynamicMappingMode")
+                    || err.to_string().contains("unknown variant")
+                    || err.to_string().contains("invalid value"))
+            {
+                let shown = obj
+                    .get("dynamic")
+                    .and_then(serde_json::Value::as_str)
+                    .map_or_else(
+                        || {
+                            obj.get("dynamic")
+                                .map_or_else(String::new, ToString::to_string)
+                        },
+                        str::to_owned,
+                    );
+                return QuorixError::IllegalArgument {
+                    reason: format!("Invalid value [{shown}] for [dynamic]"),
+                };
+            }
+            if has_non_object_property(obj.get("properties")) {
+                return QuorixError::IllegalArgument {
+                    reason: format!("failed to parse mapping JSON: {err}"),
+                };
+            }
+        }
+    }
+    mapper_err(
+        index_name,
+        format!(
+            "{}: {err}",
+            if is_update {
+                "failed to parse mapping JSON"
+            } else {
+                "failed to parse create-index JSON"
+            }
+        ),
+    )
+}
+
+fn has_non_object_property(props: Option<&serde_json::Value>) -> bool {
+    let Some(map) = props.and_then(serde_json::Value::as_object) else {
+        return false;
+    };
+    for value in map.values() {
+        if !value.is_object() && !value.is_null() {
+            return true;
+        }
+        if let Some(sub) = value.as_object()
+            && has_non_object_property(sub.get("properties"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Parses and validates an OpenSearch 3.10.1 mapping body (`PUT /{index}/_mapping` or the
 /// `"mappings"` object inside `PUT /{index}`) into a canonical [`IndexMapping`].
 pub fn parse_mapping_body(index_name: &str, json: &[u8]) -> QuorixResult<IndexMapping> {
     if json.iter().all(u8::is_ascii_whitespace) {
         return Err(mapper_err(index_name, "mapping body must not be empty"));
     }
-    let raw: RawMappingBody = serde_json::from_slice(json).map_err(|err| {
-        unknown_parameter_error(index_name, json, &err).unwrap_or_else(|| {
-            mapper_err(index_name, format!("failed to parse mapping JSON: {err}"))
-        })
-    })?;
+    let raw: RawMappingBody = serde_json::from_slice(json)
+        .map_err(|err| classify_mapping_parse_error(index_name, json, &err, false))?;
 
     let mut mapping = IndexMapping::new();
     if let Some(dynamic) = raw.dynamic {
@@ -1304,8 +1544,22 @@ pub fn parse_mapping_body(index_name: &str, json: &[u8]) -> QuorixResult<IndexMa
     if let Some(numeric_detection) = raw.numeric_detection {
         mapping.numeric_detection = numeric_detection;
     }
-    if let Some(enabled) = raw.source.and_then(|source| source.enabled) {
-        mapping.source_enabled = enabled;
+    if let Some(source) = raw.source {
+        if let Some(enabled) = source.enabled {
+            mapping.source_enabled = enabled;
+        }
+        if let Some(includes) = source.includes {
+            mapping.source_includes = includes;
+        }
+        if let Some(excludes) = source.excludes {
+            mapping.source_excludes = excludes;
+        }
+    }
+    if let Some(enabled) = raw.field_names.and_then(|f| f.enabled) {
+        mapping.field_names_enabled = enabled;
+    }
+    if let Some(meta) = raw._meta {
+        mapping.meta_json = serde_json::to_string(&meta).ok();
     }
     if let Some(required) = parse_routing_mapping(raw.routing.as_ref())? {
         mapping.routing_required = required;
@@ -1315,6 +1569,7 @@ pub fn parse_mapping_body(index_name: &str, json: &[u8]) -> QuorixResult<IndexMa
     }
     if let Some(raw_templates) = raw.dynamic_templates {
         mapping.dynamic_templates = parse_dynamic_templates(index_name, raw_templates)?;
+        mapping.dynamic_templates_explicit = true;
     }
 
     if let Some(properties) = raw.properties {
@@ -1325,7 +1580,9 @@ pub fn parse_mapping_body(index_name: &str, json: &[u8]) -> QuorixResult<IndexMa
             "",
             None,
             mapping.disable_objects,
+            ParseMode::Strict,
             true,
+            false,
         )?;
     }
     if let Some(derived) = raw.derived {
@@ -1342,34 +1599,56 @@ pub fn parse_mapping_body(index_name: &str, json: &[u8]) -> QuorixResult<IndexMa
 ///
 /// An empty or whitespace-only request body returns [`IndexMapping::default`].
 pub fn parse_create_index_mapping(index_name: &str, json: &[u8]) -> QuorixResult<IndexMapping> {
-    parse_create_index_mapping_mode(index_name, json, true)
+    parse_create_index_mapping_mode(index_name, json, ParseMode::Strict)
 }
 
-/// Lenient variant of [`parse_create_index_mapping`] for stored templates, snapshot restores,
-/// and copied metadata from older indices where parameter and value rules were looser.
+/// Lenient variant of [`parse_create_index_mapping`] for opening stored 1.0.x indices and
+/// snapshot restores, preserving legacy restricted field types and trailing-dot field names.
 pub fn parse_create_index_mapping_lenient(
     index_name: &str,
     json: &[u8],
 ) -> QuorixResult<IndexMapping> {
-    parse_create_index_mapping_mode(index_name, json, false)
+    parse_create_index_mapping_mode(index_name, json, ParseMode::LegacyLenient)
+}
+
+/// Lenient variant of [`parse_create_index_mapping`] for creating indices from or simulating
+/// templates: keeps 1.0.x restricted field types loadable while stripping trailing dots like
+/// OpenSearch 3.10.1.
+pub fn parse_create_index_mapping_from_template(
+    index_name: &str,
+    json: &[u8],
+) -> QuorixResult<IndexMapping> {
+    parse_create_index_mapping_mode(index_name, json, ParseMode::TemplateLenient)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParseMode {
+    Strict,
+    TemplateLenient,
+    LegacyLenient,
+}
+
+impl ParseMode {
+    const fn is_strict(self) -> bool {
+        matches!(self, Self::Strict)
+    }
+
+    const fn keeps_trailing_dots(self) -> bool {
+        matches!(self, Self::LegacyLenient)
+    }
 }
 
 fn parse_create_index_mapping_mode(
     index_name: &str,
     json: &[u8],
-    strict: bool,
+    mode: ParseMode,
 ) -> QuorixResult<IndexMapping> {
     if json.iter().all(u8::is_ascii_whitespace) {
         return Ok(IndexMapping::default());
     }
-    let raw: RawCreateIndexBody = serde_json::from_slice(json).map_err(|err| {
-        unknown_parameter_error(index_name, json, &err).unwrap_or_else(|| {
-            mapper_err(
-                index_name,
-                format!("failed to parse create-index JSON: {err}"),
-            )
-        })
-    })?;
+    let index_knn = settings_knn_enabled(json);
+    let raw: RawCreateIndexBody = serde_json::from_slice(json)
+        .map_err(|err| classify_mapping_parse_error(index_name, json, &err, false))?;
     let _ = (&raw.settings, &raw.aliases);
 
     let Some(body) = raw.mappings else {
@@ -1393,8 +1672,22 @@ fn parse_create_index_mapping_mode(
     if let Some(numeric_detection) = body.numeric_detection {
         mapping.numeric_detection = numeric_detection;
     }
-    if let Some(enabled) = body.source.and_then(|source| source.enabled) {
-        mapping.source_enabled = enabled;
+    if let Some(source) = body.source {
+        if let Some(enabled) = source.enabled {
+            mapping.source_enabled = enabled;
+        }
+        if let Some(includes) = source.includes {
+            mapping.source_includes = includes;
+        }
+        if let Some(excludes) = source.excludes {
+            mapping.source_excludes = excludes;
+        }
+    }
+    if let Some(enabled) = body.field_names.and_then(|f| f.enabled) {
+        mapping.field_names_enabled = enabled;
+    }
+    if let Some(meta) = body._meta {
+        mapping.meta_json = serde_json::to_string(&meta).ok();
     }
     if let Some(required) = parse_routing_mapping(body.routing.as_ref())? {
         mapping.routing_required = required;
@@ -1404,6 +1697,7 @@ fn parse_create_index_mapping_mode(
     }
     if let Some(raw_templates) = body.dynamic_templates {
         mapping.dynamic_templates = parse_dynamic_templates(index_name, raw_templates)?;
+        mapping.dynamic_templates_explicit = true;
     }
 
     if let Some(properties) = body.properties {
@@ -1414,7 +1708,9 @@ fn parse_create_index_mapping_mode(
             "",
             None,
             mapping.disable_objects,
-            strict,
+            mode,
+            index_knn,
+            false,
         )?;
     }
     if let Some(derived) = body.derived {
@@ -1432,15 +1728,30 @@ fn parse_create_index_mapping_mode(
 /// Omitted immutable parameters (`index`, `doc_values`, `store`, `analyzer`, `enabled`) inherit
 /// their values from `existing` so additive multi-field or nested property updates succeed,
 /// while any explicitly supplied incompatible type or immutable parameter change fails immediately
-/// with [`QuorixError::MapperParsing`] (`400 mapper_parsing_exception`).
+/// with [`QuorixError::MapperParsing`] (`400 mapper_parsing_exception`) or
+/// [`QuorixError::IllegalArgument`] (`400 illegal_argument_exception`).
 pub fn parse_put_mapping_delta(
     index_name: &str,
     index_uuid: IndexUuid,
     existing: &IndexMapping,
     json: &[u8],
 ) -> QuorixResult<PutMappingDelta> {
+    parse_put_mapping_delta_with_knn(index_name, index_uuid, existing, json, false)
+}
+
+/// Variant of [`parse_put_mapping_delta`] that knows whether the target index has `index.knn`.
+pub fn parse_put_mapping_delta_with_knn(
+    index_name: &str,
+    index_uuid: IndexUuid,
+    existing: &IndexMapping,
+    json: &[u8],
+    index_knn: bool,
+) -> QuorixResult<PutMappingDelta> {
     if json.iter().all(u8::is_ascii_whitespace) {
-        return Err(mapper_err(index_name, "mapping body must not be empty"));
+        return Err(QuorixError::ParseException {
+            reason: "request body is required".to_owned(),
+            caused_by: None,
+        });
     }
     if let Ok(serde_json::Value::Object(root)) = serde_json::from_slice::<serde_json::Value>(json)
         && root.len() == 1
@@ -1450,11 +1761,8 @@ pub fn parse_put_mapping_delta(
             reason: "Types cannot be provided in put mapping requests".to_owned(),
         });
     }
-    let raw: RawMappingBody = serde_json::from_slice(json).map_err(|err| {
-        unknown_parameter_error(index_name, json, &err).unwrap_or_else(|| {
-            mapper_err(index_name, format!("failed to parse mapping JSON: {err}"))
-        })
-    })?;
+    let raw: RawMappingBody = serde_json::from_slice(json)
+        .map_err(|err| classify_mapping_parse_error(index_name, json, &err, true))?;
 
     if let Some(source) = raw.source.as_ref() {
         if let Some(enabled) = source.enabled
@@ -1469,20 +1777,24 @@ pub fn parse_put_mapping_delta(
         }
         if let Some(includes) = source.includes.as_ref()
             && !includes.is_empty()
+            && *includes != existing.source_includes
         {
             return Err(QuorixError::IllegalArgument {
                 reason: format!(
-                    "Mapper for [_source] conflicts with existing mapper:\n\tCannot update parameter [includes] from [[]] to [[{}]]",
+                    "Mapper for [_source] conflicts with existing mapper:\n\tCannot update parameter [includes] from [[{}]] to [[{}]]",
+                    existing.source_includes.join(", "),
                     includes.join(", ")
                 ),
             });
         }
         if let Some(excludes) = source.excludes.as_ref()
             && !excludes.is_empty()
+            && *excludes != existing.source_excludes
         {
             return Err(QuorixError::IllegalArgument {
                 reason: format!(
-                    "Mapper for [_source] conflicts with existing mapper:\n\tCannot update parameter [excludes] from [[]] to [[{}]]",
+                    "Mapper for [_source] conflicts with existing mapper:\n\tCannot update parameter [excludes] from [[{}]] to [[{}]]",
+                    existing.source_excludes.join(", "),
                     excludes.join(", ")
                 ),
             });
@@ -1500,20 +1812,16 @@ pub fn parse_put_mapping_delta(
             ),
         });
     }
-    // A template with a known name replaces that one; the others are appended.
-    let dynamic_templates = match raw.dynamic_templates {
-        Some(raw_templates) => {
-            let mut merged = existing.dynamic_templates.clone();
-            for template in parse_dynamic_templates(index_name, raw_templates)? {
-                match merged.iter_mut().find(|t| t.name == template.name) {
-                    Some(slot) => *slot = template,
-                    None => merged.push(template),
-                }
-            }
-            Some(merged)
-        }
-        None => None,
+    // OpenSearch replaces dynamic_templates wholesale on PUT /_mapping (including with []).
+    let (dynamic_templates, dynamic_templates_explicit) = match raw.dynamic_templates {
+        Some(raw_templates) => (
+            Some(parse_dynamic_templates(index_name, raw_templates)?),
+            Some(true),
+        ),
+        None => (None, None),
     };
+    let field_names_enabled = raw.field_names.and_then(|f| f.enabled);
+    let meta_json = raw._meta.and_then(|m| serde_json::to_string(&m).ok());
     if let Some(flag) = disable_objects_flag(index_name, raw.disable_objects.as_ref())?
         && flag != existing.disable_objects
     {
@@ -1531,6 +1839,11 @@ pub fn parse_put_mapping_delta(
         numeric_detection: raw.numeric_detection,
         dynamic_date_formats: raw.dynamic_date_formats,
         dynamic_templates,
+        dynamic_templates_explicit,
+        source_includes: None,
+        source_excludes: None,
+        field_names_enabled,
+        meta_json,
         routing_required,
     };
     let root = root.changes(existing).then_some(root);
@@ -1554,6 +1867,8 @@ pub fn parse_put_mapping_delta(
             "",
             Some(&existing.fields),
             existing.disable_objects,
+            ParseMode::Strict,
+            index_knn,
             true,
         )
         .map_err(put_mapping_date_format_error)
@@ -1579,7 +1894,17 @@ pub fn parse_put_mapping_delta(
 
 /// Renders an [`IndexMapping`] into OpenSearch 3.10.1 `GET /{index}/_mapping` inner JSON format.
 pub fn render_mapping_json(mapping: &IndexMapping) -> QuorixResult<String> {
-    let body = build_rendered_mapping_body(mapping);
+    render_mapping_json_with_analyzers(mapping, false, false)
+}
+
+/// Renders an [`IndexMapping`] knowing whether `default_search` and `default_search_quote`
+/// analyzers exist in the index settings, matching OpenSearch `TextParams.Analyzers`.
+pub fn render_mapping_json_with_analyzers(
+    mapping: &IndexMapping,
+    has_default_search: bool,
+    has_default_search_quote: bool,
+) -> QuorixResult<String> {
+    let body = build_rendered_mapping_body(mapping, has_default_search, has_default_search_quote);
     serde_json::to_string(&body).map_err(|err| QuorixError::Internal {
         reason: format!("failed to render mapping JSON: {err}"),
         caused_by: None,
@@ -1596,7 +1921,7 @@ pub fn render_index_mapping_response(
     top.insert(
         index_name,
         RenderedIndexEntry {
-            mappings: build_rendered_mapping_body(mapping),
+            mappings: build_rendered_mapping_body(mapping, false, false),
         },
     );
     serde_json::to_string(&top).map_err(|err| QuorixError::Internal {
@@ -1612,20 +1937,13 @@ fn insert_derived_fields(
 ) -> QuorixResult<()> {
     for (name, raw_spec) in derived {
         if raw_spec.get("script").is_none() {
-            // OpenSearch accepts a derived field definition without a script at creation time.
-            let mut field = FieldMapping::new(&name, FieldType::Derived);
-            field.indexed = false;
-            field.doc_values = false;
-            field.stored = false;
+            // OpenSearch accepts a derived field definition without a script and omits it from mapping.
             if let Some(kind) = raw_spec.get("type").and_then(serde_json::Value::as_str) {
-                let parsed =
-                    super::derived::DerivedFieldType::parse(kind).map_err(|err| match err {
-                        QuorixError::MapperParsing { reason, .. } => mapper_err(index_name, reason),
-                        other => other,
-                    })?;
-                set_meta_value(&mut field, FIELD_META_DERIVED_TYPE, Some(parsed.as_str()));
+                super::derived::DerivedFieldType::parse(kind).map_err(|err| match err {
+                    QuorixError::MapperParsing { reason, .. } => mapper_err(index_name, reason),
+                    other => other,
+                })?;
             }
-            target.insert(name, field);
             continue;
         }
         let spec: DerivedFieldSpec = serde_json::from_value(raw_spec).map_err(|err| {
@@ -1684,56 +2002,81 @@ fn insert_derived_fields(
     Ok(())
 }
 
-fn build_rendered_mapping_body(mapping: &IndexMapping) -> RenderedMappingBody<'_> {
+fn build_rendered_mapping_body(
+    mapping: &IndexMapping,
+    has_default_search: bool,
+    has_default_search_quote: bool,
+) -> RenderedMappingBody<'_> {
     let mut properties = BTreeMap::new();
     let mut derived = BTreeMap::new();
     for (name, field) in &mapping.fields {
-        if field.field_type == FieldType::Derived
-            && let Some(meta) = field.meta.as_ref()
-            && let (Some(dtype), Some(source)) = (
-                meta.get(FIELD_META_DERIVED_TYPE).map(String::as_str),
-                meta.get(FIELD_META_DERIVED_SCRIPT_SOURCE)
-                    .map(String::as_str),
-            )
-        {
-            let lang = meta
-                .get(FIELD_META_DERIVED_SCRIPT_LANG)
-                .map_or("painless", String::as_str);
-            derived.insert(
-                name.as_str(),
-                RenderedDerivedFieldDef {
-                    field_type: dtype,
-                    script: RenderedDerivedScriptDef { lang, source },
-                    prefilter_field: meta
-                        .get(FIELD_META_DERIVED_PREFILTER_FIELD)
+        if field.field_type == FieldType::Derived {
+            if let Some(meta) = field.meta.as_ref()
+                && let (Some(dtype), Some(source)) = (
+                    meta.get(FIELD_META_DERIVED_TYPE).map(String::as_str),
+                    meta.get(FIELD_META_DERIVED_SCRIPT_SOURCE)
                         .map(String::as_str),
-                    format: meta.get(FIELD_META_DERIVED_FORMAT).map(String::as_str),
-                    ignore_malformed: meta
-                        .get(FIELD_META_DERIVED_IGNORE_MALFORMED)
-                        .is_some_and(|v| v == "true")
-                        .then_some(true),
-                    properties: meta
-                        .get(FIELD_META_DERIVED_PROPERTIES)
-                        .and_then(|raw| serde_json::from_str(raw).ok())
-                        .unwrap_or_default(),
-                },
-            );
+                )
+            {
+                let lang = meta
+                    .get(FIELD_META_DERIVED_SCRIPT_LANG)
+                    .map_or("painless", String::as_str);
+                derived.insert(
+                    name.as_str(),
+                    RenderedDerivedFieldDef {
+                        field_type: dtype,
+                        script: RenderedDerivedScriptDef { lang, source },
+                        prefilter_field: meta
+                            .get(FIELD_META_DERIVED_PREFILTER_FIELD)
+                            .map(String::as_str),
+                        format: meta.get(FIELD_META_DERIVED_FORMAT).map(String::as_str),
+                        ignore_malformed: meta
+                            .get(FIELD_META_DERIVED_IGNORE_MALFORMED)
+                            .is_some_and(|v| v == "true")
+                            .then_some(true),
+                        properties: meta
+                            .get(FIELD_META_DERIVED_PROPERTIES)
+                            .and_then(|raw| serde_json::from_str(raw).ok())
+                            .unwrap_or_default(),
+                    },
+                );
+            }
             continue;
         }
         properties.insert(
             std::borrow::Cow::Borrowed(name.as_str()),
-            render_field_def(field),
+            render_field_def(field, has_default_search, has_default_search_quote),
         );
     }
-    let dynamic_templates = mapping
+    let dynamic_templates_vec: Vec<_> = mapping
         .dynamic_templates
         .iter()
         .map(|tpl| {
             let mut inner = BTreeMap::new();
-            let mut rendered_mapping = render_field_def(&tpl.mapping);
-            if let Some(raw_type) = tpl.mapping_type_template.as_deref() {
-                rendered_mapping.field_type = Some(raw_type);
-            }
+            let rendered_mapping = match tpl
+                .raw_mapping_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<&serde_json::value::RawValue>(raw).ok())
+            {
+                Some(raw) => RenderedTemplateMapping::Raw(raw),
+                None => {
+                    let mut rendered_field = render_field_def(&tpl.mapping, false, false);
+                    if let Some(raw_type) = tpl.mapping_type_template.as_deref() {
+                        rendered_field.field_type = Some(raw_type);
+                    }
+                    if rendered_field.analyzer.is_none()
+                        && let Some(raw_analyzer) = tpl
+                            .mapping
+                            .meta
+                            .as_ref()
+                            .and_then(|m| m.get(FIELD_META_ANALYZER_TEMPLATE))
+                            .map(String::as_str)
+                    {
+                        rendered_field.analyzer = Some(raw_analyzer);
+                    }
+                    RenderedTemplateMapping::Parsed(Box::new(rendered_field))
+                }
+            };
             inner.insert(
                 tpl.name.as_str(),
                 RenderedDynamicTemplateDef {
@@ -1749,12 +2092,31 @@ fn build_rendered_mapping_body(mapping: &IndexMapping) -> RenderedMappingBody<'_
             inner
         })
         .collect();
+    let dynamic_templates = (!dynamic_templates_vec.is_empty()
+        || mapping.dynamic_templates_explicit)
+        .then_some(dynamic_templates_vec);
+    let source = (!mapping.source_enabled
+        || !mapping.source_includes.is_empty()
+        || !mapping.source_excludes.is_empty())
+    .then_some(RenderedSource {
+        enabled: (!mapping.source_enabled).then_some(false),
+        includes: mapping.source_includes.as_slice(),
+        excludes: mapping.source_excludes.as_slice(),
+    });
+    let field_names =
+        (!mapping.field_names_enabled).then_some(RenderedFieldNames { enabled: false });
+    let meta = mapping
+        .meta_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<BTreeMap<String, serde_json::Value>>(raw).ok());
     RenderedMappingBody {
         dynamic: (mapping.dynamic != DynamicMappingMode::True).then_some(mapping.dynamic.as_str()),
         date_detection: (!mapping.date_detection).then_some(false),
         dynamic_date_formats: mapping.dynamic_date_formats.as_deref(),
         numeric_detection: mapping.numeric_detection.then_some(true),
-        source: (!mapping.source_enabled).then_some(RenderedSource { enabled: false }),
+        source,
+        field_names,
+        meta,
         routing: mapping
             .routing_required
             .then_some(RenderedRouting { required: true }),
@@ -1765,7 +2127,11 @@ fn build_rendered_mapping_body(mapping: &IndexMapping) -> RenderedMappingBody<'_
     }
 }
 
-fn render_field_def(field: &FieldMapping) -> RenderedFieldDef<'_> {
+fn render_field_def(
+    field: &FieldMapping,
+    has_default_search: bool,
+    has_default_search_quote: bool,
+) -> RenderedFieldDef<'_> {
     let mut properties = BTreeMap::new();
     let mut fields = BTreeMap::new();
 
@@ -1773,7 +2139,7 @@ fn render_field_def(field: &FieldMapping) -> RenderedFieldDef<'_> {
         for (name, sub) in &field.sub_fields {
             properties.insert(
                 std::borrow::Cow::Borrowed(name.as_str()),
-                render_field_def(sub),
+                render_field_def(sub, has_default_search, has_default_search_quote),
             );
         }
         let emit_type = field.field_type == FieldType::Nested
@@ -1795,6 +2161,10 @@ fn render_field_def(field: &FieldMapping) -> RenderedFieldDef<'_> {
             normalizer: None,
             term_vector: None,
             date_format: None,
+            locale: None,
+            print_format: None,
+            skip_list: None,
+            enable_position_increments: None,
             search_analyzer: None,
             search_quote_analyzer: None,
             coerce: None,
@@ -1830,7 +2200,10 @@ fn render_field_def(field: &FieldMapping) -> RenderedFieldDef<'_> {
     }
 
     for (name, sub) in &field.sub_fields {
-        fields.insert(name.as_str(), render_field_def(sub));
+        fields.insert(
+            name.as_str(),
+            render_field_def(sub, has_default_search, has_default_search_quote),
+        );
     }
     let default_indexed = !matches!(
         field.field_type,
@@ -1849,12 +2222,6 @@ fn render_field_def(field: &FieldMapping) -> RenderedFieldDef<'_> {
             | FieldType::Alias
             | FieldType::Derived
             | FieldType::ConstantKeyword
-            | FieldType::IntegerRange
-            | FieldType::FloatRange
-            | FieldType::LongRange
-            | FieldType::DoubleRange
-            | FieldType::DateRange
-            | FieldType::IpRange
             | FieldType::GeoShape
             | FieldType::XyShape
             | FieldType::RankFeature
@@ -1872,6 +2239,7 @@ fn render_field_def(field: &FieldMapping) -> RenderedFieldDef<'_> {
         .as_ref()
         .map(|c| RenderedRelations(&c.relations))
         .or_else(|| (field.field_type == FieldType::Join).then_some(RenderedRelations(&[])));
+    let space_explicit = meta_str(field, FIELD_META_KNN_SPACE_EXPLICIT) == Some("true");
     let (dimension, data_type, space_type, mode, compression_level, method) = match field.knn {
         Some(knn) => {
             let rendered_method = knn.method.map(|m| RenderedKnnMethodDef {
@@ -1885,14 +2253,20 @@ fn render_field_def(field: &FieldMapping) -> RenderedFieldDef<'_> {
                     nlist: m.parameters.nlist,
                 }),
             });
+            let rendered_data_type = match knn.data_type {
+                KnnDataType::Float => None,
+                KnnDataType::Byte => Some("BYTE"),
+                KnnDataType::Binary => Some("BINARY"),
+            };
             (
                 Some(knn.dimension),
-                (knn.data_type != KnnDataType::Float).then_some(knn.data_type.as_str()),
-                rendered_method
-                    .as_ref()
-                    .and_then(|m| m.space_type)
-                    .is_none()
-                    .then_some(knn.space_type.as_str()),
+                rendered_data_type,
+                (space_explicit
+                    && rendered_method
+                        .as_ref()
+                        .and_then(|m| m.space_type)
+                        .is_none())
+                .then_some(knn.space_type.as_str()),
                 (knn.mode != KnnVectorMode::InMemory).then_some(knn.mode.as_str()),
                 knn.compression_level.map(KnnCompressionLevel::as_str),
                 rendered_method,
@@ -1901,6 +2275,51 @@ fn render_field_def(field: &FieldMapping) -> RenderedFieldDef<'_> {
         None => (None, None, None, None, None, None),
     };
     let is_completion = field.field_type == FieldType::Completion;
+    let search_analyzer = field_search_analyzer(field);
+    let search_quote_analyzer = field_search_quote_analyzer(field);
+    let (rendered_analyzer, rendered_search_analyzer, rendered_search_quote_analyzer) =
+        if is_completion {
+            (
+                Some(field.analyzer.as_deref().unwrap_or("simple")),
+                search_analyzer,
+                search_quote_analyzer,
+            )
+        } else if matches!(
+            field.field_type,
+            FieldType::Text | FieldType::MatchOnlyText | FieldType::SearchAsYouType
+        ) {
+            // Mirrors OpenSearch TextParams.Analyzers serializer checks.
+            let eff_a = field.analyzer.as_deref().unwrap_or("default");
+            let default_sa = if has_default_search {
+                "default_search"
+            } else {
+                eff_a
+            };
+            let eff_sa = search_analyzer.unwrap_or(default_sa);
+            let default_sq = if has_default_search_quote {
+                "default_search_quote"
+            } else {
+                eff_sa
+            };
+            let eff_sq = search_quote_analyzer.unwrap_or(default_sq);
+            let emit_a = eff_a != "default" || eff_a != eff_sa || eff_a != eff_sq;
+            let emit_sa = eff_sa != default_sa || eff_sa != eff_sq;
+            let emit_sq = eff_sq != default_sq;
+            (
+                emit_a.then_some(eff_a),
+                emit_sa.then_some(eff_sa),
+                emit_sq.then_some(eff_sq),
+            )
+        } else {
+            (
+                field.analyzer.as_deref(),
+                search_analyzer,
+                search_quote_analyzer,
+            )
+        };
+    let rendered_ignore_above = meta_str(field, FIELD_META_IGNORE_ABOVE_NEG)
+        .and_then(|s| s.parse::<i64>().ok())
+        .or_else(|| field.ignore_above.map(i64::from));
     RenderedFieldDef {
         field_type: Some(field.field_type.as_str()),
         include_in_parent: false,
@@ -1908,14 +2327,25 @@ fn render_field_def(field: &FieldMapping) -> RenderedFieldDef<'_> {
         dynamic: None,
         enabled: None,
         disable_objects: None,
-        index: (default_indexed
-            && !field.indexed
-            && !matches!(
-                field.field_type,
-                FieldType::GeoShape | FieldType::XyShape | FieldType::XyPoint
-            ))
-        .then_some(false),
+        index: match field.field_type {
+            FieldType::Version => field.indexed.then_some(true),
+            FieldType::Completion
+            | FieldType::GeoPoint
+            | FieldType::GeoShape
+            | FieldType::XyShape
+            | FieldType::XyPoint
+            | FieldType::RankFeature
+            | FieldType::RankFeatures
+            | FieldType::Wildcard
+            | FieldType::KnnVector => None,
+            _ => (default_indexed && !field.indexed).then_some(false),
+        },
         doc_values: match field.field_type {
+            FieldType::Completion => None,
+            FieldType::KnnVector => field
+                .knn
+                .is_some_and(|k| k.method.is_none())
+                .then_some(field.doc_values),
             FieldType::GeoShape | FieldType::XyShape | FieldType::XyPoint => {
                 meta_str(field, FIELD_META_DOC_VALUES_OFF).map(|_| false)
             }
@@ -1925,18 +2355,29 @@ fn render_field_def(field: &FieldMapping) -> RenderedFieldDef<'_> {
         },
         max_shingle_size: (field.field_type == FieldType::SearchAsYouType)
             .then(|| u32::try_from(field_max_shingle_size(field)).unwrap_or(3)),
-        store: (field.stored || field.store == Some(true)).then_some(true),
-        ignore_above: field.ignore_above,
-        analyzer: if is_completion {
-            Some(field.analyzer.as_deref().unwrap_or("simple"))
+        store: if matches!(
+            field.field_type,
+            FieldType::Completion
+                | FieldType::RankFeature
+                | FieldType::RankFeatures
+                | FieldType::Wildcard
+        ) {
+            None
         } else {
-            field.analyzer.as_deref()
+            (field.stored || field.store == Some(true)).then_some(true)
         },
+        ignore_above: rendered_ignore_above,
+        analyzer: rendered_analyzer,
         normalizer: field_normalizer(field),
         term_vector: field_term_vector(field),
         date_format: field_date_format(field),
-        search_analyzer: field_search_analyzer(field),
-        search_quote_analyzer: field_search_quote_analyzer(field),
+        locale: meta_str(field, FIELD_META_LOCALE),
+        print_format: meta_str(field, FIELD_META_PRINT_FORMAT),
+        skip_list: meta_str(field, FIELD_META_SKIP_LIST).map(|v| v == "true"),
+        enable_position_increments: meta_str(field, FIELD_META_ENABLE_POSITION_INCREMENTS)
+            .map(|v| v == "true"),
+        search_analyzer: rendered_search_analyzer,
+        search_quote_analyzer: rendered_search_quote_analyzer,
         coerce: field.coerce,
         ignore_malformed: field.ignore_malformed,
         orientation: meta_str(field, FIELD_META_ORIENTATION),
@@ -1990,7 +2431,7 @@ fn parse_dynamic_templates(
                 "each entry in [dynamic_templates] must contain exactly one template definition",
             ));
         }
-        let (tpl_name, mut def) = entry.into_iter().next().expect("checked len == 1");
+        let (tpl_name, def) = entry.into_iter().next().expect("checked len == 1");
         if tpl_name.is_empty() {
             return Err(mapper_err(
                 index_name,
@@ -2048,45 +2489,69 @@ fn parse_dynamic_templates(
             ));
         }
 
+        if !def.mapping.is_object() {
+            return Err(mapper_err(
+                index_name,
+                format!("dynamic template [{tpl_name}] mapping must be an object"),
+            ));
+        }
+        // serde_json::Map uses BTreeMap (no preserve_order), so this matches OpenSearch's TreeMap.
+        let raw_mapping_json = serde_json::to_string(&def.mapping).ok();
+        let mut raw_field: RawFieldDef = serde_json::from_value(def.mapping).map_err(|err| {
+            mapper_err(
+                index_name,
+                format!("failed to parse mapping for dynamic template [{tpl_name}]: {err}"),
+            )
+        })?;
+
         let mut mapping_type_template = None;
-        let lazy_template = def.mapping.field_type.as_deref() == Some("{dynamic_type}")
-            || def
-                .mapping
+        let mut analyzer_template = None;
+        let lazy_template = raw_field.field_type.as_deref() == Some("{dynamic_type}")
+            || raw_field
                 .analyzer
                 .as_ref()
                 .and_then(|o| o.as_deref())
                 .is_some_and(|s| s.contains('{'));
-        if def.mapping.field_type.as_deref() == Some("{dynamic_type}") {
+        if raw_field.field_type.as_deref() == Some("{dynamic_type}") {
             mapping_type_template = Some("{dynamic_type}".to_owned());
-            def.mapping.field_type = Some("keyword".to_owned());
+            raw_field.field_type = Some("keyword".to_owned());
             if lazy_template {
-                def.mapping.analyzer = None;
+                analyzer_template = raw_field.analyzer.take().flatten();
             }
-        } else if def.mapping.field_type.is_none()
-            && def.mapping.properties.is_none()
-            && def.mapping.dynamic.is_none()
-            && def.mapping.enabled.is_none()
+        } else if raw_field.field_type.is_none()
+            && raw_field.properties.is_none()
+            && raw_field.dynamic.is_none()
+            && raw_field.enabled.is_none()
         {
             // OpenSearch allows omitting `type` in a dynamic template to inherit `{dynamic_type}`.
             mapping_type_template = Some("{dynamic_type}".to_owned());
-            def.mapping.field_type = Some("keyword".to_owned());
-        } else if let Some(kind) = def.mapping.field_type.as_deref()
-            && resolve_field_type(index_name, &tpl_name, &def.mapping, false, false).is_err()
+            raw_field.field_type = Some("keyword".to_owned());
+        } else if let Some(kind) = raw_field.field_type.as_deref()
+            && resolve_field_type(index_name, &tpl_name, &raw_field, false, false, false).is_err()
         {
             // OpenSearch validates dynamic template target types lazily when a field matches.
             mapping_type_template = Some(kind.to_owned());
-            def.mapping.field_type = Some("keyword".to_owned());
+            raw_field.field_type = Some("keyword".to_owned());
         }
 
-        let mapping = build_field_mapping(
+        let mut mapping = build_field_mapping(
             index_name,
             &tpl_name,
             &format!("dynamic_templates.{tpl_name}"),
-            def.mapping,
+            raw_field,
             None,
             false,
+            ParseMode::Strict,
             true,
+            false,
         )?;
+        if let Some(raw_analyzer) = analyzer_template {
+            set_meta_value(
+                &mut mapping,
+                FIELD_META_ANALYZER_TEMPLATE,
+                Some(&raw_analyzer),
+            );
+        }
 
         templates.push(DynamicTemplate {
             name: tpl_name,
@@ -2098,6 +2563,7 @@ fn parse_dynamic_templates(
             path_unmatch: def.path_unmatch,
             mapping,
             mapping_type_template,
+            raw_mapping_json,
         });
     }
     Ok(templates)
@@ -2106,6 +2572,7 @@ fn parse_dynamic_templates(
 /// What OpenSearch answers for a field without a name.
 const EMPTY_FIELD_NAME: &str = "name cannot be empty string";
 
+#[allow(clippy::too_many_arguments)]
 fn insert_raw_properties(
     index_name: &str,
     target: &mut BTreeMap<String, FieldMapping>,
@@ -2113,7 +2580,9 @@ fn insert_raw_properties(
     parent_path: &str,
     existing_scope: Option<&BTreeMap<String, FieldMapping>>,
     disable_objects: bool,
-    strict: bool,
+    mode: ParseMode,
+    index_knn: bool,
+    is_update: bool,
 ) -> QuorixResult<()> {
     for (raw_key, raw_def) in raw_props {
         if raw_key.is_empty() {
@@ -2126,7 +2595,7 @@ fn insert_raw_properties(
                 ))),
             });
         }
-        if strict && matches!(raw_key.as_str(), "_id" | "_source") {
+        if mode.is_strict() && matches!(raw_key.as_str(), "_id" | "_source") {
             return Err(mapper_err(
                 index_name,
                 format!(
@@ -2135,25 +2604,47 @@ fn insert_raw_properties(
             ));
         }
         if !disable_objects && raw_key.contains('.') {
-            let segments: Vec<&str> = raw_key.split('.').collect();
-            if segments.len() > 1 && segments[..segments.len() - 1].iter().any(|s| s.is_empty())
-                || segments.first().is_some_and(|s| s.is_empty())
-            {
-                return Err(mapper_err(
-                    index_name,
-                    format!("invalid dotted field name [{raw_key}]"),
-                ));
-            }
-            if raw_key.ends_with('.') {
+            if mode.keeps_trailing_dots() && raw_key.ends_with('.') {
+                let segments: Vec<&str> = raw_key.split('.').collect();
+                let invalid = (segments.len() > 1
+                    && segments[..segments.len() - 1].iter().any(|s| s.is_empty()))
+                    || segments.first().is_some_and(|s| s.is_empty());
+                if invalid {
+                    return Err(mapper_err(
+                        index_name,
+                        format!("invalid dotted field name [{raw_key}]"),
+                    ));
+                }
                 let full_path = join_path(parent_path, &raw_key);
                 let existing_field = existing_scope.and_then(|m| m.get(&raw_key));
                 let already_staged = target.get(&raw_key).cloned();
                 let baseline = already_staged.as_ref().or(existing_field);
                 let parsed = build_field_mapping(
-                    index_name, &raw_key, &full_path, raw_def, baseline, false, strict,
+                    index_name, &raw_key, &full_path, raw_def, baseline, false, mode, index_knn,
+                    is_update,
                 )?;
                 target.insert(raw_key, parsed);
                 continue;
+            }
+            // Match Java `String.split("\\.")`, which drops trailing empty segments.
+            let trimmed = raw_key.trim_end_matches('.');
+            if trimmed.is_empty() {
+                return Err(mapper_err(
+                    index_name,
+                    format!("Invalid field name {raw_key}"),
+                ));
+            }
+            let segments: Vec<&str> = trimmed.split('.').collect();
+            if segments.iter().any(|s| s.is_empty()) {
+                return Err(QuorixError::MapperParsing {
+                    reason: "Failed to parse mapping [_doc]: name cannot be empty string"
+                        .to_owned(),
+                    index: Some(index_name.to_owned()),
+                    caused_by: Some(Box::new(CausedBy::new(
+                        "illegal_argument_exception",
+                        EMPTY_FIELD_NAME,
+                    ))),
+                });
             }
             insert_dotted_raw_field(
                 index_name,
@@ -2162,7 +2653,9 @@ fn insert_raw_properties(
                 raw_def,
                 parent_path,
                 existing_scope,
-                strict,
+                mode,
+                index_knn,
+                is_update,
             )?;
         } else {
             let full_path = join_path(parent_path, &raw_key);
@@ -2170,7 +2663,8 @@ fn insert_raw_properties(
             let already_staged = target.get(&raw_key).cloned();
             let baseline = already_staged.as_ref().or(existing_field);
             let parsed = build_field_mapping(
-                index_name, &raw_key, &full_path, raw_def, baseline, false, strict,
+                index_name, &raw_key, &full_path, raw_def, baseline, false, mode, index_knn,
+                is_update,
             )?;
             if disable_objects && matches!(parsed.field_type, FieldType::Object | FieldType::Nested)
             {
@@ -2192,6 +2686,7 @@ fn insert_raw_properties(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn insert_dotted_raw_field(
     index_name: &str,
     target: &mut BTreeMap<String, FieldMapping>,
@@ -2199,7 +2694,9 @@ fn insert_dotted_raw_field(
     raw_def: RawFieldDef,
     parent_path: &str,
     existing_scope: Option<&BTreeMap<String, FieldMapping>>,
-    strict: bool,
+    mode: ParseMode,
+    index_knn: bool,
+    is_update: bool,
 ) -> QuorixResult<()> {
     let head = segments[0];
     let full_path = join_path(parent_path, head);
@@ -2208,23 +2705,29 @@ fn insert_dotted_raw_field(
         let already_staged = target.get(head).cloned();
         let baseline = already_staged.as_ref().or(existing_field);
         let parsed = build_field_mapping(
-            index_name, head, &full_path, raw_def, baseline, false, strict,
+            index_name, head, &full_path, raw_def, baseline, false, mode, index_knn, is_update,
         )?;
         target.insert(head.to_owned(), parsed);
         return Ok(());
     }
+
+    let conflict = |existing_type: FieldType| {
+        let msg = format!(
+            "mapper [{full_path}] cannot be changed from type [{existing_type}] to [object]"
+        );
+        if is_update {
+            QuorixError::IllegalArgument { reason: msg }
+        } else {
+            mapper_err(index_name, msg)
+        }
+    };
 
     let existing_obj = existing_scope.and_then(|m| m.get(head));
     let mut obj = if let Some(staged_obj) = target.remove(head) {
         staged_obj
     } else if let Some(existing) = existing_obj {
         if existing.field_type != FieldType::Object {
-            return Err(QuorixError::IllegalArgument {
-                reason: format!(
-                    "mapper [{full_path}] cannot be changed from type [{}] to [object]",
-                    existing.field_type
-                ),
-            });
+            return Err(conflict(existing.field_type));
         }
         existing.clone()
     } else {
@@ -2232,12 +2735,7 @@ fn insert_dotted_raw_field(
     };
 
     if obj.field_type != FieldType::Object {
-        return Err(QuorixError::IllegalArgument {
-            reason: format!(
-                "mapper [{full_path}] cannot be changed from type [{}] to [object]",
-                obj.field_type
-            ),
-        });
+        return Err(conflict(obj.field_type));
     }
 
     insert_dotted_raw_field(
@@ -2247,12 +2745,15 @@ fn insert_dotted_raw_field(
         raw_def,
         &full_path,
         existing_obj.map(|e| &e.sub_fields),
-        strict,
+        mode,
+        index_knn,
+        is_update,
     )?;
     target.insert(head.to_owned(), obj);
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_field_mapping(
     index_name: &str,
     leaf_name: &str,
@@ -2260,14 +2761,18 @@ fn build_field_mapping(
     mut raw: RawFieldDef,
     existing: Option<&FieldMapping>,
     is_multi_field: bool,
-    strict: bool,
+    mode: ParseMode,
+    index_knn: bool,
+    is_update: bool,
 ) -> QuorixResult<FieldMapping> {
+    let strict = mode.is_strict();
     let field_type = resolve_field_type(
         index_name,
         full_path,
         &raw,
         is_multi_field,
         existing.is_some(),
+        strict,
     )?;
 
     if let Some(ex) = existing
@@ -2311,8 +2816,11 @@ fn build_field_mapping(
         strict,
     )?;
 
+    let space_explicit = raw.space_type.is_some();
     let parsed_knn = if field_type == FieldType::KnnVector {
-        Some(parse_knn_vector_config(index_name, full_path, &raw)?)
+        Some(parse_knn_vector_config(
+            index_name, full_path, &raw, index_knn, strict,
+        )?)
     } else {
         None
     };
@@ -2321,6 +2829,9 @@ fn build_field_mapping(
         Some(ex) => ex.clone(),
         None => FieldMapping::new(leaf_name, field_type),
     };
+    if field_type == FieldType::KnnVector && space_explicit {
+        set_meta_value(&mut field, FIELD_META_KNN_SPACE_EXPLICIT, Some("true"));
+    }
 
     if field_type == FieldType::Join {
         field.join = Some(super::join::build_join_config(
@@ -2385,7 +2896,9 @@ fn build_field_mapping(
                 full_path,
                 existing.map(|e| &e.sub_fields),
                 field.disable_objects == Some(true),
-                strict,
+                mode,
+                index_knn,
+                is_update,
             )?;
         }
         return Ok(field);
@@ -2395,13 +2908,12 @@ fn build_field_mapping(
         if let Some(ex) = existing
             && ex.indexed != indexed
         {
-            return Err(mapper_err(
-                index_name,
-                format!(
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
                     "incompatible mapping parameters for [{full_path}]: indexed cannot change from {} to {indexed}",
                     ex.indexed
                 ),
-            ));
+            });
         }
         field.indexed = indexed;
     }
@@ -2410,13 +2922,12 @@ fn build_field_mapping(
         if let Some(ex) = existing
             && ex.doc_values != doc_values
         {
-            return Err(mapper_err(
-                index_name,
-                format!(
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
                     "incompatible mapping parameters for [{full_path}]: doc_values cannot change from {} to {doc_values}",
                     ex.doc_values
                 ),
-            ));
+            });
         }
         field.doc_values = doc_values;
         if matches!(
@@ -2435,13 +2946,12 @@ fn build_field_mapping(
         if let Some(ex) = existing
             && ex.stored != stored
         {
-            return Err(mapper_err(
-                index_name,
-                format!(
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
                     "incompatible mapping parameters for [{full_path}]: stored cannot change from {} to {stored}",
                     ex.stored
                 ),
-            ));
+            });
         }
         field.stored = stored;
         field.store = Some(stored);
@@ -2464,12 +2974,11 @@ fn build_field_mapping(
             };
             let effective = ex.analyzer.as_deref().unwrap_or(default_analyzer);
             if effective != analyzer {
-                return Err(mapper_err(
-                    index_name,
-                    format!(
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!(
                         "incompatible mapping parameters for [{full_path}]: analyzer cannot change from [{effective}] to [{analyzer}]"
                     ),
-                ));
+                });
             }
         }
         field.analyzer = Some(analyzer);
@@ -2497,10 +3006,16 @@ fn build_field_mapping(
             .map(|_| "false".to_owned());
         let max_len = match raw.max_input_length {
             Some(v) if v <= 0 => {
-                return Err(mapper_err(
-                    index_name,
-                    format!("[max_input_length] must be > 0 but was [{v}]"),
-                ));
+                return Err(QuorixError::MapperParsing {
+                    reason: format!(
+                        "Failed to parse mapping [_doc]: [max_input_length] must be > 0 but was [{v}]"
+                    ),
+                    index: Some(index_name.to_owned()),
+                    caused_by: Some(Box::new(CausedBy::new(
+                        "illegal_argument_exception",
+                        format!("[max_input_length] must be > 0 but was [{v}]"),
+                    ))),
+                });
             }
             Some(v) if v as usize != super::completion::DEFAULT_MAX_INPUT_LENGTH => {
                 Some(v.to_string())
@@ -2573,6 +3088,23 @@ fn build_field_mapping(
                 .map(|v| if v { "true" } else { "false" }),
             FIELD_META_POSITIVE_SCORE_IMPACT,
         ),
+        ("locale", raw.locale.as_deref(), FIELD_META_LOCALE),
+        (
+            "print_format",
+            raw.print_format.as_deref(),
+            FIELD_META_PRINT_FORMAT,
+        ),
+        (
+            "skip_list",
+            raw.skip_list.map(|v| if v { "true" } else { "false" }),
+            FIELD_META_SKIP_LIST,
+        ),
+        (
+            "enable_position_increments",
+            raw.enable_position_increments
+                .map(|v| if v { "true" } else { "false" }),
+            FIELD_META_ENABLE_POSITION_INCREMENTS,
+        ),
     ] {
         if let Some(value) = raw_value {
             if let Some(ex) = existing {
@@ -2623,7 +3155,17 @@ fn build_field_mapping(
     store_params(&mut field, &merged_params);
 
     if let Some(ignore_above) = raw.ignore_above {
-        field.ignore_above = Some(ignore_above);
+        if ignore_above < 0 {
+            field.ignore_above = Some(0);
+            set_meta_value(
+                &mut field,
+                FIELD_META_IGNORE_ABOVE_NEG,
+                Some(&ignore_above.to_string()),
+            );
+        } else {
+            field.ignore_above = Some(ignore_above as u32);
+            set_meta_value(&mut field, FIELD_META_IGNORE_ABOVE_NEG, None);
+        }
     }
     if let Some(coerce) = raw.coerce {
         field.coerce = Some(coerce);
@@ -2684,12 +3226,11 @@ fn build_field_mapping(
             && let Some(ex_val) = ex.constant_value.as_deref()
             && ex_val != val
         {
-            return Err(mapper_err(
-                index_name,
-                format!(
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
                     "incompatible mapping parameters for [{full_path}]: value cannot change from [{ex_val}] to [{val}]"
                 ),
-            ));
+            });
         }
         field.constant_value = Some(val);
     }
@@ -2709,6 +3250,9 @@ fn build_field_mapping(
             ));
         }
         field.knn = Some(knn_cfg);
+        if existing.is_none() && raw.doc_values.is_none() {
+            field.doc_values = true;
+        }
     }
     if let Some(meta) = raw.meta {
         // The meta of a field is replaced as a whole; only internal keys stay.
@@ -2730,11 +3274,16 @@ fn build_field_mapping(
                 ),
             });
         }
-        let sent_as = match null_value.kind {
-            NullValueKind::String | NullValueKind::Object => None,
-            NullValueKind::Number => Some("number"),
-            NullValueKind::Float => Some("float"),
-            NullValueKind::Boolean => Some("boolean"),
+        // Skip the type hint when render_null_value coerces from the field type so round-trips match.
+        let sent_as = if null_value_type_determined_by_field(field.field_type, &null_value.text) {
+            None
+        } else {
+            match null_value.kind {
+                NullValueKind::String | NullValueKind::Object => None,
+                NullValueKind::Number => Some("number"),
+                NullValueKind::Float => Some("float"),
+                NullValueKind::Boolean => Some("boolean"),
+            }
         };
         set_meta_value(&mut field, FIELD_META_NULL_VALUE_TYPE, sent_as);
         field.null_value = Some(null_value.text);
@@ -2760,7 +3309,9 @@ fn build_field_mapping(
                 mf_def,
                 existing_mf,
                 true,
-                strict,
+                mode,
+                index_knn,
+                is_update,
             )?;
             field.sub_fields.insert(mf_name, parsed_mf);
         }
@@ -3039,6 +3590,7 @@ fn resolve_field_type(
     raw: &RawFieldDef,
     is_multi_field: bool,
     has_existing: bool,
+    strict: bool,
 ) -> QuorixResult<FieldType> {
     let Some(type_name) = raw.field_type.as_deref() else {
         if !is_multi_field
@@ -3101,10 +3653,13 @@ fn resolve_field_type(
         "xy_point" => Ok(FieldType::XyPoint),
         "xy_shape" => Ok(FieldType::XyShape),
         "knn_vector" => Ok(FieldType::KnnVector),
-        "sparse_vector" => Ok(FieldType::SparseVector),
+        "sparse_vector" if !strict => Ok(FieldType::SparseVector),
         "rank_feature" => Ok(FieldType::RankFeature),
         "rank_features" => Ok(FieldType::RankFeatures),
-        "derived" => Ok(FieldType::Derived),
+        "derived" if !strict => Ok(FieldType::Derived),
+        "semantic" => Err(QuorixError::IllegalArgument {
+            reason: format!("No handler for type [semantic] declared on field [{full_path}]"),
+        }),
         "percolator" => Ok(FieldType::Percolator),
         "binary" => Ok(FieldType::Binary),
         "version" => Ok(FieldType::Version),
@@ -3416,8 +3971,8 @@ fn validate_field_parameters(
         ));
     }
 
-    if raw.locale.is_some()
-        && !matches!(
+    if let Some(locale) = raw.locale.as_deref() {
+        if !matches!(
             field_type,
             FieldType::Date
                 | FieldType::DateNanos
@@ -3427,12 +3982,15 @@ fn validate_field_parameters(
                 | FieldType::DoubleRange
                 | FieldType::DateRange
                 | FieldType::IpRange
-        )
-    {
-        return Err(mapper_err(
-            index_name,
-            format!("unknown parameter [locale] on mapper [{leaf}] of type [{field_type}]"),
-        ));
+        ) {
+            return Err(mapper_err(
+                index_name,
+                format!("unknown parameter [locale] on mapper [{leaf}] of type [{field_type}]"),
+            ));
+        }
+        if strict {
+            validate_locale(index_name, locale)?;
+        }
     }
 
     if raw.print_format.is_some()
@@ -3463,10 +4021,10 @@ fn validate_field_parameters(
         ) {
             return Err(unknown_param("ignore_above"));
         }
-        if ignore_above > i32::MAX as u32 {
+        if !(i32::MIN as i64..=i32::MAX as i64).contains(&ignore_above) {
             return Err(mapper_err(
                 index_name,
-                format!("ignore_above ({ignore_above}) on field [{full_path}] exceeds i32::MAX"),
+                format!("ignore_above ({ignore_above}) on field [{full_path}] is out of i32 range"),
             ));
         }
     }
@@ -3766,10 +4324,14 @@ fn validate_field_parameters(
             "right" | "counterclockwise" | "ccw" | "left" | "clockwise" | "cw"
         )
     {
-        return Err(mapper_err(
-            index_name,
-            format!("Failed to parse mapping [_doc]: Unknown orientation [{o}]"),
-        ));
+        return Err(QuorixError::MapperParsing {
+            reason: format!("Failed to parse mapping [_doc]: Unknown orientation [{o}]"),
+            index: Some(index_name.to_owned()),
+            caused_by: Some(Box::new(CausedBy::new(
+                "illegal_argument_exception",
+                format!("Unknown orientation [{o}]"),
+            ))),
+        });
     }
 
     if raw.coerce.is_some()
@@ -3853,24 +4415,125 @@ fn legacy_precision(raw: &str) -> String {
     }
 }
 
+/// Validates a locale tag using OpenSearch `LocaleUtils.parse` rules (consistent `-` or `_`
+/// separator, up to 3 parts, ISO 639-1 language and ISO 3166-1 alpha-2 country).
+fn validate_locale(index_name: &str, raw: &str) -> QuorixResult<()> {
+    const ISO_LANGS: &[&str] = &[
+        "aa", "ab", "ae", "af", "ak", "am", "an", "ar", "as", "av", "ay", "az", "ba", "be", "bg",
+        "bh", "bi", "bm", "bn", "bo", "br", "bs", "ca", "ce", "ch", "co", "cr", "cs", "cu", "cv",
+        "cy", "da", "de", "dv", "dz", "ee", "el", "en", "eo", "es", "et", "eu", "fa", "ff", "fi",
+        "fj", "fo", "fr", "fy", "ga", "gd", "gl", "gn", "gu", "gv", "ha", "he", "hi", "ho", "hr",
+        "ht", "hu", "hy", "hz", "ia", "id", "ie", "ig", "ii", "ik", "in", "io", "is", "it", "iu",
+        "iw", "ja", "ji", "jv", "ka", "kg", "ki", "kj", "kk", "kl", "km", "kn", "ko", "kr", "ks",
+        "ku", "kv", "kw", "ky", "la", "lb", "lg", "li", "ln", "lo", "lt", "lu", "lv", "mg", "mh",
+        "mi", "mk", "ml", "mn", "mo", "mr", "ms", "mt", "my", "na", "nb", "nd", "ne", "ng", "nl",
+        "nn", "no", "nr", "nv", "ny", "oc", "oj", "om", "or", "os", "pa", "pi", "pl", "ps", "pt",
+        "qu", "rm", "rn", "ro", "ru", "rw", "sa", "sc", "sd", "se", "sg", "si", "sk", "sl", "sm",
+        "sn", "so", "sq", "sr", "ss", "st", "su", "sv", "sw", "ta", "te", "tg", "th", "ti", "tk",
+        "tl", "tn", "to", "tr", "ts", "tt", "tw", "ty", "ug", "uk", "ur", "uz", "ve", "vi", "vo",
+        "wa", "wo", "xh", "yi", "yo", "za", "zh", "zu",
+    ];
+    const ISO_COUNTRIES: &[&str] = &[
+        "AD", "AE", "AF", "AG", "AI", "AL", "AM", "AO", "AQ", "AR", "AS", "AT", "AU", "AW", "AX",
+        "AZ", "BA", "BB", "BD", "BE", "BF", "BG", "BH", "BI", "BJ", "BL", "BM", "BN", "BO", "BQ",
+        "BR", "BS", "BT", "BV", "BW", "BY", "BZ", "CA", "CC", "CD", "CF", "CG", "CH", "CI", "CK",
+        "CL", "CM", "CN", "CO", "CR", "CU", "CV", "CW", "CX", "CY", "CZ", "DE", "DJ", "DK", "DM",
+        "DO", "DZ", "EC", "EE", "EG", "EH", "ER", "ES", "ET", "FI", "FJ", "FK", "FM", "FO", "FR",
+        "GA", "GB", "GD", "GE", "GF", "GG", "GH", "GI", "GL", "GM", "GN", "GP", "GQ", "GR", "GS",
+        "GT", "GU", "GW", "GY", "HK", "HM", "HN", "HR", "HT", "HU", "ID", "IE", "IL", "IM", "IN",
+        "IO", "IQ", "IR", "IS", "IT", "JE", "JM", "JO", "JP", "KE", "KG", "KH", "KI", "KM", "KN",
+        "KP", "KR", "KW", "KY", "KZ", "LA", "LB", "LC", "LI", "LK", "LR", "LS", "LT", "LU", "LV",
+        "LY", "MA", "MC", "MD", "ME", "MF", "MG", "MH", "MK", "ML", "MM", "MN", "MO", "MP", "MQ",
+        "MR", "MS", "MT", "MU", "MV", "MW", "MX", "MY", "MZ", "NA", "NC", "NE", "NF", "NG", "NI",
+        "NL", "NO", "NP", "NR", "NU", "NZ", "OM", "PA", "PE", "PF", "PG", "PH", "PK", "PL", "PM",
+        "PN", "PR", "PS", "PT", "PW", "PY", "QA", "RE", "RO", "RS", "RU", "RW", "SA", "SB", "SC",
+        "SD", "SE", "SG", "SH", "SI", "SJ", "SK", "SL", "SM", "SN", "SO", "SR", "SS", "ST", "SV",
+        "SX", "SY", "SZ", "TC", "TD", "TF", "TG", "TH", "TJ", "TK", "TL", "TM", "TN", "TO", "TR",
+        "TT", "TV", "TW", "TZ", "UA", "UG", "UM", "US", "UY", "UZ", "VA", "VC", "VE", "VG", "VI",
+        "VN", "VU", "WF", "WS", "YE", "YT", "ZA", "ZM", "ZW",
+    ];
+    let bad = |msg: String| QuorixError::MapperParsing {
+        reason: format!("Failed to parse mapping [_doc]: {msg}"),
+        index: Some(index_name.to_owned()),
+        caused_by: Some(Box::new(CausedBy::new("illegal_argument_exception", msg))),
+    };
+    let sep = raw
+        .bytes()
+        .find(|b| *b == b'-' || *b == b'_')
+        .map_or('-', char::from);
+    let parts: Vec<&str> = raw.split(sep).collect();
+    if parts.len() > 3 {
+        return Err(bad(format!(
+            "Locales can have at most 3 parts but got {}: [{raw}]",
+            parts.len()
+        )));
+    }
+    if parts.len() == 1 && parts[0].eq_ignore_ascii_case("ROOT") {
+        return Ok(());
+    }
+    let lang = parts[0].to_ascii_lowercase();
+    if ISO_LANGS.binary_search(&lang.as_str()).is_err() {
+        return Err(bad(format!("Unknown language: {}", parts[0])));
+    }
+    if parts.len() >= 2 && !parts[1].is_empty() {
+        let country = parts[1].to_ascii_uppercase();
+        if ISO_COUNTRIES.binary_search(&country.as_str()).is_err() {
+            return Err(bad(format!("Unknown country: {}", parts[1])));
+        }
+    }
+    if parts.len() == 3 {
+        let var = parts[2];
+        let valid_var = ((5..=8).contains(&var.len())
+            && var.bytes().all(|b| b.is_ascii_alphanumeric()))
+            || (var.len() == 4
+                && var.as_bytes()[0].is_ascii_digit()
+                && var.bytes().all(|b| b.is_ascii_alphanumeric()));
+        if !valid_var {
+            return Err(bad(format!("Ill-formed variant: {var}")));
+        }
+    }
+    Ok(())
+}
+
 fn parse_knn_vector_config(
     index_name: &str,
     full_path: &str,
     raw: &RawFieldDef,
+    index_knn: bool,
+    strict: bool,
 ) -> QuorixResult<KnnVectorConfig> {
+    let leaf = full_path.rsplit('.').next().unwrap_or(full_path);
+    if strict && !index_knn {
+        if raw.method.is_some() {
+            return Err(mapper_err(
+                index_name,
+                "Cannot set modelId or method parameters when index.knn setting is false",
+            ));
+        }
+        if raw.mode.is_some() || raw.compression_level.is_some() {
+            return Err(mapper_err(
+                index_name,
+                format!(
+                    "Compression and mode can not be specified in a flat mapping configuration for field: {leaf}"
+                ),
+            ));
+        }
+    }
     let dimension = raw.dimension.ok_or_else(|| {
         mapper_err(
             index_name,
             format!("knn_vector field [{full_path}] requires [dimension]"),
         )
     })?;
-    if dimension == 0 || dimension > MAX_KNN_DIMENSION {
-        return Err(mapper_err(
-            index_name,
+    if dimension == 0 || (index_knn && dimension > MAX_KNN_DIMENSION) {
+        let msg = if index_knn {
             format!(
                 "knn_vector field [{full_path}] dimension must be in 1..={MAX_KNN_DIMENSION}, got {dimension}"
-            ),
-        ));
+            )
+        } else {
+            format!("Dimension value must be greater than 0 for vector: {leaf}")
+        };
+        return Err(mapper_err(index_name, msg));
     }
 
     let data_type = match raw.data_type.as_deref() {
@@ -4454,11 +5117,22 @@ mod tests {
             "unexpected error for {illegal_json}: {err:?}"
         );
 
-        for bad_json in [
+        for illegal_json in [
             r#"{"properties":{"title":{"type":"text","analyzer":"whitespace"}}}"#,
             r#"{"properties":{"amount":{"type":"long","doc_values":false}}}"#,
             r#"{"properties":{"amount":{"type":"long","index":false}}}"#,
             r#"{"properties":{"amount":{"type":"long","store":true}}}"#,
+            r#"{"properties":{"a..b":{"type":"keyword"}}}"#,
+        ] {
+            let err = parse_put_mapping_delta("orders", uuid, &existing, illegal_json.as_bytes())
+                .expect_err(&format!("expected failure for {illegal_json}"));
+            assert!(
+                matches!(err, QuorixError::IllegalArgument { .. }),
+                "unexpected error for {illegal_json}: {err:?}"
+            );
+        }
+
+        for bad_json in [
             r#"{"properties":{"meta":{"type":"object","enabled":false}}}"#,
             r#"{"properties":{"x":{"type":"bogus_type"}}}"#,
             r#"{"properties":{"x":{"type":"text","ignore_above":256}}}"#,
@@ -4466,7 +5140,6 @@ mod tests {
             r#"{"properties":{"x":{"type":"keyword","coerce":false}}}"#,
             r#"{"properties":{"x":{"type":"keyword","ignore_malformed":true}}}"#,
             r#"{"properties":{"x":{"type":"text","unknown_param":true}}}"#,
-            r#"{"properties":{"a..b":{"type":"keyword"}}}"#,
         ] {
             let err = parse_put_mapping_delta("orders", uuid, &existing, bad_json.as_bytes())
                 .expect_err(&format!("expected failure for {bad_json}"));

@@ -1538,6 +1538,13 @@ impl DwptPool {
                 .pool_state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Re-check under the pool lock so concurrent writers crossing the threshold do not
+            // cascade and flush buffers after another writer already lowered active bytes.
+            if count_as_auto
+                && self.active_buffered_bytes.load(Ordering::Acquire) < self.flush_threshold_bytes
+            {
+                return Ok(None);
+            }
             match self.take_largest_idle_non_empty(&mut state, min_bytes) {
                 Some((_idx, buf)) => {
                     state.in_flight_flushes += 1;
@@ -2246,6 +2253,58 @@ mod tests {
         assert_eq!(pool.active_buffered_bytes(), 0);
         assert_eq!(pool.flushing_bytes(), 0);
         assert_eq!(sink.flushed_count(), 3);
+    }
+
+    #[test]
+    fn auto_flush_largest_skips_when_active_drops_below_threshold() {
+        let (pool, sink) = test_pool(64 * 1024, 2);
+        let threshold = pool.flush_threshold_bytes();
+        // Fill two slots: below threshold together, each above min_threshold_flush_bytes.
+        let add_to_slot = |slot_idx: usize, id: &str, len: usize| {
+            let mut state = pool.pool_state.lock().expect("state");
+            let DwptSlot::Idle(buf) = &mut state.slots[slot_idx] else {
+                panic!("expected idle slot {slot_idx}");
+            };
+            let before = buf.estimated_bytes();
+            let payload = vec![b'x'; len];
+            buf.index_document(
+                &user_doc(id, &payload),
+                SeqNo::new(slot_idx as u64).expect("seq"),
+                1,
+            )
+            .expect("index into slot");
+            let delta = buf.estimated_bytes() - before;
+            pool.active_buffered_bytes
+                .fetch_add(delta, Ordering::AcqRel);
+        };
+
+        add_to_slot(0, "a", 20 * 1024);
+        add_to_slot(1, "b", 12 * 1024);
+        assert!(pool.active_buffered_bytes() < threshold);
+        assert!(
+            pool.flush_largest_internal(true)
+                .expect("auto flush below threshold")
+                .is_none()
+        );
+        assert_eq!(sink.flushed_count(), 0);
+
+        add_to_slot(0, "a2", 24 * 1024);
+        assert!(pool.active_buffered_bytes() >= threshold);
+        assert!(
+            pool.flush_largest_internal(true)
+                .expect("first auto flush above threshold")
+                .is_some()
+        );
+        assert_eq!(sink.flushed_count(), 1);
+        assert!(pool.active_buffered_bytes() < threshold);
+
+        // Simulates a second writer that observed active >= threshold before the first flush.
+        assert!(
+            pool.flush_largest_internal(true)
+                .expect("second auto flush after threshold cleared")
+                .is_none()
+        );
+        assert_eq!(sink.flushed_count(), 1);
     }
 
     #[test]

@@ -1319,7 +1319,24 @@ pub fn validate_similarity_settings(settings: &BTreeMap<String, String>) -> Quor
                 "Unknown Similarity type [{kind}] for [{name}]"
             )));
         }
-        build_similarity(kind, &group).map_err(illegal)?;
+        build_similarity(kind, &group).map_err(|reason| {
+            if let Some(rest) = reason.strip_prefix("Failed to parse float setting [")
+                && let Some((_, val_part)) = rest.split_once("] with value [")
+                && let Some(val) = val_part.strip_suffix(']')
+            {
+                let cause = format!("For input string: \"{val}\"");
+                return QuorixError::Typed {
+                    status: 400,
+                    error_type: "settings_exception".to_owned(),
+                    reason,
+                    caused_by: Some(Box::new(quorix_common::CausedBy::new(
+                        "number_format_exception",
+                        cause,
+                    ))),
+                };
+            }
+            illegal(reason)
+        })?;
     }
     Ok(())
 }

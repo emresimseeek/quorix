@@ -2094,7 +2094,7 @@ impl Executor<'_, '_> {
                 if count > 0 && self.temporal_in(&args[0]).is_some() {
                     return self.text_static("Calendar", "getInstance", args);
                 }
-                let mut calendar = Calendar::new(now(), ZoneId::system_default());
+                let mut calendar = Calendar::new(now(), ZoneId::utc());
                 if count > 0 {
                     let mut raw = Raw::start(i64::from(self.int_arg(args, 0)?));
                     raw.month = i64::from(self.int_arg(args, 1)?);

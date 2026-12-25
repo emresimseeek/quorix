@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
-# Reproducible PGO + LLVM BOLT release build pipeline for Quorix.
+# Reproducible PGO release build pipeline for Quorix.
 #
-# Four stages:
+# Three stages:
 #   1. instrument   cargo-pgo builds a profile-instrumented `quorix`
 #   2. train        scripts/release/pgo-training-workload.sh drives representative workloads
 #   3. pgo-optimize cargo-pgo merges .profraw and rebuilds with -Cprofile-use
-#   4. llvm-bolt    cargo-pgo instruments, trains, and BOLT-optimizes the PGO binary
 #
 # Supported targets:
 #   x86_64-unknown-linux-gnu    glibc 2.28 / manylinux_2_28 baseline, -C target-cpu=x86-64-v2
@@ -23,14 +22,13 @@ VERIFY_SCRIPT="${SCRIPT_DIR}/verify-portability.sh"
 
 TARGET=""
 OUT_DIR="${REPO_ROOT}/dist/release"
-WORK_DIR="${REPO_ROOT}/target/pgo-bolt"
-SKIP_BOLT=0
+WORK_DIR="${REPO_ROOT}/target/pgo"
 SKIP_VERIFY=0
 DRY_RUN=0
 
 usage() {
   cat <<'EOF'
-Usage: scripts/release/build-pgo-bolt.sh --target <TRIPLE> [options]
+Usage: scripts/release/build-pgo.sh --target <TRIPLE> [options]
 
 Options:
   --target <TRIPLE>   Target triple (required):
@@ -40,8 +38,7 @@ Options:
   --out-dir <DIR>     Output directory for quorix-<TRIPLE> and its .sha256
                       (default: dist/release)
   --work-dir <DIR>    Working directory for cargo target, profiles, and training data
-                      (default: target/pgo-bolt)
-  --skip-bolt         Skip the llvm-bolt stage (PGO-only fallback)
+                      (default: target/pgo)
   --skip-verify       Skip verify-portability.sh after producing the artifact
   --dry-run           Print planned commands without executing them
   -h, --help          Show this help
@@ -50,13 +47,13 @@ Environment:
   QUORIX_TRAIN_DOCS         Documents per workload (training default: 2000)
   QUORIX_TRAIN_ITERATIONS   Query repetitions per workload step (default: 25)
   QUORIX_AARCH64_TARGET_CPU aarch64 Linux CPU baseline (default: neoverse-n1)
-  QUORIX_KEEP_SYMBOLS       1: also write quorix-<target>.symbols, the binary with symbols and
-                            relocations, to examine its size or to try llvm-bolt on it
+  QUORIX_KEEP_SYMBOLS       1: also write quorix-<target>.symbols, the binary with symbols,
+                            to examine its size
   SOURCE_DATE_EPOCH         Reproducible timestamp (default: last git commit timestamp)
 
 Prerequisites:
   cargo-pgo (`cargo install cargo-pgo --locked`), llvm-tools-preview component,
-  llvm-bolt and merge-fdata in PATH, python3 + curl for training.
+  python3 + curl for training.
 EOF
 }
 
@@ -66,7 +63,7 @@ die() {
 }
 
 log() {
-  echo "[build-pgo-bolt] $*"
+  echo "[build-pgo] $*"
 }
 
 run() {
@@ -109,10 +106,6 @@ while [[ $# -gt 0 ]]; do
       ;;
     --work-dir=*)
       WORK_DIR="${1#*=}"
-      shift
-      ;;
-    --skip-bolt)
-      SKIP_BOLT=1
       shift
       ;;
     --skip-verify)
@@ -183,12 +176,8 @@ export CARGO_TARGET_DIR="${WORK_DIR}/cargo-target"
 BIN_DIR="${CARGO_TARGET_DIR}/${TARGET}/release"
 BIN_PATH="${BIN_DIR}/quorix"
 PGO_PROFILE_DIR="${CARGO_TARGET_DIR}/pgo-profiles"
-BOLT_PROFILE_DIR="${CARGO_TARGET_DIR}/bolt-profiles"
 
 KEEP_SYMBOLS="${QUORIX_KEEP_SYMBOLS:-0}"
-if [[ "${KEEP_SYMBOLS}" == "1" ]]; then
-  LINK_FLAGS+=("-C link-arg=-Wl,--emit-relocs")
-fi
 
 BASE_RUSTFLAGS="-C target-cpu=${TARGET_CPU} --remap-path-prefix=${REPO_ROOT}=/usr/src/quorix"
 for flag in "${LINK_FLAGS[@]}"; do
@@ -202,15 +191,15 @@ if [[ "${DRY_RUN}" -eq 0 ]]; then
   fi
   [[ -x "${TRAIN_SCRIPT}" ]] || die "missing executable training script: ${TRAIN_SCRIPT}"
   [[ -x "${VERIFY_SCRIPT}" ]] || die "missing executable portability verifier: ${VERIFY_SCRIPT}"
-  command -v python3 >/dev/null 2>&1 || die "python3 is required for the PGO/BOLT training workload"
+  command -v python3 >/dev/null 2>&1 || die "python3 is required for the PGO training workload"
   command -v curl >/dev/null 2>&1 || die "curl is required for training node readiness checks"
 fi
 
 stage_instrument() {
-  log "stage 1/4: instrument (profile-generate) target=${TARGET} cpu=${TARGET_CPU}"
+  log "stage 1/3: instrument (profile-generate) target=${TARGET} cpu=${TARGET_CPU}"
   if [[ "${DRY_RUN}" -eq 0 ]]; then
     mkdir -p "${WORK_DIR}" "${OUT_DIR}"
-    rm -rf "${PGO_PROFILE_DIR}" "${BOLT_PROFILE_DIR}"
+    rm -rf "${PGO_PROFILE_DIR}"
     run env RUSTFLAGS="${BASE_RUSTFLAGS}" SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH}" \
       cargo pgo instrument build -- --locked --target "${TARGET}" -p quorix-cli --bin quorix \
       ${CARGO_EXTRA_ARGS[@]+"${CARGO_EXTRA_ARGS[@]}"}
@@ -223,7 +212,7 @@ stage_instrument() {
 }
 
 stage_train() {
-  log "stage 2/4: train (big5, http_logs, vectorsearch k-NN, Painless script_score)"
+  log "stage 2/3: train (big5, http_logs, vectorsearch k-NN, Painless script_score)"
   local train_work="${WORK_DIR}/training-pgo"
   if [[ "${DRY_RUN}" -eq 1 ]]; then
     run env LLVM_PROFILE_FILE="${PGO_PROFILE_DIR}/quorix-%m-%p.profraw" \
@@ -241,55 +230,20 @@ stage_train() {
 }
 
 stage_pgo_optimize() {
-  log "stage 3/4: pgo-optimize (merge .profraw + -Cprofile-use)"
+  log "stage 3/3: pgo-optimize (merge .profraw + -Cprofile-use)"
   run env RUSTFLAGS="${BASE_RUSTFLAGS}" SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH}" \
     cargo pgo optimize build -- --locked --target "${TARGET}" -p quorix-cli --bin quorix \
     ${CARGO_EXTRA_ARGS[@]+"${CARGO_EXTRA_ARGS[@]}"}
   if [[ "${DRY_RUN}" -eq 0 ]]; then
     [[ -x "${BIN_PATH}" ]] || die "PGO-optimized binary not found at ${BIN_PATH}"
-    run cp "${BIN_PATH}" "${WORK_DIR}/quorix-pgo"
   fi
 }
 
-stage_llvm_bolt() {
-  log "stage 4/4: llvm-bolt target=${TARGET}"
+finalize_binary() {
   local final="${OUT_DIR}/quorix-${TARGET}"
-  local source_bin="${WORK_DIR}/quorix-pgo"
-
-  if [[ "${SKIP_BOLT}" -eq 1 ]]; then
-    log "BOLT skipped by --skip-bolt; promoting the PGO-optimized binary."
-  else
-    if [[ "${DRY_RUN}" -eq 0 ]]; then
-      command -v llvm-bolt >/dev/null 2>&1 || die "llvm-bolt not found in PATH"
-      command -v merge-fdata >/dev/null 2>&1 || die "merge-fdata not found in PATH"
-    fi
-    # Build a PGO-optimized, BOLT-instrumented binary.
-    run env RUSTFLAGS="${BASE_RUSTFLAGS}" SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH}" \
-      cargo pgo bolt build --with-pgo -- --locked --target "${TARGET}" \
-      -p quorix-cli --bin quorix ${CARGO_EXTRA_ARGS[@]+"${CARGO_EXTRA_ARGS[@]}"}
-
-    local bolt_instrumented="${BIN_DIR}/quorix-bolt-instrumented"
-    local bolt_work="${WORK_DIR}/training-bolt"
-    if [[ "${DRY_RUN}" -eq 0 ]]; then
-      [[ -x "${bolt_instrumented}" ]] || die "BOLT-instrumented binary not found at ${bolt_instrumented}"
-      mkdir -p "${bolt_work}"
-      "${TRAIN_SCRIPT}" --quorix-bin "${bolt_instrumented}" --work-dir "${bolt_work}"
-      if ! find "${BOLT_PROFILE_DIR}" -name '*.fdata' -type f 2>/dev/null | grep -q .; then
-        die "no BOLT .fdata profiles were produced in ${BOLT_PROFILE_DIR}"
-      fi
-    else
-      run "${TRAIN_SCRIPT}" --quorix-bin "${bolt_instrumented}" --work-dir "${bolt_work}"
-    fi
-
-    # Optimize the PGO-optimized binary using the collected BOLT profiles.
-    run env RUSTFLAGS="${BASE_RUSTFLAGS}" SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH}" \
-      cargo pgo bolt optimize --with-pgo -- --locked --target "${TARGET}" \
-      -p quorix-cli --bin quorix ${CARGO_EXTRA_ARGS[@]+"${CARGO_EXTRA_ARGS[@]}"}
-    source_bin="${BIN_DIR}/quorix-bolt-optimized"
-  fi
 
   run mkdir -p "${OUT_DIR}"
-  run cp "${source_bin}" "${final}"
+  run cp "${BIN_PATH}" "${final}"
   run chmod 755 "${final}"
 
   # The check needs the symbols: it tells runtime-dispatched AVX-512 kernels by their names.
@@ -326,5 +280,5 @@ log "reproducible env SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH} CARGO_INCREMENTAL=0
 stage_instrument
 stage_train
 stage_pgo_optimize
-stage_llvm_bolt
+finalize_binary
 log "done: ${OUT_DIR}/quorix-${TARGET}"

@@ -9,6 +9,36 @@ use quorix_common::{QuorixError, QuorixResult};
 use crate::query_params_table::{COMMON_PARAMS, PARAM_SETS, ROUTE_PARAM_SET, UNCHECKED};
 use crate::router::OPENAPI_ROUTES;
 
+/// Parameters consumed only when `q` is present (`RestActions.urlParamsToQueryBuilder`).
+const Q_DEPENDENT_PARAMS: &[&str] = &[
+    "analyze_wildcard",
+    "analyzer",
+    "default_operator",
+    "df",
+    "lenient",
+];
+
+/// Parameters consumed only when `suggest_field` is present (`RestSearchAction.parseSearchSource`).
+const SUGGEST_DEPENDENT_PARAMS: &[&str] = &["suggest_mode", "suggest_size", "suggest_text"];
+
+/// Returns `false` when a parameter is present in `allowed` only under a condition that the
+/// request's query map does not satisfy.
+fn is_param_active(param: &str, allowed: &[&str], extra: &BTreeMap<String, String>) -> bool {
+    if Q_DEPENDENT_PARAMS.contains(&param) && allowed.binary_search(&"q").is_ok() {
+        return extra.contains_key("q");
+    }
+    if SUGGEST_DEPENDENT_PARAMS.contains(&param) && allowed.binary_search(&"suggest_field").is_ok()
+    {
+        return extra.contains_key("suggest_field");
+    }
+    if param == "task_execution_timeout" && allowed.binary_search(&"wait_for_completion").is_ok() {
+        return extra
+            .get("wait_for_completion")
+            .is_some_and(|v| v.eq_ignore_ascii_case("false"));
+    }
+    true
+}
+
 /// Rejects query parameters not accepted by the matched route.
 ///
 /// Allocates nothing when all parameters are known and does no lookup when `extra` is empty.
@@ -34,10 +64,8 @@ pub(crate) fn validate(
     let mut invalid: Vec<&str> = Vec::new();
     for key in extra.keys() {
         let k = key.as_str();
-        if allowed.binary_search(&k).is_err()
-            && COMMON_PARAMS.binary_search(&k).is_err()
-            && !param_names.contains(&k)
-        {
+        let in_allowed = allowed.binary_search(&k).is_ok() && is_param_active(k, allowed, extra);
+        if !in_allowed && COMMON_PARAMS.binary_search(&k).is_err() && !param_names.contains(&k) {
             invalid.push(k);
         }
     }
@@ -46,7 +74,7 @@ pub(crate) fn validate(
     }
 
     Err(QuorixError::IllegalArgument {
-        reason: format_unrecognized(path, &invalid, allowed, param_names),
+        reason: format_unrecognized(path, &invalid, allowed, param_names, extra),
     })
 }
 
@@ -66,6 +94,7 @@ fn format_unrecognized(
     invalids: &[&str],
     allowed: &[&str],
     param_names: &[&str],
+    extra: &BTreeMap<String, String>,
 ) -> String {
     let mut msg = String::new();
     let suffix = if invalids.len() > 1 { "s" } else { "" };
@@ -87,6 +116,7 @@ fn format_unrecognized(
         scored.clear();
         for &candidate in allowed
             .iter()
+            .filter(|c| is_param_active(c, allowed, extra))
             .chain(COMMON_PARAMS.iter())
             .chain(param_names.iter())
         {
@@ -256,6 +286,155 @@ mod tests {
             "request [/] contains unrecognized parameter: [foo]"
         );
         assert!(validate(u16::MAX, "/_quorix/custom", &[], &map(&[("anything", "1")])).is_ok());
+    }
+
+    #[test]
+    fn cat_cluster_source_and_conditional_params_match_opensearch() {
+        let aliases = route_id(HttpMethod::Get, "/_cat/aliases");
+        assert!(validate(aliases, "/_cat/aliases", &[], &map(&[("local", "true")])).is_ok());
+        assert!(
+            validate(
+                aliases,
+                "/_cat/aliases",
+                &[],
+                &map(&[("cluster_manager_timeout", "1s")])
+            )
+            .is_err()
+        );
+        assert!(
+            validate(
+                aliases,
+                "/_cat/aliases",
+                &[],
+                &map(&[("master_timeout", "1s")])
+            )
+            .is_err()
+        );
+        for path in [
+            "/_cat/count",
+            "/_cat/fielddata",
+            "/_cat/health",
+            "/_cat/recovery",
+            "/_cat/tasks",
+        ] {
+            let id = route_id(HttpMethod::Get, path);
+            for p in ["cluster_manager_timeout", "local", "master_timeout"] {
+                assert!(
+                    validate(id, path, &[], &map(&[(p, "true")])).is_err(),
+                    "{path}?{p}"
+                );
+            }
+        }
+        assert!(
+            validate(
+                route_id(HttpMethod::Get, "/_cat/master"),
+                "/_cat/master",
+                &[],
+                &map(&[("local", "true")])
+            )
+            .is_ok()
+        );
+
+        let search = route_id(HttpMethod::Get, "/{index}/_search");
+        for p in [
+            "analyze_wildcard",
+            "analyzer",
+            "default_operator",
+            "df",
+            "lenient",
+            "suggest_mode",
+            "suggest_size",
+            "suggest_text",
+        ] {
+            assert!(
+                validate(search, "/i/_search", &["index"], &map(&[(p, "true")])).is_err(),
+                "{p}"
+            );
+        }
+        assert!(
+            validate(
+                search,
+                "/i/_search",
+                &["index"],
+                &map(&[("q", "a"), ("analyzer", "standard"), ("lenient", "true")])
+            )
+            .is_ok()
+        );
+        assert!(
+            validate(
+                search,
+                "/i/_search",
+                &["index"],
+                &map(&[("suggest_field", "t"), ("suggest_text", "foo")])
+            )
+            .is_ok()
+        );
+
+        let open = route_id(HttpMethod::Post, "/{index}/_open");
+        assert!(
+            validate(
+                open,
+                "/i/_open",
+                &["index"],
+                &map(&[("task_execution_timeout", "1m")])
+            )
+            .is_err()
+        );
+        assert!(
+            validate(
+                open,
+                "/i/_open",
+                &["index"],
+                &map(&[
+                    ("wait_for_completion", "false"),
+                    ("task_execution_timeout", "1m")
+                ])
+            )
+            .is_ok()
+        );
+
+        assert!(
+            validate(
+                route_id(HttpMethod::Get, "/_cluster/settings"),
+                "/_cluster/settings",
+                &[],
+                &map(&[("timeout", "1s")])
+            )
+            .is_err()
+        );
+        assert!(
+            validate(
+                route_id(HttpMethod::Get, "/_cluster/stats"),
+                "/_cluster/stats",
+                &[],
+                &map(&[("flat_settings", "true")])
+            )
+            .is_err()
+        );
+        let source = route_id(HttpMethod::Get, "/{index}/_source/{id}");
+        for p in ["version", "version_type"] {
+            assert!(validate(source, "/i/_source/1", &["index", "id"], &map(&[(p, "1")])).is_err());
+        }
+        for path in ["/{index}/_delete_by_query", "/{index}/_update_by_query"] {
+            assert!(
+                validate(
+                    route_id(HttpMethod::Post, path),
+                    path,
+                    &["index"],
+                    &map(&[("typed_keys", "true")])
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            validate(
+                route_id(HttpMethod::Put, "/_component_template/{name}"),
+                "/_component_template/t",
+                &["name"],
+                &map(&[("timeout", "1s")])
+            )
+            .is_err()
+        );
     }
 
     #[test]

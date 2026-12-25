@@ -879,29 +879,59 @@ impl Nfa {
         })
     }
 
+    fn char_variants_ascii(&mut self, c: char, case_insensitive: bool) -> QuorixResult<Frag> {
+        let mut buf = [0_u8; 4];
+        if !case_insensitive || !c.is_ascii_alphabetic() {
+            return self.bytes_literal(c.encode_utf8(&mut buf).as_bytes());
+        }
+        // OpenSearch `AutomatonQueries.toCaseInsensitiveChar` folds only ASCII letters.
+        let orig = self.bytes_literal(&[c as u8])?;
+        let alt = if c.is_ascii_lowercase() {
+            c.to_ascii_uppercase()
+        } else {
+            c.to_ascii_lowercase()
+        };
+        let alt_frag = self.bytes_literal(&[alt as u8])?;
+        self.union(orig, alt_frag)
+    }
+
     fn char_variants(&mut self, c: char, case_insensitive: bool) -> QuorixResult<Frag> {
         let mut buf = [0_u8; 4];
         if !case_insensitive {
             return self.bytes_literal(c.encode_utf8(&mut buf).as_bytes());
         }
-        let mut variants: Vec<String> = Vec::with_capacity(4);
-        let orig = c.to_string();
-        variants.push(orig);
-        for lc in c.to_lowercase() {
-            let s = lc.to_string();
-            if !variants.contains(&s) {
-                variants.push(s);
+        let mut variants: Vec<char> = Vec::with_capacity(4);
+        let mut push = |ch: char| {
+            if !variants.contains(&ch) {
+                variants.push(ch);
+            }
+        };
+        push(c);
+        // Match Lucene 10.6.0 `CaseExpansion.expand`: simple single-codepoint upper/lower
+        // mappings plus its special casing table.
+        let mut up = c.to_uppercase();
+        if let Some(u) = up.next()
+            && up.next().is_none()
+        {
+            push(u);
+        }
+        if c == '\u{0130}' {
+            // Java `Character.toLowerCase(0x0130)` yields `'i'` (simple mapping).
+            push('i');
+        } else {
+            let mut lo = c.to_lowercase();
+            if let Some(l) = lo.next()
+                && lo.next().is_none()
+            {
+                push(l);
             }
         }
-        for uc in c.to_uppercase() {
-            let s = uc.to_string();
-            if !variants.contains(&s) {
-                variants.push(s);
-            }
+        for &extra in lucene_case_expansion_extras(c) {
+            push(extra);
         }
-        let mut acc = self.bytes_literal(variants[0].as_bytes())?;
-        for v in &variants[1..] {
-            let f = self.bytes_literal(v.as_bytes())?;
+        let mut acc = self.bytes_literal(variants[0].encode_utf8(&mut buf).as_bytes())?;
+        for &v in &variants[1..] {
+            let f = self.bytes_literal(v.encode_utf8(&mut buf).as_bytes())?;
             acc = self.union(acc, f)?;
         }
         Ok(acc)
@@ -1143,13 +1173,14 @@ pub fn compile_wildcard(
             }
             '?' => nfa.any_utf8_char()?,
             '\\' => {
+                // Escaped literals are case-sensitive in OpenSearch `AutomatonQueries`.
                 if let Some(escaped) = chars.next() {
-                    nfa.char_variants(escaped, case_insensitive)?
+                    nfa.char_variants_ascii(escaped, false)?
                 } else {
-                    nfa.char_variants('\\', case_insensitive)?
+                    nfa.char_variants_ascii('\\', false)?
                 }
             }
-            other => nfa.char_variants(other, case_insensitive)?,
+            other => nfa.char_variants_ascii(other, case_insensitive)?,
         };
         cur = nfa.concat(cur, part);
     }
@@ -1667,21 +1698,18 @@ fn build_char_class_nfa(
     let accept = nfa.push_state()?;
 
     for &(lo, hi) in ranges {
+        // Lucene `RegExp` expands single characters in `[...]` under `ASCII_CASE_INSENSITIVE`,
+        // leaving multi-char ranges unchanged.
+        if lo == hi {
+            let f = nfa.char_variants(lo, case_insensitive)?;
+            acc = Some(match acc {
+                None => f,
+                Some(prev) => nfa.union(prev, f)?,
+            });
+            continue;
+        }
         if lo.is_ascii() && hi.is_ascii() {
-            let lo_b = lo as u8;
-            let hi_b = hi as u8;
-            nfa.add_range(start, lo_b, hi_b, accept);
-            if case_insensitive {
-                for b in lo_b..=hi_b {
-                    if b.is_ascii_lowercase() {
-                        let up = b.to_ascii_uppercase();
-                        nfa.add_range(start, up, up, accept);
-                    } else if b.is_ascii_uppercase() {
-                        let low = b.to_ascii_lowercase();
-                        nfa.add_range(start, low, low, accept);
-                    }
-                }
-            }
+            nfa.add_range(start, lo as u8, hi as u8, accept);
             continue;
         }
         // Non-ASCII range: cap enumeration to protect against huge pathological ranges.
@@ -1693,7 +1721,7 @@ fn build_char_class_nfa(
         }
         for cp in (lo as u32)..=(hi as u32) {
             if let Some(ch) = char::from_u32(cp) {
-                let f = nfa.char_variants(ch, case_insensitive)?;
+                let f = nfa.char_variants(ch, false)?;
                 acc = Some(match acc {
                     None => f,
                     Some(prev) => nfa.union(prev, f)?,
@@ -1706,6 +1734,73 @@ fn build_char_class_nfa(
     match acc {
         None => Ok(ascii_frag),
         Some(unicode_frag) => nfa.union(ascii_frag, unicode_frag),
+    }
+}
+
+/// Special casing variants from Lucene 10.6.0 `org.apache.lucene.util.automaton.CaseExpansion`.
+fn lucene_case_expansion_extras(c: char) -> &'static [char] {
+    match c {
+        'K' | 'k' => &['\u{212A}'],
+        'S' | 's' => &['\u{017F}'],
+        '\u{00B5}' => &['\u{03BC}'],
+        '\u{00C5}' | '\u{00E5}' => &['\u{212B}'],
+        '\u{00DF}' => &['\u{1E9E}'],
+        '\u{017F}' => &['s'],
+        '\u{01C4}' | '\u{01C6}' => &['\u{01C5}'],
+        '\u{01C7}' | '\u{01C9}' => &['\u{01C8}'],
+        '\u{01CA}' | '\u{01CC}' => &['\u{01CB}'],
+        '\u{01F1}' | '\u{01F3}' => &['\u{01F2}'],
+        '\u{0345}' => &['\u{03B9}', '\u{1FBE}'],
+        '\u{0390}' => &['\u{1FD3}'],
+        '\u{0392}' | '\u{03B2}' => &['\u{03D0}'],
+        '\u{0395}' | '\u{03B5}' => &['\u{03F5}'],
+        '\u{0398}' | '\u{03B8}' => &['\u{03D1}', '\u{03F4}'],
+        '\u{0399}' | '\u{03B9}' => &['\u{0345}', '\u{1FBE}'],
+        '\u{039A}' | '\u{03BA}' => &['\u{03F0}'],
+        '\u{039C}' | '\u{03BC}' => &['\u{00B5}'],
+        '\u{03A0}' | '\u{03C0}' => &['\u{03D6}'],
+        '\u{03A1}' | '\u{03C1}' => &['\u{03F1}'],
+        '\u{03A3}' | '\u{03C3}' => &['\u{03C2}'],
+        '\u{03A6}' | '\u{03C6}' => &['\u{03D5}'],
+        '\u{03A9}' | '\u{03C9}' => &['\u{2126}'],
+        '\u{03B0}' => &['\u{1FE3}'],
+        '\u{03C2}' => &['\u{03C3}'],
+        '\u{03D0}' => &['\u{03B2}'],
+        '\u{03D1}' => &['\u{03B8}', '\u{03F4}'],
+        '\u{03D5}' => &['\u{03C6}'],
+        '\u{03D6}' => &['\u{03C0}'],
+        '\u{03F0}' => &['\u{03BA}'],
+        '\u{03F1}' => &['\u{03C1}'],
+        '\u{03F4}' => &['\u{0398}', '\u{03D1}'],
+        '\u{03F5}' => &['\u{03B5}'],
+        '\u{0412}' | '\u{0432}' => &['\u{1C80}'],
+        '\u{0414}' | '\u{0434}' => &['\u{1C81}'],
+        '\u{041E}' | '\u{043E}' => &['\u{1C82}'],
+        '\u{0421}' | '\u{0441}' => &['\u{1C83}'],
+        '\u{0422}' | '\u{0442}' => &['\u{1C84}', '\u{1C85}'],
+        '\u{042A}' | '\u{044A}' => &['\u{1C86}'],
+        '\u{0462}' | '\u{0463}' => &['\u{1C87}'],
+        '\u{1C80}' => &['\u{0432}'],
+        '\u{1C81}' => &['\u{0434}'],
+        '\u{1C82}' => &['\u{043E}'],
+        '\u{1C83}' => &['\u{0441}'],
+        '\u{1C84}' => &['\u{0442}', '\u{1C85}'],
+        '\u{1C85}' => &['\u{0442}', '\u{1C84}'],
+        '\u{1C86}' => &['\u{044A}'],
+        '\u{1C87}' => &['\u{0463}'],
+        '\u{1C88}' => &['\u{A64B}'],
+        '\u{A64A}' | '\u{A64B}' => &['\u{1C88}'],
+        '\u{1E60}' | '\u{1E61}' => &['\u{1E9B}'],
+        '\u{1E9B}' => &['\u{1E61}'],
+        '\u{1FBE}' => &['\u{0345}', '\u{03B9}'],
+        '\u{1FD3}' => &['\u{0390}'],
+        '\u{1FE3}' => &['\u{03B0}'],
+        '\u{2126}' => &['\u{03A9}'],
+        '\u{212A}' => &['K'],
+        '\u{212B}' => &['\u{00C5}'],
+        '\u{FB05}' => &['\u{FB06}'],
+        '\u{FB06}' => &['\u{FB05}'],
+        _ => &[],
     }
 }
 
@@ -2183,5 +2278,57 @@ mod tests {
             Some(RewriteMode::TopTermsBlendedFreqs(50))
         );
         assert_eq!(RewriteMode::parse("top_terms_0"), None);
+    }
+
+    #[test]
+    fn wildcard_ascii_folding_and_regexp_case_expansion() {
+        let wc = compile_wildcard("*\u{0130}sland*", true, DEFAULT_MAX_DETERMINIZED_STATES)
+            .expect("wildcard");
+        assert!(wc.matches("\u{0130}SLAND".as_bytes()));
+        assert!(!wc.matches("island".as_bytes()));
+
+        let esc = compile_wildcard(r"\a*", true, DEFAULT_MAX_DETERMINIZED_STATES).expect("escaped");
+        assert!(esc.matches(b"abc"));
+        assert!(!esc.matches(b"Abc"));
+
+        let re = compile_regexp(
+            ".*\u{0130}sland.*",
+            RegexpFlags::ALL,
+            true,
+            DEFAULT_MAX_DETERMINIZED_STATES,
+        )
+        .expect("regexp");
+        assert!(re.matches("\u{0130}sland".as_bytes()));
+        assert!(re.matches("island".as_bytes()));
+        assert!(re.matches("\u{0130}SLAND".as_bytes()));
+
+        let re_lower = compile_regexp(
+            ".*island.*",
+            RegexpFlags::ALL,
+            true,
+            DEFAULT_MAX_DETERMINIZED_STATES,
+        )
+        .expect("regexp lower");
+        assert!(re_lower.matches(b"island"));
+        assert!(!re_lower.matches("\u{0130}sland".as_bytes()));
+
+        let re_sigma = compile_regexp(
+            ".*\u{03A3}.*",
+            RegexpFlags::ALL,
+            true,
+            DEFAULT_MAX_DETERMINIZED_STATES,
+        )
+        .expect("regexp sigma");
+        assert!(re_sigma.matches("\u{03C2}".as_bytes()));
+        assert!(re_sigma.matches("\u{03C3}".as_bytes()));
+
+        let re_class = compile_regexp(
+            "[k]",
+            RegexpFlags::ALL,
+            true,
+            DEFAULT_MAX_DETERMINIZED_STATES,
+        )
+        .expect("regexp class");
+        assert!(re_class.matches("\u{212A}".as_bytes()));
     }
 }

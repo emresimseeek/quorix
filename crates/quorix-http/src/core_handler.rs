@@ -4063,21 +4063,7 @@ fn execute_bulk(
         .map(|item| permissions.check(item.index.as_deref().or(default_index)?, item.op))
         .collect();
 
-    // Enforce index write/read_only blocks up-front so banned targets return a top-level 403.
-    {
-        let mut checked: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        for (item, _) in items
-            .iter()
-            .zip(&denied)
-            .filter(|(_, denied)| denied.is_none())
-        {
-            if let Some(index) = item.index.as_deref().or(default_index)
-                && checked.insert(index.to_owned())
-            {
-                engine.check_bulk_write_target(index)?;
-            }
-        }
-    }
+    // Per-index closed and write blocks are enforced per item below, matching OpenSearch `_bulk`.
 
     // Pass 1.5: batch ingest pipeline execution for `index`/`create` items sharing the same
     // `(initial_pipeline, final_pipeline)` so `text_embedding` and `sparse_encoding` coalesce
@@ -4308,6 +4294,14 @@ fn execute_bulk(
     // Items that took part in a write, in order: where their `_shards` goes, so that the answer
     // of the copies can be written after the operations were replicated.
     let mut marks: Vec<ItemMark> = Vec::new();
+    // Read `action.auto_create_index` lazily, at most once per bulk request, and cache the
+    // decision per missing index name.
+    let mut auto_create_state: Option<(
+        Arc<quorix_common::ClusterState>,
+        QuorixResult<crate::cluster_settings::AutoCreatePolicy>,
+    )> = None;
+    let mut auto_create_missing: hashbrown::HashMap<&str, Option<QuorixError>> =
+        hashbrown::HashMap::new();
     for (i, item) in items.iter().enumerate() {
         if i > 0 {
             results.push(b',');
@@ -4419,90 +4413,122 @@ fn execute_bulk(
                             }
                         }
                     } else {
-                        let opts = WriteOptions {
-                            create_only: item.op == BulkOp::Create,
-                            if_seq_no: item.if_seq_no,
-                            if_primary_term: item.if_primary_term,
-                            version: item.version,
-                            version_type: item.version_type.clone(),
-                            refresh: RefreshPolicy::None,
-                            routing: item.routing.clone(),
-                            pipeline: item
-                                .pipeline
-                                .clone()
-                                .or_else(|| default_pipeline.map(str::to_owned)),
-                            user: sec.access.is_some().then(|| sec.clone()),
-                            wait_for_active_shards: None,
-                            timeout: None,
-                            ..Default::default()
-                        };
-                        match item.op {
-                            BulkOp::Index | BulkOp::Create => engine
-                                .index_doc_canonical_by_name_with_wal_batch(
-                                    index,
-                                    item.id.as_deref(),
-                                    source,
-                                    &opts,
-                                    Some(&mut wal_batch),
-                                ),
-                            BulkOp::Delete => match item.id.as_deref() {
-                                Some(id) => engine.delete_doc_with_wal_batch(
-                                    index,
-                                    id,
-                                    &opts,
-                                    Some(&mut wal_batch),
-                                ),
-                                None => Err(QuorixError::ActionRequestValidation {
-                                    reason: "Validation Failed: 1: id is missing;".to_owned(),
-                                }),
-                            },
-                            BulkOp::Update => match item.id.as_deref() {
-                                None => Err(QuorixError::ActionRequestValidation {
-                                    reason: "Validation Failed: 1: id is missing;".to_owned(),
-                                }),
-                                Some(id) => {
-                                    parse_update_body(source).and_then(|(mut req, body_filter)| {
-                                        req.retry_on_conflict = item.retry_on_conflict;
-                                        req.via_bulk = true;
-                                        let filter = match &item.source_filter {
-                                            Some(raw) => serde_json::from_str(raw)
-                                                .map_err(|err| QuorixError::Parsing {
-                                                    reason: err.to_string(),
-                                                    line: None,
-                                                    col: None,
-                                                    caused_by: None,
-                                                })
-                                                .and_then(|v| {
-                                                    crate::doc_reads::source_filter_of(&v)
-                                                })?,
-                                            None => body_filter
-                                                .unwrap_or_else(|| default_source.clone()),
-                                        };
-                                        engine
-                                            .update_doc_with_batch(
-                                                index,
-                                                id,
-                                                &req,
-                                                &opts,
-                                                Some(&mut wal_batch),
-                                            )
-                                            .map(|(o, snap)| {
-                                                if !matches!(filter, SourceFilter::None)
-                                                    && let Some(snap) = snap
-                                                    && let Ok(Some(projected)) =
-                                                        project(&filter, &snap.source)
-                                                {
-                                                    update_get = Some(update_get_json(
-                                                        snap.seq_no,
-                                                        snap.primary_term,
-                                                        &projected,
-                                                    ));
-                                                }
-                                                o
-                                            })
-                                    })
+                        let missing_err =
+                            if matches!(item.op, BulkOp::Index | BulkOp::Create | BulkOp::Update) {
+                                if let Some(cached) = auto_create_missing.get(index) {
+                                    cached.clone()
+                                } else {
+                                    let (state, policy) =
+                                        auto_create_state.get_or_insert_with(|| {
+                                            let state = engine.metadata_store().current_state();
+                                            let policy = engine.auto_create_policy(&state);
+                                            (state, policy)
+                                        });
+                                    let err = if state.index_by_name(index).is_none()
+                                        && state.alias(index).is_none()
+                                        && state.data_stream(index).is_none()
+                                    {
+                                        match policy {
+                                            Ok(policy) => policy.check(index).err(),
+                                            Err(err) => Some(err.clone()),
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    auto_create_missing.insert(index, err.clone());
+                                    err
                                 }
-                            },
+                            } else {
+                                None
+                            };
+                        if let Some(err) = missing_err {
+                            Err(err)
+                        } else {
+                            let opts = WriteOptions {
+                                create_only: item.op == BulkOp::Create,
+                                if_seq_no: item.if_seq_no,
+                                if_primary_term: item.if_primary_term,
+                                version: item.version,
+                                version_type: item.version_type.clone(),
+                                refresh: RefreshPolicy::None,
+                                routing: item.routing.clone(),
+                                pipeline: item
+                                    .pipeline
+                                    .clone()
+                                    .or_else(|| default_pipeline.map(str::to_owned)),
+                                user: sec.access.is_some().then(|| sec.clone()),
+                                wait_for_active_shards: None,
+                                timeout: None,
+                                ..Default::default()
+                            };
+                            match item.op {
+                                BulkOp::Index | BulkOp::Create => engine
+                                    .index_doc_canonical_by_name_with_wal_batch(
+                                        index,
+                                        item.id.as_deref(),
+                                        source,
+                                        &opts,
+                                        Some(&mut wal_batch),
+                                    ),
+                                BulkOp::Delete => match item.id.as_deref() {
+                                    Some(id) => engine.delete_doc_with_wal_batch(
+                                        index,
+                                        id,
+                                        &opts,
+                                        Some(&mut wal_batch),
+                                    ),
+                                    None => Err(QuorixError::ActionRequestValidation {
+                                        reason: "Validation Failed: 1: id is missing;".to_owned(),
+                                    }),
+                                },
+                                BulkOp::Update => match item.id.as_deref() {
+                                    None => Err(QuorixError::ActionRequestValidation {
+                                        reason: "Validation Failed: 1: id is missing;".to_owned(),
+                                    }),
+                                    Some(id) => parse_update_body(source).and_then(
+                                        |(mut req, body_filter)| {
+                                            req.retry_on_conflict = item.retry_on_conflict;
+                                            req.via_bulk = true;
+                                            let filter = match &item.source_filter {
+                                                Some(raw) => serde_json::from_str(raw)
+                                                    .map_err(|err| QuorixError::Parsing {
+                                                        reason: err.to_string(),
+                                                        line: None,
+                                                        col: None,
+                                                        caused_by: None,
+                                                    })
+                                                    .and_then(|v| {
+                                                        crate::doc_reads::source_filter_of(&v)
+                                                    })?,
+                                                None => body_filter
+                                                    .unwrap_or_else(|| default_source.clone()),
+                                            };
+                                            engine
+                                                .update_doc_with_batch(
+                                                    index,
+                                                    id,
+                                                    &req,
+                                                    &opts,
+                                                    Some(&mut wal_batch),
+                                                )
+                                                .map(|(o, snap)| {
+                                                    if !matches!(filter, SourceFilter::None)
+                                                        && let Some(snap) = snap
+                                                        && let Ok(Some(projected)) =
+                                                            project(&filter, &snap.source)
+                                                    {
+                                                        update_get = Some(update_get_json(
+                                                            snap.seq_no,
+                                                            snap.primary_term,
+                                                            &projected,
+                                                        ));
+                                                    }
+                                                    o
+                                                })
+                                        },
+                                    ),
+                                },
+                            }
                         }
                     }
                 }
@@ -4588,9 +4614,14 @@ fn execute_bulk(
                         })
                         .unwrap_or_else(|| raw.to_owned())
                 });
+                let outer_index = if matches!(err, QuorixError::IndexClosed { .. }) {
+                    index.unwrap_or_default()
+                } else {
+                    err_index.as_str()
+                };
                 results.push(b'{');
                 write_key(&mut results, "_index");
-                write_json_str(&mut results, &err_index);
+                write_json_str(&mut results, outer_index);
                 results.push(b',');
                 write_key(&mut results, "_id");
                 match item.id.as_deref() {

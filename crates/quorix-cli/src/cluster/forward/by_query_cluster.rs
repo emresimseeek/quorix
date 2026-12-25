@@ -23,7 +23,7 @@ use tokio::time::Instant;
 
 use super::cursor_ids::{prefix, split};
 use super::http_parts::{node_request, percent_encode, to_response};
-use super::placement::{copies_of, copy_holders, read_node};
+use super::placement::{copies_of, read_node, started_copy_holders_for_state};
 use super::split::call_all;
 use super::steps::{Failed, Search};
 use super::{ForwardingHandler, READ_WAIT, WRITE_TIMEOUT, bulk, call_node_http, is_present};
@@ -525,9 +525,8 @@ impl ClusterByQuery for NodeByQuery {
             let expr = indices.join(",");
             let holders = {
                 let state = self.runner.core.state();
-                let copies = copies_of(&state, Some(&expr));
                 let all: Vec<NodeId> = state.nodes.keys().cloned().collect();
-                copy_holders(&copies, &all, |n| is_present(&state, n))
+                started_copy_holders_for_state(&state, Some(&expr), &all, |n| is_present(&state, n))
             };
             let names: Vec<String> = indices.iter().map(|n| percent_encode(n)).collect();
             let path = format!("/{}/_refresh", names.join(","));

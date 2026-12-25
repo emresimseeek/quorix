@@ -45,7 +45,7 @@ mod cluster_health;
 mod cluster_metrics;
 mod cluster_report;
 pub mod cluster_service;
-mod cluster_settings;
+pub mod cluster_settings;
 mod cluster_stats;
 mod cluster_view;
 pub mod compression;

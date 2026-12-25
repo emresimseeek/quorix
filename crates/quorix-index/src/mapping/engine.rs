@@ -791,23 +791,36 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                 ));
             }
 
-            if flat_scope_len.is_none() && raw_key.contains('.') {
-                let segments: Vec<&str> = raw_key.split('.').collect();
+            let legacy_exact = flat_scope_len.is_none()
+                && raw_key.ends_with('.')
+                && self
+                    .lookup_field(&join_path(&parent_path, raw_key))
+                    .is_some();
+            if flat_scope_len.is_none() && raw_key.contains('.') && !legacy_exact {
+                // Match Java `String.split("\\.")`, which drops trailing empty segments.
+                let trimmed = raw_key.trim_end_matches('.');
+                if trimmed.is_empty() {
+                    return Err(QuorixError::MapperParsing {
+                        reason: "failed to parse".to_owned(),
+                        index: Some(self.index_name.to_owned()),
+                        caused_by: Some(Box::new(CausedBy::new(
+                            "illegal_argument_exception",
+                            "field name cannot contain only the character [.]",
+                        ))),
+                    });
+                }
+                let segments: Vec<&str> = trimmed.split('.').collect();
                 if segments.iter().any(|s| s.is_empty()) {
-                    if raw_key.bytes().all(|b| b == b'.') {
-                        return Err(QuorixError::MapperParsing {
-                            reason: "failed to parse".to_owned(),
-                            index: Some(self.index_name.to_owned()),
-                            caused_by: Some(Box::new(CausedBy::new(
-                                "illegal_argument_exception",
-                                "field name cannot contain only the character [.]",
-                            ))),
-                        });
-                    }
-                    return Err(mapper_err(
-                        self.index_name,
-                        format!("invalid dotted field name [{raw_key}] within [{parent_ctx}]"),
-                    ));
+                    return Err(QuorixError::MapperParsing {
+                        reason: "failed to parse".to_owned(),
+                        index: Some(self.index_name.to_owned()),
+                        caused_by: Some(Box::new(CausedBy::new(
+                            "illegal_argument_exception",
+                            format!(
+                                "object field starting or ending with a [.] makes object resolution ambiguous: [{raw_key}]"
+                            ),
+                        ))),
+                    });
                 }
                 self.eval_path_value(
                     &parent_path,
@@ -1226,6 +1239,22 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                                     let obj_dynamic =
                                         tpl_obj.dynamic.unwrap_or(DynamicMappingMode::True);
                                     let ft = tpl_obj.field_type;
+                                    if !matches!(
+                                        ft,
+                                        FieldType::Object
+                                            | FieldType::Nested
+                                            | FieldType::FlatObject
+                                    ) {
+                                        let err = mapper_err(
+                                            self.index_name,
+                                            format!(
+                                                "object mapping for [{full_path}] tried to parse field [{leaf_key}] as object, but found a concrete [{ft}] value"
+                                            ),
+                                        );
+                                        return Err(
+                                            self.value_failed(full_path, &tpl_obj, node, err)
+                                        );
+                                    }
                                     self.stage_leaf_field(full_path, tpl_obj.clone())?;
                                     if ft == FieldType::FlatObject {
                                         self.flatten_flat_object(full_path, &tpl_obj, head)?;
@@ -1469,9 +1498,18 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                 field.indexed
             }
             FieldType::Keyword | FieldType::Wildcard | FieldType::FlatObject => {
-                let within_limit = match (&val, field.ignore_above) {
-                    (MappedValue::Keyword(s), Some(limit)) => s.len() <= limit as usize,
-                    _ => true,
+                let negative_ignore_above = field
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.get(super::schema::FIELD_META_IGNORE_ABOVE_NEG))
+                    .is_some();
+                let within_limit = if negative_ignore_above {
+                    false
+                } else {
+                    match (&val, field.ignore_above) {
+                        (MappedValue::Keyword(s), Some(limit)) => s.len() <= limit as usize,
+                        _ => true,
+                    }
                 };
                 within_limit && (field.indexed || field.doc_values)
             }
@@ -1525,7 +1563,12 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
         // Emit multi-fields (e.g., `title.keyword` with `ignore_above: 256`).
         if !field.sub_fields.is_empty() {
             let as_str = match &val {
-                MappedValue::Text(s) | MappedValue::Keyword(s) => Some(s.clone()),
+                MappedValue::Text(s) => Some(s.clone()),
+                MappedValue::Keyword(s)
+                    if crate::mapping::schema::field_normalizer(field).is_none() =>
+                {
+                    Some(s.clone())
+                }
                 _ => None,
             };
             for (mf_name, mf_def) in &field.sub_fields {
@@ -1550,7 +1593,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
                         Some(if mf_def.field_type == FieldType::Text {
                             MappedValue::Text(s)
                         } else {
-                            MappedValue::Keyword(s)
+                            MappedValue::Keyword(self.normalize_keyword(mf_def, s))
                         })
                     } else {
                         self.coerce_scalar(&mf_path, mf_def, node, &mut mf_ignored)?
@@ -3936,6 +3979,15 @@ fn instantiate_field_recursive(
     };
     let mut out = template.clone();
     out.name = resolved_name.to_owned();
+    if out.analyzer.is_none()
+        && let Some(raw_analyzer) = out
+            .meta
+            .as_ref()
+            .and_then(|m| m.get(super::schema::FIELD_META_ANALYZER_TEMPLATE))
+            .cloned()
+    {
+        out.analyzer = Some(subst(&raw_analyzer));
+    }
     out.analyzer = out.analyzer.map(|a| subst(&a));
     out.null_value = out.null_value.map(|n| subst(&n));
     out.constant_value = out.constant_value.map(|v| subst(&v));

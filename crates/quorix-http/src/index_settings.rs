@@ -590,7 +590,13 @@ pub(crate) fn store_create_settings_lenient(
     extra: &mut BTreeMap<String, String>,
 ) {
     for (key, value) in flatten_settings(settings) {
-        if !value.is_null() && (is_stored(&key) || keeps_at_create(&key)) {
+        if value.is_null() && key == "index.refresh_interval" {
+            extra.remove("__quorix_refresh_interval_explicit");
+            extra.insert(
+                "__quorix_refresh_interval_null".to_owned(),
+                "true".to_owned(),
+            );
+        } else if !value.is_null() && (is_stored(&key) || keeps_at_create(&key)) {
             extra.insert(key.clone(), canonical_value(&key, &json_text(&value)));
         }
     }
@@ -619,7 +625,13 @@ pub(crate) fn store_create_settings(
             }
             crate::setting_values::validate_create_value(&key, &text, codec.as_deref())?;
         }
-        if !value.is_null() && (is_stored(&key) || keeps_at_create(&key)) {
+        if value.is_null() && key == "index.refresh_interval" {
+            extra.remove("__quorix_refresh_interval_explicit");
+            extra.insert(
+                "__quorix_refresh_interval_null".to_owned(),
+                "true".to_owned(),
+            );
+        } else if !value.is_null() && (is_stored(&key) || keeps_at_create(&key)) {
             extra.insert(key.clone(), canonical_value(&key, &text));
         }
     }
@@ -636,12 +648,11 @@ fn keeps_at_create(key: &str) -> bool {
         "index.refresh_interval",
         "index.mapping.total_fields.limit",
         "index.mapping.depth.limit",
-        "index.mapping.ignore_malformed",
         "index.mapping.coerce",
         "index.search.idle.after",
         "index.gc_deletes",
     ];
-    const FAMILIES: &[&str] = &["index.analysis.", "index.similarity.", "index.blocks."];
+    const FAMILIES: &[&str] = &["index.analysis.", "index.similarity."];
     let key = full_key(key);
     is_known(&key)
         && !is_private(&key)
@@ -830,10 +841,20 @@ fn check_sort_field(mapping: &IndexMapping, name: &str) -> QuorixResult<()> {
         reason: format!("docvalues not found for index sort field:[{name}]"),
     };
     match field.field_type {
-        FieldType::Text
-        | FieldType::MatchOnlyText
-        | FieldType::SearchAsYouType
-        | FieldType::Binary => Err(no_doc_values()),
+        FieldType::Text | FieldType::MatchOnlyText | FieldType::SearchAsYouType => {
+            Err(QuorixError::Typed {
+                status: 400,
+                error_type: "illegal_argument_exception".to_owned(),
+                reason: format!("Failed to parse value [{name}] for setting [index.sort.field]"),
+                caused_by: Some(Box::new(quorix_common::CausedBy::new(
+                    "illegal_argument_exception",
+                    format!(
+                        "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{name}] in order to load field data by uninverting the inverted index. Note that this use significant memory."
+                    ),
+                ))),
+            })
+        }
+        FieldType::Binary => Err(no_doc_values()),
         FieldType::Byte
         | FieldType::Short
         | FieldType::Integer
@@ -1143,5 +1164,44 @@ mod tests {
         let bad_value = serde_json::json!({"index.hidden": "zz"});
         assert!(validate_template_settings(Some(&bad_value)).is_err());
         assert!(validate_template_settings(None).is_ok());
+    }
+
+    #[test]
+    fn create_settings_keep_blocks_ignore_malformed_and_null_refresh() {
+        let raw = serde_json::json!({
+            "blocks.read_only": true,
+            "mapping.ignore_malformed": true,
+            "refresh_interval": null
+        });
+        let mut extra = BTreeMap::new();
+        store_create_settings(raw.as_object().unwrap(), &mut extra).expect("store");
+        assert_eq!(
+            extra.get("index.blocks.read_only").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            extra
+                .get("index.mapping.ignore_malformed")
+                .map(String::as_str),
+            Some("true")
+        );
+        assert!(extra.contains_key("__quorix_refresh_interval_null"));
+    }
+
+    #[test]
+    fn sort_on_text_field_includes_caused_by() {
+        let mut mapping = IndexMapping::new();
+        mapping
+            .fields
+            .insert("t".to_owned(), FieldMapping::new("t", FieldType::Text));
+        let mut extra = BTreeMap::new();
+        extra.insert("index.sort.field".to_owned(), "[\"t\"]".to_owned());
+        match index_sort_plan(&extra, Some(&mapping)).unwrap_err() {
+            QuorixError::Typed {
+                caused_by: Some(cause),
+                ..
+            } => assert_eq!(cause.error_type, "illegal_argument_exception"),
+            other => panic!("expected caused_by illegal_argument_exception, got {other:?}"),
+        }
     }
 }
