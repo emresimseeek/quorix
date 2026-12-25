@@ -78,6 +78,7 @@ pub(crate) const PARAM_SETS: &[&[&str]] = &[
         "help",
         "ignore_throttled",
         "ignore_unavailable",
+        "limit",
         "local",
         "pri",
         "s",
@@ -119,10 +120,11 @@ pub(crate) const PARAM_SETS: &[&[&str]] = &[
         "v",
     ],
     &[
-        "bytes", "h", "help", "index", "pri", "q", "s", "size", "time", "timeout", "ts", "v",
+        "bytes", "h", "help", "index", "limit", "pri", "q", "s", "size", "time", "timeout", "ts",
+        "v",
     ],
     &[
-        "bytes", "fields", "h", "help", "pri", "s", "size", "time", "timeout", "ts", "v",
+        "bytes", "fields", "h", "help", "limit", "pri", "s", "size", "time", "timeout", "ts", "v",
     ],
     &[
         "allow_no_indices",
@@ -174,6 +176,7 @@ pub(crate) const PARAM_SETS: &[&[&str]] = &[
         "ignore_throttled",
         "ignore_unavailable",
         "index",
+        "limit",
         "pri",
         "s",
         "size",
@@ -221,6 +224,7 @@ pub(crate) const PARAM_SETS: &[&[&str]] = &[
         "detailed",
         "h",
         "help",
+        "limit",
         "nodes",
         "parent_task_id",
         "pri",
@@ -1203,7 +1207,7 @@ pub(crate) const PARAM_SETS: &[&[&str]] = &[
     ],
     // 96: GET /_cat/health (no cluster_manager_timeout, local, or master_timeout).
     &[
-        "bytes", "h", "help", "pri", "s", "size", "time", "timeout", "ts", "v",
+        "bytes", "h", "help", "limit", "pri", "s", "size", "time", "timeout", "ts", "v",
     ],
     // 97: GET /_cluster/stats (no flat_settings).
     &["index_metric", "metric", "timeout"],

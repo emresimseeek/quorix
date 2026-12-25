@@ -73,6 +73,8 @@ pub(crate) const FIELD_META_IGNORE_ABOVE_NEG: &str = "__quorix_ignore_above_neg"
 pub(crate) const FIELD_META_ANALYZER_TEMPLATE: &str = "__quorix_analyzer_template";
 /// Reserved meta key marking an explicitly provided top-level `space_type` on `knn_vector`.
 pub(crate) const FIELD_META_KNN_SPACE_EXPLICIT: &str = "__quorix_knn_space_explicit";
+/// Reserved meta key storing canonical JSON for `sparse_vector`'s `method` object.
+pub(crate) const FIELD_META_SPARSE_METHOD: &str = "__quorix_sparse_method";
 /// Valid `term_vector` values of a text field.
 pub const TERM_VECTOR_VALUES: [&str; 7] = [
     "no",
@@ -714,6 +716,27 @@ where
                 kind: NullValueKind::Object,
             }))
         }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut items = Vec::new();
+            while let Some(v) = seq.next_element::<serde_json::Value>()? {
+                items.push(v);
+            }
+            let text = if items.len() == 2
+                && let (Some(x), Some(y)) = (items[0].as_f64(), items[1].as_f64())
+            {
+                format!("{x},{y}")
+            } else {
+                serde_json::Value::Array(items).to_string()
+            };
+            Ok(Some(RawNullValue {
+                text,
+                kind: NullValueKind::Object,
+            }))
+        }
     }
 
     deserializer.deserialize_any(NullValueVisitor)
@@ -749,9 +772,11 @@ fn parse_geo_point_null_value(text: &str) -> Option<(f64, f64)> {
 fn null_value_type_determined_by_field(field_type: FieldType, text: &str) -> bool {
     match field_type {
         FieldType::Boolean => matches!(text, "true" | "false"),
-        FieldType::Byte | FieldType::Short | FieldType::Integer | FieldType::Long => {
-            text.trim().parse::<i64>().is_ok()
-        }
+        FieldType::Byte
+        | FieldType::Short
+        | FieldType::Integer
+        | FieldType::Long
+        | FieldType::TokenCount => text.trim().parse::<i64>().is_ok(),
         FieldType::UnsignedLong => text.trim().parse::<u64>().is_ok(),
         FieldType::HalfFloat | FieldType::Float | FieldType::Double | FieldType::ScaledFloat => {
             text.trim().parse::<f64>().is_ok_and(f64::is_finite)
@@ -790,7 +815,11 @@ fn render_null_value(field: &FieldMapping) -> Option<RenderedNullValue<'_>> {
             "false" => return Some(RenderedNullValue::Bool(false)),
             _ => {}
         },
-        FieldType::Byte | FieldType::Short | FieldType::Integer | FieldType::Long => {
+        FieldType::Byte
+        | FieldType::Short
+        | FieldType::Integer
+        | FieldType::Long
+        | FieldType::TokenCount => {
             if let Ok(v) = text.trim().parse::<i64>() {
                 return Some(RenderedNullValue::Int(v));
             }
@@ -1019,6 +1048,13 @@ struct RenderedKnnMethodDef {
     parameters: Option<RenderedKnnMethodParamsDef>,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum RenderedMethod<'a> {
+    Knn(RenderedKnnMethodDef),
+    Raw(&'a serde_json::value::RawValue),
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawFieldDef {
@@ -1103,7 +1139,7 @@ struct RawFieldDef {
     #[serde(default)]
     compression_level: Option<String>,
     #[serde(default)]
-    method: Option<RawKnnMethodDef>,
+    method: Option<serde_json::Value>,
     #[serde(default, deserialize_with = "deserialize_opt_contexts")]
     contexts: Option<Vec<RawContextDef>>,
     #[serde(default)]
@@ -1377,7 +1413,7 @@ struct RenderedFieldDef<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     compression_level: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    method: Option<RenderedKnnMethodDef>,
+    method: Option<RenderedMethod<'a>>,
     #[serde(flatten)]
     params: Option<RenderedParams>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2178,7 +2214,9 @@ fn render_field_def(
             positive_score_impact: None,
             value: None,
             path: None,
-            meta: filtered_meta(field),
+            meta: (field.field_type != FieldType::SparseVector)
+                .then(|| filtered_meta(field))
+                .flatten(),
             null_value: None,
             copy_to: &[],
             preserve_separators: None,
@@ -2320,6 +2358,13 @@ fn render_field_def(
     let rendered_ignore_above = meta_str(field, FIELD_META_IGNORE_ABOVE_NEG)
         .and_then(|s| s.parse::<i64>().ok())
         .or_else(|| field.ignore_above.map(i64::from));
+    let rendered_method = if field.field_type == FieldType::SparseVector {
+        meta_str(field, FIELD_META_SPARSE_METHOD)
+            .and_then(|raw| serde_json::from_str::<&serde_json::value::RawValue>(raw).ok())
+            .map(RenderedMethod::Raw)
+    } else {
+        method.map(RenderedMethod::Knn)
+    };
     RenderedFieldDef {
         field_type: Some(field.field_type.as_str()),
         include_in_parent: false,
@@ -2337,11 +2382,12 @@ fn render_field_def(
             | FieldType::RankFeature
             | FieldType::RankFeatures
             | FieldType::Wildcard
-            | FieldType::KnnVector => None,
+            | FieldType::KnnVector
+            | FieldType::SparseVector => None,
             _ => (default_indexed && !field.indexed).then_some(false),
         },
         doc_values: match field.field_type {
-            FieldType::Completion => None,
+            FieldType::Completion | FieldType::SparseVector => None,
             FieldType::KnnVector => field
                 .knn
                 .is_some_and(|k| k.method.is_none())
@@ -2361,6 +2407,7 @@ fn render_field_def(
                 | FieldType::RankFeature
                 | FieldType::RankFeatures
                 | FieldType::Wildcard
+                | FieldType::SparseVector
         ) {
             None
         } else {
@@ -2391,7 +2438,9 @@ fn render_field_def(
         .then_some(false),
         value: field.constant_value.as_deref(),
         path: field.alias_path.as_deref(),
-        meta: filtered_meta(field),
+        meta: (field.field_type != FieldType::SparseVector)
+            .then(|| filtered_meta(field))
+            .flatten(),
         null_value: render_null_value(field),
         copy_to: field.copy_to.as_slice(),
         preserve_separators: is_completion
@@ -2410,7 +2459,7 @@ fn render_field_def(
         space_type,
         mode,
         compression_level,
-        method,
+        method: rendered_method,
         params: render_params(field),
         eager_global_ordinals: join_eager,
         relations: join_relations,
@@ -2821,6 +2870,11 @@ fn build_field_mapping(
         Some(parse_knn_vector_config(
             index_name, full_path, &raw, index_knn, strict,
         )?)
+    } else {
+        None
+    };
+    let parsed_sparse_method = if field_type == FieldType::SparseVector {
+        parse_sparse_vector_method(index_name, raw.method.as_ref(), strict)?
     } else {
         None
     };
@@ -3254,6 +3308,32 @@ fn build_field_mapping(
             field.doc_values = true;
         }
     }
+    if let Some(new_method_json) = parsed_sparse_method {
+        if let Some(ex) = existing
+            && let Some(old_method_json) = meta_str(ex, FIELD_META_SPARSE_METHOD)
+        {
+            let old_val: Option<serde_json::Value> = serde_json::from_str(old_method_json).ok();
+            let new_val: Option<serde_json::Value> = serde_json::from_str(&new_method_json).ok();
+            if old_val != new_val {
+                let old_name = old_val
+                    .as_ref()
+                    .and_then(|v| v.get("name"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let new_name = new_val
+                    .as_ref()
+                    .and_then(|v| v.get("name"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!(
+                        "Mapper for [{leaf_name}] conflicts with existing mapper:\n\tCannot update parameter [method] from [{old_name}] to [{new_name}]"
+                    ),
+                });
+            }
+        }
+        set_meta_value(&mut field, FIELD_META_SPARSE_METHOD, Some(&new_method_json));
+    }
     if let Some(meta) = raw.meta {
         // The meta of a field is replaced as a whole; only internal keys stay.
         let target = field.meta.get_or_insert_with(BTreeMap::new);
@@ -3653,7 +3733,7 @@ fn resolve_field_type(
         "xy_point" => Ok(FieldType::XyPoint),
         "xy_shape" => Ok(FieldType::XyShape),
         "knn_vector" => Ok(FieldType::KnnVector),
-        "sparse_vector" if !strict => Ok(FieldType::SparseVector),
+        "sparse_vector" => Ok(FieldType::SparseVector),
         "rank_feature" => Ok(FieldType::RankFeature),
         "rank_features" => Ok(FieldType::RankFeatures),
         "derived" if !strict => Ok(FieldType::Derived),
@@ -3730,6 +3810,7 @@ fn validate_null_value(
         FieldType::Integer => check_int(i128::from(i32::MIN), i128::from(i32::MAX), "an integer"),
         FieldType::Long => check_int(i128::from(i64::MIN), i128::from(i64::MAX), "a long"),
         FieldType::UnsignedLong => check_int(0, i128::from(u64::MAX), "an unsigned long"),
+        FieldType::TokenCount => check_int(i128::from(i64::MIN), i128::from(i64::MAX), "a long"),
         FieldType::Float | FieldType::Double | FieldType::HalfFloat | FieldType::ScaledFloat => {
             let text = nv.text.trim();
             if text.parse::<f64>().ok().filter(|v| v.is_finite()).is_none() {
@@ -3895,12 +3976,15 @@ fn validate_field_parameters(
             (raw.space_type.is_some(), "space_type"),
             (raw.mode.is_some(), "mode"),
             (raw.compression_level.is_some(), "compression_level"),
-            (raw.method.is_some(), "method"),
         ] {
             if present {
                 return Err(unknown_param(param));
             }
         }
+    }
+    if !matches!(field_type, FieldType::KnnVector | FieldType::SparseVector) && raw.method.is_some()
+    {
+        return Err(unknown_param("method"));
     }
 
     if raw.properties.is_some() {
@@ -4246,8 +4330,8 @@ fn validate_field_parameters(
                 | FieldType::DateNanos
                 | FieldType::Ip
                 | FieldType::GeoPoint
-                | FieldType::SparseVector
-                | FieldType::Derived
+                | FieldType::TokenCount
+                | FieldType::XyPoint
         );
         if !allows_null_value {
             return Err(mapper_err(
@@ -4472,7 +4556,11 @@ fn validate_locale(index_name: &str, raw: &str) -> QuorixResult<()> {
         return Ok(());
     }
     let lang = parts[0].to_ascii_lowercase();
-    if ISO_LANGS.binary_search(&lang.as_str()).is_err() {
+    // OpenJDK `Locale.getISO3Language` accepts `"und"` and 3-letter ASCII language codes.
+    let valid_lang = lang == "und"
+        || (lang.len() == 3 && lang.bytes().all(|b| b.is_ascii_lowercase()))
+        || ISO_LANGS.binary_search(&lang.as_str()).is_ok();
+    if !valid_lang {
         return Err(bad(format!("Unknown language: {}", parts[0])));
     }
     if parts.len() >= 2 && !parts[1].is_empty() {
@@ -4493,6 +4581,306 @@ fn validate_locale(index_name: &str, raw: &str) -> QuorixResult<()> {
         }
     }
     Ok(())
+}
+
+fn sparse_mapper_err(index_name: &str, cause_type: &str, reason: impl Into<String>) -> QuorixError {
+    let reason = reason.into();
+    QuorixError::MapperParsing {
+        reason: format!("Failed to parse mapping [_doc]: {reason}"),
+        index: Some(index_name.to_owned()),
+        caused_by: Some(Box::new(CausedBy::new(cause_type, reason))),
+    }
+}
+
+/// Parses and validates `sparse_vector`'s `method` object following OpenSearch 3.10.1
+/// `SparseVectorFieldMapper`, `SparseMethodContext`, and `Seismic` rules.
+fn parse_sparse_vector_method(
+    index_name: &str,
+    raw_method: Option<&serde_json::Value>,
+    strict: bool,
+) -> QuorixResult<Option<String>> {
+    let Some(method_val) = raw_method else {
+        if strict {
+            return Err(sparse_mapper_err(
+                index_name,
+                "mapper_parsing_exception",
+                "[sparse_vector] requires [method] parameter",
+            ));
+        }
+        return Ok(None);
+    };
+    let Some(map) = method_val.as_object() else {
+        return Err(sparse_mapper_err(
+            index_name,
+            "mapper_parsing_exception",
+            "Unable to parse mapping into SparseMethodContext. Object not of type \"Map\"",
+        ));
+    };
+
+    let mut name = "";
+    let mut engine = "lucene";
+    let mut params_out = serde_json::Value::Object(serde_json::Map::new());
+    for (k, v) in map {
+        match k.as_str() {
+            "name" => {
+                let Some(s) = v.as_str() else {
+                    return Err(sparse_mapper_err(
+                        index_name,
+                        "mapper_parsing_exception",
+                        "name needs to be set",
+                    ));
+                };
+                name = s;
+            }
+            "engine" => {
+                let Some(s) = v.as_str() else {
+                    return Err(sparse_mapper_err(
+                        index_name,
+                        "mapper_parsing_exception",
+                        "engine needs to be valid engine",
+                    ));
+                };
+                engine = s;
+            }
+            "parameters" => {
+                if v.is_null() || v.is_object() {
+                    params_out = v.clone();
+                } else {
+                    return Err(sparse_mapper_err(
+                        index_name,
+                        "mapper_parsing_exception",
+                        "Unable to parse mapping into SparseMethodContext. parameters not of type \"Map\"",
+                    ));
+                }
+            }
+            other => {
+                return Err(sparse_mapper_err(
+                    index_name,
+                    "mapper_parsing_exception",
+                    format!("Invalid parameter: {other}"),
+                ));
+            }
+        }
+    }
+
+    if name.is_empty() {
+        return Err(sparse_mapper_err(
+            index_name,
+            "mapper_parsing_exception",
+            "name needs to be set",
+        ));
+    }
+    let is_native = if engine.eq_ignore_ascii_case("lucene") {
+        false
+    } else if engine.eq_ignore_ascii_case("native") {
+        true
+    } else {
+        return Err(sparse_mapper_err(
+            index_name,
+            "mapper_parsing_exception",
+            "engine needs to be valid engine",
+        ));
+    };
+    if name != "seismic" {
+        return Err(sparse_mapper_err(
+            index_name,
+            "mapper_parsing_exception",
+            format!("[method.name]: {name} is not supported"),
+        ));
+    }
+
+    let mut errors: Vec<String> = Vec::new();
+    let mut forward_index_val: Option<String> = None;
+    let mut clustering_batch_size_val: Option<i64> = None;
+    if let Some(params) = params_out.as_object() {
+        let check_float = |errors: &mut Vec<String>,
+                           key: &str,
+                           v: &serde_json::Value,
+                           accept: fn(f64) -> bool,
+                           range_msg: &str|
+         -> QuorixResult<()> {
+            if v.is_null() {
+                return Err(sparse_mapper_err(
+                    index_name,
+                    "null_pointer_exception",
+                    "null",
+                ));
+            }
+            let Some(num) = v.as_f64() else {
+                errors.push(format!("Parameter [{key}] must be of java.lang.Float type"));
+                return Ok(());
+            };
+            if !num.is_finite() || !accept(num) {
+                errors.push(range_msg.to_owned());
+            }
+            Ok(())
+        };
+        let check_int = |errors: &mut Vec<String>,
+                         key: &str,
+                         v: &serde_json::Value,
+                         accept: fn(i64) -> bool,
+                         range_msg: &str|
+         -> QuorixResult<Option<i64>> {
+            if v.is_null() {
+                return Err(sparse_mapper_err(
+                    index_name,
+                    "null_pointer_exception",
+                    "null",
+                ));
+            }
+            if v.is_string() {
+                return Err(sparse_mapper_err(
+                    index_name,
+                    "class_cast_exception",
+                    "class java.lang.String cannot be cast to class java.lang.Integer",
+                ));
+            }
+            let Some(n) = v.as_i64().filter(|n| i32::try_from(*n).is_ok()) else {
+                errors.push(format!(
+                    "Parameter [{key}] must be of java.lang.Integer type"
+                ));
+                return Ok(None);
+            };
+            if !accept(n) {
+                errors.push(range_msg.to_owned());
+            }
+            Ok(Some(n))
+        };
+
+        for (k, v) in params {
+            match k.as_str() {
+                "summary_prune_ratio" => check_float(
+                    &mut errors,
+                    k,
+                    v,
+                    |f| f > 0.0 && f <= 1.0,
+                    "Parameter [summary_prune_ratio] must be in (0, 1]",
+                )?,
+                "cluster_ratio" => check_float(
+                    &mut errors,
+                    k,
+                    v,
+                    |f| f > 0.0 && f < 1.0,
+                    "Parameter [cluster_ratio] must be in (0, 1)",
+                )?,
+                "quantization_ceiling_ingest" => check_float(
+                    &mut errors,
+                    k,
+                    v,
+                    |f| f > 0.0,
+                    "Parameter [quantization_ceiling_ingest] must be a positive float number",
+                )?,
+                "quantization_ceiling_search" => check_float(
+                    &mut errors,
+                    k,
+                    v,
+                    |f| f > 0.0,
+                    "Parameter [quantization_ceiling_search] must be a positive float number",
+                )?,
+                "n_postings" => {
+                    check_int(
+                        &mut errors,
+                        k,
+                        v,
+                        |n| n > 0,
+                        "Parameter [n_postings] must be a positive integer",
+                    )?;
+                }
+                "approximate_threshold" => {
+                    check_int(
+                        &mut errors,
+                        k,
+                        v,
+                        |n| n >= 0,
+                        "Parameter [approximate_threshold] must be a non-negative integer",
+                    )?;
+                }
+                "clustering_batch_size" => {
+                    clustering_batch_size_val = check_int(
+                        &mut errors,
+                        k,
+                        v,
+                        |n| (1..=10_000).contains(&n),
+                        "Parameter [clustering_batch_size] must be in [1, 10000]",
+                    )?;
+                }
+                "forward_index" => {
+                    if v.is_null() {
+                        return Err(sparse_mapper_err(
+                            index_name,
+                            "null_pointer_exception",
+                            "null",
+                        ));
+                    }
+                    let s = v
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| v.to_string());
+                    if s.eq_ignore_ascii_case("shared") || s.eq_ignore_ascii_case("per_block") {
+                        forward_index_val = Some(s);
+                    } else {
+                        errors.push(
+                            "Parameter [forward_index] must be one of [shared, per_block]"
+                                .to_owned(),
+                        );
+                    }
+                }
+                other => errors.push(format!("Unknown parameter '{other}' found")),
+            }
+        }
+    }
+    if !errors.is_empty() {
+        let mut msg = String::from("Validation Failed: ");
+        for (i, e) in errors.iter().enumerate() {
+            msg.push_str(&format!("{}: {e};", i + 1));
+        }
+        return Err(sparse_mapper_err(
+            index_name,
+            "mapper_parsing_exception",
+            msg,
+        ));
+    }
+    if is_native {
+        return Err(sparse_mapper_err(
+            index_name,
+            "mapper_parsing_exception",
+            "[engine]: the native sparse engine is disabled: both [plugins.neural_search.sparse.native_engine_feature_enabled] and native library must be enabled",
+        ));
+    }
+    if let Some(fi) = forward_index_val
+        && !fi.eq_ignore_ascii_case("shared")
+    {
+        return Err(sparse_mapper_err(
+            index_name,
+            "mapper_parsing_exception",
+            format!("[forward_index]: {fi} is only supported with the native engine"),
+        ));
+    }
+    if let Some(bs) = clustering_batch_size_val
+        && bs != 1
+    {
+        return Err(sparse_mapper_err(
+            index_name,
+            "mapper_parsing_exception",
+            format!("[clustering_batch_size]: {bs} is only supported with the native engine"),
+        ));
+    }
+
+    // Omit default `engine: "lucene"` to match OpenSearch `SparseMethodContext.toXContent`.
+    let mut rendered = serde_json::Map::new();
+    rendered.insert(
+        "name".to_owned(),
+        serde_json::Value::String(name.to_owned()),
+    );
+    rendered.insert("parameters".to_owned(), params_out);
+    let json = serde_json::to_string(&serde_json::Value::Object(rendered)).map_err(|err| {
+        sparse_mapper_err(
+            index_name,
+            "mapper_parsing_exception",
+            format!("failed to serialize sparse_vector method: {err}"),
+        )
+    })?;
+    Ok(Some(json))
 }
 
 fn parse_knn_vector_config(
@@ -4603,7 +4991,13 @@ fn parse_knn_vector_config(
         })?),
     };
 
-    let method = match raw.method.as_ref() {
+    let raw_knn_method: Option<RawKnnMethodDef> = match raw.method.as_ref() {
+        None => None,
+        Some(v) => Some(serde_json::from_value(v.clone()).map_err(|err| {
+            mapper_err(index_name, format!("failed to parse mapping JSON: {err}"))
+        })?),
+    };
+    let method = match raw_knn_method.as_ref() {
         None => None,
         Some(m) => {
             let name = match m.name.as_deref() {

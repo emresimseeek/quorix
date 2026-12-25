@@ -253,9 +253,93 @@ fn field_names_locale_and_restricted_types() {
     assert_eq!(v["properties"]["tc"]["skip_list"], true);
 
     assert!(parse_mapping_body("idx", br#"{"properties":{"a":{"type":"derived"}}}"#).is_err());
+    let sv_no_method =
+        parse_mapping_body("idx", br#"{"properties":{"a":{"type":"sparse_vector"}}}"#).unwrap_err();
     assert!(
-        parse_mapping_body("idx", br#"{"properties":{"a":{"type":"sparse_vector"}}}"#).is_err()
+        sv_no_method
+            .formatted_reason()
+            .contains("[sparse_vector] requires [method] parameter"),
+        "{sv_no_method:?}"
     );
+    let sv = parse_create_index_mapping(
+        "idx",
+        br#"{
+            "settings":{"index.sparse":true},
+            "mappings":{"properties":{
+                "a":{"type":"sparse_vector","method":{"name":"seismic","parameters":{"approximate_threshold":1}}},
+                "b":{"type":"sparse_vector","method":{"name":"seismic"},"index":false,"doc_values":true,"store":true,"meta":{"k":"v"},"copy_to":"c","fields":{"raw":{"type":"keyword"}}},
+                "n":{"type":"sparse_vector","method":{"name":"seismic","parameters":null}}
+            }}
+        }"#,
+    )
+    .unwrap();
+    let sv_json: serde_json::Value =
+        serde_json::from_str(&render_mapping_json(&sv).unwrap()).unwrap();
+    assert_eq!(
+        sv_json["properties"]["a"],
+        serde_json::json!({"type":"sparse_vector","method":{"name":"seismic","parameters":{"approximate_threshold":1}}})
+    );
+    assert_eq!(
+        sv_json["properties"]["b"],
+        serde_json::json!({"type":"sparse_vector","method":{"name":"seismic","parameters":{}},"copy_to":["c"],"fields":{"raw":{"type":"keyword"}}})
+    );
+    assert_eq!(
+        sv_json["properties"]["n"]["method"],
+        serde_json::json!({"name":"seismic","parameters":null})
+    );
+    let sv_uuid = IndexUuid::from_bytes([7; 16]);
+    assert!(
+        parse_put_mapping_delta(
+            "idx",
+            sv_uuid,
+            &sv,
+            br#"{"properties":{"a":{"type":"sparse_vector","method":{"name":"seismic","parameters":{"approximate_threshold":1}}}}}"#,
+        )
+        .is_ok()
+    );
+    assert!(
+        parse_put_mapping_delta(
+            "idx",
+            sv_uuid,
+            &sv,
+            br#"{"properties":{"a":{"type":"sparse_vector","method":{"name":"seismic","parameters":{"approximate_threshold":2}}}}}"#,
+        )
+        .is_err()
+    );
+    for bad in [
+        r#"{"properties":{"a":{"type":"sparse_vector","term_vector":"yes","method":{"name":"seismic"}}}}"#,
+        r#"{"properties":{"a":{"type":"sparse_vector","null_value":"x","method":{"name":"seismic"}}}}"#,
+        r#"{"properties":{"a":{"type":"sparse_vector","method":{}}}}"#,
+        r#"{"properties":{"a":{"type":"sparse_vector","method":"seismic"}}}"#,
+        r#"{"properties":{"a":{"type":"sparse_vector","method":{"name":"bogus"}}}}"#,
+        r#"{"properties":{"a":{"type":"sparse_vector","method":{"name":"seismic","foo":1}}}}"#,
+        r#"{"properties":{"a":{"type":"sparse_vector","method":{"name":"seismic","engine":"faiss"}}}}"#,
+        r#"{"properties":{"a":{"type":"sparse_vector","method":{"name":"seismic","engine":"native"}}}}"#,
+        r#"{"properties":{"a":{"type":"sparse_vector","method":{"name":"seismic","parameters":{"bogus":1}}}}}"#,
+        r#"{"properties":{"a":{"type":"sparse_vector","method":{"name":"seismic","parameters":{"approximate_threshold":-1}}}}}"#,
+        r#"{"properties":{"a":{"type":"sparse_vector","method":{"name":"seismic","parameters":{"approximate_threshold":1.5}}}}}"#,
+        r#"{"properties":{"a":{"type":"sparse_vector","method":{"name":"seismic","parameters":{"approximate_threshold":"10"}}}}}"#,
+        r#"{"properties":{"a":{"type":"sparse_vector","method":{"name":"seismic","parameters":{"forward_index":"per_block"}}}}}"#,
+        r#"{"properties":{"a":{"type":"sparse_vector","method":{"name":"seismic","parameters":{"clustering_batch_size":2}}}}}"#,
+    ] {
+        assert!(
+            parse_mapping_body("idx", bad.as_bytes()).is_err(),
+            "expected error for {bad}"
+        );
+    }
+
+    assert!(
+        parse_mapping_body(
+            "idx",
+            br#"{"properties":{"d1":{"type":"date","locale":"und"},"d2":{"type":"date","locale":"eng"},"tc":{"type":"token_count","analyzer":"standard","null_value":0},"xy":{"type":"xy_point","null_value":[1,2]}}}"#,
+        )
+        .is_ok()
+    );
+    for bad_loc in ["xx", "abcd"] {
+        let body = format!(r#"{{"properties":{{"d":{{"type":"date","locale":"{bad_loc}"}}}}}}"#);
+        assert!(parse_mapping_body("idx", body.as_bytes()).is_err());
+    }
+
     let legacy = parse_create_index_mapping_lenient(
         "idx",
         br#"{"mappings":{"properties":{"d":{"type":"derived"},"s":{"type":"sparse_vector"}}}}"#,
@@ -266,6 +350,7 @@ fn field_names_locale_and_restricted_types() {
     let legacy_rendered: serde_json::Value =
         serde_json::from_str(&render_mapping_json(&legacy).unwrap()).unwrap();
     assert!(legacy_rendered["properties"].get("d").is_none());
+    assert!(legacy_rendered["properties"]["s"].get("method").is_none());
 
     let no_script = parse_mapping_body("idx", br#"{"derived":{"d":{"type":"keyword"}}}"#).unwrap();
     assert!(!no_script.fields.contains_key("d"));

@@ -515,11 +515,7 @@ fn parse_sort_value(
                                         "Only geohashes of type string supported for field [{other}]"
                                     )));
                                 }
-                                _ if matches!(opt.value, ArenaValue::Null) => {
-                                    return Err(illegal(format!(
-                                        "[_geo_distance] does not support null value for [{other}]"
-                                    )));
-                                }
+                                _ if matches!(opt.value, ArenaValue::Null) => {}
                                 _ => {
                                     return Err(QuorixError::Parsing {
                                         reason: format!(
@@ -3731,5 +3727,29 @@ mod tests {
         for pair in positions.windows(2) {
             assert!(pair[0] < pair[1], "out of order in {text}");
         }
+    }
+
+    #[test]
+    fn geo_distance_sort_ignores_null_options() {
+        for body in [
+            r#"{"sort":[{"_geo_distance":{"g":[0,0],"unit":null}}]}"#,
+            r#"{"sort":[{"_geo_distance":{"g":[0,0],"order":null,"mode":null,"bogus":null}}]}"#,
+        ] {
+            assert!(
+                parse_search_request(body.as_bytes(), &no_params()).is_ok(),
+                "expected null options to be accepted: {body}"
+            );
+        }
+        assert!(
+            parse_search_request(
+                br#"{"sort":[{"_geo_distance":{"g":[0,0],"bogus":1}}]}"#,
+                &no_params()
+            )
+            .is_err()
+        );
+        assert!(
+            parse_search_request(br#"{"sort":[{"_geo_distance":{"g":null}}]}"#, &no_params())
+                .is_err()
+        );
     }
 }

@@ -711,6 +711,7 @@ pub(crate) const TABLE: &[(&str, Kind)] = &[
             style: EnumStyle::SortOrder,
         },
     ),
+    ("index.sparse", Kind::Bool),
     (
         "index.store.data_locality",
         Kind::OneOf {

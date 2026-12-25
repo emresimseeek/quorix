@@ -231,6 +231,7 @@ const KNOWN: &[(&str, bool)] = &[
     ("index.sort.missing", false),
     ("index.sort.mode", false),
     ("index.sort.order", false),
+    ("index.sparse", false),
     ("index.store.data_locality", false),
     ("index.store.factory", false),
     ("index.store.fs.fs_lock", false),

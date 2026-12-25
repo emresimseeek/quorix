@@ -292,6 +292,7 @@ mod tests {
     fn cat_cluster_source_and_conditional_params_match_opensearch() {
         let aliases = route_id(HttpMethod::Get, "/_cat/aliases");
         assert!(validate(aliases, "/_cat/aliases", &[], &map(&[("local", "true")])).is_ok());
+        assert!(validate(aliases, "/_cat/aliases", &[], &map(&[("limit", "1")])).is_ok());
         assert!(
             validate(
                 aliases,
@@ -318,6 +319,10 @@ mod tests {
             "/_cat/tasks",
         ] {
             let id = route_id(HttpMethod::Get, path);
+            assert!(
+                validate(id, path, &[], &map(&[("limit", "1")])).is_ok(),
+                "{path}?limit"
+            );
             for p in ["cluster_manager_timeout", "local", "master_timeout"] {
                 assert!(
                     validate(id, path, &[], &map(&[(p, "true")])).is_err(),
