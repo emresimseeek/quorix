@@ -60,12 +60,9 @@ async fn start_node_with_engine_and_secret(
     engine: Arc<SingleNodeEngine>,
     secret: Option<&str>,
 ) -> Node {
-    let mut config = HttpServerConfig::default()
+    let config = HttpServerConfig::default()
         .with_bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
         .with_header_read_timeout(Duration::from_secs(5));
-    if let Some(secret) = secret {
-        config = config.with_node_identity_secret(secret);
-    }
     let info = config.handshake.clone();
     let limit = 64 * 1024 * 1024;
     let breakers = CircuitBreakerRegistry::with_batch_size(
@@ -79,9 +76,12 @@ async fn start_node_with_engine_and_secret(
         },
         0,
     );
-    let server = QuorixHttpServer::bind(config, breakers)
+    let mut server = QuorixHttpServer::bind(config, breakers)
         .await
         .expect("bind");
+    if let Some(secret) = secret {
+        server = server.with_node_identity_secret(secret);
+    }
     let addr = server.local_addr();
     let handler = Arc::new(UnifiedHttpHandler::new(Arc::clone(&engine), info));
     let handle = server.start(handler);
@@ -667,7 +667,7 @@ async fn node_holding_only_unit_two_refuses_other_units_and_serves_reads() {
         wanted: vec![local_id.clone()],
         ..IndexAllocation::default()
     };
-    let mut meta = (*state.index_by_uuid(&idx_uuid).expect("meta")).clone();
+    let mut meta = (**state.index_by_uuid(&idx_uuid).expect("meta")).clone();
     meta.allocation = other_alloc.clone();
     meta.shard_allocations = vec![other_alloc, local_alloc];
     Arc::make_mut(&mut state.indices).insert(idx_uuid, Arc::new(meta));

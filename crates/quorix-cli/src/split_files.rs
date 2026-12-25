@@ -13,7 +13,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use quorix_common::{
-    FieldId, FixedBitset, IndexUuid, QuorixError, QuorixResult, SegmentUlid, ShardMath,
+    BitsetView, FieldId, FixedBitset, IndexUuid, QuorixError, QuorixResult, SegmentUlid, ShardMath,
 };
 use quorix_index::qseg::{QsegReader, SectionKind};
 use quorix_index::{

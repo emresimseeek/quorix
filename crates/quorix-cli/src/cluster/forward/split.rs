@@ -455,6 +455,7 @@ fn unsupported(kind: Kind, body: &Value, query: &str) -> Option<String> {
 
 /// Runs a search, count, field caps or validate query request over `parts`, attaching
 /// `x-quorix-search-units` for split unit parts, and merges the answers.
+#[allow(clippy::too_many_arguments)]
 async fn run_across_parts(
     core: &Arc<ClusterCore>,
     kind: Kind,

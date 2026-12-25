@@ -158,6 +158,14 @@ fn trees() -> Vec<(&'static str, Value)> {
             kind(json!({"terms": {"field": "n", "min_doc_count": 2}})),
         ),
         (
+            "terms of a script",
+            kind(json!({"terms": {"script": {"source": "doc['n'].value * 2"}}})),
+        ),
+        (
+            "histogram of a script",
+            kind(json!({"histogram": {"script": {"source": "doc['n'].value * 3"}, "interval": 4}})),
+        ),
+        (
             "terms of booleans",
             kind(json!({"terms": {"field": "flag", "missing": false}})),
         ),

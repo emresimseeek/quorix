@@ -2015,7 +2015,7 @@ fn unsplit_index_and_zero_shard_deltas_serialize_without_shard_fields() {
 
 #[test]
 fn placement_version_two_waits_for_all_nodes_and_keeps_switch_off() {
-    assert!(!SPLIT_INDICES_ENABLED);
+    const { assert!(!SPLIT_INDICES_ENABLED) };
     assert_eq!(
         reported_placement_version(SPLIT_INDICES_ENABLED),
         PLACEMENT_VERSION
@@ -2654,7 +2654,7 @@ fn redirect_never_duplicates_a_node_or_creates_a_self_move() {
 #[test]
 fn should_split_gate_and_create_split_deltas_keep_apply_pure() {
     // Default switch is off; proposer helper accepts the switch explicitly for both values.
-    assert!(!SPLIT_INDICES_ENABLED);
+    const { assert!(!SPLIT_INDICES_ENABLED) };
     assert!(!should_split_new_index(5, false, 0));
     assert!(!should_split_new_index(5, true, SHARD_PLACEMENT_VERSION));
     assert!(!should_split_new_index_with(false, 5, false, 0));

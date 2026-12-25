@@ -14,7 +14,7 @@ mod http_parts;
 mod json_scan;
 mod merge;
 pub(crate) mod placement;
-mod repeat;
+pub(super) mod repeat;
 mod split;
 mod steps;
 mod table;
@@ -1824,8 +1824,8 @@ impl ForwardingHandler {
                     generated_positions.insert(p);
                     generated = true;
                 }
-                if pipeline_ran || generated {
-                    if let Some(rewritten) = bulk::rewrite_action_line(
+                if (pipeline_ran || generated)
+                    && let Some(rewritten) = bulk::rewrite_action_line(
                         line,
                         action.op,
                         pipeline_ran.then_some(eff_index[p].as_deref()).flatten(),
@@ -1836,9 +1836,9 @@ impl ForwardingHandler {
                             None
                         },
                         pipeline_ran,
-                    ) {
-                        lines.insert(p, rewritten);
-                    }
+                    )
+                {
+                    lines.insert(p, rewritten);
                 }
             }
         }
@@ -1934,6 +1934,7 @@ impl ForwardingHandler {
             let mut retry = waiting;
 
             let spawn_next = |set: &mut JoinSet<_>,
+                              lines: &BTreeMap<usize, String>,
                               ((_, node), (pipeline_ran, sent)): (
                 bulk::ShardedQueueKey,
                 bulk::ShardedBatch,
@@ -1961,7 +1962,7 @@ impl ForwardingHandler {
                     text,
                     actions,
                     sent.iter().map(|(p, _)| *p),
-                    &lines,
+                    lines,
                     &sources,
                 )
                 .into();
@@ -1979,7 +1980,7 @@ impl ForwardingHandler {
 
             for _ in 0..MAX_BULK_SHARD_CONCURRENCY {
                 if let Some(group) = groups.next() {
-                    spawn_next(&mut set, group);
+                    spawn_next(&mut set, &lines, group);
                 } else {
                     break;
                 }
@@ -1988,7 +1989,7 @@ impl ForwardingHandler {
             let mut drop_done: Vec<usize> = Vec::new();
             while let Some(joined) = set.join_next().await {
                 if let Some(next_group) = groups.next() {
-                    spawn_next(&mut set, next_group);
+                    spawn_next(&mut set, &lines, next_group);
                 }
                 let Ok((sent, result)) = joined else {
                     retry = true;
@@ -2207,7 +2208,7 @@ fn write_time_up_shard(
     error_response(&QuorixError::UnavailableShards {
         index: target.to_owned(),
         index_uuid: None,
-        shard,
+        shard: shard.map(quorix_common::ShardId::new),
         reason: time_up_reason(unclear),
     })
 }
@@ -2742,7 +2743,7 @@ mod tests {
                 .unwrap()
                 .next_state;
         }
-        state.data_order = vec![n1.clone(), n2.clone()];
+        state.data_order = Arc::new(vec![n1.clone(), n2.clone()]);
         let alloc = |node: &NodeId| IndexAllocation {
             primary_term: 1,
             primary: Some(node.clone()),
@@ -2750,7 +2751,7 @@ mod tests {
             recovering: Vec::new(),
             ..IndexAllocation::default()
         };
-        let mut src = (*state.index_by_uuid(&u_src).unwrap()).clone();
+        let mut src = (**state.index_by_uuid(&u_src).unwrap()).clone();
         src.allocation = alloc(&n1);
         src.shard_allocations = vec![alloc(&n1)];
         Arc::make_mut(&mut state.indices).insert(u_src, Arc::new(src));
@@ -2762,7 +2763,7 @@ mod tests {
             |_| true,
         ));
 
-        let mut src_split_nodes = (*state.index_by_uuid(&u_src).unwrap()).clone();
+        let mut src_split_nodes = (**state.index_by_uuid(&u_src).unwrap()).clone();
         src_split_nodes.shard_allocations = vec![alloc(&n2)];
         Arc::make_mut(&mut state.indices).insert(u_src, Arc::new(src_split_nodes));
         assert!(by_query_needs_cluster(
@@ -2773,10 +2774,10 @@ mod tests {
             |_| true,
         ));
 
-        let mut src_local = (*state.index_by_uuid(&u_src).unwrap()).clone();
+        let mut src_local = (**state.index_by_uuid(&u_src).unwrap()).clone();
         src_local.shard_allocations = vec![alloc(&n1)];
         Arc::make_mut(&mut state.indices).insert(u_src, Arc::new(src_local));
-        let mut dst = (*state.index_by_uuid(&u_dst).unwrap()).clone();
+        let mut dst = (**state.index_by_uuid(&u_dst).unwrap()).clone();
         dst.allocation = alloc(&n1);
         dst.shard_allocations = vec![alloc(&n2)];
         Arc::make_mut(&mut state.indices).insert(u_dst, Arc::new(dst));

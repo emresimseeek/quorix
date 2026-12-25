@@ -7,7 +7,9 @@
 
 use std::sync::Arc;
 
-use quorix_common::{ClusterState, IndexAllocation, IndexMetadata, NodeId, QuorixResult, ShardKey};
+use quorix_common::{
+    ClusterState, IndexAllocation, IndexMetadata, IndexUuid, NodeId, QuorixResult, ShardKey,
+};
 pub use quorix_http::engine::RoutedPipelineOutput;
 use quorix_http::{
     Checkpoints, RecoverySource, RecoveryTarget, ReplicaCheckpoints, ReplicatedOp,
@@ -44,7 +46,7 @@ pub trait ShardEngineOps: Send + Sync + 'static {
     ) -> QuorixResult<(Vec<ReplicatedOp>, bool)>;
     fn shard_open_recovery_source(&self, key: ShardKey) -> QuorixResult<RecoverySource>;
     fn shard_recovery_target(
-        &self,
+        self: &Arc<Self>,
         meta: &IndexMetadata,
         shard: u32,
     ) -> QuorixResult<RecoveryTarget>;
@@ -137,7 +139,7 @@ impl ShardEngineOps for SingleNodeEngine {
     }
 
     fn shard_recovery_target(
-        &self,
+        self: &Arc<Self>,
         meta: &IndexMetadata,
         shard: u32,
     ) -> QuorixResult<RecoveryTarget> {

@@ -644,6 +644,7 @@ pub fn item_status(item: &str) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use quorix_common::IndexUuid;
 
     const BODY: &str = "{\"index\":{\"_index\":\"a\",\"_id\":\"1\"}}\n{\"x\":1}\n{\"delete\":{\"_index\":\"b\",\"_id\":\"2\"}}\n{\"create\":{\"_id\":\"3\"}}\n{\"y\":2}\n";
 
@@ -739,8 +740,6 @@ mod tests {
 
     #[test]
     fn sharded_bulk_helpers_preserve_same_doc_order_and_rewrite_fields() {
-        use quorix_common::IndexUuid;
-
         let body = "{\"index\":{\"_index\":\"s\",\"_id\":\"1\",\"routing\":\"r\",\"pipeline\":\"p\"}}\n{\"x\":1}\n{\"update\":{\"_index\":\"s\",\"_id\":\"1\",\"routing\":\"r\"}}\n{\"doc\":{\"x\":2}}\n{\"index\":{\"_index\":\"s\",\"_id\":7}}\n{\"x\":3}\n";
         let actions = parse_actions(body, None).expect("parsed");
         assert_eq!(

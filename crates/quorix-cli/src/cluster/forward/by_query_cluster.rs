@@ -742,7 +742,7 @@ mod tests {
         let n1 = NodeId::new("n1").unwrap();
         let n2 = NodeId::new("n2").unwrap();
         let mut state = ClusterState::empty(IndexUuid::from_bytes([1; 16]), "test");
-        state.data_order = vec![n1.clone(), n2.clone()];
+        state.data_order = Arc::new(vec![n1.clone(), n2.clone()]);
         let copies = [super::super::placement::IndexCopies {
             name: "idx-a".to_owned(),
             primary: Some(n2.clone()),
@@ -779,7 +779,7 @@ mod tests {
             })
             .unwrap()
             .next_state;
-        let mut meta = (*state.index_by_uuid(&uuid).unwrap()).clone();
+        let mut meta = (**state.index_by_uuid(&uuid).unwrap()).clone();
         meta.allocation = IndexAllocation {
             primary_term: 1,
             primary: Some(n2.clone()),

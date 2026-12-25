@@ -2900,12 +2900,12 @@ mod tests {
                     1024 * 1024,
                 )
             };
-            let uuid = IndexUuid::from_bytes([uuid_byte; 16]);
+            let key = ShardKey::whole(IndexUuid::from_bytes([uuid_byte; 16]));
 
             // Create index without writing: no active WAL segment file may exist.
             let p1 = make();
-            p1.on_index_created("logs", uuid).expect("create index");
-            let shard_dir = p1.shard_dir_for("logs", uuid);
+            p1.on_index_created("logs", key).expect("create index");
+            let shard_dir = p1.shard_dir_for("logs", key);
             let wal_dir = shard_dir.join("wal");
             assert!(active_wal_files(&wal_dir).is_empty());
 
@@ -2928,14 +2928,14 @@ mod tests {
                         }
                     })
                     .collect();
-                p1.on_wal_records_batch("logs", uuid, 1, batch)
+                p1.on_wal_records_batch("logs", key, 1, batch)
                     .expect("wal batch");
             }
             let (ulid, qseg_bytes, xxh3) = valid_qseg(uuid_byte, seq as u32);
             let active_segs = [(ulid, seq as u32, qseg_bytes.len() as u64, xxh3)];
             p1.on_segment_flushed(
                 "logs",
-                uuid,
+                key,
                 ulid,
                 seq as u32,
                 &qseg_bytes,
@@ -2952,9 +2952,9 @@ mod tests {
 
             // Restart creates no new file; committing with no new writes retires all older files.
             let p2 = make();
-            let _ = p2.recover_index("logs", uuid).expect("recover p2");
+            let _ = p2.recover_index("logs", key).expect("recover p2");
             assert_eq!(active_wal_files(&wal_dir).len(), before_count);
-            p2.on_segments_replaced("logs", uuid, &active_segs, seq - 1, 1)
+            p2.on_segments_replaced("logs", key, &active_segs, seq - 1, 1)
                 .expect("commit and retire remaining WAL files");
             assert!(active_wal_files(&wal_dir).is_empty());
             let floor = latest_commit_meta(&shard_dir).min_wal_gen;
@@ -2964,7 +2964,7 @@ mod tests {
             // Additional idle restarts must create no WAL file.
             for _ in 0..extra_restarts {
                 let p_idle = make();
-                let r_idle = p_idle.recover_index("logs", uuid).expect("recover idle");
+                let r_idle = p_idle.recover_index("logs", key).expect("recover idle");
                 assert!(r_idle.wal_records.is_empty());
                 assert!(active_wal_files(&wal_dir).is_empty());
                 p_idle.shutdown_all_wals().expect("shutdown idle");
@@ -2972,17 +2972,17 @@ mod tests {
 
             // Write one record without flushing and drop/shutdown without a commit.
             let p_write = make();
-            let r_write = p_write.recover_index("logs", uuid).expect("recover write");
+            let r_write = p_write.recover_index("logs", key).expect("recover write");
             assert!(r_write.wal_records.is_empty());
             assert!(active_wal_files(&wal_dir).is_empty());
             {
                 let shards = p_write.shards.lock().expect("shards");
-                assert_eq!(shards.get(&uuid).expect("handle").active_wal_gen, floor + 1);
+                assert_eq!(shards.get(&key).expect("handle").active_wal_gen, floor + 1);
             }
             p_write
                 .on_wal_records_batch(
                     "logs",
-                    uuid,
+                    key,
                     1,
                     vec![WalBatchEntry {
                         seq_no: seq,
@@ -2999,7 +2999,7 @@ mod tests {
 
             // Recovery must find the unflushed write above the retired generation floor.
             let p_final = make();
-            let r_final = p_final.recover_index("logs", uuid).expect("recover final");
+            let r_final = p_final.recover_index("logs", key).expect("recover final");
             let ids: Vec<&str> = r_final.wal_records.iter().map(|r| r.id.as_str()).collect();
             assert_eq!(ids, vec![last_id]);
             p_final.shutdown_all_wals().expect("shutdown p_final");
@@ -3212,6 +3212,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn recover_index_reports_missing_split_unit_dir_as_lost_copy() {
+        use crate::split_files::SPLIT_UNIT_MARKER;
+
         let dir = std::env::temp_dir().join(format!(
             "quorix-recover-lost-split-{}-{}",
             std::process::id(),

@@ -577,23 +577,24 @@ impl ConversionCoordinator {
                 total_units,
             );
             if Instant::now() >= wait_deadline {
-                let fail_targets: Vec<(NodeId, u32, u64)> = still_converting
-                    .into_iter()
-                    .filter(|stuck| *stuck != self.core.node_id)
-                    .flat_map(|stuck| {
-                        meta.unit_allocations()
-                            .filter(|(_, alloc)| {
-                                // Never fail a copy unless at least one other copy is already
-                                // in sync and finished converting for this unit.
-                                alloc.in_sync.contains(&stuck)
-                                    && alloc
-                                        .in_sync
-                                        .iter()
-                                        .any(|n| *n != stuck && !alloc.converting.contains(n))
-                            })
-                            .map(move |(unit, alloc)| (stuck.clone(), unit, alloc.primary_term))
-                    })
-                    .collect();
+                let mut fail_targets: Vec<(NodeId, u32, u64)> = Vec::new();
+                for stuck in still_converting {
+                    if stuck == self.core.node_id {
+                        continue;
+                    }
+                    for (unit, alloc) in meta.unit_allocations() {
+                        // Never fail a copy unless at least one other copy is already
+                        // in sync and finished converting for this unit.
+                        if alloc.in_sync.contains(&stuck)
+                            && alloc
+                                .in_sync
+                                .iter()
+                                .any(|n| *n != stuck && !alloc.converting.contains(n))
+                        {
+                            fail_targets.push((stuck.clone(), unit, alloc.primary_term));
+                        }
+                    }
+                }
                 shards_acknowledged = false;
                 if fail_targets.is_empty() {
                     return Err(QuorixError::Timeout {
@@ -732,12 +733,9 @@ fn convert_local_blocking(
             if !still_converting_member(core, uuid, me) {
                 return Ok(false);
             }
-            let latest = core
-                .state()
-                .index_by_uuid(&uuid)
-                .cloned()
-                .unwrap_or_else(|| meta.clone());
-            open_missing_units(engine, persistence, &latest, me)?;
+            let latest_state = core.state();
+            let latest = latest_state.index_by_uuid(&uuid).map_or(meta, Arc::as_ref);
+            open_missing_units(engine, persistence, latest, me)?;
             Ok(true)
         }
         LayoutAction::Open => {
@@ -912,7 +910,8 @@ impl StateListener for ConversionCoordinator {
                             );
                         }
                     }
-                    Ok(Ok(false)) => {}
+                    // Already removed from converting or no local conversion needed.
+                    Ok(Ok(_)) => {}
                     Ok(Err(err)) => core.logger.warn(
                         "conversion",
                         "local_convert_failed",

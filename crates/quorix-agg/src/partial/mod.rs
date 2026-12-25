@@ -292,10 +292,9 @@ pub fn supports_partial(tree: &AggTree) -> Result<(), String> {
     Ok(())
 }
 
-/// Value scripts run on the data node and only accumulator states or bucket counts cross the
-/// wire, so scripted metrics and leaf scripted `terms`/`histogram` aggregations merge safely.
-/// Scripted `terms`/`histogram` with sub-aggregations stay refused until the scripted executor
-/// collects sub-aggregations.
+/// Value scripts of a request become columns of the data node (`value_source`), so their buckets
+/// carry sub-aggregations like those of a field. Only a script in the specification of `terms` or
+/// `histogram` itself, which no request sets, runs in an executor without sub-aggregations.
 fn is_supported(spec: &AggSpec) -> bool {
     match &spec.kind {
         // Its pipelines run on a level of their own.
@@ -1138,7 +1137,7 @@ mod tests {
     }
 
     #[test]
-    fn supports_partial_allows_scripted_metrics_and_leaf_buckets_only() {
+    fn supports_partial_allows_the_scripts_of_requests() {
         let allowed = crate::parser::parse_aggs(
             r#"{
                 "a": {"avg": {"script": {"source": "doc['x'].value * 2"}}},
@@ -1149,19 +1148,13 @@ mod tests {
                 "st": {"stats": {"script": {"source": "doc['x'].value"}}},
                 "c": {"cardinality": {"script": {"source": "doc['x'].value"}}},
                 "t": {"terms": {"script": {"source": "doc['k'].value"}}},
-                "h": {"histogram": {"script": {"source": "doc['x'].value"}, "interval": 10}}
+                "h": {"histogram": {"script": {"source": "doc['x'].value"}, "interval": 10}},
+                "ts": {"terms": {"script": {"source": "doc['k'].value"}}, "aggs": {"s": {"sum": {"field": "y"}}}},
+                "hs": {"histogram": {"script": {"source": "doc['x'].value"}, "interval": 10}, "aggs": {"s": {"sum": {"field": "y"}}}}
             }"#,
         )
         .expect("parse allowed");
-        assert!(supports_partial(&allowed).is_ok());
-
-        for rejected_json in [
-            r#"{"t": {"terms": {"script": {"source": "doc['k'].value"}}, "aggs": {"s": {"sum": {"field": "y"}}}}}"#,
-            r#"{"h": {"histogram": {"script": {"source": "doc['x'].value"}, "interval": 10}, "aggs": {"s": {"sum": {"field": "y"}}}}}"#,
-        ] {
-            let tree = crate::parser::parse_aggs(rejected_json).expect("parse rejected");
-            assert!(supports_partial(&tree).is_err(), "{rejected_json}");
-        }
+        assert_eq!(supports_partial(&allowed), Ok(()));
     }
 
     #[test]

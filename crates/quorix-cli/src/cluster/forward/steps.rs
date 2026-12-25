@@ -2202,7 +2202,7 @@ mod tests {
             })
             .expect("create")
             .next_state;
-        state.data_order = vec![n1.clone(), n2.clone(), n3.clone()];
+        state.data_order = Arc::new(vec![n1.clone(), n2.clone(), n3.clone()]);
         let alloc = |nodes: &[NodeId]| IndexAllocation {
             primary_term: 1,
             primary: nodes.first().cloned(),
@@ -2210,7 +2210,7 @@ mod tests {
             recovering: Vec::new(),
             ..IndexAllocation::default()
         };
-        let mut meta = (*state.index_by_uuid(&uuid).expect("meta")).clone();
+        let mut meta = (**state.index_by_uuid(&uuid).expect("meta")).clone();
         meta.allocation = alloc(&[n1.clone(), n2.clone()]);
         meta.shard_allocations = vec![alloc(&[n2.clone()]), alloc(&[n1.clone(), n3.clone()])];
         Arc::make_mut(&mut state.indices).insert(uuid, Arc::new(meta));
@@ -2291,7 +2291,7 @@ mod tests {
             })
             .expect("create")
             .next_state;
-        state.data_order = vec![n1.clone(), n2.clone(), n3.clone()];
+        state.data_order = Arc::new(vec![n1.clone(), n2.clone(), n3.clone()]);
         let alloc = |nodes: &[NodeId]| IndexAllocation {
             primary_term: 1,
             primary: nodes.first().cloned(),
@@ -2299,7 +2299,7 @@ mod tests {
             recovering: Vec::new(),
             ..IndexAllocation::default()
         };
-        let mut meta = (*state.index_by_uuid(&uuid).expect("meta")).clone();
+        let mut meta = (**state.index_by_uuid(&uuid).expect("meta")).clone();
         meta.allocation = alloc(&[n1.clone(), n2.clone(), n3.clone()]);
         meta.shard_allocations = vec![alloc(&[n2.clone()])];
         Arc::make_mut(&mut state.indices).insert(uuid, Arc::new(meta));
@@ -2432,7 +2432,7 @@ mod tests {
                 )
                 .expect("raw"),
                 profile: None,
-                aggs: Some(serde_json::value::RawValue::from_string("{}".to_owned()).expect("raw")),
+                aggs: Some(AggsReply::default()),
                 suggest: None,
                 hybrid_subqueries: None,
             },

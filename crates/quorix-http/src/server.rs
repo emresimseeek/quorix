@@ -660,7 +660,8 @@ pub(crate) fn strip_envelope_markers(envelope: &mut OpenSearchErrorEnvelope) {
     }
 }
 
-pub(crate) fn err_to_http_envelope(err: &QuorixError) -> OpenSearchErrorEnvelope {
+/// Converts a [`QuorixError`] into its OpenSearch JSON error envelope.
+pub fn err_to_http_envelope(err: &QuorixError) -> OpenSearchErrorEnvelope {
     let mut envelope = err_to_http_envelope_inner(err);
     strip_envelope_markers(&mut envelope);
     envelope
@@ -886,7 +887,10 @@ fn err_to_http_envelope_inner(err: &QuorixError) -> OpenSearchErrorEnvelope {
             || reason.starts_with("[slice] ")
             || reason.starts_with("[collapse] ")
             || reason.starts_with("[inner_hits] ")
-            || (reason.starts_with('[') && reason.contains("] failed to parse field ["))
+            || (reason.starts_with('[')
+                // The builder of `sltr` turns the failures of its fields into parsing exceptions.
+                && !reason.starts_with("[sltr] ")
+                && reason.contains("] failed to parse field ["))
             || reason.contains("doesn't support values of type:")
             || reason.starts_with("[reindex] unknown field [")
             || is_agg_xcontent_error(reason)

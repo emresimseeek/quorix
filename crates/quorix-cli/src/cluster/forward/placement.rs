@@ -324,7 +324,7 @@ pub struct UnitTarget {
 }
 
 impl UnitTarget {
-    fn serves_in_sync(&self, node: &NodeId) -> bool {
+    pub(super) fn serves_in_sync(&self, node: &NodeId) -> bool {
         self.unplaced || self.in_sync.contains(node)
     }
 }
@@ -510,7 +510,7 @@ pub fn any_split(state: &ClusterState, copies: &[IndexCopies]) -> bool {
     copies.iter().any(|c| {
         state
             .index_by_name(&c.name)
-            .is_some_and(IndexMetadata::is_split)
+            .is_some_and(|meta| meta.is_split())
     })
 }
 
@@ -610,12 +610,6 @@ where
     let mut remaining: Vec<&UnitTarget> = targets.iter().collect();
     let mut grouped: BTreeMap<NodeId, Vec<&UnitTarget>> = BTreeMap::new();
     let mut node_order: Vec<NodeId> = Vec::new();
-    let mut push_group = |node: NodeId, taken: Vec<&UnitTarget>| {
-        if !grouped.contains_key(&node) {
-            node_order.push(node.clone());
-        }
-        grouped.entry(node).or_default().extend(taken);
-    };
 
     let primary_ok = |node: &NodeId, target: &UnitTarget| {
         target.serves_in_sync(node) && (target.unplaced || target.primary.as_ref() == Some(node))
@@ -640,7 +634,10 @@ where
             let (take, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut remaining)
                 .into_iter()
                 .partition(|t| filter(node, t));
-            push_group(node.clone(), take);
+            if !grouped.contains_key(node) {
+                node_order.push(node.clone());
+            }
+            grouped.entry(node.clone()).or_default().extend(take);
             remaining = keep;
         }
     };
@@ -1006,8 +1003,8 @@ mod tests {
             })
             .unwrap()
             .next_state;
-        state.data_order = vec![n("n1"), n("n2"), n("n3")];
-        let mut meta = (*state.index_by_uuid(&uuid).unwrap()).clone();
+        state.data_order = Arc::new(vec![n("n1"), n("n2"), n("n3")]);
+        let mut meta = (**state.index_by_uuid(&uuid).unwrap()).clone();
         meta.allocation = IndexAllocation {
             primary_term: 1,
             primary: Some(n("n1")),
@@ -1083,7 +1080,7 @@ mod tests {
                 .unwrap()
                 .next_state;
         }
-        let mut split_meta = (*state.index_by_uuid(&split_id).unwrap()).clone();
+        let mut split_meta = (**state.index_by_uuid(&split_id).unwrap()).clone();
         split_meta.shard_allocations = vec![IndexAllocation::default()];
         Arc::make_mut(&mut state.indices).insert(split_id, Arc::new(split_meta));
         let mut bindings = std::collections::BTreeMap::new();

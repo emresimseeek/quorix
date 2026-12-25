@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use quorix_common::{
     ClusterState, MetadataStore, NodeId, OsRng, QuorixError, QuorixResult, ReplicationFault,
-    ShardKey, SystemClock,
+    ShardId, ShardKey, SystemClock,
 };
 use quorix_http::remote_write::{RemoteWrite, RemoteWriter};
 use quorix_http::{Bytes, WriteOutcome};
@@ -60,17 +60,9 @@ impl RemoteWrites {
         let mut generated_id: Option<String> = None;
         loop {
             let state = self.core.state();
-            let resolved_id = match write.id {
-                Some(id) => Some(id),
-                None => generated_id.as_deref(),
-            };
             let (index, node, key, split, generated) =
-                self.target_of(&state, write, resolved_id, &mut generated_id)?;
-            let id_for_wire = match (write.id, generated_id.as_deref()) {
-                (Some(id), _) => Some(id),
-                (None, Some(id)) => Some(id),
-                (None, None) => None,
-            };
+                self.target_of(&state, write, &mut generated_id)?;
+            let id_for_wire = write.id.or(generated_id.as_deref());
             let remaining = deadline.saturating_duration_since(Instant::now());
             let index_ref = index_ref_for_placement(key, &index, state.placement_version)?;
             let refused = if node == self.core.node_id {
@@ -110,7 +102,6 @@ impl RemoteWrites {
         &self,
         state: &ClusterState,
         write: &RemoteWrite<'_>,
-        existing_id: Option<&str>,
         generated_id: &mut Option<String>,
     ) -> QuorixResult<(String, NodeId, ShardKey, bool, bool)> {
         let name = write.index;
@@ -139,13 +130,14 @@ impl RemoteWrites {
         let split = meta.is_split();
         let (unit, generated) = if split {
             let routing = write.opts.routing.as_deref();
-            let id = match existing_id {
+            let id = match write.id {
                 Some(id) => id,
-                None if write.source.is_some() => {
-                    let id = self.ids.next_id().to_string();
-                    generated_id.insert(id).as_str()
+                None => {
+                    if generated_id.is_none() && write.source.is_some() {
+                        *generated_id = Some(self.ids.next_id().to_string());
+                    }
+                    generated_id.as_deref().unwrap_or("")
                 }
-                None => "",
             };
             check_split_write_routing(meta, id, routing)?;
             (meta.unit_of(id, routing), generated_id.is_some())
@@ -163,7 +155,7 @@ impl RemoteWrites {
             UnitWriteTarget::Unassigned { index, unit } => Err(QuorixError::UnavailableShards {
                 index,
                 index_uuid: None,
-                shard: split.then_some(unit),
+                shard: split.then_some(ShardId::new(unit)),
                 reason: "primary shard is not active".to_owned(),
             }),
             UnitWriteTarget::Missing => Err(QuorixError::IndexNotFound {

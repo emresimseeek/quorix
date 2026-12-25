@@ -1548,7 +1548,14 @@ mod tests {
                 "count": 5
             }),
         ];
-        let (merged, _) = merge_search(&answers, &json!({}), "", &[], 1).expect("merge");
+        let (capped, _) = merge_search(&answers, &json!({}), "", &[], 1).expect("merge");
+        assert_eq!(
+            capped["hits"]["total"],
+            json!({"value": DEFAULT_TOTAL_CAP, "relation": "gte"})
+        );
+
+        let exact = json!({"track_total_hits": true});
+        let (merged, _) = merge_search(&answers, &exact, "", &[], 1).expect("merge");
         assert_eq!(merged["_shards"]["total"], json!(u64::MAX));
         assert_eq!(merged["hits"]["total"]["value"], json!(u64::MAX));
         assert_eq!(merged["hits"]["total"]["relation"], "gte");
