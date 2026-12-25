@@ -720,14 +720,11 @@ async fn joins_wait_until_standalone_metadata_is_taken_over() {
 
     std::fs::write(state_dir.join("standalone_adopted"), b"1").expect("write adopted");
     cluster.add_third().await;
-    assert_eq!(
-        cluster
-            .node(leader)
-            .cluster_core()
-            .expect("core")
-            .voters()
-            .len(),
-        3
-    );
+    // The cluster state knows a node before the Raft group takes it as a voter.
+    wait_for("the third node votes", || async {
+        core.voters().len() == 3
+    })
+    .await;
+    drop(core);
     cluster.shutdown().await;
 }
