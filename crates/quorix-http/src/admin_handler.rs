@@ -738,14 +738,12 @@ fn parse_index_settings_update(body: &[u8]) -> QuorixResult<IndexSettingsUpdate>
         // Non-dynamic private settings like `index.creation_date` fall through so
         // `update_settings` reports `Can't update non dynamic settings [...]`.
         if crate::index_settings::is_private(short) && matches!(short, "uuid" | "version.created") {
-            let raw_val = value
-                .as_deref()
-                .map(unquote_json_scalar)
-                .unwrap_or_default();
             return Err(QuorixError::Typed {
                 status: 400,
                 error_type: "settings_exception".to_owned(),
-                reason: format!("Failed to parse value [{raw_val}] for setting [index.{short}]"),
+                reason: format!(
+                    "can not update private setting [index.{short}]; this setting is managed by OpenSearch"
+                ),
                 caused_by: None,
             });
         }
@@ -1441,11 +1439,16 @@ impl<F> AdminHttpHandler<F> {
         )?;
         let engine = Arc::clone(&self.engine);
         blocking(move || {
-            let targets = quorix_index::resolve_indices_with(
+            let resolved = quorix_index::resolve_indices_with(
                 &engine.metadata_store().current_state(),
                 Some(&expr),
                 &opts,
-            )?;
+            );
+            let targets = if opts.ignore_unavailable {
+                resolved.map_err(crate::doc_checks::missing_index_expression)?
+            } else {
+                resolved?
+            };
             for name in targets {
                 engine.update_mapping(&name, &body)?;
             }
@@ -2086,7 +2089,7 @@ impl<F> AdminHttpHandler<F> {
             ctx,
             &view,
             &nodes,
-            "/_nodes/_local/os",
+            "/_nodes/_local/stats/os,indices",
             true,
             |_| {
                 let procs = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
@@ -2100,11 +2103,28 @@ impl<F> AdminHttpHandler<F> {
         .await;
         let mut processors = 0_u64;
         let mut os_names: BTreeMap<String, u64> = BTreeMap::new();
-        for (_, body) in &answers.entries {
+        let mut remote_fielddata = 0_u64;
+        let mut remote_completion = 0_u64;
+        let mut remote_segments = 0_u64;
+        for (id, body) in &answers.entries {
             if let Ok(entry) = serde_json::from_slice::<serde_json::Value>(body) {
                 processors += entry["os"]["available_processors"].as_u64().unwrap_or(0);
                 let name = entry["os"]["name"].as_str().unwrap_or("unknown").to_owned();
                 *os_names.entry(name).or_insert(0) += 1;
+                if id != &view.local.id {
+                    remote_fielddata += entry
+                        .pointer("/indices/fielddata/memory_size_in_bytes")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    remote_completion += entry
+                        .pointer("/indices/completion/size_in_bytes")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    remote_segments += entry
+                        .pointer("/indices/segments/count")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                }
             }
         }
         let (mut docs, mut deleted, mut store) = (0_u64, 0_u64, 0_u64);
@@ -2123,6 +2143,13 @@ impl<F> AdminHttpHandler<F> {
             if let Ok(data) = self.engine.stats_data(&name, true) {
                 local_stats.add(&data);
             }
+        }
+        local_stats.segments_count = local_stats.segments_count.saturating_add(remote_segments);
+        if remote_fielddata > 0 {
+            *local_stats.fielddata.entry(String::new()).or_insert(0) += remote_fielddata;
+        }
+        if remote_completion > 0 {
+            *local_stats.completion.entry(String::new()).or_insert(0) += remote_completion;
         }
         let counts = &health.counts;
         let replication = if counts.active_primary == 0 {

@@ -88,6 +88,12 @@ pub struct CausedBy {
     /// Bucket limit that was exceeded (`too_many_buckets_exception`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_buckets: Option<u64>,
+    /// 1-based line number for nested parsing causes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    /// 1-based column number for nested parsing causes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub col: Option<u32>,
     /// Optional deeper underlying cause.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub caused_by: Option<Box<CausedBy>>,
@@ -104,6 +110,8 @@ impl CausedBy {
             index: None,
             script: None,
             max_buckets: None,
+            line: None,
+            col: None,
             caused_by: None,
         }
     }
@@ -1220,6 +1228,8 @@ impl QuorixError {
                         index: None,
                         script: inner.script,
                         max_buckets: None,
+                        line: None,
+                        col: None,
                         caused_by: inner.caused_by,
                     })
                 });

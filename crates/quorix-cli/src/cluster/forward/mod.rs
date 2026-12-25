@@ -995,14 +995,17 @@ impl ForwardingHandler {
             Outcome::Remote(_, answer) => answer,
             Outcome::Failed(response) => return Some(response),
         };
-        let exists = answer.status == 400
-            && String::from_utf8_lossy(&answer.body).contains("resource_already_exists");
+        let body_text = String::from_utf8_lossy(&answer.body);
+        let (exists, is_alias) = classify_ensure_index_error(answer.status, &body_text);
         if !(200..300).contains(&answer.status) && !exists {
             return Some(to_response(answer, None));
         }
         // The write is routed by this node's state; wait until it shows the index.
         while write_index(&self.core.state(), name).is_none() {
             if !self.wait_change(deadline).await {
+                if is_alias {
+                    return Some(to_response(answer, None));
+                }
                 break;
             }
         }
@@ -1212,19 +1215,14 @@ impl ForwardingHandler {
     ) -> Response<FullBytesBody> {
         let group = ctx.matched.route.operation_group;
         let state = self.core.state();
-        if group == "indices.stats" {
-            let has_split = copies_of(&state, indices.as_deref()).iter().any(|c| {
-                state
-                    .index_by_name(&c.name)
-                    .is_some_and(|meta| meta.is_split())
-            });
-            if !has_split {
-                return self.run_local(ctx, None).await;
-            }
-        }
         let is_broadcast = matches!(
             group,
-            "indices.refresh" | "indices.flush" | "indices.forcemerge" | "indices.clear_cache"
+            "indices.refresh"
+                | "indices.flush"
+                | "indices.forcemerge"
+                | "indices.clear_cache"
+                | "knn.warmup"
+                | "knn.clear_cache"
         );
         let all: Vec<NodeId> = state.nodes.keys().cloned().collect();
         if is_broadcast {
@@ -2992,6 +2990,15 @@ impl HttpHandler for ForwardingHandler {
     }
 }
 
+fn classify_ensure_index_error(status: u16, body: &str) -> (bool, bool) {
+    if status != 400 {
+        return (false, false);
+    }
+    let is_alias = body.contains("already exists as alias");
+    let exists = body.contains("resource_already_exists") || is_alias;
+    (exists, is_alias)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3200,5 +3207,27 @@ mod tests {
             Some("dst_split"),
             |_| true,
         ));
+    }
+
+    #[test]
+    fn ensure_index_treats_alias_and_existing_400_as_waitable() {
+        assert_eq!(
+            classify_ensure_index_error(
+                400,
+                r#"{"error":{"type":"invalid_index_name_exception","reason":"Invalid index name [ar1], already exists as alias"}}"#
+            ),
+            (true, true)
+        );
+        assert_eq!(
+            classify_ensure_index_error(
+                400,
+                r#"{"error":{"type":"resource_already_exists_exception","reason":"index [x] already exists"}}"#
+            ),
+            (true, false)
+        );
+        assert_eq!(
+            classify_ensure_index_error(403, "already exists as alias"),
+            (false, false)
+        );
     }
 }

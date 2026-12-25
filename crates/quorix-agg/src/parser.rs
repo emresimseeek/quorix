@@ -6917,30 +6917,35 @@ impl<'a> AggParser<'a> {
                                 if reason.starts_with("[geo_distance] origin doesn't support") {
                                     return QuorixError::Parsing {
                                         reason: format!("__x_content_parse: {reason}"),
-                                        line: Some(1),
+                                        line: None,
                                         col: None,
                                         caused_by: None,
                                     };
                                 }
-                                let (inner_line, inner_cause) = match &err {
+                                let (inner_line, inner_col, inner_cause) = match &err {
                                     QuorixError::Parsing {
-                                        line, caused_by, ..
-                                    } => (*line, caused_by.clone()),
+                                        line,
+                                        col,
+                                        caused_by,
+                                        ..
+                                    } => (*line, *col, caused_by.clone()),
                                     QuorixError::ParseException { caused_by, .. } => {
-                                        (Some(1), caused_by.clone())
+                                        (None, None, caused_by.clone())
                                     }
-                                    _ => (Some(1), None),
+                                    _ => (None, None, None),
                                 };
                                 let mut wrapped = quorix_common::CausedBy::new(
                                     err.error_type(),
                                     reason,
                                 );
+                                wrapped.line = inner_line;
+                                wrapped.col = inner_col;
                                 wrapped.caused_by = inner_cause;
                                 QuorixError::Parsing {
                                     reason: format!(
                                         "__x_content_parse: [geo_distance] failed to parse field [{key}]"
                                     ),
-                                    line: inner_line.or(Some(1)),
+                                    line: None,
                                     col: None,
                                     caused_by: Some(Box::new(wrapped)),
                                 }
@@ -7356,8 +7361,19 @@ mod validation_tests {
                 ),
                 "origin={origin}: {reason}"
             );
-            assert_eq!(line, Some(1), "origin={origin}");
+            assert_eq!(line, None, "origin={origin}");
             assert!(caused_by.is_some(), "origin={origin}: missing caused_by");
+            if matches!(
+                origin,
+                r#"{}"#
+                    | r#"{"lat":52}"#
+                    | r#"{"geohash":"u33"}"#
+                    | r#"{"type":"Point","coordinates":[13,52]}"#
+            ) {
+                let cb = caused_by.as_deref().expect("caused_by");
+                assert_eq!(cb.line, Some(1), "origin={origin}");
+                assert!(cb.col.is_some(), "origin={origin}");
+            }
             if origin == r#""52,13,4""# {
                 assert_eq!(
                     caused_by.as_deref().map(|c| c.error_type.as_str()),

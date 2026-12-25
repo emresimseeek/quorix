@@ -1706,6 +1706,104 @@ pub fn parse_search_request_with_limit(
     })
 }
 
+/// Returns the raw byte slice of a unique top-level JSON object field value, left-padded with
+/// spaces (preserving newlines) so downstream parser errors keep the request's `line`/`col`.
+fn raw_object_field_value_padded(body: &[u8], target_key: &str) -> Option<Vec<u8>> {
+    fn skip_ws(body: &[u8], mut i: usize) -> usize {
+        while i < body.len() && body[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        i
+    }
+    fn skip_string(body: &[u8], mut i: usize) -> Option<usize> {
+        if body.get(i) != Some(&b'"') {
+            return None;
+        }
+        i += 1;
+        while i < body.len() {
+            match body[i] {
+                b'\\' => i = i.checked_add(2)?,
+                b'"' => return Some(i + 1),
+                _ => i += 1,
+            }
+        }
+        None
+    }
+    fn skip_value(body: &[u8], i: usize) -> Option<usize> {
+        let i = skip_ws(body, i);
+        match *body.get(i)? {
+            b'"' => skip_string(body, i),
+            b'{' | b'[' => {
+                let mut depth = 0usize;
+                let mut pos = i;
+                while pos < body.len() {
+                    match body[pos] {
+                        b'"' => pos = skip_string(body, pos)?,
+                        b'{' | b'[' => {
+                            depth += 1;
+                            pos += 1;
+                        }
+                        b'}' | b']' => {
+                            depth -= 1;
+                            pos += 1;
+                            if depth == 0 {
+                                return Some(pos);
+                            }
+                        }
+                        _ => pos += 1,
+                    }
+                }
+                None
+            }
+            _ => {
+                let mut pos = i;
+                while pos < body.len()
+                    && !matches!(body[pos], b',' | b'}' | b']')
+                    && !body[pos].is_ascii_whitespace()
+                {
+                    pos += 1;
+                }
+                (pos > i).then_some(pos)
+            }
+        }
+    }
+
+    let mut i = skip_ws(body, 0);
+    if body.get(i) != Some(&b'{') {
+        return None;
+    }
+    i = skip_ws(body, i + 1);
+    let mut found: Option<(usize, usize)> = None;
+    while i < body.len() && body[i] != b'}' {
+        let key_start = i + 1;
+        let key_end_quote = skip_string(body, i)?;
+        let key = std::str::from_utf8(body.get(key_start..key_end_quote - 1)?).ok()?;
+        i = skip_ws(body, key_end_quote);
+        if body.get(i) != Some(&b':') {
+            return None;
+        }
+        let val_start = skip_ws(body, i + 1);
+        let val_end = skip_value(body, val_start)?;
+        if key == target_key {
+            if found.is_some() {
+                return None;
+            }
+            found = Some((val_start, val_end));
+        }
+        i = skip_ws(body, val_end);
+        if body.get(i) == Some(&b',') {
+            i = skip_ws(body, i + 1);
+        }
+    }
+    let (val_start, val_end) = found?;
+    let mut padded = Vec::with_capacity(val_end);
+    for &b in &body[..val_start] {
+        padded.push(if b == b'\n' { b'\n' } else { b' ' });
+    }
+    padded.extend_from_slice(&body[val_start..val_end]);
+    Some(padded)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_body(
     root: &DedupObject<'_>,
@@ -1740,9 +1838,13 @@ fn apply_body(
                 if obj.is_empty() {
                     continue;
                 }
-                let mut buf = Vec::with_capacity(128);
-                write_arena_value(&mut buf, value);
-                *aggs_bytes = Some(buf);
+                if let Some(padded) = raw_object_field_value_padded(raw_body, key) {
+                    *aggs_bytes = Some(padded);
+                } else {
+                    let mut buf = Vec::with_capacity(128);
+                    write_arena_value(&mut buf, value);
+                    *aggs_bytes = Some(buf);
+                }
             }
             "post_filter" => {
                 *post_filter_bytes = Some(query_bytes_from_value(value)?);

@@ -218,7 +218,7 @@ pub async fn dispatch_knn(
     ctx: &HttpRequestContext,
 ) -> Option<QuorixResult<Resp>> {
     match ctx.matched.route.operation_group {
-        "knn.stats" => Some(op_stats(engine, info, ctx)),
+        "knn.stats" => Some(op_stats(engine, info, ctx).await),
         "knn.warmup" => Some(op_warmup(engine, ctx).await),
         "knn.clear_cache" => Some(op_clear_cache(engine, ctx).await),
         "knn.train_model" => Some(op_train_model(engine, ctx)),
@@ -402,27 +402,81 @@ fn write_knn_node_stats(
     out.push(b'}');
 }
 
-fn op_stats(
+async fn op_stats(
     engine: &Arc<SingleNodeEngine>,
     info: &NodeHandshakeInfo,
     ctx: &HttpRequestContext,
 ) -> QuorixResult<Resp> {
     let filter = parse_stat_filter(ctx.matched.param("stat"));
     let node_id_param = ctx.matched.param("node_id");
-    let local_node_id = info.name.as_str();
+    let stats = engine.knn_cache().stats();
+    let model_index_status = if engine.list_knn_models().is_empty() {
+        "not_exists"
+    } else {
+        "exists"
+    };
+    let clustered = engine.cluster().is_clustered();
+    let local_only =
+        crate::cat_cluster::is_local_only(engine, ctx) || matches!(node_id_param, Some("_local"));
+    if clustered && !local_only {
+        let view = crate::cluster_view::ClusterView::of(engine);
+        let nodes = view.resolve_nodes(node_id_param);
+        let remote_path = match ctx.matched.param("stat") {
+            Some(stat) => format!("/_plugins/_knn/_local/stats/{stat}"),
+            None => "/_plugins/_knn/_local/stats".to_owned(),
+        };
+        let answers =
+            crate::nodes_report::collect(engine, ctx, &view, &nodes, &remote_path, true, |_node| {
+                let mut entry = Vec::with_capacity(256);
+                write_knn_node_stats(&mut entry, &stats, model_index_status, filter.as_ref());
+                entry
+            })
+            .await;
+        let cb_triggered = answers.entries.iter().any(|(_, body)| {
+            serde_json::from_slice::<serde_json::Value>(body)
+                .ok()
+                .and_then(|v| v.get("circuit_breaker_triggered")?.as_bool())
+                .unwrap_or(false)
+        });
+        let mut out = Vec::with_capacity(512);
+        out.push(b'{');
+        crate::node_fanout::write_nodes_header(&mut out, answers.total, &answers.failures);
+        out.extend_from_slice(b",\"cluster_name\":");
+        write_json_str(&mut out, &info.cluster_name);
+        if want_stat(filter.as_ref(), "circuit_breaker_triggered") {
+            out.push(b',');
+            write_key(&mut out, "circuit_breaker_triggered");
+            write_bool(&mut out, cb_triggered);
+        }
+        if want_stat(filter.as_ref(), "model_index_status") {
+            out.push(b',');
+            write_key(&mut out, "model_index_status");
+            write_json_str(&mut out, model_index_status);
+        }
+        out.extend_from_slice(b",\"nodes\":{");
+        for (i, (id, body)) in answers.entries.iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            write_key(&mut out, id.as_str());
+            out.extend_from_slice(body);
+        }
+        out.extend_from_slice(b"}}");
+        return Ok(ok_json(StatusCode::OK, out));
+    }
+
+    let local_node = engine.local_node();
+    let local_node_id = if clustered {
+        local_node.id.as_str()
+    } else {
+        info.name.as_str()
+    };
     let include_local = match node_id_param {
         None | Some("_all") | Some("_local") => true,
         Some(list) => list
             .split(',')
             .map(str::trim)
             .any(|id| id == "_all" || id == "_local" || id == local_node_id),
-    };
-
-    let stats = engine.knn_cache().stats();
-    let model_index_status = if engine.list_knn_models().is_empty() {
-        "not_exists"
-    } else {
-        "exists"
     };
 
     let mut out = Vec::with_capacity(512);

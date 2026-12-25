@@ -829,6 +829,32 @@ async fn a_single_node_with_data_streams_grows_into_a_cluster() {
         put3.status,
         put3.body
     );
+    let dry_met = http_request(
+        addr(&c),
+        "POST",
+        "/logs/_rollover?dry_run=true",
+        r#"{"conditions":{"max_docs":2}}"#,
+    )
+    .await
+    .expect("cluster rollover dry_run met");
+    assert_eq!(dry_met.status, 200, "{}", dry_met.body);
+    assert_eq!(
+        dry_met.json().expect("json")["conditions"]["[max_docs: 2]"],
+        true
+    );
+    let dry_unmet = http_request(
+        addr(&c),
+        "POST",
+        "/logs/_rollover?dry_run=true",
+        r#"{"conditions":{"max_docs":3}}"#,
+    )
+    .await
+    .expect("cluster rollover dry_run unmet");
+    assert_eq!(dry_unmet.status, 200, "{}", dry_unmet.body);
+    assert_eq!(
+        dry_unmet.json().expect("json")["conditions"]["[max_docs: 3]"],
+        false
+    );
     let rolled = http_request(addr(&c), "POST", "/logs/_rollover", "")
         .await
         .expect("cluster rollover");

@@ -5212,17 +5212,44 @@ fn merge_field_mapping(
         merged.dynamic = Some(dynamic);
         mutated = true;
     }
-    if let Some(coerce) = incoming.coerce
-        && merged.coerce != Some(coerce)
-    {
-        merged.coerce = Some(coerce);
-        mutated = true;
-    }
-    if let Some(ignore_malformed) = incoming.ignore_malformed
-        && merged.ignore_malformed != Some(ignore_malformed)
-    {
-        merged.ignore_malformed = Some(ignore_malformed);
-        mutated = true;
+    if matches!(
+        merged.field_type,
+        FieldType::Byte
+            | FieldType::Short
+            | FieldType::Integer
+            | FieldType::Long
+            | FieldType::UnsignedLong
+            | FieldType::HalfFloat
+            | FieldType::Float
+            | FieldType::Double
+            | FieldType::ScaledFloat
+    ) {
+        if merged.coerce != incoming.coerce {
+            merged.coerce = incoming.coerce;
+            mutated = true;
+        }
+        if merged.ignore_malformed != incoming.ignore_malformed {
+            merged.ignore_malformed = incoming.ignore_malformed;
+            mutated = true;
+        }
+    } else if matches!(merged.field_type, FieldType::Date | FieldType::DateNanos) {
+        if merged.ignore_malformed != incoming.ignore_malformed {
+            merged.ignore_malformed = incoming.ignore_malformed;
+            mutated = true;
+        }
+    } else {
+        if let Some(coerce) = incoming.coerce
+            && merged.coerce != Some(coerce)
+        {
+            merged.coerce = Some(coerce);
+            mutated = true;
+        }
+        if let Some(ignore_malformed) = incoming.ignore_malformed
+            && merged.ignore_malformed != Some(ignore_malformed)
+        {
+            merged.ignore_malformed = Some(ignore_malformed);
+            mutated = true;
+        }
     }
     if let Some(sf) = incoming.scaling_factor
         && opt_f64_bits(merged.scaling_factor) != opt_f64_bits(Some(sf))
@@ -5248,11 +5275,26 @@ fn merge_field_mapping(
         merged.store = Some(store);
         mutated = true;
     }
-    if let Some(meta) = incoming.meta.as_ref()
-        && merged.meta.as_ref() != Some(meta)
+    if let Some(meta) = incoming.meta.as_ref() {
+        if merged.meta.as_ref() != Some(meta) {
+            merged.meta = Some(meta.clone());
+            mutated = true;
+        }
+    } else if matches!(
+        merged.field_type,
+        FieldType::Text | FieldType::MatchOnlyText | FieldType::SearchAsYouType
+    ) && let Some(existing_meta) = merged.meta.as_mut()
     {
-        merged.meta = Some(meta.clone());
-        mutated = true;
+        let r1 = existing_meta.remove("__quorix_search_analyzer").is_some();
+        let r2 = existing_meta
+            .remove("__quorix_search_quote_analyzer")
+            .is_some();
+        if r1 || r2 {
+            if existing_meta.is_empty() {
+                merged.meta = None;
+            }
+            mutated = true;
+        }
     }
     if let Some(nv) = incoming.null_value.as_ref()
         && merged.null_value.as_ref() != Some(nv)

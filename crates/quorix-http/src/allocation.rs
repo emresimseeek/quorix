@@ -313,6 +313,41 @@ impl SingleNodeEngine {
                 return Arc::clone(&current);
             }
         }
+        if self.cluster().is_clustered() && !state.nodes.is_empty() {
+            let mut active = HashMap::with_capacity(state.indices.len());
+            for (uuid, meta) in state.indices.iter() {
+                let count = meta.settings.number_of_shards.max(1) as usize;
+                let shards = if meta.is_split() {
+                    (0..count)
+                        .map(|unit| {
+                            meta.unit_allocation(unit as u32).is_some_and(|a| {
+                                a.primary.is_some()
+                                    || (a.in_sync.is_empty()
+                                        && a.recovering.is_empty()
+                                        && state.data_order.is_empty())
+                            })
+                        })
+                        .collect()
+                } else {
+                    let has_primary = meta.allocation.primary.is_some()
+                        || (meta.allocation.in_sync.is_empty()
+                            && meta.allocation.recovering.is_empty()
+                            && state.data_order.is_empty());
+                    vec![has_primary; count]
+                };
+                active.insert(*uuid, shards);
+            }
+            let next = Arc::new(Placement {
+                version: state.state_version,
+                active: Arc::new(active),
+            });
+            *self
+                .allocation
+                .current
+                .write()
+                .unwrap_or_else(|p| p.into_inner()) = Arc::clone(&next);
+            return next;
+        }
         let cluster = crate::state_follow::settings_in_state(&state)
             .map(|(persistent, transient)| ClusterSettings {
                 persistent,
@@ -529,5 +564,203 @@ mod tests {
         assert_eq!(auto_expand_replicas(&extra("1-all"), true), None);
         assert_eq!(auto_expand_replicas(&extra("false"), true), None);
         assert_eq!(auto_expand_replicas(&BTreeMap::new(), true), None);
+    }
+
+    #[test]
+    fn clustered_placement_follows_cluster_state_not_local_filters() {
+        use crate::cluster_service::{ClusterService, NodeHttpRequest, NodeHttpResponse};
+        use crate::engine::{
+            DEFAULT_INDEXING_BUFFER_BYTES, EngineMetadataStore, SyncMetadataStore, fresh_uuid,
+        };
+        use quorix_common::{
+            ApplyOutcome, BoxFuture, ClusterStateDelta, IndexMapping, IndexSettings, MetadataStore,
+            NodeId, ThreadPoolRegistry,
+        };
+
+        struct MemStore(Mutex<Arc<ClusterState>>);
+        impl MetadataStore for MemStore {
+            fn current_state(&self) -> Arc<ClusterState> {
+                Arc::clone(&self.0.lock().unwrap_or_else(|p| p.into_inner()))
+            }
+            fn last_leader_contact_ms(&self) -> u64 {
+                0
+            }
+            fn wait_for_security_epoch(
+                &self,
+                _epoch: u64,
+                _timeout: std::time::Duration,
+            ) -> BoxFuture<'_, QuorixResult<()>> {
+                Box::pin(std::future::ready(Ok(())))
+            }
+            fn apply_delta(
+                &self,
+                delta: ClusterStateDelta,
+            ) -> BoxFuture<'_, QuorixResult<ApplyOutcome>> {
+                Box::pin(std::future::ready(self.apply_delta_sync(delta)))
+            }
+        }
+        impl SyncMetadataStore for MemStore {
+            fn apply_delta_sync(&self, delta: ClusterStateDelta) -> QuorixResult<ApplyOutcome> {
+                let mut g = self.0.lock().unwrap_or_else(|p| p.into_inner());
+                let applied = g.apply_delta_pure(delta)?;
+                *g = Arc::new(applied.next_state);
+                Ok(applied.outcome)
+            }
+        }
+        struct StubCluster(NodeId);
+        impl ClusterService for StubCluster {
+            fn local_node_id(&self) -> NodeId {
+                self.0.clone()
+            }
+            fn cluster_manager(&self) -> Option<NodeId> {
+                Some(self.0.clone())
+            }
+            fn is_clustered(&self) -> bool {
+                true
+            }
+            fn node_http(
+                &self,
+                _node: &NodeId,
+                _request: NodeHttpRequest,
+            ) -> BoxFuture<'_, QuorixResult<NodeHttpResponse>> {
+                Box::pin(std::future::ready(Err(QuorixError::ServiceUnavailable {
+                    reason: "unused".to_owned(),
+                })))
+            }
+        }
+
+        let mk = |id: &NodeId, raft_id: u64, roles: &[&str]| ClusterNode {
+            id: id.clone(),
+            raft_id,
+            name: id.as_str().to_owned(),
+            control_addr: "127.0.0.1:1".to_owned(),
+            data_addr: "127.0.0.1:2".to_owned(),
+            http_addr: "127.0.0.1:3".to_owned(),
+            roles: roles.iter().map(|r| (*r).to_owned()).collect(),
+            version: "1.0.7".to_owned(),
+            attributes: BTreeMap::new(),
+            present: true,
+            placement_version: quorix_common::HISTORY_PLACEMENT_VERSION,
+            process_id: id.as_str().to_owned(),
+        };
+        let n1: NodeId = "n1".parse().expect("id");
+        let n2: NodeId = "n2".parse().expect("id");
+        let raw = Arc::new(MemStore(Mutex::new(Arc::new(ClusterState::empty(
+            fresh_uuid(),
+            "alloc-test",
+        )))));
+        let store = EngineMetadataStore::from_sync(raw as Arc<dyn SyncMetadataStore>);
+        store
+            .apply_delta_sync(ClusterStateDelta::NodeJoined {
+                node: mk(&n1, 1, &["cluster_manager"]),
+            })
+            .expect("join n1");
+        store
+            .apply_delta_sync(ClusterStateDelta::NodeJoined {
+                node: mk(&n2, 2, &["data", "ingest"]),
+            })
+            .expect("join n2");
+        let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
+        let engine = SingleNodeEngine::with_engine_store_and_persistence(
+            Arc::clone(&store),
+            pools,
+            DEFAULT_INDEXING_BUFFER_BYTES,
+            None,
+        )
+        .expect("engine");
+        engine.set_cluster(Arc::new(StubCluster(n1.clone())));
+
+        let placed_uuid = fresh_uuid();
+        store
+            .apply_delta_sync(ClusterStateDelta::CreateIndex {
+                uuid: placed_uuid,
+                name: "on_n2".to_owned(),
+                settings: IndexSettings {
+                    number_of_shards: 1,
+                    number_of_replicas: 0,
+                    extra: BTreeMap::from([(
+                        "index.routing.allocation.include._name".to_owned(),
+                        "n2".to_owned(),
+                    )]),
+                    ..IndexSettings::default()
+                },
+                mapping: IndexMapping::default(),
+                shards: Vec::new(),
+                primary_terms: Vec::new(),
+            })
+            .expect("create placed");
+        let unplaced_uuid = fresh_uuid();
+        store
+            .apply_delta_sync(ClusterStateDelta::CreateIndex {
+                uuid: unplaced_uuid,
+                name: "nowhere".to_owned(),
+                settings: IndexSettings {
+                    number_of_shards: 1,
+                    number_of_replicas: 0,
+                    extra: BTreeMap::from([(
+                        "index.routing.allocation.include._name".to_owned(),
+                        "missing".to_owned(),
+                    )]),
+                    ..IndexSettings::default()
+                },
+                mapping: IndexMapping::default(),
+                shards: Vec::new(),
+                primary_terms: Vec::new(),
+            })
+            .expect("create unplaced");
+        store
+            .apply_delta_sync(ClusterStateDelta::NodeLeft {
+                node_id: n2.clone(),
+            })
+            .expect("n2 left");
+        let placed_after_leave = store
+            .current_state()
+            .index_by_uuid(&placed_uuid)
+            .expect("meta")
+            .clone();
+        assert!(placed_after_leave.allocation.primary.is_none());
+        let placement_after_leave = engine.placement();
+        assert!(placement_after_leave.none_active(placed_uuid));
+
+        store
+            .apply_delta_sync(ClusterStateDelta::NodeJoined {
+                node: mk(&n2, 2, &["data", "ingest"]),
+            })
+            .expect("n2 rejoined");
+        let placement = engine.placement();
+        assert!(!placement.none_active(placed_uuid));
+        // When `n2` is gone, `unplaced_uuid` also has no primary even though `data_order` is empty
+        // only when no data node exists — test that a primaryless index with `data_order` non-empty
+        // reports `none_active == true`.
+        let _ = unplaced_uuid;
+        store
+            .apply_delta_sync(ClusterStateDelta::NodeLeft {
+                node_id: n2.clone(),
+            })
+            .expect("n2 left again");
+        let mut s_with_order = (*store.current_state()).clone();
+        s_with_order.data_order = Arc::new(vec![n2]);
+        let unplaced_meta = s_with_order
+            .index_by_uuid(&unplaced_uuid)
+            .expect("unplaced meta")
+            .clone();
+        let mut cleared = (*unplaced_meta).clone();
+        cleared.allocation.primary = None;
+        cleared.allocation.in_sync.clear();
+        cleared.allocation.recovering.clear();
+        Arc::make_mut(&mut s_with_order.indices).insert(unplaced_uuid, Arc::new(cleared));
+        let store2 =
+            EngineMetadataStore::from_sync(Arc::new(MemStore(Mutex::new(Arc::new(s_with_order))))
+                as Arc<dyn SyncMetadataStore>);
+        let pools2 = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools2"));
+        let engine2 = SingleNodeEngine::with_engine_store_and_persistence(
+            store2,
+            pools2,
+            DEFAULT_INDEXING_BUFFER_BYTES,
+            None,
+        )
+        .expect("engine2");
+        engine2.set_cluster(Arc::new(StubCluster(n1)));
+        assert!(engine2.placement().none_active(unplaced_uuid));
     }
 }

@@ -558,7 +558,22 @@ fn readback_defaults_null_coercion_and_error_types() {
         br#"{"dynamic":"nope"}"#,
     )
     .unwrap_err();
-    assert!(matches!(err_dyn, QuorixError::IllegalArgument { .. }));
+    let dyn_env = err_dyn.to_envelope().error;
+    assert_eq!(dyn_env.error_type, "illegal_argument_exception");
+    assert_eq!(
+        dyn_env.reason,
+        "Could not convert [dynamic.dynamic] to boolean"
+    );
+    assert_eq!(
+        dyn_env
+            .caused_by
+            .as_deref()
+            .map(|c| (c.error_type.as_str(), c.reason.as_str())),
+        Some((
+            "illegal_argument_exception",
+            "Failed to parse value [nope] as only [true] or [false] are allowed."
+        ))
+    );
     let err_props = parse_put_mapping_delta(
         "idx",
         IndexUuid::from_bytes([1; 16]),

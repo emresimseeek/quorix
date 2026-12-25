@@ -18,8 +18,8 @@ use super::completion::{
 };
 use super::derived::DerivedFieldSpec;
 use super::text_params::{
-    FieldSite, RawParam, RenderedParams, deserialize_some_param, field_params, merge_params,
-    parse_incoming, render_params, store_params,
+    FieldSite, RawParam, RenderedParams, deserialize_some_param, field_params,
+    merge_params_collecting, parse_incoming, render_params, store_params,
 };
 use quorix_common::metadata::DynamicTemplate;
 use quorix_common::{
@@ -931,28 +931,27 @@ struct RawMappingBody {
 /// The `required` parameter of a `_routing` mapping; any other parameter is refused the way
 /// OpenSearch does.
 fn parse_routing_mapping(raw: Option<&serde_json::Value>) -> QuorixResult<Option<bool>> {
-    let refuse_mapper = |reason: String| QuorixError::MapperParsing {
+    let refuse_mapper = |cause_type: &str, reason: String| QuorixError::MapperParsing {
         reason: format!("Failed to parse mapping [_doc]: {reason}"),
         index: None,
-        caused_by: Some(Box::new(CausedBy::new(
-            "illegal_argument_exception",
-            reason,
-        ))),
+        caused_by: Some(Box::new(CausedBy::new(cause_type, reason))),
     };
     let Some(raw) = raw else {
         return Ok(None);
     };
     let Some(object) = raw.as_object() else {
         return Err(refuse_mapper(
+            "illegal_argument_exception",
             "[_parent] must be an object containing [type]".to_owned(),
         ));
     };
     let mut required = None;
     for (key, value) in object {
         if key != "required" {
-            return Err(refuse_mapper(format!(
-                "unknown parameter [{key}] on mapper [_routing] of type [null]"
-            )));
+            return Err(refuse_mapper(
+                "mapper_parsing_exception",
+                format!("unknown parameter [{key}] on mapper [_routing] of type [null]"),
+            ));
         }
         required = Some(match value {
             serde_json::Value::Bool(flag) => *flag,
@@ -962,9 +961,12 @@ fn parse_routing_mapping(raw: Option<&serde_json::Value>) -> QuorixResult<Option
                 let shown = other
                     .as_str()
                     .map_or_else(|| other.to_string(), str::to_owned);
-                return Err(refuse_mapper(format!(
-                    "Failed to parse value [{shown}] as only [true] or [false] are allowed."
-                )));
+                return Err(refuse_mapper(
+                    "illegal_argument_exception",
+                    format!(
+                        "Failed to parse value [{shown}] as only [true] or [false] are allowed."
+                    ),
+                ));
             }
         });
     }
@@ -1545,22 +1547,36 @@ fn classify_mapping_parse_error(
                 };
             }
             if is_update
-                && obj.contains_key("dynamic")
+                && let Some(dynamic_val) = obj.get("dynamic")
                 && (err.to_string().contains("DynamicMappingMode")
                     || err.to_string().contains("unknown variant")
                     || err.to_string().contains("invalid value"))
             {
-                return QuorixError::IllegalArgument {
+                let caused_by = (!dynamic_val.is_null()).then(|| {
+                    let shown = dynamic_val
+                        .as_str()
+                        .map_or_else(|| dynamic_val.to_string(), str::to_owned);
+                    Box::new(CausedBy::new(
+                        "illegal_argument_exception",
+                        format!(
+                            "Failed to parse value [{shown}] as only [true] or [false] are allowed."
+                        ),
+                    ))
+                });
+                return QuorixError::Typed {
+                    status: 400,
+                    error_type: "illegal_argument_exception".to_owned(),
                     reason: "Could not convert [dynamic.dynamic] to boolean".to_owned(),
+                    caused_by,
                 };
             }
             if let Some(src) = obj.get("_source")
                 && !src.is_object()
                 && !src.is_null()
             {
-                return mapper_err(
+                return mapper_illegal_arg(
                     index_name,
-                    "Failed to parse mapping [_doc]: [_parent] must be an object containing [type]",
+                    "[_parent] must be an object containing [type]",
                 );
             }
             if let Some(path) = first_non_object_property_path(obj.get("properties"), "") {
@@ -2493,7 +2509,12 @@ fn render_field_def(
         normalizer: field_normalizer(field),
         term_vector: field_term_vector(field),
         date_format: field_date_format(field),
-        locale: meta_str(field, FIELD_META_LOCALE),
+        locale: matches!(
+            eff_type,
+            FieldType::Date | FieldType::DateNanos | FieldType::DateRange
+        )
+        .then(|| meta_str(field, FIELD_META_LOCALE))
+        .flatten(),
         print_format: meta_str(field, FIELD_META_PRINT_FORMAT),
         skip_list: meta_str(field, FIELD_META_SKIP_LIST).map(|v| v == "true"),
         enable_position_increments: meta_str(field, FIELD_META_ENABLE_POSITION_INCREMENTS)
@@ -2878,7 +2899,7 @@ fn insert_dotted_raw_field(
         if is_update {
             QuorixError::IllegalArgument { reason: msg }
         } else {
-            mapper_err(index_name, msg)
+            mapper_illegal_arg(index_name, msg)
         }
     };
 
@@ -3002,9 +3023,9 @@ fn build_field_mapping(
                 ));
             }
         }
-        return Err(mapper_err(
+        return Err(mapper_illegal_arg(
             index_name,
-            "Failed to parse mapping [_doc]: Type [derived] isn't supported in Derived field context.",
+            "Type [derived] isn't supported in Derived field context.",
         ));
     }
 
@@ -3172,16 +3193,15 @@ fn build_field_mapping(
         return Ok(field);
     }
 
+    let mut param_conflicts: Vec<String> = Vec::new();
     if let Some(indexed) = raw.index {
         if let Some(ex) = existing
             && ex.indexed != indexed
         {
-            return Err(QuorixError::IllegalArgument {
-                reason: format!(
-                    "Mapper for [{leaf_name}] conflicts with existing mapper:\n\tCannot update parameter [index] from [{}] to [{indexed}]",
-                    ex.indexed
-                ),
-            });
+            param_conflicts.push(format!(
+                "Cannot update parameter [index] from [{}] to [{indexed}]",
+                ex.indexed
+            ));
         }
         field.indexed = indexed;
     }
@@ -3190,12 +3210,10 @@ fn build_field_mapping(
         if let Some(ex) = existing
             && ex.doc_values != doc_values
         {
-            return Err(QuorixError::IllegalArgument {
-                reason: format!(
-                    "Mapper for [{leaf_name}] conflicts with existing mapper:\n\tCannot update parameter [doc_values] from [{}] to [{doc_values}]",
-                    ex.doc_values
-                ),
-            });
+            param_conflicts.push(format!(
+                "Cannot update parameter [doc_values] from [{}] to [{doc_values}]",
+                ex.doc_values
+            ));
         }
         field.doc_values = doc_values;
         if matches!(
@@ -3214,17 +3232,16 @@ fn build_field_mapping(
         if let Some(ex) = existing
             && ex.stored != stored
         {
-            return Err(QuorixError::IllegalArgument {
-                reason: format!(
-                    "Mapper for [{leaf_name}] conflicts with existing mapper:\n\tCannot update parameter [store] from [{}] to [{stored}]",
-                    ex.stored
-                ),
-            });
+            param_conflicts.push(format!(
+                "Cannot update parameter [store] from [{}] to [{stored}]",
+                ex.stored
+            ));
         }
         field.stored = stored;
         field.store = Some(stored);
     }
 
+    let mut analyzer_conflict: Option<String> = None;
     if let Some(analyzer_opt) = raw.analyzer {
         let Some(analyzer) = analyzer_opt else {
             return Err(mapper_err(
@@ -3242,11 +3259,9 @@ fn build_field_mapping(
             };
             let effective = ex.analyzer.as_deref().unwrap_or(default_analyzer);
             if effective != analyzer {
-                return Err(QuorixError::IllegalArgument {
-                    reason: format!(
-                        "Mapper for [{leaf_name}] conflicts with existing mapper:\n\tCannot update parameter [analyzer] from [{effective}] to [{analyzer}]"
-                    ),
-                });
+                analyzer_conflict = Some(format!(
+                    "Cannot update parameter [analyzer] from [{effective}] to [{analyzer}]"
+                ));
             }
         }
         field.analyzer = Some(analyzer);
@@ -3417,14 +3432,25 @@ fn build_field_mapping(
     }
 
     let merged_params = match existing {
-        Some(ex) => merge_params(
-            full_path,
-            eff_field_type,
-            &field_params(ex),
-            incoming_params,
-        )?,
+        Some(ex) => {
+            let (merged, merge_conflicts) =
+                merge_params_collecting(eff_field_type, &field_params(ex), incoming_params);
+            param_conflicts.extend(merge_conflicts);
+            merged
+        }
         None => incoming_params,
     };
+    if let Some(conflict) = analyzer_conflict {
+        param_conflicts.push(conflict);
+    }
+    if !param_conflicts.is_empty() {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!(
+                "Mapper for [{leaf_name}] conflicts with existing mapper:\n\t{}",
+                param_conflicts.join("\n\t")
+            ),
+        });
+    }
     store_params(&mut field, &merged_params);
 
     if let Some(ignore_above) = raw.ignore_above {
@@ -3440,11 +3466,45 @@ fn build_field_mapping(
             set_meta_value(&mut field, FIELD_META_IGNORE_ABOVE_NEG, None);
         }
     }
-    if let Some(coerce) = raw.coerce {
-        field.coerce = Some(coerce);
+    if is_update && existing.is_some() {
+        if matches!(
+            field_type,
+            FieldType::Byte
+                | FieldType::Short
+                | FieldType::Integer
+                | FieldType::Long
+                | FieldType::UnsignedLong
+                | FieldType::HalfFloat
+                | FieldType::Float
+                | FieldType::Double
+                | FieldType::ScaledFloat
+        ) {
+            field.coerce = raw.coerce;
+            field.ignore_malformed = raw.ignore_malformed;
+        } else if matches!(field_type, FieldType::Date | FieldType::DateNanos) {
+            field.ignore_malformed = raw.ignore_malformed;
+        }
+    } else {
+        if let Some(coerce) = raw.coerce {
+            field.coerce = Some(coerce);
+        }
+        if let Some(ignore_malformed) = raw.ignore_malformed {
+            field.ignore_malformed = Some(ignore_malformed);
+        }
     }
-    if let Some(ignore_malformed) = raw.ignore_malformed {
-        field.ignore_malformed = Some(ignore_malformed);
+    if is_update
+        && existing.is_some()
+        && matches!(
+            field_type,
+            FieldType::Text | FieldType::MatchOnlyText | FieldType::SearchAsYouType
+        )
+    {
+        if raw.search_analyzer.is_none() {
+            set_meta_value(&mut field, FIELD_META_SEARCH_ANALYZER, None);
+        }
+        if raw.search_quote_analyzer.is_none() {
+            set_meta_value(&mut field, FIELD_META_SEARCH_QUOTE_ANALYZER, None);
+        }
     }
     if matches!(
         field_type,
@@ -5608,7 +5668,7 @@ fn bad_date_format(index_name: &str, context: &str, reason: &str) -> QuorixError
     }
 }
 
-fn knn_arg_err(index_name: &str, reason: impl Into<String>) -> QuorixError {
+fn mapper_illegal_arg(index_name: &str, reason: impl Into<String>) -> QuorixError {
     let reason = reason.into();
     QuorixError::MapperParsing {
         reason: format!("Failed to parse mapping [_doc]: {reason}"),
@@ -5618,6 +5678,10 @@ fn knn_arg_err(index_name: &str, reason: impl Into<String>) -> QuorixError {
             reason,
         ))),
     }
+}
+
+fn knn_arg_err(index_name: &str, reason: impl Into<String>) -> QuorixError {
+    mapper_illegal_arg(index_name, reason)
 }
 
 fn mapper_err(index_name: &str, reason: impl Into<String>) -> QuorixError {
@@ -6024,6 +6088,14 @@ mod tests {
             err.formatted_reason(),
             "Failed to parse mapping [_doc]: Type [derived] isn't supported in Derived field context."
         );
+        assert_eq!(
+            err.to_envelope()
+                .error
+                .caused_by
+                .as_deref()
+                .map(|c| c.error_type.as_str()),
+            Some("illegal_argument_exception")
+        );
 
         // Semantic reports missing model_id even when unknown parameters are present.
         for body in [
@@ -6047,7 +6119,7 @@ mod tests {
             .is_err()
         );
 
-        // _source: false, nested non-object property, dotted conflict, and date locale cause.
+        // _source: false, nested non-object property, dotted conflict, _routing unknown param, and date locale cause.
         let err = parse_create_index_mapping(
             "idx",
             br#"{"mappings":{"_source":false,"properties":{"k":{"type":"keyword"}}}}"#,
@@ -6056,6 +6128,30 @@ mod tests {
         assert_eq!(
             err.formatted_reason(),
             "Failed to parse mapping [_doc]: [_parent] must be an object containing [type]"
+        );
+        assert_eq!(
+            err.to_envelope()
+                .error
+                .caused_by
+                .as_deref()
+                .map(|c| c.error_type.as_str()),
+            Some("illegal_argument_exception")
+        );
+        let err = parse_create_index_mapping(
+            "idx",
+            br#"{"mappings":{"_routing":{"foo":1},"properties":{"k":{"type":"keyword"}}}}"#,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_envelope()
+                .error
+                .caused_by
+                .as_deref()
+                .map(|c| (c.error_type.as_str(), c.reason.as_str())),
+            Some((
+                "mapper_parsing_exception",
+                "unknown parameter [foo] on mapper [_routing] of type [null]"
+            ))
         );
         let err = parse_create_index_mapping(
             "idx",
@@ -6073,8 +6169,115 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             err.formatted_reason(),
-            "mapper [a] cannot be changed from type [keyword] to [ObjectMapper]"
+            "Failed to parse mapping [_doc]: mapper [a] cannot be changed from type [keyword] to [ObjectMapper]"
         );
+        assert_eq!(
+            err.to_envelope()
+                .error
+                .caused_by
+                .as_deref()
+                .map(|c| c.error_type.as_str()),
+            Some("illegal_argument_exception")
+        );
+        for range_type in ["integer_range", "ip_range"] {
+            let body = format!(
+                r#"{{"mappings":{{"properties":{{"a":{{"type":"{range_type}","locale":"tr"}}}}}}}}"#
+            );
+            let parsed = parse_create_index_mapping("idx", body.as_bytes()).expect("range");
+            let rendered = serde_json::to_value(build_rendered_mapping_body(&parsed, false, false))
+                .expect("json");
+            assert!(
+                rendered["properties"]["a"].get("locale").is_none(),
+                "{range_type}: {rendered}"
+            );
+        }
+        let date_range = parse_create_index_mapping(
+            "idx",
+            br#"{"mappings":{"properties":{"a":{"type":"date_range","locale":"tr"}}}}"#,
+        )
+        .expect("date_range");
+        let dr_json = serde_json::to_value(build_rendered_mapping_body(&date_range, false, false))
+            .expect("json");
+        assert_eq!(dr_json["properties"]["a"]["locale"], "tr");
+
+        let dyn_err = parse_put_mapping_delta(
+            "idx",
+            IndexUuid::from_bytes([1u8; 16]),
+            &IndexMapping::new(),
+            br#"{"dynamic":"nope"}"#,
+        )
+        .unwrap_err();
+        assert_eq!(
+            dyn_err
+                .to_envelope()
+                .error
+                .caused_by
+                .as_deref()
+                .map(|c| (c.error_type.as_str(), c.reason.as_str())),
+            Some((
+                "illegal_argument_exception",
+                "Failed to parse value [nope] as only [true] or [false] are allowed."
+            ))
+        );
+
+        let mut base_num = IndexMapping::new();
+        let mut int_field = FieldMapping::new("n", FieldType::Integer);
+        int_field.coerce = Some(false);
+        base_num.fields.insert("n".to_owned(), int_field);
+        let delta_num = parse_put_mapping_delta(
+            "idx",
+            IndexUuid::from_bytes([1u8; 16]),
+            &base_num,
+            br#"{"properties":{"n":{"type":"integer","ignore_malformed":true}}}"#,
+        )
+        .expect("update integer");
+        let updated_n = delta_num.groups[0]
+            .fields
+            .iter()
+            .find(|f| f.name == "n")
+            .expect("n");
+        assert_eq!(updated_n.coerce, None);
+        assert_eq!(updated_n.ignore_malformed, Some(true));
+
+        let mut base_txt = IndexMapping::new();
+        let mut txt_field = FieldMapping::new("t", FieldType::Text);
+        txt_field.meta = Some(BTreeMap::from([(
+            super::super::text_params::FIELD_META_PARAMS.to_owned(),
+            r#"{"norms":false}"#.to_owned(),
+        )]));
+        base_txt.fields.insert("t".to_owned(), txt_field);
+        let conflict = parse_put_mapping_delta(
+            "idx",
+            IndexUuid::from_bytes([1u8; 16]),
+            &base_txt,
+            br#"{"properties":{"t":{"type":"text","store":true}}}"#,
+        )
+        .unwrap_err();
+        assert_eq!(
+            conflict.formatted_reason(),
+            "Mapper for [t] conflicts with existing mapper:\n\tCannot update parameter [store] from [false] to [true]\n\tCannot update parameter [norms] from [false] to [true]"
+        );
+
+        let mut sa_txt = IndexMapping::new();
+        let mut sa_field = FieldMapping::new("t", FieldType::Text);
+        sa_field.meta = Some(BTreeMap::from([(
+            FIELD_META_SEARCH_ANALYZER.to_owned(),
+            "keyword".to_owned(),
+        )]));
+        sa_txt.fields.insert("t".to_owned(), sa_field);
+        let sa_delta = parse_put_mapping_delta(
+            "idx",
+            IndexUuid::from_bytes([1u8; 16]),
+            &sa_txt,
+            br#"{"properties":{"t":{"type":"text","fields":{"r":{"type":"keyword"}}}}}"#,
+        )
+        .expect("update text");
+        let updated_t = sa_delta.groups[0]
+            .fields
+            .iter()
+            .find(|f| f.name == "t")
+            .expect("t");
+        assert_eq!(field_search_analyzer(updated_t), None);
         let err = parse_create_index_mapping(
             "idx",
             br#"{"mappings":{"properties":{"a":{"type":"date","locale":"xx_YY"}}}}"#,

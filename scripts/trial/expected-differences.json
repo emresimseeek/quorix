@@ -758,6 +758,11 @@
       "reason": "Unordered expansion term order ((fox foxes) vs (foxes fox))"
     },
     {
+      "case": "qs_d text",
+      "path": "/description",
+      "reason": "OpenSearch QueryStringQueryBuilder expands unfielded terms across unparseable non-text fields as MatchNoDocsQuery(\"failed [field] query, ...\") during Lucene rewrite; Quorix skips non-text fields except boolean"
+    },
+    {
       "case": "terms_set explain",
       "path": "/1/description",
       "reason": "Unordered term list order ([t:red, t:fox] vs [t:fox, t:red])"

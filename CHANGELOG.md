@@ -35,6 +35,32 @@ Once every node of a cluster runs 1.0.7, the cluster switches to placement versi
 - Bulk writes to a missing index with `action.auto_create_index: false` now report plain `no such index [x]`, and adding a second write index to an alias now returns HTTP 500 `illegal_state_exception` ([#114](https://github.com/emresimseeek/quorix/issues/114)).
 - Pruning of sparse vectors (`top_k`, `alpha_mass`) keeps the same tokens on every node when their weights are equal, and
   ingest processors write whole float numbers as `1.0` like OpenSearch.
+- `POST /{alias}/_rollover` and data stream rollover work when the cluster manager executing them holds no copy of the
+  write index, including rollovers started by ISM policies ([#121](https://github.com/emresimseeek/quorix/issues/121)).
+- Requests sent to nodes that hold no copy of an index (or are excluded by allocation filters) now match the answers of
+  nodes that do ([#123](https://github.com/emresimseeek/quorix/issues/123)):
+  - `_search_shards`, `_analyze`, `_cat/count`, `_cat/segments`, `_update_by_query`, `_reindex`, and SQL/PPL `_explain`
+    no longer treat indices placed on other nodes as unavailable.
+  - `_cat/indices`, `_cat/shards`, `_cat/recovery`, `_cat/allocation`, `_list/indices`, `_list/shards`, and
+    `_cluster/stats` now report the real store sizes of copies on other nodes instead of `0b`.
+  - `_cat/segments` lists primary and replica copies from all nodes holding the index, and `_data_stream/_stats` sums
+    store sizes across all nodes holding the backing indices.
+  - `_cluster/stats` now sums `fielddata`, `completion`, and `segments.count` across all nodes, and
+    `/_plugins/_knn/stats` reports every node in the cluster.
+  - `/_plugins/_knn/warmup/{index}` and `/_plugins/_knn/clear_cache/{index}` now run on the nodes holding copies instead
+    of failing on nodes without one.
+  - Writes to a newly created alias on a node that has not yet received the new cluster state now wait for it instead of
+    failing with `already exists as alias`.
+- Alias and data stream `_rollover` with `max_age` now measure age from the write index's `index.creation_date`
+  (alias rollover previously always evaluated age as 0, and data stream rollover used the stream's creation time)
+  ([#122](https://github.com/emresimseeek/quorix/issues/122)).
+- Index State Management now reads `index.creation_date` instead of when a shard was opened in memory, compares
+  `min_primary_shard_size` against the largest primary shard instead of the average, stops instead of shrinking to 1
+  shard when stats are unavailable, and reads background data stats without pinning a stale primary or remembering a
+  failure for 30 seconds after a failover.
+- `_data_stream/_stats` now reports the greatest timestamp across the primary shards of all backing indices (`0` when
+  empty) without reading documents, matching across every node.
+- `_cat/count` no longer double-counts split indices across nodes holding different shards.
 
 ## [1.0.6] - 2026-12-25
 

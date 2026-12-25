@@ -223,17 +223,14 @@ impl IsmClusterBackend for SingleNodeIsmBackend {
         let state = engine.metadata_store().current_state();
         let (target, alias_write_index) = resolve_metrics_target(&engine, index)?;
         let meta = state.index_by_name(&target).cloned()?;
-        let created_at_ms = engine
-            .shard(&target)
-            .map(|shard| shard.created_at_ms)
-            .ok()
-            .or_else(|| crate::job_access::created_at_ms(&engine, &target))?;
+        let created_at_ms = crate::job_access::created_at_ms(&engine, &target)
+            .or_else(|| engine.shard(&target).map(|shard| shard.created_at_ms).ok())?;
         let stats = crate::job_access::data_stats(&engine, &target)?;
         let alias_count = state.aliases_for_index(&target).len();
         let write_index_generation = self.generation_for(index, &target);
         let index_age_ms = self.clock.now_unix_ms().saturating_sub(created_at_ms);
         let size_bytes = stats.size_bytes;
-        let primary_shards = u64::from(meta.settings.number_of_shards.max(1));
+        let primary_shard_size_bytes = stats.max_primary_shard_size_bytes;
         let rollover_alias = setting_of(
             &meta,
             &[
@@ -258,7 +255,7 @@ impl IsmClusterBackend for SingleNodeIsmBackend {
             index_age_ms,
             doc_count: stats.docs,
             size_bytes,
-            primary_shard_size_bytes: size_bytes / primary_shards,
+            primary_shard_size_bytes,
             write_index_generation,
             read_only,
             replicas: meta.settings.number_of_replicas,
@@ -456,8 +453,11 @@ impl IsmClusterBackend for SingleNodeIsmBackend {
         } else if let Some(pct) = request.percentage_of_source_shards {
             ((f64::from(source_shards) * pct).ceil() as u32).max(1)
         } else if let Some(max_bytes) = request.max_shard_size_bytes.filter(|b| *b > 0) {
-            let size =
-                crate::job_access::data_stats(&engine, &target).map_or(0, |stats| stats.size_bytes);
+            let size = crate::job_access::data_stats(&engine, &target)
+                .ok_or_else(|| {
+                    format!("cannot shrink [{target}]: primary shard stats unavailable")
+                })?
+                .size_bytes;
             u32::try_from(size.div_ceil(max_bytes))
                 .unwrap_or(source_shards)
                 .max(1)
@@ -674,11 +674,8 @@ impl IsmClusterBackend for SingleNodeIsmBackend {
             return None;
         }
         Some(
-            engine
-                .shard(index)
-                .map(|shard| shard.created_at_ms)
-                .ok()
-                .or_else(|| crate::job_access::created_at_ms(&engine, index))
+            crate::job_access::created_at_ms(&engine, index)
+                .or_else(|| engine.shard(index).map(|shard| shard.created_at_ms).ok())
                 .unwrap_or(0),
         )
     }

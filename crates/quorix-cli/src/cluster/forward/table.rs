@@ -82,6 +82,8 @@ const FAN_OUT: &[&str] = &[
     "indices.clear_cache",
     "indices.upgrade",
     "indices.get_upgrade",
+    "knn.warmup",
+    "knn.clear_cache",
 ];
 /// Requests that are not reads of documents and not changes of metadata, although they use POST
 /// or PUT.

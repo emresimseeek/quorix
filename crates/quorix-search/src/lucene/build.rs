@@ -1001,6 +1001,10 @@ impl<'a> Fields<'a> {
         Node::Leaf(node)
     }
 
+    pub(crate) fn date_term_range(&self, q: &RangeQuery, kind: &str) -> Node {
+        self.points(q, kind, false)
+    }
+
     /// A range of numbers or of dates that are numbers already.
     fn points(&self, q: &RangeQuery, kind: &str, allow_exists_rewrite: bool) -> Node {
         let query = unboosted(Query::Range(q.clone()));
@@ -1106,11 +1110,16 @@ impl<'a> Fields<'a> {
             Some(kind @ ("date" | "date_nanos")) => {
                 match self.dates(query.clone(), &q.field, kind) {
                     Query::ConstantScore(q) => match &*q.filter {
-                        Query::Bool(q) => constant(text_clauses(
-                            q.should.iter().map(|q| self.build(q)).collect(),
-                            MatchOperator::Or,
-                            None,
-                        )),
+                        Query::Bool(q) => match q.should.as_slice() {
+                            [Query::Range(range)] if self.segment.is_none() => {
+                                constant(self.points(range, kind, false))
+                            }
+                            _ => constant(text_clauses(
+                                q.should.iter().map(|q| self.build(q)).collect(),
+                                MatchOperator::Or,
+                                None,
+                            )),
+                        },
                         Query::Range(range) if self.segment.is_none() => {
                             constant(self.points(range, kind, false))
                         }

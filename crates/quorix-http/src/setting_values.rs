@@ -838,6 +838,18 @@ pub(crate) fn validate_create_value(key: &str, raw: &str, codec: Option<&str>) -
                 ));
             }
             if let Some(id) = parsed
+                && (1..100_000_000).contains(&id)
+            {
+                let major = id / 1_000_000;
+                let minor = (id / 10_000) % 100;
+                let rev = (id / 100) % 100;
+                return Err(illegal_arg_caused(
+                    format!("Failed to parse value [{raw}] for setting [{key}]"),
+                    "unsupported_version_exception",
+                    format!("Unsupported version [ES {major}.{minor}.{rev}]"),
+                ));
+            }
+            if let Some(id) = parsed
                 && id < 1_000_000
             {
                 return Err(QuorixError::IllegalArgument {
