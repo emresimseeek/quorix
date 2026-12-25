@@ -3713,7 +3713,7 @@ impl<'de> QueryParser<'de> {
                         reason: "[sltr] failed to parse field [cache]".to_owned(),
                         line: None,
                         col: None,
-                        cause: None,
+                        caused_by: None,
                     })?;
                     request.cache = Some(flag);
                 }
