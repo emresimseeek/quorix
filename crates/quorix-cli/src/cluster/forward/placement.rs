@@ -311,6 +311,21 @@ pub struct UnitPart {
     pub indices: Vec<String>,
     /// Selected units per split index (empty for whole indices).
     pub units: BTreeMap<String, Vec<u32>>,
+    /// Per-index alias/routing filters scoped to `indices`.
+    pub filters: BTreeMap<String, Vec<String>>,
+}
+
+/// Returns the subset of `index_filters` belonging to `indices` (omitting empty entries).
+#[must_use]
+pub fn filters_for_indices(
+    indices: &[String],
+    index_filters: &BTreeMap<String, Vec<String>>,
+) -> BTreeMap<String, Vec<String>> {
+    index_filters
+        .iter()
+        .filter(|(name, list)| !list.is_empty() && indices.contains(*name))
+        .map(|(name, list)| (name.clone(), list.clone()))
+        .collect()
 }
 
 /// Parsed `preference` parameter controlling copy selection.
@@ -492,8 +507,10 @@ pub fn any_split(state: &ClusterState, copies: &[IndexCopies]) -> bool {
 ///
 /// Returns `(parts, missing_units)`.
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn assign_unit_parts<F, M>(
     targets: &[UnitTarget],
+    index_filters: &BTreeMap<String, Vec<String>>,
     me: &NodeId,
     order: &[NodeId],
     rotate: usize,
@@ -575,7 +592,7 @@ where
         }
         let parts = by_node
             .into_iter()
-            .map(|(node, picked)| build_unit_part(node, &picked))
+            .map(|(node, picked)| build_unit_part(node, &picked, index_filters))
             .collect();
         return (parts, missing);
     }
@@ -659,7 +676,7 @@ where
         .filter_map(|node| {
             grouped
                 .remove(&node)
-                .map(|picked| build_unit_part(node, &picked))
+                .map(|picked| build_unit_part(node, &picked, index_filters))
         })
         .collect();
     let missing = remaining
@@ -669,7 +686,11 @@ where
     (parts, missing)
 }
 
-fn build_unit_part(node: NodeId, picked: &[&UnitTarget]) -> UnitPart {
+fn build_unit_part(
+    node: NodeId,
+    picked: &[&UnitTarget],
+    index_filters: &BTreeMap<String, Vec<String>>,
+) -> UnitPart {
     let mut indices = Vec::new();
     let mut units: BTreeMap<String, Vec<u32>> = BTreeMap::new();
     for target in picked {
@@ -686,10 +707,12 @@ fn build_unit_part(node: NodeId, picked: &[&UnitTarget]) -> UnitPart {
     for list in units.values_mut() {
         list.sort_unstable();
     }
+    let filters = filters_for_indices(&indices, index_filters);
     UnitPart {
         node,
         indices,
         units,
+        filters,
     }
 }
 
@@ -1402,8 +1425,10 @@ mod tests {
                 ((usable_mask >> idx) & 1) == 1
             };
             let me = &all_nodes[round % all_nodes.len()];
+            let empty_filters = BTreeMap::new();
             let (parts, missing) = assign_unit_parts(
                 &targets,
+                &empty_filters,
                 me,
                 &all_nodes,
                 round,
@@ -1485,8 +1510,10 @@ mod tests {
         assert_eq!(shards, Some(BTreeSet::from([0, 2])));
         assert_eq!(inner, SearchPreference::Local);
 
+        let empty_filters = BTreeMap::new();
         let (parts, missing) = assign_unit_parts(
             &targets,
+            &empty_filters,
             &n("n1"),
             &order,
             0,
@@ -1500,6 +1527,7 @@ mod tests {
 
         let (parts, missing) = assign_unit_parts(
             &targets,
+            &empty_filters,
             &n("n1"),
             &order,
             0,
@@ -1512,10 +1540,26 @@ mod tests {
         assert!(parts[0].node == n("n2") || parts[0].node == n("n3"));
 
         let (_, custom) = parse_preference(Some("session-42"));
-        let (first, _) =
-            assign_unit_parts(&targets, &n("n1"), &order, 0, &custom, |_| true, match_fn);
-        let (second, _) =
-            assign_unit_parts(&targets, &n("n3"), &order, 2, &custom, |_| true, match_fn);
+        let (first, _) = assign_unit_parts(
+            &targets,
+            &empty_filters,
+            &n("n1"),
+            &order,
+            0,
+            &custom,
+            |_| true,
+            match_fn,
+        );
+        let (second, _) = assign_unit_parts(
+            &targets,
+            &empty_filters,
+            &n("n3"),
+            &order,
+            2,
+            &custom,
+            |_| true,
+            match_fn,
+        );
         assert_eq!(first, second);
     }
 

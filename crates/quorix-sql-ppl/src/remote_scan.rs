@@ -790,6 +790,17 @@ pub fn align_batch_to_schema_with_index(
             .zip(target.fields().iter())
             .all(|(a, b)| a.name() == b.name() && types_match(a.data_type(), b.data_type()))
     {
+        if target.fields().is_empty() {
+            return RecordBatch::try_new_with_options(
+                Arc::clone(target),
+                Vec::new(),
+                &datafusion::arrow::record_batch::RecordBatchOptions::new()
+                    .with_row_count(Some(batch.num_rows())),
+            )
+            .map_err(|e| {
+                DataFusionError::ArrowError(Box::new(e), Some("schema alignment failed".to_owned()))
+            });
+        }
         return RecordBatch::try_new(Arc::clone(target), batch.columns().to_vec()).map_err(|e| {
             DataFusionError::ArrowError(Box::new(e), Some("schema alignment failed".to_owned()))
         });

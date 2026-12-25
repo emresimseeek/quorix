@@ -301,6 +301,12 @@ fn op_create_pit(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> Qu
         });
     }
     let mut resolved = engine.resolve_search_targets(index.as_deref(), false, false)?;
+    if let Some(filters) = crate::core_handler::decode_header_filters(engine, &ctx.headers)? {
+        resolved.index_filters = filters
+            .into_iter()
+            .filter(|(name, list)| !list.is_empty() && resolved.indices.contains(name))
+            .collect();
+    }
     if let Some(raw_units) = ctx
         .headers
         .get(crate::remote_search::UNITS_HEADER)

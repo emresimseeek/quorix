@@ -4,6 +4,7 @@ mod cli_lifecycle;
 mod cluster_aggs;
 mod cluster_by_query_auth;
 mod cluster_convert;
+mod cluster_filtered_alias;
 mod cluster_jobs;
 mod cluster_jobs_secure;
 mod cluster_nodes;

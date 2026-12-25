@@ -334,6 +334,7 @@ fn global_dfs_stats_merge_is_order_independent_and_round_trips() {
         shard_bases: std::collections::BTreeMap::new(),
         slice_shards: std::collections::BTreeMap::new(),
         total_shards: None,
+        index_filters: None,
     };
     let wire = serde_json::to_vec(&step).unwrap();
     let round: QueryStep = decode(&wire).unwrap();
@@ -540,6 +541,7 @@ fn query_step_and_wire_hit_omit_split_fields_for_whole_indices() {
         shard_bases: std::collections::BTreeMap::new(),
         slice_shards: std::collections::BTreeMap::new(),
         total_shards: None,
+        index_filters: None,
     };
     let wire = String::from_utf8(serde_json::to_vec(&step).unwrap()).unwrap();
     assert!(!wire.contains("\"units\""));

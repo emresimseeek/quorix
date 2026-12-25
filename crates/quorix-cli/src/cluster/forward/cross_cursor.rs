@@ -10,7 +10,9 @@ use std::time::Duration;
 use quorix_common::{NodeId, QuorixError};
 use quorix_http::cluster_service::NodeHttpRequest;
 use quorix_http::core_handler::{Plan, Rendered, plan};
-use quorix_http::remote_search::{QueryReply, QueryStep, ScrollStep, UNITS_HEADER, merge};
+use quorix_http::remote_search::{
+    FILTERS_HEADER, QueryReply, QueryStep, ScrollStep, UNITS_HEADER, encode_index_filters, merge,
+};
 use quorix_http::{FullBytesBody, HttpRequestContext, Response, error_response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -20,7 +22,7 @@ use super::cursor_ids::{IdKind, split};
 use super::http_parts::{node_request, percent_encode, to_response};
 use super::placement::{
     SearchPreference, any_split, assign_unit_parts, copies_for_all_units, copies_of,
-    has_alias_filter, node_matches_selectors, parse_preference, read_node, unit_targets_for,
+    node_matches_selectors, parse_preference, read_node, unit_targets_for,
 };
 use super::split::{Part, assign_parts, call_all, json_response, raw_json_response};
 use super::steps::{
@@ -355,11 +357,12 @@ impl ForwardingHandler {
                     serde_json::to_vec(&step).unwrap_or_default(),
                     Self::call_timeout(deadline),
                 );
-                parts.push(Part {
-                    node: node.clone(),
-                    indices: context.i.clone(),
-                    units: context.u.clone(),
-                });
+                parts.push(Part::new(
+                    node.clone(),
+                    context.i.clone(),
+                    context.u.clone(),
+                    &BTreeMap::new(),
+                ));
                 requests.push((node, request));
             }
         }
@@ -463,10 +466,26 @@ impl ForwardingHandler {
         search: &Search,
         plan: &Plan,
         order: &[String],
+        answered: Vec<Answered>,
+        out: Rendered,
+        started: Instant,
+    ) -> Result<Rendered, Failed> {
+        self.fetched_with_groups(base, search, plan, order, answered, out, started)
+            .await
+            .map(|(out, _)| out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fetched_with_groups(
+        &self,
+        base: &NodeHttpRequest,
+        search: &Search,
+        plan: &Plan,
+        order: &[String],
         mut answered: Vec<Answered>,
         mut out: Rendered,
         started: Instant,
-    ) -> Result<Rendered, Failed> {
+    ) -> Result<(Rendered, Vec<Value>), Failed> {
         let deadline = started + READ_WAIT;
         sort_answered_deterministically(&mut answered, order);
         self.reduced(base, search, plan, order, &mut answered, &mut out, deadline)
@@ -495,7 +514,7 @@ impl ForwardingHandler {
             },
             None => (merge(&plan.merge, order, &replies), None),
         };
-        let (hits, _) = self
+        let (hits, groups) = self
             .fetch_steps(
                 base,
                 search,
@@ -512,7 +531,7 @@ impl ForwardingHandler {
             .map_err(|err| error_body(err.status_code(), err.error_type(), &err.to_string()))?;
         fill(&mut out, plan, &merged);
         out.took = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        Ok(out)
+        Ok((out, groups))
     }
 
     /// Opens a point in time over indices that no single node holds. `None` when one does.
@@ -527,7 +546,7 @@ impl ForwardingHandler {
         let (_, preference) =
             parse_preference(ctx.query.extra.get("preference").map(String::as_str));
         let rotate = self.rotate.fetch_add(1, Ordering::Relaxed);
-        let (parts, missing_whole, missing_units, order, shard_bases, filtered) = {
+        let (parts, missing_whole, missing_units, order, shard_bases, has_filters) = {
             let state = self.core.state();
             let copies = copies_of(&state, expr);
             if copies.is_empty() {
@@ -553,24 +572,25 @@ impl ForwardingHandler {
                 return None;
             }
             let order: Vec<String> = copies.iter().map(|c| c.name.clone()).collect();
+            let mut resolved = match self.engine.resolve_search_targets(expr, true, true) {
+                Ok(r) => r,
+                Err(_) => return None,
+            };
+            if let Err(err) =
+                self.engine
+                    .restrict_search_routing(&mut resolved, expr, &ctx.query.extra)
+            {
+                let (status, value) =
+                    error_body(err.status_code(), err.error_type(), &err.to_string());
+                return Some(json_response(status, &value));
+            }
             let (parts, missing_whole, missing_units) = if has_split
                 || preference != SearchPreference::Default
             {
-                let mut resolved = match self.engine.resolve_search_targets(expr, true, true) {
-                    Ok(r) => r,
-                    Err(_) => return None,
-                };
-                if let Err(err) =
-                    self.engine
-                        .restrict_search_routing(&mut resolved, expr, &ctx.query.extra)
-                {
-                    let (status, value) =
-                        error_body(err.status_code(), err.error_type(), &err.to_string());
-                    return Some(json_response(status, &value));
-                }
                 let (unit_targets, _) = unit_targets_for(&state, &order, &resolved.index_shards);
                 let (unit_parts, missing) = assign_unit_parts(
                     &unit_targets,
+                    &resolved.index_filters,
                     self.me(),
                     &state.data_order,
                     rotate,
@@ -597,11 +617,25 @@ impl ForwardingHandler {
                     split_missing,
                 )
             } else {
-                let (parts, missing) = assign_parts(&copies, self.me(), &state.data_order, |n| {
-                    self.asks(&state, n)
-                });
+                let (parts, missing) = assign_parts(
+                    &copies,
+                    &resolved.index_filters,
+                    self.me(),
+                    &state.data_order,
+                    |n| self.asks(&state, n),
+                );
                 (parts, missing, Vec::new())
             };
+            let has_filters = !resolved.index_filters.is_empty();
+            let old_peer = has_filters
+                && parts.iter().any(|part| {
+                    &part.node != self.me()
+                        && !part.filters().is_empty()
+                        && !speaks_steps(&state, &part.node)
+                });
+            if let Err((status, value)) = pit_filters_allowed(old_peer) {
+                return Some(json_response(status, &value));
+            }
             let shard_bases = compute_shard_bases(&state, &order, true);
             (
                 parts,
@@ -609,12 +643,9 @@ impl ForwardingHandler {
                 missing_units,
                 order,
                 shard_bases,
-                has_alias_filter(&state, expr),
+                has_filters,
             )
         };
-        if let Err((status, value)) = pit_alias_allowed(filtered) {
-            return Some(json_response(status, &value));
-        }
         let allow_partial = ctx
             .query
             .extra
@@ -622,27 +653,36 @@ impl ForwardingHandler {
             .is_none_or(|v| v != "false");
         let base = node_request(ctx, Self::call_timeout(Instant::now() + READ_WAIT));
         let query = ctx.uri.query().unwrap_or("");
-        let requests = parts
-            .iter()
-            .map(|part| {
-                let names: Vec<String> = part.indices.iter().map(|n| percent_encode(n)).collect();
-                let mut request = base.clone();
-                request.path = if query.is_empty() {
-                    format!("/{}/_search/point_in_time", names.join(","))
-                } else {
-                    format!("/{}/_search/point_in_time?{query}", names.join(","))
+        let mut requests = Vec::with_capacity(parts.len());
+        for part in &parts {
+            let names: Vec<String> = part.indices.iter().map(|n| percent_encode(n)).collect();
+            let mut request = base.clone();
+            request.path = if query.is_empty() {
+                format!("/{}/_search/point_in_time", names.join(","))
+            } else {
+                format!("/{}/_search/point_in_time?{query}", names.join(","))
+            };
+            request.headers.retain(|(k, _)| {
+                !k.eq_ignore_ascii_case(UNITS_HEADER) && !k.eq_ignore_ascii_case(FILTERS_HEADER)
+            });
+            if has_filters {
+                let encoded = match encode_index_filters(part.filters()) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let (status, value) =
+                            error_body(err.status_code(), err.error_type(), &err.to_string());
+                        return Some(json_response(status, &value));
+                    }
                 };
-                if !part.units.is_empty()
-                    && let Ok(encoded) = serde_json::to_string(&part.units)
-                {
-                    request
-                        .headers
-                        .retain(|(k, _)| !k.eq_ignore_ascii_case(UNITS_HEADER));
-                    request.headers.push((UNITS_HEADER.to_owned(), encoded));
-                }
-                (part.node.clone(), request)
-            })
-            .collect();
+                request.headers.push((FILTERS_HEADER.to_owned(), encoded));
+            }
+            if !part.units.is_empty()
+                && let Ok(encoded) = serde_json::to_string(&part.units)
+            {
+                request.headers.push((UNITS_HEADER.to_owned(), encoded));
+            }
+            requests.push((part.node.clone(), request));
+        }
         let results = call_all(&self.core, requests).await;
         let mut cursor = CrossId {
             o: order,
@@ -753,7 +793,7 @@ impl ForwardingHandler {
         let base = node_request(ctx, Self::call_timeout(Instant::now() + READ_WAIT));
         Some(
             match self
-                .pit_page_with_base(&base, &id, &cursor, &mut body, &ctx.query.extra)
+                .pit_page_with_base(&base, &id, &cursor, &mut body, &ctx.query.extra, true)
                 .await
             {
                 Ok(rendered) => raw_json_response(200, rendered.response()),
@@ -777,7 +817,7 @@ impl ForwardingHandler {
                 &format!("No search context found for id [{id}]"),
             ));
         };
-        self.pit_page_with_base(base, id, &cursor, body, params)
+        self.pit_page_with_base(base, id, &cursor, body, params, true)
             .await
     }
 
@@ -788,6 +828,7 @@ impl ForwardingHandler {
         cursor: &CrossId,
         body: &mut Value,
         params: &BTreeMap<String, String>,
+        allow_expand: bool,
     ) -> Result<Rendered, Failed> {
         let started = Instant::now();
         let refused = |reason: &str| error_body(400, "illegal_argument_exception", reason);
@@ -797,15 +838,15 @@ impl ForwardingHandler {
         }
         let bytes = serde_json::to_vec(body).unwrap_or_default();
         let plan = plan(&self.engine, None, &cursor.o, &bytes, params)
-            .filter(|plan| plan.inner.is_empty())
+            .filter(|plan| allow_expand || plan.inner.is_empty())
             .ok_or_else(|| {
                 refused(
                     "this search with a point in time cannot be used over indices that live on \
                      different nodes",
                 )
             })?;
-        if let Some(reason) = &plan.refusal {
-            return Err(refused(reason));
+        if let Some(error) = &plan.refusal {
+            return Err(error.clone());
         }
         let deadline = step_deadline(started, plan.timeout);
         let mut base = base.clone();
@@ -860,16 +901,18 @@ impl ForwardingHandler {
                     continue;
                 }
                 pit_by_node.insert(context.n.clone(), context.c.clone());
-                parts.push(Part {
+                parts.push(Part::new(
                     node,
-                    indices: context.i.clone(),
-                    units: context.u.clone(),
-                });
+                    context.i.clone(),
+                    context.u.clone(),
+                    &BTreeMap::new(),
+                ));
             }
         }
         let mut missing_units: Vec<(String, u32)> =
             cursor.l.iter().map(|n| (n.clone(), 0)).collect();
         missing_units.extend(cursor.lu.iter().cloned());
+        let empty_filters = BTreeMap::new();
         let (active_parts, dfs_lost, dfs_missing, global_stats) = if plan.dfs {
             let body_text = step_body.to_string();
             let empty_shards = BTreeMap::new();
@@ -881,6 +924,7 @@ impl ForwardingHandler {
                 &cursor.o,
                 &[],
                 &empty_shards,
+                &empty_filters,
                 parts,
                 missing_units,
                 Some((&pit, &pit_by_node)),
@@ -927,6 +971,7 @@ impl ForwardingHandler {
                 shard_bases: shard_bases.clone(),
                 slice_shards: slice_shards.clone(),
                 total_shards: (req_total != own_total).then_some(req_total),
+                index_filters: None,
             };
             let request = step_request(
                 &base,
@@ -965,16 +1010,60 @@ impl ForwardingHandler {
             .counted(&base, &search, &plan, &queried, 404, deadline)
             .await?;
         out.pit_id = Some(id.to_owned());
-        self.fetched(
-            &base,
-            &search,
-            &plan,
-            &cursor.o,
-            queried.answered,
-            out,
-            started,
-        )
-        .await
+        let (mut out, groups) = self
+            .fetched_with_groups(
+                &base,
+                &search,
+                &plan,
+                &cursor.o,
+                queried.answered,
+                out,
+                started,
+            )
+            .await?;
+        if !plan.inner.is_empty() {
+            let group_params: BTreeMap<String, String> = params
+                .iter()
+                .filter(|(key, _)| {
+                    matches!(
+                        key.as_str(),
+                        "ignore_unavailable"
+                            | "allow_no_indices"
+                            | "expand_wildcards"
+                            | "routing"
+                            | "preference"
+                            | "allow_partial_search_results"
+                    )
+                })
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            for (hit, value) in out.hits.iter_mut().zip(&groups) {
+                let mut members = Vec::with_capacity(plan.inner.len());
+                for inner in &plan.inner {
+                    let inner_bytes = plan.inner_body(inner, value);
+                    let mut inner_body: Value =
+                        serde_json::from_slice(&inner_bytes).unwrap_or_else(|_| json!({}));
+                    inner_body["pit"] = pit.clone();
+                    let found = Box::pin(self.pit_page_with_base(
+                        &base,
+                        id,
+                        cursor,
+                        &mut inner_body,
+                        &group_params,
+                        false,
+                    ))
+                    .await?;
+                    members.push(format!(
+                        "{}:{{\"hits\":{}}}",
+                        json!(inner.name),
+                        String::from_utf8_lossy(&found.hits_object())
+                    ));
+                }
+                super::steps::merge_collapse_inner_hits(hit, &members)?;
+            }
+            out.took = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        }
+        Ok(out)
     }
 
     /// Frees the contexts that the ids name, on every node that has one. A node that is gone
@@ -1151,13 +1240,13 @@ fn contexts_of(cursor: &CrossId) -> Vec<(NodeId, String)> {
         .collect()
 }
 
-/// Refuses a point in time split by index name when an alias carries a filter.
-fn pit_alias_allowed(filtered: bool) -> Result<(), Failed> {
-    if filtered {
+/// Refuses a point-in-time part carrying alias filters when its target node runs an older version.
+fn pit_filters_allowed(filtered_on_older_peer: bool) -> Result<(), Failed> {
+    if filtered_on_older_peer {
         Err(error_body(
             400,
             "illegal_argument_exception",
-            "a filtered alias cannot be used over indices that live on different nodes",
+            "a filtered alias cannot be used over indices on nodes running an older version",
         ))
     } else {
         Ok(())
@@ -1175,11 +1264,12 @@ fn step_deadline(started: Instant, requested: Option<Duration>) -> Instant {
 /// The failed shards of a context that did not answer.
 fn lost_context(context: &NodeContext) -> Option<Lost> {
     Some(Lost {
-        part: Part {
-            node: NodeId::new(&context.n).ok()?,
-            indices: context.i.clone(),
-            units: context.u.clone(),
-        },
+        part: Part::new(
+            NodeId::new(&context.n).ok()?,
+            context.i.clone(),
+            context.u.clone(),
+            &BTreeMap::new(),
+        ),
         kind: "search_context_missing_exception".to_owned(),
         reason: format!("No search context found for id [{}]", context.c),
         shards: context.s,
@@ -1248,9 +1338,9 @@ mod tests {
     }
 
     #[test]
-    fn pit_across_nodes_refuses_filtered_aliases() {
-        assert_eq!(pit_alias_allowed(false), Ok(()));
-        let (status, body) = pit_alias_allowed(true).expect_err("filtered alias refused");
+    fn pit_across_nodes_refuses_filtered_aliases_only_on_older_peers() {
+        assert_eq!(pit_filters_allowed(false), Ok(()));
+        let (status, body) = pit_filters_allowed(true).expect_err("older peer refused");
         assert_eq!(status, 400);
         assert_eq!(body["error"]["type"], "illegal_argument_exception");
     }

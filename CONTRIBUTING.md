@@ -65,7 +65,10 @@ For questions, design discussions, or help getting started, use [GitHub Discussi
 
 - Keep pull requests focused on a single feature, fix, or refactor.
 - Include unit or integration tests demonstrating the behavior change.
-- Use clear, imperative commit messages (e.g., `query: fix fuzzy edit distance boundary handling`).
+- Commit messages and pull request titles follow [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.0/):
+  `type(scope): description`, in lower case and without a full stop (e.g., `fix(query): handle the boundary of the fuzzy
+  edit distance`). Types: `feat`, `fix`, `docs`, `refactor`, `perf`, `test`, `build`, `ci`, `style`, `chore`, `revert`.
+  A breaking change gets `!` before the colon and a `BREAKING CHANGE:` footer.
 - Do not commit local scratch files, credentials, or large binary fixtures.
 
 ---

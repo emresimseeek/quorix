@@ -78,15 +78,21 @@ pub(crate) fn validate(
     })
 }
 
-/// Whether `/{index}/_search` takes all of `extra`.
-pub(crate) fn known_in_search(extra: &BTreeMap<String, String>) -> bool {
+/// Validates query parameters against `/{index}/_search`.
+pub(crate) fn check_search_params(
+    path: &str,
+    extra: &BTreeMap<String, String>,
+) -> QuorixResult<()> {
     static ROUTE: LazyLock<Option<u16>> = LazyLock::new(|| {
         OPENAPI_ROUTES
             .iter()
             .find(|route| route.path_template == "/{index}/_search")
             .map(|route| route.id)
     });
-    ROUTE.is_none_or(|id| validate(id, "/_search", &[], extra).is_ok())
+    match *ROUTE {
+        Some(id) => validate(id, path, &[], extra),
+        None => Ok(()),
+    }
 }
 
 fn format_unrecognized(

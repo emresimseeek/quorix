@@ -454,8 +454,8 @@ impl TDigest {
             return merged;
         }
         let total: f64 = in_weight.iter().sum();
-        let internal = merged.internal_compression;
-        merged.merge_centroids(&mut in_mean, &mut in_weight, total, false, internal);
+        let compression = merged.public_compression;
+        merged.merge_centroids(&mut in_mean, &mut in_weight, total, false, compression);
         merged
     }
 
@@ -767,5 +767,24 @@ mod tests {
     fn median_absolute_deviation_follows_the_reference() {
         let mad = crate::percentiles::median_absolute_deviation(&series(), 1000.0);
         assert_eq!(mad, Some(25.700_000_000_000_003));
+    }
+
+    #[test]
+    fn from_centroids_merges_with_public_compression() {
+        let mut means = Vec::new();
+        let mut weights = Vec::new();
+        for shard in 0..6 {
+            let mut td = TDigest::new(100.0);
+            for i in (shard..300).step_by(6) {
+                td.push(f64::from(i));
+            }
+            for c in td.centroids() {
+                means.push(c.mean);
+                weights.push(c.weight);
+            }
+        }
+        let mut merged = TDigest::from_centroids(means, weights, 100.0);
+        assert_eq!(merged.quantile(5.0), Some(14.5));
+        assert_eq!(merged.quantile(95.0), Some(284.5));
     }
 }

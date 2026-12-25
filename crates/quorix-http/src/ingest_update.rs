@@ -37,13 +37,13 @@ impl SingleNodeEngine {
         let mut doc =
             IngestDoc::from_json_source(index.to_owned(), Some(id.to_owned()), routing, source)?;
         let state = self.store.current_state();
-        let neural = self.effective_neural_provider();
+        let neural = self.neural_provider();
         let dropped = PipelineExecutor::execute_chain_with_neural(
             &state,
             pipelines.0.as_deref(),
             pipelines.1.as_deref(),
             &mut doc,
-            Some(neural.as_ref()),
+            neural.as_deref(),
         )?;
         Ok((!dropped).then(|| doc.source_to_json_bytes()))
     }

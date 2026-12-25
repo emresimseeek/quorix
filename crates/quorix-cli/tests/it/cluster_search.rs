@@ -759,3 +759,351 @@ async fn three_shards_on_three_nodes_match_one_node_hits_scores_and_aggs() {
     cluster.shutdown().await;
     stop(solo).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cross_node_search_parity_regressions() {
+    let cluster = Cluster::start("search-parity").await;
+    let node = cluster.node("a");
+
+    let plain = ["p-0", "p-1", "p-2", "p-3"];
+    let nested = ["n-0", "n-1"];
+    let perc = ["q-0", "q-1"];
+    for (i, idx) in plain.iter().enumerate() {
+        let m_type = if i % 2 == 0 { "keyword" } else { "integer" };
+        let body = json!({
+            "settings": {"number_of_shards": 1, "number_of_replicas": 0},
+            "mappings": {"properties": {
+                "k": {"type": "keyword"},
+                "n": {"type": "integer"},
+                "m": {"type": m_type}
+            }}
+        });
+        ok(node, None, "PUT", &format!("/{idx}"), &body.to_string()).await;
+    }
+    for idx in nested {
+        let body = json!({
+            "settings": {"number_of_shards": 1, "number_of_replicas": 0},
+            "mappings": {"properties": {
+                "k": {"type": "keyword"},
+                "n": {"type": "integer"},
+                "j": {"type": "nested", "properties": {"x": {"type": "keyword"}}}
+            }}
+        });
+        ok(node, None, "PUT", &format!("/{idx}"), &body.to_string()).await;
+    }
+    for idx in perc {
+        let body = json!({
+            "settings": {"number_of_shards": 1, "number_of_replicas": 0},
+            "mappings": {"properties": {
+                "k": {"type": "keyword"},
+                "n": {"type": "integer"},
+                "t": {"type": "text"},
+                "pq": {"type": "percolator"}
+            }}
+        });
+        ok(node, None, "PUT", &format!("/{idx}"), &body.to_string()).await;
+    }
+    ok(
+        node,
+        None,
+        "PUT",
+        "/e-0",
+        &json!({
+            "settings": {"number_of_shards": 1, "number_of_replicas": 0},
+            "mappings": {"properties": {"k": {"type": "keyword"}}}
+        })
+        .to_string(),
+    )
+    .await;
+
+    let mut bulk = String::new();
+    for i in 0..24 {
+        let idx = plain[i % plain.len()];
+        let mv = if i % 2 == 0 {
+            json!(format!("v{}", i % 3))
+        } else {
+            json!(i % 3)
+        };
+        bulk.push_str(&format!(
+            "{{\"index\":{{\"_index\":\"{idx}\",\"_id\":\"{i}\"}}}}\n"
+        ));
+        bulk.push_str(&format!("{{\"k\":\"k{}\",\"n\":{i},\"m\":{mv}}}\n", i % 4));
+    }
+    for i in 0..12 {
+        let idx = nested[i % nested.len()];
+        bulk.push_str(&format!(
+            "{{\"index\":{{\"_index\":\"{idx}\",\"_id\":\"n{i}\"}}}}\n"
+        ));
+        bulk.push_str(&format!(
+            "{{\"k\":\"k{}\",\"n\":{i},\"j\":[{{\"x\":\"a{}\"}},{{\"x\":\"b\"}}]}}\n",
+            i % 4,
+            i % 2
+        ));
+    }
+    bulk.push_str("{\"index\":{\"_index\":\"q-0\",\"_id\":\"pq0\"}}\n{\"k\":\"k0\",\"pq\":{\"match\":{\"t\":\"red\"}}}\n");
+    bulk.push_str("{\"index\":{\"_index\":\"q-1\",\"_id\":\"pq1\"}}\n{\"k\":\"k1\",\"pq\":{\"range\":{\"n\":{\"gte\":10}}}}\n");
+    bulk.push_str("{\"index\":{\"_index\":\"q-1\",\"_id\":\"pq3\"}}\n{\"k\":\"k2\",\"pq\":{\"range\":{\"n\":{\"gte\":30}}}}\n");
+    let done = ok(node, None, "POST", "/_bulk?refresh=true", &bulk).await;
+    assert_eq!(done["errors"], false, "{done}");
+
+    let all_targets = [
+        "p-0", "p-1", "p-2", "p-3", "n-0", "n-1", "q-0", "q-1", "e-0",
+    ];
+    spread_of(&cluster, &all_targets).await;
+
+    // 1. Search-time derived field on nested indices finds parent docs instead of 0.
+    let derived = ok(
+        node,
+        None,
+        "POST",
+        "/n-0,n-1/_search",
+        &json!({
+            "derived": {"z": {"type": "keyword", "script": "emit(doc['k'].value)"}},
+            "query": {"term": {"z": "k1"}}
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(derived["hits"]["total"]["value"], 3, "{derived}");
+
+    // 2. top_hits and terms+top_hits include hits.total and terms error/other counts.
+    let th = ok(
+        node,
+        None,
+        "POST",
+        "/p-0,p-1,p-2,p-3/_search",
+        &json!({
+            "size": 0,
+            "aggs": {
+                "h": {"top_hits": {"size": 2, "sort": ["n"]}},
+                "t": {"terms": {"field": "k", "size": 2}, "aggs": {"sub": {"top_hits": {"size": 1, "sort": ["n"]}}}}
+            }
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(
+        th["aggregations"]["h"]["hits"]["total"]["value"], 24,
+        "{th}"
+    );
+    assert_eq!(
+        th["aggregations"]["t"]["doc_count_error_upper_bound"], 0,
+        "{th}"
+    );
+    assert_eq!(th["aggregations"]["t"]["sum_other_doc_count"], 12, "{th}");
+    assert_eq!(
+        th["aggregations"]["t"]["buckets"][0]["sub"]["hits"]["total"]["value"], 6,
+        "{th}"
+    );
+
+    // 3. terminated_early matrix.
+    let p_all = "/p-0,p-1,p-2,p-3/_search";
+    let plain_s0 = ok(node, None, "POST", p_all, r#"{"size":0}"#).await;
+    assert!(plain_s0.get("terminated_early").is_none(), "{plain_s0}");
+    let agg_s0 = ok(
+        node,
+        None,
+        "POST",
+        p_all,
+        r#"{"size":0,"aggs":{"t":{"terms":{"field":"k"}}}}"#,
+    )
+    .await;
+    assert_eq!(agg_s0["terminated_early"], true, "{agg_s0}");
+    let nested_agg_s0 = ok(
+        node,
+        None,
+        "POST",
+        "/n-0,n-1/_search",
+        r#"{"size":0,"aggs":{"t":{"terms":{"field":"k"}}}}"#,
+    )
+    .await;
+    assert!(
+        nested_agg_s0.get("terminated_early").is_none(),
+        "{nested_agg_s0}"
+    );
+    let empty_agg_s0 = ok(
+        node,
+        None,
+        "POST",
+        "/e-0/_search",
+        r#"{"size":0,"aggs":{"t":{"terms":{"field":"k"}}}}"#,
+    )
+    .await;
+    assert!(
+        empty_agg_s0.get("terminated_early").is_none(),
+        "{empty_agg_s0}"
+    );
+    let sampler_s0 = ok(
+        node,
+        None,
+        "POST",
+        p_all,
+        r#"{"size":0,"aggs":{"s":{"sampler":{"shard_size":10}}}}"#,
+    )
+    .await;
+    assert!(sampler_s0.get("terminated_early").is_none(), "{sampler_s0}");
+    let ta_unreached = ok(
+        node,
+        None,
+        "POST",
+        p_all,
+        r#"{"size":2,"terminate_after":1000,"sort":["n"]}"#,
+    )
+    .await;
+    assert_eq!(ta_unreached["terminated_early"], false, "{ta_unreached}");
+    let ta_reached = ok(
+        node,
+        None,
+        "POST",
+        p_all,
+        r#"{"size":5,"terminate_after":2,"sort":["n"]}"#,
+    )
+    .await;
+    assert_eq!(ta_reached["terminated_early"], true, "{ta_reached}");
+    assert_eq!(ta_reached["hits"]["total"]["value"], 8, "{ta_reached}");
+
+    // 4. _doc sort uses shard-local document ordinals across indices.
+    let by_doc = ok(node, None, "POST", p_all, r#"{"size":4,"sort":["_doc"]}"#).await;
+    let doc_indices: BTreeSet<&str> = by_doc["hits"]["hits"]
+        .as_array()
+        .expect("hits")
+        .iter()
+        .filter_map(|h| h["_index"].as_str())
+        .collect();
+    assert_eq!(doc_indices.len(), 4, "{by_doc}");
+
+    // 5. _field_caps merges and sorts conflicting and unmapped indices across nodes.
+    let caps = ok(
+        node,
+        None,
+        "GET",
+        "/p-3,p-0,p-2,p-1,n-0/_field_caps?fields=m,j.x&include_unmapped=true",
+        "",
+    )
+    .await;
+    assert_eq!(caps["indices"], json!(["n-0", "p-0", "p-1", "p-2", "p-3"]));
+    assert_eq!(
+        caps["fields"]["m"]["integer"]["indices"],
+        json!(["p-1", "p-3"])
+    );
+    assert_eq!(
+        caps["fields"]["m"]["keyword"]["indices"],
+        json!(["p-0", "p-2"])
+    );
+    assert_eq!(
+        caps["fields"]["j.x"]["unmapped"]["indices"],
+        json!(["p-0", "p-1", "p-2", "p-3"])
+    );
+
+    // 6. PIT supports collapse.inner_hits across nodes.
+    let pit = ok(
+        node,
+        None,
+        "POST",
+        "/p-0,p-1,p-2,p-3/_search/point_in_time?keep_alive=1m",
+        "",
+    )
+    .await;
+    let pit_id = pit["pit_id"].as_str().expect("pit_id");
+    let pit_res = ok(
+        node,
+        None,
+        "POST",
+        "/_search",
+        &json!({
+            "pit": {"id": pit_id},
+            "collapse": {"field": "k", "inner_hits": {"name": "top", "size": 2, "sort": ["n"]}},
+            "sort": ["n"]
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(pit_res["hits"]["hits"].as_array().expect("hits").len(), 4);
+    assert_eq!(
+        pit_res["hits"]["hits"][0]["inner_hits"]["top"]["hits"]["total"]["value"], 6,
+        "{pit_res}"
+    );
+    ok(
+        node,
+        None,
+        "DELETE",
+        "/_search/point_in_time",
+        &json!({"pit_id": [pit_id]}).to_string(),
+    )
+    .await;
+
+    // 7. Percolate works across nodes and does not poison sequential queries.
+    let p_doc = ok(
+        node,
+        None,
+        "POST",
+        "/q-0,q-1/_search",
+        &json!({
+            "query": {"percolate": {"field": "pq", "document": {"t": "red fox", "n": 25}}},
+            "sort": [{"_id": "asc"}]
+        })
+        .to_string(),
+    )
+    .await;
+    let p_docs = ok(
+        node,
+        None,
+        "POST",
+        "/q-0,q-1/_search",
+        &json!({
+            "query": {"percolate": {"field": "pq", "documents": [{"t": "blue"}, {"n": 45}]}},
+            "sort": [{"_id": "asc"}]
+        })
+        .to_string(),
+    )
+    .await;
+    fn ids(v: &Value) -> Vec<&str> {
+        v["hits"]["hits"]
+            .as_array()
+            .expect("hits")
+            .iter()
+            .filter_map(|h| h["_id"].as_str())
+            .collect()
+    }
+    assert_eq!(ids(&p_doc), vec!["pq0", "pq1"], "{p_doc}");
+    assert_eq!(ids(&p_docs), vec!["pq1", "pq3"], "{p_docs}");
+
+    // 8. _search/template includes status: 200 across nodes.
+    let tmpl = ok(
+        node,
+        None,
+        "POST",
+        "/p-0,p-1,p-2,p-3/_search/template",
+        &json!({
+            "source": {"query": {"term": {"k": "{{val}}"}}, "size": 2},
+            "params": {"val": "k1"}
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(tmpl["status"], 200, "{tmpl}");
+
+    // 9. Validation errors return HTTP 400 instead of falling through.
+    for (path, body) in [
+        (p_all, r#"{"from":-1}"#),
+        (p_all, r#"{"size":-1}"#),
+        (p_all, r#"{"pit":{"id":"abc"}}"#),
+        (
+            "/p-0,p-1,p-2,p-3/_search?search_pipeline=missing_p",
+            r#"{"collapse":{"field":"k"}}"#,
+        ),
+        (
+            "/p-0,p-1,p-2,p-3/_search?bogus_param=1",
+            r#"{"collapse":{"field":"k"}}"#,
+        ),
+        (
+            p_all,
+            r#"{"collapse":{"field":"k","inner_hits":{"size":1}}}"#,
+        ),
+    ] {
+        let (status, err) = send(node, None, "POST", path, body, &[]).await;
+        assert_eq!(status, 400, "{path} {body}: {err}");
+    }
+
+    cluster.shutdown().await;
+}

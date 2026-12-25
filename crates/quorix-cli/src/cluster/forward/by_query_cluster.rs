@@ -13,7 +13,7 @@ use std::time::Duration;
 use quorix_common::{BoxFuture, NodeId, QuorixError, QuorixResult, SecurityContext};
 use quorix_http::by_query::{ClusterByQuery, ClusterPage, Kind, SourceDoc};
 use quorix_http::cluster_service::{NODE_USER_HEADER, NodeHttpRequest, RESIZE_COPY_HEADER};
-use quorix_http::remote_search::{PEER_HEADER, STEP_HEADER, UNITS_HEADER};
+use quorix_http::remote_search::{FILTERS_HEADER, PEER_HEADER, STEP_HEADER, UNITS_HEADER};
 use quorix_http::{Bytes, FullBytesBody, HttpRequestContext, Response, error_response};
 use quorix_index::FlakeIdGenerator;
 use serde::Deserialize;
@@ -24,7 +24,7 @@ use tokio::time::Instant;
 use super::cursor_ids::{prefix, split};
 use super::http_parts::{node_request, percent_encode, to_response};
 use super::placement::{
-    copies_for_all_units, copies_of, is_split_target, read_node, started_copy_holders_for_state,
+    copies_for_all_units, is_split_target, read_node, started_copy_holders_for_state,
 };
 use super::split::call_all;
 use super::steps::{Failed, Search};
@@ -44,6 +44,7 @@ fn clean_headers(base: &NodeHttpRequest, content_type: Option<&str>) -> Vec<(Str
                 STEP_HEADER,
                 PEER_HEADER,
                 UNITS_HEADER,
+                FILTERS_HEADER,
             ]
             .iter()
             .any(|dropped| name.eq_ignore_ascii_case(dropped))
@@ -324,12 +325,22 @@ impl ClusterByQuery for NodeByQuery {
     fn scroll_first(
         &self,
         expr: &str,
+        targets: &quorix_index::ResolvedTarget,
         mut params: BTreeMap<String, String>,
         body: Vec<u8>,
     ) -> BoxFuture<'_, QuorixResult<ClusterPage>> {
         let expr = expr.to_owned();
+        let targets = targets.clone();
         params.remove("size");
         Box::pin(async move {
+            if targets.indices.is_empty() {
+                return Ok(ClusterPage {
+                    scroll_id: None,
+                    docs: Vec::new(),
+                    total: 0,
+                    timed_out: false,
+                });
+            }
             let me = self.runner.me().clone();
             let lease = Duration::from_millis(
                 self.runner
@@ -340,13 +351,26 @@ impl ClusterByQuery for NodeByQuery {
             );
             let local_fresh = self.runner.core.is_caught_up()
                 && crate::cluster::write_gate::check_lease(&self.runner.core, lease).is_ok();
-            let (single, copies) = {
+            let (single, copies, send_filters_header) = {
                 let state = self.runner.core.state();
-                let copies = copies_of(&state, Some(&expr));
+                let copies: Vec<super::placement::IndexCopies> = targets
+                    .indices
+                    .iter()
+                    .filter_map(|name| state.index_by_name(name))
+                    .map(|meta| super::placement::IndexCopies {
+                        name: meta.name.clone(),
+                        primary: meta.allocation.primary.clone(),
+                        in_sync: meta.allocation.in_sync.clone(),
+                        recovering: meta.allocation.recovering.clone(),
+                    })
+                    .collect();
                 let node = choose_scroll_node(&me, &state, &copies, local_fresh, |n| {
                     is_present(&state, n)
                 });
-                (node, copies)
+                let send_filters_header = node
+                    .as_ref()
+                    .is_some_and(|n| super::steps::speaks_steps(&state, n));
+                (node, copies, send_filters_header)
             };
             match single {
                 Some(node) => {
@@ -357,10 +381,21 @@ impl ClusterByQuery for NodeByQuery {
                         path.push('?');
                         path.push_str(&query);
                     }
+                    let mut headers = clean_headers(&self.base, Some("application/json"));
+                    if send_filters_header {
+                        let scoped = super::placement::filters_for_indices(
+                            &targets.indices,
+                            &targets.index_filters,
+                        );
+                        headers.push((
+                            FILTERS_HEADER.to_owned(),
+                            quorix_http::remote_search::encode_index_filters(&scoped)?,
+                        ));
+                    }
                     let req = NodeHttpRequest {
                         method: "POST".to_owned(),
                         path,
-                        headers: clean_headers(&self.base, Some("application/json")),
+                        headers,
                         node_identity: self.base.node_identity,
                         body: body.into(),
                         timeout: READ_WAIT.max(Duration::from_secs(10)),
@@ -387,7 +422,7 @@ impl ClusterByQuery for NodeByQuery {
                     };
                     match self
                         .runner
-                        .search_in_steps(&self.base, &search, &copies)
+                        .search_in_steps_resolved(&self.base, &search, &copies, &targets)
                         .await
                     {
                         Some(Ok(rendered)) => {
@@ -713,7 +748,13 @@ impl ForwardingHandler {
             "sort": ["_doc"],
         }))
         .unwrap_or_default();
-        let mut page = ops.scroll_first(source, params, body).await?;
+        let source_targets = quorix_index::ResolvedTarget {
+            indices: vec![source.to_owned()],
+            ..quorix_index::ResolvedTarget::default()
+        };
+        let mut page = ops
+            .scroll_first(source, &source_targets, params, body)
+            .await?;
         let mut scroll_id = page.scroll_id.take();
         let result: QuorixResult<()> = async {
             loop {
@@ -951,7 +992,7 @@ mod tests {
             ..IndexAllocation::default()
         }];
         Arc::make_mut(&mut state.indices).insert(uuid, Arc::new(meta));
-        let split_copies = copies_of(&state, Some("events"));
+        let split_copies = super::super::placement::copies_of(&state, Some("events"));
         assert_eq!(
             choose_scroll_node(&n1, &state, &split_copies, true, |_| true),
             Some(n2)

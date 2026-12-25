@@ -773,6 +773,11 @@ impl<F> CoreHttpHandler<F> {
         let engine = Arc::clone(&self.engine);
         let sec = ctx.security_context.clone();
         let step = steps::Step::of(&self.engine, &ctx.headers);
+        let header_filters = if step.is_none() {
+            decode_header_filters(&self.engine, &ctx.headers)?
+        } else {
+            None
+        };
         let result = if step.is_none() && crate::remote_clusters::has_remote_target(expr.as_deref())
         {
             let ignore = param_bool(&params, "ignore_unavailable", false)?;
@@ -817,12 +822,13 @@ impl<F> CoreHttpHandler<F> {
                     step.run(&engine, expr.as_deref(), &payload, &params, &sec, &mut out)?;
                     return Ok(out);
                 }
-                run_search(
+                run_search_with_filters(
                     &engine,
                     expr.as_deref(),
                     &payload,
                     &params,
                     &sec,
+                    header_filters.as_ref(),
                     &mut out,
                     None,
                 )?;
@@ -853,6 +859,7 @@ impl<F> CoreHttpHandler<F> {
         let payload = ctx.effective_body.clone();
         let engine = Arc::clone(&self.engine);
         let sec = ctx.security_context.clone();
+        let header_filters = decode_header_filters(&self.engine, &ctx.headers)?;
         let body = if crate::remote_clusters::has_remote_target(expr.as_deref()) {
             let ignore = param_bool(&params, "ignore_unavailable", false)?;
             let allow = param_bool(&params, "allow_no_indices", true)?;
@@ -931,6 +938,9 @@ impl<F> CoreHttpHandler<F> {
                 let allow = param_bool(&params, "allow_no_indices", true)?;
                 let mut resolved = engine.resolve_search_targets(expr.as_deref(), ignore, allow)?;
                 engine.restrict_search_routing(&mut resolved, expr.as_deref(), &params)?;
+                if let Some(filters) = header_filters.as_ref() {
+                    apply_explicit_filters(&mut resolved, filters);
+                }
                 let mut parsed = quorix_query::sltr::scoped(
                     crate::ltr_sltr::resolver_for(&engine, &sec),
                     || {
@@ -1491,7 +1501,7 @@ fn suggest_only_result(took: Duration, shards_total: u32) -> crate::engine::Engi
         pipeline_telemetry: None,
         profile: None,
         hit_extras: Vec::new(),
-        terminated_early: false,
+        terminated_early: None,
         omit_hit_id: false,
         suggest_json: None,
         failures: Vec::new(),
@@ -2650,20 +2660,22 @@ impl SearchRun<'_> {
         result: &mut crate::engine::EngineSearchResult,
     ) -> QuorixResult<()> {
         let cap = usize::try_from(limit).unwrap_or(usize::MAX);
-        if self.scope.has_unit_groups() {
+        if self.scope.has_unit_groups() || self.scope.indices.len() > 1 {
             let Some(mut limited) = self
                 .engine
                 .terminate_after_units(self.scope, request, cap, self.sec)?
             else {
+                result.terminated_early = Some(false);
                 return Ok(());
             };
             limited.aggregations_json = result.aggregations_json.take();
-            limited.terminated_early = true;
+            limited.terminated_early = Some(true);
             *result = limited;
             return Ok(());
         }
         let exceeded_total = result.response.total_hits.value > limit;
         if !exceeded_total && result.response.hits.len() as u64 <= limit {
+            result.terminated_early = Some(false);
             return Ok(());
         }
         if !request.sort.is_empty() {
@@ -2694,7 +2706,7 @@ impl SearchRun<'_> {
             result.response.hits.truncate(cap);
             result.hit_indices.truncate(cap);
         }
-        result.terminated_early = true;
+        result.terminated_early = Some(true);
         Ok(())
     }
 }
@@ -2917,12 +2929,56 @@ pub(crate) fn precheck_search(
     Ok(parsed.suggest_only)
 }
 
+pub(crate) fn decode_header_filters(
+    engine: &SingleNodeEngine,
+    headers: &hyper::HeaderMap,
+) -> QuorixResult<Option<BTreeMap<String, Vec<String>>>> {
+    let marker = headers
+        .get(crate::cluster_service::NODE_CALL_HEADER)
+        .and_then(|v| v.to_str().ok());
+    if !engine.cluster().is_node_call(marker) {
+        return Ok(None);
+    }
+    let Some(raw) = headers.get(crate::remote_search::FILTERS_HEADER) else {
+        return Ok(None);
+    };
+    let text = raw.to_str().map_err(|_| QuorixError::IllegalArgument {
+        reason: "invalid index filters header: not valid UTF-8".to_owned(),
+    })?;
+    crate::remote_search::decode_index_filters(text).map(Some)
+}
+
+fn apply_explicit_filters(
+    resolved: &mut quorix_index::ResolvedTarget,
+    filters: &BTreeMap<String, Vec<String>>,
+) {
+    resolved.index_filters = filters
+        .iter()
+        .filter(|(name, list)| !list.is_empty() && resolved.indices.contains(*name))
+        .map(|(name, list)| (name.clone(), list.clone()))
+        .collect();
+}
+
 pub(crate) fn run_search(
     engine: &SingleNodeEngine,
     expr: Option<&str>,
     body: &[u8],
     params: &BTreeMap<String, String>,
     sec: &SecurityContext,
+    out: &mut Vec<u8>,
+    status: Option<u16>,
+) -> QuorixResult<()> {
+    run_search_with_filters(engine, expr, body, params, sec, None, out, status)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_search_with_filters(
+    engine: &SingleNodeEngine,
+    expr: Option<&str>,
+    body: &[u8],
+    params: &BTreeMap<String, String>,
+    sec: &SecurityContext,
+    explicit_filters: Option<&BTreeMap<String, Vec<String>>>,
     out: &mut Vec<u8>,
     status: Option<u16>,
 ) -> QuorixResult<()> {
@@ -2935,7 +2991,17 @@ pub(crate) fn run_search(
     let (result, spent) = crate::request_phases::collect(|| {
         // The whole search sees one `now`.
         moment::at(Some(moment::now_millis()), || {
-            run_search_as(engine, expr, body, params, sec, out, status, None)
+            run_search_as_with_filters(
+                engine,
+                expr,
+                body,
+                params,
+                sec,
+                explicit_filters,
+                out,
+                status,
+                None,
+            )
         })
     });
     result?;
@@ -2961,6 +3027,21 @@ fn run_search_as(
     body: &[u8],
     params: &BTreeMap<String, String>,
     sec: &SecurityContext,
+    out: &mut Vec<u8>,
+    status: Option<u16>,
+    step: Option<&steps::Asked<'_>>,
+) -> QuorixResult<()> {
+    run_search_as_with_filters(engine, expr, body, params, sec, None, out, status, step)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_search_as_with_filters(
+    engine: &SingleNodeEngine,
+    expr: Option<&str>,
+    body: &[u8],
+    params: &BTreeMap<String, String>,
+    sec: &SecurityContext,
+    explicit_filters: Option<&BTreeMap<String, Vec<String>>>,
     out: &mut Vec<u8>,
     status: Option<u16>,
     step: Option<&steps::Asked<'_>>,
@@ -2997,7 +3078,10 @@ fn run_search_as(
     let resolved_body = engine.resolve_terms_lookups_in_body(effective_body, sec)?;
     let effective_body = resolved_body.as_deref().unwrap_or(effective_body);
     let percolated = if effective_body.windows(11).any(|w| w == b"\"percolate\"") {
-        let targets = engine.resolve_search_targets(expr, ignore, allow)?.indices;
+        let targets = match step {
+            Some(asked) => asked.indices().to_vec(),
+            None => engine.resolve_search_targets(expr, ignore, allow)?.indices,
+        };
         engine.resolve_percolate_in_body(&targets, effective_body, sec)?
     } else {
         None
@@ -3107,9 +3191,12 @@ fn run_search_as(
                 resolved
                     .indices
                     .retain(|name| step.indices().contains(name));
-                resolved
-                    .index_filters
-                    .retain(|name, _| resolved.indices.contains(name));
+                match step.index_filters() {
+                    Some(filters) => apply_explicit_filters(&mut resolved, filters),
+                    None => resolved
+                        .index_filters
+                        .retain(|name, _| resolved.indices.contains(name)),
+                }
                 let step_units = step.units();
                 if !step_units.is_empty() {
                     engine.check_local_in_sync_units(&resolved.indices, step_units)?;
@@ -3121,6 +3208,8 @@ fn run_search_as(
                         }
                     }
                 }
+            } else if let Some(filters) = explicit_filters {
+                apply_explicit_filters(&mut resolved, filters);
             }
             let mut opened = engine.open_search_scope(resolved)?;
             if let Some(step) = step {
@@ -3428,11 +3517,11 @@ fn run_search_as(
         let Some(pipeline) = &active_pipeline else {
             return Ok(());
         };
-        let neural = engine.effective_neural_provider();
+        let neural = engine.neural_provider();
         pipeline.execute_response_processors_with_neural(
             &mut result.response,
             Some(&request),
-            Some(neural.as_ref()),
+            neural.as_deref(),
             telemetry.as_mut(),
         )?;
         // Keep `hit_indices` aligned after `truncate_hits`, `collapse`, or `rerank`.
@@ -3493,12 +3582,15 @@ fn run_search_as(
                 engine.field_or_flat_leaf_type_for_targets(&scope.indices, field)
             })?;
         }
-        // OpenSearch does not collect the hits of a whole index when only aggregations are asked for.
-        if request.size == 0
-            && matches!(request.query, Query::MatchAll(_))
-            && result.response.total_hits.value > 0
+        // OpenSearch does not collect the hits of a non-nested index when only aggregations are asked for.
+        if result.terminated_early.is_none()
+            && request.size == 0
+            && parsed.post_filter.is_none()
+            && !scope.snapshot.segments.is_empty()
+            && !engine.scope_has_nested_fields(&scope)
+            && !steps::aggs_skip_early_termination(tree)
         {
-            result.terminated_early = true;
+            result.terminated_early = Some(true);
         }
     }
     crate::rollup_search::finish(&rollup, &mut result.aggregations_json);
@@ -4304,7 +4396,7 @@ fn execute_bulk(
         if !groups.is_empty() {
             ingest_started = Some(std::time::Instant::now());
             let state = engine.metadata_store().current_state();
-            let neural = engine.effective_neural_provider();
+            let neural = engine.neural_provider();
             for ((initial, final_p, _sem_hint), idxs) in groups {
                 let mut docs: Vec<crate::ingest::IngestDoc> = Vec::with_capacity(idxs.len());
                 let mut valid_idxs: Vec<usize> = Vec::with_capacity(idxs.len());
@@ -4336,7 +4428,7 @@ fn execute_bulk(
                         initial.as_deref(),
                         final_p.as_deref(),
                         &mut docs,
-                        Some(neural.as_ref()),
+                        neural.as_deref(),
                     ) {
                         Ok(errs) => errs,
                         Err(batch_err) => {
@@ -4380,7 +4472,7 @@ fn execute_bulk(
                         &mut docs,
                         &mut errs,
                         &positions,
-                        neural.as_ref(),
+                        neural.as_deref(),
                     );
                 }
                 for ((idx, doc), err_opt) in valid_idxs.into_iter().zip(docs).zip(errs) {

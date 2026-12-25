@@ -1291,6 +1291,7 @@ async fn op_field_caps(
     }
     let include_unmapped = param_bool(&ctx.query.extra, "include_unmapped", false)?;
     let requested_units = requested_units_header(ctx)?;
+    let header_filters = crate::core_handler::decode_header_filters(engine, &ctx.headers)?;
     if crate::remote_clusters::has_remote_target(expr.as_deref()) {
         let ignore = param_bool(&ctx.query.extra, "ignore_unavailable", false)?;
         let allow = param_bool(&ctx.query.extra, "allow_no_indices", true)?;
@@ -1318,6 +1319,7 @@ async fn op_field_caps(
                         &fwd_body,
                         include_unmapped,
                         &std::collections::BTreeMap::new(),
+                        None,
                         &sec,
                     )
                 })
@@ -1338,6 +1340,7 @@ async fn op_field_caps(
             &body_bytes,
             include_unmapped,
             &requested_units,
+            header_filters.as_ref(),
             &sec,
         )
     })
@@ -1345,6 +1348,7 @@ async fn op_field_caps(
     Ok(ok_json(StatusCode::OK, out))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_field_caps(
     eng: &SingleNodeEngine,
     expr: Option<&str>,
@@ -1352,35 +1356,71 @@ fn compute_field_caps(
     body: &[u8],
     include_unmapped: bool,
     requested_units: &std::collections::BTreeMap<String, Vec<u32>>,
+    header_filters: Option<&std::collections::BTreeMap<String, Vec<String>>>,
     sec: &SecurityContext,
 ) -> QuorixResult<Vec<u8>> {
     let index_filter = index_filter_from_body(body)?;
-    let mut targets = eng.resolve_indices(expr, false, true)?;
+    let state = eng.metadata_store().current_state();
+    let mut resolved = quorix_index::resolve_targets(
+        &state,
+        expr,
+        quorix_index::TargetOptions {
+            ignore_unavailable: false,
+            allow_no_indices: true,
+        },
+    )?;
+    if let Some(filters) = header_filters {
+        resolved.index_filters = filters
+            .iter()
+            .filter(|(name, list)| !list.is_empty() && resolved.indices.contains(*name))
+            .map(|(name, list)| (name.clone(), list.clone()))
+            .collect();
+    }
     // A closed index has no fields to search.
+    let mut targets = resolved.indices;
     targets.retain(|name| {
         eng.get_index_metadata(name)
             .is_ok_and(|meta| !crate::indices_ops::is_index_closed(&meta))
     });
+    resolved
+        .index_filters
+        .retain(|name, _| targets.contains(name));
     if !requested_units.is_empty() {
         eng.check_local_in_sync_units(&targets, requested_units)?;
     }
     if let Some(query) = index_filter {
-        // An index leaves when the filter can match nothing in it. A filter that merely finds
-        // no document keeps it; for split unit requests, an index stays if any unit may match.
+        // An index leaves when the filter (combined with any alias filter) can match nothing in
+        // it. A filter that merely finds no document keeps it; for split unit requests, an index
+        // stays if any unit may match.
         let mut kept = Vec::with_capacity(targets.len());
         for target in targets {
+            let alias_filters = resolved
+                .index_filters
+                .get(&target)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let effective_query = if alias_filters.is_empty() {
+                query.clone()
+            } else {
+                crate::engine::wrap_query_with_alias_filters(&query, alias_filters)?
+            };
             if let Some(units) = requested_units.get(&target) {
                 let mut keep = false;
                 for &unit in units {
-                    let mut resolved = quorix_index::ResolvedTarget {
+                    let mut unit_resolved = quorix_index::ResolvedTarget {
                         indices: vec![target.clone()],
+                        index_filters: if alias_filters.is_empty() {
+                            BTreeMap::new()
+                        } else {
+                            BTreeMap::from([(target.clone(), alias_filters.to_vec())])
+                        },
                         ..quorix_index::ResolvedTarget::default()
                     };
-                    resolved
+                    unit_resolved
                         .index_shards
                         .insert(target.clone(), std::collections::BTreeSet::from([unit]));
                     let (scope, scoped_sec) =
-                        eng.scope_for_user(Arc::new(eng.open_search_scope(resolved)?), sec)?;
+                        eng.scope_for_user(Arc::new(eng.open_search_scope(unit_resolved)?), sec)?;
                     let request = quorix_search::CountRequest::new(query.clone());
                     let hits = eng.count_scope(&scope, &request, &scoped_sec)?;
                     if hits.response.count > 0
@@ -1388,7 +1428,7 @@ fn compute_field_caps(
                             eng,
                             &target,
                             &scope,
-                            &query,
+                            &effective_query,
                             &scoped_sec,
                         )?
                     {
@@ -1399,11 +1439,32 @@ fn compute_field_caps(
                 if keep {
                     kept.push(target);
                 }
-            } else {
+            } else if alias_filters.is_empty() {
                 let request = quorix_search::CountRequest::new(query.clone());
                 let hits = eng.count_with_security(std::slice::from_ref(&target), &request, sec)?;
                 if hits.response.count > 0
                     || !crate::can_match::matches_nothing(eng, &target, &query, sec)?
+                {
+                    kept.push(target);
+                }
+            } else {
+                let one_resolved = quorix_index::ResolvedTarget {
+                    indices: vec![target.clone()],
+                    index_filters: BTreeMap::from([(target.clone(), alias_filters.to_vec())]),
+                    ..quorix_index::ResolvedTarget::default()
+                };
+                let (scope, scoped_sec) =
+                    eng.scope_for_user(Arc::new(eng.open_search_scope(one_resolved)?), sec)?;
+                let request = quorix_search::CountRequest::new(query.clone());
+                let hits = eng.count_scope(&scope, &request, &scoped_sec)?;
+                if hits.response.count > 0
+                    || !crate::can_match::matches_nothing_in_scope(
+                        eng,
+                        &target,
+                        &scope,
+                        &effective_query,
+                        &scoped_sec,
+                    )?
                 {
                     kept.push(target);
                 }

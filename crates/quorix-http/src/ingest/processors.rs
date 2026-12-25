@@ -1499,9 +1499,6 @@ fn proc_text_embedding(
     doc: &mut IngestDoc,
     neural: Option<&dyn NeuralInferenceProvider>,
 ) -> QuorixResult<()> {
-    let provider = neural.ok_or_else(|| {
-        illegal("[text_embedding] processor requires a configured NeuralInferenceProvider")
-    })?;
     let model_id = require_str(p, "model_id", "text_embedding")?;
     let field_map = parse_string_map(p.get("field_map"));
     for (src_field, dst_field) in field_map {
@@ -1510,6 +1507,11 @@ fn proc_text_embedding(
         };
         match val {
             IngestValue::Str(s) => {
+                if s.trim().is_empty() && neural.is_none() {
+                    continue;
+                }
+                let provider =
+                    neural.ok_or_else(|| quorix_search::model_unavailable_error(model_id))?;
                 let mut vecs = provider.embed_dense(model_id, &[s])?;
                 let vec = vecs.pop().ok_or_else(|| {
                     illegal("[text_embedding] provider returned empty embedding batch")
@@ -1520,13 +1522,15 @@ fn proc_text_embedding(
                 let texts: Vec<String> = items
                     .into_iter()
                     .filter_map(|it| match it {
-                        IngestValue::Str(s) => Some(s),
+                        IngestValue::Str(s) if neural.is_some() || !s.trim().is_empty() => Some(s),
                         _ => None,
                     })
                     .collect();
                 if texts.is_empty() {
                     continue;
                 }
+                let provider =
+                    neural.ok_or_else(|| quorix_search::model_unavailable_error(model_id))?;
                 let vecs = provider.embed_dense(model_id, &texts)?;
                 let arr: Vec<IngestValue> = vecs.into_iter().map(float_vec_to_ingest).collect();
                 doc.set_field(&dst_field, IngestValue::Array(arr))?;
@@ -1655,9 +1659,6 @@ fn proc_text_image_embedding(
     doc: &mut IngestDoc,
     neural: Option<&dyn NeuralInferenceProvider>,
 ) -> QuorixResult<()> {
-    let provider = neural.ok_or_else(|| {
-        illegal("[text_image_embedding] processor requires a configured NeuralInferenceProvider")
-    })?;
     let model_id = require_str(p, "model_id", "text_image_embedding")?;
     let target_field = require_str(p, "embedding", "text_image_embedding")?;
     let field_map = parse_string_map(p.get("field_map"));
@@ -1669,6 +1670,14 @@ fn proc_text_image_embedding(
         .get("image")
         .and_then(|f| doc.get_field_owned(f))
         .and_then(|v| v.as_str().map(str::to_owned));
+    let Some(provider) = neural else {
+        let has_text = text_val.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let has_image = image_val.as_deref().is_some_and(|s| !s.trim().is_empty());
+        if has_text || has_image {
+            return Err(quorix_search::model_unavailable_error(model_id));
+        }
+        return Ok(());
+    };
     if text_val.is_none() && image_val.is_none() {
         return Err(illegal(
             "[text_image_embedding] document missing mapped [text] and [image] fields",
@@ -1683,9 +1692,6 @@ fn proc_sparse_encoding(
     doc: &mut IngestDoc,
     neural: Option<&dyn NeuralInferenceProvider>,
 ) -> QuorixResult<()> {
-    let provider = neural.ok_or_else(|| {
-        illegal("[sparse_encoding] processor requires a configured NeuralInferenceProvider")
-    })?;
     let model_id = require_str(p, "model_id", "sparse_encoding")?;
     let field_map = parse_string_map(p.get("field_map"));
     let prune_type = opt_str(p, "prune_type");
@@ -1697,6 +1703,11 @@ fn proc_sparse_encoding(
         };
         match val {
             IngestValue::Str(s) => {
+                if s.trim().is_empty() && neural.is_none() {
+                    continue;
+                }
+                let provider =
+                    neural.ok_or_else(|| quorix_search::model_unavailable_error(model_id))?;
                 let mut maps = provider.encode_sparse(model_id, &[s])?;
                 let map = maps.pop().ok_or_else(|| {
                     illegal("[sparse_encoding] provider returned empty sparse batch")
@@ -1708,13 +1719,15 @@ fn proc_sparse_encoding(
                 let texts: Vec<String> = items
                     .into_iter()
                     .filter_map(|it| match it {
-                        IngestValue::Str(s) => Some(s),
+                        IngestValue::Str(s) if neural.is_some() || !s.trim().is_empty() => Some(s),
                         _ => None,
                     })
                     .collect();
                 if texts.is_empty() {
                     continue;
                 }
+                let provider =
+                    neural.ok_or_else(|| quorix_search::model_unavailable_error(model_id))?;
                 let maps = provider.encode_sparse(model_id, &texts)?;
                 let arr: Vec<IngestValue> = maps
                     .into_iter()

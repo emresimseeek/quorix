@@ -111,6 +111,13 @@ impl<'a> Asked<'a> {
             _ => None,
         }
     }
+
+    pub(super) fn index_filters(&self) -> Option<&BTreeMap<String, Vec<String>>> {
+        match self {
+            Self::Query { message, .. } => message.index_filters.as_ref(),
+            Self::Dfs { message } => message.index_filters.as_ref(),
+        }
+    }
 }
 
 /// A search of this node, checked and ready for its query phase.
@@ -374,7 +381,6 @@ pub(super) fn query(
             } else {
                 let capped_scope: SearchScope;
                 let (terminated_early, query_scope) = if message.hybrid_fetch_depth.is_none()
-                    && !request.sort.is_empty()
                     && let Some(limit) = parsed.terminate_after.filter(|&limit| limit > 0)
                 {
                     let cap = usize::try_from(limit).unwrap_or(usize::MAX);
@@ -463,6 +469,16 @@ pub(super) fn query(
             reply.terminated_early = *terminated_early;
             reply.hits = std::mem::take(&mut found.hits);
             reply.hybrid_subqueries = found.hybrid_subqueries.take();
+        } else if let Some(tree) = aggs
+            && !parsed.suggest_only
+            && request.size == 0
+            && parsed.post_filter.is_none()
+            && parsed.terminate_after.is_none_or(|n| n == 0)
+            && !kept.snapshot.segments.is_empty()
+            && !engine.scope_has_nested_fields(&kept)
+            && !aggs_skip_early_termination(tree)
+        {
+            reply.terminated_early = true;
         }
         if parsed.profile {
             reply.profile = Some(profile(&run, request, body)?);
@@ -830,8 +846,8 @@ pub struct Plan {
     pub suggest: Option<quorix_search::SuggestRequest>,
     /// `typed_keys` for rendering suggestions.
     pub typed_keys: bool,
-    /// Why no node has to be asked: the request cannot be answered over several nodes.
-    pub refusal: Option<String>,
+    /// Why no node has to be asked: the request failed validation or cannot run over several nodes.
+    pub refusal: Option<(u16, Value)>,
     /// The moment that `now` stands for in the whole search.
     pub now: i64,
     field: Option<String>,
@@ -991,8 +1007,9 @@ fn plan_at(
     params: &BTreeMap<String, String>,
     now: i64,
 ) -> Option<Plan> {
-    if !crate::query_params::known_in_search(params) {
-        return None;
+    let search_path = expr.map_or_else(|| "/_search".to_owned(), |e| format!("/{e}/_search"));
+    if let Err(err) = crate::query_params::check_search_params(&search_path, params) {
+        return Some(error_plan(&err, now));
     }
     let ignore = param_bool(params, "ignore_unavailable", false).ok()?;
     let allow = param_bool(params, "allow_no_indices", true).ok()?;
@@ -1024,25 +1041,37 @@ fn plan_at(
     };
     let raw = raw.as_object()?;
     let mut raw_map = raw.clone();
-    // OpenSearch rejects `pit` when the path also names indices; let the node report it.
+    // OpenSearch rejects `pit` when the path also names indices.
     if raw_map.contains_key("pit") && expr.is_some() {
-        return None;
+        return Some(status_refusal_plan(
+            400,
+            "action_request_validation_exception",
+            "Validation Failed: 1: [indices] cannot be used with point in time;",
+            now,
+        ));
     }
+    let percolate_stub = if effective_body.windows(11).any(|w| w == b"\"percolate\"") {
+        let mut stubbed = Value::Object(raw.clone());
+        stub_percolate_clauses(&mut stubbed)
+            .then(|| serde_json::to_vec(&stubbed).ok())
+            .flatten()
+    } else {
+        None
+    };
+    let parse_body = percolate_stub.as_deref().unwrap_or(effective_body);
     let mut parsed =
         match quorix_query::sltr::scoped(Some(Arc::new(SyntaxOnlySltrResolver)), || {
-            parse_search_request_with_limit(effective_body, params, engine.bool_max_clause_count())
+            parse_search_request_with_limit(parse_body, params, engine.bool_max_clause_count())
         }) {
             Ok(parsed) => parsed,
-            Err(QuorixError::IllegalArgument { reason })
-                if reason.starts_with("[rest_total_hits_as_int] cannot be used") =>
-            {
-                return Some(refusal_plan(reason, now));
-            }
-            Err(_) => return None,
+            Err(err) => return Some(error_plan(&err, now)),
         };
     let mut request = hit_request(&parsed);
     let active_pipeline =
-        super::active_search_pipeline(engine, parsed.search_pipeline.as_deref(), indices).ok()?;
+        match super::active_search_pipeline(engine, parsed.search_pipeline.as_deref(), indices) {
+            Ok(pipeline) => pipeline,
+            Err(err) => return Some(error_plan(&err, now)),
+        };
     let want_telemetry = parsed.verbose_pipeline || parsed.profile;
     let mut telemetry = active_pipeline
         .as_ref()
@@ -1144,7 +1173,17 @@ fn plan_at(
     };
     crate::sort_unmapped::normalize_missing(engine, indices, &mut request.sort);
     let (field, inner) = match &parsed.collapse {
-        Some(collapse) => (Some(collapse.field.clone()), inner_searches(raw)?),
+        Some(collapse) => match inner_searches(raw) {
+            Some(inner) => (Some(collapse.field.clone()), inner),
+            None => {
+                return Some(status_refusal_plan(
+                    400,
+                    "parsing_exception",
+                    "Failed to parse [inner_hits] for [collapse]: each entry must be an object with a [name]",
+                    now,
+                ));
+            }
+        },
         None => (None, Vec::new()),
     };
     let batched_reduce_size = params
@@ -1168,7 +1207,10 @@ fn plan_at(
             now,
         });
     Some(Plan {
-        refusal: aggs.as_ref().and_then(AggsPlan::refusal),
+        refusal: aggs
+            .as_ref()
+            .and_then(AggsPlan::refusal)
+            .map(illegal_refusal),
         aggs,
         suggest: parsed.suggest,
         typed_keys: typed_keys_requested(params),
@@ -1211,9 +1253,91 @@ fn plan_at(
     })
 }
 
+/// Aggregations that keep OpenSearch from emitting `terminated_early: true` on `size: 0` searches.
+pub(super) fn aggs_skip_early_termination(tree: &quorix_agg::AggTree) -> bool {
+    tree.iter().any(|(_, spec)| {
+        matches!(
+            spec.kind,
+            quorix_agg::AggKind::Sampler(_)
+                | quorix_agg::AggKind::DiversifiedSampler(_)
+                | quorix_agg::AggKind::Parent(_)
+        ) || aggs_skip_early_termination(&spec.sub_aggs)
+    })
+}
+
+/// Replaces `{"percolate": {"field": ...}}` clauses with `{"match_all": {}}` for coordinator-side
+/// plan parsing only; data nodes still receive the original query body.
+fn stub_percolate_clauses(value: &mut Value) -> bool {
+    let mut changed = false;
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                changed |= stub_percolate_clauses(item);
+            }
+        }
+        Value::Object(map) => {
+            if matches!(
+                map.get("percolate"),
+                Some(Value::Object(spec)) if spec.get("field").is_some_and(Value::is_string)
+            ) {
+                map.remove("percolate");
+                map.insert("match_all".to_owned(), json!({}));
+                return true;
+            }
+            for child in map.values_mut() {
+                changed |= stub_percolate_clauses(child);
+            }
+        }
+        _ => {}
+    }
+    changed
+}
+
+fn illegal_refusal(reason: String) -> (u16, Value) {
+    (
+        400,
+        json!({
+            "error": {
+                "root_cause": [{"type": "illegal_argument_exception", "reason": reason}],
+                "type": "illegal_argument_exception",
+                "reason": reason,
+            },
+            "status": 400
+        }),
+    )
+}
+
+fn error_plan(err: &QuorixError, now: i64) -> Plan {
+    let envelope = crate::server::err_to_http_envelope(err);
+    let body = serde_json::to_value(&envelope).unwrap_or_default();
+    refusal_plan_with((envelope.status, body), now)
+}
+
+fn status_refusal_plan(status: u16, kind: &str, reason: &str, now: i64) -> Plan {
+    refusal_plan_with(
+        (
+            status,
+            json!({
+                "error": {
+                    "root_cause": [{"type": kind, "reason": reason}],
+                    "type": kind,
+                    "reason": reason,
+                },
+                "status": status
+            }),
+        ),
+        now,
+    )
+}
+
 /// Minimal plan carrying only a request-level refusal so the coordinator answers without
 /// calling data nodes.
+#[cfg(test)]
 fn refusal_plan(reason: String, now: i64) -> Plan {
+    refusal_plan_with(illegal_refusal(reason), now)
+}
+
+fn refusal_plan_with(error: (u16, Value), now: i64) -> Plan {
     Plan {
         merge: MergeSpec {
             from: 0,
@@ -1240,7 +1364,7 @@ fn refusal_plan(reason: String, now: i64) -> Plan {
         aggs: None,
         suggest: None,
         typed_keys: false,
-        refusal: Some(reason),
+        refusal: Some(error),
         now,
         field: None,
         query: None,
@@ -1283,8 +1407,8 @@ pub struct Rendered {
     pub timed_out: bool,
     /// Time of the phases, when the request asks for it.
     pub phase_took: Option<crate::request_phases::PhaseMillis>,
-    /// `terminate_after` cut the result.
-    pub terminated_early: bool,
+    /// `terminate_after` result: `Some(true)`/`Some(false)` when reported, `None` when omitted.
+    pub terminated_early: Option<bool>,
     /// Shard results that one reduce phase takes.
     pub batched_reduce_size: usize,
     /// Shards searched.
@@ -1368,8 +1492,8 @@ impl Rendered {
             text.push_str(&crate::request_phases::phase_took(spent));
         }
         text.push_str(&format!(",\"timed_out\":{}", self.timed_out));
-        if self.terminated_early {
-            text.push_str(",\"terminated_early\":true");
+        if let Some(terminated_early) = self.terminated_early {
+            text.push_str(&format!(",\"terminated_early\":{terminated_early}"));
         }
         if phases != 1 {
             text.push_str(&format!(",\"num_reduce_phases\":{phases}"));
@@ -1472,11 +1596,11 @@ pub fn apply_response_pipeline(
             hits: docs,
             rag_answer: None,
         };
-        let neural = engine.effective_neural_provider();
+        let neural = engine.neural_provider();
         pipeline.execute_response_processors_with_neural(
             &mut response,
             plan.pipeline_request.as_ref(),
-            Some(neural.as_ref()),
+            neural.as_deref(),
             telemetry.as_mut(),
         )?;
         let mut updated = Vec::with_capacity(response.hits.len());
@@ -1599,5 +1723,36 @@ mod tests {
         let bytes = plan.inner_body(&inner, &json!("a"));
         let parsed: Value = serde_json::from_slice(&bytes).expect("json");
         assert_eq!(parsed.get("search_pipeline"), Some(&json!("_none")));
+    }
+
+    #[test]
+    fn stub_percolate_clauses_replaces_clause_without_touching_document() {
+        let mut body = json!({
+            "query": {
+                "percolate": {
+                    "field": "pq",
+                    "document": {"nested": {"percolate": {"field": "inner"}}}
+                }
+            }
+        });
+        assert!(stub_percolate_clauses(&mut body));
+        assert_eq!(body["query"], json!({"match_all": {}}));
+    }
+
+    #[test]
+    fn aggs_skip_early_termination_detects_nested_sampler_and_parent() {
+        let parse = |raw: &str| quorix_agg::parse_aggs(raw).expect("parse aggs");
+        assert!(!aggs_skip_early_termination(&parse(
+            r#"{"k":{"terms":{"field":"k"}}}"#
+        )));
+        assert!(aggs_skip_early_termination(&parse(
+            r#"{"s":{"sampler":{"shard_size":10}}}"#
+        )));
+        assert!(aggs_skip_early_termination(&parse(
+            r#"{"d":{"diversified_sampler":{"shard_size":10,"field":"k"}}}"#
+        )));
+        assert!(aggs_skip_early_termination(&parse(
+            r#"{"f":{"filter":{"match_all":{}},"aggs":{"p":{"parent":{"type":"parent"}}}}}"#
+        )));
     }
 }

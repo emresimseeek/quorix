@@ -30,7 +30,7 @@ use quorix_common::{
     NOT_PRIMARY_ERROR_TYPE, NodeId, OsRng, QuorixError, ShardKey, SystemClock,
 };
 use quorix_http::cluster_service::{NodeHttpRequest, NodeHttpResponse};
-use quorix_http::remote_search::{PEER_HEADER, STEP_HEADER, UNITS_HEADER};
+use quorix_http::remote_search::{FILTERS_HEADER, PEER_HEADER, STEP_HEADER, UNITS_HEADER};
 use quorix_http::sql_remote::SQL_STEP_HEADER;
 use quorix_http::{FullBytesBody, HttpHandler, HttpRequestContext, Response, error_response};
 use quorix_index::{FlakeIdGenerator, resolve_template};
@@ -151,6 +151,7 @@ impl ForwardingHandler {
         ctx.headers.remove(STEP_HEADER);
         ctx.headers.remove(PEER_HEADER);
         ctx.headers.remove(UNITS_HEADER);
+        ctx.headers.remove(FILTERS_HEADER);
         ctx.headers.remove(SQL_STEP_HEADER);
         ctx.headers.remove(repeat::GENERATED_ID_HEADER);
         ctx.headers.remove(repeat::GENERATED_IDS_HEADER);

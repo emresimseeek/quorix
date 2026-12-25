@@ -1009,8 +1009,9 @@ pub struct EngineSearchResult {
     pub profile: Option<serde_json::Value>,
     /// Additional per-hit JSON members (e.g. `highlight`, `inner_hits`) aligned with hits.
     pub hit_extras: Vec<Option<serde_json::Map<String, serde_json::Value>>>,
-    /// Whether `terminate_after` stopped collection early.
-    pub terminated_early: bool,
+    /// Whether `terminate_after` stopped collection early (`Some(false)` when explicitly requested
+    /// and not reached; `None` when omitted from the response).
+    pub terminated_early: Option<bool>,
     /// Whether `_id` should be omitted from hits (`stored_fields: "_none_"`).
     pub omit_hit_id: bool,
     /// Pre-formatted JSON object for `"suggest": {...}` when suggesters were requested.
@@ -1763,10 +1764,8 @@ fn run_bulk_worker(
 
 pub(crate) use crate::search_phase::is_shard_error;
 
-fn no_embedding_provider() -> QuorixError {
-    QuorixError::IllegalArgument {
-        reason: "[neural] query requires a configured EmbeddingProvider hook".to_owned(),
-    }
+fn no_embedding_provider(model_id: Option<&str>) -> QuorixError {
+    quorix_search::model_unavailable_error(model_id.unwrap_or("unknown"))
 }
 
 /// The error of a query phase in which `failures` of the `total` shards failed: all shards
@@ -2821,6 +2820,43 @@ pub(crate) fn wrap_query_with_alias_filters(
         must_not: Vec::new(),
         minimum_should_match: None,
         boost: 1.0,
+    }))
+}
+
+pub(crate) fn wrap_json_query_with_alias_filters(
+    query: serde_json::Value,
+    filters: &[String],
+) -> QuorixResult<serde_json::Value> {
+    if filters.is_empty() {
+        return Ok(query);
+    }
+    let parse = |raw: &str| {
+        serde_json::from_str::<serde_json::Value>(raw).map_err(|err| QuorixError::Parsing {
+            reason: format!("invalid alias filter query: {err}"),
+            line: None,
+            col: None,
+            caused_by: None,
+        })
+    };
+    let filter_clause = if filters.len() == 1 {
+        parse(&filters[0])?
+    } else {
+        let mut should = Vec::with_capacity(filters.len());
+        for f in filters {
+            should.push(parse(f)?);
+        }
+        serde_json::json!({
+            "bool": {
+                "should": should,
+                "minimum_should_match": 1,
+            }
+        })
+    };
+    Ok(serde_json::json!({
+        "bool": {
+            "must": [query],
+            "filter": [filter_clause],
+        }
     }))
 }
 
@@ -4109,8 +4145,8 @@ impl SingleNodeEngine {
             .unwrap_or_else(|p| p.into_inner()) = Some(provider);
     }
 
-    /// Removes the explicitly configured [`NeuralInferenceProvider`](quorix_search::NeuralInferenceProvider),
-    /// reverting to the built-in deterministic fallback provider.
+    /// Removes the explicitly configured [`NeuralInferenceProvider`](quorix_search::NeuralInferenceProvider).
+    /// Operations requiring model inference will fail with HTTP 400 until a provider is set.
     pub fn clear_neural_provider(&self) {
         *self
             .neural_provider
@@ -4125,15 +4161,6 @@ impl SingleNodeEngine {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
-    }
-
-    /// Returns the configured [`NeuralInferenceProvider`](quorix_search::NeuralInferenceProvider),
-    /// or the built-in [`DeterministicNeuralProvider`](quorix_search::DeterministicNeuralProvider)
-    /// when none is explicitly configured.
-    #[must_use]
-    pub fn effective_neural_provider(&self) -> Arc<dyn quorix_search::NeuralInferenceProvider> {
-        self.neural_provider()
-            .unwrap_or_else(|| Arc::new(quorix_search::DeterministicNeuralProvider::default()))
     }
 
     /// Resolves `(initial_pipeline, final_pipeline)` IDs for `index` with optional request override.
@@ -4172,28 +4199,41 @@ impl SingleNodeEngine {
         (initial, final_eff)
     }
 
-    /// Fails when `query` needs dense embeddings for `scope` and the node has no provider for them.
-    /// Sparse semantic `neural` queries use the sparse provider path and pass without a dense
-    /// `EmbeddingProvider`.
+    /// Fails when `query` needs model inference for `scope` and the node has no matching provider.
     pub(crate) fn require_embedding_provider_for_scope(
         &self,
         scope: &SearchScope,
         query: &Query,
     ) -> QuorixResult<()> {
-        if !quorix_query::neural::contains_neural(query)
-            || self.embedding_provider().is_some()
-            || self.neural_provider().is_some()
-        {
+        if self.neural_provider().is_some() {
             return Ok(());
         }
-        let needs_dense = scope.snapshot.shards.iter().any(|shard| {
-            let mapping = shard.mapping_snapshot.load();
-            crate::semantic::query_needs_dense_embedding_for_mapping(query, &mapping)
-        });
-        if needs_dense || scope.snapshot.shards.is_empty() {
-            return Err(no_embedding_provider());
+        if quorix_search::contains_pending_neural_sparse(query) {
+            let model_id = quorix_search::pending_neural_sparse_model_id(query);
+            return Err(no_embedding_provider(model_id));
         }
-        Ok(())
+        if !quorix_query::neural::contains_neural(query) {
+            return Ok(());
+        }
+        if self.embedding_provider().is_some() {
+            let needs_dense = scope.snapshot.shards.iter().any(|shard| {
+                let mapping = shard.mapping_snapshot.load();
+                crate::semantic::query_needs_dense_embedding_for_mapping(query, &mapping)
+            });
+            if needs_dense || scope.snapshot.shards.is_empty() {
+                return Ok(());
+            }
+        }
+        let model_id = scope
+            .snapshot
+            .shards
+            .iter()
+            .find_map(|shard| {
+                let mapping = shard.mapping_snapshot.load();
+                crate::semantic::first_neural_model_id(query, Some(&mapping))
+            })
+            .or_else(|| crate::semantic::first_neural_model_id(query, None));
+        Err(no_embedding_provider(model_id.as_deref()))
     }
 
     pub(crate) fn rewrite_neural_for_search(
@@ -4222,14 +4262,14 @@ impl SingleNodeEngine {
                 self.embedding_provider(),
                 self.neural_provider(),
             );
-            let sparse = self.effective_neural_provider();
+            let sparse = self.neural_provider();
             let mut cache = crate::semantic::SemanticQueryCache::default();
             let (rewritten, text_embeddings) =
                 crate::semantic::rewrite_semantic_neural_for_mapping(
                     &current,
                     mapping,
                     dense.as_deref(),
-                    sparse.as_ref(),
+                    sparse.as_deref(),
                     &mut cache,
                 )?;
             if record_stats && text_embeddings > 0 {
@@ -4247,7 +4287,8 @@ impl SingleNodeEngine {
                 let adapter = quorix_search::NeuralEmbeddingAdapter(neural);
                 quorix_query::rewrite_neural_queries(&current, &adapter)?
             } else {
-                return Err(no_embedding_provider());
+                let model_id = crate::semantic::first_neural_model_id(&current, None);
+                return Err(no_embedding_provider(model_id.as_deref()));
             };
             if record_stats {
                 self.neural_stats.record_rewrite(stats);
@@ -4255,7 +4296,10 @@ impl SingleNodeEngine {
             current = rewritten;
         }
         if quorix_search::contains_pending_neural_sparse(&current) {
-            let neural = self.effective_neural_provider();
+            let Some(neural) = self.neural_provider() else {
+                let model_id = quorix_search::pending_neural_sparse_model_id(&current);
+                return Err(no_embedding_provider(model_id));
+            };
             let (rewritten, _count) =
                 quorix_search::rewrite_neural_sparse_queries(&current, neural.as_ref())?;
             current = rewritten;
@@ -4498,6 +4542,15 @@ impl SingleNodeEngine {
             .find(|s| s.key.shard == wanted)
             .cloned()
             .ok_or_else(|| Self::no_local_shard_error(name, wanted))
+    }
+
+    /// Returns `true` if any target index in `scope` declares a `nested` field.
+    pub(crate) fn scope_has_nested_fields(&self, scope: &SearchScope) -> bool {
+        scope
+            .snapshot
+            .shards
+            .iter()
+            .any(|shard| mapping_has_nested_fields(&shard.mapping_snapshot.load()))
     }
 
     pub(crate) fn shard_for_doc(
@@ -9162,14 +9215,14 @@ impl SingleNodeEngine {
                         canonical,
                     )?;
                     ingest_doc.seed_write_options(opts);
-                    let neural = self.effective_neural_provider();
+                    let neural = self.neural_provider();
                     let dropped = if initial.is_some() || final_p.is_some() {
                         crate::ingest::PipelineExecutor::execute_chain_with_neural(
                             &state_snapshot,
                             initial,
                             final_p,
                             &mut ingest_doc,
-                            Some(neural.as_ref()),
+                            neural.as_deref(),
                         )?
                     } else {
                         false
@@ -9203,7 +9256,7 @@ impl SingleNodeEngine {
                             self.ml_state(),
                             &mut docs,
                             &mut errs,
-                            neural.as_ref(),
+                            neural.as_deref(),
                         );
                         if let Some(err) = errs[0].take() {
                             return Err(err);
@@ -9379,14 +9432,14 @@ impl SingleNodeEngine {
                             opts.routing.clone(),
                             canonical,
                         )?;
-                        let neural = self.effective_neural_provider();
+                        let neural = self.neural_provider();
                         let dropped = if initial.is_some() || final_p.is_some() {
                             crate::ingest::PipelineExecutor::execute_chain_with_neural(
                                 &current_state,
                                 initial,
                                 final_p,
                                 &mut ingest_doc,
-                                Some(neural.as_ref()),
+                                neural.as_deref(),
                             )?
                         } else {
                             false
@@ -9415,7 +9468,7 @@ impl SingleNodeEngine {
                                 self.ml_state(),
                                 &mut docs,
                                 &mut errs,
-                                neural.as_ref(),
+                                neural.as_deref(),
                             );
                             if let Some(err) = errs[0].take() {
                                 return Err(err);
@@ -10762,7 +10815,7 @@ impl SingleNodeEngine {
             // Phase B: merge/script, run user pipelines, and generate embeddings without holding
             // the shard mutex.
             let mut arena = DocArenaPool::new();
-            let neural = self.effective_neural_provider();
+            let neural = self.neural_provider();
             let (is_create, expected, candidate_bytes, prev_source, run_user_pipes) = match existing
             {
                 None => {
@@ -11087,7 +11140,7 @@ impl SingleNodeEngine {
                     p.0.as_deref(),
                     p.1.as_deref(),
                     &mut candidate_doc,
-                    Some(neural.as_ref()),
+                    neural.as_deref(),
                 )?;
                 if dropped {
                     if self.semantic_drop_matches(shard, id, expected) {
@@ -11120,7 +11173,7 @@ impl SingleNodeEngine {
                 self.ml_state(),
                 &mut candidate_doc,
                 prev_doc.as_ref().map(|d| &d.source),
-                neural.as_ref(),
+                neural.as_deref(),
                 Some(&mut before_model),
             )?;
             let final_source = if ran_user_pipeline || sem_modified {
@@ -12357,7 +12410,7 @@ impl SingleNodeEngine {
             pipeline_telemetry: None,
             profile: None,
             hit_extras: Vec::new(),
-            terminated_early: false,
+            terminated_early: None,
             omit_hit_id: false,
             suggest_json: None,
             failures: Vec::new(),
@@ -12933,7 +12986,7 @@ impl SingleNodeEngine {
             pipeline_telemetry: None,
             profile: None,
             hit_extras: Vec::new(),
-            terminated_early: false,
+            terminated_early: None,
             omit_hit_id: false,
             suggest_json: None,
             failures: Vec::new(),
@@ -12960,15 +13013,23 @@ impl SingleNodeEngine {
             shards,
             ..
         } = scope.snapshot.as_ref();
-        if scope.has_unit_groups() && quorix_agg::supports_partial(tree).is_ok() {
-            let (unit_owners, unit_names) = scope.unit_owners_and_names();
+        if (scope.has_unit_groups() || scope.indices.len() > 1)
+            && quorix_agg::supports_partial(tree).is_ok()
+        {
+            let unit_grouping = scope
+                .has_unit_groups()
+                .then(|| scope.unit_owners_and_names());
+            let (agg_owners, agg_names): (&[usize], &[String]) = match &unit_grouping {
+                Some((unit_owners, unit_names)) => (unit_owners.as_slice(), unit_names.as_slice()),
+                None => (owners.as_slice(), scope.indices.as_slice()),
+            };
             let partial = quorix_agg::execute_partial(
                 tree,
                 segments,
                 sec,
                 Some(breakers),
-                &unit_owners,
-                &unit_names,
+                agg_owners,
+                agg_names,
                 matches,
                 score_of,
             )?;
@@ -13150,7 +13211,7 @@ impl SingleNodeEngine {
                 pipeline_telemetry: None,
                 profile: None,
                 hit_extras: Vec::new(),
-                terminated_early: false,
+                terminated_early: None,
                 omit_hit_id: false,
                 suggest_json: None,
                 failures: Vec::new(),

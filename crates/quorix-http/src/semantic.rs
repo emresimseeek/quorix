@@ -845,6 +845,7 @@ struct DocWorkCtx<'a> {
     parts: &'a [&'a str],
     pending: &'a mut Vec<PendingWorkItem>,
     cleanups: &'a mut Vec<InfoCleanup>,
+    skip_empty: bool,
 }
 
 struct PendingWorkItem {
@@ -901,6 +902,15 @@ fn collect_doc_work_obj(
                 Ok(())
             }
             Some(IngestValue::Str(text)) => {
+                if text.trim().is_empty() && ctx.skip_empty {
+                    if info_val_opt.is_some() {
+                        ctx.cleanups.push(InfoCleanup::Remove(path_with_leaf(
+                            current_path,
+                            &ctx.spec.info_leaf,
+                        )));
+                    }
+                    return Ok(());
+                }
                 let unchanged = prev_val_opt == val_opt
                     && info_val_opt.is_some()
                     && info_val_opt == prev_info_val_opt
@@ -978,6 +988,14 @@ fn collect_doc_work_obj(
                             }
                         }
                         IngestValue::Str(text) => {
+                            if text.trim().is_empty() && ctx.skip_empty {
+                                if info_elem.is_some_and(|v| !matches!(v, IngestValue::Null)) {
+                                    let mut p = path_with_leaf(current_path, &ctx.spec.info_leaf);
+                                    p.push(PathSeg::Index(i));
+                                    ctx.cleanups.push(InfoCleanup::SetNull(p));
+                                }
+                                continue;
+                            }
                             let unchanged = prev_item == Some(item)
                                 && info_elem.is_some()
                                 && info_elem == prev_info_elem
@@ -1257,7 +1275,7 @@ pub(crate) fn apply_semantic_fields_batch(
     ml_state: &MlHttpState,
     docs: &mut [IngestDoc],
     errors: &mut [Option<QuorixError>],
-    provider: &dyn NeuralInferenceProvider,
+    provider: Option<&dyn NeuralInferenceProvider>,
 ) {
     let positions: Vec<usize> = (0..docs.len()).collect();
     apply_semantic_fields_subset(mapping, ml_state, docs, errors, &positions, provider);
@@ -1271,7 +1289,7 @@ pub(crate) fn apply_semantic_fields_subset(
     docs: &mut [IngestDoc],
     errors: &mut [Option<QuorixError>],
     positions: &[usize],
-    provider: &dyn NeuralInferenceProvider,
+    provider: Option<&dyn NeuralInferenceProvider>,
 ) {
     let mut specs = Vec::new();
     collect_semantic_specs("", &mapping.fields, &mut specs);
@@ -1315,7 +1333,7 @@ pub(crate) fn apply_semantic_fields_update(
     ml_state: &MlHttpState,
     doc: &mut IngestDoc,
     prev_source: Option<&BTreeMap<String, IngestValue>>,
-    provider: &dyn NeuralInferenceProvider,
+    provider: Option<&dyn NeuralInferenceProvider>,
     before_model: Option<&mut dyn FnMut() -> QuorixResult<()>>,
 ) -> QuorixResult<bool> {
     let mut specs = Vec::new();
@@ -1362,7 +1380,7 @@ fn run_semantic_sub_batch<'a>(
     single_prev: Option<&BTreeMap<String, IngestValue>>,
     models: &mut HashMap<&'a str, Result<ResolvedModel, QuorixError>>,
     remaining_fallback: &mut usize,
-    provider: &dyn NeuralInferenceProvider,
+    provider: Option<&dyn NeuralInferenceProvider>,
     mut before_model: Option<&mut dyn FnMut() -> QuorixResult<()>>,
 ) -> bool {
     let mut pending: Vec<PendingWorkItem> = Vec::new();
@@ -1391,6 +1409,7 @@ fn run_semantic_sub_batch<'a>(
                 parts: &spec_parts[spec_idx],
                 pending: &mut pending,
                 cleanups: &mut doc_cleanups,
+                skip_empty: provider.is_none(),
             };
             if let Err(err) =
                 collect_doc_work_obj(&docs[doc_idx].source, prev_map, 0, &mut path_buf, &mut ctx)
@@ -1440,6 +1459,16 @@ fn run_semantic_sub_batch<'a>(
     if pending.is_empty() {
         return modified;
     }
+
+    let Some(provider) = provider else {
+        for item in &pending {
+            if errors[item.doc_idx].is_none() {
+                let model_id = specs[item.spec_idx].model_id.as_str();
+                errors[item.doc_idx] = Some(quorix_search::model_unavailable_error(model_id));
+            }
+        }
+        return modified;
+    };
 
     // Deduplicate unique chunk texts per model into dense integer ids.
     let mut model_index_map: HashMap<&'a str, usize> = HashMap::new();
@@ -1825,6 +1854,71 @@ pub(crate) fn query_needs_dense_embedding_for_mapping(
     }
 }
 
+/// Returns the `model_id` of the first `Query::Neural` node in `query`, resolving semantic field
+/// defaults from `mapping` when supplied.
+#[must_use]
+pub(crate) fn first_neural_model_id(
+    query: &Query,
+    mapping: Option<&IndexMapping>,
+) -> Option<String> {
+    match query {
+        Query::Neural(q) => {
+            if let Some(mid) = q.model_id.as_deref().filter(|s| !s.is_empty()) {
+                return Some(mid.to_owned());
+            }
+            if let Some(field) = mapping.and_then(|m| m.get_field_path(&q.field))
+                && field.field_type == FieldType::Semantic
+                && let Some(mid) =
+                    semantic_search_model_id(field).or_else(|| semantic_model_id(field))
+            {
+                return Some(mid.to_owned());
+            }
+            q.filter
+                .as_deref()
+                .and_then(|f| first_neural_model_id(f, mapping))
+        }
+        Query::Bool(b) => b
+            .must
+            .iter()
+            .chain(&b.filter)
+            .chain(&b.should)
+            .chain(&b.must_not)
+            .find_map(|c| first_neural_model_id(c, mapping)),
+        Query::ConstantScore(cs) => first_neural_model_id(&cs.filter, mapping),
+        Query::Boosting(b) => first_neural_model_id(&b.positive, mapping)
+            .or_else(|| first_neural_model_id(&b.negative, mapping)),
+        Query::DisMax(dm) => dm
+            .queries
+            .iter()
+            .find_map(|c| first_neural_model_id(c, mapping)),
+        Query::FunctionScore(fs) => first_neural_model_id(&fs.query, mapping).or_else(|| {
+            fs.functions.iter().find_map(|f| {
+                f.filter
+                    .as_ref()
+                    .and_then(|c| first_neural_model_id(c, mapping))
+            })
+        }),
+        Query::Hybrid(h) => h
+            .queries
+            .iter()
+            .find_map(|c| first_neural_model_id(c, mapping))
+            .or_else(|| {
+                h.filter
+                    .as_deref()
+                    .and_then(|f| first_neural_model_id(f, mapping))
+            }),
+        Query::Pinned(p) => first_neural_model_id(&p.organic, mapping),
+        Query::Nested(n) => first_neural_model_id(&n.query, mapping),
+        Query::HasChild(hc) => first_neural_model_id(&hc.query, mapping),
+        Query::HasParent(hp) => first_neural_model_id(&hp.query, mapping),
+        Query::Knn(k) => k
+            .filter
+            .as_deref()
+            .and_then(|f| first_neural_model_id(f, mapping)),
+        _ => None,
+    }
+}
+
 /// Rewrites every `Query::Neural` targeting a `FieldType::Semantic` field in `mapping` into
 /// `Query::Knn` (dense) or `Query::NeuralSparse` (sparse), wrapping in `Query::Nested` with
 /// `score_mode: max` when chunking is enabled.
@@ -1834,7 +1928,7 @@ pub(crate) fn rewrite_semantic_neural_for_mapping(
     query: &Query,
     mapping: &IndexMapping,
     dense_provider: Option<&dyn EmbeddingProvider>,
-    sparse_provider: &dyn NeuralInferenceProvider,
+    sparse_provider: Option<&dyn NeuralInferenceProvider>,
     cache: &mut SemanticQueryCache,
 ) -> QuorixResult<(Query, usize)> {
     match query {
@@ -2055,7 +2149,7 @@ fn rewrite_one_semantic_neural(
     field: &FieldMapping,
     mapping: &IndexMapping,
     dense_provider: Option<&dyn EmbeddingProvider>,
-    sparse_provider: &dyn NeuralInferenceProvider,
+    sparse_provider: Option<&dyn NeuralInferenceProvider>,
     cache: &mut SemanticQueryCache,
 ) -> QuorixResult<(Query, usize)> {
     let info_path = semantic_info_field_path(&q.field, field);
@@ -2096,11 +2190,8 @@ fn rewrite_one_semantic_neural(
 
     match emb_field.field_type {
         FieldType::KnnVector => {
-            let provider = dense_provider.ok_or_else(|| {
-                illegal(
-                    "[neural] query requires a configured EmbeddingProvider or NeuralInferenceProvider",
-                )
-            })?;
+            let provider = dense_provider
+                .ok_or_else(|| quorix_search::model_unavailable_error(search_model_id))?;
             let (rewritten_filter, filter_count) = match q.filter.as_deref() {
                 Some(f) => {
                     let (rw, c) = rewrite_semantic_neural_for_mapping(
@@ -2211,6 +2302,8 @@ fn rewrite_one_semantic_neural(
                     "Invalid neural query: query_text field can not be empty",
                 ));
             }
+            let sparse_provider = sparse_provider
+                .ok_or_else(|| quorix_search::model_unavailable_error(search_model_id))?;
             let key = (search_model_id.to_owned(), text.to_owned());
             let tokens = if let Some(cached) = cache.sparse.get(&key) {
                 cached.clone()

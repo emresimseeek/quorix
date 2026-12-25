@@ -3424,8 +3424,9 @@ pub fn write_search_response(
     write_u64(out, resp.took_ms);
     out.extend_from_slice(b",\"timed_out\":");
     write_bool(out, resp.timed_out);
-    if result.terminated_early {
-        out.extend_from_slice(b",\"terminated_early\":true");
+    if let Some(terminated_early) = result.terminated_early {
+        out.extend_from_slice(b",\"terminated_early\":");
+        write_bool(out, terminated_early);
     }
     if result.num_reduce_phases != 1 {
         out.extend_from_slice(b",\"num_reduce_phases\":");
@@ -3815,7 +3816,7 @@ mod tests {
             pipeline_telemetry: None,
             profile: None,
             hit_extras: vec![Some(extras)],
-            terminated_early: false,
+            terminated_early: None,
             omit_hit_id: false,
             suggest_json: None,
             failures: Vec::new(),

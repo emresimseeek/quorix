@@ -245,18 +245,20 @@ impl DerivedOverlaySegment {
             });
         }
         let live: EffectiveLiveDocs<'_> = self.inner.effective_live_docs(sec);
+        let block_join = self.inner.block_join(sec);
+        let root_parents = block_join.as_ref().and_then(|bj| bj.parent_bitset(0));
         let mut eval = DerivedFieldEvaluator::compile(slot.name.as_str(), slot.spec.clone())?;
         let needs_source = eval.references_source();
         let ty = slot.spec.field_type;
         let name = slot.name.as_str();
 
-        // Pass one: the values of every live document.
+        // Pass one: the values of every live root document (nested child docs are skipped).
         let mut per_doc: Vec<Vec<serde_json::Value>> = Vec::with_capacity(max_doc as usize);
         let mut chunk_start = 0u32;
         while chunk_start < max_doc {
             let chunk_end = (chunk_start + 512).min(max_doc);
             let doc_ids: Vec<u32> = (chunk_start..chunk_end)
-                .filter(|d| live.is_live(*d))
+                .filter(|&d| live.is_live(d) && root_parents.is_none_or(|pb| pb.is_parent(d)))
                 .collect();
             let sources: Vec<Option<Bytes>> = if needs_source && !doc_ids.is_empty() {
                 block_on_ready(self.inner.fetch_stored_sources(&doc_ids, sec))?
