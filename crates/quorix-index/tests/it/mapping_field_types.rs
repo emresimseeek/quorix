@@ -282,7 +282,7 @@ fn specialized_codecs_and_unsigned_long_precision() {
                 "price": { "type": "scaled_float", "scaling_factor": 100 },
                 "small_b": { "type": "byte" },
                 "small_s": { "type": "short" },
-                "tc": { "type": "token_count" },
+                "tc": { "type": "token_count", "analyzer": "standard" },
                 "ver": { "type": "version" },
                 "blob": { "type": "binary", "doc_values": true },
                 "env": { "type": "constant_keyword", "value": "prod" },
