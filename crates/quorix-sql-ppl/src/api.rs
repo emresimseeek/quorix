@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use quorix_common::{BreakerKind, CircuitBreakerRegistry, MemoryReservation, QuorixResult};
+use quorix_common::{
+    BreakerKind, CircuitBreakerRegistry, MemoryReservation, QuorixError, QuorixResult,
+};
 
 use datafusion::arrow::array::{
     Array, ArrayRef, BooleanArray, Date32Array, Date64Array, DictionaryArray, Float32Array,
