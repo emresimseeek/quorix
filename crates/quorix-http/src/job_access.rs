@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use hyper::body::Bytes;
-use quorix_common::{NodeId, QuorixError, QuorixResult, SecurityContext};
+use quorix_common::{NodeId, QuorixError, SecurityContext};
 use serde_json::Value;
 
 use crate::cluster_service::{NODE_USER_HEADER, NodeHttpRequest};
@@ -287,81 +287,208 @@ pub(crate) fn delete_by_query(
 pub(crate) struct DataStats {
     pub docs: u64,
     pub size_bytes: u64,
+    pub max_primary_shard_size_bytes: u64,
     pub segments: u64,
 }
 
-/// Document count, size and segments of `index`, read on the node that holds the primary.
+/// Document count, sizes and segments of `index`, summed across primary shards via the cluster
+/// forwarder when not held locally. Bypasses the `STUCK` cache and never pins a possibly stale
+/// primary from cluster state.
 pub(crate) fn data_stats(engine: &SingleNodeEngine, index: &str) -> Option<DataStats> {
+    let state = engine.metadata_store().current_state();
+    let meta = state.index_by_name(index)?;
+    let expected_shards = if meta.is_split() {
+        meta.unit_count()
+    } else {
+        meta.settings.number_of_shards.max(1)
+    };
     if is_local(engine, index, Access::Read) {
         let stats = engine.index_stats(index).ok()?;
+        let max_primary_shard_size_bytes = if meta.is_split() {
+            engine
+                .unit_copy_sizes(index)
+                .ok()
+                .and_then(|units| units.into_iter().map(|(_, _, _, store)| store).max())
+                .unwrap_or(0)
+        } else {
+            stats.store_size_bytes / u64::from(expected_shards.max(1))
+        };
         return Some(DataStats {
             docs: stats.docs_count.saturating_add(stats.pending_docs),
             size_bytes: stats.store_size_bytes,
+            max_primary_shard_size_bytes,
             segments: stats.segments_count,
         });
     }
-    let state = engine.metadata_store().current_state();
-    let meta = state.index_by_name(index)?;
-    let primary = if meta.is_split() {
-        None
-    } else {
-        Some(meta.allocation.primary.clone()?)
-    };
     let path = format!(
-        "/{}/_stats/docs,store,segments?level=indices",
+        "/{}/_stats/docs,store,segments?level=shards",
         encode_expression(index)
     );
     let unrestricted = SecurityContext::unrestricted();
-    let answer = send(
-        engine,
-        index,
-        primary.as_ref(),
-        job_request("GET", path, Vec::new(), &unrestricted),
-    )
-    .ok()?;
-    let at = |pointer: &str| {
-        answer
-            .pointer(&format!("/indices/{index}/primaries{pointer}"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-    };
-    Some(DataStats {
-        docs: at("/docs/count"),
-        size_bytes: at("/store/size_in_bytes"),
-        segments: at("/segments/count"),
-    })
+    let answer = engine
+        .cluster()
+        .job_http(None, job_request("GET", path, Vec::new(), &unrestricted))
+        .ok()?;
+    if !(200..300).contains(&answer.status) {
+        return None;
+    }
+    let body: Value = serde_json::from_slice(&answer.body).ok()?;
+    parse_primary_data_stats(&body, index, expected_shards).ok()
+}
+
+/// Distinguishes a missing primary shard (which can resolve once a newer cluster state arrives)
+/// from other failures when gathering rollover statistics.
+#[derive(Debug)]
+pub(crate) enum PrimaryStatsError {
+    MissingPrimary(QuorixError),
+    Other(QuorixError),
+}
+
+impl PrimaryStatsError {
+    pub(crate) fn into_error(self) -> QuorixError {
+        match self {
+            Self::MissingPrimary(err) | Self::Other(err) => err,
+        }
+    }
 }
 
 /// Returns `(docs, total_primary_store_bytes, max_primary_shard_store_bytes)` summed across all
-/// `expected_shards` primary shards of `index` via the cluster forwarder. Fails closed if any
-/// shard failed or any primary shard is missing from the reply.
-pub(crate) fn primary_shard_stats(
+/// `expected_shards` primary shards of `index` via the cluster forwarder, bounded by `timeout`.
+/// Fails closed if any shard failed or any primary shard is missing from the reply, and bypasses
+/// the background-job `STUCK` cache so a failover to a new primary can be queried immediately.
+pub(crate) fn primary_shard_stats_with_timeout(
     engine: &SingleNodeEngine,
     index: &str,
     expected_shards: u32,
-) -> QuorixResult<(u64, u64, u64)> {
+    timeout: Duration,
+) -> Result<(u64, u64, u64), PrimaryStatsError> {
     let path = format!(
         "/{}/_stats/docs,store?level=shards",
         encode_expression(index)
     );
     let unrestricted = SecurityContext::unrestricted();
-    let answer = send(
-        engine,
-        index,
-        None,
-        job_request("GET", path, Vec::new(), &unrestricted),
-    )
-    .map_err(|reason| QuorixError::ServiceUnavailable {
-        reason: format!("rollover stats for [{index}] failed: {reason}"),
+    let mut request = job_request("GET", path, Vec::new(), &unrestricted);
+    request.timeout = timeout;
+    let answer = engine.cluster().job_http(None, request).map_err(|err| {
+        PrimaryStatsError::Other(QuorixError::ServiceUnavailable {
+            reason: format!("rollover stats for [{index}] failed: {err}"),
+        })
     })?;
-    parse_primary_shard_stats(&answer, index, expected_shards)
+    let body: Value = serde_json::from_slice(&answer.body).unwrap_or(Value::Null);
+    if !(200..300).contains(&answer.status) {
+        return Err(PrimaryStatsError::Other(QuorixError::ServiceUnavailable {
+            reason: format!(
+                "rollover stats for [{index}] failed: {}",
+                reason_of(answer.status, &body)
+            ),
+        }));
+    }
+    parse_primary_shard_stats_typed(&body, index, expected_shards)
 }
 
+#[cfg(test)]
 fn parse_primary_shard_stats(
     answer: &Value,
     index: &str,
     expected_shards: u32,
-) -> QuorixResult<(u64, u64, u64)> {
+) -> quorix_common::QuorixResult<(u64, u64, u64)> {
+    parse_primary_shard_stats_typed(answer, index, expected_shards)
+        .map_err(PrimaryStatsError::into_error)
+}
+
+fn parse_primary_data_stats(
+    answer: &Value,
+    index: &str,
+    expected_shards: u32,
+) -> Result<DataStats, PrimaryStatsError> {
+    let mut docs = 0u64;
+    let mut size_bytes = 0u64;
+    let mut max_primary_shard_size_bytes = 0u64;
+    let mut segments = 0u64;
+    visit_primary_shards(answer, index, expected_shards, |shard, primary| {
+        let incomplete = |reason: String| QuorixError::ServiceUnavailable {
+            reason: format!("stats for [{index}] are incomplete: {reason}"),
+        };
+        let d = primary
+            .pointer("/docs/count")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                PrimaryStatsError::Other(incomplete(format!(
+                    "missing docs count for primary shard [{shard}]"
+                )))
+            })?;
+        let s = primary
+            .pointer("/store/size_in_bytes")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                PrimaryStatsError::Other(incomplete(format!(
+                    "missing store size for primary shard [{shard}]"
+                )))
+            })?;
+        let segs = primary
+            .pointer("/segments/count")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                PrimaryStatsError::Other(incomplete(format!(
+                    "missing segments count for primary shard [{shard}]"
+                )))
+            })?;
+        docs = docs.saturating_add(d);
+        size_bytes = size_bytes.saturating_add(s);
+        max_primary_shard_size_bytes = max_primary_shard_size_bytes.max(s);
+        segments = segments.saturating_add(segs);
+        Ok(())
+    })?;
+    Ok(DataStats {
+        docs,
+        size_bytes,
+        max_primary_shard_size_bytes,
+        segments,
+    })
+}
+
+fn parse_primary_shard_stats_typed(
+    answer: &Value,
+    index: &str,
+    expected_shards: u32,
+) -> Result<(u64, u64, u64), PrimaryStatsError> {
+    let mut docs = 0u64;
+    let mut store = 0u64;
+    let mut max_shard = 0u64;
+    visit_primary_shards(answer, index, expected_shards, |shard, primary| {
+        let incomplete = |reason: String| QuorixError::ServiceUnavailable {
+            reason: format!("rollover stats for [{index}] are incomplete: {reason}"),
+        };
+        let d = primary
+            .pointer("/docs/count")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                PrimaryStatsError::Other(incomplete(format!(
+                    "missing docs count for primary shard [{shard}]"
+                )))
+            })?;
+        let s = primary
+            .pointer("/store/size_in_bytes")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                PrimaryStatsError::Other(incomplete(format!(
+                    "missing store size for primary shard [{shard}]"
+                )))
+            })?;
+        docs = docs.saturating_add(d);
+        store = store.saturating_add(s);
+        max_shard = max_shard.max(s);
+        Ok(())
+    })?;
+    Ok((docs, store, max_shard))
+}
+
+fn visit_primary_shards(
+    answer: &Value,
+    index: &str,
+    expected_shards: u32,
+    mut on_primary: impl FnMut(u32, &Value) -> Result<(), PrimaryStatsError>,
+) -> Result<(), PrimaryStatsError> {
     let incomplete = |reason: String| QuorixError::ServiceUnavailable {
         reason: format!("rollover stats for [{index}] are incomplete: {reason}"),
     };
@@ -374,38 +501,34 @@ fn parse_primary_shard_stats(
         .and_then(Value::as_array)
         .is_some_and(|list| !list.is_empty());
     if failed > 0 || has_failures {
-        return Err(incomplete(format!("{failed} shard(s) failed")));
+        return Err(PrimaryStatsError::Other(incomplete(format!(
+            "{failed} shard(s) failed"
+        ))));
     }
     let shards = answer
         .pointer(&format!("/indices/{index}/shards"))
         .and_then(Value::as_object)
-        .ok_or_else(|| incomplete("missing shard-level stats".to_owned()))?;
-    let mut docs = 0u64;
-    let mut store = 0u64;
-    let mut max_shard = 0u64;
+        .ok_or_else(|| {
+            PrimaryStatsError::MissingPrimary(incomplete("missing shard-level stats".to_owned()))
+        })?;
     for shard in 0..expected_shards {
         let key = shard.to_string();
-        let copies = shards
-            .get(&key)
-            .and_then(Value::as_array)
-            .ok_or_else(|| incomplete(format!("missing primary shard [{shard}]")))?;
+        let copies = shards.get(&key).and_then(Value::as_array).ok_or_else(|| {
+            PrimaryStatsError::MissingPrimary(incomplete(format!(
+                "missing primary shard [{shard}]"
+            )))
+        })?;
         let primary = copies
             .iter()
             .find(|copy| copy.pointer("/routing/primary").and_then(Value::as_bool) == Some(true))
-            .ok_or_else(|| incomplete(format!("missing primary shard [{shard}]")))?;
-        let d = primary
-            .pointer("/docs/count")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| incomplete(format!("missing docs count for primary shard [{shard}]")))?;
-        let s = primary
-            .pointer("/store/size_in_bytes")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| incomplete(format!("missing store size for primary shard [{shard}]")))?;
-        docs = docs.saturating_add(d);
-        store = store.saturating_add(s);
-        max_shard = max_shard.max(s);
+            .ok_or_else(|| {
+                PrimaryStatsError::MissingPrimary(incomplete(format!(
+                    "missing primary shard [{shard}]"
+                )))
+            })?;
+        on_primary(shard, primary)?;
     }
-    Ok((docs, store, max_shard))
+    Ok(())
 }
 
 /// When `index` was created, in milliseconds since the epoch, from its settings.
@@ -480,5 +603,169 @@ mod tests {
             "indices": {"orders": {"primaries": {"docs": {"count": 15}, "store": {"size_in_bytes": 200}}}}
         });
         assert!(parse_primary_shard_stats(&fallback_only, "orders", 2).is_err());
+    }
+
+    #[test]
+    fn parse_primary_data_stats_sums_primaries_and_picks_max_shard_size() {
+        let complete = json!({
+            "_shards": {"total": 2, "successful": 2, "failed": 0},
+            "indices": {
+                "orders": {
+                    "shards": {
+                        "0": [
+                            {"routing": {"primary": false}, "docs": {"count": 99}, "store": {"size_in_bytes": 999}, "segments": {"count": 9}},
+                            {"routing": {"primary": true}, "docs": {"count": 10}, "store": {"size_in_bytes": 120}, "segments": {"count": 2}}
+                        ],
+                        "1": [
+                            {"routing": {"primary": true}, "docs": {"count": 5}, "store": {"size_in_bytes": 300}, "segments": {"count": 3}}
+                        ]
+                    }
+                }
+            }
+        });
+        let stats = parse_primary_data_stats(&complete, "orders", 2).expect("complete");
+        assert_eq!(stats.docs, 15);
+        assert_eq!(stats.size_bytes, 420);
+        assert_eq!(stats.max_primary_shard_size_bytes, 300);
+        assert_eq!(stats.segments, 5);
+    }
+
+    #[test]
+    fn data_stats_routes_without_pinning_primary_or_caching_stuck_failures() {
+        use crate::cluster_service::{ClusterService, NodeHttpResponse};
+        use quorix_common::{
+            BoxFuture, ClusterNode, ClusterStateDelta, IndexMapping, IndexSettings, IndexUuid,
+        };
+        use std::collections::VecDeque;
+        use std::sync::Arc;
+
+        struct ScriptedCluster {
+            local_id: NodeId,
+            targets: Mutex<Vec<Option<NodeId>>>,
+            replies: Mutex<VecDeque<Result<NodeHttpResponse, QuorixError>>>,
+        }
+
+        impl ClusterService for ScriptedCluster {
+            fn is_clustered(&self) -> bool {
+                true
+            }
+            fn local_node_id(&self) -> NodeId {
+                self.local_id.clone()
+            }
+            fn cluster_manager(&self) -> Option<NodeId> {
+                Some(self.local_id.clone())
+            }
+            fn node_http(
+                &self,
+                _node: &NodeId,
+                _request: NodeHttpRequest,
+            ) -> BoxFuture<'_, Result<NodeHttpResponse, QuorixError>> {
+                Box::pin(std::future::ready(Err(QuorixError::ServiceUnavailable {
+                    reason: "unexpected node_http".to_owned(),
+                })))
+            }
+            fn job_http(
+                &self,
+                node: Option<&NodeId>,
+                _request: NodeHttpRequest,
+            ) -> Result<NodeHttpResponse, QuorixError> {
+                self.targets.lock().unwrap().push(node.cloned());
+                self.replies
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("scripted reply")
+            }
+        }
+
+        let mgr: NodeId = "mgr".parse().unwrap();
+        let n1: NodeId = "n1".parse().unwrap();
+        let n2: NodeId = "n2".parse().unwrap();
+        let cluster = Arc::new(ScriptedCluster {
+            local_id: mgr.clone(),
+            targets: Mutex::new(Vec::new()),
+            replies: Mutex::new(VecDeque::new()),
+        });
+        let engine = SingleNodeEngine::new().expect("engine");
+        let store = engine.metadata_store();
+        for (id, raft_id, roles) in [
+            (&mgr, 1u64, vec!["cluster_manager".to_owned()]),
+            (&n1, 2u64, vec!["data".to_owned()]),
+            (&n2, 3u64, vec!["data".to_owned()]),
+        ] {
+            store
+                .apply_delta_sync(ClusterStateDelta::NodeJoined {
+                    node: ClusterNode {
+                        id: id.clone(),
+                        raft_id,
+                        name: id.as_str().to_owned(),
+                        control_addr: "127.0.0.1:1".to_owned(),
+                        data_addr: "127.0.0.1:9300".to_owned(),
+                        http_addr: "127.0.0.1:9200".to_owned(),
+                        roles,
+                        attributes: BTreeMap::new(),
+                        version: "3.10.1".to_owned(),
+                        present: true,
+                        placement_version: quorix_common::HISTORY_PLACEMENT_VERSION,
+                        process_id: id.as_str().to_owned(),
+                    },
+                })
+                .expect("join");
+        }
+        let target_idx = "ds-failover-stats";
+        store
+            .apply_delta_sync(ClusterStateDelta::CreateIndex {
+                uuid: IndexUuid::from_bytes([7; 16]),
+                name: target_idx.to_owned(),
+                settings: IndexSettings {
+                    number_of_shards: 1,
+                    number_of_replicas: 1,
+                    ..IndexSettings::default()
+                },
+                mapping: IndexMapping::default(),
+                shards: Vec::new(),
+                primary_terms: Vec::new(),
+            })
+            .expect("create");
+        engine.set_cluster(Arc::clone(&cluster) as Arc<dyn ClusterService>);
+
+        // First call fails as if the old primary just went down.
+        cluster
+            .replies
+            .lock()
+            .unwrap()
+            .push_back(Err(QuorixError::ServiceUnavailable {
+                reason: "primary moved".to_owned(),
+            }));
+        assert!(data_stats(&engine, target_idx).is_none());
+
+        // Immediate retry must NOT be suppressed by the 30s STUCK cache and must still pass None.
+        let body = serde_json::json!({
+            "_shards": {"total": 1, "successful": 1, "failed": 0},
+            "indices": {
+                target_idx: {
+                    "shards": {
+                        "0": [
+                            {"routing": {"primary": true}, "docs": {"count": 4}, "store": {"size_in_bytes": 512}, "segments": {"count": 2}}
+                        ]
+                    }
+                }
+            }
+        });
+        cluster
+            .replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(NodeHttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: serde_json::to_vec(&body).unwrap().into(),
+            }));
+        let stats = data_stats(&engine, target_idx).expect("retry succeeds immediately");
+        assert_eq!(stats.docs, 4);
+        assert_eq!(stats.size_bytes, 512);
+        assert_eq!(stats.max_primary_shard_size_bytes, 512);
+        assert_eq!(stats.segments, 2);
+        assert_eq!(*cluster.targets.lock().unwrap(), vec![None, None]);
     }
 }

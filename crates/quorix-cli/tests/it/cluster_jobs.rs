@@ -665,3 +665,444 @@ async fn a_change_of_the_manager_loses_no_run_and_repeats_none() {
     .await;
     s.cluster.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ism_policy_rolls_over_aliases_that_the_manager_does_not_hold() {
+    let s = setup("job-ism-rollover").await;
+    s.ok(
+        s.manager,
+        "PUT",
+        "/_cluster/settings",
+        json!({"persistent": {
+            "plugins.index_state_management.job_interval": 1,
+            "plugins.index_state_management.jitter": 0}}),
+    )
+    .await;
+    s.ok(
+        s.manager,
+        "PUT",
+        "/roll-000001",
+        json!({
+            "settings": {
+                "number_of_shards": 1,
+                "number_of_replicas": 0,
+                "index.routing.allocation.include._name": s.holder,
+                "plugins.index_state_management.rollover_alias": "roll"
+            },
+            "aliases": {"roll": {"is_write_index": true}}
+        }),
+    )
+    .await;
+    s.cluster.wait_in_sync("roll-000001", 1).await;
+    s.fill("roll-000001", &[json!({"m": 1}), json!({"m": 2})])
+        .await;
+
+    s.ok(
+        s.manager,
+        "PUT",
+        "/sroll-000001",
+        json!({
+            "settings": {
+                "number_of_shards": 2,
+                "number_of_replicas": 1,
+                "plugins.index_state_management.rollover_alias": "sroll"
+            },
+            "aliases": {"sroll": {"is_write_index": true}}
+        }),
+    )
+    .await;
+    wait_for("sroll-000001 green", || async {
+        let (st, health) = s
+            .call(
+                s.manager,
+                "GET",
+                "/_cluster/health/sroll-000001",
+                &Value::Null,
+            )
+            .await;
+        st == 200 && health["status"] == "green"
+    })
+    .await;
+    s.fill("sroll-000001", &[json!({"m": 1}), json!({"m": 2})])
+        .await;
+
+    s.ok(
+        s.manager,
+        "PUT",
+        "/_plugins/_ism/policies/roll_it",
+        json!({"policy": {
+            "description": "rollover",
+            "default_state": "hot",
+            "states": [{
+                "name": "hot",
+                "actions": [{"rollover": {"min_doc_count": 2}}],
+                "transitions": []
+            }]
+        }}),
+    )
+    .await;
+    for idx in ["roll-000001", "sroll-000001"] {
+        let added = s
+            .ok(
+                s.holder,
+                "POST",
+                &format!("/_plugins/_ism/add/{idx}"),
+                json!({"policy_id": "roll_it"}),
+            )
+            .await;
+        assert_eq!(added["updated_indices"], 1, "{idx}: {added}");
+    }
+    s.drive_until(
+        "both aliases rolled over everywhere",
+        wall_ms(),
+        MINUTE,
+        &["/_plugins/_ism/explain", "/_alias/roll", "/_alias/sroll"],
+        || async {
+            let mut ok = true;
+            for name in s.cluster.alive() {
+                let (st1, _) = s.call(name, "HEAD", "/roll-000002", &Value::Null).await;
+                let (st2, _) = s.call(name, "HEAD", "/sroll-000002", &Value::Null).await;
+                ok &= st1 == 200 && st2 == 200;
+            }
+            ok
+        },
+    )
+    .await;
+    let roll_write = s.ok(s.manager, "GET", "/_alias/roll", Value::Null).await;
+    assert_eq!(
+        roll_write["roll-000002"]["aliases"]["roll"]["is_write_index"],
+        true
+    );
+    let sroll_write = s.ok(s.manager, "GET", "/_alias/sroll", Value::Null).await;
+    assert_eq!(
+        sroll_write["sroll-000002"]["aliases"]["sroll"]["is_write_index"],
+        true
+    );
+    s.cluster.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_node_gives_matching_answers_when_copies_live_elsewhere() {
+    let s = setup("job-node-parity").await;
+    let other = s
+        .cluster
+        .alive()
+        .into_iter()
+        .find(|n| *n != s.manager && *n != s.holder)
+        .expect("non-holder data node");
+
+    s.ok(
+        s.manager,
+        "PUT",
+        "/single",
+        json!({
+            "settings": {
+                "number_of_shards": 1,
+                "number_of_replicas": 0,
+                "index.routing.allocation.include._name": s.holder,
+                "analysis": {
+                    "analyzer": {
+                        "custom_sw": {"type": "custom", "tokenizer": "standard", "filter": ["lowercase"]}
+                    }
+                }
+            },
+            "mappings": {
+                "properties": {
+                    "title": {"type": "text", "analyzer": "custom_sw"},
+                    "suggest_f": {"type": "completion"},
+                    "vec": {"type": "knn_vector", "dimension": 2}
+                }
+            }
+        }),
+    )
+    .await;
+    s.cluster.wait_in_sync("single", 1).await;
+    s.fill(
+        "single",
+        &[
+            json!({"title": "Hello Alpha", "suggest_f": {"input": ["alpha"]}, "vec": [1.0, 0.0]}),
+            json!({"title": "Hello Beta", "suggest_f": {"input": ["beta"]}, "vec": [0.0, 1.0]}),
+        ],
+    )
+    .await;
+
+    s.ok(
+        s.manager,
+        "PUT",
+        "/replicated",
+        json!({
+            "settings": {"number_of_shards": 1, "number_of_replicas": 1},
+            "mappings": {"properties": {"title": {"type": "text"}}}
+        }),
+    )
+    .await;
+    s.cluster.wait_in_sync("replicated", 2).await;
+    s.fill("replicated", &[json!({"title": "rep doc"})]).await;
+
+    s.ok(
+        s.manager,
+        "PUT",
+        "/_index_template/pds-tpl",
+        json!({
+            "index_patterns": ["pds*"],
+            "data_stream": {},
+            "template": {
+                "settings": {
+                    "number_of_shards": 1,
+                    "number_of_replicas": 0,
+                    "index.routing.allocation.include._name": s.holder
+                }
+            }
+        }),
+    )
+    .await;
+    s.ok(s.manager, "PUT", "/_data_stream/pds", Value::Null)
+        .await;
+    s.ok(
+        s.manager,
+        "POST",
+        "/pds/_doc?refresh=true",
+        json!({"@timestamp": "2026-01-01T00:00:00Z", "m": "one"}),
+    )
+    .await;
+    // Empty data stream reports maximum_timestamp == 0.
+    s.ok(s.manager, "PUT", "/_data_stream/pds_empty", Value::Null)
+        .await;
+    // Split 2s/1r data stream spreads primaries across holder and other, while manager holds none.
+    s.ok(
+        s.manager,
+        "PUT",
+        "/_index_template/pds-split-tpl",
+        json!({
+            "index_patterns": ["psplit*"],
+            "data_stream": {},
+            "template": {
+                "settings": {"number_of_shards": 2, "number_of_replicas": 1}
+            }
+        }),
+    )
+    .await;
+    s.ok(s.manager, "PUT", "/_data_stream/psplit", Value::Null)
+        .await;
+    for (id, ts) in [
+        ("a", "2026-01-01T00:00:00Z"),
+        ("b", "2026-01-05T12:00:00Z"),
+        ("c", "2026-01-03T00:00:00Z"),
+        ("d", "2026-01-02T00:00:00Z"),
+    ] {
+        s.ok(
+            s.manager,
+            "POST",
+            &format!("/psplit/_doc?refresh=true&routing={id}"),
+            json!({"@timestamp": ts, "m": id}),
+        )
+        .await;
+    }
+    // Roll pds over to gen 2 and write a newer timestamp into the new backing index.
+    s.ok(s.manager, "POST", "/pds/_rollover", json!({})).await;
+    s.ok(
+        s.manager,
+        "POST",
+        "/pds/_doc?refresh=true",
+        json!({"@timestamp": "2026-01-04T06:30:00Z", "m": "two"}),
+    )
+    .await;
+
+    // Wait for every node to observe data0, single, replicated, and pds backing store.
+    wait_for("all indices green", || async {
+        let (st, h) = s
+            .call(s.manager, "GET", "/_cluster/health", &Value::Null)
+            .await;
+        st == 200 && h["status"] == "green"
+    })
+    .await;
+
+    // search_shards and analyze succeed on manager and excluded data node.
+    for node in [s.manager, s.holder, other] {
+        let (st, _) = s
+            .call(node, "GET", "/single/_search_shards", &Value::Null)
+            .await;
+        assert_eq!(st, 200, "search_shards on {node}");
+        let (st, _) = s
+            .call(
+                node,
+                "POST",
+                "/single/_analyze",
+                &json!({"analyzer": "custom_sw", "text": "Hello WORLD"}),
+            )
+            .await;
+        assert_eq!(st, 200, "analyze on {node}");
+        let (st, _) = s
+            .call(node, "GET", "/_plugins/_knn/warmup/single", &Value::Null)
+            .await;
+        assert_eq!(st, 200, "knn warmup on {node}");
+        let (st, _) = s
+            .call(
+                node,
+                "POST",
+                "/_plugins/_knn/clear_cache/single",
+                &Value::Null,
+            )
+            .await;
+        assert_eq!(st, 200, "knn clear_cache on {node}");
+        let (st, knn_stats) = s
+            .call(node, "GET", "/_plugins/_knn/stats", &Value::Null)
+            .await;
+        assert_eq!(st, 200, "knn stats on {node}");
+        assert_eq!(
+            knn_stats["nodes"].as_object().map(serde_json::Map::len),
+            Some(3),
+            "knn stats nodes on {node}: {knn_stats}"
+        );
+    }
+
+    // cat.count includes single (2) + replicated (1) + pds (2) + psplit (4) = 9 on every node.
+    let counts = s
+        .everywhere("GET", "/_cat/count?format=json", &Value::Null)
+        .await;
+    for (st, body) in &counts {
+        assert_eq!(*st, 200, "{body}");
+        assert_eq!(body[0]["count"], "9", "{body}");
+    }
+
+    // cat.segments returns both primary and replica rows on every node.
+    for node in [s.manager, s.holder, other] {
+        let (st, segs) = s
+            .call(
+                node,
+                "GET",
+                "/_cat/segments/replicated?format=json",
+                &Value::Null,
+            )
+            .await;
+        assert_eq!(st, 200, "{segs}");
+        let mut roles: Vec<&str> = segs
+            .as_array()
+            .expect("array")
+            .iter()
+            .filter_map(|r| r["prirep"].as_str())
+            .collect();
+        roles.sort_unstable();
+        assert_eq!(roles, vec!["p", "r"], "cat.segments on {node}: {segs}");
+    }
+
+    // Store sizes match and are non-zero across all nodes for cat.indices and data stream stats.
+    let mut cat_sizes = Vec::new();
+    let mut ds_sizes = Vec::new();
+    let mut completion_sizes = Vec::new();
+    let mut seg_counts = Vec::new();
+    for node in [s.manager, s.holder, other] {
+        let (st, ci) = s
+            .call(
+                node,
+                "GET",
+                "/_cat/indices/single?format=json&bytes=b",
+                &Value::Null,
+            )
+            .await;
+        assert_eq!(st, 200, "{ci}");
+        let sz = ci[0]["store.size"]
+            .as_str()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        assert!(sz > 0, "cat.indices store.size on {node}: {ci}");
+        cat_sizes.push(sz);
+
+        let (st, ds) = s
+            .call(node, "GET", "/_data_stream/pds/_stats", &Value::Null)
+            .await;
+        assert_eq!(st, 200, "{ds}");
+        let dsz = ds["data_streams"][0]["store_size_bytes"]
+            .as_u64()
+            .unwrap_or(0);
+        assert!(dsz > 0, "data stream stats on {node}: {ds}");
+        assert_eq!(
+            ds["data_streams"][0]["maximum_timestamp"].as_i64(),
+            Some(1_767_508_200_000),
+            "pds maximum_timestamp on {node}: {ds}"
+        );
+        ds_sizes.push(dsz);
+
+        let (st, empty_ds) = s
+            .call(node, "GET", "/_data_stream/pds_empty/_stats", &Value::Null)
+            .await;
+        assert_eq!(st, 200, "{empty_ds}");
+        assert_eq!(
+            empty_ds["data_streams"][0]["maximum_timestamp"].as_i64(),
+            Some(0),
+            "pds_empty maximum_timestamp on {node}: {empty_ds}"
+        );
+
+        let (st, split_ds) = s
+            .call(node, "GET", "/_data_stream/psplit/_stats", &Value::Null)
+            .await;
+        assert_eq!(st, 200, "{split_ds}");
+        assert_eq!(
+            split_ds["data_streams"][0]["maximum_timestamp"].as_i64(),
+            Some(1_767_614_400_000),
+            "psplit maximum_timestamp on {node}: {split_ds}"
+        );
+
+        let (st, cs) = s.call(node, "GET", "/_cluster/stats", &Value::Null).await;
+        assert_eq!(st, 200, "{cs}");
+        completion_sizes.push(
+            cs["indices"]["completion"]["size_in_bytes"]
+                .as_u64()
+                .unwrap_or(0),
+        );
+        seg_counts.push(cs["indices"]["segments"]["count"].as_u64().unwrap_or(0));
+    }
+    assert!(cat_sizes.windows(2).all(|w| w[0] == w[1]), "{cat_sizes:?}");
+    assert!(ds_sizes.windows(2).all(|w| w[0] == w[1]), "{ds_sizes:?}");
+    assert!(completion_sizes[0] > 0, "{completion_sizes:?}");
+    assert!(
+        completion_sizes.windows(2).all(|w| w[0] == w[1]),
+        "{completion_sizes:?}"
+    );
+    assert!(seg_counts[0] > 0, "{seg_counts:?}");
+    assert!(
+        seg_counts.windows(2).all(|w| w[0] == w[1]),
+        "{seg_counts:?}"
+    );
+
+    // sql.explain / ppl.explain report remote scan on both non-holder nodes (`manager` and `other`).
+    for node in [s.manager, other] {
+        let (st, sql_exp) = s
+            .call(
+                node,
+                "POST",
+                "/_plugins/_sql/_explain",
+                &json!({"query": "SELECT count(*) FROM single"}),
+            )
+            .await;
+        assert_eq!(st, 200, "{sql_exp}");
+        assert_eq!(
+            sql_exp["root"]["children"][0]["children"][0]["description"]["remote"], true,
+            "sql.explain on {node}: {sql_exp}"
+        );
+    }
+
+    // update_by_query and reindex succeed from excluded data node `other`.
+    let (st, ubq) = s
+        .call(
+            other,
+            "POST",
+            "/single/_update_by_query?refresh=true",
+            &json!({"script": {"source": "ctx._source.n = 1"}}),
+        )
+        .await;
+    assert_eq!(st, 200, "ubq on {other}: {ubq}");
+    assert_eq!(ubq["updated"], 2, "{ubq}");
+    let (st, rx) = s
+        .call(
+            other,
+            "POST",
+            "/_reindex?refresh=true",
+            &json!({"source": {"index": "single"}, "dest": {"index": "single_copy"}}),
+        )
+        .await;
+    assert_eq!(st, 200, "reindex on {other}: {rx}");
+    assert_eq!(rx["created"], 2, "{rx}");
+
+    s.cluster.shutdown().await;
+}

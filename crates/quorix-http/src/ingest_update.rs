@@ -13,7 +13,8 @@ use crate::replication::ShardAck;
 pub(crate) type UpdatePipelines = (Option<String>, Option<String>);
 
 impl SingleNodeEngine {
-    /// The pipelines of `index`, `None` when it has none. Must be called before the shard is locked.
+    /// The user ingest pipelines of `index`, `None` when it has none. Must be called before the
+    /// shard is locked.
     pub(crate) fn update_pipelines(
         &self,
         index: &str,
@@ -23,7 +24,8 @@ impl SingleNodeEngine {
         (initial.is_some() || final_p.is_some()).then_some((initial, final_p))
     }
 
-    /// Runs `pipelines` over `source`. Returns `None` when a processor dropped the document.
+    /// Runs `pipelines` over `source` (without semantic fields). Returns `None` when a processor
+    /// dropped the document.
     pub(crate) fn run_update_pipelines(
         &self,
         pipelines: &UpdatePipelines,

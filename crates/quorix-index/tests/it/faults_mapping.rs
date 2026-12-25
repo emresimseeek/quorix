@@ -353,12 +353,92 @@ fn field_names_locale_and_restricted_types() {
     assert!(legacy_rendered["properties"]["s"].get("method").is_none());
 
     let no_script = parse_mapping_body("idx", br#"{"derived":{"d":{"type":"keyword"}}}"#).unwrap();
-    assert!(!no_script.fields.contains_key("d"));
+    assert_eq!(no_script.fields["d"].field_type, FieldType::Derived);
+    let no_script_rendered: serde_json::Value =
+        serde_json::from_str(&render_mapping_json(&no_script).unwrap()).unwrap();
+    assert_eq!(no_script_rendered["derived"]["d"]["type"], "keyword");
 
     match parse_mapping_body("idx", br#"{"properties":{"s":{"type":"semantic"}}}"#).unwrap_err() {
         QuorixError::IllegalArgument { .. } => {}
         other => panic!("expected illegal_argument_exception, got {other:?}"),
     }
+}
+
+#[test]
+fn semantic_mapping_validation_and_readback() {
+    let m = parse_create_index_mapping(
+        "idx",
+        br#"{"mappings":{"properties":{
+            "d":{"type":"semantic","model_id":"m1","search_model_id":"m2","dense_embedding_config":{"method":{"name":"hnsw","engine":"lucene"}}},
+            "s":{"type":"semantic","model_id":"sp1","raw_field_type":"keyword","semantic_info_field_name":"s_info","chunking":[{"algorithm":"fixed_token_length","parameters":{"token_limit":4,"overlap_rate":0.25}},{"algorithm":"delimiter","parameters":{"delimiter":"|"}}],"sparse_encoding_config":{"prune_type":"top_k","prune_ratio":5},"skip_existing_embedding":false}
+        }}}"#,
+    )
+    .unwrap();
+    let v: serde_json::Value = serde_json::from_str(&render_mapping_json(&m).unwrap()).unwrap();
+    assert_eq!(v["properties"]["d"]["type"], "semantic");
+    assert_eq!(v["properties"]["d"]["raw_field_type"], "text");
+    assert_eq!(v["properties"]["d"]["model_id"], "m1");
+    assert_eq!(v["properties"]["d"]["search_model_id"], "m2");
+    assert!(v["properties"]["d"].get("meta").is_none());
+    assert_eq!(v["properties"]["s"]["raw_field_type"], "keyword");
+    assert_eq!(v["properties"]["s"]["semantic_info_field_name"], "s_info");
+    assert_eq!(v["properties"]["s"]["skip_existing_embedding"], false);
+    assert_eq!(
+        v["properties"]["s"]["sparse_encoding_config"]["prune_type"],
+        "top_k"
+    );
+
+    // Reject missing/invalid semantic params and separable unsupported options.
+    for bad in [
+        r#"{"mappings":{"properties":{"a":{"type":"semantic","model_id":""}}}}"#,
+        r#"{"mappings":{"properties":{"a":{"type":"semantic","model_id":123}}}}"#,
+        r#"{"mappings":{"properties":{"a":{"type":"semantic","model_id":"m1","raw_field_type":"long"}}}}"#,
+        r#"{"mappings":{"properties":{"a":{"type":"semantic","model_id":"m1","semantic_info_field_name":"bad.name"}}}}"#,
+        r#"{"mappings":{"properties":{"a":{"type":"semantic","model_id":"m1","semantic_info_field_name":""}}}}"#,
+        r#"{"mappings":{"properties":{"a":{"type":"semantic","model_id":"m1","search_model_id":"s1","semantic_field_search_analyzer":"standard"}}}}"#,
+        r#"{"mappings":{"properties":{"a":{"type":"semantic","model_selection":{"language_option":"ENGLISH","model_type":"DENSE"}}}}}"#,
+        r#"{"mappings":{"properties":{"a":{"type":"semantic","model_id":"m1","skip_existing_embedding":true}}}}"#,
+        r#"{"mappings":{"properties":{"a":{"type":"semantic","model_id":"m1","chunking":[{"algorithm":"fixed_char_length"}]}}}}"#,
+        r#"{"mappings":{"properties":{"a":{"type":"semantic","model_id":"m1","dense_embedding_config":{"dimension":4}}}}}"#,
+        r#"{"mappings":{"properties":{"a":{"type":"semantic","model_id":"m1","dense_embedding_config":{"data_type":"byte"}}}}}"#,
+        r#"{"mappings":{"properties":{"a":{"type":"semantic","model_id":"m1","dense_embedding_config":{"space_type":"l2"}}}}}"#,
+        r#"{"mappings":{"properties":{"a":{"type":"semantic","model_id":"m1","dense_embedding_config":{"method":{"space_type":"l2"}}}}}}"#,
+        r#"{"mappings":{"properties":{"a":{"type":"semantic","model_id":"m1","sparse_encoding_config":{"prune_type":"top_k"}}}}}"#,
+        r#"{"mappings":{"properties":{"a":{"type":"semantic","model_id":"m1","sparse_encoding_config":{"prune_ratio":0.2}}}}}"#,
+        r#"{"mappings":{"properties":{"a":{"type":"semantic","model_id":"m1","sparse_encoding_config":{"prune_type":"none","prune_ratio":0.2}}}}}"#,
+        r#"{"mappings":{"properties":{"a":{"type":"semantic","model_id":"m1","sparse_encoding_config":{"prune_type":"max_ratio","prune_ratio":1.0}}}}}"#,
+        r#"{"mappings":{"properties":{"a":{"type":"semantic","model_id":"m1","sparse_encoding_config":{"extra":1}}}}}"#,
+        r#"{"mappings":{"properties":{"a":{"type":"text","model_id":"m1"}}}}"#,
+        r#"{"mappings":{"properties":{"a":{"type":"text","fields":{"sub":{"type":"semantic","model_id":"m1"}}}}}}"#,
+    ] {
+        assert!(
+            parse_create_index_mapping("idx", bad.as_bytes()).is_err(),
+            "expected error for {bad}"
+        );
+    }
+
+    // Immutable parameters reject updates; model_id and search_model_id allow updates.
+    let uuid = IndexUuid::from_bytes([11; 16]);
+    for bad_update in [
+        r#"{"properties":{"d":{"type":"semantic","model_id":"m1","raw_field_type":"keyword"}}}"#,
+        r#"{"properties":{"d":{"type":"semantic","model_id":"m1","semantic_info_field_name":"other"}}}"#,
+        r#"{"properties":{"d":{"type":"semantic","model_id":"m1","chunking":true}}}"#,
+    ] {
+        assert!(
+            parse_put_mapping_delta_with_knn("idx", uuid, &m, bad_update.as_bytes(), true).is_err(),
+            "expected immutable conflict for {bad_update}"
+        );
+    }
+    assert!(
+        parse_put_mapping_delta_with_knn(
+            "idx",
+            uuid,
+            &m,
+            br#"{"properties":{"d":{"type":"semantic","model_id":"m9","search_model_id":"m10"}}}"#,
+            true,
+        )
+        .is_ok()
+    );
 }
 
 #[test]
@@ -478,7 +558,22 @@ fn readback_defaults_null_coercion_and_error_types() {
         br#"{"dynamic":"nope"}"#,
     )
     .unwrap_err();
-    assert!(matches!(err_dyn, QuorixError::IllegalArgument { .. }));
+    let dyn_env = err_dyn.to_envelope().error;
+    assert_eq!(dyn_env.error_type, "illegal_argument_exception");
+    assert_eq!(
+        dyn_env.reason,
+        "Could not convert [dynamic.dynamic] to boolean"
+    );
+    assert_eq!(
+        dyn_env
+            .caused_by
+            .as_deref()
+            .map(|c| (c.error_type.as_str(), c.reason.as_str())),
+        Some((
+            "illegal_argument_exception",
+            "Failed to parse value [nope] as only [true] or [false] are allowed."
+        ))
+    );
     let err_props = parse_put_mapping_delta(
         "idx",
         IndexUuid::from_bytes([1; 16]),

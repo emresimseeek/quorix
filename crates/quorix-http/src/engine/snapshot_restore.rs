@@ -27,7 +27,11 @@ impl SingleNodeEngine {
     ) -> QuorixResult<Arc<IndexMetadata>> {
         validate_index_name(name)?;
         let mut mapping = parse_create_index_mapping_lenient(name, body)?;
-        let mut settings = parse_create_settings_lenient(body, self.default_replicas())?;
+        let mut settings = parse_create_settings_lenient_at(
+            body,
+            self.default_replicas(),
+            self.clock.now_unix_ms(),
+        )?;
         quorix_index::resolve_field_similarities(
             name,
             mapping.fields.values_mut(),
@@ -149,7 +153,11 @@ impl SingleNodeEngine {
     ) -> QuorixResult<Arc<IndexMetadata>> {
         validate_index_name(name)?;
         let mut mapping = parse_create_index_mapping_lenient(name, body)?;
-        let mut settings = parse_create_settings_lenient(body, self.default_replicas())?;
+        let mut settings = parse_create_settings_lenient_at(
+            body,
+            self.default_replicas(),
+            self.clock.now_unix_ms(),
+        )?;
         crate::routing_ops::check_partitioned_mapping(name, body, &settings, &mapping)?;
         if let Some(routing) = routing_num_shards {
             settings.routing_num_shards = routing;

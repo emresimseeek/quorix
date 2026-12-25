@@ -581,7 +581,7 @@ fn field_type_name(ft: &FieldType) -> &'static str {
 
 fn field_capabilities_for_type(ft: &FieldType) -> (bool, bool) {
     match ft {
-        FieldType::Text | FieldType::SearchAsYouType => (true, false),
+        FieldType::Text | FieldType::SearchAsYouType | FieldType::Semantic => (true, false),
         FieldType::Binary | FieldType::Object | FieldType::Nested | FieldType::KnnVector => {
             (false, false)
         }
@@ -591,7 +591,7 @@ fn field_capabilities_for_type(ft: &FieldType) -> (bool, bool) {
     }
 }
 
-fn matches_any_glob(name: &str, patterns: &[String]) -> bool {
+pub(crate) fn matches_any_glob(name: &str, patterns: &[String]) -> bool {
     if patterns.is_empty() {
         return true;
     }
@@ -1629,6 +1629,9 @@ impl SingleNodeEngine {
             collect_flat_fields("", &meta.mapping.fields, &mut flat);
             let mut index_fields = BTreeMap::new();
             for (path, fm) in flat {
+                if !fm.sub_fields.is_empty() && matches!(fm.field_type, FieldType::Nested) {
+                    continue;
+                }
                 if !sec.is_field_allowed(&path) {
                     continue;
                 }

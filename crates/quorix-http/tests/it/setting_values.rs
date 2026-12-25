@@ -107,6 +107,11 @@ async fn create_update_and_template_validate_setting_values() {
         (
             json!({"settings": {"version.created": 5}}),
             "illegal_argument_exception",
+            "Failed to parse value [5] for setting [index.version.created]",
+        ),
+        (
+            json!({"settings": {"version.created": 137317927}}),
+            "illegal_argument_exception",
             "private index setting [index.version.created] can not be set explicitly",
         ),
         (

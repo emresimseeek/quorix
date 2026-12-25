@@ -76,9 +76,15 @@ pub const PLACEMENT_VERSION: u32 = 1;
 pub const SHARD_PLACEMENT_VERSION: u32 = 2;
 
 /// Placement version for preserved primary terms on restore/takeover and `RaisePrimaryTerm`
-/// healing (1.0.7+). Kept separate from [`SHARD_PLACEMENT_VERSION`] so 1.0.6 nodes never see
+/// healing (1.0.6). Kept separate from [`SHARD_PLACEMENT_VERSION`] so older nodes never see
 /// version-3 deltas or fields.
 pub const PRIMARY_TERM_PLACEMENT_VERSION: u32 = 3;
+
+/// Placement version for manual shard allocation (`AllocateReplica` / `AllocatePrimary`),
+/// shard lineage history (`history_id` / `empty_primary`), `RenewRecoveries` clearing
+/// `empty_primary`, and earlier data stream rollover replay (1.0.7+). Kept separate from
+/// [`PRIMARY_TERM_PLACEMENT_VERSION`] so 1.0.6 nodes never see version-4 deltas or fields.
+pub const HISTORY_PLACEMENT_VERSION: u32 = 4;
 
 /// Switch enabling split-index placement version reporting and per-shard engines for new indices.
 pub const SPLIT_INDICES_ENABLED: bool = true;
@@ -87,7 +93,7 @@ pub const SPLIT_INDICES_ENABLED: bool = true;
 #[must_use]
 pub const fn reported_placement_version(split_indices: bool) -> u32 {
     if split_indices {
-        PRIMARY_TERM_PLACEMENT_VERSION
+        HISTORY_PLACEMENT_VERSION
     } else {
         PLACEMENT_VERSION
     }
@@ -125,6 +131,10 @@ pub const fn should_split_new_index(
 }
 
 pub(super) fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+pub(super) fn is_zero_u64(value: &u64) -> bool {
     *value == 0
 }
 
@@ -223,6 +233,15 @@ pub struct IndexAllocation {
     /// omit it on the wire and on disk.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub converting: Vec<NodeId>,
+    /// Monotonic lineage identifier bumped by `allocate_stale_primary` and
+    /// `allocate_empty_primary`. `0` marks the initial lineage created with the index.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub history_id: u64,
+    /// `true` after `allocate_empty_primary` until the new primary finishes promotion, so a
+    /// target that restarts before creating its empty copy still starts empty rather than
+    /// opening older files.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub empty_primary: bool,
 }
 
 /// One copy of an index on its way from a node to another.
@@ -1168,6 +1187,233 @@ impl<'a> Placement<'a> {
         self.account(s, &next.wanted, next.primary.as_ref(), 1);
         Ok(next)
     }
+
+    /// Checks whether allocation deciders permit placing a replica of `s` on `to`.
+    /// Returns `(decider, explanation)` on refusal.
+    fn replica_refusal(&self, s: &Subject, to: &NodeId) -> Option<(&'static str, String)> {
+        if !self.allocation_enabled(s, false, false) {
+            return Some((
+                "enable",
+                "allocation is not enabled for this copy".to_owned(),
+            ));
+        }
+        if !self.rules.strict {
+            return None;
+        }
+        let facts = self.facts.get(to)?;
+        if let Some(reason) = s
+            .filters
+            .refusal(facts)
+            .or_else(|| self.rules.filters.refusal(facts))
+        {
+            return Some(("filter", reason));
+        }
+        let shards = i64::from(s.shards);
+        let idx_total = if s.split {
+            count_index(&self.index_shards, s.uuid, to)
+        } else {
+            0
+        };
+        if s.index_total > 0 && idx_total + shards > s.index_total {
+            return Some((
+                "shards_limit",
+                format!(
+                    "too many shards for this index on the node, limit [{}]",
+                    s.index_total
+                ),
+            ));
+        }
+        if self.rules.total > 0 && count(&self.shards, to) + shards > self.rules.total {
+            return Some((
+                "shards_limit",
+                format!("too many shards on the node, limit [{}]", self.rules.total),
+            ));
+        }
+        None
+    }
+
+    /// Allocates one unassigned replica slot of `cur` onto `to` (reroute `allocate_replica`).
+    pub(crate) fn allocate_replica(
+        &mut self,
+        s: &Subject,
+        cur: &IndexAllocation,
+        index_name: &str,
+        shard: u32,
+        to: &NodeId,
+    ) -> Result<IndexAllocation, String> {
+        let Some(node) = self.nodes.get(to) else {
+            return Err(format!("failed to resolve [{to}], no matching nodes"));
+        };
+        if !node.is_data() {
+            return Err(format!(
+                "[allocate_replica] allocation can only be done on data nodes, not [{to}]"
+            ));
+        }
+        if !node.present {
+            return Err(format!(
+                "[allocate_replica] could not find [{to}] among the routing nodes"
+            ));
+        }
+        if cur.primary.is_none() {
+            return Err(format!(
+                "[allocate_replica] trying to allocate a replica shard [{index_name}][{shard}], while corresponding primary shard is still unassigned"
+            ));
+        }
+        if assigned_replica_count(cur) >= s.replicas as usize {
+            return Err(format!(
+                "[allocate_replica] all copies of [{index_name}][{shard}] are already assigned. Use the move allocation command instead"
+            ));
+        }
+        if cur.is_converting() {
+            return Err(format!(
+                "[allocate_replica] shard [{index_name}][{shard}] is converting its shard layout"
+            ));
+        }
+        let already_on_node = cur.primary.as_ref() == Some(to)
+            || cur.in_sync.contains(to)
+            || cur.recovering.contains(to)
+            || cur.moves.iter().any(|m| m.to == *to);
+        if already_on_node {
+            return Err(format!(
+                "[allocate_replica] allocation of [{index_name}][{shard}] on node [{to}] is not allowed, reason: NO(the shard cannot be allocated to the same node on which a copy of the shard already exists)"
+            ));
+        }
+        let old = self.counted_wanted(cur, s.stored_replicas);
+        self.account(s, &old, cur.primary.as_ref(), -1);
+        let refusal = self.replica_refusal(s, to);
+        self.account(s, &old, cur.primary.as_ref(), 1);
+        if let Some((_, reason)) = refusal {
+            return Err(format!(
+                "[allocate_replica] allocation of [{index_name}][{shard}] on node [{to}] is not allowed, reason: NO({reason})"
+            ));
+        }
+        let mut next = cur.clone();
+        if next.wanted.is_empty() {
+            next.wanted = self.counted_wanted(cur, s.stored_replicas).into_owned();
+        }
+        if let Some(primary) = &next.primary
+            && !next.wanted.contains(primary)
+        {
+            next.wanted.push(primary.clone());
+        }
+        let want_n = (s.replicas as usize).saturating_add(1);
+        if !next.wanted.contains(to) {
+            if next.wanted.len() >= want_n
+                && let Some(pos) = next.wanted.iter().position(|n| {
+                    next.primary.as_ref() != Some(n)
+                        && !next.in_sync.contains(n)
+                        && !next.recovering.contains(n)
+                        && !next.moves.iter().any(|m| m.to == *n)
+                })
+            {
+                next.wanted[pos] = to.clone();
+            } else {
+                next.wanted.push(to.clone());
+            }
+        }
+        next.recovering.push(to.clone());
+        Ok(next)
+    }
+
+    /// Force-allocates an unassigned primary of `cur` onto `to` (reroute `allocate_stale_primary`
+    /// or `allocate_empty_primary`), bumping `primary_term` and `history_id` and replacing the
+    /// in-sync set. Allocation deciders are ignored except that `to` must be a present data node.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn allocate_primary(
+        &mut self,
+        s: &Subject,
+        cur: &IndexAllocation,
+        index_name: &str,
+        shard: u32,
+        to: &NodeId,
+        empty: bool,
+        accept_data_loss: bool,
+        defer_replicas: bool,
+        next_history_id: u64,
+    ) -> Result<IndexAllocation, String> {
+        let cmd = if empty {
+            "allocate_empty_primary"
+        } else {
+            "allocate_stale_primary"
+        };
+        let Some(node) = self.nodes.get(to) else {
+            return Err(format!("failed to resolve [{to}], no matching nodes"));
+        };
+        if !node.is_data() {
+            return Err(format!(
+                "[{cmd}] allocation can only be done on data nodes, not [{to}]"
+            ));
+        }
+        if !node.present {
+            return Err(format!(
+                "[{cmd}] could not find [{to}] among the routing nodes"
+            ));
+        }
+        if cur.primary.is_some() {
+            return Err(format!(
+                "[{cmd}] primary [{index_name}][{shard}] is already assigned"
+            ));
+        }
+        if !accept_data_loss {
+            let label = if empty {
+                "an empty primary"
+            } else {
+                "a stale primary"
+            };
+            return Err(format!(
+                "[{cmd}] allocating {label} for [{index_name}][{shard}] can result in data loss. Please confirm by setting the accept_data_loss parameter to true"
+            ));
+        }
+        if !empty && cur.in_sync.is_empty() {
+            return Err(format!(
+                "[{cmd}] trying to allocate an existing primary shard [{index_name}][{shard}], while no such shard has ever been active"
+            ));
+        }
+        let old = self.counted_wanted(cur, s.stored_replicas);
+        self.account(s, &old, cur.primary.as_ref(), -1);
+        let mut wanted = vec![to.clone()];
+        let mut recovering = Vec::new();
+        if !defer_replicas && self.allocation_enabled(s, false, false) {
+            let want_n = (s.replicas as usize).saturating_add(1);
+            self.fill(s, &mut wanted, want_n);
+            recovering = wanted
+                .iter()
+                .filter(|n| self.present(n) && *n != to)
+                .cloned()
+                .collect();
+        }
+        let next = IndexAllocation {
+            primary_term: cur.primary_term.saturating_add(1),
+            primary: Some(to.clone()),
+            in_sync: vec![to.clone()],
+            recovering,
+            wanted,
+            moves: Vec::new(),
+            recovery_ids: BTreeMap::new(),
+            copied_from: BTreeMap::new(),
+            converting: Vec::new(),
+            history_id: next_history_id,
+            empty_primary: empty,
+        };
+        self.account(s, &next.wanted, next.primary.as_ref(), 1);
+        Ok(next)
+    }
+}
+
+/// Counts assigned replica slots (started, relocating, or initializing), matching
+/// [`push_unit_shards`].
+fn assigned_replica_count(alloc: &IndexAllocation) -> usize {
+    let Some(primary) = &alloc.primary else {
+        return 0;
+    };
+    let successor = |node: &NodeId| alloc.moves.iter().any(|m| m.to == *node);
+    let in_sync_replicas = alloc
+        .in_sync
+        .iter()
+        .filter(|n| *n != primary && !successor(n))
+        .count();
+    let recovering_replicas = alloc.recovering.iter().filter(|n| !successor(n)).count();
+    in_sync_replicas + recovering_replicas
 }
 
 /// Builds the routing entries of an index from the allocation of each unit.
@@ -1307,6 +1553,15 @@ fn index_not_found(index_uuid: IndexUuid) -> QuorixError {
     QuorixError::IndexNotFound {
         index: index_uuid.to_string(),
         index_uuid: Some(index_uuid.to_string()),
+    }
+}
+
+fn shard_not_found() -> QuorixError {
+    QuorixError::Typed {
+        status: 404,
+        error_type: "shard_not_found_exception".to_owned(),
+        reason: "no such shard".to_owned(),
+        caused_by: None,
     }
 }
 
@@ -2133,6 +2388,151 @@ impl ClusterState {
         self.index_unit_transition(meta, shard, subject.replicas, next, delta)
     }
 
+    /// Allocates an unassigned replica slot of `shard` onto `node_id` (reroute
+    /// `allocate_replica`). Checks allocation deciders and requires placement version 3.
+    pub(super) fn apply_allocate_replica(
+        &self,
+        index_uuid: IndexUuid,
+        shard: u32,
+        node_id: NodeId,
+    ) -> QuorixResult<StateTransition> {
+        let delta = ClusterStateDelta::AllocateReplica {
+            index_uuid,
+            shard,
+            node_id: node_id.clone(),
+        };
+        let Some(meta) = self.indices.get(&index_uuid) else {
+            return Err(index_not_found(index_uuid));
+        };
+        let Some(alloc) = meta.unit_allocation(shard) else {
+            return Err(shard_not_found());
+        };
+        let mut placement = self.placement(&self.nodes, &self.data_order, &self.indices);
+        let subject = placement.subject_of_unit(meta, shard);
+        let next = placement
+            .allocate_replica(&subject, alloc, &meta.name, shard, &node_id)
+            .map_err(|reason| QuorixError::IllegalArgument { reason })?;
+        self.require_history_placement("manual shard allocation")?;
+        self.index_unit_transition_raw(meta, shard, subject.replicas, next, delta)
+    }
+
+    /// Force-allocates an unassigned primary of `shard` onto `node_id` (reroute
+    /// `allocate_stale_primary` / `allocate_empty_primary`) with a new primary term and history.
+    /// Requires placement version 3 and `accept_data_loss: true`.
+    pub(super) fn apply_allocate_primary(
+        &self,
+        index_uuid: IndexUuid,
+        shard: u32,
+        node_id: NodeId,
+        empty: bool,
+        accept_data_loss: bool,
+        defer_replicas: bool,
+    ) -> QuorixResult<StateTransition> {
+        let delta = ClusterStateDelta::AllocatePrimary {
+            index_uuid,
+            shard,
+            node_id: node_id.clone(),
+            empty,
+            accept_data_loss,
+            defer_replicas,
+        };
+        let Some(meta) = self.indices.get(&index_uuid) else {
+            return Err(index_not_found(index_uuid));
+        };
+        let Some(alloc) = meta.unit_allocation(shard) else {
+            return Err(shard_not_found());
+        };
+        let next_version = self.next_state_version()?;
+        let next_history = alloc.history_id.saturating_add(1).max(next_version);
+        let mut placement = self.placement(&self.nodes, &self.data_order, &self.indices);
+        let subject = placement.subject_of_unit(meta, shard);
+        let next = placement
+            .allocate_primary(
+                &subject,
+                alloc,
+                &meta.name,
+                shard,
+                &node_id,
+                empty,
+                accept_data_loss,
+                defer_replicas,
+                next_history,
+            )
+            .map_err(|reason| QuorixError::IllegalArgument { reason })?;
+        self.require_history_placement("manual primary allocation")?;
+        self.index_unit_transition_raw(meta, shard, subject.replicas, next, delta)
+    }
+
+    /// Replaces one unit's allocation without invoking `replanned()`, preserving explicit manual
+    /// placements from immediate evacuation or rebalancing.
+    fn index_unit_transition_raw(
+        &self,
+        meta: &IndexMetadata,
+        unit: u32,
+        replicas: u32,
+        allocation: IndexAllocation,
+        delta: ClusterStateDelta,
+    ) -> QuorixResult<StateTransition> {
+        let mut all = meta.clone_unit_allocations();
+        let Some(slot) = all.get_mut(unit as usize) else {
+            return Err(shard_not_found());
+        };
+        *slot = allocation;
+        let mut indices = (*self.indices).clone();
+        indices.insert(meta.uuid, with_unit_plans(meta, replicas, all));
+        let version = self.next_state_version()?;
+        let next_state = ClusterState {
+            state_version: version,
+            indices: Arc::new(indices),
+            ..self.clone()
+        };
+        Ok(self.changed_transition(next_state, delta))
+    }
+
+    /// Applies several reroute commands atomically in one cluster state transition.
+    pub(super) fn apply_reroute_batch(
+        &self,
+        commands: Vec<ClusterStateDelta>,
+    ) -> QuorixResult<StateTransition> {
+        self.require_history_placement("batched reroute")?;
+        let delta = ClusterStateDelta::RerouteBatch {
+            commands: commands.clone(),
+        };
+        if commands.is_empty() {
+            return Ok(self.unchanged_transition(delta));
+        }
+        let mut next = self.clone();
+        for cmd in commands {
+            if !matches!(
+                cmd,
+                ClusterStateDelta::MoveCopy { .. }
+                    | ClusterStateDelta::CancelMove { .. }
+                    | ClusterStateDelta::AllocateReplica { .. }
+                    | ClusterStateDelta::AllocatePrimary { .. }
+            ) {
+                return Err(QuorixError::IllegalArgument {
+                    reason: "reroute batch may only contain move, cancel, or allocate commands"
+                        .to_owned(),
+                });
+            }
+            next = next.apply_delta_pure(cmd)?.next_state;
+        }
+        next.state_version = self.next_state_version()?;
+        Ok(self.changed_transition(next, delta))
+    }
+
+    fn require_history_placement(&self, what: &str) -> QuorixResult<()> {
+        if self.placement_version < HISTORY_PLACEMENT_VERSION {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "{what} requires placement version [{HISTORY_PLACEMENT_VERSION}], cluster runs [{}]",
+                    self.placement_version
+                ),
+            });
+        }
+        Ok(())
+    }
+
     /// Deltas that 1.0.0 does not know change nothing until every node knows them.
     fn require_placement(&self) -> QuorixResult<()> {
         if self.placement_version == 0 {
@@ -2257,7 +2657,9 @@ impl ClusterState {
             primary_term,
         };
         let (meta, alloc) = self.unit_of_term(index_uuid, shard, primary_term)?;
-        if alloc.recovering.is_empty() {
+        let clear_empty =
+            self.placement_version >= HISTORY_PLACEMENT_VERSION && alloc.empty_primary;
+        if alloc.recovering.is_empty() && !clear_empty {
             return Ok(self.unchanged_transition(delta));
         }
         let mut all = meta.clone_unit_allocations();
@@ -2267,6 +2669,9 @@ impl ClusterState {
             });
         };
         slot.recovery_ids.clear();
+        if clear_empty {
+            slot.empty_primary = false;
+        }
         let mut indices = (*self.indices).clone();
         indices.insert(
             meta.uuid,
@@ -2297,7 +2702,7 @@ impl ClusterState {
         if version <= self.placement_version {
             return Ok(self.unchanged_transition(delta));
         }
-        if version > PRIMARY_TERM_PLACEMENT_VERSION {
+        if version > HISTORY_PLACEMENT_VERSION {
             return Err(QuorixError::IllegalArgument {
                 reason: format!("placement version [{version}] is not known to this node"),
             });

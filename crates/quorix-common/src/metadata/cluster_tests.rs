@@ -3,11 +3,11 @@
 use std::collections::BTreeSet;
 
 use super::{
-    ClusterNode, ClusterState, ClusterStateDelta, DataStreamMetadata, IndexAllocation,
-    IndexMapping, IndexMetadata, IndexSettings, IndexSettingsUpdate, PLACEMENT_VERSION,
-    PRIMARY_TERM_PLACEMENT_VERSION, SHARD_PLACEMENT_VERSION, SPLIT_INDICES_ENABLED, ShardState,
-    cluster::derive_shards_units, reported_placement_version, should_split_new_index,
-    should_split_new_index_with,
+    ClusterNode, ClusterState, ClusterStateDelta, DataStreamMetadata, HISTORY_PLACEMENT_VERSION,
+    IndexAllocation, IndexMapping, IndexMetadata, IndexSettings, IndexSettingsUpdate,
+    PLACEMENT_VERSION, PRIMARY_TERM_PLACEMENT_VERSION, SHARD_PLACEMENT_VERSION,
+    SPLIT_INDICES_ENABLED, ShardState, cluster::derive_shards_units, reported_placement_version,
+    should_split_new_index, should_split_new_index_with,
 };
 use crate::error::QuorixError;
 use crate::ids::{IndexUuid, NodeId};
@@ -2063,13 +2063,10 @@ fn placement_version_two_waits_for_all_nodes_and_enables_switch() {
     const { assert!(SPLIT_INDICES_ENABLED) };
     assert_eq!(
         reported_placement_version(SPLIT_INDICES_ENABLED),
-        PRIMARY_TERM_PLACEMENT_VERSION
+        HISTORY_PLACEMENT_VERSION
     );
     assert_eq!(reported_placement_version(false), PLACEMENT_VERSION);
-    assert_eq!(
-        reported_placement_version(true),
-        PRIMARY_TERM_PLACEMENT_VERSION
-    );
+    assert_eq!(reported_placement_version(true), HISTORY_PLACEMENT_VERSION);
 
     let state = step(
         &empty(),
@@ -2481,6 +2478,8 @@ fn replanned_cost_in_steps_for_5000_units() {
                 recovery_ids: Default::default(),
                 copied_from: Default::default(),
                 converting: Vec::new(),
+                history_id: 0,
+                empty_primary: false,
             });
         }
         let mut iter = allocs.into_iter();
@@ -3694,4 +3693,883 @@ fn rollback_convert_layout_reverts_when_no_copy_ready_and_refuses_after_ready() 
         }),
         Err(QuorixError::VersionConflict { .. })
     ));
+}
+
+#[test]
+fn rollover_replay_of_earlier_generation_is_gated_on_v3() {
+    let make_ds = |name: &str, backing: &str, generation: u64| DataStreamMetadata {
+        name: name.to_owned(),
+        timestamp_field: "@timestamp".to_owned(),
+        generation,
+        backing_indices: vec![backing.to_owned()],
+        template: format!("{name}-tpl"),
+        hidden: false,
+        allow_custom_routing: false,
+        created_at_ms: 42,
+    };
+
+    // Whole data stream at placement version 2: latest rollover repeats, earlier one stays stale.
+    let v2 = nodes_up_v2(&["a", "b"]);
+    let v2 = step(
+        &v2,
+        ClusterStateDelta::CreateDataStream {
+            data_stream: make_ds("logs", ".ds-logs-000002", 2),
+            backing_uuid: index(2),
+            settings: IndexSettings::new(1, 0),
+            mapping: IndexMapping::default(),
+            shards: Vec::new(),
+            primary_terms: Vec::new(),
+        },
+    );
+    assert_eq!(v2.data_streams["logs"].generation, 2);
+    let r2 = ClusterStateDelta::RolloverDataStream {
+        name: "logs".to_owned(),
+        expected_generation: 2,
+        new_backing_index: ".ds-logs-000003".to_owned(),
+        new_backing_uuid: index(3),
+        settings: IndexSettings::new(1, 0),
+        mapping: IndexMapping::default(),
+        shards: Vec::new(),
+        primary_terms: Vec::new(),
+    };
+    let r3 = ClusterStateDelta::RolloverDataStream {
+        name: "logs".to_owned(),
+        expected_generation: 3,
+        new_backing_index: ".ds-logs-000004".to_owned(),
+        new_backing_uuid: index(4),
+        settings: IndexSettings::new(1, 0),
+        mapping: IndexMapping::default(),
+        shards: Vec::new(),
+        primary_terms: Vec::new(),
+    };
+    let v2 = step(&step(&v2, r2.clone()), r3.clone());
+    assert_eq!(v2.data_streams["logs"].generation, 4);
+    assert_eq!(
+        v2.data_streams["logs"].backing_indices,
+        vec![".ds-logs-000002", ".ds-logs-000003", ".ds-logs-000004"]
+    );
+    assert!(
+        !v2.apply_delta_pure(r3.clone())
+            .expect("latest replay")
+            .mutated
+    );
+    assert!(matches!(
+        v2.apply_delta_pure(r2.clone()),
+        Err(QuorixError::StaleWriteIndex { .. })
+    ));
+
+    // At placement version 3, earlier rollover replay is still rejected as stale.
+    let v3_only = step(
+        &step(
+            &step(
+                &v2,
+                ClusterStateDelta::NodeJoined {
+                    node: node_v("a", true, PRIMARY_TERM_PLACEMENT_VERSION),
+                },
+            ),
+            ClusterStateDelta::NodeJoined {
+                node: node_v("b", true, PRIMARY_TERM_PLACEMENT_VERSION),
+            },
+        ),
+        ClusterStateDelta::SetPlacementVersion {
+            version: PRIMARY_TERM_PLACEMENT_VERSION,
+            nodes: vec![nid("a"), nid("b")],
+        },
+    );
+    assert!(matches!(
+        v3_only.apply_delta_pure(r2.clone()),
+        Err(QuorixError::StaleWriteIndex { .. })
+    ));
+
+    // At placement version 4, replaying an earlier whole or split rollover with matching UUID
+    // and position is a no-op, while a wrong UUID or wrong generation is still rejected.
+    let v3 = step(
+        &step(
+            &step(
+                &v3_only,
+                ClusterStateDelta::NodeJoined {
+                    node: node_v("a", true, HISTORY_PLACEMENT_VERSION),
+                },
+            ),
+            ClusterStateDelta::NodeJoined {
+                node: node_v("b", true, HISTORY_PLACEMENT_VERSION),
+            },
+        ),
+        ClusterStateDelta::SetPlacementVersion {
+            version: HISTORY_PLACEMENT_VERSION,
+            nodes: vec![nid("a"), nid("b")],
+        },
+    );
+    assert!(
+        !v3.apply_delta_pure(r2)
+            .expect("v3 earlier whole replay")
+            .mutated
+    );
+    assert!(matches!(
+        v3.apply_delta_pure(ClusterStateDelta::RolloverDataStream {
+            name: "logs".to_owned(),
+            expected_generation: 2,
+            new_backing_index: ".ds-logs-000003".to_owned(),
+            new_backing_uuid: index(99),
+            settings: IndexSettings::new(1, 0),
+            mapping: IndexMapping::default(),
+            shards: Vec::new(),
+            primary_terms: Vec::new(),
+        }),
+        Err(QuorixError::StaleWriteIndex { .. })
+    ));
+    assert!(matches!(
+        v3.apply_delta_pure(ClusterStateDelta::RolloverDataStream {
+            name: "logs".to_owned(),
+            expected_generation: 1,
+            new_backing_index: ".ds-logs-000003".to_owned(),
+            new_backing_uuid: index(3),
+            settings: IndexSettings::new(1, 0),
+            mapping: IndexMapping::default(),
+            shards: Vec::new(),
+            primary_terms: Vec::new(),
+        }),
+        Err(QuorixError::StaleWriteIndex { .. })
+    ));
+
+    let sr1 = ClusterStateDelta::RolloverSplitDataStream {
+        name: "slogs".to_owned(),
+        expected_generation: 1,
+        new_backing_index: ".ds-slogs-000002".to_owned(),
+        new_backing_uuid: index(12),
+        settings: IndexSettings::new(2, 0),
+        mapping: IndexMapping::default(),
+        primary_terms: Vec::new(),
+    };
+    let sr2 = ClusterStateDelta::RolloverSplitDataStream {
+        name: "slogs".to_owned(),
+        expected_generation: 2,
+        new_backing_index: ".ds-slogs-000003".to_owned(),
+        new_backing_uuid: index(13),
+        settings: IndexSettings::new(2, 0),
+        mapping: IndexMapping::default(),
+        primary_terms: Vec::new(),
+    };
+    let v3 = step(
+        &v3,
+        ClusterStateDelta::CreateSplitDataStream {
+            data_stream: make_ds("slogs", ".ds-slogs-000001", 1),
+            backing_uuid: index(11),
+            settings: IndexSettings::new(2, 0),
+            mapping: IndexMapping::default(),
+            primary_terms: Vec::new(),
+        },
+    );
+    let v3 = step(&step(&v3, sr1.clone()), sr2);
+    assert!(
+        !v3.apply_delta_pure(sr1)
+            .expect("v3 earlier split replay")
+            .mutated
+    );
+
+    // Standalone state also accepts earlier rollover replay without mutating state.
+    let solo = step(
+        &empty(),
+        ClusterStateDelta::CreateDataStream {
+            data_stream: make_ds("solo", ".ds-solo-000001", 1),
+            backing_uuid: index(21),
+            settings: IndexSettings::new(1, 0),
+            mapping: IndexMapping::default(),
+            shards: Vec::new(),
+            primary_terms: Vec::new(),
+        },
+    );
+    let solo_r1 = ClusterStateDelta::RolloverDataStream {
+        name: "solo".to_owned(),
+        expected_generation: 1,
+        new_backing_index: ".ds-solo-000002".to_owned(),
+        new_backing_uuid: index(22),
+        settings: IndexSettings::new(1, 0),
+        mapping: IndexMapping::default(),
+        shards: Vec::new(),
+        primary_terms: Vec::new(),
+    };
+    let solo_r2 = ClusterStateDelta::RolloverDataStream {
+        name: "solo".to_owned(),
+        expected_generation: 2,
+        new_backing_index: ".ds-solo-000003".to_owned(),
+        new_backing_uuid: index(23),
+        settings: IndexSettings::new(1, 0),
+        mapping: IndexMapping::default(),
+        shards: Vec::new(),
+        primary_terms: Vec::new(),
+    };
+    let solo = step(&step(&solo, solo_r1.clone()), solo_r2);
+    assert!(!solo.apply_delta_pure(solo_r1).expect("solo replay").mutated);
+}
+
+fn node_v3(name: &str, data: bool) -> ClusterNode {
+    node_v(name, data, HISTORY_PLACEMENT_VERSION)
+}
+
+fn cluster_v3(names: &[(&str, bool)]) -> ClusterState {
+    let mut state = empty();
+    for (name, data) in names {
+        state = step(
+            &state,
+            ClusterStateDelta::NodeJoined {
+                node: node_v3(name, *data),
+            },
+        );
+    }
+    state = step(
+        &state,
+        ClusterStateDelta::SetPlacementVersion {
+            version: PLACEMENT_VERSION,
+            nodes: names.iter().map(|(n, _)| nid(n)).collect(),
+        },
+    );
+    for (name, data) in names {
+        state = step(
+            &state,
+            ClusterStateDelta::NodeJoined {
+                node: node_v3(name, *data),
+            },
+        );
+    }
+    step(
+        &state,
+        ClusterStateDelta::SetPlacementVersion {
+            version: HISTORY_PLACEMENT_VERSION,
+            nodes: names.iter().map(|(n, _)| nid(n)).collect(),
+        },
+    )
+}
+
+#[test]
+fn reroute_allocate_commands_enforce_version_data_loss_and_history() {
+    // Older JSON without history_id or empty_primary still deserializes cleanly.
+    let legacy: IndexAllocation =
+        serde_json::from_str(r#"{"primary_term":2,"primary":"a","in_sync":["a"],"recovering":[]}"#)
+            .expect("legacy alloc");
+    assert_eq!(legacy.history_id, 0);
+    assert!(!legacy.empty_primary);
+
+    // Build a v2 cluster and confirm AllocatePrimary/AllocateReplica refuse mutation.
+    let mut v2 = empty();
+    for name in ["a", "b", "c"] {
+        v2 = step(
+            &v2,
+            ClusterStateDelta::NodeJoined {
+                node: node_v(name, true, SHARD_PLACEMENT_VERSION),
+            },
+        );
+    }
+    v2 = step(
+        &v2,
+        ClusterStateDelta::SetPlacementVersion {
+            version: PLACEMENT_VERSION,
+            nodes: vec![nid("a"), nid("b"), nid("c")],
+        },
+    );
+    for name in ["a", "b", "c"] {
+        v2 = step(
+            &v2,
+            ClusterStateDelta::NodeJoined {
+                node: node_v(name, true, SHARD_PLACEMENT_VERSION),
+            },
+        );
+    }
+    v2 = step(
+        &v2,
+        ClusterStateDelta::SetPlacementVersion {
+            version: SHARD_PLACEMENT_VERSION,
+            nodes: vec![nid("a"), nid("b"), nid("c")],
+        },
+    );
+    let idx_uuid = index(90);
+    v2 = step(
+        &v2,
+        ClusterStateDelta::CreateIndex {
+            uuid: idx_uuid,
+            name: "v2idx".to_owned(),
+            settings: IndexSettings::new(1, 0),
+            mapping: IndexMapping::default(),
+            shards: Vec::new(),
+            primary_terms: Vec::new(),
+        },
+    );
+    let v2_primary = v2
+        .index_by_uuid(&idx_uuid)
+        .expect("v2idx")
+        .allocation
+        .primary
+        .clone()
+        .expect("primary");
+    let v2_other = ["a", "b", "c"]
+        .into_iter()
+        .find(|n| nid(n) != v2_primary)
+        .expect("other");
+    let v2_primary_node = v2_primary.clone();
+    v2 = step(
+        &v2,
+        ClusterStateDelta::NodeLeft {
+            node_id: v2_primary,
+        },
+    );
+    let err = v2
+        .apply_delta_pure(ClusterStateDelta::AllocatePrimary {
+            index_uuid: idx_uuid,
+            shard: 0,
+            node_id: nid(v2_other),
+            empty: true,
+            accept_data_loss: true,
+            defer_replicas: false,
+        })
+        .expect_err("v2 must refuse allocate_empty_primary");
+    assert!(err.to_string().contains("placement version [4]"), "{err}");
+
+    // A placement-version-3 cluster (1.0.6) must also refuse AllocatePrimary / AllocateReplica.
+    let mut v3_state = v2.clone();
+    for name in ["a", "b", "c"] {
+        v3_state = step(
+            &v3_state,
+            ClusterStateDelta::NodeJoined {
+                node: node_v(name, true, PRIMARY_TERM_PLACEMENT_VERSION),
+            },
+        );
+    }
+    v3_state = step(
+        &v3_state,
+        ClusterStateDelta::SetPlacementVersion {
+            version: PRIMARY_TERM_PLACEMENT_VERSION,
+            nodes: vec![nid("a"), nid("b"), nid("c")],
+        },
+    );
+    v3_state = step(
+        &v3_state,
+        ClusterStateDelta::NodeLeft {
+            node_id: v2_primary_node,
+        },
+    );
+    let err_v3 = v3_state
+        .apply_delta_pure(ClusterStateDelta::AllocatePrimary {
+            index_uuid: idx_uuid,
+            shard: 0,
+            node_id: nid(v2_other),
+            empty: true,
+            accept_data_loss: true,
+            defer_replicas: false,
+        })
+        .expect_err("v3 must refuse allocate_empty_primary");
+    assert!(
+        err_v3.to_string().contains("placement version [4]"),
+        "{err_v3}"
+    );
+
+    // Full v3 cluster with a non-data manager node `m` and data nodes `a`, `b`, `c`.
+    let mut state = cluster_v3(&[("a", true), ("b", true), ("c", true), ("m", false)]);
+    let split_uuid = index(91);
+    state = step(
+        &state,
+        ClusterStateDelta::CreateSplitIndex {
+            uuid: split_uuid,
+            name: "split".to_owned(),
+            settings: IndexSettings::new(2, 0),
+            mapping: IndexMapping::default(),
+            primary_terms: Vec::new(),
+        },
+    );
+    let meta = state.index_by_uuid(&split_uuid).expect("split");
+    let u0_primary = meta
+        .unit_allocation(0)
+        .expect("u0")
+        .primary
+        .clone()
+        .expect("p0");
+    let u1_primary = meta
+        .unit_allocation(1)
+        .expect("u1")
+        .primary
+        .clone()
+        .expect("p1");
+    let u1_term_before = meta.unit_allocation(1).expect("u1").primary_term;
+
+    // Active primary refuses both stale and empty primary allocation.
+    for empty in [false, true] {
+        let err = state
+            .apply_delta_pure(ClusterStateDelta::AllocatePrimary {
+                index_uuid: split_uuid,
+                shard: 1,
+                node_id: u1_primary.clone(),
+                empty,
+                accept_data_loss: true,
+                defer_replicas: false,
+            })
+            .expect_err("active primary must refuse");
+        assert!(
+            err.to_string()
+                .contains("primary [split][1] is already assigned"),
+            "{err}"
+        );
+    }
+
+    // Take down u1_primary while keeping u0_primary intact (or on another node).
+    let target = ["a", "b", "c"]
+        .into_iter()
+        .map(nid)
+        .find(|n| *n != u1_primary)
+        .expect("target");
+    let third = ["a", "b", "c"]
+        .into_iter()
+        .map(nid)
+        .find(|n| *n != u1_primary && *n != target)
+        .expect("third");
+    let lost_state = step(
+        &state,
+        ClusterStateDelta::NodeLeft {
+            node_id: u1_primary.clone(),
+        },
+    );
+    // Missing accept_data_loss refuses with exact OpenSearch text and leaves state unchanged.
+    for (empty, name, label) in [
+        (false, "allocate_stale_primary", "a stale primary"),
+        (true, "allocate_empty_primary", "an empty primary"),
+    ] {
+        let err = lost_state
+            .apply_delta_pure(ClusterStateDelta::AllocatePrimary {
+                index_uuid: split_uuid,
+                shard: 1,
+                node_id: target.clone(),
+                empty,
+                accept_data_loss: false,
+                defer_replicas: false,
+            })
+            .expect_err("must require accept_data_loss");
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "illegal_argument_exception (400): [{name}] allocating {label} for [split][1] can result in data loss. Please confirm by setting the accept_data_loss parameter to true"
+            )
+        );
+    }
+    // Non-data node and absent node refused.
+    assert!(
+        lost_state
+            .apply_delta_pure(ClusterStateDelta::AllocatePrimary {
+                index_uuid: split_uuid,
+                shard: 1,
+                node_id: nid("m"),
+                empty: true,
+                accept_data_loss: true,
+                defer_replicas: false,
+            })
+            .expect_err("non-data refused")
+            .to_string()
+            .contains("allocation can only be done on data nodes, not [m]")
+    );
+    assert!(
+        lost_state
+            .apply_delta_pure(ClusterStateDelta::AllocatePrimary {
+                index_uuid: split_uuid,
+                shard: 1,
+                node_id: u1_primary.clone(),
+                empty: true,
+                accept_data_loss: true,
+                defer_replicas: false,
+            })
+            .expect_err("absent refused")
+            .to_string()
+            .contains("among the routing nodes")
+    );
+
+    // First allocate_empty_primary on `target` raises term, sets history_id and empty_primary.
+    let after_empty_1 = step(
+        &lost_state,
+        ClusterStateDelta::AllocatePrimary {
+            index_uuid: split_uuid,
+            shard: 1,
+            node_id: target.clone(),
+            empty: true,
+            accept_data_loss: true,
+            defer_replicas: false,
+        },
+    );
+    let m1 = after_empty_1.index_by_uuid(&split_uuid).expect("split");
+    let a1 = m1.unit_allocation(1).expect("u1");
+    assert_eq!(a1.primary.as_ref(), Some(&target));
+    assert_eq!(a1.in_sync, vec![target.clone()]);
+    assert!(a1.primary_term > u1_term_before);
+    assert!(a1.history_id > 0);
+    assert!(a1.empty_primary);
+    // Sibling unit 0 is untouched if it lived on a surviving node.
+    if u0_primary != u1_primary {
+        assert_eq!(m1.unit_allocation(0).expect("u0").history_id, 0);
+        assert_eq!(
+            m1.unit_allocation(0).expect("u0").primary.as_ref(),
+            Some(&u0_primary)
+        );
+    }
+
+    // Old primary returning while `target` is still starting does NOT take over primary.
+    let returned_early = step(
+        &after_empty_1,
+        ClusterStateDelta::NodeJoined {
+            node: node_v3(u1_primary.as_str(), true),
+        },
+    );
+    let ar = returned_early
+        .index_by_uuid(&split_uuid)
+        .expect("split")
+        .unit_allocation(1)
+        .expect("u1");
+    assert_eq!(ar.primary.as_ref(), Some(&target));
+    assert_eq!(ar.in_sync, vec![target.clone()]);
+    assert_eq!(ar.history_id, a1.history_id);
+
+    // Target leaves before promotion finishes: empty_primary stays true and old node stays out.
+    let target_gone = step(
+        &returned_early,
+        ClusterStateDelta::NodeLeft {
+            node_id: target.clone(),
+        },
+    );
+    let ag = target_gone
+        .index_by_uuid(&split_uuid)
+        .expect("split")
+        .unit_allocation(1)
+        .expect("u1");
+    assert!(ag.primary.is_none());
+    assert_eq!(ag.in_sync, vec![target.clone()]);
+    assert!(ag.empty_primary);
+
+    // Second forced allocation back-to-back (`allocate_stale_primary` on `third`) bumps term and
+    // history_id again and clears empty_primary.
+    let after_second = step(
+        &target_gone,
+        ClusterStateDelta::AllocatePrimary {
+            index_uuid: split_uuid,
+            shard: 1,
+            node_id: third.clone(),
+            empty: false,
+            accept_data_loss: true,
+            defer_replicas: false,
+        },
+    );
+    let a2 = after_second
+        .index_by_uuid(&split_uuid)
+        .expect("split")
+        .unit_allocation(1)
+        .expect("u1");
+    assert_eq!(a2.primary.as_ref(), Some(&third));
+    assert_eq!(a2.in_sync, vec![third.clone()]);
+    assert!(a2.primary_term > ag.primary_term);
+    assert!(a2.history_id > ag.history_id);
+    assert!(!a2.empty_primary);
+
+    // RenewRecoveries clears empty_primary once the primary promotes.
+    let promoted = step(
+        &after_empty_1,
+        ClusterStateDelta::RenewRecoveries {
+            index_uuid: split_uuid,
+            shard: 1,
+            primary_term: a1.primary_term,
+        },
+    );
+    let ap = promoted
+        .index_by_uuid(&split_uuid)
+        .expect("split")
+        .unit_allocation(1)
+        .expect("u1");
+    assert!(!ap.empty_primary);
+    assert_eq!(ap.history_id, a1.history_id);
+
+    // allocate_replica: chained after allocate_empty_primary with defer_replicas, plus refusal on
+    // unassigned primary, same_shard, and already-assigned replica.
+    let rep_uuid = index(92);
+    let mut rep_state = cluster_v3(&[("a", true), ("b", true), ("c", true)]);
+    rep_state = step(
+        &rep_state,
+        ClusterStateDelta::CreateIndex {
+            uuid: rep_uuid,
+            name: "rep".to_owned(),
+            settings: IndexSettings::new(1, 1),
+            mapping: IndexMapping::default(),
+            shards: Vec::new(),
+            primary_terms: Vec::new(),
+        },
+    );
+    let rm = rep_state.index_by_uuid(&rep_uuid).expect("rep");
+    let rp = rm.allocation.primary.clone().expect("p");
+    let rr = rm
+        .allocation
+        .wanted
+        .iter()
+        .find(|n| **n != rp)
+        .cloned()
+        .expect("r");
+    let rc = ["a", "b", "c"]
+        .into_iter()
+        .map(nid)
+        .find(|n| *n != rp && *n != rr)
+        .expect("c");
+
+    // All copies already assigned -> refused.
+    assert!(
+        rep_state
+            .apply_delta_pure(ClusterStateDelta::AllocateReplica {
+                index_uuid: rep_uuid,
+                shard: 0,
+                node_id: rc.clone(),
+            })
+            .expect_err("all assigned")
+            .to_string()
+            .contains("all copies of [rep][0] are already assigned")
+    );
+
+    // Replica node leaves -> allocate_replica puts missing replica on `rc`.
+    let rep_lost = step(
+        &rep_state,
+        ClusterStateDelta::NodeLeft {
+            node_id: rr.clone(),
+        },
+    );
+    // Same-shard refused.
+    assert!(
+        rep_lost
+            .apply_delta_pure(ClusterStateDelta::AllocateReplica {
+                index_uuid: rep_uuid,
+                shard: 0,
+                node_id: rp.clone(),
+            })
+            .expect_err("same shard")
+            .to_string()
+            .contains("already exists")
+    );
+    let rep_fixed = step(
+        &rep_lost,
+        ClusterStateDelta::AllocateReplica {
+            index_uuid: rep_uuid,
+            shard: 0,
+            node_id: rc.clone(),
+        },
+    );
+    let rfa = &rep_fixed.index_by_uuid(&rep_uuid).expect("rep").allocation;
+    assert_eq!(rfa.recovering, vec![rc.clone()]);
+    assert!(rfa.wanted.contains(&rc));
+
+    // Primary also leaves -> allocate_replica refused while primary is unassigned, then
+    // allocate_empty_primary (defer_replicas=true) + allocate_replica succeeds in order.
+    let all_gone = step(
+        &rep_lost,
+        ClusterStateDelta::NodeLeft {
+            node_id: rp.clone(),
+        },
+    );
+    assert!(
+        all_gone
+            .apply_delta_pure(ClusterStateDelta::AllocateReplica {
+                index_uuid: rep_uuid,
+                shard: 0,
+                node_id: rc.clone(),
+            })
+            .expect_err("primary unassigned")
+            .to_string()
+            .contains("primary shard is still unassigned")
+    );
+    // Simulate a second node `b2` present so primary and replica can both be allocated.
+    let mut two_live = step(
+        &all_gone,
+        ClusterStateDelta::NodeJoined {
+            node: node_v3("d", true),
+        },
+    );
+    two_live = step(
+        &two_live,
+        ClusterStateDelta::AllocatePrimary {
+            index_uuid: rep_uuid,
+            shard: 0,
+            node_id: rc.clone(),
+            empty: true,
+            accept_data_loss: true,
+            defer_replicas: true,
+        },
+    );
+    assert!(
+        two_live
+            .index_by_uuid(&rep_uuid)
+            .expect("rep")
+            .allocation
+            .recovering
+            .is_empty()
+    );
+    let chained = step(
+        &two_live,
+        ClusterStateDelta::AllocateReplica {
+            index_uuid: rep_uuid,
+            shard: 0,
+            node_id: nid("d"),
+        },
+    );
+    assert_eq!(
+        chained
+            .index_by_uuid(&rep_uuid)
+            .expect("rep")
+            .allocation
+            .recovering,
+        vec![nid("d")]
+    );
+}
+
+#[test]
+fn allocate_stale_primary_refuses_never_active_shard() {
+    let mut state = cluster_v3(&[("a", true), ("b", true)]);
+    let uuid = index(93);
+    // Block primary allocation so the shard stays unassigned with empty in_sync.
+    state = step(
+        &state,
+        ClusterStateDelta::PutCustom {
+            kind: "cluster_settings".to_owned(),
+            id: "persistent".to_owned(),
+            value: r#"{"cluster.routing.allocation.enable":"none"}"#.to_owned(),
+        },
+    );
+    state = step(
+        &state,
+        ClusterStateDelta::CreateIndex {
+            uuid,
+            name: "never".to_owned(),
+            settings: IndexSettings::new(1, 0),
+            mapping: IndexMapping::default(),
+            shards: Vec::new(),
+            primary_terms: Vec::new(),
+        },
+    );
+    let err = state
+        .apply_delta_pure(ClusterStateDelta::AllocatePrimary {
+            index_uuid: uuid,
+            shard: 0,
+            node_id: nid("a"),
+            empty: false,
+            accept_data_loss: true,
+            defer_replicas: false,
+        })
+        .expect_err("never active must refuse stale primary");
+    assert!(
+        err.to_string()
+            .contains("while no such shard has ever been active"),
+        "{err}"
+    );
+}
+
+#[test]
+fn reroute_batch_is_atomic_single_version_and_gated_on_v4() {
+    let mut state = cluster_v3(&[
+        ("m", false),
+        ("a", true),
+        ("b", true),
+        ("c", true),
+        ("d", true),
+    ]);
+    let uuid = IndexUuid::from_bytes([0x91; 16]);
+    state = state
+        .apply_delta_pure(ClusterStateDelta::CreateSplitIndex {
+            uuid,
+            name: "batch".to_owned(),
+            settings: IndexSettings::new(2, 1),
+            mapping: Default::default(),
+            primary_terms: Vec::new(),
+        })
+        .expect("create")
+        .next_state;
+    let u0 = state.indices[&uuid].unit_allocation(0).expect("u0");
+    let u0_primary = u0.primary.clone().expect("primary");
+    let u0_replica = u0.recovering.first().cloned().expect("recovering replica");
+    let u0_term = u0.primary_term;
+    let u0_rec_id = u0.recovery_ids.get(&u0_replica).copied();
+    state = state
+        .apply_delta_pure(ClusterStateDelta::CopyStarted {
+            index_uuid: uuid,
+            shard: 0,
+            node_id: u0_replica.clone(),
+            primary_term: u0_term,
+            recovery_id: u0_rec_id,
+        })
+        .expect("replica recovered")
+        .next_state;
+    let mut spares = ["a", "b", "c", "d"]
+        .into_iter()
+        .map(nid)
+        .filter(|n| *n != u0_primary && *n != u0_replica);
+    let spare = spares.next().expect("spare");
+    let spare_replica = spares.next().expect("spare replica");
+
+    state = state
+        .apply_delta_pure(ClusterStateDelta::NodeLeft {
+            node_id: u0_primary,
+        })
+        .expect("primary left")
+        .next_state;
+    state = state
+        .apply_delta_pure(ClusterStateDelta::NodeLeft {
+            node_id: u0_replica,
+        })
+        .expect("replica left")
+        .next_state;
+    let v_before = state.state_version;
+
+    // Second command fails (same node as primary): whole batch fails with no state change.
+    let bad = ClusterStateDelta::RerouteBatch {
+        commands: vec![
+            ClusterStateDelta::AllocatePrimary {
+                index_uuid: uuid,
+                shard: 0,
+                node_id: spare.clone(),
+                empty: true,
+                accept_data_loss: true,
+                defer_replicas: true,
+            },
+            ClusterStateDelta::AllocateReplica {
+                index_uuid: uuid,
+                shard: 0,
+                node_id: spare.clone(),
+            },
+        ],
+    };
+    assert!(state.apply_delta_pure(bad).is_err());
+    assert_eq!(state.state_version, v_before);
+    assert!(
+        state.indices[&uuid]
+            .unit_allocation(0)
+            .expect("u0")
+            .primary
+            .is_none()
+    );
+
+    // Non-reroute delta inside batch is rejected.
+    let non_reroute = ClusterStateDelta::RerouteBatch {
+        commands: vec![ClusterStateDelta::DeleteIndex { index_uuid: uuid }],
+    };
+    assert!(state.apply_delta_pure(non_reroute).is_err());
+
+    // Valid batch bumps state_version by exactly 1.
+    let good = ClusterStateDelta::RerouteBatch {
+        commands: vec![
+            ClusterStateDelta::AllocatePrimary {
+                index_uuid: uuid,
+                shard: 0,
+                node_id: spare.clone(),
+                empty: true,
+                accept_data_loss: true,
+                defer_replicas: true,
+            },
+            ClusterStateDelta::AllocateReplica {
+                index_uuid: uuid,
+                shard: 0,
+                node_id: spare_replica.clone(),
+            },
+        ],
+    };
+    let applied = state.apply_delta_pure(good).expect("batch ok");
+    assert_eq!(applied.next_state.state_version, v_before + 1);
+    let after_u0 = applied.next_state.indices[&uuid]
+        .unit_allocation(0)
+        .expect("u0");
+    assert_eq!(after_u0.primary.as_ref(), Some(&spare));
+    assert_eq!(after_u0.recovering, vec![spare_replica]);
 }

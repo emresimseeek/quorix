@@ -103,6 +103,11 @@
       "case": "stemmer *",
       "path": "[1].error.caused_by",
       "reason": "OpenSearch leaks Java class_not_found_exception (org.tartarus.snowball.ext.*) in caused_by; status and error type match"
+    },
+    {
+      "case": "tokenizer cfg bad",
+      "path": "[1].error.reason",
+      "reason": "Regex syntax wording differs between Rust regex and Java Pattern; status and error type match"
     }
   ],
   "mapping": [
@@ -751,6 +756,11 @@
       "case": "phrase_prefix explain",
       "path": "/1/description",
       "reason": "Unordered expansion term order ((fox foxes) vs (foxes fox))"
+    },
+    {
+      "case": "qs_d text",
+      "path": "/description",
+      "reason": "OpenSearch QueryStringQueryBuilder expands unfielded terms across unparseable non-text fields as MatchNoDocsQuery(\"failed [field] query, ...\") during Lucene rewrite; Quorix skips non-text fields except boolean"
     },
     {
       "case": "terms_set explain",

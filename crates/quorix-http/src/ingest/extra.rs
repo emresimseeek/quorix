@@ -304,10 +304,16 @@ pub fn proc_date(p: &Params, doc: &mut IngestDoc) -> QuorixResult<()> {
                 } else {
                     format.as_str()
                 };
-                last_error = Some(quorix_common::CausedBy::new(
+                let mut cause = quorix_common::CausedBy::new(
                     "illegal_argument_exception",
                     format!("failed to parse date field [{value}] with format [{shown}]"),
-                ));
+                );
+                let idx = date_parse_error_index(&value, format);
+                cause.caused_by = Some(Box::new(quorix_common::CausedBy::new(
+                    "date_time_parse_exception",
+                    format!("Text '{value}' could not be parsed at index {idx}"),
+                )));
+                last_error = Some(cause);
             }
         }
         if parsed.is_some() {
@@ -357,10 +363,16 @@ pub fn proc_date_index_name(p: &Params, doc: &mut IngestDoc) -> QuorixResult<()>
                 } else {
                     format.as_str()
                 };
-                last_error = Some(quorix_common::CausedBy::new(
+                let mut cause = quorix_common::CausedBy::new(
                     "illegal_argument_exception",
                     format!("failed to parse date field [{v}] with format [{shown_fmt}]"),
-                ));
+                );
+                let idx = date_parse_error_index(v, format);
+                cause.caused_by = Some(Box::new(quorix_common::CausedBy::new(
+                    "date_time_parse_exception",
+                    format!("Text '{v}' could not be parsed at index {idx}"),
+                )));
+                last_error = Some(cause);
             }
         }
     }
@@ -381,6 +393,99 @@ pub fn proc_date_index_name(p: &Params, doc: &mut IngestDoc) -> QuorixResult<()>
     let tz_label = opt_str(p, "timezone").unwrap_or("UTC");
     doc.index = format!("<{prefix}{{{name}||/{rounding}{{{name_format}|{tz_label}}}}}>");
     Ok(())
+}
+
+/// First character offset where `value` fails to match Java date `format`, matching
+/// `DateTimeParseException` wording (`Text '<value>' could not be parsed at index <i>`).
+fn date_parse_error_index(value: &str, format: &str) -> usize {
+    if format == "ISO8601" {
+        return iso_parse_error_index(value);
+    }
+    let bytes = value.as_bytes();
+    let pat = format.as_bytes();
+    let mut vi = 0usize;
+    let mut pi = 0usize;
+    while pi < pat.len() {
+        if pat[pi] == b'\'' {
+            pi += 1;
+            if pi < pat.len() && pat[pi] == b'\'' {
+                if bytes.get(vi) != Some(&b'\'') {
+                    return vi;
+                }
+                vi += 1;
+                pi += 1;
+                continue;
+            }
+            while pi < pat.len() && pat[pi] != b'\'' {
+                if bytes.get(vi) != Some(&pat[pi]) {
+                    return vi;
+                }
+                vi += 1;
+                pi += 1;
+            }
+            if pi < pat.len() {
+                pi += 1;
+            }
+            continue;
+        }
+        let ch = pat[pi];
+        let mut run = 0usize;
+        while pi + run < pat.len() && pat[pi + run] == ch {
+            run += 1;
+        }
+        pi += run;
+        match ch {
+            b'y' | b'u' | b'M' | b'd' | b'H' | b'h' | b'm' | b's' | b'S' | b'D' | b'k' | b'K' => {
+                for _ in 0..run {
+                    if !bytes.get(vi).is_some_and(u8::is_ascii_digit) {
+                        return vi;
+                    }
+                    vi += 1;
+                }
+            }
+            b'X' | b'x' | b'Z' => {
+                if bytes.get(vi) == Some(&b'Z') {
+                    vi += 1;
+                } else if matches!(bytes.get(vi), Some(b'+' | b'-')) {
+                    let rest = &bytes[vi + 1..];
+                    let digits = rest
+                        .iter()
+                        .take_while(|b| b.is_ascii_digit() || **b == b':')
+                        .count();
+                    if digits < 2 {
+                        return vi;
+                    }
+                    vi += 1 + digits;
+                } else {
+                    return vi;
+                }
+            }
+            _ => {
+                for _ in 0..run {
+                    if bytes.get(vi) != Some(&ch) {
+                        return vi;
+                    }
+                    vi += 1;
+                }
+            }
+        }
+    }
+    vi
+}
+
+fn iso_parse_error_index(value: &str) -> usize {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_digit() {
+        return 0;
+    }
+    let mut i = 0usize;
+    while i < bytes.len()
+        && (bytes[i].is_ascii_digit()
+            || matches!(bytes[i], b'-' | b'T' | b':' | b'.' | b'+' | b'Z'))
+    {
+        i += 1;
+    }
+    i
 }
 
 fn round_date(ms: i64, zone: &Zone, unit: &str) -> QuorixResult<i64> {
@@ -1763,6 +1868,52 @@ mod tests {
                 .error
                 .error_type,
             "find_match"
+        );
+    }
+
+    #[test]
+    fn date_and_date_index_name_include_date_time_parse_exception_cause() {
+        let mut doc = IngestDoc::from_json_source(
+            "i",
+            Some("1".to_owned()),
+            None,
+            br#"{"date":"2024-02-03T04:05:06Z","u":"ABC"}"#,
+        )
+        .unwrap();
+        let mut p = Params::new();
+        p.insert("field".to_owned(), IngestValue::Str("date".to_owned()));
+        p.insert(
+            "formats".to_owned(),
+            IngestValue::Array(vec![IngestValue::Str("dd/MM".to_owned())]),
+        );
+        let err = proc_date(&p, &mut doc).unwrap_err().to_envelope().error;
+        assert_eq!(
+            err.caused_by
+                .as_deref()
+                .and_then(|c| c.caused_by.as_deref())
+                .map(|c| (c.error_type.as_str(), c.reason.as_str())),
+            Some((
+                "date_time_parse_exception",
+                "Text '2024-02-03T04:05:06Z' could not be parsed at index 2"
+            ))
+        );
+
+        let mut p2 = Params::new();
+        p2.insert("field".to_owned(), IngestValue::Str("date".to_owned()));
+        p2.insert("date_rounding".to_owned(), IngestValue::Str("M".to_owned()));
+        let err2 = proc_date_index_name(&p2, &mut doc)
+            .unwrap_err()
+            .to_envelope()
+            .error;
+        assert_eq!(
+            err2.caused_by
+                .as_deref()
+                .and_then(|c| c.caused_by.as_deref())
+                .map(|c| (c.error_type.as_str(), c.reason.as_str())),
+            Some((
+                "date_time_parse_exception",
+                "Text '2024-02-03T04:05:06Z' could not be parsed at index 19"
+            ))
         );
     }
 }

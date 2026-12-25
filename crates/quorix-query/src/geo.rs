@@ -391,7 +391,37 @@ impl GeoBoundingBoxQuery {
             && self.validation_method == other.validation_method
             && self.boost.to_bits() == other.boost.to_bits()
     }
+}
 
+fn format_bkd_coord_error(err: quorix_index::BkdError) -> String {
+    match err {
+        quorix_index::BkdError::InvalidCoordinate { reason } => {
+            // Match Lucene `GeoUtils` formatting used by OpenSearch `LatLonPoint.newBoxQuery`.
+            if let Some(rest) = reason.strip_prefix("latitude ")
+                && let Some((val, _)) = rest.split_once(" out of range")
+                && let Ok(num) = val.parse::<f64>()
+            {
+                format!(
+                    "invalid latitude {}; must be between -90.0 and 90.0",
+                    quorix_painless::stdlib_math::java_double_to_string(num)
+                )
+            } else if let Some(rest) = reason.strip_prefix("longitude ")
+                && let Some((val, _)) = rest.split_once(" out of range")
+                && let Ok(num) = val.parse::<f64>()
+            {
+                format!(
+                    "invalid longitude {}; must be between -180.0 and 180.0",
+                    quorix_painless::stdlib_math::java_double_to_string(num)
+                )
+            } else {
+                reason
+            }
+        }
+        other => other.to_string(),
+    }
+}
+
+impl GeoBoundingBoxQuery {
     /// Converts this query into a validated [`GeoBoundingBox`] (supports dateline crossing).
     pub fn to_bbox(&self) -> QuorixResult<GeoBoundingBox> {
         GeoBoundingBox::new(
@@ -400,7 +430,7 @@ impl GeoBoundingBoxQuery {
             self.top_left.lon,
             self.bottom_right.lon,
         )
-        .map_err(|e| parsing_err(e.to_string()))
+        .map_err(|e| parsing_err(format_bkd_coord_error(e)))
     }
 }
 
@@ -740,7 +770,7 @@ pub fn eval_geo_bounding_box_window(
     let bbox = query.to_bbox().map_err(|e| match e {
         QuorixError::Parsing { reason, .. } => QuorixError::QueryShard {
             reason: format!("failed to create query: {reason}"),
-            cause: None,
+            cause: Some(Box::new(QuorixError::IllegalArgument { reason })),
         },
         other => other,
     })?;
@@ -778,7 +808,7 @@ fn eval_geo_bbox_on_reader(
     for part in bbox.split_dateline() {
         let (q_min, q_max) = part
             .to_quantized_bounds()
-            .map_err(|e| parsing_err(e.to_string()))?;
+            .map_err(|e| parsing_err(format_bkd_coord_error(e)))?;
         nd.intersect_query_window_1024(
             base_doc,
             |min_b, max_b| {
@@ -832,21 +862,23 @@ pub fn eval_geo_distance_window(
         return Ok(());
     };
     if !quorix_index::mapping::geo_point::is_valid_lat(query.point.lat) {
+        let inner = format!(
+            "invalid latitude {}; must be between -90.0 and 90.0",
+            quorix_painless::stdlib_math::java_double_to_string(query.point.lat)
+        );
         return Err(QuorixError::QueryShard {
-            reason: format!(
-                "failed to create query: invalid latitude {}; must be between -90.0 and 90.0",
-                quorix_painless::stdlib_math::java_double_to_string(query.point.lat)
-            ),
-            cause: None,
+            reason: format!("failed to create query: {inner}"),
+            cause: Some(Box::new(QuorixError::IllegalArgument { reason: inner })),
         });
     }
     if !quorix_index::mapping::geo_point::is_valid_lon(query.point.lon) {
+        let inner = format!(
+            "invalid longitude {}; must be between -180.0 and 180.0",
+            quorix_painless::stdlib_math::java_double_to_string(query.point.lon)
+        );
         return Err(QuorixError::QueryShard {
-            reason: format!(
-                "failed to create query: invalid longitude {}; must be between -180.0 and 180.0",
-                quorix_painless::stdlib_math::java_double_to_string(query.point.lon)
-            ),
-            cause: None,
+            reason: format!("failed to create query: {inner}"),
+            cause: Some(Box::new(QuorixError::IllegalArgument { reason: inner })),
         });
     }
     if matches!(
@@ -876,7 +908,7 @@ pub fn eval_geo_distance_window(
     for b in boxes {
         quantized_boxes.push(
             b.to_quantized_bounds()
-                .map_err(|e| parsing_err(e.to_string()))?,
+                .map_err(|e| parsing_err(format_bkd_coord_error(e)))?,
         );
     }
 

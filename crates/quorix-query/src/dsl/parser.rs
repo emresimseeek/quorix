@@ -7179,7 +7179,7 @@ impl<'de> QueryParser<'de> {
                                 self.parser.read.eat(1);
                                 self.parse_literal_after_first(b"null")?;
                                 return Err(QuorixError::IllegalArgument {
-                                    reason: format!("field [{other}] cannot be null"),
+                                    reason: "fieldName must not be null or empty".to_owned(),
                                 });
                             }
                             _ => self.parse_geo_point_at(depth + 1, EffectivePoint::BottomLeft)?,
@@ -7218,9 +7218,25 @@ impl<'de> QueryParser<'de> {
         }
         match validation_method {
             crate::geo::GeoValidationMethod::Strict => {
-                if !is_valid_lat(point.lat) || !is_valid_lon(point.lon) {
+                let shown = quorix_painless::stdlib_math::java_double_to_string;
+                let mut problems = Vec::new();
+                if !is_valid_lat(point.lat) {
+                    problems.push(format!(
+                        "{}: [geo_distance] center point latitude is invalid: {};",
+                        problems.len() + 1,
+                        shown(point.lat)
+                    ));
+                }
+                if !is_valid_lon(point.lon) {
+                    problems.push(format!(
+                        "{}: [geo_distance] center point longitude is invalid: {};",
+                        problems.len() + 1,
+                        shown(point.lon)
+                    ));
+                }
+                if !problems.is_empty() {
                     return Err(QuorixError::IllegalArgument {
-                        reason: "couldn't validate latitude/ longitude values".to_owned(),
+                        reason: format!("Validation Failed: {}", problems.join("")),
                     });
                 }
             }

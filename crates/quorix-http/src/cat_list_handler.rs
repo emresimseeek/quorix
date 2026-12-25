@@ -265,57 +265,63 @@ async fn op_cat_count(
     let listed = sec.clone();
     let node = Arc::clone(engine);
     let headers = ctx.headers.clone();
-    let (mut total_docs, elsewhere) = blocking(move || {
+    let total_docs = blocking(move || {
         let engine = node;
+        let is_node_call = engine.cluster().is_node_call(
+            headers
+                .get(crate::cluster_service::NODE_CALL_HEADER)
+                .and_then(|v| v.to_str().ok()),
+        );
         let mut targets = engine.resolve_search_targets(expr.as_deref(), false, true)?;
         targets
             .indices
             .retain(|name| crate::cat_list::is_index_allowed(&listed, name));
+        let view = crate::cluster_view::ClusterView::of(&engine);
+        let clustered = engine.cluster().is_clustered();
+        let needs_routed = |name: &str| {
+            !view.holds_copy(name)
+                || (clustered
+                    && view
+                        .index(name)
+                        .is_some_and(crate::cluster_view::IndexView::is_split))
+        };
         // A filtered alias cannot be asked for by the names of its indices: when one has no copy
-        // here, the whole expression is counted the way a `_count` request is.
+        // here or is split across nodes, count the whole expression through `_count`.
         if let Some(expr) = expr.as_deref()
             && !targets.index_filters.is_empty()
-            && !headers.contains_key(crate::cluster_service::NODE_CALL_HEADER)
+            && !is_node_call
+            && targets.indices.iter().any(|name| needs_routed(name))
         {
-            let view = crate::cluster_view::ClusterView::of(&engine);
-            if targets.indices.iter().any(|name| !view.holds_copy(name)) {
-                return Ok((count_routed(&engine, expr, &headers)?, Vec::new()));
-            }
+            return count_routed(&engine, expr, &headers);
         }
-        // Another node counts what has no copy here.
+        // Unsplit indices without a local copy and split indices in a cluster go through `_count`,
+        // which queries each shard once without double-counting or dropping remote shards.
         let mut elsewhere = Vec::new();
-        if targets.index_filters.is_empty() {
-            let view = crate::cluster_view::ClusterView::of(&engine);
+        if targets.index_filters.is_empty() && !is_node_call {
             targets.indices.retain(|name| {
-                let held = view.holds_copy(name);
-                if !held {
+                let remote = needs_routed(name);
+                if remote {
                     elsewhere.push(name.clone());
                 }
-                held
+                !remote
             });
         }
-        let scope = Arc::new(engine.open_search_scope(targets)?);
-        let (scope, user) = engine.scope_for_user(scope, &user)?;
-        let all = CountRequest::new(Query::MatchAll(MatchAllQuery { boost: 1.0 }));
-        let count = engine.count_scope(&scope, &all, &user)?.response.count;
-        Ok((count, elsewhere))
+        let local_count = if targets.indices.is_empty() {
+            0
+        } else {
+            let scope = Arc::new(engine.open_search_scope(targets)?);
+            let (scope, user) = engine.scope_for_user(scope, &user)?;
+            let all = CountRequest::new(Query::MatchAll(MatchAllQuery { boost: 1.0 }));
+            engine.count_scope(&scope, &all, &user)?.response.count
+        };
+        let remote_count = if elsewhere.is_empty() {
+            0
+        } else {
+            count_routed(&engine, &elsewhere.join(","), &headers)?
+        };
+        Ok(local_count.saturating_add(remote_count))
     })
     .await?;
-    // The other node applies the rules of the same user to its count.
-    for body in crate::cluster_report::get_from_owners(
-        engine,
-        &elsewhere,
-        "_cat/count",
-        "?format=json&h=count",
-        &ctx.headers,
-    )
-    .await?
-    {
-        total_docs += rows_of(&body)?
-            .iter()
-            .filter_map(|row| row.get("count")?.as_str()?.parse::<u64>().ok())
-            .sum::<u64>();
-    }
     let epoch_secs = now_epoch_millis() / 1_000;
     let row = vec![
         epoch_secs.to_string(),
@@ -487,6 +493,7 @@ async fn op_cat_segments(
 ) -> QuorixResult<RenderedTable> {
     let expr = ctx.matched.param("index").map(str::to_owned);
     let byte_unit = opts.bytes;
+    let local_only = cat_cluster::is_local_only(engine, ctx);
     let node = Arc::clone(engine);
     let (items, elsewhere) = blocking(move || {
         let engine = node;
@@ -512,8 +519,10 @@ async fn op_cat_segments(
         let mut out = Vec::new();
         let mut elsewhere = Vec::new();
         for name in targets {
+            if !local_only && engine.cluster().is_clustered() {
+                elsewhere.push(name.clone());
+            }
             if !view.holds_copy(&name) {
-                elsewhere.push(name);
                 continue;
             }
             for seg in engine.segment_rows(&name)? {
@@ -526,7 +535,7 @@ async fn op_cat_segments(
     let mut rows = segment_cells(engine, COLS_CAT_SEGMENTS, items, opts);
     let columns: Vec<&str> = COLS_CAT_SEGMENTS.iter().map(|c| c.name).collect();
     let query = format!("?format=json&bytes=b&h={}", columns.join(","));
-    for body in crate::cluster_report::get_from_owners(
+    for body in crate::cluster_report::get_from_other_holders(
         engine,
         &elsewhere,
         "_cat/segments",

@@ -188,6 +188,68 @@ impl SingleNodeEngine {
             .collect())
     }
 
+    /// Greatest timestamp (epoch millis) observed across searchable segments of `shard` without
+    /// reading documents. Uses the `.qseg` footer min/max stats and falls back to the BKD
+    /// `max_packed` key only when footer stats are absent.
+    pub(super) fn max_timestamp_of_shard(shard: &Arc<IndexShard>, field_name: &str) -> Option<i64> {
+        let is_nanos = shard
+            .mapping_snapshot
+            .load()
+            .get_field_path(field_name)
+            .is_some_and(|field| field.field_type == FieldType::DateNanos);
+        let readers = shard.readers.snapshot();
+        let sec = SecurityContext::unrestricted();
+        let mut max_raw: Option<i64> = None;
+        for reader in readers.iter() {
+            let Some(fid) = reader.field_id_by_name(field_name, &sec) else {
+                continue;
+            };
+            let candidate = if let Some(stat) = reader.field_min_max(fid) {
+                stat.max_i64
+            } else {
+                reader
+                    .bkd_tree(fid, &sec)
+                    .filter(|bkd| bkd.point_count_shortcut() != Some(0))
+                    .and_then(|bkd| bkd.max_packed())
+                    .map(quorix_index::bkd::decode_i64_key)
+            };
+            if let Some(val) = candidate {
+                max_raw = Some(max_raw.map_or(val, |cur| cur.max(val)));
+            }
+        }
+        max_raw.map(|raw| {
+            if is_nanos {
+                raw.div_euclid(1_000_000)
+            } else {
+                raw
+            }
+        })
+    }
+
+    /// Greatest timestamp (epoch millis) across local searchable shard units of `name`. When
+    /// `only_shards` is `Some`, restricts the scan to those logical shard numbers (for primary-only
+    /// aggregation in a cluster).
+    pub(crate) fn index_max_timestamp(
+        &self,
+        name: &str,
+        field_name: &str,
+        only_shards: Option<&[u32]>,
+    ) -> Option<i64> {
+        let units = self.shard_units(name).ok()?;
+        let mut max_ts: Option<i64> = None;
+        for shard in &units {
+            if let Some(wanted) = only_shards
+                && !wanted.contains(&shard.key.shard)
+            {
+                continue;
+            }
+            if let Some(ts) = Self::max_timestamp_of_shard(shard, field_name) {
+                max_ts = Some(max_ts.map_or(ts, |cur| cur.max(ts)));
+            }
+        }
+        max_ts
+    }
+
     /// The statistics of all local shard units of `name`.
     pub(crate) fn stats_data(&self, name: &str, with_fields: bool) -> QuorixResult<StatsData> {
         let units = self.stats_data_units(name, with_fields)?;
@@ -273,5 +335,103 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].1.local_checkpoint, 2);
         assert_eq!(rows[0].1.global_checkpoint, 1);
+    }
+
+    #[test]
+    fn index_max_timestamp_reads_segment_stats_for_date_and_date_nanos_and_empty() {
+        let engine = SingleNodeEngine::new().expect("engine");
+        engine
+            .put_index_template(quorix_common::IndexTemplate {
+                name: "ts-date-tpl".to_owned(),
+                index_patterns: vec!["ts-date*".to_owned()],
+                priority: 10,
+                composed_of: Vec::new(),
+                template: quorix_common::TemplateBody {
+                    settings_json: Some(
+                        r#"{"number_of_shards":1,"number_of_replicas":0}"#.to_owned(),
+                    ),
+                    mappings_json: Some(
+                        r#"{"properties":{"event_time":{"type":"date"}}}"#.to_owned(),
+                    ),
+                    aliases: BTreeMap::new(),
+                },
+                version: None,
+                meta_json: None,
+                allow_auto_create: None,
+                data_stream: Some(quorix_common::DataStreamSpec {
+                    timestamp_field: Some("event_time".to_owned()),
+                    ..quorix_common::DataStreamSpec::default()
+                }),
+            })
+            .expect("date template");
+        engine.create_data_stream("ts-date").expect("date stream");
+        assert_eq!(
+            engine.data_stream_stats(Some("ts-date"))[0].maximum_timestamp,
+            0
+        );
+
+        // Negative pre-epoch timestamp is preserved rather than clamped to 0.
+        let create_opts = WriteOptions {
+            create_only: true,
+            ..WriteOptions::default()
+        };
+        engine
+            .index_doc(
+                "ts-date",
+                Some("d0"),
+                br#"{"event_time":"1969-12-31T23:59:59Z"}"#,
+                &create_opts,
+            )
+            .expect("doc neg");
+        let backing = engine.get_data_streams(Some("ts-date"))[0].backing_indices[0].clone();
+        engine.flush_index(&backing).expect("flush neg");
+        assert_eq!(
+            engine.data_stream_stats(Some("ts-date"))[0].maximum_timestamp,
+            -1_000
+        );
+
+        engine
+            .index_doc(
+                "ts-date",
+                Some("d1"),
+                br#"{"event_time":"2026-03-04T05:06:07.890Z"}"#,
+                &create_opts,
+            )
+            .expect("doc new");
+        engine.refresh_index(&backing).expect("refresh new");
+        let expected_ms = 1_772_600_767_890i64;
+        assert_eq!(
+            engine.data_stream_stats(Some("ts-date"))[0].maximum_timestamp,
+            expected_ms
+        );
+
+        // date_nanos is converted from nanoseconds to epoch millis.
+        engine
+            .create_index(
+                "ts-nanos",
+                br#"{"mappings":{"properties":{"@timestamp":{"type":"date_nanos"}}}}"#,
+            )
+            .expect("nanos idx");
+        engine
+            .index_doc(
+                "ts-nanos",
+                Some("n1"),
+                br#"{"@timestamp":"2026-01-02T00:00:00.123456789Z"}"#,
+                &WriteOptions::default(),
+            )
+            .expect("nanos doc");
+        engine.refresh_index("ts-nanos").expect("refresh nanos");
+        assert_eq!(
+            engine.index_max_timestamp("ts-nanos", "@timestamp", None),
+            Some(1_767_312_000_123)
+        );
+        assert_eq!(
+            engine.index_max_timestamp("ts-nanos", "@timestamp", Some(&[1])),
+            None
+        );
+        assert_eq!(
+            engine.index_max_timestamp("ts-nanos", "@timestamp", Some(&[0])),
+            Some(1_767_312_000_123)
+        );
     }
 }

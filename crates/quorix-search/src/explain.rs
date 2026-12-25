@@ -99,7 +99,15 @@ pub fn explain_document(
     }
     // The filter for nested documents is set before the lowering, which knows more.
     let nested = nested && fields.build(request).might_match_nested();
-    let tree = fields.build(query).into_searched(nested);
+    let tree = if let (Query::Range(range), Query::Term(term)) = (query, request)
+        && term.field == range.field
+        && fields.kind(&range.field).as_deref() == Some("date_nanos")
+    {
+        fields.date_term_range(range, "date_nanos")
+    } else {
+        fields.build(query)
+    }
+    .into_searched(nested);
     if matches!(tree, Node::Hidden) {
         return leaf(0.0, SUPPRESSED);
     }

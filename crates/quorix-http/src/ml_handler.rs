@@ -313,6 +313,15 @@ impl MlHttpState {
         Ok(())
     }
 
+    /// Returns a cloned ML model record by `model_id`, if registered.
+    #[must_use]
+    pub fn get_model(&self, model_id: &str) -> Option<Value> {
+        self.models
+            .read()
+            .ok()
+            .and_then(|g| g.get(model_id).cloned())
+    }
+
     fn next_id(&self, prefix: &str) -> String {
         let n = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
         format!("{prefix}-{n:06}")

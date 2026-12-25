@@ -318,13 +318,201 @@ async fn op_delete_data_stream(
     ack_ok()
 }
 
+fn encode_stream_pattern(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'*' | b',' | b':') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn local_primary_max_timestamps(
+    engine: &SingleNodeEngine,
+    streams: &[Arc<DataStreamMetadata>],
+    view: &crate::cluster_view::ClusterView,
+) -> BTreeMap<String, Option<i64>> {
+    let single = view.data_node_count() < 2;
+    let local_id = &view.local.id;
+    let mut out = BTreeMap::new();
+    for ds in streams {
+        let mut max_ts: Option<i64> = None;
+        for backing in &ds.backing_indices {
+            let Some(index) = view.index(backing) else {
+                continue;
+            };
+            let only_shards = if single {
+                None
+            } else if index.is_split() {
+                let units: Vec<u32> = index
+                    .unit_allocations()
+                    .filter(|(_, alloc)| alloc.primary.as_ref() == Some(local_id))
+                    .map(|(unit, _)| unit)
+                    .collect();
+                if units.is_empty() {
+                    continue;
+                }
+                Some(units)
+            } else if index.allocation.primary.as_ref() == Some(local_id) {
+                None
+            } else {
+                continue;
+            };
+            if let Some(ts) =
+                engine.index_max_timestamp(backing, &ds.timestamp_field, only_shards.as_deref())
+            {
+                max_ts = Some(max_ts.map_or(ts, |cur| cur.max(ts)));
+            }
+        }
+        out.insert(ds.name.clone(), max_ts);
+    }
+    out
+}
+
+async fn gather_primary_max_timestamps(
+    engine: &Arc<SingleNodeEngine>,
+    view: &crate::cluster_view::ClusterView,
+    streams: &[Arc<DataStreamMetadata>],
+    name: Option<&str>,
+    headers: &hyper::HeaderMap,
+) -> QuorixResult<BTreeMap<String, Option<i64>>> {
+    let mut max_by_stream = {
+        let engine = Arc::clone(engine);
+        let streams = streams.to_vec();
+        let view = view.clone();
+        blocking(move || Ok(local_primary_max_timestamps(&engine, &streams, &view))).await?
+    };
+    let mut remote_holders: Vec<Arc<quorix_common::ClusterNode>> = Vec::new();
+    for ds in streams {
+        for backing in &ds.backing_indices {
+            let Some(index) = view.index(backing) else {
+                continue;
+            };
+            for (_, alloc) in index.unit_allocations() {
+                if let Some(primary) = &alloc.primary
+                    && *primary != view.local.id
+                    && !remote_holders.iter().any(|n| n.id == *primary)
+                    && let Some(node) = view.node(primary)
+                {
+                    remote_holders.push(Arc::clone(node));
+                }
+            }
+        }
+    }
+    if remote_holders.is_empty() {
+        return Ok(max_by_stream);
+    }
+    let path = match name {
+        Some(raw) => format!("/_data_stream/{}/_stats", encode_stream_pattern(raw)),
+        None => "/_data_stream/_stats".to_owned(),
+    };
+    let cluster = engine.cluster();
+    for reply in crate::node_fanout::get_from_nodes(
+        &cluster,
+        &remote_holders,
+        &path,
+        headers,
+        crate::node_fanout::FANOUT_TIMEOUT,
+    )
+    .await
+    {
+        let body = reply
+            .body
+            .map_err(|reason| QuorixError::ServiceUnavailable { reason })?;
+        let parsed: Value =
+            serde_json::from_slice(&body).map_err(|err| QuorixError::ServiceUnavailable {
+                reason: format!(
+                    "node [{}] returned invalid data stream stats: {err}",
+                    reply.node.id
+                ),
+            })?;
+        if let Some(entries) = parsed.get("data_streams").and_then(Value::as_array) {
+            for entry in entries {
+                let Some(stream_name) = entry.get("data_stream").and_then(Value::as_str) else {
+                    continue;
+                };
+                if let Some(ts) = entry.get("maximum_timestamp").and_then(Value::as_i64)
+                    && let Some(slot) = max_by_stream.get_mut(stream_name)
+                {
+                    *slot = Some(slot.map_or(ts, |cur| cur.max(ts)));
+                }
+            }
+        }
+    }
+    Ok(max_by_stream)
+}
+
 async fn op_data_streams_stats(
     engine: &Arc<SingleNodeEngine>,
     ctx: &HttpRequestContext,
 ) -> QuorixResult<Resp> {
     let name = ctx.matched.param("name").map(str::to_owned);
-    let engine = Arc::clone(engine);
-    let stats = blocking(move || Ok(engine.data_stream_stats(name.as_deref()))).await?;
+    let is_node_call = engine.cluster().is_node_call(
+        ctx.headers
+            .get(crate::cluster_service::NODE_CALL_HEADER)
+            .and_then(|v| v.to_str().ok()),
+    );
+    if is_node_call {
+        let streams = {
+            let engine = Arc::clone(engine);
+            let name = name.clone();
+            blocking(move || Ok(engine.get_data_streams(name.as_deref()))).await?
+        };
+        let view = crate::cluster_view::ClusterView::of(engine);
+        let max_by_stream = {
+            let engine = Arc::clone(engine);
+            blocking(move || Ok(local_primary_max_timestamps(&engine, &streams, &view))).await?
+        };
+        let entries: Vec<Value> = max_by_stream
+            .into_iter()
+            .map(|(data_stream, maximum_timestamp)| {
+                json!({
+                    "data_stream": data_stream,
+                    "maximum_timestamp": maximum_timestamp,
+                })
+            })
+            .collect();
+        return ok_json_value(StatusCode::OK, &json!({ "data_streams": entries }));
+    }
+    let stats = if engine.cluster().is_clustered() {
+        let streams = {
+            let engine = Arc::clone(engine);
+            let name = name.clone();
+            blocking(move || Ok(engine.get_data_streams(name.as_deref()))).await?
+        };
+        let view = crate::cluster_view::ClusterView::of(engine);
+        let backing_names: Vec<String> = streams
+            .iter()
+            .flat_map(|ds| ds.backing_indices.iter().cloned())
+            .collect();
+        let indices = view.select(Some(&backing_names));
+        let (sizes, max_by_stream) = tokio::join!(
+            crate::cluster_report::gather_copy_sizes(engine, &view, &indices, &ctx.headers),
+            gather_primary_max_timestamps(engine, &view, &streams, name.as_deref(), &ctx.headers),
+        );
+        let max_by_stream = max_by_stream?;
+        streams
+            .into_iter()
+            .map(|ds| {
+                let store_size_bytes = ds.backing_indices.iter().fold(0u64, |acc, backing| {
+                    acc.saturating_add(sizes.total(backing).store)
+                });
+                let maximum_timestamp = max_by_stream.get(&ds.name).copied().flatten().unwrap_or(0);
+                DataStreamStats {
+                    name: ds.name.clone(),
+                    backing_indices: ds.backing_indices.len(),
+                    store_size_bytes,
+                    maximum_timestamp,
+                }
+            })
+            .collect()
+    } else {
+        let engine = Arc::clone(engine);
+        blocking(move || Ok(engine.data_stream_stats(name.as_deref()))).await?
+    };
     ok_json_value(StatusCode::OK, &data_stream_stats_to_json(&stats))
 }
 
@@ -340,13 +528,15 @@ async fn op_rollover(
     }
     let (conditions, create_body) = parse_rollover_body(&ctx.effective_body)?;
     let engine = Arc::clone(engine);
+    let runtime = tokio::runtime::Handle::current();
     let outcome = blocking(move || {
-        engine.rollover(
+        engine.rollover_with_runtime(
             &target,
             new_index.as_deref(),
             &conditions,
             &create_body,
             dry_run,
+            Some(runtime),
         )
     })
     .await?;

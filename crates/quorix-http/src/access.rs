@@ -899,12 +899,25 @@ impl SingleNodeEngine {
         sec: &'a SecurityContext,
         index: &str,
     ) -> Cow<'a, SecurityContext> {
-        if sec.access.is_none() {
+        if sec.access.is_none() && !sec.has_fls() {
             return Cow::Borrowed(sec);
         }
-        let names = self.access_names(index);
-        let names: Vec<&str> = names.iter().map(String::as_str).collect();
-        sec.for_index(&names)
+        let resolved = if sec.access.is_some() {
+            let names = self.access_names(index);
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            sec.for_index(&names)
+        } else {
+            Cow::Borrowed(sec)
+        };
+        if resolved.has_fls()
+            && let Ok(meta) = self.index_metadata_from_state(index)
+            && let Some(extra_fls) = crate::semantic::semantic_fls_policy(&meta.mapping, &resolved)
+        {
+            let mut combined = resolved.into_owned();
+            combined.fls = combined.fls.and(&extra_fls);
+            return Cow::Owned(combined);
+        }
+        resolved
     }
 
     /// Fails when document, field or masking rules apply to an index of `expression`.

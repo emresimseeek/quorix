@@ -627,7 +627,9 @@ impl<F> CoreHttpHandler<F> {
         let update_body = rewritten.as_deref().unwrap_or(&ctx.effective_body);
         let (request, body_filter) = parse_update_body(update_body)?;
         let mut request = request;
-        request.retry_on_conflict = param_num(&ctx.query.extra, "retry_on_conflict")?.unwrap_or(0);
+        let explicit_retry = param_num(&ctx.query.extra, "retry_on_conflict")?;
+        request.retry_on_conflict = explicit_retry.unwrap_or(0);
+        request.retry_on_conflict_given = explicit_retry.is_some();
         crate::doc_checks::validate_conditional_update(&request, &opts)?;
         let filter = match body_filter {
             Some(f) => f,
@@ -2049,9 +2051,9 @@ impl SearchRun<'_> {
             ..
         } = *self;
         let started_with = engine.shard_total_of(&scope.resolved);
-        engine.require_embedding_provider(&request.query)?;
+        engine.require_embedding_provider_for_scope(scope, &request.query)?;
         for clause in &request.rescore {
-            engine.require_embedding_provider(&clause.query)?;
+            engine.require_embedding_provider_for_scope(scope, &clause.query)?;
         }
         let crate::engine::PartialRun {
             value: mut result,
@@ -3813,7 +3815,7 @@ struct OwnedBulkItem {
     if_primary_term: Option<u64>,
     version: Option<u64>,
     version_type: Option<String>,
-    retry_on_conflict: u32,
+    retry_on_conflict: Option<u32>,
     pipeline: Option<String>,
     require_alias: Option<bool>,
     source_filter: Option<String>,
@@ -4174,7 +4176,7 @@ fn execute_bulk(
                 if_primary_term: meta.if_primary_term,
                 version: meta.version,
                 version_type: meta.version_type.as_ref().map(|c| c.to_string()),
-                retry_on_conflict: meta.retry_on_conflict.unwrap_or(0),
+                retry_on_conflict: meta.retry_on_conflict,
                 pipeline: meta.pipeline.as_ref().map(|c| c.to_string()),
                 source_loc,
                 parse_error: None,
@@ -4208,7 +4210,7 @@ fn execute_bulk(
                 if_primary_term: meta.if_primary_term,
                 version: meta.version,
                 version_type: meta.version_type.as_ref().map(|c| c.to_string()),
-                retry_on_conflict: meta.retry_on_conflict.unwrap_or(0),
+                retry_on_conflict: meta.retry_on_conflict,
                 pipeline: meta.pipeline.as_ref().map(|c| c.to_string()),
                 source_loc: BulkSourceLoc::Payload { start: 0, end: 0 },
                 parse_error: Some(reason),
@@ -4264,12 +4266,14 @@ fn execute_bulk(
         denied.into_iter().map(|denied| denied.map(Err)).collect();
     let mut ingest_started: Option<std::time::Instant> = None;
     {
-        let mut groups: BTreeMap<(Option<String>, Option<String>), Vec<usize>> = BTreeMap::new();
+        type BulkPipelineKey = (Option<String>, Option<String>, Option<String>);
+        let mut groups: BTreeMap<BulkPipelineKey, Vec<usize>> = BTreeMap::new();
         // Hoist pipeline resolution once per distinct `(index, override_pipeline)` per bulk.
         type PipelineCache<'a> =
-            hashbrown::HashMap<(&'a str, Option<&'a str>), (Option<String>, Option<String>)>;
+            hashbrown::HashMap<(&'a str, Option<&'a str>), (Option<String>, Option<String>, bool)>;
         let mut pipeline_cache: PipelineCache<'_> = hashbrown::HashMap::new();
         if !pipeline_done {
+            let bulk_state = engine.metadata_store().current_state();
             for (i, item) in items.iter().enumerate() {
                 if item.parse_error.is_some()
                     || preprocessed[i].is_some()
@@ -4281,12 +4285,17 @@ fn execute_bulk(
                     continue;
                 };
                 let override_p = item.pipeline.as_deref().or(default_pipeline);
-                let (initial, final_p) = pipeline_cache
+                let (initial, final_p, has_semantic) = pipeline_cache
                     .entry((index, override_p))
-                    .or_insert_with(|| engine.resolve_ingest_pipelines(index, override_p));
-                if initial.is_some() || final_p.is_some() {
+                    .or_insert_with(|| {
+                        let (init, fin) = engine.resolve_ingest_pipelines(index, override_p);
+                        let sem = crate::semantic::index_has_semantic_fields(&bulk_state, index);
+                        (init, fin, sem)
+                    });
+                if initial.is_some() || final_p.is_some() || *has_semantic {
+                    let sem_idx = has_semantic.then(|| index.to_owned());
                     groups
-                        .entry((initial.clone(), final_p.clone()))
+                        .entry((initial.clone(), final_p.clone(), sem_idx))
                         .or_default()
                         .push(i);
                 }
@@ -4296,7 +4305,7 @@ fn execute_bulk(
             ingest_started = Some(std::time::Instant::now());
             let state = engine.metadata_store().current_state();
             let neural = engine.effective_neural_provider();
-            for ((initial, final_p), idxs) in groups {
+            for ((initial, final_p, _sem_hint), idxs) in groups {
                 let mut docs: Vec<crate::ingest::IngestDoc> = Vec::with_capacity(idxs.len());
                 let mut valid_idxs: Vec<usize> = Vec::with_capacity(idxs.len());
                 for &idx in &idxs {
@@ -4321,31 +4330,68 @@ fn execute_bulk(
                 if docs.is_empty() {
                     continue;
                 }
-                match crate::ingest::PipelineExecutor::execute_batch_chain_with_neural(
-                    &state,
-                    initial.as_deref(),
-                    final_p.as_deref(),
-                    &mut docs,
-                    Some(neural.as_ref()),
-                ) {
-                    Ok(errs) => {
-                        for ((idx, doc), err_opt) in valid_idxs.into_iter().zip(docs).zip(errs) {
-                            // A pipeline may send the document to another index.
-                            let err_opt =
-                                err_opt.or_else(|| permissions.check(&doc.index, items[idx].op));
-                            if let Some(err) = err_opt {
-                                preprocessed[idx] = Some(Err(err));
-                            } else {
-                                let bytes = doc.source_to_json_bytes();
-                                preprocessed[idx] =
-                                    Some(Ok((doc.index, doc.id, doc.routing, bytes, doc.dropped)));
+                let mut errs: Vec<Option<QuorixError>> = if initial.is_some() || final_p.is_some() {
+                    match crate::ingest::PipelineExecutor::execute_batch_chain_with_neural(
+                        &state,
+                        initial.as_deref(),
+                        final_p.as_deref(),
+                        &mut docs,
+                        Some(neural.as_ref()),
+                    ) {
+                        Ok(errs) => errs,
+                        Err(batch_err) => {
+                            for idx in valid_idxs {
+                                preprocessed[idx] = Some(Err(batch_err.clone()));
                             }
+                            continue;
                         }
                     }
-                    Err(batch_err) => {
-                        for idx in valid_idxs {
-                            preprocessed[idx] = Some(Err(batch_err.clone()));
-                        }
+                } else {
+                    vec![None; docs.len()]
+                };
+                // Apply automatic semantic field ingestion grouped by effective target index
+                // (a user pipeline may have rewritten `_index`).
+                let mut by_target: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+                for (pos, doc) in docs.iter().enumerate() {
+                    if doc.dropped || errs[pos].is_some() {
+                        continue;
+                    }
+                    let Some(target_idx) =
+                        crate::semantic::resolve_semantic_target_index(&state, &doc.index)
+                    else {
+                        continue;
+                    };
+                    if let Some(meta) = state.index_by_name(target_idx)
+                        && quorix_index::mapping_has_semantic_fields(&meta.mapping)
+                    {
+                        by_target
+                            .entry(target_idx.to_owned())
+                            .or_default()
+                            .push(pos);
+                    }
+                }
+                for (target_idx, positions) in by_target {
+                    let Some(meta) = state.index_by_name(&target_idx) else {
+                        continue;
+                    };
+                    crate::semantic::apply_semantic_fields_subset(
+                        &meta.mapping,
+                        engine.ml_state(),
+                        &mut docs,
+                        &mut errs,
+                        &positions,
+                        neural.as_ref(),
+                    );
+                }
+                for ((idx, doc), err_opt) in valid_idxs.into_iter().zip(docs).zip(errs) {
+                    // A pipeline may send the document to another index.
+                    let err_opt = err_opt.or_else(|| permissions.check(&doc.index, items[idx].op));
+                    if let Some(err) = err_opt {
+                        preprocessed[idx] = Some(Err(err));
+                    } else {
+                        let bytes = doc.source_to_json_bytes();
+                        preprocessed[idx] =
+                            Some(Ok((doc.index, doc.id, doc.routing, bytes, doc.dropped)));
                     }
                 }
             }
@@ -4678,7 +4724,16 @@ fn execute_bulk(
                                         && state.data_stream(index).is_none()
                                     {
                                         match policy {
-                                            Ok(policy) => policy.check(index).err(),
+                                            // OpenSearch `TransportBulkAction` skips `shouldAutoCreate`
+                                            // when `needToCheck()` is false (global `false`), so bulk
+                                            // items report plain `no such index [x]`.
+                                            Ok(policy) if policy.need_to_check() => {
+                                                policy.check(index).err()
+                                            }
+                                            Ok(_) => Some(QuorixError::IndexNotFound {
+                                                index: index.to_owned(),
+                                                index_uuid: None,
+                                            }),
                                             Err(err) => Some(err.clone()),
                                         }
                                     } else {
@@ -4739,7 +4794,10 @@ fn execute_bulk(
                                     }),
                                     Some(id) => parse_update_body(source).and_then(
                                         |(mut req, body_filter)| {
-                                            req.retry_on_conflict = item.retry_on_conflict;
+                                            req.retry_on_conflict =
+                                                item.retry_on_conflict.unwrap_or(0);
+                                            req.retry_on_conflict_given =
+                                                item.retry_on_conflict.is_some();
                                             req.via_bulk = true;
                                             let filter = match &item.source_filter {
                                                 Some(raw) => serde_json::from_str(raw)

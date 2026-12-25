@@ -560,6 +560,613 @@ fn converting_layout_does_not_create_empty_units_or_start_recoveries() {
 }
 
 #[test]
+fn empty_primary_wipes_old_copy_and_returning_node_is_discarded_before_new_writes() {
+    let store = Arc::new(LocalWalMetadataStore::in_memory(fresh_uuid(), "hist"));
+    let id_a: NodeId = "node-a".parse().expect("node a");
+    let id_b: NodeId = "node-b".parse().expect("node b");
+    for (id, name) in [(&id_a, "a"), (&id_b, "b")] {
+        store
+            .apply_delta_sync(ClusterStateDelta::NodeJoined {
+                node: quorix_common::ClusterNode {
+                    id: id.clone(),
+                    raft_id: quorix_common::ClusterNode::raft_id_for(id),
+                    name: name.to_owned(),
+                    control_addr: "127.0.0.1:1".to_owned(),
+                    data_addr: "127.0.0.1:2".to_owned(),
+                    http_addr: "127.0.0.1:3".to_owned(),
+                    roles: vec!["data".to_owned(), "cluster_manager".to_owned()],
+                    version: "1.0.7".to_owned(),
+                    attributes: std::collections::BTreeMap::new(),
+                    present: true,
+                    placement_version: quorix_common::HISTORY_PLACEMENT_VERSION,
+                    process_id: format!("p-{name}"),
+                },
+            })
+            .expect("join");
+    }
+    store
+        .apply_delta_sync(ClusterStateDelta::SetPlacementVersion {
+            version: quorix_common::PLACEMENT_VERSION,
+            nodes: vec![id_a.clone(), id_b.clone()],
+        })
+        .expect("v1");
+    for (id, name) in [(&id_a, "a"), (&id_b, "b")] {
+        store
+            .apply_delta_sync(ClusterStateDelta::NodeJoined {
+                node: quorix_common::ClusterNode {
+                    id: id.clone(),
+                    raft_id: quorix_common::ClusterNode::raft_id_for(id),
+                    name: name.to_owned(),
+                    control_addr: "127.0.0.1:1".to_owned(),
+                    data_addr: "127.0.0.1:2".to_owned(),
+                    http_addr: "127.0.0.1:3".to_owned(),
+                    roles: vec!["data".to_owned(), "cluster_manager".to_owned()],
+                    version: "1.0.7".to_owned(),
+                    attributes: std::collections::BTreeMap::new(),
+                    present: true,
+                    placement_version: quorix_common::HISTORY_PLACEMENT_VERSION,
+                    process_id: format!("p-{name}-v3"),
+                },
+            })
+            .expect("re-announce v3");
+    }
+    store
+        .apply_delta_sync(ClusterStateDelta::SetPlacementVersion {
+            version: quorix_common::HISTORY_PLACEMENT_VERSION,
+            nodes: vec![id_a.clone(), id_b.clone()],
+        })
+        .expect("v3");
+
+    let a = engine_on(&store, &id_a);
+    let b = engine_on(&store, &id_b);
+
+    let uuid = fresh_uuid();
+    store
+        .apply_delta_sync(ClusterStateDelta::CreateIndex {
+            uuid,
+            name: "hist".to_owned(),
+            settings: quorix_common::IndexSettings::new(1, 1),
+            mapping: quorix_common::IndexMapping::default(),
+            shards: Vec::new(),
+            primary_terms: Vec::new(),
+        })
+        .expect("create");
+    let meta = store
+        .current_state()
+        .index_by_uuid(&uuid)
+        .cloned()
+        .expect("meta");
+    let p_id = meta.allocation.primary.clone().expect("p");
+    let (old_p, old_p_id, new_p, new_p_id) = if p_id == id_a {
+        (&a, id_a.clone(), &b, id_b.clone())
+    } else {
+        (&b, id_b.clone(), &a, id_a.clone())
+    };
+    old_p.apply_cluster_state().expect("old_p follows");
+    // Write multiple docs so old_p holds higher sequence numbers than the future empty primary.
+    let opts = WriteOptions::default();
+    for i in 0..5 {
+        old_p
+            .index_doc_here(
+                "hist",
+                Some(&format!("old-{i}")),
+                br#"{"gen":"old"}"#,
+                &opts,
+            )
+            .expect("old write");
+    }
+    old_p.refresh_index("hist").expect("refresh old");
+
+    // Mark old_p absent so the shard has no primary.
+    store
+        .apply_delta_sync(ClusterStateDelta::NodeLeft {
+            node_id: old_p_id.clone(),
+        })
+        .expect("old left");
+    // Force an empty primary on new_p (leaving old_p absent).
+    store
+        .apply_delta_sync(ClusterStateDelta::AllocatePrimary {
+            index_uuid: uuid,
+            shard: 0,
+            node_id: new_p_id.clone(),
+            empty: true,
+            accept_data_loss: true,
+            defer_replicas: false,
+        })
+        .expect("empty primary");
+    new_p
+        .apply_cluster_state()
+        .expect("new_p initializes empty");
+    let new_term = store
+        .current_state()
+        .index_by_uuid(&uuid)
+        .expect("meta")
+        .allocation
+        .primary_term;
+    assert_eq!(new_p.checkpoints(&uuid).expect("cp").primary_term, new_term);
+    assert_eq!(new_p.checkpoints(&uuid).expect("cp").max_seq_no, -1);
+
+    // old_p returns while new_p has not written anything yet (and old_p is put into `recovering`).
+    store
+        .apply_delta_sync(ClusterStateDelta::NodeJoined {
+            node: quorix_common::ClusterNode {
+                id: old_p_id.clone(),
+                raft_id: quorix_common::ClusterNode::raft_id_for(&old_p_id),
+                name: old_p_id.as_str().to_owned(),
+                control_addr: "127.0.0.1:1".to_owned(),
+                data_addr: "127.0.0.1:2".to_owned(),
+                http_addr: "127.0.0.1:3".to_owned(),
+                roles: vec!["data".to_owned(), "cluster_manager".to_owned()],
+                version: "1.0.7".to_owned(),
+                attributes: std::collections::BTreeMap::new(),
+                present: true,
+                placement_version: quorix_common::HISTORY_PLACEMENT_VERSION,
+                process_id: "p-returned".to_owned(),
+            },
+        })
+        .expect("old_p returns");
+    old_p
+        .apply_cluster_state()
+        .expect("old_p applies new lineage");
+    assert!(
+        !old_p.has_local_copy(uuid),
+        "returning old primary must drop its stale local shard even when scheduled as recovering"
+    );
+
+    // Write a single new doc on new_p (seq_no = 0 < old_p's seq_no = 4).
+    new_p
+        .index_doc_here("hist", Some("new-0"), br#"{"gen":"new"}"#, &opts)
+        .expect("new write");
+    new_p.refresh_index("hist").expect("refresh new");
+    assert!(
+        new_p
+            .get_doc("hist", "old-0", true, false)
+            .expect("get")
+            .is_none()
+    );
+    assert!(
+        new_p
+            .get_doc("hist", "new-0", true, false)
+            .expect("get")
+            .is_some()
+    );
+}
+
+#[test]
+fn stale_and_moved_copies_are_never_deleted_before_caught_up_or_on_history_error() {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use quorix_common::{
+        ApplyOutcome, BoxFuture, ClusterNode, ClusterState, SegmentUlid, ShardKey,
+    };
+
+    use crate::engine::{NodePersistence, SyncMetadataStore, WalOp};
+
+    struct GatedStore {
+        inner: Arc<LocalWalMetadataStore>,
+        caught_up: AtomicBool,
+    }
+
+    impl MetadataStore for GatedStore {
+        fn current_state(&self) -> Arc<ClusterState> {
+            self.inner.current_state()
+        }
+
+        fn last_leader_contact_ms(&self) -> u64 {
+            self.inner.last_leader_contact_ms()
+        }
+
+        fn is_caught_up(&self) -> bool {
+            self.caught_up.load(Ordering::Acquire)
+        }
+
+        fn wait_for_security_epoch(
+            &self,
+            epoch: u64,
+            timeout: Duration,
+        ) -> BoxFuture<'_, quorix_common::QuorixResult<()>> {
+            self.inner.wait_for_security_epoch(epoch, timeout)
+        }
+
+        fn apply_delta(
+            &self,
+            delta: ClusterStateDelta,
+        ) -> BoxFuture<'_, quorix_common::QuorixResult<ApplyOutcome>> {
+            self.inner.apply_delta(delta)
+        }
+
+        fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+            self.inner.subscribe()
+        }
+
+        fn wait_for_state_version(
+            &self,
+            version: u64,
+            timeout: Duration,
+        ) -> BoxFuture<'_, quorix_common::QuorixResult<()>> {
+            self.inner.wait_for_state_version(version, timeout)
+        }
+    }
+
+    impl SyncMetadataStore for GatedStore {
+        fn apply_delta_sync(
+            &self,
+            delta: ClusterStateDelta,
+        ) -> quorix_common::QuorixResult<ApplyOutcome> {
+            self.inner.apply_delta_sync(delta)
+        }
+    }
+
+    struct TrackingPersistence {
+        history: Mutex<BTreeMap<ShardKey, quorix_common::QuorixResult<Option<u64>>>>,
+        discarded: Mutex<Vec<ShardKey>>,
+        deleted: Mutex<Vec<ShardKey>>,
+        reset: Mutex<Vec<(ShardKey, u64)>>,
+    }
+
+    impl NodePersistence for TrackingPersistence {
+        fn on_index_created(
+            &self,
+            _index: &str,
+            _key: ShardKey,
+        ) -> quorix_common::QuorixResult<()> {
+            Ok(())
+        }
+
+        fn on_index_deleted(&self, _index: &str, key: ShardKey) -> quorix_common::QuorixResult<()> {
+            self.deleted.lock().unwrap().push(key);
+            Ok(())
+        }
+
+        fn on_wal_record(
+            &self,
+            _index: &str,
+            _key: ShardKey,
+            _op: &WalOp<'_>,
+        ) -> quorix_common::QuorixResult<()> {
+            Ok(())
+        }
+
+        fn on_segment_flushed(
+            &self,
+            _index: &str,
+            _key: ShardKey,
+            _ulid: SegmentUlid,
+            _doc_count: u32,
+            _qseg_bytes: &[u8],
+            _file_xxh3_128: u128,
+            _active_segments: &[(SegmentUlid, u32, u64, u128)],
+            _max_seq_no: u64,
+            _primary_term: u64,
+        ) -> quorix_common::QuorixResult<()> {
+            Ok(())
+        }
+
+        fn local_history_id(
+            &self,
+            _index: &str,
+            key: ShardKey,
+        ) -> quorix_common::QuorixResult<Option<u64>> {
+            self.history
+                .lock()
+                .unwrap()
+                .get(&key)
+                .cloned()
+                .unwrap_or(Ok(Some(0)))
+        }
+
+        fn set_local_history_id(
+            &self,
+            _index: &str,
+            key: ShardKey,
+            history_id: u64,
+        ) -> quorix_common::QuorixResult<()> {
+            self.history
+                .lock()
+                .unwrap()
+                .insert(key, Ok(Some(history_id)));
+            Ok(())
+        }
+
+        fn reset_empty_shard(
+            &self,
+            _index: &str,
+            key: ShardKey,
+            history_id: u64,
+        ) -> quorix_common::QuorixResult<()> {
+            self.reset.lock().unwrap().push((key, history_id));
+            self.history
+                .lock()
+                .unwrap()
+                .insert(key, Ok(Some(history_id)));
+            Ok(())
+        }
+
+        fn discard_stale_disk_copy(
+            &self,
+            _index: &str,
+            key: ShardKey,
+        ) -> quorix_common::QuorixResult<()> {
+            self.discarded.lock().unwrap().push(key);
+            Ok(())
+        }
+    }
+
+    let raw_store = Arc::new(LocalWalMetadataStore::in_memory(fresh_uuid(), "safe"));
+    let gated = Arc::new(GatedStore {
+        inner: Arc::clone(&raw_store),
+        caught_up: AtomicBool::new(true),
+    });
+    let id_a: NodeId = "node-a".parse().expect("node id");
+    let id_b: NodeId = "node-b".parse().expect("node id");
+    for id in [&id_a, &id_b] {
+        raw_store
+            .apply_delta_sync(ClusterStateDelta::NodeJoined {
+                node: ClusterNode {
+                    id: id.clone(),
+                    raft_id: ClusterNode::raft_id_for(id),
+                    name: id.as_str().to_owned(),
+                    control_addr: "127.0.0.1:1".to_owned(),
+                    data_addr: "127.0.0.1:2".to_owned(),
+                    http_addr: "127.0.0.1:3".to_owned(),
+                    roles: vec!["data".to_owned(), "cluster_manager".to_owned()],
+                    version: "1.0.7".to_owned(),
+                    attributes: BTreeMap::new(),
+                    present: true,
+                    placement_version: quorix_common::HISTORY_PLACEMENT_VERSION,
+                    process_id: format!("p-{id}"),
+                },
+            })
+            .expect("join");
+    }
+    raw_store
+        .apply_delta_sync(ClusterStateDelta::SetPlacementVersion {
+            version: quorix_common::PLACEMENT_VERSION,
+            nodes: vec![id_a.clone(), id_b.clone()],
+        })
+        .expect("v1");
+    for id in [&id_a, &id_b] {
+        raw_store
+            .apply_delta_sync(ClusterStateDelta::NodeJoined {
+                node: ClusterNode {
+                    id: id.clone(),
+                    raft_id: ClusterNode::raft_id_for(id),
+                    name: id.as_str().to_owned(),
+                    control_addr: "127.0.0.1:1".to_owned(),
+                    data_addr: "127.0.0.1:2".to_owned(),
+                    http_addr: "127.0.0.1:3".to_owned(),
+                    roles: vec!["data".to_owned(), "cluster_manager".to_owned()],
+                    version: "1.0.7".to_owned(),
+                    attributes: BTreeMap::new(),
+                    present: true,
+                    placement_version: quorix_common::HISTORY_PLACEMENT_VERSION,
+                    process_id: format!("p-{id}-v3"),
+                },
+            })
+            .expect("re-announce v3");
+    }
+    raw_store
+        .apply_delta_sync(ClusterStateDelta::SetPlacementVersion {
+            version: quorix_common::HISTORY_PLACEMENT_VERSION,
+            nodes: vec![id_a.clone(), id_b.clone()],
+        })
+        .expect("v3");
+
+    let uuid = fresh_uuid();
+    raw_store
+        .apply_delta_sync(ClusterStateDelta::CreateIndex {
+            uuid,
+            name: "safe".to_owned(),
+            settings: quorix_common::IndexSettings::new(1, 1),
+            mapping: quorix_common::IndexMapping::default(),
+            shards: Vec::new(),
+            primary_terms: Vec::new(),
+        })
+        .expect("create");
+    let key0 = ShardKey::new(uuid, 0);
+    let primary_id = raw_store
+        .current_state()
+        .index_by_uuid(&uuid)
+        .expect("meta")
+        .allocation
+        .primary
+        .clone()
+        .expect("primary");
+    let other_id = if primary_id == id_a {
+        id_b.clone()
+    } else {
+        id_a.clone()
+    };
+
+    let pers = Arc::new(TrackingPersistence {
+        history: Mutex::new(BTreeMap::new()),
+        discarded: Mutex::new(Vec::new()),
+        deleted: Mutex::new(Vec::new()),
+        reset: Mutex::new(Vec::new()),
+    });
+    let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
+    let engine = SingleNodeEngine::with_engine_store_and_persistence(
+        EngineMetadataStore::from_sync(Arc::clone(&gated) as Arc<dyn SyncMetadataStore>),
+        pools,
+        DEFAULT_INDEXING_BUFFER_BYTES,
+        Some(Arc::clone(&pers) as Arc<dyn NodePersistence>),
+    )
+    .expect("engine");
+    struct PeerHistoryCluster {
+        me: NodeId,
+        answer: Mutex<quorix_common::QuorixResult<crate::cluster_service::ShardHistoryInfo>>,
+    }
+
+    impl crate::cluster_service::ClusterService for PeerHistoryCluster {
+        fn local_node_id(&self) -> NodeId {
+            self.me.clone()
+        }
+        fn cluster_manager(&self) -> Option<NodeId> {
+            Some(self.me.clone())
+        }
+        fn is_clustered(&self) -> bool {
+            true
+        }
+        fn node_http(
+            &self,
+            node: &NodeId,
+            _request: crate::cluster_service::NodeHttpRequest,
+        ) -> BoxFuture<'_, quorix_common::QuorixResult<crate::cluster_service::NodeHttpResponse>>
+        {
+            let reason = format!("unused node_http to {node}");
+            Box::pin(std::future::ready(Err(QuorixError::IllegalState {
+                reason,
+            })))
+        }
+        fn shard_history_blocking(
+            &self,
+            _node: &NodeId,
+            _index_uuid: quorix_common::IndexUuid,
+            _index_name: &str,
+            _shard: u32,
+            _timeout: std::time::Duration,
+        ) -> quorix_common::QuorixResult<crate::cluster_service::ShardHistoryInfo> {
+            self.answer.lock().unwrap().clone()
+        }
+    }
+
+    let peer_cluster = Arc::new(PeerHistoryCluster {
+        me: primary_id.clone(),
+        answer: Mutex::new(Err(QuorixError::ServiceUnavailable {
+            reason: "peer unreachable".to_owned(),
+        })),
+    });
+    engine
+        .set_cluster(Arc::clone(&peer_cluster) as Arc<dyn crate::cluster_service::ClusterService>);
+    engine.apply_cluster_state().expect("initial follow");
+    assert!(engine.has_local_copy(uuid));
+
+    // Simulate a node that restarted with a newer state (primary replaced on other_id with
+    // history_id > 0) before catching up to the leader.
+    raw_store
+        .apply_delta_sync(ClusterStateDelta::NodeLeft {
+            node_id: primary_id.clone(),
+        })
+        .expect("leave");
+    raw_store
+        .apply_delta_sync(ClusterStateDelta::AllocatePrimary {
+            index_uuid: uuid,
+            shard: 0,
+            node_id: other_id.clone(),
+            empty: true,
+            accept_data_loss: true,
+            defer_replicas: false,
+        })
+        .expect("empty primary on other");
+    let new_history_id = raw_store
+        .current_state()
+        .index_by_uuid(&uuid)
+        .expect("meta")
+        .allocation
+        .history_id;
+    assert!(new_history_id > 0);
+    raw_store
+        .apply_delta_sync(ClusterStateDelta::NodeJoined {
+            node: ClusterNode {
+                id: primary_id.clone(),
+                raft_id: ClusterNode::raft_id_for(&primary_id),
+                name: primary_id.as_str().to_owned(),
+                control_addr: "127.0.0.1:1".to_owned(),
+                data_addr: "127.0.0.1:2".to_owned(),
+                http_addr: "127.0.0.1:3".to_owned(),
+                roles: vec!["data".to_owned(), "cluster_manager".to_owned()],
+                version: "1.0.7".to_owned(),
+                attributes: BTreeMap::new(),
+                present: true,
+                placement_version: quorix_common::HISTORY_PLACEMENT_VERSION,
+                process_id: "p-returned".to_owned(),
+            },
+        })
+        .expect("return");
+
+    gated.caught_up.store(false, Ordering::Release);
+    engine
+        .apply_cluster_state()
+        .expect("deferred while not caught up");
+    assert!(
+        !engine.has_local_copy(uuid),
+        "stale unit must still be detached from memory"
+    );
+    assert!(
+        pers.discarded.lock().unwrap().is_empty(),
+        "must not discard disk copy before caught up"
+    );
+    assert!(
+        pers.deleted.lock().unwrap().is_empty(),
+        "must not delete disk copy before caught up"
+    );
+
+    // If local_history_id returns Err even after catching up, fail closed and keep disk files.
+    pers.history.lock().unwrap().insert(
+        key0,
+        Err(QuorixError::Io {
+            reason: "simulated marker read failure".to_owned(),
+            caused_by: None,
+        }),
+    );
+    gated.caught_up.store(true, Ordering::Release);
+    let err = engine
+        .apply_cluster_state()
+        .expect_err("history read error must surface");
+    assert!(err.to_string().contains("simulated marker read failure"));
+    assert!(
+        pers.discarded.lock().unwrap().is_empty(),
+        "must fail closed and keep disk copy when HISTORY_ID cannot be read"
+    );
+
+    // Caught up with mismatched HISTORY_ID, but peer does not confirm (unreachable, closed, or
+    // still on the old history): files must stay on disk and deferred_history_ops must stay true.
+    pers.history.lock().unwrap().insert(key0, Ok(Some(0)));
+    for reply in [
+        Err(QuorixError::ServiceUnavailable {
+            reason: "peer unreachable".to_owned(),
+        }),
+        Ok(crate::cluster_service::ShardHistoryInfo {
+            has_data: true,
+            is_open: false,
+            history_id: Some(new_history_id),
+        }),
+        Ok(crate::cluster_service::ShardHistoryInfo {
+            has_data: true,
+            is_open: true,
+            history_id: Some(0),
+        }),
+    ] {
+        *peer_cluster.answer.lock().unwrap() = reply;
+        engine
+            .apply_cluster_state()
+            .expect("unconfirmed peer defers cleanup");
+        assert!(
+            pers.discarded.lock().unwrap().is_empty(),
+            "must keep stale disk copy until a present in-sync peer confirms the new history is open"
+        );
+        assert!(engine.has_deferred_history_ops());
+    }
+
+    // Once the present in-sync peer confirms it has the shard open under the new history_id, the
+    // returning node discards its stale copy at the exact same state_version.
+    *peer_cluster.answer.lock().unwrap() = Ok(crate::cluster_service::ShardHistoryInfo {
+        has_data: true,
+        is_open: true,
+        history_id: Some(new_history_id),
+    });
+    engine
+        .apply_cluster_state()
+        .expect("cleanup runs after peer confirms history");
+    assert_eq!(*pers.discarded.lock().unwrap(), vec![key0]);
+    assert!(pers.reset.lock().unwrap().is_empty());
+    assert!(!engine.has_deferred_history_ops());
+}
+
+#[test]
 fn stale_state_keeps_files_until_caught_up_then_removes_moved_and_deleted_copies() {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};

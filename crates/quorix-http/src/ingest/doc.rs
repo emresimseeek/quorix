@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use quorix_common::{QuorixError, QuorixResult};
 
-use crate::json_out::{write_bool, write_f64, write_i64, write_json_str, write_key};
+use crate::json_out::{write_bool, write_i64, write_json_str, write_key};
 use crate::sax::{ArenaValue, DocArenaPool, parse_document_dedup};
 
 /// Maximum JSON container nesting depth accepted by the ingest parser.
@@ -87,7 +87,7 @@ impl IngestValue {
             Self::Null => out.extend_from_slice(b"null"),
             Self::Bool(b) => write_bool(out, *b),
             Self::Int(i) => write_i64(out, *i),
-            Self::Float(f) => write_f64(out, *f),
+            Self::Float(f) => write_ingest_f64(out, *f),
             Self::Str(s) => write_json_str(out, s),
             Self::Array(items) => {
                 out.push(b'[');
@@ -460,6 +460,18 @@ impl IngestDoc {
             IngestValue::Object(self.ingest_meta.clone()).write_json(out);
         }
         out.push(b'}');
+    }
+}
+
+fn write_ingest_f64(out: &mut Vec<u8>, v: f64) {
+    if !v.is_finite() {
+        out.extend_from_slice(b"null");
+        return;
+    }
+    let s = v.to_string();
+    out.extend_from_slice(s.as_bytes());
+    if !s.contains(['.', 'e', 'E']) {
+        out.extend_from_slice(b".0");
     }
 }
 

@@ -667,6 +667,256 @@ async fn a_single_node_that_grows_keeps_its_documents() {
     stop(a).await;
 }
 
+/// A standalone node with a two-generation data stream grows into a three-node cluster, keeps
+/// both generations readable through the stream name, and accepts writes and rollover (#111).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_single_node_with_data_streams_grows_into_a_cluster() {
+    let dir = TempDir::new("grow-ds");
+    let a_ports = Ports {
+        control: reserved_port(),
+        data: reserved_port(),
+    };
+    let b_ports = Ports {
+        control: reserved_port(),
+        data: reserved_port(),
+    };
+    let c_ports = Ports {
+        control: reserved_port(),
+        data: reserved_port(),
+    };
+
+    let mut solo_cfg = config("a", &dir, Vec::new(), a_ports);
+    solo_cfg.initial_cluster_manager_nodes = Vec::new();
+    let solo = QuorixNode::start(solo_cfg).await.expect("start solo");
+    let state_dir = metadata_state_dir(&[dir.0.join("a")]);
+    let tpl = http_request(
+        addr(&solo),
+        "PUT",
+        "/_index_template/logs-tpl",
+        r#"{"index_patterns":["logs*"],"data_stream":{},"template":{"settings":{"number_of_shards":1,"number_of_replicas":0},"mappings":{"properties":{"@timestamp":{"type":"date"}}}}}"#,
+    )
+    .await
+    .expect("create template");
+    assert_eq!(tpl.status, 200, "{}", tpl.body);
+    let created = http_request(addr(&solo), "PUT", "/_data_stream/logs", "")
+        .await
+        .expect("create data stream");
+    assert_eq!(created.status, 200, "{}", created.body);
+    let put1 = http_request(
+        addr(&solo),
+        "PUT",
+        "/logs/_create/1?refresh=true",
+        r#"{"@timestamp":"2026-01-01T00:00:00Z","m":"first"}"#,
+    )
+    .await
+    .expect("put doc 1");
+    assert!(
+        put1.status == 200 || put1.status == 201,
+        "{} {}",
+        put1.status,
+        put1.body
+    );
+    let rolled = http_request(addr(&solo), "POST", "/logs/_rollover", "")
+        .await
+        .expect("rollover");
+    assert_eq!(rolled.status, 200, "{}", rolled.body);
+    let put2 = http_request(
+        addr(&solo),
+        "PUT",
+        "/logs/_create/2?refresh=true",
+        r#"{"@timestamp":"2026-01-02T00:00:00Z","m":"second"}"#,
+    )
+    .await
+    .expect("put doc 2");
+    assert!(
+        put2.status == 200 || put2.status == 201,
+        "{} {}",
+        put2.status,
+        put2.body
+    );
+    let solo_ds = http_request(addr(&solo), "GET", "/_data_stream/logs", "")
+        .await
+        .expect("get solo stream")
+        .json()
+        .expect("json");
+    let expected_backings: Vec<String> = solo_ds["data_streams"][0]["indices"]
+        .as_array()
+        .expect("indices")
+        .iter()
+        .map(|entry| entry["index_name"].as_str().expect("name").to_owned())
+        .collect();
+    assert_eq!(expected_backings.len(), 2, "{solo_ds}");
+    assert_eq!(solo_ds["data_streams"][0]["generation"], 2, "{solo_ds}");
+    stop(solo).await;
+    assert!(takeover::has_untaken_metadata(&state_dir));
+
+    let seeds = vec![
+        format!("127.0.0.1:{}", a_ports.control),
+        format!("127.0.0.1:{}", b_ports.control),
+        format!("127.0.0.1:{}", c_ports.control),
+    ];
+    let (a_res, b_res, c_res) = tokio::join!(
+        QuorixNode::start(config("a", &dir, seeds.clone(), a_ports)),
+        QuorixNode::start(config("b", &dir, seeds.clone(), b_ports)),
+        QuorixNode::start(config("c", &dir, seeds, c_ports)),
+    );
+    let a = a_res.expect("start a");
+    let b = b_res.expect("start b");
+    let c = c_res.expect("start c");
+
+    wait_for(
+        "three voters and both data stream generations ready",
+        || async {
+            [&a, &b, &c].iter().all(|node| {
+                let core = node.cluster_core().expect("core");
+                let state = core.state();
+                formed(node, 3)
+                    && core.voters().len() == 3
+                    && state.placement_version >= quorix_common::HISTORY_PLACEMENT_VERSION
+                    && state.data_stream("logs").is_some_and(|ds| {
+                        ds.generation == 2
+                            && ds.backing_indices == expected_backings
+                            && ds.backing_indices.iter().all(|name| {
+                                state.index_by_name(name).is_some_and(|meta| {
+                                    meta.allocation.primary.is_some()
+                                        && meta.allocation.in_sync.len() == 1
+                                        && meta.allocation.recovering.is_empty()
+                                        && meta.allocation.moves.is_empty()
+                                })
+                            })
+                    })
+            })
+        },
+    )
+    .await;
+
+    for node in [&a, &b, &c] {
+        let info = http_request(addr(node), "GET", "/_data_stream/logs", "")
+            .await
+            .expect("get stream")
+            .json()
+            .expect("json");
+        let ds = &info["data_streams"][0];
+        assert_eq!(ds["generation"], 2, "{info}");
+        assert_eq!(ds["template"], "logs-tpl", "{info}");
+        assert_eq!(ds["timestamp_field"]["name"], "@timestamp", "{info}");
+        let got_backings: Vec<String> = ds["indices"]
+            .as_array()
+            .expect("indices")
+            .iter()
+            .map(|entry| entry["index_name"].as_str().expect("name").to_owned())
+            .collect();
+        assert_eq!(got_backings, expected_backings, "{info}");
+        let search = http_request(addr(node), "POST", "/logs/_search", r#"{"size":10}"#)
+            .await
+            .expect("search");
+        assert_eq!(search.status, 200, "{}", search.body);
+        let hits = search.json().expect("json");
+        assert_eq!(hits["hits"]["total"]["value"], 2, "{}", search.body);
+    }
+
+    let put3 = http_request(
+        addr(&b),
+        "PUT",
+        "/logs/_create/3?refresh=true",
+        r#"{"@timestamp":"2026-01-03T00:00:00Z","m":"third"}"#,
+    )
+    .await
+    .expect("put doc 3");
+    assert!(
+        put3.status == 200 || put3.status == 201,
+        "{} {}",
+        put3.status,
+        put3.body
+    );
+    let dry_met = http_request(
+        addr(&c),
+        "POST",
+        "/logs/_rollover?dry_run=true",
+        r#"{"conditions":{"max_docs":2}}"#,
+    )
+    .await
+    .expect("cluster rollover dry_run met");
+    assert_eq!(dry_met.status, 200, "{}", dry_met.body);
+    assert_eq!(
+        dry_met.json().expect("json")["conditions"]["[max_docs: 2]"],
+        true
+    );
+    let dry_unmet = http_request(
+        addr(&c),
+        "POST",
+        "/logs/_rollover?dry_run=true",
+        r#"{"conditions":{"max_docs":3}}"#,
+    )
+    .await
+    .expect("cluster rollover dry_run unmet");
+    assert_eq!(dry_unmet.status, 200, "{}", dry_unmet.body);
+    assert_eq!(
+        dry_unmet.json().expect("json")["conditions"]["[max_docs: 3]"],
+        false
+    );
+    let rolled = http_request(addr(&c), "POST", "/logs/_rollover", "")
+        .await
+        .expect("cluster rollover");
+    assert_eq!(rolled.status, 200, "{}", rolled.body);
+    wait_for("third data stream generation ready", || async {
+        [&a, &b, &c].iter().all(|node| {
+            let state = node.cluster_core().expect("core").state();
+            state.data_stream("logs").is_some_and(|ds| {
+                ds.generation == 3
+                    && ds.backing_indices.len() == 3
+                    && ds.backing_indices[..2] == expected_backings[..]
+                    && ds.backing_indices.iter().all(|name| {
+                        state.index_by_name(name).is_some_and(|meta| {
+                            meta.allocation.primary.is_some()
+                                && meta.allocation.in_sync.len() == 1
+                                && meta.allocation.recovering.is_empty()
+                                && meta.allocation.moves.is_empty()
+                        })
+                    })
+            })
+        })
+    })
+    .await;
+    let put4 = http_request(
+        addr(&a),
+        "PUT",
+        "/logs/_create/4?refresh=true",
+        r#"{"@timestamp":"2026-01-04T00:00:00Z","m":"fourth"}"#,
+    )
+    .await
+    .expect("put doc 4");
+    assert!(
+        put4.status == 200 || put4.status == 201,
+        "{} {}",
+        put4.status,
+        put4.body
+    );
+
+    for node in [&a, &b, &c] {
+        let search = http_request(addr(node), "POST", "/logs/_search", r#"{"size":10}"#)
+            .await
+            .expect("search all");
+        assert_eq!(search.status, 200, "{}", search.body);
+        let hits = search.json().expect("json");
+        assert_eq!(hits["hits"]["total"]["value"], 4, "{}", search.body);
+        let mut messages: Vec<String> = hits["hits"]["hits"]
+            .as_array()
+            .expect("hits")
+            .iter()
+            .map(|h| h["_source"]["m"].as_str().expect("m").to_owned())
+            .collect();
+        messages.sort();
+        assert_eq!(messages, ["first", "fourth", "second", "third"]);
+    }
+    assert!(!takeover::has_untaken_metadata(&state_dir));
+    assert!(!takeover::local_metadata_path(&state_dir).exists());
+
+    stop(c).await;
+    stop(b).await;
+    stop(a).await;
+}
+
 /// An empty node whose join reaches the leader before standalone metadata is taken over gets a
 /// retryable 503 and is kept out of the cluster until adoption marks itself done (#110).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

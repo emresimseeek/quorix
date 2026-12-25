@@ -38,7 +38,7 @@ pub(crate) async fn dispatch_cluster_alloc(
         "dangling_indices.import_dangling_index" => Some(op_import_dangling(engine, ctx)),
         "dangling_indices.delete_dangling_index" => Some(op_delete_dangling(engine, ctx)),
         "cluster.allocation_explain" => Some(op_allocation_explain(engine, ctx)),
-        "cluster.reroute" => Some(op_reroute(engine, info, ctx)),
+        "cluster.reroute" => Some(op_reroute(engine, info, ctx).await),
         _ => None,
     }
 }
@@ -424,7 +424,7 @@ fn refuse_by_deciders(
     refused
 }
 
-fn op_reroute(
+async fn op_reroute(
     engine: &SingleNodeEngine,
     info: &NodeHandshakeInfo,
     ctx: &HttpRequestContext,
@@ -449,47 +449,184 @@ fn op_reroute(
         }
     }
 
-    let view = ClusterView::of(engine);
-    for command in &commands {
-        for node in command_nodes(command) {
-            if view.resolve_nodes(Some(node)).is_empty() {
-                return Err(QuorixError::IllegalArgument {
-                    reason: format!("failed to resolve [{node}], no matching nodes"),
-                });
+    let initial_view = ClusterView::of(engine);
+    // Validate every command sequentially against an evolving simulated state so:
+    // - without `explain`, a later refusal leaves the cluster state untouched;
+    // - dependent commands (e.g. `allocate_empty_primary` followed by `allocate_replica`) see
+    //   the earlier command's effect;
+    // - `allocate_stale_primary` probes the target node for local shard data (also for `dry_run`).
+    let mut simulated = (*initial_view.state).clone();
+    let mut prepared: Vec<
+        Result<(quorix_common::ClusterStateDelta, RerouteDecision), RerouteFailure>,
+    > = Vec::with_capacity(commands.len());
+    for (idx, command) in commands.iter().enumerate() {
+        let defer_replicas = has_following_allocate_replica(&commands[idx + 1..], command);
+        let outcome =
+            prepare_command(engine, &initial_view, &simulated, command, defer_replicas).await;
+        match outcome {
+            Ok((delta, decision)) => match simulated.apply_delta_pure(delta.clone()) {
+                Ok(transition) => {
+                    simulated = transition.next_state;
+                    prepared.push(Ok((delta, decision)));
+                }
+                Err(err) => {
+                    let failure = format_command_error(command, &simulated, err);
+                    if !explain {
+                        return Err(*failure.error);
+                    }
+                    prepared.push(Err(failure));
+                }
+            },
+            Err(failure) => {
+                if !explain {
+                    return Err(*failure.error);
+                }
+                prepared.push(Err(failure));
             }
         }
-        // Only `move` and `cancel` are carried out; other commands are refused unless `explain`
-        // asks for the decision text, as OpenSearch does.
-        if !explain
-            && !matches!(
-                command,
-                RerouteCommand::Move { .. } | RerouteCommand::Cancel { .. }
-            )
-        {
-            let (name, index, shard) = command_target(command);
-            return Err(QuorixError::IllegalArgument {
-                reason: format!(
-                    "[{name}] can't change the copies of [{index}][{shard}]: {DECIDERS_NO}"
-                ),
-            });
-        }
     }
-    // Copies of an index are placed whole: `move` and `cancel` work on the copy of the index
-    // that is on a node, whatever shard number the command names.
-    // Without `explain`, check every command with a dry run first so a later refusal applies
-    // nothing.
-    if !explain {
-        for command in &commands {
-            if let Err(reason) = run_command(engine, command, true) {
-                return Err(QuorixError::IllegalArgument { reason });
+
+    // With `explain=true`, a failed follow-up `allocate_replica` must not leave an earlier
+    // `allocate_*_primary` with `defer_replicas: true` (which would keep replicas unassigned).
+    if explain {
+        let ok_targets: Vec<Option<(quorix_common::IndexUuid, u32)>> = prepared
+            .iter()
+            .map(|item| match item {
+                Ok((
+                    quorix_common::ClusterStateDelta::AllocateReplica {
+                        index_uuid, shard, ..
+                    },
+                    _,
+                )) => Some((*index_uuid, *shard)),
+                _ => None,
+            })
+            .collect();
+        for (idx, item) in prepared.iter_mut().enumerate() {
+            if let Ok((
+                quorix_common::ClusterStateDelta::AllocatePrimary {
+                    index_uuid,
+                    shard,
+                    defer_replicas,
+                    ..
+                },
+                _,
+            )) = item
+                && *defer_replicas
+                && !ok_targets[idx + 1..].contains(&Some((*index_uuid, *shard)))
+            {
+                *defer_replicas = false;
             }
         }
     }
-    let verdicts: Vec<Result<String, String>> = commands
-        .iter()
-        .map(|command| run_command(engine, command, dry_run))
-        .collect();
-    let view = ClusterView::of(engine);
+
+    let mut verdicts: Vec<Result<RerouteDecision, RerouteFailure>> =
+        Vec::with_capacity(prepared.len());
+    if dry_run {
+        for item in prepared {
+            verdicts.push(item.map(|(_, decision)| decision));
+        }
+    } else {
+        let ok_count = prepared.iter().filter(|item| item.is_ok()).count();
+        let use_batch = ok_count > 1
+            && initial_view.state.placement_version >= quorix_common::HISTORY_PLACEMENT_VERSION;
+        if use_batch {
+            let mut batch_cmds = Vec::with_capacity(ok_count);
+            let mut ok_positions = Vec::with_capacity(ok_count);
+            let mut ok_decisions = Vec::with_capacity(ok_count);
+            for (idx, item) in prepared.into_iter().enumerate() {
+                match item {
+                    Ok((delta, decision)) => {
+                        batch_cmds.push(delta);
+                        ok_positions.push(idx);
+                        ok_decisions.push(decision);
+                    }
+                    Err(failure) => {
+                        verdicts.push(Err(failure));
+                    }
+                }
+            }
+            let batch_delta = quorix_common::ClusterStateDelta::RerouteBatch {
+                commands: batch_cmds,
+            };
+            match engine.metadata_store().apply_delta_sync(batch_delta) {
+                Ok(_) => {
+                    engine.apply_cluster_state()?;
+                    let mut rebuilt: Vec<Option<Result<RerouteDecision, RerouteFailure>>> =
+                        (0..commands.len()).map(|_| None).collect();
+                    for (pos, decision) in ok_positions.into_iter().zip(ok_decisions) {
+                        rebuilt[pos] = Some(Ok(decision));
+                    }
+                    let mut err_iter = verdicts.into_iter();
+                    verdicts = rebuilt
+                        .into_iter()
+                        .map(|slot| slot.unwrap_or_else(|| err_iter.next().expect("err slot")))
+                        .collect();
+                }
+                Err(err) => {
+                    let current = engine.metadata_store().current_state();
+                    let first_cmd = &commands[ok_positions[0]];
+                    let failure = format_command_error(first_cmd, &current, err);
+                    if !explain {
+                        return Err(*failure.error);
+                    }
+                    let mut rebuilt: Vec<Option<Result<RerouteDecision, RerouteFailure>>> =
+                        (0..commands.len()).map(|_| None).collect();
+                    for pos in ok_positions {
+                        rebuilt[pos] = Some(Err(RerouteFailure::from_error(
+                            default_decider_name(&commands[pos]),
+                            failure.explanation.clone(),
+                            (*failure.error).clone(),
+                        )));
+                    }
+                    let mut err_iter = verdicts.into_iter();
+                    verdicts = rebuilt
+                        .into_iter()
+                        .map(|slot| slot.unwrap_or_else(|| err_iter.next().expect("err slot")))
+                        .collect();
+                }
+            }
+        } else {
+            let mut applied_any = false;
+            for (command, item) in commands.iter().zip(prepared) {
+                match item {
+                    Ok((delta, decision)) => {
+                        match engine.metadata_store().apply_delta_sync(delta) {
+                            Ok(_) => {
+                                applied_any = true;
+                                verdicts.push(Ok(decision));
+                            }
+                            Err(err) => {
+                                let current = engine.metadata_store().current_state();
+                                let failure = format_command_error(command, &current, err);
+                                if !explain {
+                                    if applied_any {
+                                        let _ = engine.apply_cluster_state();
+                                    }
+                                    return Err(*failure.error);
+                                }
+                                verdicts.push(Err(failure));
+                            }
+                        }
+                    }
+                    Err(failure) => verdicts.push(Err(failure)),
+                }
+            }
+            if applied_any {
+                engine.apply_cluster_state()?;
+            }
+        }
+    }
+
+    let view = if dry_run && !commands.is_empty() {
+        ClusterView::from_parts_placed(
+            std::sync::Arc::new(simulated),
+            engine.local_node(),
+            engine.cluster().cluster_manager(),
+            Some(&engine.placement()),
+        )
+    } else {
+        ClusterView::of(engine)
+    };
     let mut out = Vec::with_capacity(512);
     let uuid = view.cluster_uuid(&info.cluster_uuid);
     let metrics: Option<Vec<String>> = ctx.query.extra.get("metric").map(|raw| {
@@ -557,96 +694,320 @@ fn op_reroute(
         out.push(b']');
     }
     out.push(b'}');
-    let _ = (dry_run, retry_failed);
+    let _ = retry_failed;
     Ok(ok_json(StatusCode::OK, out))
 }
 
-/// Resolves a node by id or by name among the nodes that are present.
-fn node_named(view: &ClusterView, text: &str) -> Option<quorix_common::NodeId> {
-    view.nodes()
-        .iter()
-        .find(|node| node.id.as_str() == text || node.name == text)
-        .map(|node| node.id.clone())
+struct RerouteDecision {
+    decider: &'static str,
+    explanation: String,
 }
 
-/// Carries out `move` and `cancel` as one change of the cluster state; the other commands are
-/// refused because copies are placed by the cluster. The answer is the text of the decision.
-fn run_command(
-    engine: &SingleNodeEngine,
-    command: &RerouteCommand,
-    dry_run: bool,
-) -> Result<String, String> {
-    use quorix_common::ClusterStateDelta;
-    let view = ClusterView::of(engine);
-    let unknown_index = |index: &str| format!("no such index [{index}]");
-    let unknown_node = |node: &str| format!("no such node [{node}]");
-    let target_shard = |uuid: quorix_common::IndexUuid, shard: u32| {
-        if view
-            .state
-            .index_by_uuid(&uuid)
-            .is_some_and(|meta| meta.is_split())
-        {
-            shard
-        } else {
-            0
+struct RerouteFailure {
+    decider: &'static str,
+    explanation: String,
+    error: Box<QuorixError>,
+}
+
+impl RerouteFailure {
+    fn illegal(decider: &'static str, reason: String) -> Self {
+        Self {
+            decider,
+            explanation: reason.clone(),
+            error: Box::new(QuorixError::IllegalArgument { reason }),
         }
+    }
+
+    fn from_error(decider: &'static str, explanation: String, error: QuorixError) -> Self {
+        Self {
+            decider,
+            explanation,
+            error: Box::new(error),
+        }
+    }
+}
+
+fn has_following_allocate_replica(rest: &[RerouteCommand], command: &RerouteCommand) -> bool {
+    let (index, shard) = match command {
+        RerouteCommand::AllocateStalePrimary { index, shard, .. }
+        | RerouteCommand::AllocateEmptyPrimary { index, shard, .. } => (index, *shard),
+        _ => return false,
     };
-    let delta = match command {
+    rest.iter().any(|next| {
+        matches!(
+            next,
+            RerouteCommand::AllocateReplica {
+                index: next_index,
+                shard: next_shard,
+                ..
+            } if next_index == index && *next_shard == shard
+        )
+    })
+}
+
+/// Resolves a node by id or name first, falling back to `ClusterView::resolve_nodes`.
+fn resolve_command_node(
+    view: &ClusterView,
+    state: &quorix_common::ClusterState,
+    text: &str,
+) -> Result<quorix_common::NodeId, String> {
+    if let Some(node) = state
+        .nodes
+        .values()
+        .find(|node| node.id.as_str() == text || node.name == text)
+    {
+        return Ok(node.id.clone());
+    }
+    let matches = view.resolve_nodes(Some(text));
+    match matches.as_slice() {
+        [] => Err(format!("failed to resolve [{text}], no matching nodes")),
+        [one] => Ok(one.id.clone()),
+        _ => Err(format!(
+            "failed to resolve [{text}], multiple matching nodes"
+        )),
+    }
+}
+
+fn default_decider_name(command: &RerouteCommand) -> &'static str {
+    match command {
+        RerouteCommand::Move { .. } => "move_allocation_command",
+        RerouteCommand::Cancel { .. } => "cancel_allocation_command",
+        RerouteCommand::AllocateReplica { .. } => "allocate_replica (allocation command)",
+        RerouteCommand::AllocateStalePrimary { .. } => {
+            "allocate_stale_primary (allocation command)"
+        }
+        RerouteCommand::AllocateEmptyPrimary { .. } => {
+            "allocate_empty_primary (allocation command)"
+        }
+    }
+}
+
+/// Rewrites internal unit `0` back to the requested shard number for unsplit multi-shard indices
+/// and extracts the decision explanation without the `[command] ` prefix for `explain=true`.
+fn format_command_error(
+    command: &RerouteCommand,
+    state: &quorix_common::ClusterState,
+    err: QuorixError,
+) -> RerouteFailure {
+    let (cmd, index, shard) = command_target(command);
+    let display_err = if let Some(meta) = state.index_by_name(index)
+        && !meta.is_split()
+        && shard > 0
+        && let QuorixError::IllegalArgument { reason } = err
+    {
+        QuorixError::IllegalArgument {
+            reason: reason.replace(&format!("[{index}][0]"), &format!("[{index}][{shard}]")),
+        }
+    } else {
+        err
+    };
+    let decider = default_decider_name(command);
+    let raw = match &display_err {
+        QuorixError::IllegalArgument { reason } => reason.clone(),
+        QuorixError::IndexNotFound { index, .. } => format!("no such index [{index}]"),
+        QuorixError::Typed { reason, .. } => reason.clone(),
+        other => other.to_string(),
+    };
+    let prefix = format!("[{cmd}] ");
+    let explanation = raw.strip_prefix(&prefix).unwrap_or(&raw).to_owned();
+    RerouteFailure::from_error(decider, explanation, display_err)
+}
+
+fn resolve_index_and_unit(
+    state: &quorix_common::ClusterState,
+    index: &str,
+    shard: u32,
+) -> Result<(quorix_common::IndexUuid, u32), QuorixError> {
+    let meta = state
+        .index_by_name(index)
+        .ok_or_else(|| QuorixError::IndexNotFound {
+            index: index.to_owned(),
+            index_uuid: None,
+        })?;
+    if shard >= meta.settings.number_of_shards {
+        return Err(QuorixError::Typed {
+            status: 404,
+            error_type: "shard_not_found_exception".to_owned(),
+            reason: "no such shard".to_owned(),
+            caused_by: None,
+        });
+    }
+    let unit = if meta.is_split() { shard } else { 0 };
+    Ok((meta.uuid, unit))
+}
+
+/// Validates and turns one reroute command into its cluster-state delta and YES explanation.
+async fn prepare_command(
+    engine: &SingleNodeEngine,
+    initial_view: &ClusterView,
+    state: &quorix_common::ClusterState,
+    command: &RerouteCommand,
+    defer_replicas: bool,
+) -> Result<(quorix_common::ClusterStateDelta, RerouteDecision), RerouteFailure> {
+    use quorix_common::ClusterStateDelta;
+    let decider = default_decider_name(command);
+    match command {
         RerouteCommand::Move {
             index,
             shard,
             from_node,
             to_node,
-            ..
         } => {
-            let known = view.index(index).ok_or_else(|| unknown_index(index))?;
-            ClusterStateDelta::MoveCopy {
-                index_uuid: known.uuid,
-                shard: target_shard(known.uuid, *shard),
-                from_node: node_named(&view, from_node).ok_or_else(|| unknown_node(from_node))?,
-                to_node: node_named(&view, to_node).ok_or_else(|| unknown_node(to_node))?,
-            }
+            let from_id = resolve_command_node(initial_view, state, from_node)
+                .map_err(|reason| RerouteFailure::illegal(decider, reason))?;
+            let to_id = resolve_command_node(initial_view, state, to_node)
+                .map_err(|reason| RerouteFailure::illegal(decider, reason))?;
+            let known = state.index_by_name(index).ok_or_else(|| {
+                RerouteFailure::illegal(decider, format!("no such index [{index}]"))
+            })?;
+            let unit = if known.is_split() { *shard } else { 0 };
+            Ok((
+                ClusterStateDelta::MoveCopy {
+                    index_uuid: known.uuid,
+                    shard: unit,
+                    from_node: from_id,
+                    to_node: to_id,
+                },
+                RerouteDecision {
+                    decider,
+                    explanation: "the copy is moving as the command asked".to_owned(),
+                },
+            ))
         }
         RerouteCommand::Cancel {
             index, shard, node, ..
         } => {
-            let known = view.index(index).ok_or_else(|| unknown_index(index))?;
-            ClusterStateDelta::CancelMove {
-                index_uuid: known.uuid,
-                shard: target_shard(known.uuid, *shard),
-                node_id: node_named(&view, node).ok_or_else(|| unknown_node(node))?,
-            }
+            let node_id = resolve_command_node(initial_view, state, node)
+                .map_err(|reason| RerouteFailure::illegal(decider, reason))?;
+            let known = state.index_by_name(index).ok_or_else(|| {
+                RerouteFailure::illegal(decider, format!("no such index [{index}]"))
+            })?;
+            let unit = if known.is_split() { *shard } else { 0 };
+            Ok((
+                ClusterStateDelta::CancelMove {
+                    index_uuid: known.uuid,
+                    shard: unit,
+                    node_id,
+                },
+                RerouteDecision {
+                    decider,
+                    explanation: "the copy is moving as the command asked".to_owned(),
+                },
+            ))
         }
-        _ => return Err(DECIDERS_NO.to_owned()),
-    };
-    if dry_run {
-        view.state
-            .apply_delta_pure(delta)
-            .map_err(|err| err.to_string())?;
-    } else {
-        engine
-            .metadata_store()
-            .apply_delta_sync(delta)
-            .map_err(|err| err.to_string())?;
-        engine
-            .apply_cluster_state()
-            .map_err(|err| err.to_string())?;
-    }
-    Ok("the copy is moving as the command asked".to_owned())
-}
-
-const DECIDERS_NO: &str = "copies of an index follow its number_of_replicas and are placed by the cluster; change index.number_of_replicas instead of allocating copies";
-
-/// The nodes that a command names, in the order in which OpenSearch looks for them.
-fn command_nodes(command: &RerouteCommand) -> Vec<&str> {
-    match command {
-        RerouteCommand::Move {
-            from_node, to_node, ..
-        } => vec![from_node, to_node],
-        RerouteCommand::Cancel { node, .. }
-        | RerouteCommand::AllocateReplica { node, .. }
-        | RerouteCommand::AllocateStalePrimary { node, .. }
-        | RerouteCommand::AllocateEmptyPrimary { node, .. } => vec![node],
+        RerouteCommand::AllocateReplica { index, shard, node } => {
+            let node_id = resolve_command_node(initial_view, state, node)
+                .map_err(|reason| RerouteFailure::illegal(decider, reason))?;
+            let (uuid, unit) = resolve_index_and_unit(state, index, *shard)
+                .map_err(|err| format_command_error(command, state, err))?;
+            Ok((
+                ClusterStateDelta::AllocateReplica {
+                    index_uuid: uuid,
+                    shard: unit,
+                    node_id,
+                },
+                RerouteDecision {
+                    decider,
+                    explanation: "all deciders returned YES".to_owned(),
+                },
+            ))
+        }
+        RerouteCommand::AllocateStalePrimary {
+            index,
+            shard,
+            node,
+            accept_data_loss,
+        } => {
+            let meta = state.index_by_name(index).ok_or_else(|| {
+                format_command_error(
+                    command,
+                    state,
+                    QuorixError::IndexNotFound {
+                        index: index.clone(),
+                        index_uuid: None,
+                    },
+                )
+            })?;
+            if *shard >= meta.settings.number_of_shards {
+                return Err(RerouteFailure::illegal(
+                    decider,
+                    format!("No data for shard [{shard}] of index [{index}] found on any node"),
+                ));
+            }
+            let node_id = resolve_command_node(initial_view, state, node).map_err(|_| {
+                RerouteFailure::illegal(
+                    decider,
+                    format!(
+                        "No data for shard [{shard}] of index [{index}] found on node [{node}]"
+                    ),
+                )
+            })?;
+            let unit = if meta.is_split() { *shard } else { 0 };
+            let target_node = state.nodes.get(&node_id);
+            let can_probe = *accept_data_loss
+                && target_node.is_some_and(|n| n.is_data() && n.present)
+                && meta
+                    .unit_allocation(unit)
+                    .is_some_and(|a| a.primary.is_none());
+            if can_probe {
+                const STALE_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+                let probe = if node_id == engine.cluster().local_node_id() {
+                    engine.local_shard_history_info(meta.uuid, &meta.name, unit)
+                } else {
+                    engine
+                        .cluster()
+                        .shard_history(&node_id, meta.uuid, &meta.name, unit, STALE_PROBE_TIMEOUT)
+                        .await
+                };
+                if !matches!(probe, Ok(info) if info.has_data) {
+                    return Err(RerouteFailure::illegal(
+                        decider,
+                        format!(
+                            "No data for shard [{shard}] of index [{index}] found on node [{node}]"
+                        ),
+                    ));
+                }
+            }
+            Ok((
+                ClusterStateDelta::AllocatePrimary {
+                    index_uuid: meta.uuid,
+                    shard: unit,
+                    node_id,
+                    empty: false,
+                    accept_data_loss: *accept_data_loss,
+                    defer_replicas,
+                },
+                RerouteDecision {
+                    decider,
+                    explanation: "ignore deciders".to_owned(),
+                },
+            ))
+        }
+        RerouteCommand::AllocateEmptyPrimary {
+            index,
+            shard,
+            node,
+            accept_data_loss,
+        } => {
+            let node_id = resolve_command_node(initial_view, state, node)
+                .map_err(|reason| RerouteFailure::illegal(decider, reason))?;
+            let (uuid, unit) = resolve_index_and_unit(state, index, *shard)
+                .map_err(|err| format_command_error(command, state, err))?;
+            Ok((
+                ClusterStateDelta::AllocatePrimary {
+                    index_uuid: uuid,
+                    shard: unit,
+                    node_id,
+                    empty: true,
+                    accept_data_loss: *accept_data_loss,
+                    defer_replicas,
+                },
+                RerouteDecision {
+                    decider,
+                    explanation: "ignore deciders".to_owned(),
+                },
+            ))
+        }
     }
 }
 
@@ -676,7 +1037,7 @@ fn unfit_content(reason: String, cause: Option<quorix_common::CausedBy>) -> Quor
 fn write_command_explanation(
     out: &mut Vec<u8>,
     command: &RerouteCommand,
-    verdict: &Result<String, String>,
+    verdict: &Result<RerouteDecision, RerouteFailure>,
 ) {
     let (name, index, shard, params): (&str, &str, u32, Vec<(&str, String)>) = match command {
         RerouteCommand::Move {
@@ -757,12 +1118,12 @@ fn write_command_explanation(
             write_json_str(out, value);
         }
     }
-    out.extend_from_slice(b"},\"decisions\":[{\"decider\":");
-    write_json_str(out, &format!("{name}_allocation_command"));
-    let (decision, text) = match verdict {
-        Ok(text) => ("YES", text),
-        Err(text) => ("NO", text),
+    let (decider, decision, text) = match verdict {
+        Ok(ok) => (ok.decider, "YES", ok.explanation.as_str()),
+        Err(err) => (err.decider, "NO", err.explanation.as_str()),
     };
+    out.extend_from_slice(b"},\"decisions\":[{\"decider\":");
+    write_json_str(out, decider);
     out.extend_from_slice(b",\"decision\":\"");
     out.extend_from_slice(decision.as_bytes());
     out.extend_from_slice(b"\",\"explanation\":");

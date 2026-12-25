@@ -10,7 +10,8 @@ use super::calls::{CallSpec, call_collect};
 use super::core::ClusterCore;
 use super::wire::{
     HttpCallHead, MAX_CONTROL_ANSWER, MAX_HTTP_ANSWER, METHOD_HTTP, METHOD_REPO_VERIFY,
-    RepoVerifyRequest, call_error, decode, decode_http_answer, encode, respond_bytes,
+    METHOD_SHARD_HISTORY, RepoVerifyRequest, ShardHistoryReply, ShardHistoryRequest, call_error,
+    decode, decode_http_answer, encode, respond_bytes,
 };
 
 /// Runs `request` on `node`: here through the loopback server, elsewhere through a node call.
@@ -208,6 +209,66 @@ impl ClusterService for CoreClusterService {
         hook(index.to_owned(), on_progress)
     }
 
+    fn shard_history(
+        &self,
+        node: &NodeId,
+        index_uuid: quorix_common::IndexUuid,
+        index_name: &str,
+        shard: u32,
+        timeout: std::time::Duration,
+    ) -> BoxFuture<'_, QuorixResult<quorix_http::cluster_service::ShardHistoryInfo>> {
+        let node = node.clone();
+        let req = ShardHistoryRequest {
+            index_uuid,
+            index_name: index_name.to_owned(),
+            shard,
+        };
+        Box::pin(async move {
+            let body = encode(&req)?;
+            let answer = call_collect(
+                &self.core.network,
+                &node,
+                CallSpec {
+                    class: CallClass::Control,
+                    method: METHOD_SHARD_HISTORY,
+                    header: Vec::new(),
+                    body,
+                    timeout,
+                },
+                MAX_CONTROL_ANSWER,
+            )
+            .await
+            .map_err(|err| call_error(&err))?;
+            let reply: ShardHistoryReply = decode(&answer).map_err(|err| call_error(&err))?;
+            Ok(quorix_http::cluster_service::ShardHistoryInfo {
+                has_data: reply.has_data,
+                is_open: reply.is_open,
+                history_id: reply.history_id,
+            })
+        })
+    }
+
+    fn shard_history_blocking(
+        &self,
+        node: &NodeId,
+        index_uuid: quorix_common::IndexUuid,
+        index_name: &str,
+        shard: u32,
+        timeout: std::time::Duration,
+    ) -> QuorixResult<quorix_http::cluster_service::ShardHistoryInfo> {
+        let Some(runtime) = &self.runtime else {
+            return Err(QuorixError::ServiceUnavailable {
+                reason: "the node has no runtime for shard history probes".to_owned(),
+            });
+        };
+        let call = self.shard_history(node, index_uuid, index_name, shard, timeout);
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::task::block_in_place(|| runtime.block_on(call))
+        } else {
+            runtime.block_on(call)
+        }
+    }
+
     fn job_http(
         &self,
         node: Option<&NodeId>,
@@ -300,4 +361,44 @@ pub fn register_repo_verify(core: &Arc<ClusterCore>, engine: Arc<quorix_http::Si
             engine,
         }),
     );
+}
+
+/// Registers the handler for [`METHOD_SHARD_HISTORY`] on `core`.
+pub fn register_shard_history(core: &Arc<ClusterCore>, engine: Arc<quorix_http::SingleNodeEngine>) {
+    struct Handler {
+        engine: Arc<quorix_http::SingleNodeEngine>,
+    }
+
+    impl super::core::NodeCallHandler for Handler {
+        fn handle(
+            &self,
+            call: quorix_transport::NodeCallContext,
+        ) -> BoxFuture<'_, Result<(), NodeCallError>> {
+            Box::pin(async move {
+                let bytes = call.body.collect(MAX_CONTROL_ANSWER).await?;
+                let req: ShardHistoryRequest = decode(&bytes)?;
+                let info = self
+                    .engine
+                    .local_shard_history_info(req.index_uuid, &req.index_name, req.shard)
+                    .map_err(|err| {
+                        NodeCallError::new(
+                            err.status_code(),
+                            err.error_type(),
+                            err.to_string(),
+                            false,
+                        )
+                    })?;
+                let body = encode(&ShardHistoryReply {
+                    has_data: info.has_data,
+                    is_open: info.is_open,
+                    history_id: info.history_id,
+                })
+                .map_err(|err| NodeCallError::from_quorix(&err, false))?;
+                respond_bytes(&call.respond, &body).await
+            })
+        }
+    }
+
+    core.methods
+        .register(METHOD_SHARD_HISTORY, Arc::new(Handler { engine }));
 }

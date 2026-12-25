@@ -11,8 +11,9 @@ use std::sync::{Arc, Mutex};
 use quorix_common::{QuorixError, QuorixResult, ShardKey};
 use quorix_http::{Bytes, CommitPin, RecoveryFile, RecoveryStore};
 use quorix_storage::{
-    CommitMeta, SegmentPinSet, commit_meta_filename, decode_commit_meta, encode_commit_meta,
-    is_segment_artifact_filename, parse_commit_meta_filename,
+    CommitMeta, SegmentPinSet, WAL_FRAME_HEADER_LEN, WalCodecError, WalFrameHeader,
+    commit_meta_filename, decode_commit_meta, encode_commit_meta, is_segment_artifact_filename,
+    parse_commit_meta_filename, parse_wal_segment_filename,
 };
 use xxhash_rust::xxh3::Xxh3;
 
@@ -87,6 +88,216 @@ fn sibling(live: &Path, suffix: &str) -> PathBuf {
     let mut name = live.file_name().unwrap_or_default().to_os_string();
     name.push(suffix);
     live.with_file_name(name)
+}
+
+/// Marker file recording the lineage id of a shard copy created or recovered after a forced
+/// primary allocation. Absent on older/initial copies (lineage `0`).
+pub(crate) const HISTORY_ID_MARKER: &str = "HISTORY_ID";
+const HISTORY_ID_MARKER_TEMP: &str = "HISTORY_ID.tmp";
+
+/// Reads [`HISTORY_ID_MARKER`] inside `shard_dir`: `None` when `shard_dir` does not exist,
+/// `Some(0)` when the marker is absent, or `Some(id)`. Fails closed on symlinks or corrupt text.
+pub(crate) fn read_history_id(shard_dir: &Path) -> QuorixResult<Option<u64>> {
+    match std::fs::symlink_metadata(shard_dir) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => {
+            return Err(corruption(format!(
+                "shard directory [{}] is not a regular directory",
+                shard_dir.display()
+            )));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    }
+    let marker = shard_dir.join(HISTORY_ID_MARKER);
+    match std::fs::symlink_metadata(&marker) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => {
+            return Err(corruption(format!(
+                "history marker [{}] is not a regular file",
+                marker.display()
+            )));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Some(0)),
+        Err(err) => return Err(err.into()),
+    }
+    let raw = std::fs::read_to_string(&marker)?;
+    let parsed = raw.trim().parse::<u64>().map_err(|err| {
+        corruption(format!(
+            "history marker [{}] is corrupt: {err}",
+            marker.display()
+        ))
+    })?;
+    Ok(Some(parsed))
+}
+
+/// Returns `true` when `dir` contains any `commit_*.qmeta` file.
+pub(crate) fn has_commit_file(dir: &Path) -> QuorixResult<bool> {
+    match std::fs::read_dir(dir) {
+        Ok(entries) => {
+            for entry in entries {
+                if entry?
+                    .file_name()
+                    .to_str()
+                    .and_then(parse_commit_meta_filename)
+                    .is_some()
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Checks whether `shard_dir` holds openable state for `shard_uuid`:
+/// - `Ok((false, None))` when `shard_dir` does not exist;
+/// - `Ok((true, Some(history_id)))` when a valid `commit_*.qmeta` for `shard_uuid` exists, or
+///   (with no commit present) a `wal_*.qwal` segment starts with a valid frame header;
+/// - `Ok((false, Some(history_id)))` for a bare directory (or zero-filled WAL segments only);
+/// - `Err(StorageCorruption)` when `shard_dir`, `HISTORY_ID`, any `commit_*.qmeta`, `wal/`, or a
+///   non-zero WAL segment header is unreadable, mismatched, truncated, or a non-regular file.
+pub(crate) fn probe_shard_openable(
+    shard_dir: &Path,
+    shard_uuid: [u8; 16],
+) -> QuorixResult<(bool, Option<u64>)> {
+    let Some(history_id) = read_history_id(shard_dir)? else {
+        return Ok((false, None));
+    };
+
+    let mut commit_gens = Vec::new();
+    for entry in std::fs::read_dir(shard_dir)? {
+        let entry = entry?;
+        if let Some(gen_no) = entry
+            .file_name()
+            .to_str()
+            .and_then(parse_commit_meta_filename)
+        {
+            commit_gens.push(gen_no);
+        }
+    }
+    commit_gens.sort_unstable_by(|a, b| b.cmp(a));
+    if !commit_gens.is_empty() {
+        for gen_no in commit_gens {
+            let path = shard_dir.join(commit_meta_filename(gen_no));
+            let meta_fs = std::fs::symlink_metadata(&path)?;
+            if !meta_fs.file_type().is_file() {
+                return Err(corruption(format!(
+                    "commit metadata [{}] is not a regular file",
+                    path.display()
+                )));
+            }
+            let bytes = std::fs::read(&path)?;
+            let meta = decode_commit_meta(&bytes).map_err(|err| {
+                corruption(format!(
+                    "commit metadata [{}] is unreadable: {err}",
+                    path.display()
+                ))
+            })?;
+            if meta.commit_gen != gen_no || meta.shard_uuid != shard_uuid {
+                return Err(corruption(format!(
+                    "commit metadata [{}] does not match shard generation or uuid",
+                    path.display()
+                )));
+            }
+        }
+        return Ok((true, Some(history_id)));
+    }
+
+    let wal_dir = shard_dir.join("wal");
+    match std::fs::symlink_metadata(&wal_dir) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => {
+            return Err(corruption(format!(
+                "WAL directory [{}] is not a regular directory",
+                wal_dir.display()
+            )));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((false, Some(history_id)));
+        }
+        Err(err) => return Err(err.into()),
+    }
+
+    let mut wal_files = Vec::new();
+    for entry in std::fs::read_dir(&wal_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if let Some(wal_gen) = name.to_str().and_then(parse_wal_segment_filename) {
+            wal_files.push((wal_gen, entry.path()));
+        }
+    }
+    wal_files.sort_unstable_by_key(|(wal_gen, _)| *wal_gen);
+    for (_, path) in wal_files {
+        let meta_fs = std::fs::symlink_metadata(&path)?;
+        if !meta_fs.file_type().is_file() {
+            return Err(corruption(format!(
+                "WAL segment [{}] is not a regular file",
+                path.display()
+            )));
+        }
+        let mut file = std::fs::File::open(&path)?;
+        let mut header = [0u8; WAL_FRAME_HEADER_LEN];
+        let mut read = 0usize;
+        while read < header.len() {
+            let n = file.read(&mut header[read..])?;
+            if n == 0 {
+                break;
+            }
+            read += n;
+        }
+        match WalFrameHeader::from_bytes(&header[..read]) {
+            Ok(_) => return Ok((true, Some(history_id))),
+            Err(WalCodecError::ZeroTail) => continue,
+            Err(err) => {
+                return Err(corruption(format!(
+                    "WAL segment [{}] header is unreadable: {err}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok((false, Some(history_id)))
+}
+
+/// Atomically writes [`HISTORY_ID_MARKER`] inside `shard_dir` and syncs the file and directory.
+pub(crate) fn write_history_id(shard_dir: &Path, history_id: u64) -> QuorixResult<()> {
+    let tmp = shard_dir.join(HISTORY_ID_MARKER_TEMP);
+    let marker = shard_dir.join(HISTORY_ID_MARKER);
+    let data = format!("{history_id}\n");
+    std::fs::write(&tmp, data.as_bytes())?;
+    std::fs::File::open(&tmp)?.sync_all()?;
+    std::fs::rename(&tmp, &marker)?;
+    sync_dir(shard_dir)?;
+    Ok(())
+}
+
+/// Removes the live, `.recovering`, and `.replaced` directories of a shard copy and syncs the
+/// parent directory when present.
+pub(crate) fn remove_shard_dirs(live: &Path) -> QuorixResult<()> {
+    for path in [recovering_dir(live), replaced_dir(live), live.to_path_buf()] {
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                std::fs::remove_file(&path)?;
+            }
+            Ok(meta) if meta.file_type().is_dir() => {
+                std::fs::remove_dir_all(&path)?;
+            }
+            Ok(_) => {
+                std::fs::remove_file(&path)?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    if let Some(parent) = live.parent()
+        && real_dir_exists(parent)?
+    {
+        sync_dir(parent)?;
+    }
+    Ok(())
 }
 
 /// New directory of a recovery, next to the live one.
@@ -280,6 +491,26 @@ impl RunningRecoveries {
     pub(crate) fn contains(&self, key: &ShardKey) -> bool {
         self.set().contains(key)
     }
+
+    /// Exclusively reserves `key` against concurrent recovery begin or disk removal until dropped.
+    pub(crate) fn try_hold(&self, key: ShardKey) -> Option<RecoveryHold> {
+        self.set().insert(key).then(|| RecoveryHold {
+            running: self.clone(),
+            key,
+        })
+    }
+}
+
+/// Guard keeping a shard reserved in [`RunningRecoveries`] while destructive disk work runs.
+pub(crate) struct RecoveryHold {
+    running: RunningRecoveries,
+    key: ShardKey,
+}
+
+impl Drop for RecoveryHold {
+    fn drop(&mut self) {
+        self.running.set().remove(&self.key);
+    }
 }
 
 /// The new directory of a recovery.
@@ -290,6 +521,7 @@ pub(crate) struct DiskRecoveryStore {
     key: ShardKey,
     shard_uuid: [u8; 16],
     split_shard_count: Option<u32>,
+    history_id: u64,
 }
 
 impl DiskRecoveryStore {
@@ -298,6 +530,7 @@ impl DiskRecoveryStore {
         key: ShardKey,
         running: &RunningRecoveries,
         split_shard_count: Option<u32>,
+        history_id: u64,
     ) -> QuorixResult<Self> {
         if !running.set().insert(key) {
             return Err(QuorixError::IllegalState {
@@ -340,12 +573,21 @@ impl DiskRecoveryStore {
             key,
             shard_uuid: *key.uuid.as_bytes(),
             split_shard_count,
+            history_id,
         })
     }
 }
 
 /// Files of the newest commit of `live` whose content can still be read.
-fn existing_files_of(live: &Path, shard_uuid: [u8; 16]) -> QuorixResult<Vec<RecoveryFile>> {
+/// When `history_id > 0` and `live` belongs to a different lineage, returns no reusable files.
+fn existing_files_of(
+    live: &Path,
+    shard_uuid: [u8; 16],
+    history_id: u64,
+) -> QuorixResult<Vec<RecoveryFile>> {
+    if history_id > 0 && !matches!(read_history_id(live), Ok(Some(h)) if h == history_id) {
+        return Ok(Vec::new());
+    }
     let mut out = Vec::new();
     if let Some((_, meta)) = latest_commit(live, shard_uuid)? {
         for name in meta.referenced_filenames() {
@@ -372,7 +614,7 @@ fn check_file_name(name: &str) -> QuorixResult<()> {
 
 impl RecoveryStore for DiskRecoveryStore {
     fn existing_files(&self) -> QuorixResult<Vec<RecoveryFile>> {
-        existing_files_of(&self.live, self.shard_uuid)
+        existing_files_of(&self.live, self.shard_uuid, self.history_id)
     }
 
     fn write(&mut self, name: &str, offset: u64, data: &[u8]) -> QuorixResult<()> {
@@ -424,7 +666,7 @@ impl DiskRecoveryStore {
             ));
         }
         let existing: HashMap<String, RecoveryFile> =
-            existing_files_of(&self.live, self.shard_uuid)?
+            existing_files_of(&self.live, self.shard_uuid, self.history_id)?
                 .into_iter()
                 .map(|f| (f.name.clone(), f))
                 .collect();
@@ -489,10 +731,13 @@ impl DiskRecoveryStore {
         std::fs::rename(&tmp_path, &commit_path)?;
         std::fs::create_dir_all(self.new.join("wal"))?;
         sync_dir(&self.new.join("wal"))?;
-        // Write `SPLIT_UNIT` before `RECOVERY_SEALED` so the directory never becomes visible as
-        // a split shard without its marker, regardless of where a crash happens during the swap.
+        // Write `SPLIT_UNIT` and `HISTORY_ID` before `RECOVERY_SEALED` so the directory never
+        // becomes visible without its markers, regardless of where a crash happens during the swap.
         if let Some(number_of_shards) = self.split_shard_count {
             crate::split_files::write_split_unit_marker(&self.new, number_of_shards)?;
+        }
+        if self.history_id > 0 {
+            write_history_id(&self.new, self.history_id)?;
         }
         sync_dir(&self.new)?;
         let marker = self.new.join(SEALED_MARKER);
@@ -773,11 +1018,11 @@ mod tests {
         let root = live.parent().expect("parent").to_path_buf();
         let running = RunningRecoveries::default();
         let key = ShardKey::whole(quorix_common::IndexUuid::from_bytes([0x22; 16]));
-        let first = DiskRecoveryStore::begin(live.clone(), key, &running, None).expect("first");
+        let first = DiskRecoveryStore::begin(live.clone(), key, &running, None, 0).expect("first");
         let staged = recovering_dir(&live).join("seg_keep.qseg");
         std::fs::write(&staged, b"data").expect("write staged");
         assert!(matches!(
-            DiskRecoveryStore::begin(live.clone(), key, &running, None),
+            DiskRecoveryStore::begin(live.clone(), key, &running, None, 0),
             Err(QuorixError::IllegalState { .. })
         ));
         assert!(running.contains(&key));
@@ -800,7 +1045,7 @@ mod tests {
         let running = RunningRecoveries::default();
         let key = ShardKey::whole(quorix_common::IndexUuid::from_bytes([0x33; 16]));
         assert!(matches!(
-            DiskRecoveryStore::begin(live.clone(), key, &running, None),
+            DiskRecoveryStore::begin(live.clone(), key, &running, None, 0),
             Err(QuorixError::StorageCorruption { .. })
         ));
         assert!(!running.contains(&key));
@@ -810,6 +1055,178 @@ mod tests {
                 .expect_err("symlink swap refused")
                 .kind(),
             std::io::ErrorKind::InvalidData
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn history_marker_prevents_reusing_old_lineage_files_and_stamps_sealed_copy() {
+        let live = base("history-marker");
+        let root = live.parent().expect("parent").to_path_buf();
+        std::fs::create_dir_all(&live).expect("live dir");
+        assert_eq!(read_history_id(&live).expect("absent marker"), Some(0));
+
+        let shard_uuid = [0x44; 16];
+        let seg_name = "01J00000000000000000000001.qseg";
+        std::fs::write(live.join(seg_name), b"old-segment").expect("write old seg");
+        let (len, xxh3) = hash_file(&live.join(seg_name)).expect("hash");
+        let commit = encode_commit_meta(&CommitMeta {
+            shard_uuid,
+            commit_gen: 1,
+            primary_term: quorix_common::PrimaryTerm::new(1),
+            local_checkpoint: quorix_common::SeqNo::new(5).expect("seq"),
+            max_seq_no: quorix_common::SeqNo::new(5).expect("seq"),
+            min_wal_gen: 1,
+            segments: vec![quorix_storage::SegmentFileRef {
+                segment_ulid: [1; 16].to_vec(),
+                qseg_filename: seg_name.to_owned(),
+                qvec_filename: None,
+                del_filename: None,
+                del_gen: 0,
+                doc_count: 1,
+                live_doc_count: 1,
+                qseg_size_bytes: len,
+                qseg_file_xxh3_128: xxh3.to_le_bytes().to_vec(),
+            }],
+            format_version: quorix_storage::COMMIT_META_FORMAT_VERSION,
+            global_checkpoint: None,
+        })
+        .expect("encode commit");
+        std::fs::write(live.join(commit_meta_filename(1)), &commit).expect("write commit");
+
+        write_history_id(&live, 7).expect("write history");
+        assert_eq!(read_history_id(&live).expect("read history"), Some(7));
+        assert!(
+            existing_files_of(&live, shard_uuid, 9)
+                .expect("mismatch")
+                .is_empty()
+        );
+        assert_eq!(
+            existing_files_of(&live, shard_uuid, 7)
+                .expect("same history")
+                .len(),
+            1
+        );
+
+        let running = RunningRecoveries::default();
+        let key = ShardKey::whole(quorix_common::IndexUuid::from_bytes(shard_uuid));
+        let mut store =
+            DiskRecoveryStore::begin(live.clone(), key, &running, None, 9).expect("begin");
+        let empty_commit = encode_commit_meta(&CommitMeta {
+            shard_uuid,
+            commit_gen: 2,
+            primary_term: quorix_common::PrimaryTerm::new(3),
+            local_checkpoint: quorix_common::SeqNo::NO_OPS_PERFORMED,
+            max_seq_no: quorix_common::SeqNo::NO_OPS_PERFORMED,
+            min_wal_gen: 1,
+            segments: Vec::new(),
+            format_version: quorix_storage::COMMIT_META_FORMAT_VERSION,
+            global_checkpoint: None,
+        })
+        .expect("encode empty");
+        store.seal(&empty_commit, &[]).expect("seal");
+        assert_eq!(
+            read_history_id(&recovering_dir(&live)).expect("staged history"),
+            Some(9)
+        );
+        assert!(complete_swap(&live).expect("swap"));
+        assert_eq!(read_history_id(&live).expect("live history"), Some(9));
+        assert!(!live.join(seg_name).exists());
+        drop(store);
+        remove_shard_dirs(&live).expect("remove");
+        assert_eq!(read_history_id(&live).expect("removed"), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn probe_shard_openable_rejects_bare_and_corrupt_dirs_and_accepts_commit_or_wal_header() {
+        let live = base("probe-openable");
+        let root = live.parent().expect("parent").to_path_buf();
+        let shard_uuid = [0x61; 16];
+
+        // Missing directory.
+        assert_eq!(
+            probe_shard_openable(&live, shard_uuid).expect("missing"),
+            (false, None)
+        );
+
+        // Bare directory (and empty wal/ subdir) must NOT count as openable data.
+        std::fs::create_dir_all(live.join("wal")).expect("bare wal dir");
+        assert_eq!(
+            probe_shard_openable(&live, shard_uuid).expect("bare dir"),
+            (false, Some(0))
+        );
+
+        // Pre-allocated zero-filled WAL segment does not count as openable data either.
+        let wal_path = live
+            .join("wal")
+            .join(quorix_storage::wal_segment_filename(1));
+        std::fs::write(&wal_path, vec![0u8; WAL_FRAME_HEADER_LEN]).expect("zero wal");
+        assert_eq!(
+            probe_shard_openable(&live, shard_uuid).expect("zero wal"),
+            (false, Some(0))
+        );
+
+        // Corrupt WAL header refuses fail-closed.
+        std::fs::write(&wal_path, b"not-a-valid-wal-header").expect("corrupt wal");
+        assert!(matches!(
+            probe_shard_openable(&live, shard_uuid),
+            Err(QuorixError::StorageCorruption { .. })
+        ));
+
+        // Valid WAL frame header counts as openable data even without a commit file.
+        let hdr = quorix_storage::WalFrameHeader::new(0, 1, 1, 1, 1).expect("hdr");
+        std::fs::write(&wal_path, hdr.to_bytes()).expect("valid wal header");
+        assert_eq!(
+            probe_shard_openable(&live, shard_uuid).expect("valid wal"),
+            (true, Some(0))
+        );
+        let _ = std::fs::remove_file(&wal_path);
+
+        // Unreadable commit refuses fail-closed.
+        let commit_path = live.join(commit_meta_filename(1));
+        std::fs::write(&commit_path, b"corrupt-commit").expect("corrupt commit");
+        assert!(matches!(
+            probe_shard_openable(&live, shard_uuid),
+            Err(QuorixError::StorageCorruption { .. })
+        ));
+
+        // Mismatched shard_uuid commit refuses fail-closed.
+        let wrong_commit = encode_commit_meta(&CommitMeta {
+            shard_uuid: [0x99; 16],
+            commit_gen: 1,
+            primary_term: quorix_common::PrimaryTerm::new(1),
+            local_checkpoint: quorix_common::SeqNo::NO_OPS_PERFORMED,
+            max_seq_no: quorix_common::SeqNo::NO_OPS_PERFORMED,
+            min_wal_gen: 1,
+            segments: Vec::new(),
+            format_version: quorix_storage::COMMIT_META_FORMAT_VERSION,
+            global_checkpoint: None,
+        })
+        .expect("wrong commit");
+        std::fs::write(&commit_path, wrong_commit).expect("write wrong commit");
+        assert!(matches!(
+            probe_shard_openable(&live, shard_uuid),
+            Err(QuorixError::StorageCorruption { .. })
+        ));
+
+        // Valid empty commit (0 documents) matching shard_uuid counts as openable data.
+        let empty_commit = encode_commit_meta(&CommitMeta {
+            shard_uuid,
+            commit_gen: 1,
+            primary_term: quorix_common::PrimaryTerm::new(1),
+            local_checkpoint: quorix_common::SeqNo::NO_OPS_PERFORMED,
+            max_seq_no: quorix_common::SeqNo::NO_OPS_PERFORMED,
+            min_wal_gen: 1,
+            segments: Vec::new(),
+            format_version: quorix_storage::COMMIT_META_FORMAT_VERSION,
+            global_checkpoint: None,
+        })
+        .expect("empty commit");
+        std::fs::write(&commit_path, empty_commit).expect("write empty commit");
+        assert_eq!(
+            probe_shard_openable(&live, shard_uuid).expect("empty valid commit"),
+            (true, Some(0))
         );
         let _ = std::fs::remove_dir_all(&root);
     }

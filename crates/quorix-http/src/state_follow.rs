@@ -83,10 +83,15 @@ struct Applied {
     indices: Option<Arc<ClusterState>>,
     /// Shards detached from memory while not caught up, waiting for catch-up before deleting.
     deferred_deletes: BTreeMap<ShardKey, String>,
+    /// Whether an empty-primary init or stale-disk check was deferred until catch-up.
+    deferred_history_ops: bool,
     /// State whose custom documents were last followed.
     custom: Option<Arc<ClusterState>>,
     /// Metadata each local shard unit was last checked against, so an unchanged unit costs no lock.
     synced: HashMap<ShardKey, Arc<IndexMetadata>>,
+    /// Last lineage id initialized or stamped locally for each shard unit (used when no
+    /// `NodePersistence` tracks it on disk).
+    histories: HashMap<ShardKey, u64>,
 }
 
 impl FollowState {
@@ -198,7 +203,8 @@ impl SingleNodeEngine {
             .indices
             .as_ref()
             .is_some_and(|prev| Arc::ptr_eq(&prev.indices, &state.indices))
-            && (applied.deferred_deletes.is_empty() || !caught_up);
+            && ((applied.deferred_deletes.is_empty() && !applied.deferred_history_ops)
+                || !caught_up);
         let custom_same = applied
             .custom
             .as_ref()
@@ -210,14 +216,20 @@ impl SingleNodeEngine {
         if !indices_same {
             let me = self.cluster().local_node_id();
             let applied = &mut *applied;
+            let mut deferred_history_ops = false;
             match self.follow_indices(
                 &state,
                 &me,
                 caught_up,
                 &mut applied.synced,
+                &mut applied.histories,
                 &mut applied.deferred_deletes,
+                &mut deferred_history_ops,
             ) {
-                Ok(()) => applied.indices = Some(Arc::clone(&state)),
+                Ok(()) => {
+                    applied.indices = Some(Arc::clone(&state));
+                    applied.deferred_history_ops = deferred_history_ops;
+                }
                 Err(err) => first_error = Some(err),
             }
         }
@@ -228,6 +240,52 @@ impl SingleNodeEngine {
             applied.custom = Some(state);
         }
         first_error.map_or(Ok(()), Err)
+    }
+
+    /// Whether the last state application deferred a stale-copy cleanup or empty-primary init
+    /// waiting for catch-up or peer lineage confirmation.
+    #[must_use]
+    pub fn has_deferred_history_ops(&self) -> bool {
+        self.follow
+            .applied
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .deferred_history_ops
+    }
+
+    /// Reports whether this node holds local data for `shard` of `uuid`, whether it is currently
+    /// open in memory, and its local lineage id. Fails closed if the on-disk history marker is
+    /// corrupt or unreadable. Do not call while holding `self.follow.applied`.
+    pub fn local_shard_history_info(
+        &self,
+        uuid: IndexUuid,
+        name: &str,
+        shard: u32,
+    ) -> QuorixResult<crate::cluster_service::ShardHistoryInfo> {
+        let key = ShardKey::new(uuid, shard);
+        let is_open = self.has_local_shard(key);
+        if let Some(p) = &self.persistence {
+            let (has_disk, disk_history) = p.probe_local_shard(name, key)?;
+            return Ok(crate::cluster_service::ShardHistoryInfo {
+                has_data: has_disk,
+                is_open,
+                history_id: disk_history,
+            });
+        }
+        let history_id = self
+            .follow
+            .applied
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .histories
+            .get(&key)
+            .copied()
+            .or_else(|| is_open.then_some(0));
+        Ok(crate::cluster_service::ShardHistoryInfo {
+            has_data: is_open,
+            is_open,
+            history_id,
+        })
     }
 
     /// Whether this node holds a copy of the index `uuid`.
@@ -331,6 +389,33 @@ impl SingleNodeEngine {
         }
     }
 
+    /// Records that the local copy of `key` now belongs to lineage `history_id`.
+    pub fn note_local_history_id(&self, key: ShardKey, history_id: u64) {
+        self.follow
+            .applied
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .histories
+            .insert(key, history_id);
+    }
+
+    fn local_history_of(
+        &self,
+        name: &str,
+        key: ShardKey,
+        loaded: bool,
+        histories: &HashMap<ShardKey, u64>,
+    ) -> QuorixResult<Option<u64>> {
+        if let Some(p) = &self.persistence {
+            p.local_history_id(name, key)
+        } else if let Some(h) = histories.get(&key) {
+            Ok(Some(*h))
+        } else if loaded {
+            Ok(Some(0))
+        } else {
+            Ok(None)
+        }
+    }
     /// Whether `me` is currently marked present in `state`.
     fn node_present(state: &ClusterState, me: &NodeId) -> bool {
         state.node(me).is_some_and(|node| node.present)
@@ -348,6 +433,55 @@ impl SingleNodeEngine {
             .any(|node| node != me && state.node(node).is_some_and(|n| n.present))
     }
 
+    /// Returns `true` only after a present `in_sync` peer (not `me`) explicitly confirms that it
+    /// has `(meta.uuid, unit)` open under `alloc.history_id`. Any error, timeout, closed copy, or
+    /// mismatched history returns `false` so local files are kept and checked again later.
+    fn peer_confirms_history(
+        &self,
+        state: &ClusterState,
+        meta: &IndexMetadata,
+        unit: u32,
+        alloc: &quorix_common::IndexAllocation,
+        me: &NodeId,
+    ) -> bool {
+        const HISTORY_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+        for peer in &alloc.in_sync {
+            if peer == me || !state.node(peer).is_some_and(|n| n.present) {
+                continue;
+            }
+            if let Ok(info) = self.cluster().shard_history_blocking(
+                peer,
+                meta.uuid,
+                &meta.name,
+                unit,
+                HISTORY_PROBE_TIMEOUT,
+            ) && info.is_open
+                && info.history_id == Some(alloc.history_id)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether this node is the sole target of `allocate_empty_primary` and must wipe any older
+    /// local copy before initializing a fresh empty shard for `alloc.history_id`.
+    fn is_empty_primary_target(alloc: &quorix_common::IndexAllocation, me: &NodeId) -> bool {
+        alloc.history_id > 0
+            && alloc.empty_primary
+            && alloc.primary.as_ref() == Some(me)
+            && alloc.in_sync.len() == 1
+            && alloc.in_sync.contains(me)
+    }
+
+    /// Whether this node is the sole target of `allocate_stale_primary`.
+    fn is_stale_primary_target(alloc: &quorix_common::IndexAllocation, me: &NodeId) -> bool {
+        alloc.history_id > 0
+            && !alloc.empty_primary
+            && alloc.primary.as_ref() == Some(me)
+            && alloc.in_sync.len() == 1
+            && alloc.in_sync.contains(me)
+    }
     /// Whether the local copy of `unit` in `meta` is no longer wanted: the state lists copies on
     /// other nodes that are in sync and present, and not this node.
     fn copy_moved_away(state: &ClusterState, meta: &IndexMetadata, unit: u32, me: &NodeId) -> bool {
@@ -363,13 +497,16 @@ impl SingleNodeEngine {
             && Self::other_in_sync_present(state, allocation, me)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn follow_indices(
         &self,
         state: &Arc<ClusterState>,
         me: &NodeId,
         caught_up: bool,
         synced: &mut HashMap<ShardKey, Arc<IndexMetadata>>,
+        histories: &mut HashMap<ShardKey, u64>,
         deferred_deletes: &mut BTreeMap<ShardKey, String>,
+        deferred_history_ops: &mut bool,
     ) -> QuorixResult<()> {
         let local: Vec<Vec<Arc<IndexShard>>> = self
             .indices
@@ -379,39 +516,169 @@ impl SingleNodeEngine {
             .cloned()
             .collect();
         let mut present: HashSet<ShardKey> = HashSet::new();
+        let mut first_error: Option<QuorixError> = None;
         for units in local {
             let mut dropped_keys = Vec::new();
             let mut index_name = None;
             for shard in &units {
                 index_name.get_or_insert_with(|| shard.name.clone());
-                match state.index_by_uuid(&shard.uuid) {
-                    Some(meta) if !Self::copy_moved_away(state, meta, shard.key.shard, me) => {
-                        present.insert(shard.key);
-                        if synced
-                            .get(&shard.key)
-                            .is_some_and(|done| Arc::ptr_eq(done, meta))
-                        {
-                            continue;
-                        }
-                        let mut guard = Self::lock(shard);
-                        if !Arc::ptr_eq(&guard.metadata, meta) {
-                            self.sync_metadata(shard, &mut guard)?;
-                        }
-                        drop(guard);
-                        synced.insert(shard.key, Arc::clone(meta));
-                    }
-                    _ => {
-                        if !caught_up {
-                            self.detach_local_unit(shard);
-                            synced.remove(&shard.key);
-                            deferred_deletes.insert(shard.key, shard.name.clone());
-                        } else {
-                            self.drop_local_unit(shard)?;
-                            deferred_deletes.remove(&shard.key);
-                        }
+                let Some(meta) = state.index_by_uuid(&shard.uuid) else {
+                    if !caught_up {
+                        self.detach_local_unit(shard);
+                        histories.remove(&shard.key);
+                        synced.remove(&shard.key);
+                        deferred_deletes.insert(shard.key, shard.name.clone());
                         dropped_keys.push(shard.key);
+                        continue;
+                    }
+                    self.drop_local_unit(shard)?;
+                    histories.remove(&shard.key);
+                    deferred_deletes.remove(&shard.key);
+                    dropped_keys.push(shard.key);
+                    continue;
+                };
+                let Some(alloc) = meta.unit_allocation(shard.key.shard) else {
+                    present.insert(shard.key);
+                    continue;
+                };
+                let history_active = state.placement_version
+                    >= quorix_common::HISTORY_PLACEMENT_VERSION
+                    && alloc.history_id > 0;
+                let history_check = if history_active {
+                    Some(self.local_history_of(&meta.name, shard.key, true, histories))
+                } else {
+                    None
+                };
+                let history_confirmed_mismatch = matches!(
+                    &history_check,
+                    Some(Ok(Some(h))) if *h != alloc.history_id
+                );
+                let history_mismatch = history_confirmed_mismatch
+                    || matches!(&history_check, Some(Ok(None)) | Some(Err(_)));
+
+                // `allocate_empty_primary` replaces any existing copy on the target node once the
+                // node has caught up to the committed cluster state.
+                if Self::is_empty_primary_target(alloc, me) && history_mismatch {
+                    if !caught_up {
+                        *deferred_history_ops = true;
+                    } else {
+                        self.abandon_recovery(shard.key, false);
+                    }
+                    self.detach_local_unit(shard);
+                    histories.remove(&shard.key);
+                    synced.remove(&shard.key);
+                    dropped_keys.push(shard.key);
+                    continue;
+                }
+
+                // Returning node with a copy from an earlier lineage: drop immediately only when
+                // caught up, present, not primary/converting, another in-sync copy is alive, and
+                // the local history marker is positively confirmed to mismatch.
+                let stale_candidate = history_active
+                    && !alloc.in_sync.contains(me)
+                    && !alloc.converting.contains(me)
+                    && alloc.primary.as_ref() != Some(me)
+                    && Self::node_present(state, me)
+                    && Self::other_in_sync_present(state, alloc, me)
+                    && !self.is_recovering_shard(shard.key);
+                if stale_candidate && let Some(Err(err)) = &history_check {
+                    // Fail closed on marker read/corruption errors: never wipe disk files.
+                    first_error.get_or_insert_with(|| err.clone());
+                    self.detach_local_unit(shard);
+                    histories.remove(&shard.key);
+                    synced.remove(&shard.key);
+                    dropped_keys.push(shard.key);
+                    continue;
+                }
+                if stale_candidate && history_confirmed_mismatch {
+                    if !caught_up
+                        || !self.peer_confirms_history(state, meta, shard.key.shard, alloc, me)
+                    {
+                        self.detach_local_unit(shard);
+                        histories.remove(&shard.key);
+                        synced.remove(&shard.key);
+                        dropped_keys.push(shard.key);
+                        *deferred_history_ops = true;
+                        continue;
+                    }
+                    if let Err(err) = self.drop_stale_local_unit(shard) {
+                        first_error.get_or_insert(err);
+                        *deferred_history_ops = true;
+                    }
+                    histories.remove(&shard.key);
+                    dropped_keys.push(shard.key);
+                    continue;
+                }
+
+                if Self::copy_moved_away(state, meta, shard.key.shard, me) {
+                    if !caught_up {
+                        self.detach_local_unit(shard);
+                        histories.remove(&shard.key);
+                        synced.remove(&shard.key);
+                        deferred_deletes.insert(shard.key, shard.name.clone());
+                        dropped_keys.push(shard.key);
+                        continue;
+                    }
+                    self.drop_local_unit(shard)?;
+                    histories.remove(&shard.key);
+                    deferred_deletes.remove(&shard.key);
+                    dropped_keys.push(shard.key);
+                    continue;
+                }
+
+                // Keep unallocated copies from an older lineage out of memory while leaving disk
+                // files untouched when no in-sync node is currently present (so a later
+                // `allocate_stale_primary` can still pick them up).
+                if history_active
+                    && !alloc.in_sync.contains(me)
+                    && !alloc.recovering.contains(me)
+                    && alloc.primary.as_ref() != Some(me)
+                {
+                    self.detach_local_unit(shard);
+                    histories.remove(&shard.key);
+                    synced.remove(&shard.key);
+                    dropped_keys.push(shard.key);
+                    continue;
+                }
+
+                // `allocate_stale_primary` target keeping its local copy: stamp the new lineage
+                // and raise the shard term before marking it synced.
+                if Self::is_stale_primary_target(alloc, me) && history_mismatch {
+                    if let Some(Err(err)) = &history_check {
+                        first_error.get_or_insert_with(|| err.clone());
+                    } else if let Some(p) = &self.persistence
+                        && let Err(err) =
+                            p.set_local_history_id(&meta.name, shard.key, alloc.history_id)
+                    {
+                        first_error.get_or_insert(err);
+                    } else {
+                        histories.insert(shard.key, alloc.history_id);
+                        if shard.repl.raise_term(alloc.primary_term.max(1))
+                            && let Some(p) = &self.persistence
+                        {
+                            let _ = p.on_checkpoints(
+                                &shard.name,
+                                shard.key,
+                                shard.repl.term(),
+                                shard.repl.global(),
+                            );
+                        }
                     }
                 }
+
+                present.insert(shard.key);
+                if synced
+                    .get(&shard.key)
+                    .is_some_and(|done| Arc::ptr_eq(done, meta))
+                {
+                    continue;
+                }
+                let mut guard = Self::lock(shard);
+                if !Arc::ptr_eq(&guard.metadata, meta) {
+                    self.sync_metadata(shard, &mut guard)?;
+                }
+                drop(guard);
+                synced.insert(shard.key, Arc::clone(meta));
             }
             if !dropped_keys.is_empty()
                 && let Some(name) = index_name
@@ -434,7 +701,6 @@ impl SingleNodeEngine {
             }
         }
         synced.retain(|key, _| present.contains(key));
-        let mut first_error: Option<QuorixError> = None;
         if caught_up && !deferred_deletes.is_empty() {
             let pending = std::mem::take(deferred_deletes);
             for (key, name) in pending {
@@ -455,6 +721,7 @@ impl SingleNodeEngine {
             }
         }
         let mut missing: Vec<(&Arc<IndexMetadata>, u32)> = Vec::new();
+        let mut empty_inits: Vec<(&Arc<IndexMetadata>, u32, u64, u64)> = Vec::new();
         for meta in state.indices.values() {
             let units = self.unit_count_for(meta);
             for unit in 0..units {
@@ -462,9 +729,76 @@ impl SingleNodeEngine {
                 if present.contains(&key) {
                     continue;
                 }
-                let alloc = meta.unit_allocation(unit).unwrap_or(&meta.allocation);
+                let Some(alloc) = meta.unit_allocation(unit) else {
+                    continue;
+                };
+                if state.placement_version >= quorix_common::HISTORY_PLACEMENT_VERSION
+                    && alloc.history_id > 0
+                {
+                    if Self::is_empty_primary_target(alloc, me) {
+                        if !caught_up {
+                            *deferred_history_ops = true;
+                            continue;
+                        }
+                        let matches = matches!(
+                            self.local_history_of(&meta.name, key, false, histories),
+                            Ok(Some(h)) if h == alloc.history_id
+                        );
+                        if !matches {
+                            empty_inits.push((meta, unit, alloc.history_id, alloc.primary_term));
+                        }
+                        continue;
+                    }
+                    if !alloc.in_sync.contains(me)
+                        && !alloc.converting.contains(me)
+                        && alloc.primary.as_ref() != Some(me)
+                        && Self::node_present(state, me)
+                        && Self::other_in_sync_present(state, alloc, me)
+                        && !self.is_recovering_shard(key)
+                        && let Some(p) = &self.persistence
+                    {
+                        if !caught_up {
+                            *deferred_history_ops = true;
+                            continue;
+                        }
+                        let stale_on_disk = match p.local_history_id(&meta.name, key) {
+                            Ok(Some(h)) => h != alloc.history_id,
+                            Ok(None) => false,
+                            Err(err) => {
+                                // Fail closed on marker read/corruption errors: keep disk files.
+                                first_error.get_or_insert(err);
+                                false
+                            }
+                        };
+                        if stale_on_disk {
+                            if !self.peer_confirms_history(state, meta, unit, alloc, me) {
+                                *deferred_history_ops = true;
+                                continue;
+                            }
+                            if let Err(err) = p.discard_stale_disk_copy(&meta.name, key) {
+                                first_error.get_or_insert(err);
+                                *deferred_history_ops = true;
+                            } else {
+                                histories.remove(&key);
+                            }
+                        }
+                    }
+                }
                 if self.copy_role_for_alloc(state, meta, alloc, key, me) == CopyRole::New {
                     missing.push((meta, unit));
+                }
+            }
+        }
+        empty_inits.sort_by(|a, b| a.0.name.cmp(&b.0.name).then_with(|| a.1.cmp(&b.1)));
+        for (meta, unit, history_id, primary_term) in empty_inits {
+            match self.create_empty_primary_unit(meta, unit, history_id, primary_term) {
+                Ok(()) => {
+                    let key = ShardKey::new(meta.uuid, unit);
+                    histories.insert(key, history_id);
+                    synced.insert(key, Arc::clone(meta));
+                }
+                Err(err) => {
+                    first_error.get_or_insert(err);
                 }
             }
         }
@@ -491,6 +825,32 @@ impl SingleNodeEngine {
         Ok(())
     }
 
+    /// Replaces any prior local data for `unit` with a brand-new empty primary shard stamped
+    /// with `history_id` and `primary_term`.
+    fn create_empty_primary_unit(
+        &self,
+        meta: &Arc<IndexMetadata>,
+        unit: u32,
+        history_id: u64,
+        primary_term: u64,
+    ) -> QuorixResult<()> {
+        let key = ShardKey::new(meta.uuid, unit);
+        self.abandon_recovery(key, false);
+        if let Some(p) = &self.persistence {
+            p.reset_empty_shard(&meta.name, key, history_id)?;
+        }
+        let shard = Arc::new(self.build_shard_unit(&meta.name, key, Arc::clone(meta), &[])?);
+        shard.repl.raise_term(primary_term.max(1));
+        if let Some(p) = &self.persistence {
+            let _ = p.on_checkpoints(&meta.name, key, shard.repl.term(), None);
+        }
+        let mut indices = self.indices.write().unwrap_or_else(|p| p.into_inner());
+        let units = indices.entry(meta.name.clone()).or_default();
+        units.retain(|existing| existing.key != key);
+        units.push(shard);
+        units.sort_by_key(|s| s.key.shard);
+        Ok(())
+    }
     /// Detaches one local shard unit from memory without deleting its files on disk.
     fn detach_local_unit(&self, shard: &Arc<IndexShard>) {
         shard.detach();
@@ -505,6 +865,17 @@ impl SingleNodeEngine {
         drop(Self::lock(shard));
         if let Some(p) = &self.persistence {
             p.on_index_deleted(&shard.name, shard.key)?;
+        }
+        Ok(())
+    }
+
+    /// Closes one stale local shard unit and removes its disk directories (including `.recovering`
+    /// and `.replaced`).
+    fn drop_stale_local_unit(&self, shard: &Arc<IndexShard>) -> QuorixResult<()> {
+        shard.detach();
+        drop(Self::lock(shard));
+        if let Some(p) = &self.persistence {
+            p.discard_stale_disk_copy(&shard.name, shard.key)?;
         }
         Ok(())
     }

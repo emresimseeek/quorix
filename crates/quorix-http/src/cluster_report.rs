@@ -124,30 +124,42 @@ struct SizeRow {
     store: Option<String>,
 }
 
-/// Asks, for every index of `names` that this node holds no copy of, the node of its primary
-/// for `/{route}/{indices}{query}` and returns the bodies. A request that another node sent
-/// asks nobody, so it cannot go in a circle.
-pub(crate) async fn get_from_owners(
+/// Asks every other node that holds a copy of any index in `names` for `/{route}/{indices}{query}`
+/// and returns the bodies. A request that another node sent asks nobody, so it cannot go in a
+/// circle.
+pub(crate) async fn get_from_other_holders(
     engine: &Arc<SingleNodeEngine>,
     names: &[String],
     route: &str,
     query: &str,
     headers: &HeaderMap,
 ) -> QuorixResult<Vec<Bytes>> {
-    if names.is_empty() || headers.contains_key(NODE_CALL_HEADER) {
+    let is_node_call = engine
+        .cluster()
+        .is_node_call(headers.get(NODE_CALL_HEADER).and_then(|v| v.to_str().ok()));
+    if names.is_empty() || is_node_call {
         return Ok(Vec::new());
     }
     let view = ClusterView::of(engine);
     let mut owners: BTreeMap<NodeId, Vec<String>> = BTreeMap::new();
     for name in names {
         if let Some(index) = view.index(name) {
+            let encoded = percent_encode(name);
+            let mut add = |node: &NodeId| {
+                if *node == view.local.id {
+                    return;
+                }
+                let list = owners.entry(node.clone()).or_default();
+                if !list.contains(&encoded) {
+                    list.push(encoded.clone());
+                }
+            };
             for (_, alloc) in index.unit_allocations() {
                 if let Some(primary) = &alloc.primary {
-                    let list = owners.entry(primary.clone()).or_default();
-                    let encoded = percent_encode(name);
-                    if !list.contains(&encoded) {
-                        list.push(encoded);
-                    }
+                    add(primary);
+                }
+                for node in &alloc.in_sync {
+                    add(node);
                 }
             }
         }
@@ -856,9 +868,17 @@ pub(crate) fn creation_millis(view: &ClusterView, index: &IndexView) -> u64 {
         .unwrap_or(0)
 }
 
-/// Identifier of one copy, stable while the copy stays on its node.
+/// Identifier of one copy, stable while the copy stays on its node within the same history.
 pub(crate) fn allocation_id(index: &IndexView, shard: u32, node: &NodeId) -> String {
-    format!("{}-{shard}-{node}", index.uuid.to_hyphenated_string())
+    let history = index.unit_allocation(shard).history_id;
+    if history > 0 {
+        format!(
+            "{}-{shard}-{node}-{history}",
+            index.uuid.to_hyphenated_string()
+        )
+    } else {
+        format!("{}-{shard}-{node}", index.uuid.to_hyphenated_string())
+    }
 }
 
 fn write_routing_entry(out: &mut Vec<u8>, index: &IndexView, routing: &ShardRouting) {
@@ -881,7 +901,17 @@ fn write_routing_entry(out: &mut Vec<u8>, index: &IndexView, routing: &ShardRout
     out.extend_from_slice(b",\"index\":");
     write_json_str(out, &index.name);
     if routing.state == ShardState::Initializing {
-        out.extend_from_slice(b",\"recovery_source\":{\"type\":\"PEER\"}");
+        let alloc = index.unit_allocation(routing.shard_id.as_u32());
+        let src = if routing.primary && alloc.empty_primary {
+            "EMPTY_STORE"
+        } else if routing.primary && alloc.history_id > 0 {
+            "EXISTING_STORE"
+        } else {
+            "PEER"
+        };
+        out.extend_from_slice(b",\"recovery_source\":{\"type\":");
+        write_json_str(out, src);
+        out.push(b'}');
     }
     match &routing.node_id {
         Some(node) => {

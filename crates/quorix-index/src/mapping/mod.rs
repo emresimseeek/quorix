@@ -14,6 +14,7 @@ pub mod geo_point;
 mod join;
 mod percolator_fields;
 pub mod schema;
+pub mod semantic;
 mod shape_field;
 pub mod text_params;
 mod value_error;
@@ -68,6 +69,18 @@ pub use schema::{
     parse_mapping_body, parse_put_mapping_delta, parse_put_mapping_delta_with_knn,
     render_index_mapping_response, render_mapping_json, render_mapping_json_with_analyzers,
     validate_template_mapping_dates,
+};
+pub use semantic::{
+    DEFAULT_SEMANTIC_INFO_SUFFIX, FIELD_META_SEMANTIC_CHUNKING, FIELD_META_SEMANTIC_DENSE_CONFIG,
+    FIELD_META_SEMANTIC_INFO_FIELD_NAME, FIELD_META_SEMANTIC_MODEL_ID,
+    FIELD_META_SEMANTIC_RAW_FIELD_TYPE, FIELD_META_SEMANTIC_SEARCH_ANALYZER,
+    FIELD_META_SEMANTIC_SEARCH_MODEL_ID, FIELD_META_SEMANTIC_SKIP_EXISTING,
+    FIELD_META_SEMANTIC_SPARSE_CONFIG, SUPPORTED_PRUNE_TYPES, SUPPORTED_RAW_FIELD_TYPES,
+    collect_semantic_info_paths, mapping_has_semantic_fields, raw_field_type_from_str,
+    semantic_chunking_enabled, semantic_chunking_json, semantic_dense_config_json,
+    semantic_info_field_name, semantic_info_field_path, semantic_model_id, semantic_raw_field_type,
+    semantic_raw_field_type_str, semantic_search_analyzer, semantic_search_model_id,
+    semantic_skip_existing, semantic_sparse_config_json,
 };
 pub use text_params::{
     FAST_PHRASE_SUFFIX, FIELD_META_PARAMS, FieldParams, FreqFilter, INDEX_PREFIX_SUFFIX,

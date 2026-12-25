@@ -168,8 +168,10 @@ impl SingleNodeEngine {
                 if scope.segment_range(position).is_empty() {
                     check_values_against_mapping(&own, &mapping, sec)?;
                 }
+                own = self.rewrite_neural_for_search_with_mapping(&own, Some(&mapping), false)?;
+            } else {
+                own = self.rewrite_neural_for_search(&own, false)?;
             }
-            own = self.rewrite_neural_for_search(&own, false)?;
             all &= matches!(&own, Query::MatchAll(m)
                 if !needs_scores || m.boost.to_bits() == 1.0_f32.to_bits());
             queries.push(own);

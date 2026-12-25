@@ -602,6 +602,17 @@ async fn auto_create_index_applies_to_bulk_node_default_and_data_streams() {
 
     // Persistent false overrides node default, and resetting falls back to node default.
     set(&n, r#"{"persistent":{"action.auto_create_index":false}}"#).await;
+    let bulk_false = n
+        .post(
+            "/_bulk",
+            "{\"index\":{\"_index\":\"logs-bulk\",\"_id\":\"1\"}}\n{\"a\":1}\n",
+        )
+        .await;
+    assert_eq!(bulk_false.status, StatusCode::OK, "{}", bulk_false.text());
+    assert_eq!(
+        bulk_false.json()["items"][0]["index"]["error"]["reason"],
+        "no such index [logs-bulk]"
+    );
     let upd = n
         .post(
             "/logs-new/_update/1",

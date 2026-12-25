@@ -146,11 +146,72 @@ fn write_explanation(out: &mut Vec<u8>, exp: &ScoreExplanation) {
 
 /// Extracts the inner `query` JSON slice from a body (`{"query": {...}}` or raw query object),
 /// returning `{"match_all":{}}` if empty. Uses zero DOM allocations.
+/// Returns the raw byte slice of the top-level `"query"` value padded on the left with spaces
+/// (preserving newlines) so downstream Query DSL parse errors keep the request's `line`/`col`.
+fn raw_query_value_padded(body: &[u8]) -> Option<String> {
+    let mut i = 0usize;
+    while i < body.len() && body[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if body.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    while i < body.len() && body[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if body.get(i) != Some(&b'"') {
+        return None;
+    }
+    i += 1;
+    let key_start = i;
+    while i < body.len() && body[i] != b'"' {
+        if body[i] == b'\\' {
+            i += 1;
+        }
+        i += 1;
+    }
+    let key = std::str::from_utf8(body.get(key_start..i)?).ok()?;
+    if key != "query" {
+        return None;
+    }
+    i += 1;
+    while i < body.len() && body[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if body.get(i) != Some(&b':') {
+        return None;
+    }
+    i += 1;
+    while i < body.len() && body[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let val_start = i;
+    let mut end = body.len();
+    while end > val_start && body[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    if body.get(end.checked_sub(1)?) != Some(&b'}') {
+        return None;
+    }
+    end -= 1;
+    while end > val_start && body[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    let mut padded = Vec::with_capacity(end);
+    for &b in &body[..val_start] {
+        padded.push(if b == b'\n' { b'\n' } else { b' ' });
+    }
+    padded.extend_from_slice(&body[val_start..end]);
+    String::from_utf8(padded).ok()
+}
+
 fn extract_query_json_slice(ctx: &HttpRequestContext) -> QuorixResult<String> {
     let body = ctx.effective_body.as_ref();
     if !body.iter().all(u8::is_ascii_whitespace) {
         let mut arena = DocArenaPool::new();
         let parsed = parse_document_dedup(body, &mut arena)?;
+        let mut has_query = false;
         let mut query_json = None;
         for field in parsed.root.iter() {
             let (key, value) = (field.key, &field.value);
@@ -162,11 +223,21 @@ fn extract_query_json_slice(ctx: &HttpRequestContext) -> QuorixResult<String> {
                     caused_by: None,
                 });
             }
-            let mut out = Vec::with_capacity(body.len());
-            crate::json_out::write_arena_value(&mut out, value);
-            query_json = String::from_utf8(out).ok();
+            has_query = true;
+            if parsed.duplicate_overrides == 0 && query_json.is_none() {
+                query_json = raw_query_value_padded(body);
+            }
+            if query_json.is_none() {
+                let mut out = Vec::with_capacity(body.len());
+                crate::json_out::write_arena_value(&mut out, value);
+                query_json = String::from_utf8(out).ok();
+            }
         }
-        return Ok(query_json.unwrap_or_else(|| "{\"match_all\":{}}".to_owned()));
+        return Ok(if has_query {
+            query_json.unwrap_or_else(|| "{\"match_all\":{}}".to_owned())
+        } else {
+            "{\"match_all\":{}}".to_owned()
+        });
     }
     if let Some(dsl) = crate::search_dsl::query_from_q(&ctx.query.extra)?
         && let Ok(text) = String::from_utf8(dsl)
@@ -1045,6 +1116,7 @@ async fn op_get_field_mapping(
     let fields_raw = required_param(ctx, "fields")?;
     let include_defaults = param_bool(&ctx.query.extra, "include_defaults", false)?;
     let patterns = split_csv(Some(&fields_raw));
+    let patterns_for_meta = patterns.clone();
     let eng = Arc::clone(engine);
     let sec = ctx.security_context.clone();
     let result = blocking(move || {
@@ -1056,8 +1128,8 @@ async fn op_get_field_mapping(
     let mut out = Vec::with_capacity(256);
     out.push(b'{');
     for (i, (index_name, fields)) in result.iter().enumerate() {
-        let (has_ds, has_dsq) = state
-            .index_by_name(index_name)
+        let meta = state.index_by_name(index_name);
+        let (has_ds, has_dsq) = meta
             .map(|meta| {
                 crate::templates_handler::default_search_analyzer_flags(&meta.settings.extra)
             })
@@ -1067,10 +1139,12 @@ async fn op_get_field_mapping(
         }
         write_key(&mut out, index_name);
         out.extend_from_slice(b"{\"mappings\":{");
-        for (fi, (path, fm)) in fields.iter().enumerate() {
-            if fi > 0 {
+        let mut emitted = 0usize;
+        for (path, fm) in fields {
+            if emitted > 0 {
                 out.push(b',');
             }
+            emitted += 1;
             write_key(&mut out, path);
             out.extend_from_slice(b"{\"full_name\":");
             write_json_str(&mut out, path);
@@ -1106,6 +1180,77 @@ async fn op_get_field_mapping(
                 }
             } else {
                 out.extend_from_slice(b"{\"type\":\"object\"}");
+            }
+            out.extend_from_slice(b"}}");
+            if let Some(join) = fm.join.as_ref() {
+                for (parent, _) in &join.relations {
+                    let parent_field = format!("{path}#{parent}");
+                    if crate::indices_ops::matches_any_glob(&parent_field, &patterns_for_meta) {
+                        if emitted > 0 {
+                            out.push(b',');
+                        }
+                        emitted += 1;
+                        write_key(&mut out, &parent_field);
+                        out.extend_from_slice(b"{\"full_name\":");
+                        write_json_str(&mut out, &parent_field);
+                        out.extend_from_slice(b",\"mapping\":{");
+                        write_key(&mut out, &parent_field);
+                        if include_defaults {
+                            out.extend_from_slice(
+                                br#"{"type":"parent","boost":1.0,"index":true,"doc_values":true,"store":false,"meta":{}}"#,
+                            );
+                        } else {
+                            out.extend_from_slice(br#"{"type":"parent"}"#);
+                        }
+                        out.extend_from_slice(b"}}");
+                    }
+                }
+            }
+        }
+        const META_FIELDS: &[&str] = &[
+            "_data_stream_timestamp",
+            "_doc_count",
+            "_feature",
+            "_field_names",
+            "_id",
+            "_ignored",
+            "_index",
+            "_nested_path",
+            "_routing",
+            "_seq_no",
+            "_source",
+            "_version",
+        ];
+        for &meta_name in META_FIELDS {
+            if !fields.contains_key(meta_name)
+                && crate::indices_ops::matches_any_glob(meta_name, &patterns_for_meta)
+            {
+                if emitted > 0 {
+                    out.push(b',');
+                }
+                emitted += 1;
+                write_key(&mut out, meta_name);
+                out.extend_from_slice(b"{\"full_name\":");
+                write_json_str(&mut out, meta_name);
+                out.extend_from_slice(b",\"mapping\":{}}");
+            }
+        }
+        let has_join = meta.is_some_and(|m| m.mapping.fields.values().any(|f| f.join.is_some()));
+        if has_join && crate::indices_ops::matches_any_glob("_parent_join", &patterns_for_meta) {
+            if emitted > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(
+                b"\"_parent_join\":{\"full_name\":\"_parent_join\",\"mapping\":{\"_parent_join\":",
+            );
+            if include_defaults {
+                out.extend_from_slice(
+                    br#"{"type":"parent_join","boost":1.0,"index":false,"doc_values":false,"store":false,"meta":{}}"#,
+                );
+            } else {
+                out.extend_from_slice(
+                    br#"{"type":"parent_join","index":false,"doc_values":false}"#,
+                );
             }
             out.extend_from_slice(b"}}");
         }

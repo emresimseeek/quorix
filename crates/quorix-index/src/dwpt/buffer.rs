@@ -872,6 +872,12 @@ impl FieldBuffer {
         self.sparse_postings.as_ref()
     }
 
+    /// Returns `(doc_id, tf)` postings accumulated for `term` on this field buffer.
+    #[must_use]
+    pub fn postings_for_term(&self, term: &str) -> Vec<(u32, u32)> {
+        self.term_dict.postings_for_term(term)
+    }
+
     /// Flushes all accumulated sparse postings for this field into `writer` in deterministic
     /// lexicographical token order using `quant` quantization.
     pub fn flush_sparse_postings(

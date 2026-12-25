@@ -707,22 +707,28 @@ pub(crate) async fn local_index_sizes(
     let unit = opts.bytes;
     let rows = found
         .into_iter()
-        .map(|(name, size)| {
-            vec![
-                "green".to_owned(),
-                "open".to_owned(),
-                name,
-                String::new(),
-                String::new(),
-                String::new(),
-                size.docs.to_string(),
-                size.deleted.to_string(),
-                format_bytes(size.store, unit),
-                format_bytes(size.store, unit),
-            ]
-        })
+        .map(|(name, size)| local_index_size_row(name, size, unit))
         .collect();
     render_table(COLS_CAT_INDICES, rows, opts, sec, Some("index"))
+}
+
+fn local_index_size_row(
+    name: String,
+    size: crate::cluster_report::CopySize,
+    unit: Option<crate::cat_list::ByteUnit>,
+) -> Vec<String> {
+    row_of(
+        COLS_CAT_INDICES,
+        vec![
+            ("health", "green".to_owned()),
+            ("status", "open".to_owned()),
+            ("index", name),
+            ("docs.count", size.docs.to_string()),
+            ("docs.deleted", size.deleted.to_string()),
+            ("store.size", format_bytes(size.store, unit)),
+            ("pri.store.size", format_bytes(size.store, unit)),
+        ],
+    )
 }
 
 /// Whether the request came from another node and wants local values only.
@@ -772,4 +778,36 @@ pub(crate) async fn cat_recovery(
         &time,
     );
     render_table(COLS_CAT_RECOVERY, rows, opts, sec, Some("index"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_index_size_row_places_store_size_in_named_columns() {
+        let row = local_index_size_row(
+            "logs".to_owned(),
+            crate::cluster_report::CopySize {
+                docs: 7,
+                deleted: 2,
+                store: 40960,
+            },
+            Some(crate::cat_list::ByteUnit::Bytes),
+        );
+        let at = |name: &str| {
+            COLS_CAT_INDICES
+                .iter()
+                .position(|c| c.name == name)
+                .map(|i| row[i].as_str())
+                .expect("column")
+        };
+        assert_eq!(at("index"), "logs");
+        assert_eq!(at("docs.count"), "7");
+        assert_eq!(at("docs.deleted"), "2");
+        assert_eq!(at("creation.date"), "");
+        assert_eq!(at("creation.date.string"), "");
+        assert_eq!(at("store.size"), "40960");
+        assert_eq!(at("pri.store.size"), "40960");
+    }
 }

@@ -1470,7 +1470,7 @@ fn parse_chunking_algorithm(val: Option<&IngestValue>) -> (usize, f64, Option<St
     (100, 0.0, None)
 }
 
-fn chunk_fixed_tokens(text: &str, token_limit: usize, overlap_rate: f64) -> Vec<String> {
+pub(crate) fn chunk_fixed_tokens(text: &str, token_limit: usize, overlap_rate: f64) -> Vec<String> {
     let tokens: Vec<&str> = text.split_whitespace().collect();
     if tokens.is_empty() {
         return Vec::new();
@@ -1850,7 +1850,7 @@ fn exec_batch_sparse_encoding(
     Ok(())
 }
 
-fn float_vec_to_ingest(vec: Vec<f32>) -> IngestValue {
+pub(crate) fn float_vec_to_ingest(vec: Vec<f32>) -> IngestValue {
     IngestValue::Array(
         vec.into_iter()
             .map(|f| IngestValue::Float(f64::from(f)))
@@ -1858,7 +1858,7 @@ fn float_vec_to_ingest(vec: Vec<f32>) -> IngestValue {
     )
 }
 
-fn sparse_map_to_ingest(map: std::collections::HashMap<String, f32>) -> IngestValue {
+pub(crate) fn sparse_map_to_ingest(map: std::collections::HashMap<String, f32>) -> IngestValue {
     let mut out = BTreeMap::new();
     for (k, v) in map {
         if v.is_finite() && v > 0.0 {
@@ -1868,14 +1868,24 @@ fn sparse_map_to_ingest(map: std::collections::HashMap<String, f32>) -> IngestVa
     IngestValue::Object(out)
 }
 
-fn prune_sparse_map(
+pub(crate) fn prune_sparse_map(
     mut map: std::collections::HashMap<String, f32>,
     prune_type: Option<&str>,
     prune_ratio: Option<f64>,
 ) -> std::collections::HashMap<String, f32> {
+    if prune_type == Some("none") {
+        return map;
+    }
     let (Some(pt), Some(ratio)) = (prune_type, prune_ratio) else {
         return map;
     };
+    if pt == "abs_value" {
+        if ratio.is_finite() && ratio >= 0.0 {
+            let thresh = ratio as f32;
+            map.retain(|_, w| *w >= thresh);
+        }
+        return map;
+    }
     if ratio <= 0.0 || !ratio.is_finite() || map.is_empty() {
         return map;
     }
@@ -1889,7 +1899,7 @@ fn prune_sparse_map(
             let k = (ratio.ceil() as usize).max(1);
             if map.len() > k {
                 let mut entries: Vec<(String, f32)> = map.into_iter().collect();
-                entries.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                entries.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                 entries.truncate(k);
                 return entries.into_iter().collect();
             }
@@ -1898,7 +1908,7 @@ fn prune_sparse_map(
             let total: f32 = map.values().sum();
             let target = total * (ratio.clamp(0.0, 1.0) as f32);
             let mut entries: Vec<(String, f32)> = map.into_iter().collect();
-            entries.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            entries.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             let mut acc = 0.0_f32;
             let mut kept = std::collections::HashMap::new();
             for (k, v) in entries {
@@ -2579,6 +2589,73 @@ fn proc_grok(p: &BTreeMap<String, IngestValue>, doc: &mut IngestDoc) -> QuorixRe
     )))
 }
 
+fn json_parse_error_for_raw(raw: &str, err: QuorixError) -> QuorixError {
+    let reason = err.formatted_reason();
+    let reason = reason
+        .strip_prefix(crate::sax::parser::XCONTENT_PARSE_PREFIX)
+        .unwrap_or(&reason);
+    if reason == "invalid JSON value"
+        && let QuorixError::Parsing {
+            line: Some(line),
+            col: Some(col),
+            ..
+        } = &err
+    {
+        let bytes = raw.as_bytes();
+        let leading_ws = bytes.len() - raw.trim_ascii_start().len();
+        let trimmed = raw.trim_ascii();
+        let wrapped = !trimmed.starts_with('{');
+        let prefix = if wrapped { 5usize } else { 0 };
+        let target = if wrapped {
+            let mut buf = Vec::with_capacity(trimmed.len() + 6);
+            buf.extend_from_slice(b"{\"_\":");
+            buf.extend_from_slice(trimmed.as_bytes());
+            buf.push(b'}');
+            buf
+        } else {
+            bytes.to_vec()
+        };
+        let mut pos = 0usize;
+        for _ in 1..*line {
+            let Some(nl) = target[pos..].iter().position(|&b| b == b'\n') else {
+                pos = target.len();
+                break;
+            };
+            pos += nl + 1;
+        }
+        let target_offset = pos.saturating_add(col.saturating_sub(1) as usize);
+        if let Some(raw_offset) = target_offset
+            .checked_sub(prefix)
+            .map(|rel| if wrapped { rel + leading_ws } else { rel })
+            && let Some(rest) = bytes.get(raw_offset..)
+            && let Some(&first) = rest.first()
+            && (first.is_ascii_alphabetic() || first == b'_')
+        {
+            let end = rest
+                .iter()
+                .position(|&b| !(b.is_ascii_alphanumeric() || b == b'_'))
+                .unwrap_or(rest.len());
+            let token = std::str::from_utf8(&rest[..end]).unwrap_or_default();
+            let detail = format!(
+                "Unrecognized token '{token}': was expecting (JSON String, Number, Array, Object or token 'null', 'true' or 'false')\n at [Source: REDACTED (`StreamReadFeature.INCLUDE_SOURCE_IN_LOCATION` disabled); byte offset: #{raw_offset}]"
+            );
+            return QuorixError::Typed {
+                status: 400,
+                error_type: "illegal_argument_exception".to_owned(),
+                reason: format!("org.opensearch.tools.jackson.core.JsonParseException: {detail}"),
+                caused_by: Some(Box::new(
+                    quorix_common::CausedBy::new("json_parse_exception", detail.clone())
+                        .with_cause(quorix_common::CausedBy::new(
+                            "stream_read_exception",
+                            detail,
+                        )),
+                )),
+            };
+        }
+    }
+    illegal(reason.to_owned())
+}
+
 fn proc_json(p: &BTreeMap<String, IngestValue>, doc: &mut IngestDoc) -> QuorixResult<()> {
     let field = doc.render_template(require_str(p, "field", "json")?);
     let target = opt_str(p, "target_field")
@@ -2594,8 +2671,8 @@ fn proc_json(p: &BTreeMap<String, IngestValue>, doc: &mut IngestDoc) -> QuorixRe
         Some(IngestValue::Null) => "null".to_owned(),
         Some(v) => v.to_string_value(),
     };
-    let parsed = parse_ingest_value(raw.as_bytes(), true)
-        .map_err(|e| illegal(e.formatted_reason().into_owned()))?;
+    let parsed =
+        parse_ingest_value(raw.as_bytes(), true).map_err(|e| json_parse_error_for_raw(&raw, e))?;
     if add_to_root {
         let IngestValue::Object(map) = parsed else {
             return Err(illegal("cannot add non-map fields to root of document"));
@@ -3063,13 +3140,22 @@ mod tests {
 
         let mut jp = BTreeMap::new();
         jp.insert("field".to_owned(), IngestValue::Str("u".to_owned()));
+        let json_env = proc_json(&jp, &mut doc).unwrap_err().to_envelope().error;
+        assert_eq!(json_env.error_type, "illegal_argument_exception");
+        assert!(json_env.reason.starts_with(
+            "org.opensearch.tools.jackson.core.JsonParseException: Unrecognized token 'ABC':"
+        ));
         assert_eq!(
-            proc_json(&jp, &mut doc)
-                .unwrap_err()
-                .to_envelope()
-                .error
-                .error_type,
-            "illegal_argument_exception"
+            json_env.caused_by.as_deref().map(|c| c.error_type.as_str()),
+            Some("json_parse_exception")
+        );
+        assert_eq!(
+            json_env
+                .caused_by
+                .as_deref()
+                .and_then(|c| c.caused_by.as_deref())
+                .map(|c| c.error_type.as_str()),
+            Some("stream_read_exception")
         );
 
         let mut fp = BTreeMap::new();

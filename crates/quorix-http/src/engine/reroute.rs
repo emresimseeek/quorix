@@ -31,6 +31,21 @@ pub struct RoutedPipelineOutput {
     pub dropped: bool,
 }
 
+/// Input document for [`SingleNodeEngine::run_ingest_pipeline_batch`].
+#[derive(Debug, Clone, Copy)]
+pub struct RoutedPipelineJob<'a> {
+    /// Target index or alias name.
+    pub index: &'a str,
+    /// Optional document id.
+    pub id: Option<&'a str>,
+    /// Optional routing value.
+    pub routing: Option<&'a str>,
+    /// Raw JSON `_source` bytes.
+    pub source: &'a [u8],
+    /// Optional per-item `pipeline` override.
+    pub override_pipeline: Option<&'a str>,
+}
+
 impl SingleNodeEngine {
     /// Runs the resolved initial and final ingest pipelines for a write before shard routing,
     /// using the engine's neural inference provider and pipeline execution path. Returns
@@ -44,10 +59,11 @@ impl SingleNodeEngine {
         override_pipeline: Option<&str>,
     ) -> QuorixResult<Option<RoutedPipelineOutput>> {
         let (initial, final_p) = self.resolve_ingest_pipelines(index, override_pipeline);
-        if initial.is_none() && final_p.is_none() {
+        let state = self.store.current_state();
+        let initial_has_semantic = crate::semantic::index_has_semantic_fields(&state, index);
+        if initial.is_none() && final_p.is_none() && !initial_has_semantic {
             return Ok(None);
         }
-        let state = self.store.current_state();
         let mut doc = crate::ingest::IngestDoc::from_json_source(
             index.to_owned(),
             id.map(str::to_owned),
@@ -55,13 +71,37 @@ impl SingleNodeEngine {
             source,
         )?;
         let neural = self.effective_neural_provider();
-        let dropped = crate::ingest::PipelineExecutor::execute_chain_with_neural(
-            &state,
-            initial.as_deref(),
-            final_p.as_deref(),
-            &mut doc,
-            Some(neural.as_ref()),
-        )?;
+        let dropped = if initial.is_some() || final_p.is_some() {
+            crate::ingest::PipelineExecutor::execute_chain_with_neural(
+                &state,
+                initial.as_deref(),
+                final_p.as_deref(),
+                &mut doc,
+                Some(neural.as_ref()),
+            )?
+        } else {
+            false
+        };
+        if !dropped
+            && let Some(target_idx) =
+                crate::semantic::resolve_semantic_target_index(&state, &doc.index)
+            && let Some(meta) = state.index_by_name(target_idx)
+            && quorix_index::mapping_has_semantic_fields(&meta.mapping)
+        {
+            let mut docs = [doc];
+            let mut errs = [None];
+            crate::semantic::apply_semantic_fields_batch(
+                &meta.mapping,
+                self.ml_state(),
+                &mut docs,
+                &mut errs,
+                neural.as_ref(),
+            );
+            if let Some(err) = errs[0].take() {
+                return Err(err);
+            }
+            doc = docs.into_iter().next().expect("single semantic doc");
+        }
         Ok(Some(RoutedPipelineOutput {
             index: doc.index.clone(),
             id: doc.id.clone(),
@@ -69,6 +109,135 @@ impl SingleNodeEngine {
             source: doc.source_to_json_bytes(),
             dropped,
         }))
+    }
+
+    /// Batch variant of [`Self::run_ingest_pipeline`]: groups jobs sharing the same resolved
+    /// pipeline chain and coalesces neural pipeline and semantic field calls without cloning docs.
+    pub fn run_ingest_pipeline_batch(
+        &self,
+        jobs: &[RoutedPipelineJob<'_>],
+    ) -> Vec<QuorixResult<Option<RoutedPipelineOutput>>> {
+        let mut results: Vec<QuorixResult<Option<RoutedPipelineOutput>>> =
+            (0..jobs.len()).map(|_| Ok(None)).collect();
+        if jobs.is_empty() {
+            return results;
+        }
+        let state = self.store.current_state();
+        type GroupKey = (Option<String>, Option<String>, Option<String>);
+        type ResolvedKey<'a> = (&'a str, Option<&'a str>);
+        type ResolvedVal = (Option<String>, Option<String>, bool);
+        let mut groups: BTreeMap<GroupKey, Vec<usize>> = BTreeMap::new();
+        let mut resolved_cache: HashMap<ResolvedKey<'_>, ResolvedVal> = HashMap::new();
+
+        for (i, job) in jobs.iter().enumerate() {
+            let (initial, final_p, has_semantic) = resolved_cache
+                .entry((job.index, job.override_pipeline))
+                .or_insert_with(|| {
+                    let (init, fin) =
+                        self.resolve_ingest_pipelines(job.index, job.override_pipeline);
+                    let sem = crate::semantic::index_has_semantic_fields(&state, job.index);
+                    (init, fin, sem)
+                });
+            if initial.is_some() || final_p.is_some() || *has_semantic {
+                let sem_hint = has_semantic.then(|| job.index.to_owned());
+                groups
+                    .entry((initial.clone(), final_p.clone(), sem_hint))
+                    .or_default()
+                    .push(i);
+            }
+        }
+        if groups.is_empty() {
+            return results;
+        }
+        let neural = self.effective_neural_provider();
+        for ((initial, final_p, _sem_hint), idxs) in groups {
+            let mut docs: Vec<crate::ingest::IngestDoc> = Vec::with_capacity(idxs.len());
+            let mut valid_idxs: Vec<usize> = Vec::with_capacity(idxs.len());
+            for &job_idx in &idxs {
+                let job = &jobs[job_idx];
+                match crate::ingest::IngestDoc::from_json_source(
+                    job.index.to_owned(),
+                    job.id.map(str::to_owned),
+                    job.routing.map(str::to_owned),
+                    job.source,
+                ) {
+                    Ok(doc) => {
+                        docs.push(doc);
+                        valid_idxs.push(job_idx);
+                    }
+                    Err(err) => {
+                        results[job_idx] = Err(err);
+                    }
+                }
+            }
+            if docs.is_empty() {
+                continue;
+            }
+            let mut errs: Vec<Option<QuorixError>> = if initial.is_some() || final_p.is_some() {
+                match crate::ingest::PipelineExecutor::execute_batch_chain_with_neural(
+                    &state,
+                    initial.as_deref(),
+                    final_p.as_deref(),
+                    &mut docs,
+                    Some(neural.as_ref()),
+                ) {
+                    Ok(errs) => errs,
+                    Err(batch_err) => {
+                        for job_idx in valid_idxs {
+                            results[job_idx] = Err(batch_err.clone());
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                vec![None; docs.len()]
+            };
+            let mut by_target: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+            for (pos, doc) in docs.iter().enumerate() {
+                if doc.dropped || errs[pos].is_some() {
+                    continue;
+                }
+                let Some(target_idx) =
+                    crate::semantic::resolve_semantic_target_index(&state, &doc.index)
+                else {
+                    continue;
+                };
+                if let Some(meta) = state.index_by_name(target_idx)
+                    && quorix_index::mapping_has_semantic_fields(&meta.mapping)
+                {
+                    by_target
+                        .entry(target_idx.to_owned())
+                        .or_default()
+                        .push(pos);
+                }
+            }
+            for (target_idx, positions) in by_target {
+                let Some(meta) = state.index_by_name(&target_idx) else {
+                    continue;
+                };
+                crate::semantic::apply_semantic_fields_subset(
+                    &meta.mapping,
+                    self.ml_state(),
+                    &mut docs,
+                    &mut errs,
+                    &positions,
+                    neural.as_ref(),
+                );
+            }
+            for ((job_idx, doc), err_opt) in valid_idxs.into_iter().zip(docs).zip(errs) {
+                results[job_idx] = match err_opt {
+                    Some(err) => Err(err),
+                    None => Ok(Some(RoutedPipelineOutput {
+                        index: doc.index.clone(),
+                        id: doc.id.clone(),
+                        routing: doc.routing.clone(),
+                        source: doc.source_to_json_bytes(),
+                        dropped: doc.dropped,
+                    })),
+                };
+            }
+        }
+        results
     }
 
     /// The refusal of a write with `require_alias` to `index`, which is no alias.

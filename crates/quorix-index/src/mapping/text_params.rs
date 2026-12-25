@@ -837,13 +837,13 @@ fn conflict_text(value: Option<&str>) -> String {
 }
 
 /// Applies the merge rules of a mapping update: `incoming` is what the request describes (with
-/// defaults for what it omits), `existing` the current state. Returns the merged parameters.
-pub(super) fn merge_params(
-    full_path: &str,
+/// defaults for what it omits), `existing` the current state. Returns the merged parameters and
+/// any conflict messages without failing early so callers can combine them with other field checks.
+pub(super) fn merge_params_collecting(
     field_type: FieldType,
     existing: &FieldParams,
     incoming: FieldParams,
-) -> QuorixResult<FieldParams> {
+) -> (FieldParams, Vec<String>) {
     let mut conflicts: Vec<String> = Vec::new();
     let mut note = |name: &str, from: String, to: String| {
         conflicts.push(format!(
@@ -899,15 +899,7 @@ pub(super) fn merge_params(
             show(incoming.index_prefixes),
         );
     }
-    if !conflicts.is_empty() {
-        return Err(QuorixError::IllegalArgument {
-            reason: format!(
-                "Mapper for [{full_path}] conflicts with existing mapper:\n\t{}",
-                conflicts.join("\n\t")
-            ),
-        });
-    }
-    Ok(incoming)
+    (incoming, conflicts)
 }
 
 /// Suffix of the hidden shingle field created for `index_phrases: true`.

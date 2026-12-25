@@ -72,8 +72,8 @@ pub async fn open(
                 reason: takeover::refusal_text(state_dir),
             });
         }
-        // Reject unadoptable standalone metadata (such as data streams) before creating Raft state
-        // so the node never founds an empty cluster.
+        // Reject unadoptable standalone metadata before creating Raft state so the node never
+        // founds an empty cluster.
         let dir = state_dir.to_path_buf();
         let cluster_name = settings.cluster_name.clone();
         tokio::task::spawn_blocking(move || {

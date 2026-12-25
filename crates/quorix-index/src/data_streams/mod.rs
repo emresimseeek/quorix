@@ -216,6 +216,12 @@ impl RolloverConditions {
             && self.max_size.is_none()
             && self.max_primary_shard_size.is_none()
     }
+
+    /// Returns `true` when any condition requires shard-level document or byte statistics.
+    #[must_use]
+    pub const fn needs_shard_stats(&self) -> bool {
+        self.max_docs.is_some() || self.max_size.is_some() || self.max_primary_shard_size.is_some()
+    }
 }
 
 /// Observed metrics for the current write index evaluated against [`RolloverConditions`].

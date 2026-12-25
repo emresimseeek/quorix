@@ -11,7 +11,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use super::cluster::{
-    ClusterNode, IndexAllocation, PRIMARY_TERM_PLACEMENT_VERSION, SHARD_PLACEMENT_VERSION, is_zero,
+    ClusterNode, HISTORY_PLACEMENT_VERSION, IndexAllocation, PRIMARY_TERM_PLACEMENT_VERSION,
+    SHARD_PLACEMENT_VERSION, is_zero,
 };
 use super::templates::{
     AliasAction, AliasDefinition, ComponentTemplate, DataStreamMetadata, IndexTemplate,
@@ -212,6 +213,8 @@ pub enum FieldType {
     RankFeatures,
     /// Script-computed derived field (`derived`, OpenSearch 3.10.1 name).
     Derived,
+    /// Neural-search managed semantic field (`semantic`).
+    Semantic,
     /// Reverse percolator query field (`percolator`).
     Percolator,
     /// Base64-encoded binary blob (`binary`).
@@ -266,6 +269,7 @@ impl FieldType {
             Self::RankFeature => "rank_feature",
             Self::RankFeatures => "rank_features",
             Self::Derived => "derived",
+            Self::Semantic => "semantic",
             Self::Percolator => "percolator",
             Self::Binary => "binary",
             Self::Version => "version",
@@ -1057,16 +1061,11 @@ impl FieldMapping {
                     | FieldType::Alias
                     | FieldType::Derived
                     | FieldType::ConstantKeyword
-                    | FieldType::IntegerRange
-                    | FieldType::FloatRange
-                    | FieldType::LongRange
-                    | FieldType::DoubleRange
-                    | FieldType::DateRange
-                    | FieldType::IpRange
                     | FieldType::GeoShape
                     | FieldType::XyShape
                     | FieldType::RankFeature
                     | FieldType::RankFeatures
+                    | FieldType::Semantic
             ),
             stored: false,
             multi_valued: false,
@@ -2685,6 +2684,43 @@ pub enum ClusterStateDelta {
         /// Minimum primary term the unit must hold afterwards.
         primary_term: u64,
     },
+    /// Allocates an unassigned replica of a shard unit onto `node_id` (reroute
+    /// `allocate_replica`). Requires placement version 4.
+    AllocateReplica {
+        /// Target index UUID.
+        index_uuid: IndexUuid,
+        /// Shard unit (`0` for a whole index).
+        #[serde(default, skip_serializing_if = "is_zero")]
+        shard: u32,
+        /// Data node receiving the replica copy.
+        node_id: NodeId,
+    },
+    /// Force-allocates an unassigned primary of a shard unit onto `node_id` with a new primary
+    /// term and history (reroute `allocate_stale_primary` / `allocate_empty_primary`).
+    /// Requires placement version 4.
+    AllocatePrimary {
+        /// Target index UUID.
+        index_uuid: IndexUuid,
+        /// Shard unit (`0` for a whole index).
+        #[serde(default, skip_serializing_if = "is_zero")]
+        shard: u32,
+        /// Data node receiving the primary copy.
+        node_id: NodeId,
+        /// `true` for `allocate_empty_primary`, `false` for `allocate_stale_primary`.
+        empty: bool,
+        /// Must be `true`; refused otherwise without changing state.
+        accept_data_loss: bool,
+        /// When `true`, leaves replica slots unassigned so a following `AllocateReplica` in the
+        /// same reroute request can place them.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        defer_replicas: bool,
+    },
+    /// Applies several reroute commands (`MoveCopy`, `CancelMove`, `AllocateReplica`,
+    /// `AllocatePrimary`) atomically in one cluster state transition. Requires placement version 4.
+    RerouteBatch {
+        /// Reroute commands executed in order; if any fails, nothing changes.
+        commands: Vec<ClusterStateDelta>,
+    },
     /// Rolls a failed [`Self::ConvertLayout`] back to a whole index when no copy finished
     /// converting yet.
     RollbackConvertLayout {
@@ -2719,6 +2755,9 @@ impl ClusterStateDelta {
                 | Self::MoveFinished { .. }
                 | Self::SetPlacementVersion { .. }
                 | Self::ConvertLayout { .. }
+                | Self::AllocateReplica { .. }
+                | Self::AllocatePrimary { .. }
+                | Self::RerouteBatch { .. }
         )
     }
 
@@ -2749,6 +2788,9 @@ impl ClusterStateDelta {
         match self {
             Self::SetPlacementVersion { version, .. } => Some(*version),
             Self::RaisePrimaryTerm { .. } => Some(PRIMARY_TERM_PLACEMENT_VERSION),
+            Self::AllocateReplica { .. }
+            | Self::AllocatePrimary { .. }
+            | Self::RerouteBatch { .. } => Some(HISTORY_PLACEMENT_VERSION),
             Self::CreateIndex { primary_terms, .. }
             | Self::CreateSplitIndex { primary_terms, .. }
             | Self::CreateDataStream { primary_terms, .. }
@@ -3037,6 +3079,27 @@ impl ClusterState {
                 node_id,
                 primary_term,
             } => self.apply_raise_primary_term(index_uuid, shard, node_id, primary_term),
+            ClusterStateDelta::AllocateReplica {
+                index_uuid,
+                shard,
+                node_id,
+            } => self.apply_allocate_replica(index_uuid, shard, node_id),
+            ClusterStateDelta::AllocatePrimary {
+                index_uuid,
+                shard,
+                node_id,
+                empty,
+                accept_data_loss,
+                defer_replicas,
+            } => self.apply_allocate_primary(
+                index_uuid,
+                shard,
+                node_id,
+                empty,
+                accept_data_loss,
+                defer_replicas,
+            ),
+            ClusterStateDelta::RerouteBatch { commands } => self.apply_reroute_batch(commands),
             ClusterStateDelta::RollbackConvertLayout {
                 index_uuid,
                 primary_term,
@@ -4113,7 +4176,7 @@ impl ClusterState {
                     })
                     .collect();
                 if write_indices.len() > 1 {
-                    return Err(QuorixError::IllegalArgument {
+                    return Err(QuorixError::IllegalState {
                         reason: format!(
                             "alias [{alias_name}] has more than one write index [{}]",
                             write_indices.join(",")
@@ -4395,13 +4458,34 @@ impl ClusterState {
                 reason: format!("no such data stream [{name}]"),
             });
         };
-        if existing_ds.generation == expected_generation.saturating_add(1)
+        let target_generation = expected_generation.checked_add(1);
+        let uuid_matches = self
+            .indices
+            .get(&new_backing_uuid)
+            .is_some_and(|m| m.name == new_backing_index);
+        let matches_latest = target_generation == Some(existing_ds.generation)
             && existing_ds.current_write_index() == Some(new_backing_index.as_str())
-            && self
-                .indices
-                .get(&new_backing_uuid)
-                .is_some_and(|m| m.name == new_backing_index)
-        {
+            && uuid_matches;
+        // Gate earlier-generation replay on placement version 4 so older nodes never diverge.
+        let matches_earlier = (!self.is_clustered_state()
+            || self.placement_version >= HISTORY_PLACEMENT_VERSION)
+            && uuid_matches
+            && target_generation.is_some_and(|target| {
+                existing_ds.generation > target
+                    && existing_ds
+                        .generation
+                        .checked_sub(target)
+                        .and_then(|offset| usize::try_from(offset).ok())
+                        .and_then(|offset| {
+                            existing_ds
+                                .backing_indices
+                                .len()
+                                .checked_sub(offset.checked_add(1)?)
+                        })
+                        .and_then(|idx| existing_ds.backing_indices.get(idx))
+                        .is_some_and(|name| name == &new_backing_index)
+            });
+        if matches_latest || matches_earlier {
             // The same rollover sent again after a lost answer.
             let delta = if force_split {
                 ClusterStateDelta::RolloverSplitDataStream {
@@ -5128,17 +5212,44 @@ fn merge_field_mapping(
         merged.dynamic = Some(dynamic);
         mutated = true;
     }
-    if let Some(coerce) = incoming.coerce
-        && merged.coerce != Some(coerce)
-    {
-        merged.coerce = Some(coerce);
-        mutated = true;
-    }
-    if let Some(ignore_malformed) = incoming.ignore_malformed
-        && merged.ignore_malformed != Some(ignore_malformed)
-    {
-        merged.ignore_malformed = Some(ignore_malformed);
-        mutated = true;
+    if matches!(
+        merged.field_type,
+        FieldType::Byte
+            | FieldType::Short
+            | FieldType::Integer
+            | FieldType::Long
+            | FieldType::UnsignedLong
+            | FieldType::HalfFloat
+            | FieldType::Float
+            | FieldType::Double
+            | FieldType::ScaledFloat
+    ) {
+        if merged.coerce != incoming.coerce {
+            merged.coerce = incoming.coerce;
+            mutated = true;
+        }
+        if merged.ignore_malformed != incoming.ignore_malformed {
+            merged.ignore_malformed = incoming.ignore_malformed;
+            mutated = true;
+        }
+    } else if matches!(merged.field_type, FieldType::Date | FieldType::DateNanos) {
+        if merged.ignore_malformed != incoming.ignore_malformed {
+            merged.ignore_malformed = incoming.ignore_malformed;
+            mutated = true;
+        }
+    } else {
+        if let Some(coerce) = incoming.coerce
+            && merged.coerce != Some(coerce)
+        {
+            merged.coerce = Some(coerce);
+            mutated = true;
+        }
+        if let Some(ignore_malformed) = incoming.ignore_malformed
+            && merged.ignore_malformed != Some(ignore_malformed)
+        {
+            merged.ignore_malformed = Some(ignore_malformed);
+            mutated = true;
+        }
     }
     if let Some(sf) = incoming.scaling_factor
         && opt_f64_bits(merged.scaling_factor) != opt_f64_bits(Some(sf))
@@ -5164,11 +5275,26 @@ fn merge_field_mapping(
         merged.store = Some(store);
         mutated = true;
     }
-    if let Some(meta) = incoming.meta.as_ref()
-        && merged.meta.as_ref() != Some(meta)
+    if let Some(meta) = incoming.meta.as_ref() {
+        if merged.meta.as_ref() != Some(meta) {
+            merged.meta = Some(meta.clone());
+            mutated = true;
+        }
+    } else if matches!(
+        merged.field_type,
+        FieldType::Text | FieldType::MatchOnlyText | FieldType::SearchAsYouType
+    ) && let Some(existing_meta) = merged.meta.as_mut()
     {
-        merged.meta = Some(meta.clone());
-        mutated = true;
+        let r1 = existing_meta.remove("__quorix_search_analyzer").is_some();
+        let r2 = existing_meta
+            .remove("__quorix_search_quote_analyzer")
+            .is_some();
+        if r1 || r2 {
+            if existing_meta.is_empty() {
+                merged.meta = None;
+            }
+            mutated = true;
+        }
     }
     if let Some(nv) = incoming.null_value.as_ref()
         && merged.null_value.as_ref() != Some(nv)
