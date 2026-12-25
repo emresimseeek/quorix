@@ -1541,7 +1541,7 @@ impl LocalSearchCoordinator {
         request: &SearchRequest,
         analyzers: &AnalyzerRegistry,
         sec: &SecurityContext,
-    ) -> QuorixResult<(Vec<String>, Vec<(String, Vec<u8>)>)> {
+    ) -> QuorixResult<quorix_query::exec::DfsNeeds> {
         let graph_request;
         let request = match quorix_query::graph_match::expand_graph_queries(
             &request.query,

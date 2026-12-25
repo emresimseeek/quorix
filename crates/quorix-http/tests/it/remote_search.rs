@@ -139,6 +139,7 @@ fn reply(hits: Vec<WireHit>, total: u64) -> QueryReply {
         total,
         total_is_lower: false,
         timed_out: false,
+        terminated_early: false,
         shards: serde_json::value::RawValue::from_string("{}".to_owned()).unwrap(),
         profile: None,
         aggs: None,
@@ -428,4 +429,14 @@ fn nan_scores_keep_index_order_after_finite_scores_in_any_reply_order() {
             .collect();
         assert_eq!(indices, ["c", "a", "b"]);
     }
+}
+
+#[test]
+fn merge_propagates_terminated_early_from_query_reply() {
+    let mut r = reply(Vec::new(), 2);
+    r.terminated_early = true;
+    let mut s = spec(0, 10);
+    s.terminate_after = Some(2);
+    let merged = merge(&s, &["idx".to_owned()], &[&r]);
+    assert!(merged.terminated_early);
 }

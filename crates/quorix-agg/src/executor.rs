@@ -504,26 +504,17 @@ where
         match spec.kind {
             AggKind::Metric(MetricAggSpec::Cardinality(ref c)) if c.script.is_some() => {
                 let script = c.script.as_ref().expect("checked is_some");
-                let result = if let Some(run) = ctx.partial() {
-                    let (result, state) = crate::scripted::execute_script_cardinality_state(
-                        script,
-                        c.precision_threshold,
-                        segments,
-                        sec,
-                        ctx,
-                        &mut fill_mask,
-                    )?;
+                let (result, state) = crate::scripted::execute_script_cardinality_state(
+                    script,
+                    c.precision_threshold,
+                    segments,
+                    sec,
+                    ctx,
+                    &mut fill_mask,
+                )?;
+                if let Some(run) = ctx.partial() {
                     run.keep(name, state, &mut out)?;
-                    result
-                } else {
-                    crate::scripted::execute_script_cardinality_agg(
-                        script,
-                        segments,
-                        sec,
-                        ctx,
-                        &mut fill_mask,
-                    )?
-                };
+                }
                 out.insert(name.clone(), AggResult::Metric(result));
             }
             AggKind::Metric(

@@ -218,6 +218,9 @@ pub struct QueryReply {
     pub max_score: Option<u32>,
     /// The deadline of the request was reached.
     pub timed_out: bool,
+    /// `terminate_after` cut collection on this node before exhausting matches.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminated_early: bool,
     /// The `_shards` object of these indices.
     pub shards: Box<RawValue>,
     /// The `profile.shards` entries of these indices.
@@ -552,7 +555,7 @@ pub fn merge(spec: &MergeSpec, order: &[String], replies: &[&QueryReply]) -> Mer
         total.value = limit;
         total.relation = TotalHitsRelation::Gte;
     }
-    let mut terminated_early = false;
+    let mut terminated_early = replies.iter().any(|r| r.terminated_early);
     let mut size = spec.size;
     if let Some(limit) = spec.terminate_after.filter(|&limit| limit > 0)
         && (total.value > limit || entries.len().saturating_sub(spec.from) as u64 > limit)
@@ -692,7 +695,7 @@ pub fn merge_hybrid(
             }
         }
     };
-    let mut terminated_early = false;
+    let mut terminated_early = replies.iter().any(|r| r.terminated_early);
     let mut size = spec.size;
     if let Some(limit) = spec.terminate_after.filter(|&limit| limit > 0)
         && (total.value > limit || fused.len().saturating_sub(spec.from) as u64 > limit)

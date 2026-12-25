@@ -11135,6 +11135,82 @@ impl SingleNodeEngine {
         Ok(out)
     }
 
+    /// Returns `(exceeded, ids_by_index)` for the first `limit` matching documents in segment
+    /// `doc_id` order, setting `exceeded` when at least one more document matched so callers can
+    /// report `terminated_early` accurately without cross-index `_id` collisions.
+    pub fn first_n_matching_ids_by_index(
+        &self,
+        scope: &SearchScope,
+        query: &Query,
+        limit: usize,
+        sec: &SecurityContext,
+    ) -> QuorixResult<(bool, BTreeMap<String, Vec<String>>)> {
+        let resolved = &scope.resolved;
+        let TargetSnapshot {
+            segments,
+            owners,
+            shards,
+            del_gens,
+            ..
+        } = scope.snapshot.as_ref();
+        let mut per_target_queries = Vec::with_capacity(resolved.indices.len());
+        for (idx_pos, idx_name) in resolved.indices.iter().enumerate() {
+            let filters = resolved.filters_for(idx_name);
+            let mut q = if filters.is_empty() {
+                query.clone()
+            } else {
+                wrap_query_with_alias_filters(query, filters)?
+            };
+            if let Some(shard) = shards.get(idx_pos) {
+                let mapping = shard.mapping_snapshot.load();
+                q = self.resolve_terms_lookups(&q, sec)?;
+                q = rewrite_query_for_index(&q, &mapping)?;
+                self.rewrite_index_field(scope, idx_pos, &mut q, sec)?;
+            }
+            q = self.rewrite_neural_for_search(&q, false)?;
+            per_target_queries.push(q);
+        }
+        let analyzers = self.analyzers_for_targets(&resolved.indices);
+        let (per_seg_docs, _) = self.evaluate_filter_docs_per_segment(
+            segments,
+            del_gens,
+            owners,
+            &per_target_queries,
+            &analyzers,
+            sec,
+            false,
+        )?;
+        let mut count = 0usize;
+        let mut exceeded = false;
+        let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (seg_idx, docs) in per_seg_docs.into_iter().enumerate() {
+            if exceeded {
+                break;
+            }
+            let Some(seg) = segments.get(seg_idx) else {
+                continue;
+            };
+            let idx_name = scope.index_of_segment(seg_idx);
+            let id_idx = seg.id_primary_index(sec);
+            let mut by_doc: HashMap<u32, String> = HashMap::new();
+            for (id, entry) in id_idx.iter().flatten() {
+                by_doc.insert(entry.doc_id, id.to_owned());
+            }
+            let max_doc = seg.effective_live_docs(sec).max_doc();
+            for &doc_id in docs.doc_ids(max_doc).iter() {
+                if let Some(id_str) = by_doc.remove(&doc_id) {
+                    if count >= limit {
+                        exceeded = true;
+                        break;
+                    }
+                    grouped.entry(idx_name.to_owned()).or_default().push(id_str);
+                    count += 1;
+                }
+            }
+        }
+        Ok((exceeded, grouped))
+    }
+
     /// Populates `hit_extras[idx]["matched_queries"]` for named sub-queries (`_name`).
     pub fn populate_matched_queries(
         &self,

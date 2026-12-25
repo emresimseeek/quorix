@@ -631,74 +631,21 @@ where
     Ok((MetricResult::Cardinality { value }, sketch.into_state()))
 }
 
-/// Executes a `cardinality` aggregation with a Painless `script` value source.
+/// Executes a `cardinality` aggregation with a Painless `script` value source using
+/// HyperLogLog++ with the default precision threshold (3,000), matching cross-node reduction.
 pub fn execute_script_cardinality_agg<F>(
     script: &ScriptSpec,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
     ctx: AggContext<'_>,
-    mut fill_mask: F,
+    fill_mask: F,
 ) -> QuorixResult<MetricResult>
 where
     F: FnMut(usize, u32, &mut SelectionMask),
 {
-    let mut distinct: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for (seg_idx, segment) in segments.iter().enumerate() {
-        let mut compiled = CompiledSearchScript::compile(script, ScriptContext::Aggs)?;
-        let mut bridge =
-            SegmentDocValuesBridge::new(segment.as_ref(), sec, compiled.referenced_fields());
-        compiled.maybe_promote_tier1(bridge.live_doc_count());
-
-        let priv_token = quorix_common::InternalSystemPrivilege::acquire_audited_internal(
-            "quorix-agg::script_cardinality",
-        );
-        let max_doc = segment.doc_count_internal(&priv_token);
-        let mut base = 0_u32;
-        while base < max_doc {
-            let mut mask = SelectionMask::new_empty();
-            fill_mask(seg_idx, base, &mut mask);
-            let mut err: Option<QuorixError> = None;
-            mask.for_each_active(|rel| {
-                if err.is_some() {
-                    return;
-                }
-                let doc_id = base + u32::from(rel);
-                if !bridge.load_doc(doc_id) {
-                    return;
-                }
-                match compiled.eval_value_on_bridge(&bridge, sec, ctx.score(seg_idx, doc_id), None)
-                {
-                    Ok(ScriptValue::Null) => {}
-                    Ok(ScriptValue::Bool(b)) => {
-                        distinct.insert(b.to_string());
-                    }
-                    Ok(ScriptValue::Int(i)) => {
-                        distinct.insert(i.to_string());
-                    }
-                    Ok(ScriptValue::Float(f)) => {
-                        distinct.insert(f.to_string());
-                    }
-                    Ok(ScriptValue::String(s)) => {
-                        distinct.insert(s);
-                    }
-                    Ok(other) => {
-                        distinct.insert(format!("{other:?}"));
-                    }
-                    Err(e) => err = Some(e),
-                }
-            });
-            if let Some(e) = err {
-                return Err(e);
-            }
-            let Some(next) = base.checked_add(MICRO_BATCH_DOCS as u32) else {
-                break;
-            };
-            base = next;
-        }
-    }
-    Ok(MetricResult::Cardinality {
-        value: distinct.len() as u64,
-    })
+    let (result, _) =
+        execute_script_cardinality_state(script, 3_000, segments, sec, ctx, fill_mask)?;
+    Ok(result)
 }
 
 /// Executes a `terms` aggregation with a Painless `script` value source.
@@ -817,46 +764,23 @@ where
         }
     }
 
-    let mut entries: Vec<(String, u64)> = counts
+    let mut entries: Vec<(BucketKey, u64)> = counts
         .into_iter()
         .filter(|(_, c)| *c >= min_doc_count)
+        .map(|(k, c)| {
+            let key = script_terms_bucket_key(&k, kinds.get(&k).copied(), numeric_as_double);
+            (key, c)
+        })
         .collect();
-    entries.sort_by(|a, b| {
-        if order.is_empty() {
-            return b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0));
-        }
-        for c in order {
-            let ord = match (&c.key, c.dir) {
-                (crate::ast::TermsOrderKey::Count, crate::ast::TermsOrderDir::Desc) => {
-                    b.1.cmp(&a.1)
-                }
-                (crate::ast::TermsOrderKey::Count, crate::ast::TermsOrderDir::Asc) => a.1.cmp(&b.1),
-                (crate::ast::TermsOrderKey::Key, crate::ast::TermsOrderDir::Asc) => a.0.cmp(&b.0),
-                (crate::ast::TermsOrderKey::Key, crate::ast::TermsOrderDir::Desc) => b.0.cmp(&a.0),
-                (crate::ast::TermsOrderKey::SubAgg(_), _) => std::cmp::Ordering::Equal,
-            };
-            if ord != std::cmp::Ordering::Equal {
-                return ord;
-            }
-        }
-        a.0.cmp(&b.0)
-    });
+    sort_script_terms_entries(&mut entries, order);
 
     let sum_other_doc_count: u64 = entries.iter().skip(size).map(|(_, c)| *c).sum();
     entries.truncate(size);
 
     let buckets = entries
         .into_iter()
-        .map(|(k, doc_count)| TermsBucket {
-            key: match kinds.get(&k) {
-                Some(&fraction) if fraction || numeric_as_double => k
-                    .parse::<f64>()
-                    .map_or(BucketKey::String(k.clone()), BucketKey::Float),
-                Some(_) => k
-                    .parse::<i64>()
-                    .map_or(BucketKey::String(k.clone()), BucketKey::Integer),
-                None => BucketKey::String(k),
-            },
+        .map(|(key, doc_count)| TermsBucket {
+            key,
             key_as_string: None,
             doc_count,
             doc_count_error_upper_bound: None,
@@ -869,6 +793,51 @@ where
         sum_other_doc_count,
         buckets,
     })
+}
+
+fn script_terms_bucket_key(raw: &str, kind: Option<bool>, numeric_as_double: bool) -> BucketKey {
+    match kind {
+        Some(fraction) if fraction || numeric_as_double => raw
+            .parse::<f64>()
+            .map_or_else(|_| BucketKey::String(raw.to_owned()), BucketKey::Float),
+        Some(_) => raw
+            .parse::<i64>()
+            .map_or_else(|_| BucketKey::String(raw.to_owned()), BucketKey::Integer),
+        None => BucketKey::String(raw.to_owned()),
+    }
+}
+
+fn sort_script_terms_entries(
+    entries: &mut [(BucketKey, u64)],
+    order: &[crate::ast::TermsOrderCriterion],
+) {
+    entries.sort_by(|a, b| {
+        if order.is_empty() {
+            return b
+                .1
+                .cmp(&a.1)
+                .then_with(|| crate::terms::compare_bucket_keys(&a.0, &b.0));
+        }
+        for c in order {
+            let ord = match (&c.key, c.dir) {
+                (crate::ast::TermsOrderKey::Count, crate::ast::TermsOrderDir::Desc) => {
+                    b.1.cmp(&a.1)
+                }
+                (crate::ast::TermsOrderKey::Count, crate::ast::TermsOrderDir::Asc) => a.1.cmp(&b.1),
+                (crate::ast::TermsOrderKey::Key, crate::ast::TermsOrderDir::Asc) => {
+                    crate::terms::compare_bucket_keys(&a.0, &b.0)
+                }
+                (crate::ast::TermsOrderKey::Key, crate::ast::TermsOrderDir::Desc) => {
+                    crate::terms::compare_bucket_keys(&b.0, &a.0)
+                }
+                (crate::ast::TermsOrderKey::SubAgg(_), _) => std::cmp::Ordering::Equal,
+            };
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        crate::terms::compare_bucket_keys(&a.0, &b.0)
+    });
 }
 
 /// Executes a `histogram` aggregation with a Painless `script` value source.
@@ -966,5 +935,55 @@ fn script_value_source_error(err: QuorixError) -> QuorixError {
             }
         }
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::{TermsOrderCriterion, TermsOrderDir, TermsOrderKey};
+
+    #[test]
+    fn script_terms_sort_orders_numeric_keys_numerically() {
+        let mut entries = vec![
+            (script_terms_bucket_key("10", Some(false), false), 1),
+            (script_terms_bucket_key("2", Some(false), false), 1),
+            (script_terms_bucket_key("1", Some(false), false), 1),
+        ];
+        sort_script_terms_entries(
+            &mut entries,
+            &[TermsOrderCriterion {
+                key: TermsOrderKey::Key,
+                dir: TermsOrderDir::Asc,
+            }],
+        );
+        let keys: Vec<BucketKey> = entries.into_iter().map(|(k, _)| k).collect();
+        assert_eq!(
+            keys,
+            vec![
+                BucketKey::Integer(1),
+                BucketKey::Integer(2),
+                BucketKey::Integer(10),
+            ]
+        );
+    }
+
+    #[test]
+    fn script_cardinality_agg_matches_partial_state_on_empty_segments() {
+        let script = ScriptSpec {
+            source: "doc['x'].value".to_owned(),
+            lang: "painless".to_owned(),
+            params: BTreeMap::new(),
+        };
+        let sec = SecurityContext::unrestricted();
+        let ctx = AggContext::new(None);
+        let direct =
+            execute_script_cardinality_agg(&script, &[], &sec, ctx, |_, _, _| {}).expect("direct");
+        let (partial, state) =
+            execute_script_cardinality_state(&script, 3_000, &[], &sec, ctx, |_, _, _| {})
+                .expect("state");
+        assert_eq!(direct, partial);
+        assert_eq!(direct, MetricResult::Cardinality { value: 0 });
+        assert!(matches!(state, MetricState::Hashes(h) if h.is_empty()));
     }
 }

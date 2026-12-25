@@ -16,7 +16,7 @@ use std::time::Duration;
 use quorix_common::NodeId;
 use quorix_http::cluster_service::NodeHttpRequest;
 use quorix_http::remote_search::{PEER_HEADER, STEP_HEADER};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -29,6 +29,17 @@ use crate::cluster::core::ClusterCore;
 
 /// Deepest JSON nesting walked when looking for document references.
 const MAX_DEPTH: usize = 128;
+
+fn check_depth(depth: usize) -> Result<(), Failed> {
+    if depth > MAX_DEPTH {
+        return Err(error_body(
+            400,
+            "parsing_exception",
+            &format!("JSON nesting depth exceeded maximum ({MAX_DEPTH})"),
+        ));
+    }
+    Ok(())
+}
 /// Matches `terms_lookup_fetch::MAX_LOOKUP_HITS`.
 const MAX_LOOKUP_HITS: usize = 1_024;
 /// Maximum document references fetched for one search request (including nested lookups).
@@ -111,7 +122,7 @@ fn at_dotted_path<'a>(mut node: &'a Value, path: &str) -> Option<&'a Value> {
 }
 
 /// Path inside a `serde_json::Value` tree leading directly to one reference slot.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Step {
     Key(String),
     Index(usize),
@@ -210,9 +221,7 @@ impl Collector {
         remaining: &AtomicUsize,
         depth: usize,
     ) -> Result<(), Failed> {
-        if depth > MAX_DEPTH {
-            return Ok(());
-        }
+        check_depth(depth)?;
         let Some(map) = body.as_object() else {
             return Ok(());
         };
@@ -432,9 +441,7 @@ impl Collector {
         remaining: &AtomicUsize,
         depth: usize,
     ) -> Result<(), Failed> {
-        if depth > MAX_DEPTH {
-            return Ok(());
-        }
+        check_depth(depth)?;
         let Some(map) = aggs.as_object() else {
             return Ok(());
         };
@@ -566,9 +573,7 @@ impl Collector {
         remaining: &AtomicUsize,
         depth: usize,
     ) -> Result<(), Failed> {
-        if depth > MAX_DEPTH {
-            return Ok(());
-        }
+        check_depth(depth)?;
         let Some(map) = span.as_object() else {
             return Ok(());
         };
@@ -640,9 +645,7 @@ impl Collector {
         remaining: &AtomicUsize,
         depth: usize,
     ) -> Result<(), Failed> {
-        if depth > MAX_DEPTH {
-            return Ok(());
-        }
+        check_depth(depth)?;
         let Some(map) = query.as_object() else {
             return Ok(());
         };
@@ -1714,6 +1717,22 @@ mod tests {
             .err()
             .expect("should reject over limit");
         assert_eq!(err.0, 400);
+    }
+
+    #[test]
+    fn collector_rejects_queries_deeper_than_max_depth() {
+        let mut q = json!({"match_all": {}});
+        for _ in 0..=MAX_DEPTH {
+            q = json!({"bool": {"must": q}});
+        }
+        let body = json!({"query": q});
+        let (status, err) = collect(body, &["a"]).err().expect("must reject deep query");
+        assert_eq!(status, 400);
+        assert_eq!(err["error"]["type"], "parsing_exception");
+        assert_eq!(
+            err["error"]["reason"],
+            format!("JSON nesting depth exceeded maximum ({MAX_DEPTH})")
+        );
     }
 
     #[test]

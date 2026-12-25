@@ -126,7 +126,7 @@ fn geo_distance_polygon_and_origins_use_shared_point_reader() {
     assert!(parse_query_dsl(r#"{"geo_distance":{"distance":"1km","g":"1,1","foo":1}}"#).is_err());
 
     let Query::GeoPolygon(poly) = parse_query_dsl(
-        r#"{"geo_polygon":{"g":{"points":["u33",{"type":"Point","coordinates":[13,52]},[30,40]],"validation_method":"STRICT"}}}"#,
+        r#"{"geo_polygon":{"g":{"points":["u33",{"type":"Point","coordinates":[13,52]},[30,40]]},"validation_method":"STRICT"}}"#,
     )
     .unwrap() else {
         panic!("expected GeoPolygon");

@@ -710,7 +710,6 @@ impl ForwardingHandler {
     /// Collects and merges cluster-wide DFS statistics across `parts` before the query step.
     /// Runs a single follow-up fill round only when nodes discovered different fields or terms.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn dfs_steps(
         &self,
         base: &NodeHttpRequest,
@@ -1311,30 +1310,55 @@ fn body_with_pit(
     value.to_string()
 }
 
-/// Attaches collapse `inner_hits` members to `hit`, merging into an existing `"inner_hits"`
-/// object when query-level `inner_hits` (`nested`, `has_child`, `has_parent`) are also present.
+/// Attaches collapse `inner_hits` members to `hit`, merging into an existing top-level
+/// `"inner_hits"` object without re-serializing `_source` or other raw fields.
 fn merge_collapse_inner_hits(hit: &mut String, members: &[String]) -> Result<(), Failed> {
     if members.is_empty() {
         return Ok(());
     }
-    if hit.contains("\"inner_hits\":") {
-        let mut obj: Value = serde_json::from_str(hit).map_err(|_| {
-            error_body(500, "exception", "could not parse hit for inner_hits merge")
-        })?;
-        let extra: Value = serde_json::from_str(&format!("{{{}}}", members.join(",")))
-            .map_err(|_| error_body(500, "exception", "could not parse collapse inner_hits"))?;
-        if let (Some(map), Value::Object(extra_map)) = (obj.as_object_mut(), extra) {
-            let entry = map
-                .entry("inner_hits".to_owned())
-                .or_insert_with(|| Value::Object(serde_json::Map::new()));
-            if let Some(target) = entry.as_object_mut() {
-                for (name, value) in extra_map {
-                    target.insert(name, value);
+    if hit.contains("\"inner_hits\"") {
+        let mut top: BTreeMap<String, Box<serde_json::value::RawValue>> = serde_json::from_str(hit)
+            .map_err(|_| {
+                error_body(500, "exception", "could not parse hit for inner_hits merge")
+            })?;
+        if let Some(existing_raw) = top.remove("inner_hits") {
+            let mut merged: BTreeMap<String, Box<serde_json::value::RawValue>> =
+                serde_json::from_str(existing_raw.get()).map_err(|_| {
+                    error_body(500, "exception", "could not parse hit for inner_hits merge")
+                })?;
+            let extra: BTreeMap<String, Box<serde_json::value::RawValue>> =
+                serde_json::from_str(&format!("{{{}}}", members.join(","))).map_err(|_| {
+                    error_body(500, "exception", "could not parse collapse inner_hits")
+                })?;
+            merged.extend(extra);
+            let mut out = String::with_capacity(hit.len() + 64);
+            out.push('{');
+            let mut first = true;
+            for (key, value) in &top {
+                if !first {
+                    out.push(',');
                 }
+                first = false;
+                out.push_str(&json!(key).to_string());
+                out.push(':');
+                out.push_str(value.get());
             }
+            if !first {
+                out.push(',');
+            }
+            out.push_str("\"inner_hits\":{");
+            for (i, (key, value)) in merged.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&json!(key).to_string());
+                out.push(':');
+                out.push_str(value.get());
+            }
+            out.push_str("}}");
+            *hit = out;
+            return Ok(());
         }
-        *hit = obj.to_string();
-        return Ok(());
     }
     if hit.pop() == Some('}') {
         hit.push_str(",\"inner_hits\":{");
@@ -1364,6 +1388,24 @@ mod tests {
             2
         );
         assert_eq!(hit.matches("\"inner_hits\"").count(), 1);
+
+        let mut spaced =
+            r#"{"_id":"2","_source":{"big":1e400},"inner_hits" : {"q":{"hits":{"total":{"value":1}}}}}"#
+                .to_owned();
+        merge_collapse_inner_hits(&mut spaced, &members).expect("spaced merge ok");
+        assert!(spaced.contains("1e400"), "{spaced}");
+        assert!(spaced.contains("\"q\":"), "{spaced}");
+        assert!(spaced.contains("\"top_group\":"), "{spaced}");
+        assert_eq!(spaced.matches("\"inner_hits\"").count(), 1);
+
+        let mut in_source =
+            r#"{"_id":"3","_source":{"note":"x \"inner_hits\": y","n":1.0}}"#.to_owned();
+        merge_collapse_inner_hits(&mut in_source, &members).expect("in-source append ok");
+        assert!(in_source.contains(r#""n":1.0"#), "{in_source}");
+        assert!(
+            in_source.contains(r#","inner_hits":{"top_group":"#),
+            "{in_source}"
+        );
     }
 
     #[test]

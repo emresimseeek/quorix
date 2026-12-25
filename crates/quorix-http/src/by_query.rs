@@ -86,6 +86,12 @@ const DEFAULT_BATCH_SIZE: usize = 1000;
 const MAX_BULK_RETRIES: usize = 10;
 const BULK_RETRY_BASE_MS: u64 = 50;
 const BULK_RETRY_MAX_MS: u64 = 1000;
+/// Upper bound on one cross-node `_bulk` request body (always allows at least one document).
+const MAX_CLUSTER_BULK_BYTES: usize = 10 * 1024 * 1024;
+
+fn should_flush_cluster_batch(current_bytes: usize, next_bytes: usize, has_items: bool) -> bool {
+    has_items && current_bytes.saturating_add(next_bytes) > MAX_CLUSTER_BULK_BYTES
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -215,6 +221,7 @@ struct Worker {
     throttle: ThrottleHandle,
     cancel: CancellationToken,
     done: AtomicBool,
+    timed_out: AtomicBool,
 }
 
 const NO_SLICE: u64 = u64::MAX;
@@ -227,6 +234,7 @@ impl Worker {
             throttle: ThrottleHandle::new(requests_per_second),
             cancel,
             done: AtomicBool::new(false),
+            timed_out: AtomicBool::new(false),
         }
     }
 
@@ -1318,6 +1326,8 @@ pub struct ClusterPage {
     pub docs: Vec<SourceDoc>,
     /// Total matching documents (exact on the first page).
     pub total: u64,
+    /// `true` when the scroll search reported `timed_out: true`.
+    pub timed_out: bool,
 }
 
 /// Cluster operations supplied by the forwarding layer when source or destination indices live
@@ -1360,7 +1370,73 @@ struct ClusterView {
     manual_slice: Option<usize>,
 }
 
-const CLUSTER_SCROLL_KEEP_ALIVE: &str = "5m";
+const CLUSTER_SCROLL_KEEP_ALIVE_MS: u64 = 5 * 60 * 1000;
+
+fn scroll_keep_alive_for(base_ms: u64, extra: Duration) -> String {
+    let extra_ms = u64::try_from(extra.as_millis()).unwrap_or(u64::MAX);
+    format!("{}ms", base_ms.saturating_add(extra_ms))
+}
+
+fn resolve_write_target_name(state: &quorix_common::ClusterState, name: &str) -> String {
+    if state.index_by_name(name).is_some() {
+        return name.to_owned();
+    }
+    if let Some(stream) = state.data_stream(name)
+        && let Some(active) = stream.current_write_index()
+    {
+        return active.to_owned();
+    }
+    if let Some(bindings) = state.alias(name) {
+        if let Some(write) = state.write_index_for_alias(name) {
+            return write.to_owned();
+        }
+        if bindings.len() == 1
+            && let Some(only) = bindings.keys().next()
+        {
+            return only.to_owned();
+        }
+    }
+    name.to_owned()
+}
+
+fn require_concurrency(doc: &SourceDoc) -> QuorixResult<(i64, u64)> {
+    match (doc.seq_no, doc.primary_term) {
+        (Some(seq_no), Some(primary_term)) => Ok((seq_no, primary_term)),
+        _ => Err(internal(format!(
+            "by-query search hit [{}][{}] is missing [_seq_no] or [_primary_term]",
+            doc.index, doc.id
+        ))),
+    }
+}
+
+fn require_external_version(doc: &SourceDoc) -> QuorixResult<i64> {
+    let version = doc.version.ok_or_else(|| {
+        internal(format!(
+            "by-query search hit [{}][{}] is missing [_version]",
+            doc.index, doc.id
+        ))
+    })?;
+    i64::try_from(version).map_err(|_| {
+        illegal(format!(
+            "invalid [_version] [{version}] for [{}][{}]",
+            doc.index, doc.id
+        ))
+    })
+}
+
+fn check_self_reindex(
+    state: &quorix_common::ClusterState,
+    sources: &[String],
+    dest_index: &str,
+) -> QuorixResult<()> {
+    let target = resolve_write_target_name(state, dest_index);
+    if sources.contains(&target) {
+        return Err(validation(&[format!(
+            "reindex cannot write into an index its reading from [{target}]"
+        )]));
+    }
+    Ok(())
+}
 
 fn prepare_cluster(
     engine: &SingleNodeEngine,
@@ -1374,17 +1450,8 @@ fn prepare_cluster(
     )?;
     let resolved = engine.searchable_targets(resolved, sec)?;
     if let Some(dest) = &plan.dest {
-        let target = engine
-            .resolve_search_targets(Some(&dest.index), true, true)
-            .ok()
-            .filter(|t| t.indices.len() == 1)
-            .map_or_else(|| dest.index.clone(), |t| t.indices[0].clone());
-        if resolved.indices.contains(&target) {
-            return Err(validation(&[format!(
-                "reindex cannot write into an index its reading from [{target}]"
-            )]));
-        }
         let state = engine.metadata_store().current_state();
+        check_self_reindex(&state, &resolved.indices, &dest.index)?;
         if !engine.exists_index(&dest.index)
             && state.alias(&dest.index).is_none()
             && state.data_stream(&dest.index).is_none()
@@ -1487,6 +1554,7 @@ struct Page {
     docs: Vec<SourceDoc>,
     last_sort: Option<Vec<SortValue>>,
     total: u64,
+    timed_out: bool,
 }
 
 fn prepare(engine: &SingleNodeEngine, sec: &SecurityContext, plan: &Plan) -> QuorixResult<View> {
@@ -1498,17 +1566,8 @@ fn prepare(engine: &SingleNodeEngine, sec: &SecurityContext, plan: &Plan) -> Quo
     let mut resolved = engine.searchable_targets(resolved, sec)?;
     engine.restrict_search_routing(&mut resolved, Some(&plan.source_expr), &plan.search_params)?;
     if let Some(dest) = &plan.dest {
-        let target = engine
-            .resolve_search_targets(Some(&dest.index), true, true)
-            .ok()
-            .filter(|t| t.indices.len() == 1)
-            .map_or_else(|| dest.index.clone(), |t| t.indices[0].clone());
-        if resolved.indices.contains(&target) {
-            return Err(validation(&[format!(
-                "reindex cannot write into an index its reading from [{target}]"
-            )]));
-        }
         let state = engine.metadata_store().current_state();
+        check_self_reindex(&state, &resolved.indices, &dest.index)?;
         if !engine.exists_index(&dest.index)
             && state.alias(&dest.index).is_none()
             && state.data_stream(&dest.index).is_none()
@@ -1639,6 +1698,7 @@ fn fetch_page(
         docs,
         last_sort,
         total,
+        timed_out: false,
     })
 }
 
@@ -1977,6 +2037,19 @@ fn bulk_params_for(plan: &Plan) -> BTreeMap<String, String> {
     params
 }
 
+fn update_delete_opts(doc: &SourceDoc, plan: &Plan, sec: &SecurityContext) -> WriteOptions {
+    WriteOptions {
+        if_seq_no: doc.seq_no,
+        if_primary_term: doc.seq_no.and(doc.primary_term),
+        routing: doc.routing.clone(),
+        refresh: RefreshPolicy::None,
+        wait_for_active_shards: plan.wait_for_active_shards.clone(),
+        timeout: plan.write_timeout,
+        user: Some(sec.clone()),
+        ..Default::default()
+    }
+}
+
 struct Writer<'a> {
     engine: &'a SingleNodeEngine,
     sec: &'a SecurityContext,
@@ -1988,12 +2061,30 @@ struct Writer<'a> {
 impl Writer<'_> {
     fn queue_doc(
         &mut self,
-        doc: &SourceDoc,
+        doc: SourceDoc,
         batch: &mut BatchResult,
         cluster_batch: &mut ClusterBatch,
     ) -> QuorixResult<()> {
-        let source = match (&doc.source, self.plan.kind) {
-            (Some(bytes), _) => bytes.clone(),
+        let (seq_no, primary_term) = match self.plan.kind {
+            Kind::Delete | Kind::Update => {
+                let pair = require_concurrency(&doc)?;
+                (Some(pair.0), Some(pair.1))
+            }
+            Kind::Reindex => (None, None),
+        };
+        let ext_version = if self.plan.kind == Kind::Reindex
+            && self
+                .plan
+                .dest
+                .as_ref()
+                .is_some_and(|d| d.version_kind != VersionKind::Internal)
+        {
+            Some(require_external_version(&doc)?)
+        } else {
+            None
+        };
+        let source = match (doc.source, self.plan.kind) {
+            (Some(bytes), _) => bytes,
             (None, Kind::Delete) => Vec::new(),
             (None, _) => {
                 return Err(illegal(format!(
@@ -2008,8 +2099,8 @@ impl Writer<'_> {
                 cluster_batch.push_delete(
                     &doc.index,
                     &doc.id,
-                    doc.seq_no,
-                    doc.primary_term,
+                    seq_no,
+                    primary_term,
                     doc.routing.as_deref(),
                     None,
                 );
@@ -2054,8 +2145,8 @@ impl Writer<'_> {
                     cluster_batch.push_delete(
                         &doc.index,
                         &doc.id,
-                        doc.seq_no,
-                        doc.primary_term,
+                        seq_no,
+                        primary_term,
                         doc.routing.as_deref(),
                         None,
                     );
@@ -2065,8 +2156,8 @@ impl Writer<'_> {
                         &doc.index,
                         Some(&doc.id),
                         &source,
-                        doc.seq_no,
-                        doc.primary_term,
+                        seq_no,
+                        primary_term,
                         doc.routing.as_deref(),
                         self.plan.pipeline.as_deref(),
                         None,
@@ -2082,18 +2173,18 @@ impl Writer<'_> {
                 let mut source = source;
                 let mut external = dest.version_kind != VersionKind::Internal;
                 let mut index = dest.index.clone();
-                let mut id = Some(doc.id.clone());
-                let mut version: Option<i64> = external.then(|| doc.version.unwrap_or(1) as i64);
+                let mut id = Some(doc.id);
+                let mut version = ext_version;
                 let mut routing = match &dest.routing {
                     RoutingSpec::Set(value) => Some(value.clone()),
                     RoutingSpec::Discard => None,
-                    RoutingSpec::Unset | RoutingSpec::Keep => doc.routing.clone(),
+                    RoutingSpec::Unset | RoutingSpec::Keep => doc.routing,
                 };
                 let mut delete = false;
                 if let Some(mutator) = self.mutator.as_mut() {
                     let mutation = mutator.apply_by_query(&quorix_query::ByQueryDoc {
                         index: &doc.index,
-                        id: &doc.id,
+                        id: id.as_deref().unwrap_or(""),
                         version: version.unwrap_or(-1),
                         routing: routing.as_deref(),
                         source_json: &source,
@@ -2276,14 +2367,7 @@ impl Writer<'_> {
         }
         batch.requests += 1;
         if delete {
-            let opts = WriteOptions {
-                routing: doc.routing.clone(),
-                refresh: RefreshPolicy::None,
-                wait_for_active_shards: self.plan.wait_for_active_shards.clone(),
-                timeout: self.plan.write_timeout,
-                user: Some(self.sec.clone()),
-                ..Default::default()
-            };
+            let opts = update_delete_opts(doc, self.plan, self.sec);
             let result =
                 self.engine
                     .delete_doc_in_batch(&doc.index, &doc.id, &opts, &mut batch.writes);
@@ -2432,8 +2516,9 @@ struct WorkerOutcome {
 
 /// Where a worker reads its pages from.
 trait Pager {
-    /// The next page; `first` is set for the first call.
-    fn next_page(&mut self, first: bool) -> QuorixResult<Page>;
+    /// The next page; `first` is set for the first call. `extra_keep_alive` is added to the
+    /// base scroll keep-alive for throttled cross-node runs.
+    fn next_page(&mut self, first: bool, extra_keep_alive: Duration) -> QuorixResult<Page>;
     /// Called once when the worker is done, also after an error.
     fn finish(&mut self) {}
 }
@@ -2447,7 +2532,7 @@ struct LocalPager<'a> {
 }
 
 impl Pager for LocalPager<'_> {
-    fn next_page(&mut self, first: bool) -> QuorixResult<Page> {
+    fn next_page(&mut self, first: bool, _extra_keep_alive: Duration) -> QuorixResult<Page> {
         let page = fetch_page(
             self.engine,
             self.view,
@@ -2471,7 +2556,7 @@ struct RemotePager {
 }
 
 impl Pager for RemotePager {
-    fn next_page(&mut self, first: bool) -> QuorixResult<Page> {
+    fn next_page(&mut self, first: bool, _extra_keep_alive: Duration) -> QuorixResult<Page> {
         let page = if first {
             self.reader.first_page(&self.handle)?
         } else {
@@ -2481,12 +2566,25 @@ impl Pager for RemotePager {
             docs: page.docs,
             last_sort: None,
             total: page.total,
+            timed_out: false,
         })
     }
 
     fn finish(&mut self) {
         self.reader.finish(&self.handle);
     }
+}
+
+fn check_scroll_continuation(
+    docs_len: usize,
+    batch_size: usize,
+    timed_out: bool,
+    has_scroll_id: bool,
+) -> QuorixResult<()> {
+    if !timed_out && docs_len >= batch_size && !has_scroll_id {
+        return Err(internal("by-query scroll response is missing [_scroll_id]"));
+    }
+    Ok(())
 }
 
 /// Pages of a cluster-wide scroll across indices on different nodes.
@@ -2496,15 +2594,19 @@ struct ClusterPager {
     expr: String,
     params: BTreeMap<String, String>,
     body: Vec<u8>,
-    keep_alive: String,
+    batch_size: usize,
+    base_keep_alive_ms: u64,
     scroll_id: Option<String>,
+    cancel: CancellationToken,
 }
 
 impl Pager for ClusterPager {
-    fn next_page(&mut self, first: bool) -> QuorixResult<Page> {
+    fn next_page(&mut self, first: bool, extra_keep_alive: Duration) -> QuorixResult<Page> {
+        let keep_alive = scroll_keep_alive_for(self.base_keep_alive_ms, extra_keep_alive);
+        let cancel = &self.cancel;
         let page = if first {
             let mut params = self.params.clone();
-            params.insert("scroll".to_owned(), self.keep_alive.clone());
+            params.insert("scroll".to_owned(), keep_alive);
             params.insert("seq_no_primary_term".to_owned(), "true".to_owned());
             params.insert("version".to_owned(), "true".to_owned());
             params.insert("track_total_hits".to_owned(), "true".to_owned());
@@ -2512,26 +2614,53 @@ impl Pager for ClusterPager {
                 "allow_partial_search_results".to_owned(),
                 "false".to_owned(),
             );
-            self.handle
-                .block_on(self.ops.scroll_first(&self.expr, params, self.body.clone()))?
+            let fetched = self.handle.block_on(async {
+                tokio::select! {
+                    () = quorix_search::wait_cancelled(cancel) => None,
+                    res = self.ops.scroll_first(&self.expr, params, self.body.clone()) => Some(res),
+                }
+            });
+            match fetched {
+                Some(res) => res?,
+                None => {
+                    return Err(QuorixError::TaskCancelled {
+                        reason: CANCEL_REASON.to_owned(),
+                    });
+                }
+            }
         } else {
             let Some(id) = self.scroll_id.clone() else {
-                return Ok(Page {
-                    docs: Vec::new(),
-                    last_sort: None,
-                    total: 0,
-                });
+                return Err(internal("by-query scroll context id was lost mid-scroll"));
             };
-            self.handle
-                .block_on(self.ops.scroll_next(id, self.keep_alive.clone()))?
+            let fetched = self.handle.block_on(async {
+                tokio::select! {
+                    () = quorix_search::wait_cancelled(cancel) => None,
+                    res = self.ops.scroll_next(id, keep_alive) => Some(res),
+                }
+            });
+            match fetched {
+                Some(res) => res?,
+                None => {
+                    return Err(QuorixError::TaskCancelled {
+                        reason: CANCEL_REASON.to_owned(),
+                    });
+                }
+            }
         };
         if let Some(id) = page.scroll_id {
             self.scroll_id = Some(id);
         }
+        check_scroll_continuation(
+            page.docs.len(),
+            self.batch_size,
+            page.timed_out,
+            self.scroll_id.is_some(),
+        )?;
         Ok(Page {
             docs: page.docs,
             last_sort: None,
             total: page.total,
+            timed_out: page.timed_out,
         })
     }
 
@@ -2539,6 +2668,102 @@ impl Pager for ClusterPager {
         if let Some(id) = self.scroll_id.take() {
             self.handle.block_on(self.ops.scroll_clear(id));
         }
+    }
+}
+
+enum BulkErrAction {
+    Retry,
+    Fail(QuorixError),
+}
+
+fn classify_bulk_err(err: QuorixError, can_retry: bool) -> BulkErrAction {
+    let status = err.status_code();
+    if status == 429 && can_retry {
+        return BulkErrAction::Retry;
+    }
+    if status >= 500 {
+        let (error_type, reason) = match err {
+            QuorixError::Typed {
+                error_type, reason, ..
+            } => (
+                error_type,
+                format!("{reason}; writes in this batch may have been executed"),
+            ),
+            other => (
+                other.error_type().to_owned(),
+                format!("{other}; writes in this batch may have been executed"),
+            ),
+        };
+        return BulkErrAction::Fail(QuorixError::Typed {
+            status,
+            error_type,
+            reason,
+            caused_by: None,
+        });
+    }
+    BulkErrAction::Fail(err)
+}
+
+fn wait_retry_backoff(handle: &Handle, cancel: &CancellationToken, attempt: usize) -> bool {
+    let shift = u32::try_from(attempt).unwrap_or(10).min(10);
+    let delay = Duration::from_millis((BULK_RETRY_BASE_MS << shift).min(BULK_RETRY_MAX_MS));
+    handle.block_on(async {
+        tokio::select! {
+            () = quorix_search::wait_cancelled(cancel) => true,
+            () = tokio::time::sleep(delay) => false,
+        }
+    })
+}
+
+fn send_cluster_batch(
+    handle: &Handle,
+    ops: &Arc<dyn ClusterByQuery>,
+    plan: &Plan,
+    worker: &Worker,
+    mut cur: ClusterBatch,
+    batch: &mut BatchResult,
+) {
+    let mut attempt = 0usize;
+    loop {
+        let retry_429 = attempt < MAX_BULK_RETRIES && !worker.cancel.is_cancelled();
+        let reply = match handle.block_on(ops.bulk(bulk_params_for(plan), cur.ndjson.clone())) {
+            Ok(reply) => reply,
+            Err(err) => match classify_bulk_err(err, retry_429) {
+                BulkErrAction::Retry => {
+                    worker.counters.bulk_retries.fetch_add(1, Ordering::Relaxed);
+                    if wait_retry_backoff(handle, &worker.cancel, attempt) {
+                        break;
+                    }
+                    attempt += 1;
+                    continue;
+                }
+                BulkErrAction::Fail(fail_err) => {
+                    for m in &cur.meta {
+                        batch
+                            .failures
+                            .push(failure(&m.index, m.id.as_deref(), &fail_err));
+                    }
+                    break;
+                }
+            },
+        };
+        let retries = apply_bulk_answer(
+            &reply,
+            &cur.meta,
+            plan.abort_on_conflict,
+            retry_429,
+            worker,
+            batch,
+        );
+        if retries.is_empty() || !retry_429 {
+            break;
+        }
+        worker.counters.bulk_retries.fetch_add(1, Ordering::Relaxed);
+        if wait_retry_backoff(handle, &worker.cancel, attempt) {
+            break;
+        }
+        cur = cur.subset(&retries);
+        attempt += 1;
     }
 }
 
@@ -2585,21 +2810,46 @@ fn drain_pages(
     };
     let mut last_requests = 0usize;
     let mut first = true;
+    let mut prefetched: Option<Page> = None;
     loop {
         if worker.cancel.is_cancelled() {
             break;
         }
-        if handle
-            .block_on(
-                worker
-                    .throttle
-                    .acquire_batch(last_requests as u64, &worker.cancel),
-            )
-            .is_err()
-        {
+        let page = if let Some(next) = prefetched.take() {
+            // In cluster mode, page N+1 was already fetched with `base + extra_keep_alive`
+            // before sleeping so the scroll context stays alive during throttling.
+            if handle
+                .block_on(
+                    worker
+                        .throttle
+                        .acquire_batch(last_requests as u64, &worker.cancel),
+                )
+                .is_err()
+            {
+                break;
+            }
+            next
+        } else {
+            if handle
+                .block_on(
+                    worker
+                        .throttle
+                        .acquire_batch(last_requests as u64, &worker.cancel),
+                )
+                .is_err()
+            {
+                break;
+            }
+            match pager.next_page(first, Duration::ZERO) {
+                Ok(page) => page,
+                Err(QuorixError::TaskCancelled { .. }) => break,
+                Err(err) => return Err(err),
+            }
+        };
+        if page.timed_out {
+            worker.timed_out.store(true, Ordering::Relaxed);
             break;
         }
-        let page = pager.next_page(first)?;
         if first {
             first = false;
             let total = max_docs.map_or(page.total, |m| m.min(page.total));
@@ -2623,75 +2873,38 @@ fn drain_pages(
         let mut written = Ok(());
         if let Some(ops) = cluster {
             let mut cluster_batch = ClusterBatch::default();
-            for doc in &page.docs[..take] {
+            for doc in page.docs.into_iter().take(take) {
                 if worker.cancel.is_cancelled() {
                     break;
+                }
+                let next_bytes = doc.source.as_ref().map_or(0, Vec::len);
+                if should_flush_cluster_batch(
+                    cluster_batch.ndjson.len(),
+                    next_bytes,
+                    !cluster_batch.meta.is_empty(),
+                ) {
+                    send_cluster_batch(
+                        handle,
+                        ops,
+                        plan,
+                        worker,
+                        std::mem::take(&mut cluster_batch),
+                        &mut batch,
+                    );
+                    if !batch.failures.is_empty() || worker.cancel.is_cancelled() {
+                        break;
+                    }
                 }
                 written = writer.queue_doc(doc, &mut batch, &mut cluster_batch);
                 if written.is_err() {
                     break;
                 }
             }
-            if !cluster_batch.meta.is_empty() {
-                let mut cur = cluster_batch;
-                let mut attempt = 0usize;
-                loop {
-                    let retry_429 = attempt < MAX_BULK_RETRIES && !worker.cancel.is_cancelled();
-                    let reply = match handle
-                        .block_on(ops.bulk(bulk_params_for(plan), cur.ndjson.clone()))
-                    {
-                        Ok(reply) => reply,
-                        Err(err) => {
-                            let reason =
-                                format!("{err}; writes in this batch may have been executed");
-                            for m in &cur.meta {
-                                let fail_err = QuorixError::Typed {
-                                    status: 503,
-                                    error_type: "unavailable_shards_exception".to_owned(),
-                                    reason: reason.clone(),
-                                    caused_by: None,
-                                };
-                                batch
-                                    .failures
-                                    .push(failure(&m.index, m.id.as_deref(), &fail_err));
-                            }
-                            break;
-                        }
-                    };
-                    let retries = apply_bulk_answer(
-                        &reply,
-                        &cur.meta,
-                        plan.abort_on_conflict,
-                        retry_429,
-                        worker,
-                        &mut batch,
-                    );
-                    if retries.is_empty() || !retry_429 {
-                        break;
-                    }
-                    worker.counters.bulk_retries.fetch_add(1, Ordering::Relaxed);
-                    let shift = u32::try_from(attempt).unwrap_or(10).min(10);
-                    let delay =
-                        Duration::from_millis((BULK_RETRY_BASE_MS << shift).min(BULK_RETRY_MAX_MS));
-                    handle.block_on(tokio::time::sleep(delay));
-                    if worker.cancel.is_cancelled() {
-                        for idx in retries {
-                            let m = &cur.meta[idx];
-                            let err = QuorixError::Typed {
-                                status: 429,
-                                error_type: "es_rejected_execution_exception".to_owned(),
-                                reason: "cancelled while retrying throttled bulk item".to_owned(),
-                                caused_by: None,
-                            };
-                            batch
-                                .failures
-                                .push(failure(&m.index, m.id.as_deref(), &err));
-                        }
-                        break;
-                    }
-                    cur = cur.subset(&retries);
-                    attempt += 1;
-                }
+            if !cluster_batch.meta.is_empty()
+                && batch.failures.is_empty()
+                && !worker.cancel.is_cancelled()
+            {
+                send_cluster_batch(handle, ops, plan, worker, cluster_batch, &mut batch);
             }
             written?;
         } else {
@@ -2725,6 +2938,22 @@ fn drain_pages(
         }
         if exhausted {
             break;
+        }
+        if cluster.is_some() {
+            if worker.cancel.is_cancelled() {
+                break;
+            }
+            let extra_keep_alive = worker.throttle.wait_time_for(last_requests as u64);
+            let next = match pager.next_page(false, extra_keep_alive) {
+                Ok(page) => page,
+                Err(QuorixError::TaskCancelled { .. }) => break,
+                Err(err) => return Err(err),
+            };
+            if next.timed_out {
+                worker.timed_out.store(true, Ordering::Relaxed);
+                break;
+            }
+            prefetched = Some(next);
         }
     }
     Ok(outcome)
@@ -3004,8 +3233,10 @@ impl Run {
                         expr,
                         params,
                         body: body_bytes,
-                        keep_alive: CLUSTER_SCROLL_KEEP_ALIVE.to_owned(),
+                        batch_size: plan.batch_size,
+                        base_keep_alive_ms: CLUSTER_SCROLL_KEEP_ALIVE_MS,
                         scroll_id: None,
+                        cancel: worker.cancel.clone(),
                     };
                     let result = run_worker(
                         &handle,
@@ -3057,8 +3288,10 @@ impl Run {
                     expr,
                     params,
                     body: body_bytes,
-                    keep_alive: CLUSTER_SCROLL_KEEP_ALIVE.to_owned(),
+                    batch_size: plan.batch_size,
+                    base_keep_alive_ms: CLUSTER_SCROLL_KEEP_ALIVE_MS,
                     scroll_id: None,
+                    cancel: live.main.cancel.clone(),
                 };
                 run_worker(
                     &handle,
@@ -3175,7 +3408,13 @@ impl Run {
             "took".to_owned(),
             json!(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
         );
-        body.insert("timed_out".to_owned(), json!(false));
+        let timed_out = self.live.main.timed_out.load(Ordering::Relaxed)
+            || self
+                .live
+                .child_workers()
+                .iter()
+                .any(|(_, w)| w.timed_out.load(Ordering::Relaxed));
+        body.insert("timed_out".to_owned(), json!(timed_out));
         if keep {
             for (text, raw) in [
                 ("throttled", "throttled_millis"),
@@ -3450,5 +3689,253 @@ mod tests {
         let registry = registry_of(Some(&node));
         assert_eq!(registry.node_id(), "n-1f3a");
         assert_eq!(registry.node_name(), "search-1");
+    }
+
+    #[test]
+    fn cluster_guards_require_concurrency_version_and_resolve_write_target() {
+        let base = SourceDoc {
+            index: "idx".to_owned(),
+            id: "1".to_owned(),
+            source: Some(br#"{}"#.to_vec()),
+            routing: None,
+            version: Some(3),
+            seq_no: Some(7),
+            primary_term: Some(2),
+        };
+        assert_eq!(require_concurrency(&base).unwrap(), (7, 2));
+        for (seq, term) in [(None, Some(2)), (Some(7), None), (None, None)] {
+            let mut d = base.clone();
+            d.seq_no = seq;
+            d.primary_term = term;
+            assert!(require_concurrency(&d).is_err());
+        }
+
+        assert_eq!(require_external_version(&base).unwrap(), 3);
+        let mut no_ver = base.clone();
+        no_ver.version = None;
+        assert!(require_external_version(&no_ver).is_err());
+        let mut huge_ver = base;
+        huge_ver.version = Some(u64::MAX);
+        assert!(require_external_version(&huge_ver).is_err());
+
+        let mut state = quorix_common::ClusterState::empty(quorix_common::IndexUuid::NIL, "test");
+        let mut multi_alias = BTreeMap::new();
+        multi_alias.insert(
+            "idx-old".to_owned(),
+            quorix_common::AliasDefinition::default(),
+        );
+        multi_alias.insert(
+            "idx-write".to_owned(),
+            quorix_common::AliasDefinition {
+                is_write_index: Some(true),
+                ..Default::default()
+            },
+        );
+        Arc::make_mut(&mut state.aliases).insert("events-alias".to_owned(), Arc::new(multi_alias));
+        let mut single_alias = BTreeMap::new();
+        single_alias.insert(
+            "idx-only".to_owned(),
+            quorix_common::AliasDefinition::default(),
+        );
+        Arc::make_mut(&mut state.aliases).insert("only-alias".to_owned(), Arc::new(single_alias));
+        Arc::make_mut(&mut state.data_streams).insert(
+            "logs".to_owned(),
+            Arc::new(quorix_common::DataStreamMetadata {
+                name: "logs".to_owned(),
+                timestamp_field: "@timestamp".to_owned(),
+                generation: 2,
+                backing_indices: vec![".ds-logs-000001".to_owned(), ".ds-logs-000002".to_owned()],
+                template: "logs-tpl".to_owned(),
+                hidden: false,
+                allow_custom_routing: false,
+                created_at_ms: 0,
+            }),
+        );
+        assert_eq!(resolve_write_target_name(&state, "idx-a"), "idx-a");
+        assert_eq!(
+            resolve_write_target_name(&state, "events-alias"),
+            "idx-write"
+        );
+        assert_eq!(resolve_write_target_name(&state, "only-alias"), "idx-only");
+        assert_eq!(resolve_write_target_name(&state, "logs"), ".ds-logs-000002");
+        assert!(check_self_reindex(&state, &["idx-write".to_owned()], "events-alias").is_err());
+        assert!(check_self_reindex(&state, &[".ds-logs-000002".to_owned()], "logs").is_err());
+        assert!(check_self_reindex(&state, &["idx-old".to_owned()], "events-alias").is_ok());
+
+        let plan = Plan {
+            kind: Kind::Update,
+            description: String::new(),
+            target_indices: Vec::new(),
+            source_expr: "idx".to_owned(),
+            ignore_unavailable: false,
+            allow_no_indices: true,
+            search_body: Vec::new(),
+            search_params: BTreeMap::new(),
+            batch_size: 10,
+            max_docs: None,
+            abort_on_conflict: true,
+            refresh: false,
+            slices: SlicesRequest::Count(1),
+            requests_per_second: -1.0,
+            script: None,
+            dest: None,
+            pipeline: None,
+            wait_for_completion: true,
+            wait_for_active_shards: None,
+            write_timeout: None,
+            remote: None,
+            remote_source: None,
+        };
+        let opts = update_delete_opts(&no_ver, &plan, &SecurityContext::unrestricted());
+        assert_eq!(opts.if_seq_no, Some(7));
+        assert_eq!(opts.if_primary_term, Some(2));
+    }
+
+    #[test]
+    fn check_scroll_continuation_rejects_missing_scroll_id_on_full_page() {
+        assert!(check_scroll_continuation(10, 10, false, false).is_err());
+        assert!(check_scroll_continuation(10, 10, false, true).is_ok());
+        assert!(check_scroll_continuation(9, 10, false, false).is_ok());
+        assert!(check_scroll_continuation(10, 10, true, false).is_ok());
+    }
+
+    #[test]
+    fn scroll_keep_alive_adds_throttle_wait_time() {
+        assert_eq!(
+            scroll_keep_alive_for(CLUSTER_SCROLL_KEEP_ALIVE_MS, Duration::ZERO),
+            "300000ms"
+        );
+        assert_eq!(
+            scroll_keep_alive_for(CLUSTER_SCROLL_KEEP_ALIVE_MS, Duration::from_secs(1000)),
+            "1300000ms"
+        );
+        assert_eq!(
+            scroll_keep_alive_for(u64::MAX - 5, Duration::from_secs(10)),
+            format!("{}ms", u64::MAX)
+        );
+    }
+
+    #[test]
+    fn should_flush_cluster_batch_bounds_memory_but_allows_single_large_doc() {
+        assert!(!should_flush_cluster_batch(
+            0,
+            MAX_CLUSTER_BULK_BYTES + 1,
+            false
+        ));
+        assert!(!should_flush_cluster_batch(1024, 1024, true));
+        assert!(should_flush_cluster_batch(
+            MAX_CLUSTER_BULK_BYTES - 10,
+            11,
+            true
+        ));
+    }
+
+    #[test]
+    fn classify_bulk_err_retries_429_and_preserves_4xx() {
+        let too_many = QuorixError::Typed {
+            status: 429,
+            error_type: "es_rejected_execution_exception".to_owned(),
+            reason: "busy".to_owned(),
+            caused_by: None,
+        };
+        assert!(matches!(
+            classify_bulk_err(too_many.clone(), true),
+            BulkErrAction::Retry
+        ));
+        match classify_bulk_err(too_many, false) {
+            BulkErrAction::Fail(err) => {
+                assert_eq!(err.status_code(), 429);
+                assert!(!err.to_string().contains("may have been executed"));
+            }
+            BulkErrAction::Retry => panic!("expected Fail"),
+        }
+
+        let forbidden = QuorixError::Forbidden {
+            reason: "denied".to_owned(),
+        };
+        match classify_bulk_err(forbidden, true) {
+            BulkErrAction::Fail(err) => {
+                assert_eq!(err.status_code(), 403);
+                assert!(!err.to_string().contains("may have been executed"));
+            }
+            BulkErrAction::Retry => panic!("expected Fail"),
+        }
+
+        let unavailable = QuorixError::Typed {
+            status: 503,
+            error_type: "unavailable_shards_exception".to_owned(),
+            reason: "node down".to_owned(),
+            caused_by: None,
+        };
+        match classify_bulk_err(unavailable, true) {
+            BulkErrAction::Fail(err) => {
+                assert_eq!(err.status_code(), 503);
+                assert!(err.to_string().contains("may have been executed"));
+            }
+            BulkErrAction::Retry => panic!("expected Fail"),
+        }
+    }
+
+    struct HangingScroll;
+
+    impl ClusterByQuery for HangingScroll {
+        fn scroll_first(
+            &self,
+            _expr: &str,
+            _params: BTreeMap<String, String>,
+            _body: Vec<u8>,
+        ) -> quorix_common::BoxFuture<'_, QuorixResult<ClusterPage>> {
+            Box::pin(std::future::pending())
+        }
+
+        fn scroll_next(
+            &self,
+            _scroll_id: String,
+            _keep_alive: String,
+        ) -> quorix_common::BoxFuture<'_, QuorixResult<ClusterPage>> {
+            Box::pin(std::future::pending())
+        }
+
+        fn scroll_clear(&self, _scroll_id: String) -> quorix_common::BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+
+        fn bulk(
+            &self,
+            _params: BTreeMap<String, String>,
+            _ndjson: Vec<u8>,
+        ) -> quorix_common::BoxFuture<'_, QuorixResult<String>> {
+            Box::pin(async { Ok(String::new()) })
+        }
+
+        fn refresh(&self, _indices: Vec<String>) -> quorix_common::BoxFuture<'_, QuorixResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[test]
+    fn cluster_pager_cancels_hanging_scroll_immediately() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let handle = rt.handle().clone();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let mut pager = ClusterPager {
+            ops: Arc::new(HangingScroll),
+            handle,
+            expr: "idx".to_owned(),
+            params: BTreeMap::new(),
+            body: Vec::new(),
+            batch_size: 10,
+            base_keep_alive_ms: CLUSTER_SCROLL_KEEP_ALIVE_MS,
+            scroll_id: Some("m.s1".to_owned()),
+            cancel,
+        };
+        let res = std::thread::spawn(move || pager.next_page(false, Duration::ZERO))
+            .join()
+            .expect("join");
+        assert!(matches!(res, Err(QuorixError::TaskCancelled { .. })));
     }
 }

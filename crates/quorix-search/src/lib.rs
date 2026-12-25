@@ -46,12 +46,12 @@ pub use by_query::{
     ByQueryScanBatch, ByQueryService, ByQuerySourceDoc, ByQueryWriteOp, ByQueryWriteOutcome,
     ConflictsPolicy, DEFAULT_MAX_AUTO_SLICES, DEFAULT_REMOTE_CONNECT_TIMEOUT_MS,
     DEFAULT_REMOTE_SOCKET_TIMEOUT_MS, DEFAULT_SCROLL_KEEP_ALIVE, DEFAULT_SCROLL_SIZE,
-    DeleteByQueryRequest, DocTransformFn, HttpRemoteReindexClient, OpType, ParsedRemoteEndpoint,
-    ReindexDest, ReindexRequest, ReindexSource, RemoteReindexClient, RemoteScrollPage,
-    RemoteSourceConfig, RemoteWhitelist, RethrottleRegistry, RethrottleResponse,
+    DeleteByQueryRequest, DocTransformFn, HttpRemoteReindexClient, MAX_THROTTLE_WAIT_TIME, OpType,
+    ParsedRemoteEndpoint, ReindexDest, ReindexRequest, ReindexSource, RemoteReindexClient,
+    RemoteScrollPage, RemoteSourceConfig, RemoteWhitelist, RethrottleRegistry, RethrottleResponse,
     SliceExecutionSummary, SliceRef, SlicesSpec, TaskSubmittedResponse, ThrottleHandle,
     UNLIMITED_RPS, UpdateByQueryRequest, doc_in_slice, normalize_rps, plan_slices,
-    resolve_slice_count,
+    resolve_slice_count, wait_cancelled,
 };
 pub use collapse::keep_first_per_value;
 pub use coordinator::{

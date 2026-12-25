@@ -197,6 +197,59 @@ fn shards_object(
         .ok_or_else(|| internal("no shard counts"))
 }
 
+/// Constrains `query` to the matched `(index, ids)` subset while keeping `query` in `must`
+/// so BM25 scores and `_index` boundaries are preserved.
+fn wrap_terminate_after_filter(
+    query: &quorix_query::Query,
+    single_index: bool,
+    mut by_index: BTreeMap<String, Vec<String>>,
+) -> quorix_query::Query {
+    let filter = if single_index && by_index.len() == 1 {
+        let (_, values) = by_index.pop_first().expect("checked len == 1");
+        quorix_query::Query::Ids(quorix_query::IdsQuery { values, boost: 1.0 })
+    } else {
+        let per_index = by_index
+            .into_iter()
+            .map(|(index, values)| {
+                quorix_query::Query::Bool(quorix_query::BoolQuery {
+                    must: Vec::new(),
+                    filter: vec![
+                        quorix_query::Query::Term(quorix_query::TermQuery {
+                            field: "_index".to_owned(),
+                            value: quorix_query::TermValue::String(index),
+                            doc_freq: None,
+                            boost: 1.0,
+                        }),
+                        quorix_query::Query::Ids(quorix_query::IdsQuery { values, boost: 1.0 }),
+                    ],
+                    should: Vec::new(),
+                    must_not: Vec::new(),
+                    minimum_should_match: None,
+                    boost: 1.0,
+                })
+            })
+            .collect();
+        quorix_query::Query::Bool(quorix_query::BoolQuery {
+            must: Vec::new(),
+            filter: Vec::new(),
+            should: per_index,
+            must_not: Vec::new(),
+            minimum_should_match: Some(quorix_query::MinimumShouldMatch::Simple(
+                quorix_query::MsmSimple::Integer(1),
+            )),
+            boost: 1.0,
+        })
+    };
+    quorix_query::Query::Bool(quorix_query::BoolQuery {
+        must: vec![query.clone()],
+        filter: vec![filter],
+        should: Vec::new(),
+        must_not: Vec::new(),
+        minimum_should_match: None,
+        boost: 1.0,
+    })
+}
+
 fn skip_query_step(
     suggest_only: bool,
     has_scroll: bool,
@@ -291,6 +344,7 @@ pub(super) fn query(
         total_is_lower: false,
         max_score: None,
         timed_out: false,
+        terminated_early: false,
         shards: shards_object(total_shards, &failures)?,
         profile: None,
         aggs: None,
@@ -313,26 +367,28 @@ pub(super) fn query(
                 None
             } else {
                 let mut limited_request;
-                let query_req = if message.hybrid_fetch_depth.is_none()
+                let (terminated_early, query_req) = if message.hybrid_fetch_depth.is_none()
                     && !request.sort.is_empty()
                     && let Some(limit) = parsed.terminate_after.filter(|&limit| limit > 0)
                 {
                     let cap = usize::try_from(limit).unwrap_or(usize::MAX);
-                    let first_ids = engine.first_n_matching_ids(scope, &request.query, cap, sec)?;
-                    if first_ids.len() == cap {
+                    let (exceeded, by_index) =
+                        engine.first_n_matching_ids_by_index(scope, &request.query, cap, sec)?;
+                    if exceeded {
                         limited_request = request.clone();
-                        limited_request.query = quorix_query::Query::Ids(quorix_query::IdsQuery {
-                            values: first_ids,
-                            boost: 1.0,
-                        });
-                        &limited_request
+                        limited_request.query = wrap_terminate_after_filter(
+                            &request.query,
+                            scope.indices.len() == 1,
+                            by_index,
+                        );
+                        (true, &limited_request)
                     } else {
-                        request
+                        (false, request)
                     }
                 } else {
-                    request
+                    (false, request)
                 };
-                Some(engine.query_step(
+                let query_out = engine.query_step(
                     scope,
                     query_req,
                     parsed.post_filter.as_ref(),
@@ -341,7 +397,8 @@ pub(super) fn query(
                     scroll.is_some(),
                     global_stats.clone(),
                     message.hybrid_fetch_depth,
-                )?)
+                )?;
+                Some((terminated_early, query_out))
             };
             let aggs = aggs
                 .map(|tree| engine.partial_aggs(scope, request, tree, sec))
@@ -396,12 +453,13 @@ pub(super) fn query(
                 |spec, keys| run.top_hits_extras(request, spec, keys),
             )?);
         }
-        if let Some(found) = &mut found {
+        if let Some((terminated_early, found)) = &mut found {
             let TotalHits { value, relation } = found.total_hits;
             reply.total = value;
             reply.total_is_lower = relation == quorix_query::TotalHitsRelation::Gte;
             reply.max_score = found.max_score.map(f32::to_bits);
             reply.timed_out = found.timed_out;
+            reply.terminated_early = *terminated_early;
             reply.hits = std::mem::take(&mut found.hits);
             reply.hybrid_subqueries = found.hybrid_subqueries.take();
         }
@@ -409,7 +467,7 @@ pub(super) fn query(
             reply.profile = Some(profile(&run, request, body)?);
         }
         if let Some(keep_alive) = scroll
-            && let Some(found) = &found
+            && let Some((_, found)) = &found
         {
             let registered = Arc::new(AtomicBool::new(false));
             let state = ScrollState {
@@ -444,7 +502,7 @@ pub(super) fn query(
             reply.scroll = Some(engine.register_scroll(open_scope, keep_alive, cursor, sec)?);
             registered.store(true, std::sync::atomic::Ordering::Release);
         }
-        if let Some(found) = found.filter(|found| !found.candidates.is_empty()) {
+        if let Some((_, found)) = found.filter(|(_, found)| !found.candidates.is_empty()) {
             // The groups are expanded by the node that asked, over all nodes.
             let mut held_parsed = parsed.clone();
             if let Some(collapse) = &mut held_parsed.collapse {
@@ -545,6 +603,7 @@ fn scroll_page(
         total_is_lower: step.total_is_lower,
         max_score: state.max_score.map(f32::to_bits),
         timed_out: found.timed_out,
+        terminated_early: false,
         shards: shards_object(state.shards_total, &failures)?,
         profile: None,
         suggest: None,
@@ -808,6 +867,7 @@ impl Plan {
         };
         let mut body = inner.body.clone();
         body.insert("query".to_owned(), query);
+        body.insert("search_pipeline".to_owned(), json!("_none"));
         if let Some(filter) = &self.post_filter {
             body.insert("post_filter".to_owned(), filter.clone());
         }
@@ -1525,5 +1585,40 @@ mod tests {
         assert!(!raw_map.contains_key("version"));
         assert_eq!(raw_map.get("track_total_hits"), Some(&json!(true)));
         assert_eq!(raw_map.get("profile"), Some(&json!(true)));
+    }
+
+    #[test]
+    fn inner_body_disables_default_search_pipeline() {
+        let mut plan = refusal_plan("unused".to_owned(), 0);
+        plan.field = Some("group".to_owned());
+        let inner = InnerSearch {
+            name: "top".to_owned(),
+            body: Map::new(),
+        };
+        let bytes = plan.inner_body(&inner, &json!("a"));
+        let parsed: Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(parsed.get("search_pipeline"), Some(&json!("_none")));
+    }
+
+    #[test]
+    fn wrap_terminate_after_filter_preserves_query_scoring_and_index_scope() {
+        let base = quorix_query::Query::MatchAll(quorix_query::MatchAllQuery::default());
+        let one = BTreeMap::from([("idx-a".to_owned(), vec!["1".to_owned()])]);
+        let wrapped_one = wrap_terminate_after_filter(&base, true, one.clone());
+        let quorix_query::Query::Bool(b) = wrapped_one else {
+            panic!("expected bool");
+        };
+        assert_eq!(b.must, vec![base.clone()]);
+        assert!(matches!(b.filter.as_slice(), [quorix_query::Query::Ids(_)]));
+
+        let wrapped_multi = wrap_terminate_after_filter(&base, false, one);
+        let quorix_query::Query::Bool(b) = wrapped_multi else {
+            panic!("expected bool");
+        };
+        assert_eq!(b.must, vec![base]);
+        let [quorix_query::Query::Bool(disj)] = b.filter.as_slice() else {
+            panic!("expected index-scoped disjunction");
+        };
+        assert_eq!(disj.should.len(), 1);
     }
 }

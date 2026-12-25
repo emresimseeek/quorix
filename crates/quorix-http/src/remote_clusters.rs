@@ -305,9 +305,10 @@ pub fn parse_seed_endpoint(raw: &str) -> QuorixResult<ParsedSeed> {
         format!("http://{trimmed}")
     };
     let (scheme, host, port, path) = split_host(&candidate).ok_or_else(|| {
-        illegal(format!(
+        illegal(
             "remote cluster seed must be [http(s)://]host:port(/prefix)? but was invalid"
-        ))
+                .to_string(),
+        )
     })?;
     let scheme = scheme.to_ascii_lowercase();
     if scheme != "http" && scheme != "https" {
@@ -437,7 +438,7 @@ pub(crate) fn sync_from_settings(
 ) {
     let static_configs = runtime.static_configs_snapshot();
     let global_connect =
-        stored_text(settings, "cluster.remote.connect").map_or(true, |v| v != "false");
+        stored_text(settings, "cluster.remote.connect").is_none_or(|v| v != "false");
     let global_max_conns = stored_text(settings, "cluster.remote.connections_per_cluster")
         .and_then(|v| v.trim().parse::<u32>().ok())
         .filter(|n| *n > 0);
@@ -804,7 +805,7 @@ impl RemoteHttpError {
 
 fn consume_response_bytes(budget: &AtomicUsize, len: usize) -> bool {
     budget
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
             left.checked_sub(len)
         })
         .is_ok()
@@ -1007,6 +1008,7 @@ fn map_status_error(alias: &str, status: u16) -> (RemoteHttpError, &'static str)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn call_remote_json(
     registry: &RemoteClusterRegistry,
     runtime: &RemoteClusterRuntime,

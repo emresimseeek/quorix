@@ -53,6 +53,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `_update_by_query` with `ctx.op = "delete"` now sends `if_seq_no` and `if_primary_term` on single-node deletes so a
+  document modified between read and delete fails with a version conflict instead of being lost.
+- `_reindex` now resolves a destination multi-index write alias or data stream to its active write index before
+  checking for self-reindex, refusing runs that write into an index they are reading from.
 - `_explain`, `explain: true` and `_validate/query?explain=true` describe a query as OpenSearch does: each clause says
   whether it matched, functions show their filters, weights and limits, nested and joined queries show the child that
   scores, and the parts add up to the score of the hit ([#83](https://github.com/emresimseeek/quorix/issues/83)).

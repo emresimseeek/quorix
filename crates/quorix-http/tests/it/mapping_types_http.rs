@@ -138,7 +138,7 @@ async fn mapping_http_round_trip_and_flat_object_limit() {
                 "price": { "type": "scaled_float", "scaling_factor": 100.0 },
                 "env": { "type": "constant_keyword", "value": "prod" },
                 "pat": { "type": "wildcard" },
-                "tokens": { "type": "token_count" },
+                "tokens": { "type": "token_count", "analyzer": "standard" },
                 "ver": { "type": "version" },
                 "blob": { "type": "binary", "doc_values": true },
                 "win": { "type": "integer_range" },

@@ -98,6 +98,8 @@ struct RawScrollId<'a> {
 struct RawPage<'a> {
     #[serde(rename = "_scroll_id")]
     scroll_id: Option<&'a str>,
+    #[serde(default)]
+    timed_out: bool,
     #[serde(rename = "_shards", borrow)]
     shards: Option<RawShards<'a>>,
     #[serde(borrow)]
@@ -260,6 +262,7 @@ fn parse_cluster_page(bytes: &[u8], node_prefix: Option<&NodeId>) -> QuorixResul
         scroll_id,
         docs,
         total,
+        timed_out: page.timed_out,
     })
 }
 
@@ -276,6 +279,21 @@ struct NodeByQuery {
     base: NodeHttpRequest,
 }
 
+fn choose_scroll_node(
+    me: &NodeId,
+    copies: &[super::placement::IndexCopies],
+    order: &[NodeId],
+    local_fresh: bool,
+    present: impl Fn(&NodeId) -> bool,
+) -> Option<NodeId> {
+    let excluded: &[NodeId] = if local_fresh {
+        &[]
+    } else {
+        std::slice::from_ref(me)
+    };
+    read_node(me, copies, order, 0, present, excluded)
+}
+
 impl ClusterByQuery for NodeByQuery {
     fn scroll_first(
         &self,
@@ -286,17 +304,22 @@ impl ClusterByQuery for NodeByQuery {
         let expr = expr.to_owned();
         params.remove("size");
         Box::pin(async move {
+            let me = self.runner.me().clone();
+            let lease = Duration::from_millis(
+                self.runner
+                    .core
+                    .settings
+                    .raft_timing
+                    .election_timeout_max_ms,
+            );
+            let local_fresh = self.runner.core.is_caught_up()
+                && crate::cluster::write_gate::check_lease(&self.runner.core, lease).is_ok();
             let (single, copies) = {
                 let state = self.runner.core.state();
                 let copies = copies_of(&state, Some(&expr));
-                let node = read_node(
-                    self.runner.me(),
-                    &copies,
-                    &state.data_order,
-                    0,
-                    |n| is_present(&state, n),
-                    &[],
-                );
+                let node = choose_scroll_node(&me, &copies, &state.data_order, local_fresh, |n| {
+                    is_present(&state, n)
+                });
                 (node, copies)
             };
             match single {
@@ -536,9 +559,12 @@ impl ClusterByQuery for NodeByQuery {
 impl ForwardingHandler {
     pub(super) async fn by_query_across(
         &self,
-        ctx: &HttpRequestContext,
+        ctx: &mut HttpRequestContext,
         kind: Kind,
     ) -> Response<FullBytesBody> {
+        if let Err(denied) = quorix_http::authorize_request(&self.engine, ctx) {
+            return error_response(&denied);
+        }
         let base = node_request(ctx, Self::call_timeout(Instant::now() + READ_WAIT));
         let runner = ForwardingHandler {
             inner: Arc::clone(&self.inner),
@@ -641,5 +667,42 @@ mod tests {
         let ns =
             parse_cluster_page(no_source, None).expect("delete path reads missing source as None");
         assert!(ns.docs[0].source.is_none());
+        assert!(!ns.timed_out);
+
+        let timed_out =
+            br#"{"timed_out":true,"_shards":{"failed":0},"hits":{"total":{"value":5},"hits":[]}}"#;
+        let to = parse_cluster_page(timed_out, None).expect("timed_out page");
+        assert!(to.timed_out);
+    }
+
+    #[test]
+    fn choose_scroll_node_skips_stale_local_coordinator() {
+        let n1 = NodeId::new("n1").unwrap();
+        let n2 = NodeId::new("n2").unwrap();
+        let copies = [super::super::placement::IndexCopies {
+            name: "idx-a".to_owned(),
+            primary: Some(n2.clone()),
+            in_sync: vec![n1.clone(), n2.clone()],
+            recovering: Vec::new(),
+        }];
+        let order = [n1.clone(), n2.clone()];
+        assert_eq!(
+            choose_scroll_node(&n1, &copies, &order, true, |_| true),
+            Some(n1.clone())
+        );
+        assert_eq!(
+            choose_scroll_node(&n1, &copies, &order, false, |_| true),
+            Some(n2)
+        );
+        let only_n1 = [super::super::placement::IndexCopies {
+            name: "idx-a".to_owned(),
+            primary: Some(n1.clone()),
+            in_sync: vec![n1.clone()],
+            recovering: Vec::new(),
+        }];
+        assert_eq!(
+            choose_scroll_node(&n1, &only_n1, &order, false, |_| true),
+            None
+        );
     }
 }

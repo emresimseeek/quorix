@@ -137,6 +137,12 @@ fn failed((status, value): Failed) -> Response<FullBytesBody> {
 /// The keys of a search that the merge of its pages reads.
 const MERGE_KEYS: [&str; 4] = ["sort", "size", "seq_no_primary_term", "version"];
 
+fn scroll_plan_params(saved: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut params = saved.clone();
+    params.insert("search_pipeline".to_owned(), "_none".to_owned());
+    params
+}
+
 /// The `_scroll_id` of a scroll whose first page `answered` gave.
 pub(super) fn scroll_id(
     search: &Search,
@@ -179,14 +185,18 @@ pub(super) fn scroll_id(
         l: failed,
         u: unassigned,
         b: Value::Object(body).to_string(),
-        q: search
-            .params
-            .iter()
-            .filter(|(key, _)| {
-                MERGE_KEYS.contains(&key.as_str()) || *key == "allow_partial_search_results"
-            })
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect(),
+        q: {
+            let mut params: BTreeMap<String, String> = search
+                .params
+                .iter()
+                .filter(|(key, _)| {
+                    MERGE_KEYS.contains(&key.as_str()) || *key == "allow_partial_search_results"
+                })
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            params.insert("search_pipeline".to_owned(), "_none".to_owned());
+            params
+        },
     }
     .encode()
 }
@@ -247,21 +257,16 @@ impl ForwardingHandler {
             )
         };
         let cursor = self.decode_id(id).ok_or_else(missing)?;
-        let mut plan = plan(
-            &self.engine,
-            None,
-            &cursor.o,
-            cursor.b.as_bytes(),
-            &cursor.q,
-        )
-        .ok_or_else(missing)?;
+        let params = scroll_plan_params(&cursor.q);
+        let mut plan = plan(&self.engine, None, &cursor.o, cursor.b.as_bytes(), &params)
+            .ok_or_else(missing)?;
         plan.count_every_hit();
         let deadline = started + READ_WAIT;
         let mut base = base.clone();
         base.timeout = Self::call_timeout(deadline);
         let search = Search {
             expr: Some(cursor.o.join(",")),
-            params: cursor.q.clone(),
+            params,
             body: Vec::new(),
         };
         let mut parts = Vec::new();
@@ -1054,6 +1059,25 @@ mod tests {
         assert_eq!(
             step_deadline(started, Some(Duration::MAX)).duration_since(started),
             READ_WAIT
+        );
+    }
+
+    #[test]
+    fn scroll_plan_params_disables_default_search_pipeline() {
+        let saved = BTreeMap::from([(
+            "allow_partial_search_results".to_owned(),
+            "false".to_owned(),
+        )]);
+        let params = scroll_plan_params(&saved);
+        assert_eq!(
+            params.get("search_pipeline").map(String::as_str),
+            Some("_none")
+        );
+        assert_eq!(
+            params
+                .get("allow_partial_search_results")
+                .map(String::as_str),
+            Some("false")
         );
     }
 }

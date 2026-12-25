@@ -1603,7 +1603,7 @@ mod tests {
             .rev()
             .map(|s| json!({"sort": [s.clone()]}))
             .collect();
-        let answers = vec![json!({"hits": {"hits": hits.drain(..).collect::<Vec<_>>()}})];
+        let answers = vec![json!({"hits": {"hits": std::mem::take(&mut hits)}})];
         let (merged, _) = merge_search(
             &answers,
             &json!({"sort": [{"f": "asc"}], "size": 50}),

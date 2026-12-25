@@ -36,7 +36,6 @@ use tokio::task::JoinHandle;
 
 #[derive(Debug, Clone)]
 struct SeenRequest {
-    method: String,
     target: String,
     authorization: Option<String>,
     body: String,
@@ -149,7 +148,7 @@ async fn read_http_request(socket: &mut TcpStream) -> Option<SeenRequest> {
     let mut lines = head.split("\r\n");
     let first = lines.next()?;
     let mut parts = first.split_whitespace();
-    let method = parts.next()?.to_owned();
+    let _method = parts.next()?;
     let target = parts.next()?.to_owned();
     let mut content_length = 0usize;
     let mut authorization = None;
@@ -173,7 +172,6 @@ async fn read_http_request(socket: &mut TcpStream) -> Option<SeenRequest> {
     let body_end = (body_start + content_length).min(buf.len());
     let body = String::from_utf8_lossy(&buf[body_start..body_end]).into_owned();
     Some(SeenRequest {
-        method,
         target,
         authorization,
         body,

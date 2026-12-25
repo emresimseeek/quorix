@@ -375,6 +375,25 @@ fn msearch_fallback_allowed(filtered: bool) -> Result<(), (u16, Value)> {
     }
 }
 
+/// Refuses an `_msearch` fallback to `run_across` when a search pipeline would run once per node.
+fn msearch_fallback_pipeline(
+    params: &BTreeMap<String, String>,
+    body: &Value,
+    default_pipeline: Option<&str>,
+) -> Result<(), (u16, Value)> {
+    let requested = params
+        .get("search_pipeline")
+        .map(String::as_str)
+        .or_else(|| body.get("search_pipeline").and_then(Value::as_str))
+        .or(default_pipeline);
+    if requested.is_some_and(|id| !id.is_empty() && id != "_none") {
+        return Err(refuse(
+            "a search pipeline cannot be used in _msearch when the search cannot run in steps across nodes",
+        ));
+    }
+    Ok(())
+}
+
 /// Time left before `deadline`, or `None` once it has been reached.
 fn remaining_budget(deadline: Instant, now: Instant) -> Option<Duration> {
     deadline
@@ -732,6 +751,9 @@ impl ForwardingHandler {
                 )
                 .await
             }
+            Kind::ValidateQuery => {
+                unreachable!("validate_query is not dispatched to remote clusters")
+            }
         };
         match result {
             Ok(bytes) => raw_json_response(200, bytes),
@@ -743,7 +765,7 @@ impl ForwardingHandler {
     /// one node. `None` when one node can answer, which then runs the request as before.
     pub(super) async fn read_split(
         &self,
-        ctx: &HttpRequestContext,
+        ctx: &mut HttpRequestContext,
         expr: Option<&str>,
     ) -> Option<Response<FullBytesBody>> {
         if !self.core.has_cluster() {
@@ -1063,7 +1085,10 @@ impl ForwardingHandler {
         Some(json_response(200, &json!({"docs": list})))
     }
 
-    async fn msearch_split(&self, ctx: &HttpRequestContext) -> Option<Response<FullBytesBody>> {
+    async fn msearch_split(&self, ctx: &mut HttpRequestContext) -> Option<Response<FullBytesBody>> {
+        if let Err(denied) = quorix_http::authorize_request(&self.engine, ctx) {
+            return Some(quorix_http::error_response(&denied));
+        }
         // This node reports what is wrong with a request that cannot be read.
         quorix_http::search_dsl::parse_msearch_items(&ctx.body).ok()?;
         let text = std::str::from_utf8(&ctx.body).ok()?;
@@ -1257,6 +1282,16 @@ impl ForwardingHandler {
                     }
                     // The fallback splits by index name, which would drop an alias filter.
                     if let Err(err) = msearch_fallback_allowed(*filtered) {
+                        stepped.push((position, Err(err)));
+                        continue;
+                    }
+                    // The fallback runs whole searches on every node, which would run a pipeline
+                    // once per node instead of once for the request.
+                    let names: Vec<String> = copies.iter().map(|c| c.name.clone()).collect();
+                    let default_pipeline = self.engine.resolve_default_search_pipeline(&names);
+                    if let Err(err) =
+                        msearch_fallback_pipeline(&search.params, body, default_pipeline.as_deref())
+                    {
                         stepped.push((position, Err(err)));
                         continue;
                     }
@@ -1492,8 +1527,21 @@ async fn call_local_kind(
                         .map_err(failed_to_error);
                 }
             }
-            if kind == Kind::Count && has_alias_filter(&runner.core.state(), local_expr.as_deref())
+            let parse_body = |bytes: &[u8]| -> quorix_common::QuorixResult<Value> {
+                if bytes.trim_ascii().is_empty() {
+                    Ok(json!({}))
+                } else {
+                    serde_json::from_slice(bytes).map_err(|err| {
+                        quorix_common::QuorixError::IllegalArgument {
+                            reason: err.to_string(),
+                        }
+                    })
+                }
+            };
+            let parsed: Value = if kind == Kind::Count
+                && has_alias_filter(&runner.core.state(), local_expr.as_deref())
             {
+                let parsed = parse_body(&fwd_body)?;
                 let search = Search {
                     expr: local_expr,
                     params: fwd_params,
@@ -1502,15 +1550,9 @@ async fn call_local_kind(
                 if let Some(found) = runner.count_in_steps(base, search, &copies).await {
                     return found.map_err(failed_to_error);
                 }
-            }
-            let parsed: Value = if fwd_body.trim_ascii().is_empty() {
-                json!({})
+                parsed
             } else {
-                serde_json::from_slice(&fwd_body).map_err(|err| {
-                    quorix_common::QuorixError::IllegalArgument {
-                        reason: err.to_string(),
-                    }
-                })?
+                parse_body(&fwd_body)?
             };
             run_across(&runner.core, kind, base, &query, &parsed, &copies)
                 .await
@@ -1744,5 +1786,33 @@ mod tests {
         let mut near_max = usize::MAX - 2;
         assert!(!track_answer_bytes(&mut near_max, 3, usize::MAX));
         assert_eq!(near_max, usize::MAX - 2);
+    }
+
+    #[test]
+    fn msearch_fallback_refuses_active_search_pipelines() {
+        let empty = BTreeMap::new();
+        assert_eq!(msearch_fallback_pipeline(&empty, &json!({}), None), Ok(()));
+        assert_eq!(
+            msearch_fallback_pipeline(&empty, &json!({}), Some("_none")),
+            Ok(())
+        );
+        assert_eq!(
+            msearch_fallback_pipeline(&empty, &json!({"search_pipeline": "_none"}), Some("def")),
+            Ok(())
+        );
+        let with_param = BTreeMap::from([("search_pipeline".to_owned(), "p1".to_owned())]);
+        assert_eq!(
+            msearch_fallback_pipeline(&with_param, &json!({}), None).map_err(|(s, _)| s),
+            Err(400)
+        );
+        assert_eq!(
+            msearch_fallback_pipeline(&empty, &json!({"search_pipeline": "p2"}), None)
+                .map_err(|(s, _)| s),
+            Err(400)
+        );
+        assert_eq!(
+            msearch_fallback_pipeline(&empty, &json!({}), Some("def")).map_err(|(s, _)| s),
+            Err(400)
+        );
     }
 }

@@ -516,7 +516,7 @@ impl ForwardingHandler {
 
     async fn read(
         &self,
-        ctx: HttpRequestContext,
+        mut ctx: HttpRequestContext,
         indices: Option<String>,
         cursor: Option<IdKind>,
     ) -> Response<FullBytesBody> {
@@ -536,7 +536,7 @@ impl ForwardingHandler {
         }
         if ((group == "search" && cursor == Some(IdKind::Scroll))
             || group == "asynchronous_search.search")
-            && let Some(response) = self.read_split(&ctx, indices.as_deref()).await
+            && let Some(response) = self.read_split(&mut ctx, indices.as_deref()).await
         {
             return response;
         }
@@ -582,11 +582,11 @@ impl ForwardingHandler {
                 }
             };
             if needs_cluster {
-                return self.by_query_across(&ctx, kind).await;
+                return self.by_query_across(&mut ctx, kind).await;
             }
         }
         if cursor.is_none()
-            && let Some(response) = self.read_split(&ctx, indices.as_deref()).await
+            && let Some(response) = self.read_split(&mut ctx, indices.as_deref()).await
         {
             return response;
         }
@@ -1007,31 +1007,51 @@ impl ForwardingHandler {
                     Settled::Done { answered, took: t } => {
                         took = took.max(t);
                         for (p, mut item) in positions.iter().copied().zip(answered) {
-                            if unclear.contains_key(&p)
-                                && let Some(line) = lines.get(&p)
-                            {
+                            if let Some(first) = unclear.get(&p) {
                                 let status = bulk::item_status(&item);
-                                let stream = actions[p]
-                                    .index
-                                    .as_deref()
-                                    .and_then(|name| stream_index(&state, name));
-                                if status == Some(409)
-                                    && !found.contains(&p)
-                                    && let Some(again) =
-                                        bulk::line_as_index(line, stream.as_deref())
+                                let action_line = lines.get(&p).map_or_else(
+                                    || text.get(actions[p].line.clone()).unwrap_or(""),
+                                    String::as_str,
+                                );
+                                if let Some(sent_seq) = bulk::if_seq_no_of(action_line)
+                                    && (status == Some(409)
+                                        || (actions[p].op == "delete" && status == Some(404)))
+                                    && bulk::conflict_may_be_own_write(sent_seq, &item)
                                 {
-                                    // The first try had arrived. Writing the document again makes
-                                    // sure that every copy has it before the client hears so.
-                                    found.insert(p);
-                                    lines.insert(p, again);
-                                    retry = true;
+                                    items[p] = Some(bulk::failed_item(
+                                        &actions[p],
+                                        503,
+                                        "unavailable_shards_exception",
+                                        &format!(
+                                            "{}; write may have been executed",
+                                            first.err.reason
+                                        ),
+                                    ));
                                     continue;
                                 }
-                                if status == Some(200) {
-                                    item = repeat::as_created(&item);
-                                }
-                                if found.contains(&p) {
-                                    item = item.replacen("\"index\"", "\"create\"", 1);
+                                if let Some(line) = lines.get(&p) {
+                                    let stream = actions[p]
+                                        .index
+                                        .as_deref()
+                                        .and_then(|name| stream_index(&state, name));
+                                    if status == Some(409)
+                                        && !found.contains(&p)
+                                        && let Some(again) =
+                                            bulk::line_as_index(line, stream.as_deref())
+                                    {
+                                        // The first try had arrived. Writing the document again makes
+                                        // sure that every copy has it before the client hears so.
+                                        found.insert(p);
+                                        lines.insert(p, again);
+                                        retry = true;
+                                        continue;
+                                    }
+                                    if status == Some(200) {
+                                        item = repeat::as_created(&item);
+                                    }
+                                    if found.contains(&p) {
+                                        item = item.replacen("\"index\"", "\"create\"", 1);
+                                    }
                                 }
                             }
                             items[p] = Some(item);
