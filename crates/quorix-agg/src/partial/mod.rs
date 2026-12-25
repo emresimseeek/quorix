@@ -298,14 +298,11 @@ pub fn supports_partial(tree: &AggTree) -> Result<(), String> {
 /// collects sub-aggregations.
 fn is_supported(spec: &AggSpec) -> bool {
     match &spec.kind {
-        AggKind::Metric(metric) => match metric {
-            // Its pipelines run on a level of their own.
-            MetricAggSpec::VariableWidthHistogram(_) => spec
-                .sub_aggs
-                .iter()
-                .all(|(_, sub)| !matches!(sub.kind, AggKind::Pipeline(_))),
-            _ => true,
-        },
+        // Its pipelines run on a level of their own.
+        AggKind::Metric(MetricAggSpec::VariableWidthHistogram(_)) => spec
+            .sub_aggs
+            .iter()
+            .all(|(_, sub)| !matches!(sub.kind, AggKind::Pipeline(_))),
         AggKind::Terms(s) => s.script.is_none() || spec.sub_aggs.is_empty(),
         AggKind::Histogram(s) => s.script.is_none() || spec.sub_aggs.is_empty(),
         _ => true,
@@ -1140,7 +1137,6 @@ mod tests {
         );
     }
 
-    #[test]
     #[test]
     fn supports_partial_allows_scripted_metrics_and_leaf_buckets_only() {
         let allowed = crate::parser::parse_aggs(

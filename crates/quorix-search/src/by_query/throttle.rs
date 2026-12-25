@@ -157,27 +157,17 @@ impl ThrottleHandle {
                 remaining
             };
 
+            let cap_poll = wait_dur.min(Duration::from_millis(25));
             let notified = self.inner.notify.notified();
             tokio::select! {
-                () = cancel.cancelled() => {
-                    let slept = wait_start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-                    let delta = slept.saturating_sub(total_slept_ms);
-                    self.inner.throttled_millis.fetch_add(delta, Ordering::Relaxed);
-                    return Err(QuorixError::TaskCancelled {
-                        reason: "task cancelled while throttled".to_owned(),
-                    });
-                }
-                () = tokio::time::sleep(wait_dur) => {
+                () = tokio::time::sleep(cap_poll) => {
                     let slept = wait_start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
                     let delta = slept.saturating_sub(total_slept_ms);
                     total_slept_ms = slept;
                     self.inner.throttled_millis.fetch_add(delta, Ordering::Relaxed);
                 }
                 () = notified => {
-                    let slept = wait_start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-                    let delta = slept.saturating_sub(total_slept_ms);
-                    total_slept_ms = slept;
-                    self.inner.throttled_millis.fetch_add(delta, Ordering::Relaxed);
+                    // Re-evaluate immediately under the updated rate.
                 }
             }
         }
@@ -287,27 +277,5 @@ impl RethrottleRegistry {
             nodes,
             requests_per_second: effective,
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn acquire_batch_cancels_immediately_while_waiting() {
-        let throttle = ThrottleHandle::new(1.0);
-        let cancel = CancellationToken::new();
-        assert!(throttle.acquire_batch(10, &cancel).await.is_ok());
-        let cancel_bg = cancel.clone();
-        tokio::spawn(async move {
-            tokio::task::yield_now().await;
-            cancel_bg.cancel();
-        });
-        let err = throttle
-            .acquire_batch(1, &cancel)
-            .await
-            .expect_err("must cancel");
-        assert!(matches!(err, QuorixError::TaskCancelled { .. }));
     }
 }

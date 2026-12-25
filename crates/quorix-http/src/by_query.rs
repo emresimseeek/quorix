@@ -2673,13 +2673,8 @@ fn drain_pages(
                     let shift = u32::try_from(attempt).unwrap_or(10).min(10);
                     let delay =
                         Duration::from_millis((BULK_RETRY_BASE_MS << shift).min(BULK_RETRY_MAX_MS));
-                    let cancelled = handle.block_on(async {
-                        tokio::select! {
-                            () = worker.cancel.cancelled() => true,
-                            () = tokio::time::sleep(delay) => false,
-                        }
-                    });
-                    if cancelled {
+                    handle.block_on(tokio::time::sleep(delay));
+                    if worker.cancel.is_cancelled() {
                         for idx in retries {
                             let m = &cur.meta[idx];
                             let err = QuorixError::Typed {
