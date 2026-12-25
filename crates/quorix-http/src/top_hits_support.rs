@@ -2,29 +2,17 @@
 
 use serde_json::Value;
 
-/// The explanation of the user's query alone: the second search wraps it in a `bool` whose
-/// first clause is that query, so the wrapper's own line is dropped.
-pub(crate) fn explained_query(explanation: &Value) -> Value {
-    let described = |v: &Value| {
-        v.get("description")
+/// For a request without a query on an index with nested fields, the root filter shows up as
+/// `FieldExistsQuery [field=_primary_term]`; OpenSearch shows `*:*`.
+pub(crate) fn explained_query(explanation: &Value, has_query: bool) -> Value {
+    let described = !has_query
+        && explanation
+            .get("description")
             .and_then(Value::as_str)
             .is_some_and(|d| d.contains("FieldExistsQuery [field=_primary_term]"))
-    };
-    // A request without a query matches everything; that query is shown as `*:*`.
-    if described(explanation) {
+        && explanation.get("value").and_then(Value::as_f64) == Some(1.0);
+    if described {
         return serde_json::json!({"value": 1.0, "description": "*:*", "details": []});
-    }
-    let wrapper = explanation.get("description").and_then(Value::as_str) == Some("sum of:");
-    if wrapper
-        && let Some(first) = explanation
-            .get("details")
-            .and_then(Value::as_array)
-            .and_then(|d| d.first())
-    {
-        if described(first) {
-            return serde_json::json!({"value": 1.0, "description": "*:*", "details": []});
-        }
-        return first.clone();
     }
     explanation.clone()
 }
@@ -35,14 +23,26 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn wrapper_line_is_dropped() {
-        let inner = json!({"value": 1.5, "description": "weight(t:a in 1)", "details": []});
-        let wrapped = json!({
+    fn root_filter_becomes_match_all_only_without_a_query() {
+        let root_filter = json!({
+            "value": 1.0,
+            "description": "ConstantScore(FieldExistsQuery [field=_primary_term])",
+            "details": []
+        });
+        assert_eq!(
+            explained_query(&root_filter, false),
+            json!({"value": 1.0, "description": "*:*", "details": []})
+        );
+        assert_eq!(explained_query(&root_filter, true), root_filter);
+
+        let real_bool = json!({
             "value": 1.5,
             "description": "sum of:",
-            "details": [inner.clone(), {"value": 0.0, "description": "ids", "details": []}]
+            "details": [
+                {"value": 1.5, "description": "weight(t:a in 1)", "details": []},
+                {"value": 0.0, "description": "match on required clause, product of:", "details": []}
+            ]
         });
-        assert_eq!(explained_query(&wrapped), inner);
-        assert_eq!(explained_query(&inner), inner);
+        assert_eq!(explained_query(&real_bool, true), real_bool);
     }
 }

@@ -2256,7 +2256,8 @@ impl SearchRun<'_> {
                 "track_total_hits": false,
                 "version": spec.version,
                 "seq_no_primary_term": spec.seq_no_primary_term,
-                "explain": spec.explain,
+                // Explanations run on the request query below, without the `_id` filter.
+                "explain": false,
             });
             for (key, value) in [
                 ("highlight", raw(&spec.highlight)),
@@ -2284,8 +2285,8 @@ impl SearchRun<'_> {
             let in_ids = quorix_query::parse_query_dsl(
                 &serde_json::json!({"ids": {"values": part}}).to_string(),
             )?;
-            // Highlights and explanations are computed for the query of the search.
-            let (must, filter) = if self.parsed.has_query || spec.explain {
+            // Highlights are computed for the query of the search.
+            let (must, filter) = if self.parsed.has_query {
                 (vec![request.query.clone()], vec![in_ids])
             } else {
                 (Vec::new(), vec![request.query.clone(), in_ids])
@@ -2305,6 +2306,37 @@ impl SearchRun<'_> {
                 ..*self
             };
             let page = run.execute(&inner, None, false, keep_result)?;
+            let explanations: std::collections::HashMap<&str, serde_json::Value> = if spec.explain {
+                let docs: Vec<(usize, u32)> = page
+                    .result
+                    .response
+                    .hits
+                    .iter()
+                    .map(|h| (h.segment_index, h.doc_id))
+                    .collect();
+                let explained = self
+                    .engine
+                    .explain_search_hits(self.scope, request, &docs, self.sec)?;
+                page.result
+                    .response
+                    .hits
+                    .iter()
+                    .zip(explained)
+                    .map(|(hit, exp)| {
+                        let value =
+                            serde_json::to_value(&exp).map_err(|err| QuorixError::Internal {
+                                reason: format!("failed to render top hit explanation: {err}"),
+                                caused_by: None,
+                            })?;
+                        Ok((
+                            hit.id.as_str(),
+                            crate::top_hits_support::explained_query(&value, self.parsed.has_query),
+                        ))
+                    })
+                    .collect::<QuorixResult<_>>()?
+            } else {
+                std::collections::HashMap::new()
+            };
             let mut bytes = Vec::with_capacity(256);
             write_hits(&mut bytes, &page.result, true);
             let hits = serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|err| {
@@ -2325,21 +2357,25 @@ impl SearchRun<'_> {
                     "highlight",
                     "fields",
                     "inner_hits",
-                    "_explanation",
                     "_version",
                     "_seq_no",
                     "_primary_term",
-                    "_shard",
-                    "_node",
                 ] {
                     if let Some(value) = item.get(key) {
-                        let value = if key == "_explanation" {
-                            crate::top_hits_support::explained_query(value)
-                        } else {
-                            value.clone()
-                        };
-                        extra.insert(key.to_owned(), value);
+                        extra.insert(key.to_owned(), value.clone());
                     }
+                }
+                if let Some(value) = explanations.get(id) {
+                    extra.insert("_explanation".to_owned(), value.clone());
+                    let shard = self.engine.shard_of_document(index, id);
+                    extra.insert(
+                        "_shard".to_owned(),
+                        serde_json::json!(format!("[{index}][{shard}]")),
+                    );
+                    extra.insert(
+                        "_node".to_owned(),
+                        serde_json::json!(self.engine.local_node().id.as_str()),
+                    );
                 }
                 found.insert(
                     TopHitKey {

@@ -535,6 +535,13 @@ async fn aggregations_over_three_nodes_are_those_of_one_node() {
         if name != "a pipeline without its aggregation" {
             assert_eq!(wanted.0, 200, "[{name}] on one node: {}", wanted.1);
         }
+        if name == "decorated top_hits" {
+            assert!(
+                wanted.1.contains("\"description\":\"*:*\""),
+                "[{name}] on one node: {}",
+                wanted.1
+            );
+        }
         // Its moments are rounded in the order in which the shards are merged.
         let rounded = name.starts_with("matrix_stats") && found.0 == wanted.0 && {
             let read = |text: &str| serde_json::from_str::<Value>(&text.replacen("{,", "{", 1));

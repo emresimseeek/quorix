@@ -10213,6 +10213,81 @@ impl SingleNodeEngine {
         )
     }
 
+    /// Explains how the query of `request` scores each `(segment_index, doc_id)` of `scope`.
+    pub(crate) fn explain_search_hits(
+        &self,
+        scope: &SearchScope,
+        request: &SearchRequest,
+        docs: &[(usize, u32)],
+        sec: &SecurityContext,
+    ) -> QuorixResult<Vec<quorix_search::ScoreExplanation>> {
+        if docs.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !request.derived.is_empty() {
+            let wrapped = self.with_derived_overlays(Arc::new(scope.clone()), &request.derived);
+            let mut inner = request.clone();
+            inner.derived.clear();
+            return self.explain_search_hits(&wrapped, &inner, docs, sec);
+        }
+        let analyzers = self.analyzers_for_targets(&scope.indices);
+        let mut req = self.request_for_target(scope, 0, request, &analyzers, sec)?;
+        req.query = self.rewrite_neural_for_search(&req.query, true)?;
+        let seg_refs: Vec<&dyn SegmentReader> =
+            scope.snapshot.segments.iter().map(AsRef::as_ref).collect();
+        let plan = quorix_query::PreparedShardPlan::prepare_unfolded(
+            &req.query, &seg_refs, &seg_refs, sec, &analyzers, req.bm25,
+        )?;
+        let cancel = CancellationToken::new();
+        let mut scores = vec![None; docs.len()];
+        let mut windows: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+        for (pos, &(seg_idx, doc_id)) in docs.iter().enumerate() {
+            windows
+                .entry((seg_idx, doc_id as usize / quorix_query::MICRO_BATCH_DOCS))
+                .or_default()
+                .push(pos);
+        }
+        for ((seg_idx, window), positions) in windows {
+            let Some(segment) = scope.snapshot.segments.get(seg_idx) else {
+                continue;
+            };
+            plan.eval_segment_window_range_public(
+                segment.as_ref(),
+                seg_idx,
+                window,
+                window + 1,
+                sec,
+                &analyzers,
+                &cancel,
+                true,
+                |_base_doc, mask, window_scores| {
+                    for &pos in &positions {
+                        let rel = docs[pos].1 as usize % quorix_query::MICRO_BATCH_DOCS;
+                        if mask.is_set(rel) {
+                            scores[pos] = Some(window_scores.0[rel]);
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        Ok(docs
+            .iter()
+            .zip(scores)
+            .map(|(&(seg_idx, doc_id), score)| {
+                quorix_search::explain_document(
+                    &plan,
+                    scope.snapshot.segments[seg_idx].as_ref(),
+                    doc_id,
+                    score,
+                    None,
+                    sec,
+                    &analyzers,
+                )
+            })
+            .collect())
+    }
+
     /// The phase times of the searches this node received.
     pub fn request_stats(&self) -> &crate::request_phases::RequestStats {
         &self.request_stats

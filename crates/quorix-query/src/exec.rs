@@ -10279,6 +10279,14 @@ impl PreparedShardPlan {
             .copied()
     }
 
+    /// Returns the cached shard-level or DFS `(field_stats, idf_sum)` for a span query, if present.
+    #[must_use]
+    pub fn cached_span_stats(&self, q: &crate::dsl::SpanQuery) -> Option<(ShardFieldStats, f64)> {
+        self.term_stat_cache
+            .get(&(crate::span::span_sum_key(q), Vec::new()))
+            .map(|&(fs, bits)| (fs, f64::from_bits(bits)))
+    }
+
     /// Whole-segment match set of this plan as a bitset of live, DLS-permitted documents, built
     /// from the cached filter bitsets without evaluating any window.
     ///
