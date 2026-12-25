@@ -569,7 +569,8 @@ async fn node_sync_waiter_limit_returns_429_above_connector_client_config() {
                     let ent = Arc::clone(&ent);
                     let rel = Arc::clone(&rel);
                     async move {
-                        ent.notify_waiters();
+                        // `notify_one` is kept until somebody waits, so the order does not matter.
+                        ent.notify_one();
                         rel.notified().await;
                         Ok::<_, Infallible>(
                             Response::builder()
@@ -642,7 +643,7 @@ async fn node_sync_waiter_limit_returns_429_above_connector_client_config() {
         .expect_err("second sync waiter must get 429");
     assert_eq!(err.status_code(), 429);
 
-    release.notify_waiters();
+    release.notify_one();
     assert_eq!(first.await.expect("join").expect("ok").len(), 1);
     srv.shutdown_handle().shutdown();
 }

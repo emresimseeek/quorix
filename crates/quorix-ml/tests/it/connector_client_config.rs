@@ -497,7 +497,8 @@ async fn max_connection_and_node_limit_both_enforce_ceiling() {
                             let cur = in_f.fetch_add(1, Ordering::SeqCst) + 1;
                             pk.fetch_max(cur, Ordering::SeqCst);
                             if cur == expected_peak {
-                                rch.notify_waiters();
+                                // Kept until the test waits for it.
+                                rch.notify_one();
                             }
                             rel.notified().await;
                             in_f.fetch_sub(1, Ordering::SeqCst);
