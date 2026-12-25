@@ -763,10 +763,7 @@ pub fn discover_merged_schema(
 /// security/alias filters, or a remote per-unit batch source.
 enum TableSource {
     Local(Vec<Arc<dyn SegmentReader>>),
-    Multi {
-        members: Vec<LocalIndexMember>,
-        expose_index_col: bool,
-    },
+    Multi { members: Vec<LocalIndexMember> },
     Remote(Arc<dyn crate::remote_scan::RemoteUnitSource>),
 }
 
@@ -871,10 +868,7 @@ impl QuorixTableProvider {
             .collect();
         let schema = discover_merged_schema(&member_schemas, expose_index_col)?;
         Ok(Self {
-            source: TableSource::Multi {
-                members,
-                expose_index_col,
-            },
+            source: TableSource::Multi { members },
             security,
             multi_value_fields,
             base_query: None,
@@ -1079,10 +1073,7 @@ impl QuorixTableProvider {
                 Ok(Arc::new(self.build_scan_exec(projection, filters, limit)?)
                     as Arc<dyn ExecutionPlan>)
             }
-            TableSource::Multi {
-                members,
-                expose_index_col: _,
-            } => {
+            TableSource::Multi { members } => {
                 let (projected_schema, pushed_filters) =
                     self.project_and_push_filters(projection, filters)?;
                 let doc_value_fields = self

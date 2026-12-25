@@ -560,11 +560,8 @@ async fn op_sql_query(
     let show_tables = matches!(plan, LogicalPlan::ShowTables { .. });
     let describe_all = matches!(
         &plan,
-        LogicalPlan::DescribeTables { pattern: None }
-            | LogicalPlan::DescribeTables {
-                pattern: Some(pat),
-                ..
-            } if pat.contains('%')
+        LogicalPlan::DescribeTables { pattern, .. }
+            if pattern.as_ref().is_none_or(|p| p.contains('%'))
     );
     let expose_index_col = !show_tables && !describe_all && plan_mentions_index_col_sql(&plan);
     let executor = QuorixSqlExecutor::new();
