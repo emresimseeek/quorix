@@ -13,7 +13,7 @@ use std::time::Duration;
 use quorix_common::{BoxFuture, NodeId, QuorixError, QuorixResult, SecurityContext};
 use quorix_http::by_query::{ClusterByQuery, ClusterPage, Kind, SourceDoc};
 use quorix_http::cluster_service::NodeHttpRequest;
-use quorix_http::remote_search::{PEER_HEADER, STEP_HEADER};
+use quorix_http::remote_search::{PEER_HEADER, STEP_HEADER, UNITS_HEADER};
 use quorix_http::{Bytes, FullBytesBody, HttpRequestContext, Response, error_response};
 use quorix_index::FlakeIdGenerator;
 use serde::Deserialize;
@@ -43,6 +43,7 @@ fn clean_headers(base: &NodeHttpRequest, content_type: Option<&str>) -> Vec<(Str
                 "accept-encoding",
                 STEP_HEADER,
                 PEER_HEADER,
+                UNITS_HEADER,
             ]
             .iter()
             .any(|dropped| name.eq_ignore_ascii_case(dropped))

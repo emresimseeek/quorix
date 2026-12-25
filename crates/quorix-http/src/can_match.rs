@@ -343,6 +343,28 @@ pub(crate) fn matches_nothing(
     Ok(view.rewrites_to_nothing(query))
 }
 
+/// Whether `query` cannot match any document in the already opened `scope` of `index`.
+pub(crate) fn matches_nothing_in_scope(
+    engine: &SingleNodeEngine,
+    index: &str,
+    scope: &SearchScope,
+    query: &Query,
+    sec: &SecurityContext,
+) -> QuorixResult<bool> {
+    // The answer must not tell that hidden documents exist.
+    if hides_something(sec, index) {
+        return Ok(true);
+    }
+    let state = engine.store.current_state();
+    let view = IndexView {
+        segments: scope.snapshot.segments.iter().map(|s| s.as_ref()).collect(),
+        readers: scope.snapshot.readers.iter().map(|r| r.as_ref()).collect(),
+        mapping: state.index_by_name(index).map(|meta| &meta.mapping),
+        sec,
+    };
+    Ok(view.rewrites_to_nothing(query))
+}
+
 /// Pre-filters `scope` to the indices that may match `input`, returning both the kept positions
 /// and the number of skipped shards. At least one index is always kept so the search produces a
 /// valid empty result when every index is disjoint.

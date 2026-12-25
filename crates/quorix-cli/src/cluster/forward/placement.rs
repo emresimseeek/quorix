@@ -1,9 +1,10 @@
 //! Choosing nodes from the cluster state.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use quorix_common::{
-    ClusterState, IndexMetadata, IndexUuid, NodeId, QuorixError, QuorixResult, SecurityContext,
+    ClusterNode, ClusterState, IndexMetadata, IndexUuid, NodeId, QuorixError, QuorixResult,
+    SecurityContext, wildcard_match,
 };
 use quorix_index::{TargetOptions, resolve_targets};
 
@@ -303,6 +304,423 @@ pub fn is_split_target(state: &ClusterState, name: &str) -> bool {
 #[must_use]
 pub fn write_index(state: &ClusterState, name: &str) -> Option<Result<String, ()>> {
     write_index_ref(state, name).map(|res| res.map(str::to_owned))
+}
+
+/// Copies of one physical allocation unit participating in a search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitTarget {
+    /// Concrete index name.
+    pub index: String,
+    /// Physical shard unit (`0` for whole indices).
+    pub shard: u32,
+    /// `true` when the index uses per-shard allocation units.
+    pub split: bool,
+    /// Primary node of the unit.
+    pub primary: Option<NodeId>,
+    /// Nodes holding an in-sync copy of the unit.
+    pub in_sync: Vec<NodeId>,
+    /// `true` when the unit has no placement yet (older cluster state).
+    pub unplaced: bool,
+}
+
+impl UnitTarget {
+    fn serves_in_sync(&self, node: &NodeId) -> bool {
+        self.unplaced || self.in_sync.contains(node)
+    }
+}
+
+/// Units assigned to one node for a read step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitPart {
+    /// Node that answers for these units.
+    pub node: NodeId,
+    /// Concrete indices in request order (deduplicated).
+    pub indices: Vec<String>,
+    /// Selected units per split index (empty for whole indices).
+    pub units: BTreeMap<String, Vec<u32>>,
+}
+
+/// Parsed `preference` parameter controlling copy selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchPreference {
+    /// Own node first, then rotated cluster order.
+    Default,
+    /// Prefer the local node, falling back to other usable nodes.
+    Local,
+    /// Restrict execution to the local node only.
+    OnlyLocal,
+    /// Restrict execution to nodes matching any selector (`id`, `name`, or `attr:value`).
+    OnlyNodes(Vec<String>),
+    /// Prefer nodes matching any selector, falling back to other usable nodes.
+    PreferNodes(Vec<String>),
+    /// Prefer primary copies, falling back to any in-sync copy.
+    PrimaryFirst,
+    /// Restrict execution to primary copies.
+    Primary,
+    /// Prefer non-primary copies, falling back to any in-sync copy.
+    ReplicaFirst,
+    /// Restrict execution to non-primary copies.
+    Replica,
+    /// Rotate across cluster order without favoring `me`.
+    Randomize,
+    /// Custom string: always pick the same copy for the same `(text, index, shard)`.
+    Custom(String),
+}
+
+/// Splits an optional `preference` query value into optional `_shards:` list and copy policy.
+#[must_use]
+pub fn parse_preference(raw: Option<&str>) -> (Option<BTreeSet<u32>>, SearchPreference) {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (None, SearchPreference::Default);
+    };
+    let (shards, rest) = if let Some(after) = raw.strip_prefix("_shards:") {
+        let (list, inner) = match after.split_once('|') {
+            Some((l, r)) => (l, r.trim()),
+            None => (after, ""),
+        };
+        let parsed: BTreeSet<u32> = list
+            .split(',')
+            .filter_map(|p| p.trim().parse::<u32>().ok())
+            .collect();
+        (Some(parsed), inner)
+    } else {
+        (None, raw)
+    };
+    let policy = match rest {
+        "" => SearchPreference::Default,
+        "_local" => SearchPreference::Local,
+        "_only_local" => SearchPreference::OnlyLocal,
+        "_primary" => SearchPreference::Primary,
+        "_primary_first" => SearchPreference::PrimaryFirst,
+        "_replica" => SearchPreference::Replica,
+        "_replica_first" => SearchPreference::ReplicaFirst,
+        "_randomize" => SearchPreference::Randomize,
+        other if other.starts_with("_only_nodes:") => {
+            SearchPreference::OnlyNodes(split_selectors(&other["_only_nodes:".len()..]))
+        }
+        other if other.starts_with("_prefer_nodes:") => {
+            SearchPreference::PreferNodes(split_selectors(&other["_prefer_nodes:".len()..]))
+        }
+        custom => SearchPreference::Custom(custom.to_owned()),
+    };
+    (shards, policy)
+}
+
+fn split_selectors(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Returns `true` when `node` matches any `_only_nodes:` / `_prefer_nodes:` selector.
+#[must_use]
+pub fn node_matches_selectors(node: &ClusterNode, selectors: &[String]) -> bool {
+    selectors.iter().any(|sel| {
+        if let Some((key, pat)) = sel.split_once(':') {
+            match key {
+                "_id" => wildcard_match(pat, node.id.as_str()),
+                "_name" => wildcard_match(pat, &node.name),
+                _ => node
+                    .attributes
+                    .get(key)
+                    .is_some_and(|val| wildcard_match(pat, val)),
+            }
+        } else {
+            wildcard_match(sel, node.id.as_str()) || wildcard_match(sel, &node.name)
+        }
+    })
+}
+
+fn fnv1a_64(parts: &[&[u8]]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for part in parts {
+        for &byte in *part {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn build_unit_targets(
+    state: &ClusterState,
+    names: &[String],
+    selected_shards: &BTreeMap<String, BTreeSet<u32>>,
+) -> (Vec<UnitTarget>, bool) {
+    let mut targets = Vec::with_capacity(names.len());
+    let mut any_split = false;
+    for name in names {
+        let Some(meta) = state.index_by_name(name) else {
+            continue;
+        };
+        if meta.is_split() {
+            any_split = true;
+            let selected = selected_shards.get(name);
+            for (unit, alloc) in meta.unit_allocations() {
+                if selected.is_some_and(|set| !set.contains(&unit)) {
+                    continue;
+                }
+                let unplaced = alloc.primary.is_none()
+                    && alloc.in_sync.is_empty()
+                    && alloc.recovering.is_empty();
+                targets.push(UnitTarget {
+                    index: meta.name.clone(),
+                    shard: unit,
+                    split: true,
+                    primary: alloc.primary.clone(),
+                    in_sync: alloc.in_sync.clone(),
+                    unplaced,
+                });
+            }
+        } else {
+            let alloc = &meta.allocation;
+            let unplaced =
+                alloc.primary.is_none() && alloc.in_sync.is_empty() && alloc.recovering.is_empty();
+            targets.push(UnitTarget {
+                index: meta.name.clone(),
+                shard: 0,
+                split: false,
+                primary: alloc.primary.clone(),
+                in_sync: alloc.in_sync.clone(),
+                unplaced,
+            });
+        }
+    }
+    (targets, any_split)
+}
+
+/// Builds per-unit search targets for `names`, honoring shard restrictions in `selected_shards`.
+/// Returns `(targets, any_split)`.
+#[must_use]
+pub fn unit_targets_for(
+    state: &ClusterState,
+    names: &[String],
+    selected_shards: &BTreeMap<String, BTreeSet<u32>>,
+) -> (Vec<UnitTarget>, bool) {
+    build_unit_targets(state, names, selected_shards)
+}
+
+/// Returns `true` when any index resolved by `copies` is split into per-shard units.
+#[must_use]
+pub fn any_split(state: &ClusterState, copies: &[IndexCopies]) -> bool {
+    copies.iter().any(|c| {
+        state
+            .index_by_name(&c.name)
+            .is_some_and(IndexMetadata::is_split)
+    })
+}
+
+/// Assigns every unit in `targets` to at most one in-sync node matching `preference`, using as
+/// few nodes as greedy set cover finds (`me` first unless `Randomize` or `Custom`).
+///
+/// Returns `(parts, missing_units)`.
+#[must_use]
+pub fn assign_unit_parts<F, M>(
+    targets: &[UnitTarget],
+    me: &NodeId,
+    order: &[NodeId],
+    rotate: usize,
+    preference: &SearchPreference,
+    usable: F,
+    matches_node: M,
+) -> (Vec<UnitPart>, Vec<(String, u32)>)
+where
+    F: Fn(&NodeId) -> bool,
+    M: Fn(&NodeId, &[String]) -> bool,
+{
+    let mut base_candidates: Vec<NodeId> = Vec::with_capacity(order.len() + 1);
+    let len = order.len();
+    match preference {
+        SearchPreference::OnlyLocal => base_candidates.push(me.clone()),
+        SearchPreference::Randomize => {
+            for offset in 0..len {
+                let node = &order[(rotate + offset) % len];
+                base_candidates.push(node.clone());
+            }
+            if !base_candidates.contains(me) {
+                base_candidates.push(me.clone());
+            }
+        }
+        _ => {
+            base_candidates.push(me.clone());
+            for offset in 0..len {
+                let node = &order[(rotate + offset) % len];
+                if node != me && !base_candidates.contains(node) {
+                    base_candidates.push(node.clone());
+                }
+            }
+        }
+    }
+    if !matches!(preference, SearchPreference::OnlyLocal) {
+        for target in targets {
+            for node in &target.in_sync {
+                if !base_candidates.contains(node) {
+                    base_candidates.push(node.clone());
+                }
+            }
+        }
+    }
+    let allowed_candidates: Vec<NodeId> = match preference {
+        SearchPreference::OnlyLocal => base_candidates
+            .into_iter()
+            .filter(|n| n == me && usable(n))
+            .collect(),
+        SearchPreference::OnlyNodes(selectors) => base_candidates
+            .into_iter()
+            .filter(|n| usable(n) && matches_node(n, selectors))
+            .collect(),
+        _ => base_candidates.into_iter().filter(|n| usable(n)).collect(),
+    };
+
+    if let SearchPreference::Custom(text) = preference {
+        let mut by_node: BTreeMap<NodeId, Vec<&UnitTarget>> = BTreeMap::new();
+        let mut missing = Vec::new();
+        for target in targets {
+            let mut choices: Vec<&NodeId> = allowed_candidates
+                .iter()
+                .filter(|n| target.serves_in_sync(n))
+                .collect();
+            if choices.is_empty() {
+                missing.push((target.index.clone(), target.shard));
+                continue;
+            }
+            choices.sort_by_key(|node| {
+                let shard_bytes = target.shard.to_le_bytes();
+                let hash = fnv1a_64(&[
+                    text.as_bytes(),
+                    target.index.as_bytes(),
+                    &shard_bytes,
+                    node.as_str().as_bytes(),
+                ]);
+                (hash, node.as_str())
+            });
+            by_node.entry(choices[0].clone()).or_default().push(target);
+        }
+        let parts = by_node
+            .into_iter()
+            .map(|(node, picked)| build_unit_part(node, &picked))
+            .collect();
+        return (parts, missing);
+    }
+
+    let mut remaining: Vec<&UnitTarget> = targets.iter().collect();
+    let mut grouped: BTreeMap<NodeId, Vec<&UnitTarget>> = BTreeMap::new();
+    let mut node_order: Vec<NodeId> = Vec::new();
+    let mut push_group = |node: NodeId, taken: Vec<&UnitTarget>| {
+        if !grouped.contains_key(&node) {
+            node_order.push(node.clone());
+        }
+        grouped.entry(node).or_default().extend(taken);
+    };
+
+    let primary_ok = |node: &NodeId, target: &UnitTarget| {
+        target.serves_in_sync(node) && (target.unplaced || target.primary.as_ref() == Some(node))
+    };
+    let replica_ok = |node: &NodeId, target: &UnitTarget| {
+        target.serves_in_sync(node) && target.primary.as_ref() != Some(node)
+    };
+    let any_ok = |node: &NodeId, target: &UnitTarget| target.serves_in_sync(node);
+
+    let mut run_pass = |candidates: &[&NodeId], filter: &dyn Fn(&NodeId, &UnitTarget) -> bool| {
+        while !remaining.is_empty() {
+            let mut best: Option<(usize, &NodeId)> = None;
+            for &node in candidates {
+                let count = remaining.iter().filter(|t| filter(node, t)).count();
+                if count > best.map_or(0, |(n, _)| n) {
+                    best = Some((count, node));
+                }
+            }
+            let Some((_, node)) = best else {
+                break;
+            };
+            let (take, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut remaining)
+                .into_iter()
+                .partition(|t| filter(node, t));
+            push_group(node.clone(), take);
+            remaining = keep;
+        }
+    };
+
+    match preference {
+        SearchPreference::PreferNodes(selectors) => {
+            let preferred: Vec<&NodeId> = allowed_candidates
+                .iter()
+                .filter(|n| matches_node(n, selectors))
+                .collect();
+            let all: Vec<&NodeId> = allowed_candidates.iter().collect();
+            run_pass(&preferred, &any_ok);
+            run_pass(&all, &any_ok);
+        }
+        SearchPreference::Primary => {
+            let all: Vec<&NodeId> = allowed_candidates.iter().collect();
+            run_pass(&all, &primary_ok);
+        }
+        SearchPreference::PrimaryFirst => {
+            let all: Vec<&NodeId> = allowed_candidates.iter().collect();
+            run_pass(&all, &primary_ok);
+            run_pass(&all, &any_ok);
+        }
+        SearchPreference::Replica => {
+            let all: Vec<&NodeId> = allowed_candidates.iter().collect();
+            run_pass(&all, &replica_ok);
+        }
+        SearchPreference::ReplicaFirst => {
+            let all: Vec<&NodeId> = allowed_candidates.iter().collect();
+            run_pass(&all, &replica_ok);
+            run_pass(&all, &any_ok);
+        }
+        SearchPreference::Default
+        | SearchPreference::Local
+        | SearchPreference::OnlyLocal
+        | SearchPreference::OnlyNodes(_)
+        | SearchPreference::Randomize => {
+            let all: Vec<&NodeId> = allowed_candidates.iter().collect();
+            run_pass(&all, &any_ok);
+        }
+        SearchPreference::Custom(_) => unreachable!(),
+    }
+
+    let parts = node_order
+        .into_iter()
+        .filter_map(|node| {
+            grouped
+                .remove(&node)
+                .map(|picked| build_unit_part(node, &picked))
+        })
+        .collect();
+    let missing = remaining
+        .into_iter()
+        .map(|t| (t.index.clone(), t.shard))
+        .collect();
+    (parts, missing)
+}
+
+fn build_unit_part(node: NodeId, picked: &[&UnitTarget]) -> UnitPart {
+    let mut indices = Vec::new();
+    let mut units: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+    for target in picked {
+        if !indices.contains(&target.index) {
+            indices.push(target.index.clone());
+        }
+        if target.split {
+            let list = units.entry(target.index.clone()).or_default();
+            if !list.contains(&target.shard) {
+                list.push(target.shard);
+            }
+        }
+    }
+    for list in units.values_mut() {
+        list.sort_unstable();
+    }
+    UnitPart {
+        node,
+        indices,
+        units,
+    }
 }
 
 /// Copies of one physical allocation unit of `meta`.
@@ -785,5 +1203,189 @@ mod tests {
             check_bulk_item_rights(&state, &ruled, "src", "update"),
             Err(QuorixError::Forbidden { .. })
         ));
+    }
+
+    fn xorshift64(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    fn cluster_node(id: &str, zone: &str) -> ClusterNode {
+        ClusterNode {
+            id: n(id),
+            raft_id: 1,
+            name: id.to_owned(),
+            control_addr: "127.0.0.1:1".to_owned(),
+            data_addr: "127.0.0.1:2".to_owned(),
+            http_addr: "127.0.0.1:3".to_owned(),
+            roles: vec!["data".to_owned()],
+            version: "1.0.0".to_owned(),
+            attributes: BTreeMap::from([("zone".to_owned(), zone.to_owned())]),
+            present: true,
+            placement_version: 2,
+            process_id: String::new(),
+        }
+    }
+
+    #[test]
+    fn random_placements_assign_each_unit_exactly_once_or_missing() {
+        let all_nodes = [n("n1"), n("n2"), n("n3"), n("n4"), n("n5")];
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        for round in 0..50_usize {
+            let num_indices = 1 + (xorshift64(&mut seed) as usize % 4);
+            let mut targets = Vec::new();
+            let mut expected = BTreeSet::new();
+            for i in 0..num_indices {
+                let index = format!("idx-{i}");
+                let split = (xorshift64(&mut seed) & 1) == 0;
+                let units = if split {
+                    1 + (xorshift64(&mut seed) as u32 % 6)
+                } else {
+                    1
+                };
+                for shard in 0..units {
+                    let mut in_sync = Vec::new();
+                    for node in &all_nodes {
+                        if (xorshift64(&mut seed) % 3) == 0 {
+                            in_sync.push(node.clone());
+                        }
+                    }
+                    let primary = in_sync.first().cloned();
+                    targets.push(UnitTarget {
+                        index: index.clone(),
+                        shard,
+                        split,
+                        primary,
+                        in_sync,
+                        unplaced: false,
+                    });
+                    expected.insert((index.clone(), shard));
+                }
+            }
+            let usable_mask = xorshift64(&mut seed) | 1;
+            let usable = |node: &NodeId| {
+                let idx = all_nodes.iter().position(|x| x == node).unwrap_or(0);
+                ((usable_mask >> idx) & 1) == 1
+            };
+            let me = &all_nodes[round % all_nodes.len()];
+            let (parts, missing) = assign_unit_parts(
+                &targets,
+                me,
+                &all_nodes,
+                round,
+                &SearchPreference::Default,
+                usable,
+                |_, _| false,
+            );
+            let mut seen = BTreeSet::new();
+            for part in &parts {
+                assert!(usable(&part.node));
+                for name in &part.indices {
+                    match part.units.get(name) {
+                        Some(list) => {
+                            for &shard in list {
+                                let target = targets
+                                    .iter()
+                                    .find(|t| t.index == *name && t.shard == shard)
+                                    .expect("target exists");
+                                assert!(target.in_sync.contains(&part.node));
+                                assert!(seen.insert((name.clone(), shard)), "duplicate unit");
+                            }
+                        }
+                        None => {
+                            let target = targets
+                                .iter()
+                                .find(|t| t.index == *name && t.shard == 0)
+                                .expect("whole target exists");
+                            assert!(target.in_sync.contains(&part.node));
+                            assert!(seen.insert((name.clone(), 0)), "duplicate index");
+                        }
+                    }
+                }
+            }
+            for miss in &missing {
+                let target = targets
+                    .iter()
+                    .find(|t| t.index == miss.0 && t.shard == miss.1)
+                    .expect("missing target exists");
+                assert!(!target.in_sync.iter().any(usable));
+                assert!(seen.insert(miss.clone()), "missing also assigned");
+            }
+            assert_eq!(seen, expected, "round {round}");
+        }
+    }
+
+    #[test]
+    fn preferences_and_custom_string_pick_expected_copies() {
+        let nodes = BTreeMap::from([
+            (n("n1"), cluster_node("n1", "a")),
+            (n("n2"), cluster_node("n2", "b")),
+            (n("n3"), cluster_node("n3", "b")),
+        ]);
+        let order = [n("n1"), n("n2"), n("n3")];
+        let targets = [
+            UnitTarget {
+                index: "logs".to_owned(),
+                shard: 0,
+                split: true,
+                primary: Some(n("n1")),
+                in_sync: vec![n("n1"), n("n2"), n("n3")],
+                unplaced: false,
+            },
+            UnitTarget {
+                index: "logs".to_owned(),
+                shard: 1,
+                split: true,
+                primary: Some(n("n2")),
+                in_sync: vec![n("n2"), n("n3")],
+                unplaced: false,
+            },
+        ];
+        let match_fn = |id: &NodeId, sel: &[String]| {
+            nodes
+                .get(id)
+                .is_some_and(|node| node_matches_selectors(node, sel))
+        };
+
+        let (shards, inner) = parse_preference(Some("_shards:0,2|_local"));
+        assert_eq!(shards, Some(BTreeSet::from([0, 2])));
+        assert_eq!(inner, SearchPreference::Local);
+
+        let (parts, missing) = assign_unit_parts(
+            &targets,
+            &n("n1"),
+            &order,
+            0,
+            &SearchPreference::OnlyLocal,
+            |_| true,
+            match_fn,
+        );
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].node, n("n1"));
+        assert_eq!(missing, vec![("logs".to_owned(), 1)]);
+
+        let (parts, missing) = assign_unit_parts(
+            &targets,
+            &n("n1"),
+            &order,
+            0,
+            &SearchPreference::OnlyNodes(vec!["zone:b".to_owned()]),
+            |_| true,
+            match_fn,
+        );
+        assert!(missing.is_empty());
+        assert_eq!(parts.len(), 1);
+        assert!(parts[0].node == n("n2") || parts[0].node == n("n3"));
+
+        let (_, custom) = parse_preference(Some("session-42"));
+        let (first, _) =
+            assign_unit_parts(&targets, &n("n1"), &order, 0, &custom, |_| true, match_fn);
+        let (second, _) =
+            assign_unit_parts(&targets, &n("n3"), &order, 2, &custom, |_| true, match_fn);
+        assert_eq!(first, second);
     }
 }

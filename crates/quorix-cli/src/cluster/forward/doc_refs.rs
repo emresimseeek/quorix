@@ -15,14 +15,16 @@ use std::time::Duration;
 
 use quorix_common::NodeId;
 use quorix_http::cluster_service::NodeHttpRequest;
-use quorix_http::remote_search::{PEER_HEADER, STEP_HEADER};
+use quorix_http::remote_search::{PEER_HEADER, STEP_HEADER, UNITS_HEADER};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use super::http_parts::percent_encode;
-use super::placement::{copies_of, read_node};
+use super::placement::{
+    any_split, copies_for_all_units, copies_of, read_node, read_node_for_unit, unit_copies_of,
+};
 use super::steps::{Failed, Search, error_body};
 use super::{ForwardingHandler, call_node_http, error_of, is_present};
 use crate::cluster::core::ClusterCore;
@@ -76,6 +78,7 @@ fn clean_headers(base: &NodeHttpRequest, content_type: Option<&str>) -> Vec<(Str
                 "accept-encoding",
                 STEP_HEADER,
                 PEER_HEADER,
+                UNITS_HEADER,
             ]
             .iter()
             .any(|dropped| name.eq_ignore_ascii_case(dropped))
@@ -1045,22 +1048,37 @@ async fn fetch_doc_from_core(
     }
     let candidates = {
         let state = core.state();
-        let copies = copies_of(&state, Some(index));
         let mut nodes = Vec::new();
-        if let Some(chosen) = read_node(
-            me,
-            &copies,
-            &state.data_order,
-            0,
-            |n| is_present(&state, n),
-            &[],
-        ) {
-            nodes.push(chosen);
-        }
-        for copy in &copies {
-            for node in &copy.in_sync {
+        if let Some(meta) = state.index_by_name(index).filter(|m| m.is_split()) {
+            let unit = meta.unit_of(id, routing);
+            let unit_copies = unit_copies_of(meta, unit);
+            if let Some(chosen) =
+                read_node_for_unit(me, &state, meta, unit, 0, |n| is_present(&state, n), &[])
+            {
+                nodes.push(chosen);
+            }
+            for node in &unit_copies.in_sync {
                 if is_present(&state, node) && !nodes.contains(node) {
                     nodes.push(node.clone());
+                }
+            }
+        } else {
+            let copies = copies_of(&state, Some(index));
+            if let Some(chosen) = read_node(
+                me,
+                &copies,
+                &state.data_order,
+                0,
+                |n| is_present(&state, n),
+                &[],
+            ) {
+                nodes.push(chosen);
+            }
+            for copy in &copies {
+                for node in &copy.in_sync {
+                    if is_present(&state, node) && !nodes.contains(node) {
+                        nodes.push(node.clone());
+                    }
                 }
             }
         }
@@ -1335,9 +1353,14 @@ impl ForwardingHandler {
         let (single, copies) = {
             let state = self.core.state();
             let copies = copies_of(&state, Some(index));
+            let check = if any_split(&state, &copies) {
+                copies_for_all_units(&state, &copies)
+            } else {
+                copies.clone()
+            };
             let node = read_node(
                 self.me(),
-                &copies,
+                &check,
                 &state.data_order,
                 0,
                 |n| is_present(&state, n),

@@ -1026,6 +1026,200 @@ fn failure_entry(err: TemplateError) -> Value {
     json!({"error": err.error_value().0})
 }
 
+/// One rated request prepared for execution over single-node or distributed search.
+pub enum RankEvalItem {
+    /// Rendered search request to run through `_search`.
+    Search {
+        /// Request identifier from the `_rank_eval` body.
+        id: String,
+        /// Index into [`PreparedRankEval`]'s rating list.
+        slot: usize,
+        /// JSON search body (with `size` and `_source` applied).
+        body: Vec<u8>,
+        /// Filtered search query parameters.
+        params: BTreeMap<String, String>,
+    },
+    /// Template rendering error recorded directly in `failures`.
+    Failure {
+        /// Request identifier from the `_rank_eval` body.
+        id: String,
+        /// Preformatted failure entry matching OpenSearch.
+        value: Value,
+    },
+}
+
+/// Prepared `_rank_eval` plan keeping the parsed metric private while exposing rendered searches.
+pub struct PreparedRankEval {
+    metric: Metric,
+    ratings: Vec<Vec<RatedDoc>>,
+    /// Prepared requests in input order.
+    pub items: Vec<RankEvalItem>,
+}
+
+impl PreparedRankEval {
+    /// Evaluates one search response body against the stored ratings of `slot` and returns the
+    /// JSON detail entry.
+    #[must_use]
+    pub fn evaluate_response(&self, slot: usize, body: &[u8]) -> Value {
+        let response: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        let hits = response
+            .pointer("/hits/hits")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let ratings = self.ratings.get(slot).map_or(&[][..], Vec::as_slice);
+        evaluate(&self.metric, &hits, ratings).to_json()
+    }
+
+    /// Evaluates one search error into the `_rank_eval` failure entry format.
+    #[must_use]
+    pub fn error_entry(err: QuorixError) -> Value {
+        failure_entry(err.into())
+    }
+
+    /// Combines per-request scores and failures into the final `_rank_eval` HTTP JSON body.
+    pub fn finish(
+        &self,
+        details: Vec<(String, Value)>,
+        failures: Vec<(String, Value)>,
+    ) -> QuorixResult<Vec<u8>> {
+        let scores: Vec<f64> = details
+            .iter()
+            .map(|(_, detail)| {
+                detail
+                    .get("metric_score")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0)
+            })
+            .collect();
+        let combined = compensated_sum(&scores) / scores.len() as f64;
+        let mut detail_map = Map::new();
+        for (id, detail) in details {
+            detail_map.insert(id, detail);
+        }
+        let mut failure_map = Map::new();
+        for (id, failure) in failures {
+            failure_map.insert(id, failure);
+        }
+        serde_json::to_vec(&json!({
+            "metric_score": number(combined),
+            "details": Value::Object(detail_map),
+            "failures": Value::Object(failure_map),
+        }))
+        .map_err(|err| QuorixError::Internal {
+            reason: format!("failed to serialize response JSON: {err}"),
+            caused_by: None,
+        })
+    }
+}
+
+/// Parses and renders all requests of a `_rank_eval` request so the cluster forwarder can run
+/// each search through the normal search steps.
+pub fn prepare_rank_eval(
+    engine: &SingleNodeEngine,
+    body: &[u8],
+    extra: &BTreeMap<String, String>,
+) -> QuorixResult<Result<PreparedRankEval, Resp>> {
+    let root = parse_body(body)?;
+    let spec = parse_spec(&root).map_err(ParseFailure::into_error)?;
+    if let Some(search_type) = extra.get("search_type")
+        && !matches!(
+            search_type.as_str(),
+            "query_then_fetch" | "dfs_query_then_fetch"
+        )
+    {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!("No search type for [{search_type}]"),
+        });
+    }
+    if spec.max_concurrent_searches < 1 {
+        return Err(QuorixError::IllegalArgument {
+            reason: "maxConcurrentSearchRequests must be positive".to_owned(),
+        });
+    }
+    let mut templates: HashMap<&str, CompiledTemplate> = HashMap::new();
+    for definition in &spec.templates {
+        match compile_template(
+            engine,
+            definition.script_type,
+            &definition.script,
+            definition.content_type.as_deref(),
+        ) {
+            Ok(compiled) => {
+                templates.insert(definition.id.as_str(), compiled);
+            }
+            Err(err) => return Ok(Err(err.into_response()?)),
+        }
+    }
+    let params: BTreeMap<String, String> = extra
+        .iter()
+        .filter(|(key, _)| SEARCH_PARAMS.contains(&key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let k = spec.metric.k();
+    let mut items = Vec::with_capacity(spec.requests.len());
+    let mut ratings = Vec::with_capacity(spec.requests.len());
+    for rated in &spec.requests {
+        let source = match &rated.request {
+            Some(request) => request.clone(),
+            None => {
+                let template = rated
+                    .template_id
+                    .as_deref()
+                    .and_then(|id| templates.get(id))
+                    .ok_or_else(|| QuorixError::Internal {
+                        reason: "Cannot invoke \"org.opensearch.script.TemplateScript$Factory.newInstance(java.util.Map)\" because \"templateScript\" is null".to_owned(),
+                        caused_by: None,
+                    })?;
+                let rendered = template.render(Some(&rated.params))?;
+                match serde_json::from_str::<Value>(&rendered) {
+                    Ok(source) if source.is_object() => {
+                        validate_evaluated_query(&source)
+                            .map_err(|reason| QuorixError::IllegalArgument { reason })?;
+                        source
+                    }
+                    Ok(other) => {
+                        return Err(QuorixError::Parsing {
+                            reason: format!(
+                                "{XCONTENT_PARSE_PREFIX}Expected START_OBJECT but was: {}",
+                                token_name(&other)
+                            ),
+                            line: None,
+                            col: None,
+                            caused_by: None,
+                        });
+                    }
+                    Err(err) => {
+                        items.push(RankEvalItem::Failure {
+                            id: rated.id.clone(),
+                            value: json!({"error": {
+                                "root_cause": [{"type": "json_parse_exception", "reason": err.to_string()}],
+                                "type": "json_parse_exception",
+                                "reason": err.to_string(),
+                            }}),
+                        });
+                        continue;
+                    }
+                }
+            }
+        };
+        let search_body = search_source(source, k, &rated.summary_fields);
+        let slot = ratings.len();
+        ratings.push(rated.ratings.clone());
+        items.push(RankEvalItem::Search {
+            id: rated.id.clone(),
+            slot,
+            body: search_body.to_string().into_bytes(),
+            params: params.clone(),
+        });
+    }
+    Ok(Ok(PreparedRankEval {
+        metric: spec.metric,
+        ratings,
+        items,
+    }))
+}
+
 /// `GET|POST [/{index}]/_rank_eval`.
 pub(crate) fn op_rank_eval(
     engine: &Arc<SingleNodeEngine>,

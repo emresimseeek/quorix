@@ -661,6 +661,39 @@ fn authorize_job(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> QuorixR
     Ok(())
 }
 
+/// Checks `SEARCH` permission for a single search target expression (such as one rendered item of
+/// `_msearch/template`), applying `do_not_fail_on_forbidden` narrowing when enabled.
+pub(crate) fn authorize_search_target(
+    engine: &SingleNodeEngine,
+    sec: &SecurityContext,
+    expression: Option<&str>,
+) -> QuorixResult<Option<String>> {
+    if sec.access.is_none() {
+        return Ok(expression.map(str::to_owned));
+    }
+    let targets = engine.access_targets(expression)?;
+    let allows = |names: &[String]| {
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        sec.allows_index(SEARCH, &refs)
+    };
+    if targets.iter().all(|names| allows(names)) {
+        return Ok(expression.map(str::to_owned));
+    }
+    let allowed: Vec<&str> = targets
+        .iter()
+        .filter(|names| allows(names))
+        .filter_map(|names| names.first().map(String::as_str))
+        .collect();
+    let denied = sec.missing_permission(SEARCH);
+    if allowed.is_empty()
+        || !engine.skips_forbidden_indices()
+        || engine.has_alias_filter(expression)?
+    {
+        return Err(denied);
+    }
+    Ok(Some(allowed.join(",")))
+}
+
 /// Fails with `403` unless the user has all `actions` on every index of `expression`.
 pub(crate) fn check_expression(
     engine: &SingleNodeEngine,

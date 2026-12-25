@@ -1561,6 +1561,30 @@ impl SingleNodeEngine {
         all_shards: bool,
         sec: &SecurityContext,
     ) -> ValidateQueryResult {
+        self.validate_query_units(
+            targets,
+            query_dsl,
+            explain,
+            rewrite,
+            all_shards,
+            &BTreeMap::new(),
+            sec,
+        )
+    }
+
+    /// Validates a query across `targets`, restricting split indices to `requested_units` when
+    /// provided (one entry per unit when `all_shards=true`, otherwise one unit).
+    #[allow(clippy::too_many_arguments)]
+    pub fn validate_query_units(
+        &self,
+        targets: &[String],
+        query_dsl: &Result<String, String>,
+        explain: bool,
+        rewrite: bool,
+        all_shards: bool,
+        requested_units: &BTreeMap<String, Vec<u32>>,
+        sec: &SecurityContext,
+    ) -> ValidateQueryResult {
         let parsed: Result<Query, String> = match query_dsl {
             Ok(dsl) => quorix_query::sltr::scoped(crate::ltr_sltr::resolver_for(self, sec), || {
                 parse_query_dsl(dsl)
@@ -1568,10 +1592,49 @@ impl SingleNodeEngine {
             .map_err(|e| crate::validate_query::exception_text(&e)),
             Err(message) => Err(message.clone()),
         };
+        // A shard without an allocated copy is counted and did not answer.
+        let state = self.store.current_state();
+        let placement = self.placement();
+        let target_units: Vec<Option<Vec<u32>>> = targets
+            .iter()
+            .map(|idx| {
+                if let Some(req) = requested_units.get(idx) {
+                    return Some(if all_shards {
+                        req.clone()
+                    } else {
+                        req.first().copied().into_iter().collect()
+                    });
+                }
+                let meta = state.index_by_name(idx)?;
+                if meta.is_split() {
+                    let count = self.unit_count_for(meta);
+                    return Some(if all_shards {
+                        (0..count).collect()
+                    } else {
+                        let first_active = (0..count)
+                            .find(|&u| {
+                                meta.unit_allocation(u).is_some_and(|a| {
+                                    (a.primary.is_none()
+                                        && a.in_sync.is_empty()
+                                        && a.recovering.is_empty())
+                                        || !a.in_sync.is_empty()
+                                })
+                            })
+                            .unwrap_or(0);
+                        vec![first_active]
+                    });
+                }
+                None
+            })
+            .collect();
         // Every shard answers with `all_shards`, else one shard of each index.
         let shard_counts: Vec<u32> = targets
             .iter()
-            .map(|idx| {
+            .zip(&target_units)
+            .map(|(idx, units)| {
+                if let Some(list) = units {
+                    return list.len() as u32;
+                }
                 if !all_shards {
                     return 1;
                 }
@@ -1581,18 +1644,34 @@ impl SingleNodeEngine {
             })
             .collect();
         let total: u64 = shard_counts.iter().map(|&n| u64::from(n)).sum();
-        // A shard without an allocated copy is counted and did not answer.
-        let state = self.store.current_state();
-        let placement = self.placement();
         let answering: u64 = targets
             .iter()
             .zip(&shard_counts)
-            .filter(|(index, _)| {
-                state
-                    .index_by_name(index)
-                    .is_none_or(|meta| !placement.none_active(meta.uuid))
+            .zip(&target_units)
+            .map(|((index, &n), units)| {
+                let Some(meta) = state.index_by_name(index) else {
+                    return u64::from(n);
+                };
+                if placement.none_active(meta.uuid) {
+                    return 0;
+                }
+                if let Some(list) = units
+                    && meta.is_split()
+                {
+                    return list
+                        .iter()
+                        .filter(|&&u| {
+                            meta.unit_allocation(u).is_none_or(|a| {
+                                (a.primary.is_none()
+                                    && a.in_sync.is_empty()
+                                    && a.recovering.is_empty())
+                                    || !a.in_sync.is_empty()
+                            })
+                        })
+                        .count() as u64;
+                }
+                u64::from(n)
             })
-            .map(|(_, &n)| u64::from(n))
             .sum();
         let mut query = match parsed {
             Ok(query) => query,
@@ -1648,14 +1727,64 @@ impl SingleNodeEngine {
         let all_valid = expensive_errors.iter().all(Option::is_none);
         let explanations = if explain || rewrite || all_shards {
             let mut out = Vec::new();
-            for ((idx, failure), &shards) in
-                targets.iter().zip(&expensive_errors).zip(&shard_counts)
+            for (((idx, failure), &shards), units) in targets
+                .iter()
+                .zip(&expensive_errors)
+                .zip(&shard_counts)
+                .zip(&target_units)
             {
                 let meta = self
                     .shard(idx)
                     .ok()
                     .map(|shard| Arc::clone(&Self::lock(&shard).metadata));
                 let registry = self.analyzers_for_index(idx);
+                if let Some(list) = units {
+                    for &unit in list {
+                        let explanation = match (&meta, failure) {
+                            (Some(meta), None) => {
+                                let mut resolved = quorix_index::ResolvedTarget {
+                                    indices: vec![idx.clone()],
+                                    ..quorix_index::ResolvedTarget::default()
+                                };
+                                resolved
+                                    .index_shards
+                                    .insert(idx.clone(), BTreeSet::from([unit]));
+                                let scope = self.open_search_scope(resolved).ok();
+                                let segments: Vec<&dyn SegmentReader> = scope
+                                    .iter()
+                                    .flat_map(|scope| scope.snapshot.segments.iter())
+                                    .map(AsRef::as_ref)
+                                    .collect();
+                                let mut unit_query = query.clone();
+                                if let Some(scope) = &scope {
+                                    let _ =
+                                        self.rewrite_index_field(scope, 0, &mut unit_query, sec);
+                                }
+                                let unit_query = crate::engine::rewrite_query_for_index(
+                                    &unit_query,
+                                    &meta.mapping,
+                                )
+                                .unwrap_or(unit_query);
+                                quorix_search::lucene::query_text(
+                                    &unit_query,
+                                    &meta.mapping,
+                                    &segments,
+                                    sec,
+                                    &registry,
+                                )
+                            }
+                            _ => String::new(),
+                        };
+                        out.push(ValidateQueryExplanation {
+                            index: idx.clone(),
+                            shard: all_shards.then_some(unit),
+                            valid: failure.is_none(),
+                            explanation,
+                            error: failure.clone(),
+                        });
+                    }
+                    continue;
+                }
                 let explanation = match (&meta, failure) {
                     (Some(meta), None) => {
                         // Default fields of a query string are the ones the user can see.

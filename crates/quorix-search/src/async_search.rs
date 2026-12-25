@@ -152,6 +152,8 @@ pub enum AsyncSortValue {
     Score(f32),
     /// Shard-global document ordinal (`_doc`).
     Doc(u32),
+    /// Cross-shard document ordinal (`_shard_doc`).
+    ShardDoc(i64),
     /// Signed 64-bit integer.
     I64(i64),
     /// Unsigned 64-bit integer.
@@ -171,6 +173,7 @@ impl From<&SortValue> for AsyncSortValue {
         match value {
             SortValue::Score(v) => Self::Score(*v),
             SortValue::Doc(v) => Self::Doc(*v),
+            SortValue::ShardDoc(v) => Self::ShardDoc(*v),
             SortValue::I64(v) => Self::I64(*v),
             SortValue::U64(v) => Self::U64(*v),
             SortValue::F64(v) => Self::F64(*v),
@@ -186,6 +189,7 @@ impl From<&AsyncSortValue> for SortValue {
         match value {
             AsyncSortValue::Score(v) => Self::Score(*v),
             AsyncSortValue::Doc(v) => Self::Doc(*v),
+            AsyncSortValue::ShardDoc(v) => Self::ShardDoc(*v),
             AsyncSortValue::I64(v) => Self::I64(*v),
             AsyncSortValue::U64(v) => Self::U64(*v),
             AsyncSortValue::F64(v) => Self::F64(*v),

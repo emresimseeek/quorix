@@ -590,7 +590,7 @@ mod tests {
             })
             .unwrap()
             .next_state;
-        let mut meta = (*state.index_by_uuid(&uuid).unwrap()).clone();
+        let mut meta = (**state.index_by_uuid(&uuid).unwrap()).clone();
         meta.shard_allocations = vec![IndexAllocation {
             primary_term: 1,
             ..IndexAllocation::default()
@@ -665,7 +665,7 @@ mod tests {
 
         let mut limited = split_state();
         let uuid = limited.index_by_name("split_logs").unwrap().uuid;
-        let mut limited_meta = (*limited.index_by_uuid(&uuid).unwrap()).clone();
+        let mut limited_meta = (**limited.index_by_uuid(&uuid).unwrap()).clone();
         limited_meta.settings.total_fields_limit = 1;
         Arc::make_mut(&mut limited.indices).insert(uuid, Arc::new(limited_meta));
         let (_, l1) = apply_mapping_groups(&limited, &d_a).unwrap();

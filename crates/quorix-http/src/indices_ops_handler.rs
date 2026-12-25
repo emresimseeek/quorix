@@ -1094,6 +1094,19 @@ async fn op_get_field_mapping(
     Ok(ok_json(StatusCode::OK, out))
 }
 
+fn requested_units_header(ctx: &HttpRequestContext) -> QuorixResult<BTreeMap<String, Vec<u32>>> {
+    match ctx
+        .headers
+        .get(crate::remote_search::UNITS_HEADER)
+        .and_then(|v| v.to_str().ok())
+    {
+        Some(raw) => serde_json::from_str(raw).map_err(|err| QuorixError::IllegalArgument {
+            reason: format!("invalid unit header: {err}"),
+        }),
+        None => Ok(BTreeMap::new()),
+    }
+}
+
 async fn op_field_caps(
     engine: &Arc<SingleNodeEngine>,
     ctx: &HttpRequestContext,
@@ -1111,6 +1124,7 @@ async fn op_field_caps(
         });
     }
     let include_unmapped = param_bool(&ctx.query.extra, "include_unmapped", false)?;
+    let requested_units = requested_units_header(ctx)?;
     if crate::remote_clusters::has_remote_target(expr.as_deref()) {
         let ignore = param_bool(&ctx.query.extra, "ignore_unavailable", false)?;
         let allow = param_bool(&ctx.query.extra, "allow_no_indices", true)?;
@@ -1137,6 +1151,7 @@ async fn op_field_caps(
                         &patterns,
                         &fwd_body,
                         include_unmapped,
+                        &std::collections::BTreeMap::new(),
                         &sec,
                     )
                 })
@@ -1156,6 +1171,7 @@ async fn op_field_caps(
             &patterns,
             &body_bytes,
             include_unmapped,
+            &requested_units,
             &sec,
         )
     })
@@ -1169,6 +1185,7 @@ fn compute_field_caps(
     patterns: &[String],
     body: &[u8],
     include_unmapped: bool,
+    requested_units: &std::collections::BTreeMap<String, Vec<u32>>,
     sec: &SecurityContext,
 ) -> QuorixResult<Vec<u8>> {
     let index_filter = index_filter_from_body(body)?;
@@ -1178,17 +1195,52 @@ fn compute_field_caps(
         eng.get_index_metadata(name)
             .is_ok_and(|meta| !crate::indices_ops::is_index_closed(&meta))
     });
+    if !requested_units.is_empty() {
+        eng.check_local_in_sync_units(&targets, requested_units)?;
+    }
     if let Some(query) = index_filter {
         // An index leaves when the filter can match nothing in it. A filter that merely finds
-        // no document keeps it.
+        // no document keeps it; for split unit requests, an index stays if any unit may match.
         let mut kept = Vec::with_capacity(targets.len());
         for target in targets {
-            let request = quorix_search::CountRequest::new(query.clone());
-            let hits = eng.count_with_security(std::slice::from_ref(&target), &request, sec)?;
-            if hits.response.count > 0
-                || !crate::can_match::matches_nothing(eng, &target, &query, sec)?
-            {
-                kept.push(target);
+            if let Some(units) = requested_units.get(&target) {
+                let mut keep = false;
+                for &unit in units {
+                    let mut resolved = quorix_index::ResolvedTarget {
+                        indices: vec![target.clone()],
+                        ..quorix_index::ResolvedTarget::default()
+                    };
+                    resolved
+                        .index_shards
+                        .insert(target.clone(), std::collections::BTreeSet::from([unit]));
+                    let (scope, scoped_sec) =
+                        eng.scope_for_user(Arc::new(eng.open_search_scope(resolved)?), sec)?;
+                    let request = quorix_search::CountRequest::new(query.clone());
+                    let hits = eng.count_scope(&scope, &request, &scoped_sec)?;
+                    if hits.response.count > 0
+                        || !crate::can_match::matches_nothing_in_scope(
+                            eng,
+                            &target,
+                            &scope,
+                            &query,
+                            &scoped_sec,
+                        )?
+                    {
+                        keep = true;
+                        break;
+                    }
+                }
+                if keep {
+                    kept.push(target);
+                }
+            } else {
+                let request = quorix_search::CountRequest::new(query.clone());
+                let hits = eng.count_with_security(std::slice::from_ref(&target), &request, sec)?;
+                if hits.response.count > 0
+                    || !crate::can_match::matches_nothing(eng, &target, &query, sec)?
+                {
+                    kept.push(target);
+                }
             }
         }
         targets = kept;
@@ -1343,13 +1395,25 @@ async fn op_validate_query(
     let explain = param_bool(&ctx.query.extra, "explain", false)?;
     let rewrite = param_bool(&ctx.query.extra, "rewrite", false)?;
     let all_shards = param_bool(&ctx.query.extra, "all_shards", false)?;
+    let requested_units = requested_units_header(ctx)?;
     crate::validate_query::require_query(ctx)?;
     let query_dsl = crate::validate_query::read_query(ctx);
     let eng = Arc::clone(engine);
     let sec = ctx.security_context.clone();
     let res = blocking(move || {
         let targets = eng.resolve_indices(expr.as_deref(), false, true)?;
-        Ok(eng.validate_query(&targets, &query_dsl, explain, rewrite, all_shards, &sec))
+        if !requested_units.is_empty() {
+            eng.check_local_in_sync_units(&targets, &requested_units)?;
+        }
+        Ok(eng.validate_query_units(
+            &targets,
+            &query_dsl,
+            explain,
+            rewrite,
+            all_shards,
+            &requested_units,
+            &sec,
+        ))
     })
     .await?;
     let mut out = Vec::with_capacity(256);

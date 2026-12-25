@@ -86,6 +86,31 @@ impl<'a> Asked<'a> {
             Self::Dfs { message } => &message.indices,
         }
     }
+
+    pub(super) fn units(&self) -> &BTreeMap<String, Vec<u32>> {
+        match self {
+            Self::Query { message, .. } => &message.units,
+            Self::Dfs { message } => &message.units,
+        }
+    }
+
+    pub(super) fn shard_bases(&self) -> Option<&BTreeMap<String, u32>> {
+        match self {
+            Self::Query { message, .. } if !message.shard_bases.is_empty() => {
+                Some(&message.shard_bases)
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn slice_shards(&self) -> Option<&BTreeMap<String, Vec<u32>>> {
+        match self {
+            Self::Query { message, .. } if !message.slice_shards.is_empty() => {
+                Some(&message.slice_shards)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// A search of this node, checked and ready for its query phase.
@@ -102,6 +127,7 @@ pub(super) struct Prepared<'a> {
     pub(super) sec: &'a SecurityContext,
     pub(super) allow_partial: bool,
     pub(super) total_shards: u32,
+    pub(super) pre_filter_shard_size: Option<u32>,
 }
 
 impl Step {
@@ -185,10 +211,11 @@ fn internal(reason: impl std::fmt::Display) -> QuorixError {
 /// The `_shards` object of `failures` out of `total` shards.
 fn shards_object(
     total: u32,
+    skipped: u32,
     failures: &[quorix_common::ShardSearchFailure],
 ) -> QuorixResult<Box<RawValue>> {
     let mut bytes = b"{".to_vec();
-    crate::search_dsl::write_shards(&mut bytes, total, 0, failures);
+    crate::search_dsl::write_shards(&mut bytes, total, skipped, failures);
     bytes.push(b'}');
     let mut object: BTreeMap<String, Box<RawValue>> =
         serde_json::from_slice(&bytes).map_err(internal)?;
@@ -226,7 +253,7 @@ pub(super) fn dfs(
     let mut reply = DfsReply {
         stats: quorix_query::GlobalDfsStats::default(),
         needs: DfsNeeds::default(),
-        shards: shards_object(total_shards, &failures)?,
+        shards: shards_object(total_shards, 0, &failures)?,
     };
     if !scope.indices.is_empty() {
         let run = engine.run_partial(scope, allow_partial, |scope| match &message.fill {
@@ -244,7 +271,7 @@ pub(super) fn dfs(
                 if let QuorixError::SearchPhase { failures: own, .. } = err {
                     failures.extend(own);
                 }
-                reply.shards = shards_object(total_shards, &failures)?;
+                reply.shards = shards_object(total_shards, 0, &failures)?;
                 return serde_json::to_writer(out, &reply).map_err(internal);
             }
             run => run?,
@@ -252,7 +279,7 @@ pub(super) fn dfs(
         failures.extend(more);
         reply.stats = stats;
         reply.needs = needs;
-        reply.shards = shards_object(total_shards, &failures)?;
+        reply.shards = shards_object(total_shards, 0, &failures)?;
     }
     serde_json::to_writer(out, &reply).map_err(internal)
 }
@@ -275,7 +302,39 @@ pub(super) fn query(
         sec,
         allow_partial,
         total_shards,
+        pre_filter_shard_size,
     } = prepared;
+    let can_match = crate::can_match::filter_scope(
+        engine,
+        scope,
+        &crate::can_match::CanMatchInput {
+            query: &request.query,
+            aggs: parsed.aggs.as_ref(),
+            has_suggest: parsed.suggest.is_some(),
+            pre_filter_shard_size,
+            total_shards: message.total_shards.unwrap_or(total_shards),
+            dfs: request.dfs_statistics,
+            sort: &request.sort,
+            search_after: request.search_after.as_deref(),
+            omit_total: parsed.omit_total,
+        },
+        sec,
+    );
+    let skipped = can_match.skipped;
+    let restricted_open;
+    let restricted_exec;
+    let (open_scope, scope): (&Arc<SearchScope>, &SearchScope) =
+        if let Some(kept_units) = &can_match.kept_units {
+            restricted_open = Arc::new(open_scope.restrict_units(kept_units));
+            restricted_exec = scope.restrict_units(kept_units);
+            (&restricted_open, &restricted_exec)
+        } else if can_match.kept.len() == scope.indices.len() {
+            (open_scope, scope)
+        } else {
+            restricted_open = Arc::new(open_scope.restrict(&can_match.kept));
+            restricted_exec = scope.restrict(&can_match.kept);
+            (&restricted_open, &restricted_exec)
+        };
     let named_queries = if body.windows(7).any(|w| w == b"\"_name\"") {
         extract_named_queries(body)
     } else {
@@ -292,7 +351,7 @@ pub(super) fn query(
         max_score: None,
         timed_out: false,
         terminated_early: false,
-        shards: shards_object(total_shards, &failures)?,
+        shards: shards_object(total_shards, skipped, &failures)?,
         profile: None,
         aggs: None,
         suggest: None,
@@ -365,7 +424,7 @@ pub(super) fn query(
                 if let QuorixError::SearchPhase { failures: own, .. } = err {
                     failures.extend(own);
                 }
-                reply.shards = shards_object(total_shards, &failures)?;
+                reply.shards = shards_object(total_shards, skipped, &failures)?;
                 return reply.write(out).map_err(internal);
             }
             run => run?,
@@ -375,7 +434,7 @@ pub(super) fn query(
             failures.extend(suggest_failures);
             reply.suggest = Some(suggest);
         }
-        reply.shards = shards_object(total_shards, &failures)?;
+        reply.shards = shards_object(total_shards, skipped, &failures)?;
         let run = SearchRun {
             engine,
             scope: &kept,
@@ -546,7 +605,7 @@ fn scroll_page(
         max_score: state.max_score.map(f32::to_bits),
         timed_out: found.timed_out,
         terminated_early: false,
-        shards: shards_object(state.shards_total, &failures)?,
+        shards: shards_object(state.shards_total, 0, &failures)?,
         profile: None,
         suggest: None,
         hybrid_subqueries: None,

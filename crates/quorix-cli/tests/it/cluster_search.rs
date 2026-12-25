@@ -496,3 +496,94 @@ async fn a_scroll_reports_the_shards_of_a_lost_node() {
     assert_eq!(closed["succeeded"], true, "{closed}");
     cluster.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scroll_and_pit_shard_doc_visit_every_doc_once_across_three_nodes() {
+    let dir = TempDir::new("shard-doc-solo");
+    let mut alone = config("s", &dir, Vec::new(), Ports::default());
+    alone.initial_cluster_manager_nodes = vec!["s".to_owned()];
+    let solo = QuorixNode::start(alone)
+        .await
+        .expect("start the single node");
+    let mut cluster = Cluster::start("shard-doc").await;
+    wait_for("solo ready", || async {
+        send(&solo, None, "GET", "/", "", &[]).await.0 == 200
+    })
+    .await;
+    fill(&solo, None).await;
+    fill(cluster.node("a"), None).await;
+    spread(&cluster).await;
+    let node = cluster.node("a");
+
+    let collect_scroll = |target: &QuorixNode| async move {
+        let mut ids = Vec::new();
+        let path = format!("/{ALL}/_search?scroll=1m");
+        let mut page = ok(target, None, "POST", &path, r#"{"size":5}"#).await;
+        let scroll_id = page["_scroll_id"].as_str().expect("scroll_id").to_owned();
+        loop {
+            let hits = page["hits"]["hits"].as_array().expect("hits");
+            if hits.is_empty() {
+                break;
+            }
+            for hit in hits {
+                ids.push(hit["_id"].as_str().expect("_id").to_owned());
+            }
+            let next = json!({"scroll": "1m", "scroll_id": scroll_id}).to_string();
+            page = ok(target, None, "POST", "/_search/scroll", &next).await;
+        }
+        let close = json!({"scroll_id": [scroll_id]}).to_string();
+        let _ = ok(target, None, "DELETE", "/_search/scroll", &close).await;
+        ids
+    };
+
+    let expected_scroll = collect_scroll(&solo).await;
+    let actual_scroll = collect_scroll(node).await;
+    let scroll_set: BTreeSet<&str> = actual_scroll.iter().map(String::as_str).collect();
+    assert_eq!(actual_scroll.len(), 24);
+    assert_eq!(scroll_set.len(), 24);
+    assert_eq!(actual_scroll, expected_scroll);
+
+    let collect_pit = |target: &QuorixNode| async move {
+        let pit = open_pit(target).await;
+        let mut ids = Vec::new();
+        let mut sort_keys = Vec::new();
+        let mut after: Option<Value> = None;
+        loop {
+            let mut body = json!({
+                "pit": {"id": pit, "keep_alive": "1m"},
+                "size": 5,
+                "sort": [{"n": "desc"}, {"_shard_doc": "asc"}],
+                "query": {"match_all": {}}
+            });
+            if let Some(cursor) = &after {
+                body["search_after"] = cursor.clone();
+            }
+            let page = ok(target, None, "POST", "/_search", &body.to_string()).await;
+            let hits = page["hits"]["hits"].as_array().expect("hits");
+            if hits.is_empty() {
+                break;
+            }
+            for hit in hits {
+                ids.push(hit["_id"].as_str().expect("_id").to_owned());
+                sort_keys.push(hit["sort"][1].as_i64().expect("_shard_doc"));
+            }
+            after = hits.last().map(|hit| hit["sort"].clone());
+        }
+        let close = json!({"pit_id": [pit]}).to_string();
+        let _ = ok(target, None, "DELETE", "/_search/point_in_time", &close).await;
+        (ids, sort_keys)
+    };
+
+    let (solo_ids, solo_sd) = collect_pit(&solo).await;
+    let (cluster_ids, cluster_sd) = collect_pit(node).await;
+    let id_set: BTreeSet<&str> = cluster_ids.iter().map(String::as_str).collect();
+    let sd_set: BTreeSet<i64> = cluster_sd.iter().copied().collect();
+    assert_eq!(cluster_ids.len(), 24);
+    assert_eq!(id_set.len(), 24);
+    assert_eq!(sd_set.len(), 24);
+    assert_eq!(cluster_ids, solo_ids);
+    assert_eq!(cluster_sd, solo_sd);
+
+    cluster.shutdown().await;
+    stop(solo).await;
+}

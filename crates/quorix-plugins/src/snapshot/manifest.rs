@@ -405,7 +405,7 @@ impl SnapshotIndexRecord {
                 let mut parsed = Vec::with_capacity(raw_units.len());
                 for item in raw_units {
                     let unit = SnapshotUnitRecord::from_value(item)?;
-                    if usize::try_from(unit.shard).is_err_or(|s| s >= shard_count)
+                    if usize::try_from(unit.shard).map_or(true, |s| s >= shard_count)
                         || !seen.insert(unit.shard)
                     {
                         return Err(SnapshotError::Invalid(format!(

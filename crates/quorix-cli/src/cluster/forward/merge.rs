@@ -496,7 +496,11 @@ pub(super) fn merge_field_caps(answers: &[Value]) -> Value {
                         object.insert(flag.to_owned(), json!(both));
                     }
                 }
-                slot.1.extend(own.iter().cloned());
+                for name in &own {
+                    if !slot.1.contains(name) {
+                        slot.1.push(name.clone());
+                    }
+                }
             }
         }
     }

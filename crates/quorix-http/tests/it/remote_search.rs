@@ -124,6 +124,7 @@ fn damaged_messages_are_refused() {
 fn hit(index: &str, score: f32, sort: &[i64]) -> WireHit {
     WireHit {
         index: index.to_owned(),
+        shard: 0,
         score: score.to_bits(),
         sort: sort.iter().map(|v| WireValue::I(*v)).collect(),
         group: None,
@@ -329,6 +330,10 @@ fn global_dfs_stats_merge_is_order_independent_and_round_trips() {
         now: 0,
         global_stats: Some(ab.clone()),
         hybrid_fetch_depth: None,
+        units: std::collections::BTreeMap::new(),
+        shard_bases: std::collections::BTreeMap::new(),
+        slice_shards: std::collections::BTreeMap::new(),
+        total_shards: None,
     };
     let wire = serde_json::to_vec(&step).unwrap();
     let round: QueryStep = decode(&wire).unwrap();
@@ -345,11 +350,13 @@ fn hybrid_merge_normalizes_globally_in_every_reply_order() {
     node_a.hybrid_subqueries = Some(vec![
         vec![HybridSubHit {
             index: "a".to_owned(),
+            shard: 0,
             score: 10.0_f64.to_bits(),
             candidate: 0,
         }],
         vec![HybridSubHit {
             index: "a".to_owned(),
+            shard: 0,
             score: 2.0_f64.to_bits(),
             candidate: 0,
         }],
@@ -358,11 +365,13 @@ fn hybrid_merge_normalizes_globally_in_every_reply_order() {
     node_b.hybrid_subqueries = Some(vec![
         vec![HybridSubHit {
             index: "b".to_owned(),
+            shard: 0,
             score: 0.0_f64.to_bits(),
             candidate: 0,
         }],
         vec![HybridSubHit {
             index: "b".to_owned(),
+            shard: 0,
             score: 10.0_f64.to_bits(),
             candidate: 0,
         }],
@@ -429,6 +438,126 @@ fn nan_scores_keep_index_order_after_finite_scores_in_any_reply_order() {
             .collect();
         assert_eq!(indices, ["c", "a", "b"]);
     }
+}
+
+#[test]
+fn merge_per_unit_matches_single_node_tie_order() {
+    let unit_hit = |index: &str, shard: u32, doc: i64| WireHit {
+        index: index.to_owned(),
+        shard,
+        score: 1.0_f32.to_bits(),
+        sort: vec![WireValue::I(doc)],
+        group: None,
+    };
+    let names = order(&["events"]);
+    let solo = reply(
+        vec![
+            unit_hit("events", 0, 10),
+            unit_hit("events", 1, 20),
+            unit_hit("events", 2, 30),
+        ],
+        3,
+    );
+    let u0 = reply(vec![unit_hit("events", 0, 10)], 1);
+    let u1 = reply(vec![unit_hit("events", 1, 20)], 1);
+    let u2 = reply(vec![unit_hit("events", 2, 30)], 1);
+    let expected: Vec<(u32, WireValue)> = merge(&spec(0, 10), &names, &[&solo])
+        .page
+        .into_iter()
+        .map(|w| {
+            let h = &solo.hits[w.hit as usize];
+            (h.shard, h.sort[0].clone())
+        })
+        .collect();
+    for replies in [[&u0, &u1, &u2], [&u2, &u0, &u1], [&u1, &u2, &u0]] {
+        let got: Vec<(u32, WireValue)> = merge(&spec(0, 10), &names, &replies)
+            .page
+            .into_iter()
+            .map(|w| {
+                let h = &replies[w.part].hits[w.hit as usize];
+                (h.shard, h.sort[0].clone())
+            })
+            .collect();
+        assert_eq!(got, expected);
+    }
+}
+
+#[test]
+fn hybrid_merge_keeps_split_units_with_same_candidate_separate() {
+    use quorix_http::remote_search::{HybridMergeSpec, HybridSubHit, merge_hybrid};
+    use quorix_query::{CombinationTechnique, HybridFusionConfig, NormalizationTechnique};
+
+    let names = order(&["events"]);
+    let mut node_a = reply(Vec::new(), 0);
+    node_a.hybrid_subqueries = Some(vec![vec![HybridSubHit {
+        index: "events".to_owned(),
+        shard: 0,
+        score: 5.0_f64.to_bits(),
+        candidate: 0,
+    }]]);
+    let mut node_b = reply(Vec::new(), 0);
+    node_b.hybrid_subqueries = Some(vec![vec![HybridSubHit {
+        index: "events".to_owned(),
+        shard: 1,
+        score: 5.0_f64.to_bits(),
+        candidate: 0,
+    }]]);
+    let spec = HybridMergeSpec {
+        from: 0,
+        size: 10,
+        num_queries: 1,
+        fetch_depth: 10,
+        fusion: HybridFusionConfig::NormalizationAndCombination {
+            normalization: NormalizationTechnique::MinMax,
+            combination: CombinationTechnique::ArithmeticMean {
+                weights: Some(vec![1.0]),
+            },
+            lower_bound: None,
+        },
+        boost: 1.0,
+        min_score: None,
+        track_total_hits: TrackTotalHits::Accurate,
+        terminate_after: None,
+    };
+    let merged = merge_hybrid(&spec, &names, &[&node_b, &node_a]).unwrap();
+    assert_eq!(merged.merged.total.value, 2);
+    assert_eq!(merged.merged.page.len(), 2);
+    assert_eq!(merged.merged.page[0].part, 1);
+    assert_eq!(merged.merged.page[1].part, 0);
+}
+
+#[test]
+fn query_step_and_wire_hit_omit_split_fields_for_whole_indices() {
+    let step = QueryStep {
+        body: "{}".to_owned(),
+        indices: vec!["a".to_owned()],
+        several: false,
+        named_scores: false,
+        now: 1,
+        global_stats: None,
+        hybrid_fetch_depth: None,
+        units: std::collections::BTreeMap::new(),
+        shard_bases: std::collections::BTreeMap::new(),
+        slice_shards: std::collections::BTreeMap::new(),
+        total_shards: None,
+    };
+    let wire = String::from_utf8(serde_json::to_vec(&step).unwrap()).unwrap();
+    assert!(!wire.contains("\"units\""));
+    assert!(!wire.contains("\"shard_bases\""));
+    assert!(!wire.contains("\"slice_shards\""));
+    assert!(!wire.contains("\"total_shards\""));
+
+    let whole_hit = hit("a", 1.0, &[3]);
+    let hit_wire = String::from_utf8(serde_json::to_vec(&whole_hit).unwrap()).unwrap();
+    assert!(!hit_wire.contains("\"shard\""));
+
+    let encoded_sd: WireValue =
+        WireValue::from(&quorix_search::SortValue::ShardDoc((2_i64 << 32) | 9_i64));
+    let decoded_sd = quorix_search::SortValue::from(encoded_sd);
+    assert_eq!(
+        decoded_sd,
+        quorix_search::SortValue::ShardDoc((2_i64 << 32) | 9_i64)
+    );
 }
 
 #[test]

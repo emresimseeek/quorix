@@ -1165,15 +1165,6 @@ impl<'a> Placement<'a> {
     }
 }
 
-/// Builds the routing entries of an index from its single whole-index allocation.
-pub(crate) fn derive_shards(
-    uuid: IndexUuid,
-    settings: &IndexSettings,
-    alloc: &IndexAllocation,
-) -> Vec<ShardRouting> {
-    derive_shards_units(uuid, settings, alloc, &[])
-}
-
 /// Builds the routing entries of an index from the allocation of each unit.
 ///
 /// When `rest` is empty the index is whole and every logical shard uses `unit0`.

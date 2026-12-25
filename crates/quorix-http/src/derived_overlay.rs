@@ -669,6 +669,8 @@ impl crate::engine::SingleNodeEngine {
             request_derived: Arc::new(request_derived.clone()),
             stats_groups: scope.stats_groups.clone(),
             counted: scope.counted.clone(),
+            shard_bases: scope.shard_bases.clone(),
+            slice_shards: scope.slice_shards.clone(),
         })
     }
 }

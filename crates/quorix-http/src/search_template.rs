@@ -395,6 +395,152 @@ fn request_params(
     kept
 }
 
+/// A rendered `_search/template` request ready to dispatch through `_search`.
+pub struct RenderedSearch {
+    /// Rendered JSON search body.
+    pub body: String,
+    /// Search URL parameters kept from the request and template `search_pipeline`.
+    pub params: BTreeMap<String, String>,
+}
+
+/// One rendered item of an `_msearch/template` request.
+pub enum RenderedMsearchItem {
+    /// Valid rendered search ready to execute.
+    Search {
+        /// Optional target index expression for this item.
+        expr: Option<String>,
+        /// URL parameters for this item.
+        params: BTreeMap<String, String>,
+        /// Rendered JSON search body.
+        body: String,
+    },
+    /// Template-level failure rendered as a JSON response entry.
+    Error(Vec<u8>),
+}
+
+/// Parses, validates, and renders a `_search/template` request on the receiving node so the
+/// caller can run the resulting body through the normal cluster search steps.
+///
+/// `Ok(Err(resp))` carries a template/script error response matching [`op_search_template`].
+pub fn prepare_search_template(
+    engine: &SingleNodeEngine,
+    body: &[u8],
+    extra: &BTreeMap<String, String>,
+) -> QuorixResult<Result<RenderedSearch, Resp>> {
+    let request = parse_template_request(&parse_body(body)?)?;
+    validate(&[&request])?;
+    let rendered = match render_request(engine, &request) {
+        Ok(rendered) => rendered,
+        Err(err) => return Ok(Err(err.into_response()?)),
+    };
+    Ok(Ok(RenderedSearch {
+        body: search_body(&rendered, &request),
+        params: request_params(extra, &request),
+    }))
+}
+
+/// Parses, validates, and renders every item of an `_msearch/template` request on the receiving
+/// node so valid items can run through the cluster search steps.
+pub fn prepare_msearch_template(
+    engine: &SingleNodeEngine,
+    default_expr: Option<&str>,
+    body: &[u8],
+    extra: &BTreeMap<String, String>,
+) -> QuorixResult<Vec<RenderedMsearchItem>> {
+    if body.trim_ascii().is_empty() {
+        return Err(QuorixError::Parsing {
+            reason: "request body or source parameter is required".to_owned(),
+            line: None,
+            col: None,
+            caused_by: None,
+        });
+    }
+    if let Some(raw) = extra.get("max_concurrent_searches") {
+        let parsed: i32 = raw.parse().map_err(|_| QuorixError::IllegalArgument {
+            reason: format!(
+                "Failed to parse int parameter [max_concurrent_searches] with value [{raw}]"
+            ),
+        })?;
+        if parsed < 1 {
+            return Err(QuorixError::IllegalArgument {
+                reason: "maxConcurrentSearchRequests must be positive".to_owned(),
+            });
+        }
+    }
+    let items = crate::search_dsl::parse_msearch_items(body)?;
+    let mut requests = Vec::with_capacity(items.len());
+    for item in &items {
+        let val: Value =
+            serde_json::from_slice(&item.body).map_err(|err| QuorixError::Parsing {
+                reason: format!("Failed to parse request body: {err}"),
+                line: None,
+                col: None,
+                caused_by: None,
+            })?;
+        let request = parse_template_request(&val)?;
+        if request.script.is_none() {
+            return Err(QuorixError::IllegalArgument {
+                reason: "Malformed search template".to_owned(),
+            });
+        }
+        requests.push(request);
+    }
+    validate(&requests.iter().collect::<Vec<_>>())?;
+    if requests.len() > MAX_TEMPLATE_BATCH_SIZE {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!(
+                "Batch size {} exceeds search.max_multi_search_template_requests limit of {MAX_TEMPLATE_BATCH_SIZE}. Reduce the number of templates per request or raise the limit.",
+                requests.len()
+            ),
+        });
+    }
+    let mut out = Vec::with_capacity(requests.len());
+    let mut any_valid = false;
+    for (item, request) in items.iter().zip(&requests) {
+        match render_request(engine, request) {
+            Ok(rendered) if serde_json::from_str::<Value>(&rendered).is_err() => {
+                let at_end = serde_json::from_str::<Value>(&rendered).is_err_and(|e| e.is_eof());
+                let entry = match at_end
+                    .then(|| unknown_query_before_end(&rendered))
+                    .flatten()
+                {
+                    Some(err) => {
+                        let (error, status) = TemplateError::Failure(err).error_value();
+                        json!({"error": error, "status": status})
+                    }
+                    None => invalid_json_error(&rendered, at_end),
+                };
+                out.push(RenderedMsearchItem::Error(
+                    serde_json::to_vec(&entry).unwrap_or_default(),
+                ));
+            }
+            Ok(rendered) => {
+                any_valid = true;
+                let mut item_params = extra.clone();
+                item_params.extend(item.params.iter().map(|(k, v)| (k.clone(), v.clone())));
+                out.push(RenderedMsearchItem::Search {
+                    expr: item.index.as_deref().or(default_expr).map(str::to_owned),
+                    params: request_params(&item_params, request),
+                    body: search_body(&rendered, request),
+                });
+            }
+            Err(err) => {
+                let (error, status) = err.error_value();
+                out.push(RenderedMsearchItem::Error(
+                    serde_json::to_vec(&json!({"error": error, "status": status}))
+                        .unwrap_or_default(),
+                ));
+            }
+        }
+    }
+    if !any_valid {
+        return Err(QuorixError::ActionRequestValidation {
+            reason: "Validation Failed: 1: no requests added;".to_owned(),
+        });
+    }
+    Ok(out)
+}
+
 /// `GET|POST [/{index}]/_search/template`.
 pub(crate) fn op_search_template(
     engine: &Arc<SingleNodeEngine>,

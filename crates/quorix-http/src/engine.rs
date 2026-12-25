@@ -1791,6 +1791,10 @@ pub struct SearchScope {
     /// Segments of the shards that failed only when they looked for documents. A search with
     /// `dfs_query_then_fetch` has collected their statistics before.
     pub(crate) counted: Vec<Arc<dyn SegmentReader>>,
+    /// Base `_shard_doc` ordinal per index for cross-node/multi-index searches (empty when 0).
+    pub(crate) shard_bases: BTreeMap<String, u32>,
+    /// Full searched shard list per split index when a query contains `slice`.
+    pub(crate) slice_shards: BTreeMap<String, Vec<u32>>,
 }
 
 /// What a query step keeps for its fetch step: the request of every index and the state of the
@@ -1956,6 +1960,8 @@ impl SearchScope {
             request_derived: Arc::clone(&self.request_derived),
             stats_groups: self.stats_groups.clone(),
             counted: self.counted.clone(),
+            shard_bases: self.shard_bases.clone(),
+            slice_shards: self.slice_shards.clone(),
         }
     }
 
@@ -2030,6 +2036,8 @@ impl SearchScope {
             request_derived: Arc::clone(&self.request_derived),
             stats_groups: self.stats_groups.clone(),
             counted: self.counted.clone(),
+            shard_bases: self.shard_bases.clone(),
+            slice_shards: self.slice_shards.clone(),
         }
     }
 
@@ -10451,6 +10459,44 @@ impl SingleNodeEngine {
         self.pin_targets(resolved, |_, shard| self.prepare_shard_for_search(shard))
     }
 
+    /// Verifies that this node holds every requested physical unit locally and in sync.
+    /// Returns [`QuorixError::NoLocalCopy`] listing all missing or out-of-sync `index[shard]`
+    /// entries so the coordinator can retry only those units on another copy.
+    pub(crate) fn check_local_in_sync_units(
+        &self,
+        indices: &[String],
+        units: &BTreeMap<String, Vec<u32>>,
+    ) -> QuorixResult<()> {
+        if units.is_empty() {
+            return Ok(());
+        }
+        let state = self.store.current_state();
+        let me = self.cluster().local_node_id();
+        let mut missing = Vec::new();
+        for name in indices {
+            let Some(requested) = units.get(name) else {
+                continue;
+            };
+            let meta = state.index_by_name(name);
+            for &unit in requested {
+                let in_sync = meta.and_then(|m| m.unit_allocation(unit)).is_some_and(|a| {
+                    (a.primary.is_none() && a.in_sync.is_empty() && a.recovering.is_empty())
+                        || a.in_sync.contains(&me)
+                });
+                let has_engine = self.shard_unit(name, unit).is_ok();
+                if !in_sync || !has_engine {
+                    missing.push(format!("{name}[{unit}]"));
+                }
+            }
+        }
+        if !missing.is_empty() {
+            return Err(QuorixError::NoLocalCopy {
+                index: missing.join(","),
+            });
+        }
+        Ok(())
+    }
+
     /// Pins the segments of `resolved` after `prepare` ran for every selected shard unit.
     /// Single-unit indices leave `TargetSnapshot::units` empty so they keep today's path.
     fn pin_targets(
@@ -10472,11 +10518,14 @@ impl SingleNodeEngine {
             Vec::with_capacity(resolved.indices.len());
         let mut any_split = false;
         for name in &resolved.indices {
-            let local = self.shard_units(name)?;
+            let mut local = self.shard_units(name)?;
             let meta = Self::lock(&local[0]).metadata.clone();
             let split = self.unit_count_for(&meta) > 1
                 || local.len() > 1
                 || local.iter().any(|s| s.key.shard != 0);
+            if split {
+                local.sort_by_key(|s| s.key.shard);
+            }
             any_split |= split;
             target_units.push((local, split));
         }
@@ -10486,6 +10535,7 @@ impl SingleNodeEngine {
         for (idx, (name, (local, split))) in resolved.indices.iter().zip(target_units).enumerate() {
             let repr = Arc::clone(&local[0]);
             let selected = resolved.index_shards.get(name);
+            let mut found_units = BTreeSet::new();
             for shard in local {
                 let wanted = if split {
                     selected.is_none_or(|set| set.contains(&shard.key.shard))
@@ -10495,8 +10545,23 @@ impl SingleNodeEngine {
                 if !wanted {
                     continue;
                 }
+                if split {
+                    found_units.insert(shard.key.shard);
+                }
                 prepare(name, &shard)?;
                 selected_units.push((idx, shard));
+            }
+            if split && let Some(expected) = selected {
+                let missing: Vec<String> = expected
+                    .iter()
+                    .filter(|unit| !found_units.contains(unit))
+                    .map(|unit| format!("{name}[{unit}]"))
+                    .collect();
+                if !missing.is_empty() {
+                    return Err(QuorixError::NoLocalCopy {
+                        index: missing.join(","),
+                    });
+                }
             }
             snapshot.shards.push(repr);
         }
@@ -10529,6 +10594,8 @@ impl SingleNodeEngine {
             request_derived: Arc::default(),
             stats_groups: Vec::new(),
             counted: Vec::new(),
+            shard_bases: BTreeMap::new(),
+            slice_shards: BTreeMap::new(),
         })
     }
 
@@ -10789,27 +10856,97 @@ impl SingleNodeEngine {
         Ok((docs_out, Vec::new()))
     }
 
-    /// The failure of the shard of `index` with `cause`.
-    pub(crate) fn shard_failure(&self, index: &str, cause: QuorixError) -> ShardSearchFailure {
+    /// The failure of a specific shard unit of `index` with `cause`.
+    pub(crate) fn unit_failure(
+        &self,
+        index: &str,
+        shard: u32,
+        cause: QuorixError,
+    ) -> ShardSearchFailure {
         ShardSearchFailure {
             index: index.to_owned(),
             index_uuid: self.shard(index).ok().map(|shard| shard.uuid.to_string()),
-            shard: 0,
+            shard,
             node: Some(self.local_node().id.as_str().to_owned()),
             cause: Box::new(cause),
         }
     }
 
-    /// Runs `run` over `scope`. When it fails on a shard error and the scope has several indices,
-    /// every index runs alone to find out which of them fail; the others run again without the
-    /// failing ones. The run fails when all indices fail, when `allow_partial` is not set and one
-    /// fails, or when the error does not come from a single index.
+    /// The failure of the shard of `index` with `cause`.
+    pub(crate) fn shard_failure(&self, index: &str, cause: QuorixError) -> ShardSearchFailure {
+        self.unit_failure(index, 0, cause)
+    }
+
+    /// Runs `run` over `scope`. When it fails on a shard error and the scope has several indices
+    /// (or several physical units), each index/unit runs alone to isolate failures; the others
+    /// run again without the failing ones. The run fails when all fail, when `allow_partial` is
+    /// not set and one fails, or when the error does not come from a single target.
     pub(crate) fn run_partial<T>(
         &self,
         scope: &SearchScope,
         allow_partial: bool,
         run: impl Fn(&SearchScope) -> QuorixResult<T>,
     ) -> QuorixResult<PartialRun<T>> {
+        if scope.has_unit_groups() {
+            let total = scope.snapshot.units.len();
+            let all: Vec<usize> = (0..scope.indices.len()).collect();
+            let err = match run(scope) {
+                Ok(value) => {
+                    return Ok(PartialRun {
+                        value,
+                        scope: scope.clone(),
+                        kept: all,
+                        failures: Vec::new(),
+                    });
+                }
+                Err(err) => err,
+            };
+            if total == 0 || !is_shard_error(&err) {
+                return Err(err);
+            }
+            if total < 2 {
+                let unit = &scope.snapshot.units[0];
+                let failures =
+                    vec![self.unit_failure(&scope.indices[unit.target], unit.shard.key.shard, err)];
+                return Err(failed_phase(1, failures));
+            }
+            let mut failures = Vec::new();
+            let mut kept_units = Vec::new();
+            let mut counted = Vec::new();
+            for (unit_idx, unit) in scope.snapshot.units.iter().enumerate() {
+                match run(&scope.restrict_units(&[unit_idx])) {
+                    Ok(_) => kept_units.push(unit_idx),
+                    Err(alone) if is_shard_error(&alone) => {
+                        if crate::search_phase::fails_after_statistics(&alone) {
+                            counted
+                                .extend_from_slice(&scope.snapshot.segments[unit.segments.clone()]);
+                        }
+                        failures.push(self.unit_failure(
+                            &scope.indices[unit.target],
+                            unit.shard.key.shard,
+                            alone,
+                        ));
+                    }
+                    Err(alone) => return Err(alone),
+                }
+            }
+            if failures.is_empty() {
+                return Err(err);
+            }
+            if kept_units.is_empty() || !allow_partial {
+                return Err(failed_phase(total, failures));
+            }
+            let mut restricted = scope.restrict_units(&kept_units);
+            restricted.counted = counted;
+            let value = run(&restricted)?;
+            let kept: Vec<usize> = (0..restricted.indices.len()).collect();
+            return Ok(PartialRun {
+                value,
+                scope: restricted,
+                kept,
+                failures,
+            });
+        }
         let total = scope.indices.len();
         let all: Vec<usize> = (0..total).collect();
         let err = match run(scope) {
@@ -10935,9 +11072,12 @@ impl SingleNodeEngine {
         if let Some(meta) = self.store.current_state().index_by_name(name)
             && meta.settings.number_of_shards > 1
         {
-            let searched: Vec<u32> = match scope.resolved.index_shards.get(name) {
-                Some(selected) => selected.iter().copied().collect(),
-                None => (0..meta.settings.number_of_shards).collect(),
+            let searched: Vec<u32> = match scope.slice_shards.get(name) {
+                Some(full) => full.clone(),
+                None => match scope.resolved.index_shards.get(name) {
+                    Some(selected) => selected.iter().copied().collect(),
+                    None => (0..meta.settings.number_of_shards).collect(),
+                },
             };
             crate::routing_ops::annotate_shards(
                 &mut req.query,
@@ -11097,9 +11237,31 @@ impl SingleNodeEngine {
             } else {
                 Vec::new()
             };
+            let local_bases: Vec<u32> = if !scope.shard_bases.is_empty() {
+                scope
+                    .indices
+                    .iter()
+                    .map(|name| scope.shard_bases.get(name).copied().unwrap_or(0))
+                    .collect()
+            } else {
+                let state = self.store.current_state();
+                let mut acc = 0u32;
+                scope
+                    .indices
+                    .iter()
+                    .map(|name| {
+                        let base = acc;
+                        let units = state
+                            .index_by_name(name)
+                            .map_or(1, |meta| self.unit_count_for(meta));
+                        acc = acc.saturating_add(units);
+                        base
+                    })
+                    .collect()
+            };
             for group in 0..group_count {
                 let target = scope.group_target(group);
-                let req = if cache_templates && let Some(template) = &per_target_req[target] {
+                let mut req = if cache_templates && let Some(template) = &per_target_req[target] {
                     template.clone()
                 } else {
                     let mut req =
@@ -11114,6 +11276,12 @@ impl SingleNodeEngine {
                     }
                     req
                 };
+                let shard_num = scope.group_shard(group).map_or(0, |s| s.key.shard);
+                req.shard_ordinal = local_bases
+                    .get(target)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(shard_num);
                 groups.push(quorix_search::SearchGroup {
                     segments: scope.group_segment_range(group),
                     request: req,
@@ -11154,6 +11322,81 @@ impl SingleNodeEngine {
             sec,
             context.force_shard_doc,
         )
+    }
+
+    /// Explains how the query of `request` scores each `(segment_index, doc_id)` of `scope`.
+    pub(crate) fn explain_search_hits(
+        &self,
+        scope: &SearchScope,
+        request: &SearchRequest,
+        docs: &[(usize, u32)],
+        sec: &SecurityContext,
+    ) -> QuorixResult<Vec<quorix_search::ScoreExplanation>> {
+        if docs.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !request.derived.is_empty() {
+            let wrapped = self.with_derived_overlays(Arc::new(scope.clone()), &request.derived);
+            let mut inner = request.clone();
+            inner.derived.clear();
+            return self.explain_search_hits(&wrapped, &inner, docs, sec);
+        }
+        let analyzers = self.analyzers_for_targets(&scope.indices);
+        let mut req = self.request_for_target(scope, 0, request, &analyzers, sec)?;
+        req.query = self.rewrite_neural_for_search(&req.query, true)?;
+        let seg_refs: Vec<&dyn SegmentReader> =
+            scope.snapshot.segments.iter().map(AsRef::as_ref).collect();
+        let plan = quorix_query::PreparedShardPlan::prepare_unfolded(
+            &req.query, &seg_refs, &seg_refs, sec, &analyzers, req.bm25,
+        )?;
+        let cancel = CancellationToken::new();
+        let mut scores = vec![None; docs.len()];
+        let mut windows: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+        for (pos, &(seg_idx, doc_id)) in docs.iter().enumerate() {
+            windows
+                .entry((seg_idx, doc_id as usize / quorix_query::MICRO_BATCH_DOCS))
+                .or_default()
+                .push(pos);
+        }
+        for ((seg_idx, window), positions) in windows {
+            let Some(segment) = scope.snapshot.segments.get(seg_idx) else {
+                continue;
+            };
+            plan.eval_segment_window_range_public(
+                segment.as_ref(),
+                seg_idx,
+                window,
+                window + 1,
+                sec,
+                &analyzers,
+                &cancel,
+                true,
+                |_base_doc, mask, window_scores| {
+                    for &pos in &positions {
+                        let rel = docs[pos].1 as usize % quorix_query::MICRO_BATCH_DOCS;
+                        if mask.is_set(rel) {
+                            scores[pos] = Some(window_scores.0[rel]);
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        Ok(docs
+            .iter()
+            .zip(scores)
+            .map(|(&(seg_idx, doc_id), score)| {
+                quorix_search::explain_document(
+                    &plan,
+                    scope.snapshot.segments[seg_idx].as_ref(),
+                    doc_id,
+                    score,
+                    None,
+                    sec,
+                    &analyzers,
+                )
+            })
+            .collect())
     }
 
     /// The phase times of the searches this node received.
@@ -11366,6 +11609,9 @@ impl SingleNodeEngine {
                                 .get(scope.group_target(h.group as usize))
                                 .cloned()
                                 .unwrap_or_default(),
+                            shard: scope
+                                .group_shard(h.group as usize)
+                                .map_or(0, |s| s.key.shard),
                             score: h.score.to_bits(),
                             candidate: h.candidate,
                         })
@@ -11435,6 +11681,7 @@ impl SingleNodeEngine {
                     .get(scope.group_target(group))
                     .cloned()
                     .unwrap_or_default(),
+                shard: scope.group_shard(group).map_or(0, |s| s.key.shard),
                 score: hit.score.to_bits(),
                 sort: hit.sort_keys.iter().map(Into::into).collect(),
                 group: value,
@@ -12175,6 +12422,8 @@ impl SingleNodeEngine {
             request_derived: Arc::clone(&scope.request_derived),
             stats_groups: scope.stats_groups.clone(),
             counted: scope.counted.clone(),
+            shard_bases: scope.shard_bases.clone(),
+            slice_shards: scope.slice_shards.clone(),
         }))
     }
 
@@ -12330,17 +12579,75 @@ impl SingleNodeEngine {
                 .iter()
                 .any(|rules| rules.masking_rule_for(field).is_some())
         };
-        let response = quorix_search::execute_search_suggest(
-            request,
-            &scope.snapshot.segments,
-            &labels,
-            &analyzers,
-            sec,
-            &|field| self.field_type_for_targets(targets, field).is_some() && !is_masked(field),
-            &|index, field| self.completion_field_of_index(index, field),
-            &|field| self.search_analyzer_for_targets(targets, field),
-        )
-        .map_err(|e| self.suggest_shard_failure(targets, e))?;
+        let (response, failures) = if scope.has_unit_groups() {
+            let mut responses = Vec::with_capacity(scope.snapshot.units.len());
+            let mut unit_failures = Vec::new();
+            for unit in &scope.snapshot.units {
+                let unit_name = scope.indices[unit.target].clone();
+                let segs = &scope.snapshot.segments[unit.segments.clone()];
+                let unit_labels = vec![unit_name.clone(); segs.len()];
+                let mut part = quorix_search::execute_search_suggest(
+                    request,
+                    segs,
+                    &unit_labels,
+                    &analyzers,
+                    sec,
+                    &|field| {
+                        self.field_type_for_targets(std::slice::from_ref(&unit_name), field)
+                            .is_some()
+                            && !is_masked(field)
+                    },
+                    &|index, field| self.completion_field_of_index(index, field),
+                    &|field| {
+                        self.search_analyzer_for_targets(std::slice::from_ref(&unit_name), field)
+                    },
+                )
+                .map_err(|e| match e {
+                    QuorixError::ShardFailed { phase, mut failure } => {
+                        failure.shard = unit.shard.key.shard;
+                        QuorixError::ShardFailed { phase, failure }
+                    }
+                    other => QuorixError::ShardFailed {
+                        phase: "query".to_owned(),
+                        failure: Box::new(self.unit_failure(
+                            &unit_name,
+                            unit.shard.key.shard,
+                            other,
+                        )),
+                    },
+                })?;
+                unit_failures.extend(
+                    std::mem::take(&mut part.shard_failures)
+                        .into_iter()
+                        .map(|(index, cause)| {
+                            self.unit_failure(&index, unit.shard.key.shard, cause)
+                        }),
+                );
+                responses.push(part);
+            }
+            (
+                quorix_search::merge_suggest_responses(request, responses),
+                unit_failures,
+            )
+        } else {
+            let resp = quorix_search::execute_search_suggest(
+                request,
+                &scope.snapshot.segments,
+                &labels,
+                &analyzers,
+                sec,
+                &|field| self.field_type_for_targets(targets, field).is_some() && !is_masked(field),
+                &|index, field| self.completion_field_of_index(index, field),
+                &|field| self.search_analyzer_for_targets(targets, field),
+            )
+            .map_err(|e| self.suggest_shard_failure(targets, e))?;
+            let failures = resp
+                .shard_failures
+                .iter()
+                .map(|(index, cause)| self.shard_failure(index, cause.clone()))
+                .collect();
+            (resp, failures)
+        };
         let mut sources = std::collections::BTreeMap::new();
         if !matches!(source, quorix_search::SourceFilter::None) {
             for (name, entries) in &response.suggest {
@@ -12368,11 +12675,6 @@ impl SingleNodeEngine {
                 }
             }
         }
-        let failures = response
-            .shard_failures
-            .into_iter()
-            .map(|(index, cause)| self.shard_failure(&index, cause))
-            .collect();
         Ok((
             crate::remote_search::SuggestStepReply {
                 suggest: response.suggest,

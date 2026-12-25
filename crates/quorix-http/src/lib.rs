@@ -32,6 +32,16 @@ pub fn authorize_request(
 ) -> quorix_common::QuorixResult<()> {
     access::authorize(engine, ctx)
 }
+
+/// Checks `SEARCH` permission on `expression` for `sec`, returning the narrowed expression when
+/// `do_not_fail_on_forbidden` skips forbidden indices.
+pub fn authorize_search_target(
+    engine: &SingleNodeEngine,
+    sec: &quorix_common::SecurityContext,
+    expression: Option<&str>,
+) -> quorix_common::QuorixResult<Option<String>> {
+    access::authorize_search_target(engine, sec, expression)
+}
 pub mod by_query;
 mod cat_cluster;
 mod cat_columns;
@@ -129,7 +139,7 @@ mod query_param_errors;
 mod query_params;
 mod query_params_table;
 mod range_strict;
-mod rank_eval;
+pub mod rank_eval;
 pub mod recovery;
 mod reduce_phases;
 pub mod remote_store_handler;
@@ -156,7 +166,7 @@ pub mod search_dsl;
 mod search_limits;
 mod search_phase;
 pub mod search_pipeline_handler;
-mod search_template;
+pub mod search_template;
 pub mod security_api_handler;
 pub mod security_gate;
 mod security_token_handler;

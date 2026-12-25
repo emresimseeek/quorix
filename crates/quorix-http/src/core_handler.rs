@@ -1875,17 +1875,42 @@ pub(crate) fn check_indices(
     scroll: bool,
     allow_partial: bool,
 ) -> QuorixResult<(Vec<usize>, Vec<quorix_common::ShardSearchFailure>)> {
-    let (kept, failures) = probe_indices(engine, indices, parsed, request, scroll)?;
+    check_indices_with_scope(
+        engine,
+        indices,
+        None,
+        parsed,
+        request,
+        scroll,
+        allow_partial,
+    )
+}
+
+fn check_indices_with_scope(
+    engine: &SingleNodeEngine,
+    indices: &[String],
+    scope: Option<&SearchScope>,
+    parsed: &ParsedSearch,
+    request: &SearchRequest,
+    scroll: bool,
+    allow_partial: bool,
+) -> QuorixResult<(Vec<usize>, Vec<quorix_common::ShardSearchFailure>)> {
+    let (kept, failures) =
+        probe_indices_with_scope(engine, indices, scope, parsed, request, scroll)?;
     if !failures.is_empty() && (kept.is_empty() || !allow_partial) {
-        return Err(crate::engine::failed_phase(indices.len(), failures));
+        let total = scope
+            .filter(|s| s.has_unit_groups())
+            .map_or(indices.len(), |s| s.snapshot.units.len());
+        return Err(crate::engine::failed_phase(total, failures));
     }
     Ok((kept, failures))
 }
 
 /// [`check_indices`] without the rule that decides whether the failures end the search.
-fn probe_indices(
+fn probe_indices_with_scope(
     engine: &SingleNodeEngine,
     indices: &[String],
+    scope: Option<&SearchScope>,
     parsed: &ParsedSearch,
     request: &SearchRequest,
     scroll: bool,
@@ -1906,7 +1931,19 @@ fn probe_indices(
             Err(err @ (QuorixError::Unauthorized { .. } | QuorixError::Forbidden { .. })) => {
                 return Err(err);
             }
-            Err(err) => failures.push(engine.shard_failure(index, err)),
+            Err(err) => {
+                if let Some(scope) = scope.filter(|s| s.has_unit_groups()) {
+                    for unit in scope.snapshot.units.iter().filter(|u| u.target == position) {
+                        failures.push(engine.unit_failure(
+                            index,
+                            unit.shard.key.shard,
+                            err.clone(),
+                        ));
+                    }
+                } else {
+                    failures.push(engine.shard_failure(index, err));
+                }
+            }
         }
     }
     Ok((kept, failures))
@@ -2483,7 +2520,8 @@ impl SearchRun<'_> {
                 "track_total_hits": false,
                 "version": spec.version,
                 "seq_no_primary_term": spec.seq_no_primary_term,
-                "explain": spec.explain,
+                // Explanations run on the request query below, without the `_id` filter.
+                "explain": false,
             });
             for (key, value) in [
                 ("highlight", raw(&spec.highlight)),
@@ -2511,8 +2549,8 @@ impl SearchRun<'_> {
             let in_ids = quorix_query::parse_query_dsl(
                 &serde_json::json!({"ids": {"values": part}}).to_string(),
             )?;
-            // Highlights and explanations are computed for the query of the search.
-            let (must, filter) = if self.parsed.has_query || spec.explain {
+            // Highlights are computed for the query of the search.
+            let (must, filter) = if self.parsed.has_query {
                 (vec![request.query.clone()], vec![in_ids])
             } else {
                 (Vec::new(), vec![request.query.clone(), in_ids])
@@ -2532,6 +2570,37 @@ impl SearchRun<'_> {
                 ..*self
             };
             let page = run.execute(&inner, None, false, keep_result)?;
+            let explanations: std::collections::HashMap<&str, serde_json::Value> = if spec.explain {
+                let docs: Vec<(usize, u32)> = page
+                    .result
+                    .response
+                    .hits
+                    .iter()
+                    .map(|h| (h.segment_index, h.doc_id))
+                    .collect();
+                let explained = self
+                    .engine
+                    .explain_search_hits(self.scope, request, &docs, self.sec)?;
+                page.result
+                    .response
+                    .hits
+                    .iter()
+                    .zip(explained)
+                    .map(|(hit, exp)| {
+                        let value =
+                            serde_json::to_value(&exp).map_err(|err| QuorixError::Internal {
+                                reason: format!("failed to render top hit explanation: {err}"),
+                                caused_by: None,
+                            })?;
+                        Ok((
+                            hit.id.as_str(),
+                            crate::top_hits_support::explained_query(&value, self.parsed.has_query),
+                        ))
+                    })
+                    .collect::<QuorixResult<_>>()?
+            } else {
+                std::collections::HashMap::new()
+            };
             let mut bytes = Vec::with_capacity(256);
             write_hits(&mut bytes, &page.result, true);
             let hits = serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|err| {
@@ -2552,21 +2621,25 @@ impl SearchRun<'_> {
                     "highlight",
                     "fields",
                     "inner_hits",
-                    "_explanation",
                     "_version",
                     "_seq_no",
                     "_primary_term",
-                    "_shard",
-                    "_node",
                 ] {
                     if let Some(value) = item.get(key) {
-                        let value = if key == "_explanation" {
-                            crate::top_hits_support::explained_query(value)
-                        } else {
-                            value.clone()
-                        };
-                        extra.insert(key.to_owned(), value);
+                        extra.insert(key.to_owned(), value.clone());
                     }
+                }
+                if let Some(value) = explanations.get(id) {
+                    extra.insert("_explanation".to_owned(), value.clone());
+                    let shard = self.engine.shard_of_document(index, id);
+                    extra.insert(
+                        "_shard".to_owned(),
+                        serde_json::json!(format!("[{index}][{shard}]")),
+                    );
+                    extra.insert(
+                        "_node".to_owned(),
+                        serde_json::json!(self.engine.local_node().id.as_str()),
+                    );
                 }
                 found.insert(
                     TopHitKey {
@@ -3002,7 +3075,21 @@ fn run_search_as(
             if let Some(ka) = &pit.keep_alive {
                 crate::keep_alive_limit::check_pit_keep_alive(engine, ka)?;
             }
-            engine.open_pit_scope(pit, sec)?
+            let pinned = engine.open_pit_scope(pit, sec)?;
+            if let Some(step) = step
+                && (step.shard_bases().is_some() || step.slice_shards().is_some())
+            {
+                let mut cloned = (*pinned).clone();
+                if let Some(bases) = step.shard_bases() {
+                    cloned.shard_bases = bases.clone();
+                }
+                if let Some(slices) = step.slice_shards() {
+                    cloned.slice_shards = slices.clone();
+                }
+                Arc::new(cloned)
+            } else {
+                pinned
+            }
         }
         None => {
             refuse_remote_indices(expr)?;
@@ -3032,8 +3119,30 @@ fn run_search_as(
                 resolved
                     .indices
                     .retain(|name| step.indices().contains(name));
+                resolved
+                    .index_filters
+                    .retain(|name, _| resolved.indices.contains(name));
+                let step_units = step.units();
+                if !step_units.is_empty() {
+                    engine.check_local_in_sync_units(&resolved.indices, step_units)?;
+                    for name in &resolved.indices {
+                        if let Some(list) = step_units.get(name) {
+                            resolved
+                                .index_shards
+                                .insert(name.clone(), list.iter().copied().collect());
+                        }
+                    }
+                }
             }
             let mut opened = engine.open_search_scope(resolved)?;
+            if let Some(step) = step {
+                if let Some(bases) = step.shard_bases() {
+                    opened.shard_bases = bases.clone();
+                }
+                if let Some(slices) = step.slice_shards() {
+                    opened.slice_shards = slices.clone();
+                }
+            }
             opened.stats_groups = crate::stats_counters::search_stats_groups(effective_body);
             Arc::new(opened)
         }
@@ -3044,12 +3153,30 @@ fn run_search_as(
     let total_indices = scope.indices.len();
     let total_shards = engine.shard_total_of(&scope.resolved);
     if let Some(err) = options_error {
-        let failures = scope
-            .indices
-            .iter()
-            .map(|index| engine.shard_failure(index, err.clone()))
-            .collect();
-        return Err(crate::engine::failed_phase(total_indices, failures));
+        let failures = if scope.has_unit_groups() {
+            scope
+                .snapshot
+                .units
+                .iter()
+                .map(|unit| {
+                    engine.unit_failure(
+                        &scope.indices[unit.target],
+                        unit.shard.key.shard,
+                        err.clone(),
+                    )
+                })
+                .collect()
+        } else {
+            scope
+                .indices
+                .iter()
+                .map(|index| engine.shard_failure(index, err.clone()))
+                .collect()
+        };
+        return Err(crate::engine::failed_phase(
+            total_shards.max(1) as usize,
+            failures,
+        ));
     }
     if !engine.allow_expensive_queries() {
         let mut refused = Vec::new();
@@ -3070,11 +3197,19 @@ fn run_search_as(
     // Every index checks the request alone; the ones that fail are left out.
     // A step with no index left still answers: the other nodes may have some.
     let (kept, mut failures) = if step.is_some() && allow_partial {
-        probe_indices(engine, &scope.indices, &parsed, &request, scroll.is_some())?
-    } else {
-        check_indices(
+        probe_indices_with_scope(
             engine,
             &scope.indices,
+            Some(&scope),
+            &parsed,
+            &request,
+            scroll.is_some(),
+        )?
+    } else {
+        check_indices_with_scope(
+            engine,
+            &scope.indices,
+            Some(&scope),
             &parsed,
             &request,
             scroll.is_some(),
@@ -3110,6 +3245,9 @@ fn run_search_as(
             sec,
             allow_partial,
             total_shards,
+            pre_filter_shard_size: params
+                .get("pre_filter_shard_size")
+                .and_then(|v| v.parse::<u32>().ok()),
         };
         return match step {
             steps::Asked::Query { message, peer } => {

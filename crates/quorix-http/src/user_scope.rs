@@ -111,6 +111,8 @@ impl SingleNodeEngine {
             request_derived: Arc::clone(&scope.request_derived),
             stats_groups: scope.stats_groups.clone(),
             counted: scope.counted.clone(),
+            shard_bases: scope.shard_bases.clone(),
+            slice_shards: scope.slice_shards.clone(),
         };
         Ok((Arc::new(limited), sec.enforced_by_segments()))
     }
