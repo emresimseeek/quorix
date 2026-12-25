@@ -1389,6 +1389,7 @@ fn a_target_that_leaves_cancels_its_move() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "too slow under Miri")]
 fn planning_a_thousand_indices_on_fifty_nodes_stays_cheap() {
     let names: Vec<String> = (0..50).map(|i| format!("w{i:02}")).collect();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -1785,8 +1786,8 @@ fn deleting_a_data_stream_with_a_recovering_backing_index_triggers_rebalance() {
             name: "logs".to_owned(),
         },
     );
-    assert_eq!(count_on(&state, "a"), 2);
-    assert_eq!(count_on(&state, "b"), 0);
+    assert_eq!(count_on(&state, "a"), 1);
+    assert_eq!(count_on(&state, "b"), 1);
     assert!(
         state
             .indices

@@ -1477,7 +1477,7 @@ pub(super) fn fill(out: &mut Rendered, plan: &Plan, merged: &Merged) {
     out.total = (!plan.omit_total).then_some(merged.total);
     out.max_score = merged.max_score;
     out.timed_out |= merged.timed_out;
-    // The collection of hits stops when only aggregations are asked for.
-    out.terminated_early =
-        merged.terminated_early || plan.aggs.as_ref().is_some_and(AggsPlan::no_hits);
+    // The collection of hits stops when only aggregations are asked for and there are hits.
+    out.terminated_early = merged.terminated_early
+        || (merged.total > 0 && plan.aggs.as_ref().is_some_and(AggsPlan::no_hits));
 }

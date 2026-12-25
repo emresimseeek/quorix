@@ -268,15 +268,18 @@ async fn sltr_rescore_linear_xgboost_ranklib_and_ltr_log() {
         .await;
     assert_eq!(st, StatusCode::OK, "xgb search: {resp}");
     let hits = resp["hits"]["hits"].as_array().expect("hits");
-    let top_score = hits[0]["_score"].as_f64().expect("top score");
     let expected_sig = 1.0 / (1.0 + (-1.0_f64).exp());
-    // Docs 1 and 3 both lack body_match and tie at sigmoid(1.0); doc 2 matches and is last.
-    assert_eq!(hits[2]["_id"], "2");
-    assert!(matches!(hits[0]["_id"].as_str(), Some("1" | "3")));
-    assert!(
-        (top_score - expected_sig).abs() < 1e-5,
-        "{top_score} vs {expected_sig}"
-    );
+    // Docs 1 and 2 match `body` with BM25 < 0.5 (yes -> leaf 1.0) and doc 3 is missing `body_match`
+    // (missing: 1 -> leaf 1.0), so all three tie at sigmoid(1.0).
+    assert_eq!(hits.len(), 3);
+    for hit in hits {
+        let score = hit["_score"].as_f64().expect("score");
+        assert!(
+            (score - expected_sig).abs() < 1e-5,
+            "{score} vs {expected_sig}"
+        );
+    }
+    assert_eq!(hits[2]["_id"], "3");
 
     // 3. RankLib rescore + active_features + named_query logging with missing_as_zero: true.
     let (st, resp) = srv

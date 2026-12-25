@@ -1825,6 +1825,7 @@ mod zone_tests {
     /// Instants of range bounds with a `time_zone` recorded from OpenSearch 3.10.1: the wall clock
     /// time as if UTC, and the instant it names in the zone.
     #[test]
+    #[cfg_attr(miri, ignore = "needs the system time zone database")]
     fn time_zone_parameters_shift_wall_clock_times() {
         for (id, local, instant) in [
             ("America/New_York", 1_615_689_000_000, 1_615_707_000_000),
@@ -1855,6 +1856,7 @@ mod zone_tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "needs the system time zone database")]
     fn region_zones_are_read_with_daylight_saving_time() {
         let z = "yyyy-MM-dd HH:mm z";
         for (input, expected) in [
@@ -1938,6 +1940,7 @@ mod zone_tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "needs the system time zone database")]
     fn region_zones_print_their_name_and_offset() {
         let winter = 1_612_347_072_123;
         let summer = 1_625_307_072_123;
