@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.4] - 2026-12-25
+
 ### Added
 
 - Cross-cluster search over HTTP(S) (`alias:pattern`, wildcard aliases, `-alias:*`, date math preserved): `_search` (with `_clusters`, `skip_unavailable`, `ccs_minimize_roundtrips=true`, `alias:index` in hits, inner hits and `top_hits`, and mergeable aggregations), `_msearch`, `_count`, `_field_caps`, `_resolve/index`, and live connection status in `_remote/info`. Runtime `cluster.remote.*` updates sync into the registry with a closed-by-default `cluster.remote.allowlist`, config/env-only credentials, redirect refusal, response size limits, sanitized remote errors, and `alias:index` caller authorization; `scroll`, PIT, writes, `ccs_minimize_roundtrips=false`, and non-mergeable aggregations over multiple clusters are refused ([#64](https://github.com/emresimseeek/quorix/issues/64)).
@@ -18,10 +20,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cluster.routing.allocation.*` filters, `enable`, rebalance settings, `total_shards_per_node` and
   `index.auto_expand_replicas` apply to where copies are placed.
 - Learning to rank `sltr` queries (standalone and in `rescore`), `ext.ltr_log`, `derived_expression` and `script_feature` features, `feature_normalizers`, and XGBoost `splits`/`missing_as_zero` models ([#78](https://github.com/emresimseeek/quorix/issues/78)).
-- Helm chart: `snapshot.existingClaim` mounts a shared volume in every pod and sets `path.repo`
-  ([#46](https://github.com/emresimseeek/quorix/issues/46)).
-- Painless scripts now run lambdas and method references in the Tier-0 VM with `List`, `Map`, `Stream`,
-  `Comparator.comparing`, and `Collectors` support ([#41](https://github.com/emresimseeek/quorix/issues/41)).
 - Searches over indices on different nodes run as a query step and a fetch step: `collapse`,
   `rescore`, `profile`, `suggest` (term, phrase and completion), asynchronous search and filtered
   aliases (also in `_count` and `_cat/count`) work there, sort values keep their type, and equal
@@ -34,22 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Ingest processors now match OpenSearch for `date` timezone handling, `date_index_name` date-math names,
-  `csv` leading-only `trim`, `dissect` empty/skipped keys, `grok` literal named captures, `dot_expander`
-  parameters, multi-key and empty processor objects, `gsub` Java replacement rules, `kv` validation and
-  list appending, list inputs across text processors, `split` empty separator, `join` Java formatting,
-  `bytes` `parse_exception`, `fingerprint` dotted lookups, `foreach` `_ingest._value`, and empty simulate
-  `docs` ([#87](https://github.com/emresimseeek/quorix/issues/87)).
-- Scores of `function_score`, `match_phrase` on `match_only_text` and `combined_fields` now follow OpenSearch 3.10.1,
-  so the order of hits can change
-  ([#93](https://github.com/emresimseeek/quorix/issues/93)).
-- A cluster upgraded from 1.0 switches to the new placement when every node runs the new version. After that it
-  cannot go back to 1.0; see `deploy/README.md`.
-- `terms`, `multi_terms`, `significant_terms`, and `significant_text` aggregations now reject `size: 0` and
-  `shard_size: 0`, and `moving_avg` rejects `minimize: true` for `simple` and `linear` models
-  ([#74](https://github.com/emresimseeek/quorix/issues/74)).
-- `range` queries on `geo_point`, `geo_shape`, and `binary` fields and `intervals` queries on non-`text` fields are
-  now rejected instead of matching or returning empty results ([#74](https://github.com/emresimseeek/quorix/issues/74)).
+- A cluster switches to the new placement of copies when every node runs 1.0.4. After that it cannot go back to 1.0.3
+  or older, only by restoring a snapshot; see `deploy/README.md`.
 
 ### Fixed
 
@@ -63,25 +47,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `field_masking_span` is accepted as an alias for `span_field_masking`, checks field security on both the inner and
   masked fields, and scores with the collection statistics and norms of the masked field
   ([#94](https://github.com/emresimseeek/quorix/issues/94)).
-- Unknown query parameters are now rejected with `400` and OpenSearch-style `did you mean` suggestions across the
-  verified routes instead of being silently ignored ([#88](https://github.com/emresimseeek/quorix/issues/88)).
-- Geo queries, `_geo_distance` sorting, decay functions, `distance_feature`, and geo aggregations now share the
-  `geo_point` reader. `geo_bounding_box` and geo grid `bounds` support `top_right`/`bottom_left`, `wkt` envelopes,
-  and geohash cell outer corners; `validation_method` (`STRICT`, `COERCE`, `IGNORE_MALFORMED`) is enforced for boxes,
-  distances, polygons, and sorts; and unknown parameters are rejected ([#89](https://github.com/emresimseeek/quorix/issues/89)).
-- `kstem` and the stemmers `kstem` and `light_english` return the words of OpenSearch: `running` and
-  `dogs` stay as they are, as their dictionary has them. Index documents again to get the new tokens
-  ([#90](https://github.com/emresimseeek/quorix/issues/90)).
-- Analyzers follow OpenSearch in more places: `char_group` without `tokenize_on_chars` keeps the text whole,
-  `path_hierarchy` `skip` works for paths that start with the delimiter, `keep_words_case: true` ignores case
-  (and the default now respects it), long tokens of `standard` end where a word may end, `minimal_galician`
-  is known, the `keyword` tokenizer keeps empty values, `greek` folds `İ` to `i`, `fingerprint` leaves a
-  position between texts, `pattern_replace` character filters take look-around,
-  `condition` scripts may call `token.getTerm()`, filter numbers may be strings, and new indices refuse a
-  `mapping` key given twice and a `synonym` rule with two arrows (existing indices still open with them).
-  Several `_analyze` error types and texts match, including missing `word_list` for
-  `hyphenation_decompounder`. Index documents again to get the new tokens
-  ([#90](https://github.com/emresimseeek/quorix/issues/90)).
 - `doc_count_error_upper_bound` of `terms` and `multi_terms` is `-1` when the order says nothing about the terms that
   were left out, for example with `_count` ascending ([#38](https://github.com/emresimseeek/quorix/issues/38)).
 - `significant_terms` does not count the documents of an index without the field, and `typed_keys` names
@@ -101,6 +66,84 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fails or succeeds within seconds.
 - A primary that died while a new copy was becoming in sync could leave a failed, unacknowledged write on some copies
   only.
+- Painless has nearly all classes and methods that OpenSearch allows: `java.time` with its formatters, units and fields,
+  `BigDecimal` and `BigInteger`, `DecimalFormat`, `SimpleDateFormat`, `Calendar`, `Optional`, number streams, all
+  `Collectors`, sorted maps and sets, and methods such as `groupBy`, `findResults` and `getByPath` on lists and maps
+  ([#79](https://github.com/emresimseeek/quorix/issues/79)).
+- A Painless script with a statement whose result is not used, such as `x + 1;`, is refused like in OpenSearch
+  ([#79](https://github.com/emresimseeek/quorix/issues/79)).
+- A Painless script that became native code failed on every document when it called a method that only the interpreter has,
+  such as `List.stream`; it now stays in the interpreter. `hashCode` of lists, maps and numbers was 0 in native code, and
+  `doc['field'][0]` failed there
+  ([#79](https://github.com/emresimseeek/quorix/issues/79)).
+- A `catch` of a Painless script catches only the classes it names. Before, the first `catch` ran for every exception, and
+  the others never did ([#79](https://github.com/emresimseeek/quorix/issues/79)).
+- `ZonedDateTime.parse` keeps the offset of the text instead of moving the time to UTC, and a negative index of a list or an
+  array counts from its end ([#79](https://github.com/emresimseeek/quorix/issues/79)).
+- Doc values in Painless have the methods of `List`, and those of a `geo_point` field also `lats`, `lons`,
+  `geohashDistance` and `geohashDistanceWithDefault`. A geo point prints as `lat, lon`, a default distance is used for a
+  document without the field, and an unknown name is an error of the document, not of the whole script
+  ([#79](https://github.com/emresimseeek/quorix/issues/79)).
+- `terms` over several indices shows its error bounds also without an `order`, and those of an index whose list of terms
+  was just full
+  ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- `multi_terms` ordered by a sub-aggregation counts the documents of all buckets it leaves out in `sum_other_doc_count`
+  ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- `diversified_sampler` over several indices takes no documents from an index without its field
+  ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+
+## [1.0.3] - 2026-12-25
+
+### Security
+
+- SQL cursors now use 128-bit random IDs and are bound to the creator's user, tenant, and security epoch; foreign fetch
+  and close requests return the same response as an unknown cursor without advancing or extending it.
+
+### Added
+
+- Helm chart: `snapshot.existingClaim` mounts a shared volume in every pod and sets `path.repo`
+  ([#46](https://github.com/emresimseeek/quorix/issues/46)).
+- Painless scripts now run lambdas and method references in the Tier-0 VM with `List`, `Map`, `Stream`,
+  `Comparator.comparing`, and `Collectors` support ([#41](https://github.com/emresimseeek/quorix/issues/41)).
+
+### Changed
+
+- Ingest processors now match OpenSearch for `date` timezone handling, `date_index_name` date-math names,
+  `csv` leading-only `trim`, `dissect` empty/skipped keys, `grok` literal named captures, `dot_expander`
+  parameters, multi-key and empty processor objects, `gsub` Java replacement rules, `kv` validation and
+  list appending, list inputs across text processors, `split` empty separator, `join` Java formatting,
+  `bytes` `parse_exception`, `fingerprint` dotted lookups, `foreach` `_ingest._value`, and empty simulate
+  `docs` ([#87](https://github.com/emresimseeek/quorix/issues/87)).
+- Scores of `function_score`, `match_phrase` on `match_only_text` and `combined_fields` now follow OpenSearch 3.10.1,
+  so the order of hits can change
+  ([#93](https://github.com/emresimseeek/quorix/issues/93)).
+- `terms`, `multi_terms`, `significant_terms`, and `significant_text` aggregations now reject `size: 0` and
+  `shard_size: 0`, and `moving_avg` rejects `minimize: true` for `simple` and `linear` models
+  ([#74](https://github.com/emresimseeek/quorix/issues/74)).
+- `range` queries on `geo_point`, `geo_shape`, and `binary` fields and `intervals` queries on non-`text` fields are
+  now rejected instead of matching or returning empty results ([#74](https://github.com/emresimseeek/quorix/issues/74)).
+
+### Fixed
+
+- Unknown query parameters are now rejected with `400` and OpenSearch-style `did you mean` suggestions across the
+  verified routes instead of being silently ignored ([#88](https://github.com/emresimseeek/quorix/issues/88)).
+- Geo queries, `_geo_distance` sorting, decay functions, `distance_feature`, and geo aggregations now share the
+  `geo_point` reader. `geo_bounding_box` and geo grid `bounds` support `top_right`/`bottom_left`, `wkt` envelopes,
+  and geohash cell outer corners; `validation_method` (`STRICT`, `COERCE`, `IGNORE_MALFORMED`) is enforced for boxes,
+  distances, polygons, and sorts; and unknown parameters are rejected ([#89](https://github.com/emresimseeek/quorix/issues/89)).
+- `kstem` and the stemmers `kstem` and `light_english` return the words of OpenSearch: `running` and
+  `dogs` stay as they are, as their dictionary has them. Index documents again to get the new tokens
+  ([#90](https://github.com/emresimseeek/quorix/issues/90)).
+- Analyzers follow OpenSearch in more places: `char_group` without `tokenize_on_chars` keeps the text whole,
+  `path_hierarchy` `skip` works for paths that start with the delimiter, `keep_words_case: true` ignores case
+  (and the default now respects it), long tokens of `standard` end where a word may end, `minimal_galician`
+  is known, the `keyword` tokenizer keeps empty values, `greek` folds `İ` to `i`, `fingerprint` leaves a
+  position between texts, `pattern_replace` character filters take look-around,
+  `condition` scripts may call `token.getTerm()`, filter numbers may be strings, and new indices refuse a
+  `mapping` key given twice and a `synonym` rule with two arrows (existing indices still open with them).
+  Several `_analyze` error types and texts match, including missing `word_list` for
+  `hyphenation_decompounder`. Index documents again to get the new tokens
+  ([#90](https://github.com/emresimseeek/quorix/issues/90)).
 - An empty string in a numeric field and `null` in a `geo_point` field count as missing values instead of refusing the
   document, and a `binary` field that nothing can read takes any value. A single number in a range field is refused. Errors
   of values that do not fit name the document, the value and the cause
@@ -139,27 +182,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   metadata fields of OpenSearch ([#82](https://github.com/emresimseeek/quorix/issues/82)).
 - A search with a point in time returns its `pit_id`, also in `_msearch`
   ([#81](https://github.com/emresimseeek/quorix/issues/81)).
-- Painless has nearly all classes and methods that OpenSearch allows: `java.time` with its formatters, units and fields,
-  `BigDecimal` and `BigInteger`, `DecimalFormat`, `SimpleDateFormat`, `Calendar`, `Optional`, number streams, all
-  `Collectors`, sorted maps and sets, and methods such as `groupBy`, `findResults` and `getByPath` on lists and maps
-  ([#79](https://github.com/emresimseeek/quorix/issues/79)).
-- A Painless script with a statement whose result is not used, such as `x + 1;`, is refused like in OpenSearch
-  ([#79](https://github.com/emresimseeek/quorix/issues/79)).
-
-### Fixed
-
-- A Painless script that became native code failed on every document when it called a method that only the interpreter has,
-  such as `List.stream`; it now stays in the interpreter. `hashCode` of lists, maps and numbers was 0 in native code, and
-  `doc['field'][0]` failed there
-  ([#79](https://github.com/emresimseeek/quorix/issues/79)).
-- A `catch` of a Painless script catches only the classes it names. Before, the first `catch` ran for every exception, and
-  the others never did ([#79](https://github.com/emresimseeek/quorix/issues/79)).
-- `ZonedDateTime.parse` keeps the offset of the text instead of moving the time to UTC, and a negative index of a list or an
-  array counts from its end ([#79](https://github.com/emresimseeek/quorix/issues/79)).
-- Doc values in Painless have the methods of `List`, and those of a `geo_point` field also `lats`, `lons`,
-  `geohashDistance` and `geohashDistanceWithDefault`. A geo point prints as `lat, lon`, a default distance is used for a
-  document without the field, and an unknown name is an error of the document, not of the whole script
-  ([#79](https://github.com/emresimseeek/quorix/issues/79)).
 - `path.repo` allows every directory of a list, not only the first
   ([#67](https://github.com/emresimseeek/quorix/issues/67)).
 - A write is repeated when the connection to the primary breaks before the answer, for example because its node was killed.
@@ -224,13 +246,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request ([#77](https://github.com/emresimseeek/quorix/issues/77)).
 - The `term` suggester takes `analyzer`, `accuracy`, `string_distance`, `shard_size` and `max_inspections`, and chooses and
   scores its suggestions like OpenSearch does ([#77](https://github.com/emresimseeek/quorix/issues/77)).
-- `terms` over several indices shows its error bounds also without an `order`, and those of an index whose list of terms
-  was just full
-  ([#38](https://github.com/emresimseeek/quorix/issues/38)).
-- `multi_terms` ordered by a sub-aggregation counts the documents of all buckets it leaves out in `sum_other_doc_count`
-  ([#38](https://github.com/emresimseeek/quorix/issues/38)).
-- `diversified_sampler` over several indices takes no documents from an index without its field
-  ([#38](https://github.com/emresimseeek/quorix/issues/38)).
 - `fuzzy` and `regexp` queries on `keyword` fields with a normalizer now normalize the pattern, and `term` queries on
   `completion` fields return no hits, matching OpenSearch ([#38](https://github.com/emresimseeek/quorix/issues/38)).
 - `_reindex` validation errors for negative `max_docs` and invalid `version_type` now return `x_content_parse_exception`,
@@ -435,7 +450,9 @@ Answers were compared with OpenSearch 3.10.1; what still differs is listed in th
   ([#47](https://github.com/emresimseeek/quorix/issues/47)).
 - Side cases of finished features are collected in [#38](https://github.com/emresimseeek/quorix/issues/38).
 
-[Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.0.2...HEAD
+[Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.0.4...HEAD
+[1.0.4]: https://github.com/emresimseeek/quorix/compare/v1.0.3...v1.0.4
+[1.0.3]: https://github.com/emresimseeek/quorix/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/emresimseeek/quorix/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/emresimseeek/quorix/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/emresimseeek/quorix/releases/tag/v1.0.0

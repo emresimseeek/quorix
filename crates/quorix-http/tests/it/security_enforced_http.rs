@@ -927,3 +927,137 @@ async fn names_in_the_path_that_are_no_indices_do_not_replace_the_check() {
 
     server.stop().await;
 }
+
+#[tokio::test]
+async fn sql_cursor_is_bound_to_its_owner() {
+    let engine = Arc::new(SingleNodeEngine::new().expect("engine"));
+    let store = Arc::clone(engine.security_config_store());
+    seed_user(&store, "alice", "alice-pass", &["all_access"]);
+    seed_user(&store, "bob", "bob-pass", &["all_access"]);
+    engine
+        .create_index("rows", br#"{"settings":{"number_of_replicas":0}}"#)
+        .expect("create");
+    for id in ["1", "2", "3"] {
+        engine
+            .index_doc_canonical_by_name(
+                "rows",
+                Some(id),
+                format!(r#"{{"n":{id}}}"#).as_bytes(),
+                &quorix_http::WriteOptions {
+                    refresh: quorix_http::RefreshPolicy::Immediate,
+                    ..quorix_http::WriteOptions::default()
+                },
+            )
+            .expect("index");
+    }
+
+    let handler = Arc::new(UnifiedHttpHandler::new(
+        Arc::clone(&engine),
+        NodeHandshakeInfo::default(),
+    ));
+    let server = QuorixHttpServer::bind(
+        HttpServerConfig::default()
+            .with_bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .with_security_mode(HttpSecurityMode::Enforced),
+        test_breakers(),
+    )
+    .await
+    .expect("bind")
+    .with_security_store(store);
+    let addr = server.local_addr();
+    let handle = server.start(handler);
+    let alice = basic("alice", "alice-pass");
+    let bob = basic("bob", "bob-pass");
+    let ct = ("Content-Type", "application/json");
+
+    let (status, _, bytes) = send_http(
+        addr,
+        "POST",
+        "/_plugins/_sql",
+        &[("Authorization", &alice), ct],
+        br#"{"query":"SELECT n FROM rows ORDER BY n","fetch_size":1}"#,
+    )
+    .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+    let first: Value = serde_json::from_slice(&bytes).expect("json");
+    let cursor = first["cursor"].as_str().expect("cursor").to_owned();
+    assert!(cursor.starts_with("n:quorix-cursor-"));
+    assert_eq!(cursor.len(), "n:quorix-cursor-".len() + 32);
+
+    // Bob receives the same answer as for an unknown cursor, without advancing or closing it.
+    let fetch_body = json!({ "cursor": cursor }).to_string();
+    let (bob_status, _, bob_bytes) = send_http(
+        addr,
+        "POST",
+        "/_plugins/_sql",
+        &[("Authorization", &bob), ct],
+        fetch_body.as_bytes(),
+    )
+    .await;
+    let (miss_status, _, miss_bytes) = send_http(
+        addr,
+        "POST",
+        "/_plugins/_sql",
+        &[("Authorization", &bob), ct],
+        br#"{"cursor":"n:quorix-cursor-00000000000000000000000000000000"}"#,
+    )
+    .await;
+    assert_eq!(bob_status, miss_status);
+    assert_eq!(bob_status, 400);
+    let bob_json: Value = serde_json::from_slice(&bob_bytes).expect("bob json");
+    let miss_json: Value = serde_json::from_slice(&miss_bytes).expect("miss json");
+    assert_eq!(bob_json["error"]["type"], miss_json["error"]["type"]);
+    assert!(
+        bob_json["error"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("not found or already closed")
+    );
+
+    let (bob_close_status, _, bob_close_bytes) = send_http(
+        addr,
+        "POST",
+        "/_plugins/_sql/close",
+        &[("Authorization", &bob), ct],
+        fetch_body.as_bytes(),
+    )
+    .await;
+    assert_eq!(bob_close_status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bob_close_bytes).expect("close json")["succeeded"],
+        false
+    );
+
+    // Alice still reads page 2 and can close her cursor.
+    let (alice_status, _, alice_bytes) = send_http(
+        addr,
+        "POST",
+        "/_plugins/_sql",
+        &[("Authorization", &alice), ct],
+        fetch_body.as_bytes(),
+    )
+    .await;
+    assert_eq!(
+        alice_status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&alice_bytes)
+    );
+    let page2: Value = serde_json::from_slice(&alice_bytes).expect("page2");
+    assert_eq!(page2["datarows"], json!([[2]]));
+    let (close_status, _, close_bytes) = send_http(
+        addr,
+        "POST",
+        "/_plugins/_sql/close",
+        &[("Authorization", &alice), ct],
+        fetch_body.as_bytes(),
+    )
+    .await;
+    assert_eq!(close_status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&close_bytes).expect("close json")["succeeded"],
+        true
+    );
+
+    handle.shutdown_and_wait().await.expect("shutdown");
+}

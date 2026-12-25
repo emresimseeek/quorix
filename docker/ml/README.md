@@ -19,9 +19,9 @@ Stages:
 
 ```sh
 docker build -f docker/Dockerfile.quorix-ml-cuda \
-  -t ghcr.io/emresimseeek/quorix-ml:1.0.2-cuda .
+  -t ghcr.io/emresimseeek/quorix-ml:1.0.4-cuda .
 
-docker run --rm --gpus all ghcr.io/emresimseeek/quorix-ml:1.0.2-cuda smoke-test
+docker run --rm --gpus all ghcr.io/emresimseeek/quorix-ml:1.0.4-cuda smoke-test
 docker run --rm --gpus all -v "$PWD/config:/etc/quorix:ro" \
-  ghcr.io/emresimseeek/quorix-ml:1.0.2-cuda quorix --config /etc/quorix/quorix.yml
+  ghcr.io/emresimseeek/quorix-ml:1.0.4-cuda quorix --config /etc/quorix/quorix.yml
 ```

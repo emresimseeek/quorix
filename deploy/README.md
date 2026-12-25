@@ -49,7 +49,7 @@ curl -s 'http://127.0.0.1:9200/_cluster/health?wait_for_status=green&timeout=120
 reachable from this machine only, on `127.0.0.1:9200`, `9201` and `9202`. Each has its own volume and a
 2 GiB memory limit. `docker compose -f docker/compose.cluster.yml down` keeps the volumes, `down -v`
 deletes the data. The nodes run the released image
-`ghcr.io/emresimseeek/quorix:1.0.2`; to use another one, set `QUORIX_IMAGE`.
+`ghcr.io/emresimseeek/quorix:1.0.4`; to use another one, set `QUORIX_IMAGE`.
 
 ### Plain processes
 
@@ -248,16 +248,16 @@ A node never gets index files from a node of a newer version. If a node that sti
 gets a new copy during the upgrade, that copy waits and the cluster stays `yellow`. `_cat/shards` then shows only
 replicas on nodes with the old version as not started: go on and upgrade one of these nodes next.
 
-### From 1.0
+### From 1.0.3 or older
 
-Upgrade node by node as above. While a node of 1.0 is in the cluster, copies are placed as 1.0 places them, and
-a newer node does nothing that a 1.0 node would not understand. Use nothing new until every node is upgraded:
-a setting or mapping parameter that 1.0 does not know is dropped by the 1.0 nodes.
+Upgrade node by node as above. While such a node is in the cluster, copies are placed as 1.0.3 places them, and
+a newer node does nothing that the old node would not understand. Use nothing new until every node is upgraded:
+a setting or mapping parameter that the old version does not know is dropped by the old nodes.
 
-Once every node the cluster knows runs the new version, the cluster switches by itself (`placement_version_set`
-in the log) and spreads the copies over the nodes, a few at a time. **There is no way back to 1.0 after that.**
-A node of 1.0 is refused, and 1.0 does not start on a data directory that was written after the switch. To be
-able to return, take a snapshot before the upgrade.
+Once every node the cluster knows runs 1.0.4 or newer, the cluster switches by itself (`placement_version_set`
+in the log) and spreads the copies over the nodes, a few at a time. **There is no way back to 1.0.3 after that.**
+A node of 1.0.3 or older is refused, and it does not start on a data directory that was written after the switch.
+To be able to return, take a snapshot before the upgrade.
 
 A node that is down counts too. The cluster forgets it after
 `index.unassigned.node_left.delayed_timeout` and then switches. It cannot forget a node that holds the only

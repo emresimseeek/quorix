@@ -1,0 +1,80 @@
+# Four-node Quorix cluster for the release failover and rolling-upgrade trial.
+#
+# Memory limits, grace period, and health checks match docker/compose.cluster.yml.
+# Each node takes its own image variable (IMG1..IMG4) so nodes can be upgraded one by one.
+# restart is "no" so killed or stopped nodes remain down until the trial starts them again.
+
+x-quorix-node: &quorix-node
+  restart: "no"
+  mem_limit: 2g
+  stop_grace_period: 60s
+  healthcheck:
+    test: ["CMD", "/usr/local/bin/quorix", "health", "--joined"]
+    interval: 15s
+    timeout: 5s
+    start_period: 30s
+    retries: 3
+
+x-quorix-cluster: &quorix-cluster
+  cluster.name: quorix-cluster
+  discovery.seed_hosts: quorix-1,quorix-2,quorix-3
+  cluster.initial_cluster_manager_nodes: quorix-1,quorix-2,quorix-3
+
+services:
+  quorix-1:
+    <<: *quorix-node
+    image: ${IMG1}
+    hostname: quorix-1
+    environment:
+      <<: *quorix-cluster
+      node.name: quorix-1
+      transport.publish_host: quorix-1
+    ports:
+      - "127.0.0.1:${PORT_1:-39200}:9200"
+    volumes:
+      - quorix-1-data:/var/lib/quorix/data
+
+  quorix-2:
+    <<: *quorix-node
+    image: ${IMG2}
+    hostname: quorix-2
+    environment:
+      <<: *quorix-cluster
+      node.name: quorix-2
+      transport.publish_host: quorix-2
+    ports:
+      - "127.0.0.1:${PORT_2:-39201}:9200"
+    volumes:
+      - quorix-2-data:/var/lib/quorix/data
+
+  quorix-3:
+    <<: *quorix-node
+    image: ${IMG3}
+    hostname: quorix-3
+    environment:
+      <<: *quorix-cluster
+      node.name: quorix-3
+      transport.publish_host: quorix-3
+    ports:
+      - "127.0.0.1:${PORT_3:-39202}:9200"
+    volumes:
+      - quorix-3-data:/var/lib/quorix/data
+
+  quorix-4:
+    <<: *quorix-node
+    image: ${IMG4}
+    hostname: quorix-4
+    environment:
+      <<: *quorix-cluster
+      node.name: quorix-4
+      transport.publish_host: quorix-4
+    ports:
+      - "127.0.0.1:${PORT_4:-39203}:9200"
+    volumes:
+      - quorix-4-data:/var/lib/quorix/data
+
+volumes:
+  quorix-1-data:
+  quorix-2-data:
+  quorix-3-data:
+  quorix-4-data:
