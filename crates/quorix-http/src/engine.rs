@@ -3003,6 +3003,10 @@ impl MetadataStore for EngineMetadataStore {
         self.inner.last_leader_contact_ms()
     }
 
+    fn is_caught_up(&self) -> bool {
+        self.inner.is_caught_up()
+    }
+
     fn wait_for_security_epoch(
         &self,
         epoch: u64,

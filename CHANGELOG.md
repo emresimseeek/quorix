@@ -19,6 +19,7 @@ New multi-shard indices are split into one engine per shard; during a rolling up
 ### Fixed
 
 - Restored indices whose original index had changed its primary refused writes and never built replicas because they started at primary term 1 ([#116](https://github.com/emresimseeek/quorix/issues/116)). Stuck indices heal automatically after all nodes are upgraded.
+- A node that restarted with an old cluster state no longer deletes local shard files before it has caught up with the leader.
 - A document that was written twice before its segment was flushed could come back as a second, outdated hit after a crash
   or on a new replica. The older copy is now removed before the segment is stored.
 - After a crash, the version of a document from before its last change could come back beside the new one, so searches

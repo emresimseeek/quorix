@@ -63,6 +63,10 @@ impl MetadataStore for ClusterStore {
         self.core.raft.last_leader_contact_ms()
     }
 
+    fn is_caught_up(&self) -> bool {
+        self.core.is_caught_up()
+    }
+
     fn wait_for_security_epoch(
         &self,
         epoch: u64,

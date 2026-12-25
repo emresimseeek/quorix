@@ -33,7 +33,7 @@ pub fn spawn(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut versions = core.raft.subscribe();
-        let mut applied: Option<u64> = None;
+        let mut applied: Option<(u64, bool)> = None;
         let mut saved_uuid = String::new();
         let sealed_version = Arc::new(AtomicU32::new(0));
         let sealing = Arc::new(AtomicBool::new(false));
@@ -71,7 +71,14 @@ pub fn spawn(
                 .await;
             sync_cluster_uuid(&core, &state, &mut saved_uuid);
             let mut failed = false;
-            if applied != Some(state.state_version) {
+            let caught_up = core.is_caught_up();
+            let need_apply = match applied {
+                Some((ver, was_caught_up)) => {
+                    ver != state.state_version || (!was_caught_up && caught_up)
+                }
+                None => true,
+            };
+            if need_apply {
                 let port = Arc::clone(&engine);
                 let to_apply = Arc::clone(&state);
                 let listening = listeners.clone();
@@ -85,7 +92,7 @@ pub fn spawn(
                 .await
                 {
                     Ok(Ok(())) => {
-                        applied = Some(state.state_version);
+                        applied = Some((state.state_version, caught_up));
                         core.set_applied(Arc::clone(&state));
                     }
                     Ok(Err(err)) => {

@@ -83,6 +83,13 @@ pub trait MetadataStore: Send + Sync + 'static {
     /// Returns the Unix epoch timestamp (milliseconds) of the last committed metadata contact.
     fn last_leader_contact_ms(&self) -> u64;
 
+    /// Whether this node has joined and applied the leader's current committed state.
+    ///
+    /// Standalone stores with no cluster return `true`.
+    fn is_caught_up(&self) -> bool {
+        true
+    }
+
     /// Waits until `current_state().security_epoch >= epoch` or `timeout` elapses.
     fn wait_for_security_epoch(
         &self,

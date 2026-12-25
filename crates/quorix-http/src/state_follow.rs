@@ -13,7 +13,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use quorix_common::{
-    ClusterState, IndexMetadata, IndexUuid, NodeId, QuorixError, QuorixResult, ShardKey,
+    ClusterState, IndexMetadata, IndexUuid, MetadataStore, NodeId, QuorixError, QuorixResult,
+    ShardKey,
 };
 use serde_json::{Value, json};
 
@@ -80,6 +81,8 @@ pub(crate) struct FollowState {
 struct Applied {
     /// State whose indices were last followed.
     indices: Option<Arc<ClusterState>>,
+    /// Shards detached from memory while not caught up, waiting for catch-up before deleting.
+    deferred_deletes: BTreeMap<ShardKey, String>,
     /// State whose custom documents were last followed.
     custom: Option<Arc<ClusterState>>,
     /// Metadata each local shard unit was last checked against, so an unchanged unit costs no lock.
@@ -190,10 +193,12 @@ impl SingleNodeEngine {
         if let Some(node) = state.node(&self.cluster().local_node_id()) {
             crate::by_query::register_local_node(node);
         }
+        let caught_up = self.store.is_caught_up();
         let indices_same = applied
             .indices
             .as_ref()
-            .is_some_and(|prev| Arc::ptr_eq(&prev.indices, &state.indices));
+            .is_some_and(|prev| Arc::ptr_eq(&prev.indices, &state.indices))
+            && (applied.deferred_deletes.is_empty() || !caught_up);
         let custom_same = applied
             .custom
             .as_ref()
@@ -204,7 +209,14 @@ impl SingleNodeEngine {
         let mut first_error = None;
         if !indices_same {
             let me = self.cluster().local_node_id();
-            match self.follow_indices(&state, &me, &mut applied.synced) {
+            let applied = &mut *applied;
+            match self.follow_indices(
+                &state,
+                &me,
+                caught_up,
+                &mut applied.synced,
+                &mut applied.deferred_deletes,
+            ) {
                 Ok(()) => applied.indices = Some(Arc::clone(&state)),
                 Err(err) => first_error = Some(err),
             }
@@ -319,26 +331,45 @@ impl SingleNodeEngine {
         }
     }
 
+    /// Whether `me` is currently marked present in `state`.
+    fn node_present(state: &ClusterState, me: &NodeId) -> bool {
+        state.node(me).is_some_and(|node| node.present)
+    }
+
+    /// Whether another node (not `me`) listed in `in_sync` is currently present in `state`.
+    fn other_in_sync_present(
+        state: &ClusterState,
+        alloc: &quorix_common::IndexAllocation,
+        me: &NodeId,
+    ) -> bool {
+        alloc
+            .in_sync
+            .iter()
+            .any(|node| node != me && state.node(node).is_some_and(|n| n.present))
+    }
+
     /// Whether the local copy of `unit` in `meta` is no longer wanted: the state lists copies on
     /// other nodes that are in sync and present, and not this node.
     fn copy_moved_away(state: &ClusterState, meta: &IndexMetadata, unit: u32, me: &NodeId) -> bool {
-        let allocation = meta.unit_allocation(unit).unwrap_or(&meta.allocation);
+        let Some(allocation) = meta.unit_allocation(unit) else {
+            return false;
+        };
         let listed = allocation.in_sync.contains(me)
             || allocation.recovering.contains(me)
+            || allocation.converting.contains(me)
             || allocation.primary.as_ref() == Some(me);
         !listed
-            && state.node(me).is_some_and(|node| node.present)
-            && allocation
-                .in_sync
-                .iter()
-                .any(|node| state.node(node).is_some_and(|n| n.present))
+            && Self::node_present(state, me)
+            && Self::other_in_sync_present(state, allocation, me)
     }
 
     fn follow_indices(
         &self,
         state: &Arc<ClusterState>,
         me: &NodeId,
+        caught_up: bool,
         synced: &mut HashMap<ShardKey, Arc<IndexMetadata>>,
+        deferred_deletes: &mut BTreeMap<ShardKey, String>,
     ) -> QuorixResult<()> {
         let local: Vec<Vec<Arc<IndexShard>>> = self
             .indices
@@ -370,7 +401,14 @@ impl SingleNodeEngine {
                         synced.insert(shard.key, Arc::clone(meta));
                     }
                     _ => {
-                        self.drop_local_unit(shard)?;
+                        if !caught_up {
+                            self.detach_local_unit(shard);
+                            synced.remove(&shard.key);
+                            deferred_deletes.insert(shard.key, shard.name.clone());
+                        } else {
+                            self.drop_local_unit(shard)?;
+                            deferred_deletes.remove(&shard.key);
+                        }
                         dropped_keys.push(shard.key);
                     }
                 }
@@ -396,6 +434,26 @@ impl SingleNodeEngine {
             }
         }
         synced.retain(|key, _| present.contains(key));
+        let mut first_error: Option<QuorixError> = None;
+        if caught_up && !deferred_deletes.is_empty() {
+            let pending = std::mem::take(deferred_deletes);
+            for (key, name) in pending {
+                if present.contains(&key) {
+                    continue;
+                }
+                let should_delete = match state.index_by_uuid(&key.uuid) {
+                    None => true,
+                    Some(meta) => Self::copy_moved_away(state, meta, key.shard, me),
+                };
+                if should_delete
+                    && let Some(p) = &self.persistence
+                    && let Err(err) = p.on_index_deleted(&name, key)
+                {
+                    deferred_deletes.insert(key, name);
+                    first_error.get_or_insert(err);
+                }
+            }
+        }
         let mut missing: Vec<(&Arc<IndexMetadata>, u32)> = Vec::new();
         for meta in state.indices.values() {
             let units = self.unit_count_for(meta);
@@ -414,7 +472,7 @@ impl SingleNodeEngine {
         for (meta, unit) in missing {
             self.create_local_unit(meta, unit)?;
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 
     /// Creates one empty local shard unit.
@@ -431,6 +489,12 @@ impl SingleNodeEngine {
             units.sort_by_key(|s| s.key.shard);
         }
         Ok(())
+    }
+
+    /// Detaches one local shard unit from memory without deleting its files on disk.
+    fn detach_local_unit(&self, shard: &Arc<IndexShard>) {
+        shard.detach();
+        drop(Self::lock(shard));
     }
 
     /// Closes one local shard unit and deletes its data.
