@@ -2151,62 +2151,6 @@ mod tests {
         assert_eq!(parsed["pit"]["id"], "node-pit-1");
         assert_eq!(parsed["pit"]["keep_alive"], "1m");
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn merge_collapse_inner_hits_merges_with_query_inner_hits() {
-        let mut hit = r#"{"_id":"1","inner_hits":{"nested_items":{"hits":{"total":{"value":1}}}}}"#
-            .to_owned();
-        let members = vec![r#""top_group":{"hits":{"total":{"value":2}}}"#.to_owned()];
-        merge_collapse_inner_hits(&mut hit, &members).expect("merge ok");
-        let parsed: Value = serde_json::from_str(&hit).expect("valid json");
-        assert_eq!(
-            parsed["inner_hits"]["nested_items"]["hits"]["total"]["value"],
-            1
-        );
-        assert_eq!(
-            parsed["inner_hits"]["top_group"]["hits"]["total"]["value"],
-            2
-        );
-        assert_eq!(hit.matches("\"inner_hits\"").count(), 1);
-
-        let mut spaced =
-            r#"{"_id":"2","_source":{"big":1e400},"inner_hits" : {"q":{"hits":{"total":{"value":1}}}}}"#
-                .to_owned();
-        merge_collapse_inner_hits(&mut spaced, &members).expect("spaced merge ok");
-        assert!(spaced.contains("1e400"), "{spaced}");
-        assert!(spaced.contains("\"q\":"), "{spaced}");
-        assert!(spaced.contains("\"top_group\":"), "{spaced}");
-        assert_eq!(spaced.matches("\"inner_hits\"").count(), 1);
-
-        let mut in_source =
-            r#"{"_id":"3","_source":{"note":"x \"inner_hits\": y","n":1.0}}"#.to_owned();
-        merge_collapse_inner_hits(&mut in_source, &members).expect("in-source append ok");
-        assert!(in_source.contains(r#""n":1.0"#), "{in_source}");
-        assert!(
-            in_source.contains(r#","inner_hits":{"top_group":"#),
-            "{in_source}"
-        );
-    }
-
-    #[test]
-    fn body_with_pit_sets_node_pit_id() {
-        let pit = json!({"id": "m.cross", "keep_alive": "1m"});
-        let by_node = BTreeMap::from([("n1".to_owned(), "node-pit-1".to_owned())]);
-        let node = NodeId::new("n1").expect("id");
-        let updated = body_with_pit(
-            r#"{"query":{"match_all":{}}}"#,
-            &node,
-            Some((&pit, &by_node)),
-        );
-        let parsed: Value = serde_json::from_str(&updated).expect("valid json");
-        assert_eq!(parsed["pit"]["id"], "node-pit-1");
-        assert_eq!(parsed["pit"]["keep_alive"], "1m");
-    }
 
     #[test]
     fn parse_no_local_copy_units_reads_single_and_multiple_units() {
