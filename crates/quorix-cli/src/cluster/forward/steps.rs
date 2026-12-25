@@ -910,5 +910,5 @@ pub(super) fn fill(out: &mut Rendered, plan: &Plan, merged: &Merged) {
     out.timed_out |= merged.timed_out;
     // The collection of hits stops when only aggregations are asked for and there are hits.
     out.terminated_early = merged.terminated_early
-        || (merged.total > 0 && plan.aggs.as_ref().is_some_and(AggsPlan::no_hits));
+        || (merged.total.value > 0 && plan.aggs.as_ref().is_some_and(AggsPlan::no_hits));
 }
