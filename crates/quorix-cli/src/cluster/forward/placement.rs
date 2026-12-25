@@ -92,33 +92,6 @@ pub fn read_node(
         .cloned()
 }
 
-/// Present nodes that hold any copy of any of `indices`.
-#[must_use]
-pub fn copy_holders(
-    indices: &[IndexCopies],
-    all_nodes: &[NodeId],
-    usable: impl Fn(&NodeId) -> bool,
-) -> BTreeSet<NodeId> {
-    let mut out = BTreeSet::new();
-    for index in indices {
-        if index.is_unplaced() {
-            out.extend(all_nodes.iter().filter(|n| usable(n)).cloned());
-            continue;
-        }
-        for node in index.in_sync.iter().chain(&index.recovering) {
-            if usable(node) {
-                out.insert(node.clone());
-            }
-        }
-        if let Some(primary) = &index.primary
-            && usable(primary)
-        {
-            out.insert(primary.clone());
-        }
-    }
-    out
-}
-
 /// Whether `name` is an existing index, alias, or data stream in `state`.
 #[must_use]
 pub fn target_exists(state: &ClusterState, name: &str) -> bool {
@@ -979,14 +952,6 @@ mod tests {
     }
 
     #[test]
-    fn copy_holders_are_the_present_nodes_with_a_copy() {
-        let mut idx = copies("a", "n1", &["n1"]);
-        idx.recovering = vec![n("n2"), n("n3")];
-        let holders = copy_holders(&[idx], &[n("n1"), n("n2"), n("n3")], |x| *x != n("n3"));
-        assert_eq!(holders, [n("n1"), n("n2")].into_iter().collect());
-    }
-
-    #[test]
     fn split_index_routes_writes_reads_and_fanout_per_unit() {
         use quorix_common::{ClusterStateDelta, IndexAllocation, IndexMapping, IndexSettings};
         use std::sync::Arc;
@@ -1247,7 +1212,7 @@ mod tests {
                 for shard in 0..units {
                     let mut in_sync = Vec::new();
                     for node in &all_nodes {
-                        if (xorshift64(&mut seed) % 3) == 0 {
+                        if xorshift64(&mut seed).is_multiple_of(3) {
                             in_sync.push(node.clone());
                         }
                     }

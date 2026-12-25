@@ -88,17 +88,6 @@ impl SingleNodeEngine {
         Ok(())
     }
 
-    pub(super) fn shard_by_uuid(&self, uuid: &IndexUuid) -> QuorixResult<Arc<IndexShard>> {
-        self.indices
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .values()
-            .filter_map(|units| units.first())
-            .find(|shard| shard.uuid == *uuid)
-            .cloned()
-            .ok_or_else(|| no_local_copy_error(uuid))
-    }
-
     pub(super) fn shard_by_key(&self, key: ShardKey) -> QuorixResult<Arc<IndexShard>> {
         self.indices
             .read()

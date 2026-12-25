@@ -95,6 +95,17 @@ pub struct ForwardingHandler {
     ids: FlakeIdGenerator<SystemClock, OsRng>,
 }
 
+/// An `index` or `create` of a bulk request whose pipelines run before it is routed: position,
+/// target, `_id`, routing, range of the document in the body, and the pipeline of the action.
+type PipelineJob = (
+    usize,
+    String,
+    Option<String>,
+    Option<String>,
+    std::ops::Range<usize>,
+    Option<String>,
+);
+
 impl ForwardingHandler {
     /// Puts forwarding in front of `inner`.
     #[must_use]
@@ -909,6 +920,13 @@ impl ForwardingHandler {
                 Some(expr) => Some(expr),
                 None => return self.run_local(ctx, cursor).await,
             },
+            None if matches!(group, "sql.query" | "ppl.query") => {
+                let state = self.core.state();
+                match sql_ppl_target_indices(&state, group, &ctx.body) {
+                    Some(expr) => Some(expr),
+                    None => return self.run_local(ctx, cursor).await,
+                }
+            }
             None if BODY_TARGETED.contains(&group) => match body_indices(group, &ctx.body) {
                 Some(expr) => Some(expr),
                 None => return self.run_local(ctx, cursor).await,
@@ -1620,14 +1638,7 @@ impl ForwardingHandler {
                 })
             })
             .collect();
-        let mut pipeline_jobs: Vec<(
-            usize,
-            String,
-            Option<String>,
-            Option<String>,
-            std::ops::Range<usize>,
-            Option<String>,
-        )> = Vec::new();
+        let mut pipeline_jobs: Vec<PipelineJob> = Vec::new();
 
         {
             let state = self.core.state();
@@ -2073,7 +2084,6 @@ impl ForwardingHandler {
                     Settled::Retry => retry = true,
                 }
             }
-            drop(spawn_next);
             for p in drop_done {
                 sources.remove(&p);
                 lines.remove(&p);
@@ -2441,8 +2451,14 @@ fn body_indices(group: &str, body: &[u8]) -> Option<String> {
         }
         "sql.query" => {
             let doc: serde_json::Value = serde_json::from_slice(body).ok()?;
-            let query = doc.get("query")?.as_str()?;
-            let plan = quorix_plugins::quorix_sql_ppl::parse_and_lower(query).ok()?;
+            let raw = doc.get("query")?.as_str()?;
+            let query =
+                if let Some(params) = doc.get("parameters").and_then(serde_json::Value::as_array) {
+                    quorix_plugins::quorix_sql_ppl::substitute_sql_parameters(raw, params).ok()?
+                } else {
+                    raw.to_owned()
+                };
+            let plan = quorix_plugins::quorix_sql_ppl::parse_and_lower(&query).ok()?;
             names = quorix_plugins::quorix_sql_ppl::collect_sql_tables(&plan);
         }
         "ppl.query" => {
@@ -2456,6 +2472,65 @@ fn body_indices(group: &str, body: &[u8]) -> Option<String> {
     names.sort();
     names.dedup();
     (!names.is_empty()).then(|| names.join(","))
+}
+
+/// Resolves concrete index names referenced by a `sql.query` or `ppl.query` body (including
+/// parameterized SQL, date math, aliases, data streams, wildcards, and exclusions) so a single
+/// node holding every shard unit receives the forwarded statement.
+fn sql_ppl_target_indices(state: &ClusterState, group: &str, body: &[u8]) -> Option<String> {
+    let doc: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let raw_query = doc.get("query")?.as_str()?;
+    let table_exprs = match group {
+        "sql.query" => {
+            let query = if let Some(params) =
+                doc.get("parameters").and_then(serde_json::Value::as_array)
+            {
+                quorix_plugins::quorix_sql_ppl::substitute_sql_parameters(raw_query, params).ok()?
+            } else {
+                raw_query.to_owned()
+            };
+            let plan = quorix_plugins::quorix_sql_ppl::parse_and_lower(&query).ok()?;
+            if matches!(
+                plan,
+                quorix_plugins::quorix_sql_ppl::LogicalPlan::ShowTables { .. }
+                    | quorix_plugins::quorix_sql_ppl::LogicalPlan::DescribeTables { pattern: None }
+            ) {
+                return None;
+            }
+            if matches!(
+                &plan,
+                quorix_plugins::quorix_sql_ppl::LogicalPlan::DescribeTables {
+                    pattern: Some(pat),
+                    ..
+                } if pat.contains('%')
+            ) {
+                return None;
+            }
+            quorix_plugins::quorix_sql_ppl::collect_sql_tables(&plan)
+        }
+        "ppl.query" => {
+            let plan = quorix_plugins::quorix_sql_ppl::parse_and_lower_ppl(raw_query).ok()?;
+            quorix_plugins::quorix_sql_ppl::collect_ppl_tables(&plan)
+        }
+        _ => return None,
+    };
+    let mut resolved_indices: Vec<String> = Vec::new();
+    for expr in table_exprs {
+        let expanded = quorix_http::resolve_index_date_math(&expr).ok()?;
+        let resolved = quorix_index::resolve_targets(
+            state,
+            Some(&expanded),
+            quorix_index::TargetOptions {
+                ignore_unavailable: true,
+                allow_no_indices: true,
+            },
+        )
+        .ok()?;
+        resolved_indices.extend(resolved.indices);
+    }
+    resolved_indices.sort();
+    resolved_indices.dedup();
+    (!resolved_indices.is_empty()).then(|| resolved_indices.join(","))
 }
 
 fn reindex_sources(body: &[u8]) -> Option<String> {

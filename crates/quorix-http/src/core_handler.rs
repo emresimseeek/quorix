@@ -1867,25 +1867,6 @@ pub(crate) fn allow_partial_results(
 /// Checks the request against every index alone, the way every shard checks it before it runs:
 /// fields, sorts, limits. Returns the positions of the indices that pass; the others are
 /// returned as failures. Fails when every index fails or when a failure is not allowed.
-pub(crate) fn check_indices(
-    engine: &SingleNodeEngine,
-    indices: &[String],
-    parsed: &ParsedSearch,
-    request: &SearchRequest,
-    scroll: bool,
-    allow_partial: bool,
-) -> QuorixResult<(Vec<usize>, Vec<quorix_common::ShardSearchFailure>)> {
-    check_indices_with_scope(
-        engine,
-        indices,
-        None,
-        parsed,
-        request,
-        scroll,
-        allow_partial,
-    )
-}
-
 fn check_indices_with_scope(
     engine: &SingleNodeEngine,
     indices: &[String],
@@ -1906,7 +1887,7 @@ fn check_indices_with_scope(
     Ok((kept, failures))
 }
 
-/// [`check_indices`] without the rule that decides whether the failures end the search.
+/// [`check_indices_with_scope`] without the rule that decides whether the failures end the search.
 fn probe_indices_with_scope(
     engine: &SingleNodeEngine,
     indices: &[String],

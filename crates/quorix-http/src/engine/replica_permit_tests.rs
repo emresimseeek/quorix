@@ -61,7 +61,7 @@ fn the_raise_waits_for_a_batch_that_passed_the_check() {
         )
         .expect("index")
         .uuid;
-    let shard = engine.shard_by_uuid(&uuid).expect("shard");
+    let shard = engine.shard_by_key(ShardKey::whole(uuid)).expect("shard");
     // A batch of the old term is between its check and its end.
     let applying = shard.repl.permits.acquire_shared();
     let raiser = {
@@ -113,7 +113,7 @@ fn a_late_duplicate_does_not_bring_back_a_deleted_document_after_its_tombstone_i
     engine
         .apply_replicated_ops(&uuid, 1, vec![delete_op], true)
         .expect("delete");
-    let shard = engine.shard_by_uuid(&uuid).expect("shard");
+    let shard = engine.shard_by_key(ShardKey::whole(uuid)).expect("shard");
     let vmap = shard.pool.live_version_map();
     // The tombstone is forgotten, as `index.gc_deletes` does after its time.
     assert_eq!(vmap.prune_deleted_at(u64::MAX / 2, 0), 1);
@@ -139,7 +139,7 @@ fn a_delete_that_settles_late_keeps_the_source_of_a_newer_write() {
         )
         .expect("index")
         .uuid;
-    let shard = engine.shard_by_uuid(&uuid).expect("shard");
+    let shard = engine.shard_by_key(ShardKey::whole(uuid)).expect("shard");
     // The batch with the delete has changed the version map and waits for the shard lock.
     shard
         .pool

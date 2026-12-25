@@ -264,6 +264,48 @@ impl<'a> Lexer<'a> {
         Ok(out)
     }
 
+    fn try_lex_date_math_pattern(&mut self) -> Option<String> {
+        let start_pos = self.pos;
+        let save_line = self.line;
+        let save_col = self.col;
+        let mut angle_depth: usize = 0;
+        let mut brace_depth: usize = 0;
+        let mut saw_brace = false;
+        while let Some(ch) = self.bump_char() {
+            if ch == '\r' || ch == '\n' || (angle_depth > 0 && ch.is_ascii_whitespace()) {
+                self.pos = start_pos;
+                self.line = save_line;
+                self.col = save_col;
+                return None;
+            }
+            match ch {
+                '<' => angle_depth += 1,
+                '>' => {
+                    angle_depth = angle_depth.saturating_sub(1);
+                    if angle_depth == 0 {
+                        break;
+                    }
+                }
+                '{' => {
+                    saw_brace = true;
+                    brace_depth += 1;
+                }
+                '}' => {
+                    brace_depth = brace_depth.saturating_sub(1);
+                }
+                _ => {}
+            }
+        }
+        if angle_depth == 0 && brace_depth == 0 && saw_brace {
+            Some(self.input[start_pos..self.pos].to_owned())
+        } else {
+            self.pos = start_pos;
+            self.line = save_line;
+            self.col = save_col;
+            None
+        }
+    }
+
     fn lex_number_or_duration(&mut self) -> Result<TokenKind, SqlError> {
         let start = self.span();
         let start_pos = self.pos;
@@ -407,15 +449,19 @@ impl<'a> Lexer<'a> {
                 }
             }
             b'<' => {
-                let _ = self.bump_char();
-                if self.peek() == Some(b'=') {
-                    let _ = self.bump_char();
-                    TokenKind::LtEq
-                } else if self.peek() == Some(b'>') {
-                    let _ = self.bump_char();
-                    TokenKind::NotEq
+                if let Some(date_math) = self.try_lex_date_math_pattern() {
+                    TokenKind::Ident(date_math)
                 } else {
-                    TokenKind::Lt
+                    let _ = self.bump_char();
+                    if self.peek() == Some(b'=') {
+                        let _ = self.bump_char();
+                        TokenKind::LtEq
+                    } else if self.peek() == Some(b'>') {
+                        let _ = self.bump_char();
+                        TokenKind::NotEq
+                    } else {
+                        TokenKind::Lt
+                    }
                 }
             }
             b'>' => {

@@ -13,7 +13,7 @@ pub use api::{
     CursorError, DatasourceRecord, DatasourceStore, OutputFormat, QueryEngineStats,
     SqlCursorManager, SqlPplService, SqlPplSettings, arrow_cell_to_json, arrow_type_to_opensearch,
     arrow_type_to_opensearch_ppl, explain_ppl_plan, explain_sql_plan, serialize_batches,
-    serialize_batches_ppl,
+    serialize_batches_ppl, substitute_sql_parameters,
 };
 pub use datafusion::arrow;
 pub use executor::{QuorixSqlExecutor, collect_sql_multi_value_fields};
@@ -30,14 +30,18 @@ pub use ppl_exec::{
 pub use remote_scan::{
     DEFAULT_SCAN_PAGE_ROWS, MAX_SCAN_PAGE_BYTES, OpenCursorList, OpenedUnit, RemoteScanExec,
     RemoteUnitSource, ScanCursor, ScanOpenRequest, ScanPage, TableExplainSource, UnitSpec,
-    align_batch_to_schema, annotate_explain_sources, collect_ppl_tables, collect_sql_tables,
-    combine_query_dsl, decode_ipc_page, encode_ipc_page, format_explain_units,
-    is_retryable_copy_error, query_to_dsl_json, quorix_to_df_err,
+    align_batch_to_schema, align_batch_to_schema_with_index, annotate_explain_sources,
+    collect_ppl_tables, collect_sql_tables, combine_query_dsl,
+    combine_query_dsl_with_alias_filters, decode_ipc_page, encode_ipc_page, format_explain_units,
+    is_retryable_copy_error, plan_mentions_index_col_ppl, plan_mentions_index_col_sql,
+    query_to_dsl_json, quorix_to_df_err,
 };
 pub use scan::{
-    QuorixScanExec, QuorixTableProvider, SCORE_COLUMN_NAME, build_record_batch_from_docs,
-    collect_matching_docs_on_segment, discover_schema, field_type_to_arrow,
-    keyword_dictionary_type, translate_expr_to_query,
+    FIELD_CONFLICT_METADATA_KEY, FIELD_MIXED_METADATA_KEY, FIELD_TYPE_METADATA_KEY,
+    INDEX_COLUMN_NAME, LocalIndexMember, MultiIndexScanExec, QuorixScanExec, QuorixTableProvider,
+    SCORE_COLUMN_NAME, build_record_batch_from_docs, collect_matching_docs_on_segment,
+    discover_merged_schema, discover_schema, field_type_to_arrow, is_safe_member_cast,
+    keyword_dictionary_type, merge_field_types, translate_expr_to_query,
 };
 pub use sql::{
     AggFunc, FullTextKind, IrContext, IrExpr, IrProjection, IrValueCard, LogicalPlan, Parser, Span,

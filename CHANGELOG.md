@@ -54,6 +54,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- SQL and PPL table names (quoted with backticks or double quotes, joins, subqueries, `UNION`, `DESCRIBE`, `source=`,
+  `index=`, `join`, `lookup`, `append`) now resolve through the search index expression resolver: aliases with
+  OR-combined filters, data streams, wildcards, comma lists, exclusions, and date math. Multi-index tables merge
+  schemas with order-independent type widening and Arrow casts (missing fields become typed nulls, different scalar
+  families widen to `keyword` text with mixed-field pushdown disabled so `SUM` returns `400`, and structural conflicts
+  such as `geo_point`/list vs scalar error with `400` only when projected or filtered), derive remote
+  `scaled_float`/`half_float` `_source` reads from each unit's own schema, expose `_index` when referenced,
+  enforce DLS/FLS/masking per index, return `403` for forbidden named targets while omitting forbidden wildcard matches,
+  route parameterized SQL statements when one node holds all units, and pin only referenced indices
+  ([#99](https://github.com/emresimseeek/quorix/issues/99)).
+- PPL aggregations now type-check at plan time (rejecting unknown functions and invalid `SUM`/`AVG` types with `400`, supporting typed `MIN`/`MAX` on text, boolean, and timestamp and `AVG` on timestamp), omit unused structural-conflict columns when output is limited or explicitly excluded, and format dates cast to text in mixed columns as UTC `yyyy-MM-dd HH:mm:ss[.fraction]`.
 - `_update_by_query` with `ctx.op = "delete"` now sends `if_seq_no` and `if_primary_term` on single-node deletes so a
   document modified between read and delete fails with a version conflict instead of being lost.
 - `_reindex` now resolves a destination multi-index write alias or data stream to its active write index before

@@ -267,7 +267,7 @@ pub fn split_shard_files_with_hook(
     on_step(SplitStep::SyncParentAfterMarker)?;
 
     // Execute the exact same forward-completion path used during startup crash recovery.
-    let _ = finish_committed_split(parent, opts.number_of_shards, on_step)?;
+    finish_committed_split(parent, opts.number_of_shards, on_step)?;
 
     let shard_segments = per_shard_segments.iter().map(Vec::len).collect();
     Ok(SplitReport {
@@ -832,18 +832,16 @@ fn load_latest_commit(
     source_dir: &Path,
     expected_uuid: Option<IndexUuid>,
 ) -> QuorixResult<Option<CommitMeta>> {
-    let mut gens = Vec::new();
+    let mut newest = None;
     for entry in fs::read_dir(source_dir)? {
-        if let Some(gen_no) = entry?
-            .file_name()
-            .to_str()
-            .and_then(parse_commit_meta_filename)
-        {
-            gens.push(gen_no);
-        }
+        newest = newest.max(
+            entry?
+                .file_name()
+                .to_str()
+                .and_then(parse_commit_meta_filename),
+        );
     }
-    gens.sort_unstable_by(|a, b| b.cmp(a));
-    for gen_no in gens {
+    if let Some(gen_no) = newest {
         let path = source_dir.join(commit_meta_filename(gen_no));
         if !optional_regular_file(&path, "source commit metadata")? {
             return Err(corruption(format!(

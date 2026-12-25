@@ -177,17 +177,8 @@ impl SingleNodeEngine {
         Cow::Owned(mapping)
     }
 
-    /// Reads a document of an index for which the user has document, field or masking rules.
-    pub(crate) fn get_limited_doc(
-        &self,
-        index: &str,
-        id: &str,
-        sec: &SecurityContext,
-    ) -> QuorixResult<Option<DocSnapshot>> {
-        self.get_limited_doc_with_routing(index, id, None, sec)
-    }
-
-    /// Like [`Self::get_limited_doc`], restricting split indices to the routed shard unit.
+    /// Reads a document of an index for which the user has document, field or masking rules,
+    /// restricting split indices to the routed shard unit.
     pub(crate) fn get_limited_doc_with_routing(
         &self,
         index: &str,

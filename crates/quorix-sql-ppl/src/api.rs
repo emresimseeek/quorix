@@ -135,6 +135,126 @@ pub fn arrow_type_to_opensearch_ppl(dt: &DataType) -> &'static str {
     }
 }
 
+/// Replaces `?` parameter placeholders outside quoted strings/identifiers with typed SQL
+/// literals from `params`.
+pub fn substitute_sql_parameters(query: &str, params: &[Value]) -> QuorixResult<String> {
+    let mut literals = Vec::with_capacity(params.len());
+    for param in params {
+        literals.push(sql_parameter_literal(param)?);
+    }
+    let bytes = query.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(query.len() + 16);
+    let mut next = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' {
+            let quote = b;
+            out.push(quote);
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == quote {
+                    out.push(quote);
+                    if i + 1 < bytes.len() && bytes[i + 1] == quote {
+                        out.push(quote);
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                out.push(bytes[i]);
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'?' {
+            let Some(lit) = literals.get(next) else {
+                return Err(QuorixError::IllegalArgument {
+                    reason: "SQL parameter count does not match query placeholders".to_owned(),
+                });
+            };
+            out.extend_from_slice(lit.as_bytes());
+            next += 1;
+            i += 1;
+            continue;
+        }
+        out.push(b);
+        i += 1;
+    }
+    if next != literals.len() {
+        return Err(QuorixError::IllegalArgument {
+            reason: "SQL parameter count does not match query placeholders".to_owned(),
+        });
+    }
+    String::from_utf8(out).map_err(|e| QuorixError::IllegalArgument {
+        reason: format!("invalid UTF-8 in SQL parameter substitution: {e}"),
+    })
+}
+
+fn sql_parameter_literal(param: &Value) -> QuorixResult<String> {
+    let ty = param
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("string")
+        .to_ascii_lowercase();
+    let value = param.get("value").unwrap_or(&Value::Null);
+    if value.is_null() {
+        return Ok("NULL".to_owned());
+    }
+    match ty.as_str() {
+        "integer" | "int" | "long" | "short" | "byte" | "float" | "double" | "half_float"
+        | "scaled_float" | "unsigned_long" => {
+            let num = match value {
+                Value::Number(n) => n.to_string(),
+                Value::String(s) => s.trim().to_owned(),
+                _ => {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!("invalid numeric SQL parameter value [{value}]"),
+                    });
+                }
+            };
+            if num.parse::<f64>().is_err() {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!("invalid numeric SQL parameter value [{num}]"),
+                });
+            }
+            Ok(num)
+        }
+        "boolean" | "bool" => {
+            let b = match value {
+                Value::Bool(b) => *b,
+                Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                    "true" => true,
+                    "false" => false,
+                    _ => {
+                        return Err(QuorixError::IllegalArgument {
+                            reason: format!("invalid boolean SQL parameter value [{s}]"),
+                        });
+                    }
+                },
+                _ => {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!("invalid boolean SQL parameter value [{value}]"),
+                    });
+                }
+            };
+            Ok(if b {
+                "TRUE".to_owned()
+            } else {
+                "FALSE".to_owned()
+            })
+        }
+        _ => {
+            let raw = match value {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            Ok(format!("'{}'", raw.replace('\'', "''")))
+        }
+    }
+}
+
 /// Renders an `f32` at its shortest round-trip precision (`0.1`, not `0.10000000149011612`).
 fn f32_to_json(v: f32) -> Value {
     if !v.is_finite() {
@@ -411,7 +531,7 @@ fn extract_schema_and_rows_with_mode(
                     };
                 row.push(match narrowed {
                     Some(v) => f32_to_json(v as f32),
-                    None if is_ppl => ppl_timestamp_cell(col, r)
+                    None if is_ppl => format_timestamp_utc(col, r)
                         .map_or_else(|| arrow_cell_to_json(col, r), Value::String),
                     None => arrow_cell_to_json(col, r),
                 });
@@ -422,9 +542,9 @@ fn extract_schema_and_rows_with_mode(
     (cols, rows)
 }
 
-/// Renders a PPL timestamp cell as `yyyy-MM-dd HH:mm:ss[.fraction]` (UTC); `None` for other
+/// Renders a timestamp cell as `yyyy-MM-dd HH:mm:ss[.fraction]` (UTC); `None` for other
 /// column types and null cells.
-fn ppl_timestamp_cell(col: &ArrayRef, row: usize) -> Option<String> {
+pub(crate) fn format_timestamp_utc(col: &ArrayRef, row: usize) -> Option<String> {
     let DataType::Timestamp(unit, _) = col.data_type() else {
         return None;
     };

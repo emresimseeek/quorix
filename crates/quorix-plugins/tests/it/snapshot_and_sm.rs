@@ -720,7 +720,9 @@ fn a_policy_keeps_the_user_of_the_request_and_never_one_from_the_body() {
     assert!(restored.export_state().contains("\"ann\""));
 }
 
-fn split_mem_index(name: &str, units: Vec<(Vec<u8>, Vec<(String, Vec<u8>)>)>) -> InMemoryIndex {
+type UnitFixture = (Vec<u8>, Vec<(String, Vec<u8>)>);
+
+fn split_mem_index(name: &str, units: Vec<UnitFixture>) -> InMemoryIndex {
     let shard_count = units.len();
     InMemoryIndex {
         meta: SnapshotIndexMeta {
@@ -1036,9 +1038,10 @@ fn an_interrupted_split_snapshot_leaves_only_unreferenced_blobs() {
             stalled_unit: 2,
         };
         let req = request();
-        let mut fut = std::pin::pin!(engine.create_snapshot("sim-repo", "cut", &req, &backend));
-        assert!(matches!(poll_once(&mut fut), Poll::Pending));
-        drop(fut);
+        {
+            let mut fut = std::pin::pin!(engine.create_snapshot("sim-repo", "cut", &req, &backend));
+            assert!(matches!(poll_once(&mut fut), Poll::Pending));
+        }
         assert!(engine.get_snapshots("sim-repo", "cut").await.is_err());
         assert_eq!(blob_names(&store).await.len(), 2);
         let cleanup = engine

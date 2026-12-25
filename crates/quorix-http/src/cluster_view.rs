@@ -215,20 +215,6 @@ impl ClusterView {
         indices.retain(|index| self.holds_copy(index));
     }
 
-    /// Keeps the indices whose shard counts this node adds to an answer that several nodes give
-    /// parts of: the node of the primary counts an index, so no copy is counted twice.
-    pub(crate) fn retain_counted(&self, indices: &mut Vec<String>) {
-        if self.data_node_count() < 2 {
-            return;
-        }
-        indices.retain(|name| {
-            self.index(name).is_none_or(|i| {
-                i.unit_allocations()
-                    .any(|(_, alloc)| alloc.primary.as_ref() == Some(&self.local.id))
-            })
-        });
-    }
-
     /// Shard copy counts contributed by this node when fanning out `_shards` across nodes:
     /// on a lone data node every shard of `names` counts; in a cluster each shard is counted
     /// only by the node holding its primary copy so split indices are never double-counted or

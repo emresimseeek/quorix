@@ -291,6 +291,14 @@ pub(crate) async fn restore_local_unit(
     restore_files(repo, commit, files, &mut sink).await
 }
 
+struct UnitRestore<'a> {
+    name: &'a str,
+    uuid: quorix_common::IndexUuid,
+    unit: u32,
+    commit: &'a [u8],
+    files: &'a [SnapshotFileRef],
+}
+
 impl EngineSnapshotBackend {
     /// Creates a backend for `engine`. `headers` are repeated in calls to other nodes.
     #[must_use]
@@ -561,13 +569,16 @@ impl EngineSnapshotBackend {
     async fn restore_one_unit(
         &self,
         repo: &SnapshotRepository,
-        name: &str,
-        uuid: quorix_common::IndexUuid,
-        unit: u32,
-        commit: &[u8],
-        files: &[SnapshotFileRef],
+        target: UnitRestore<'_>,
         clustered: bool,
     ) -> Result<(), SnapshotError> {
+        let UnitRestore {
+            name,
+            uuid,
+            unit,
+            commit,
+            files,
+        } = target;
         let local = self.engine.cluster().local_node_id();
         let primary = if clustered {
             self.primary_of(name, unit).await?
@@ -716,11 +727,13 @@ impl EngineSnapshotBackend {
             for unit in &data.units {
                 self.restore_one_unit(
                     repo,
-                    name,
-                    meta.uuid,
-                    unit.shard,
-                    &unit.commit,
-                    &unit.files,
+                    UnitRestore {
+                        name,
+                        uuid: meta.uuid,
+                        unit: unit.shard,
+                        commit: &unit.commit,
+                        files: &unit.files,
+                    },
                     clustered,
                 )
                 .await?;
@@ -728,11 +741,13 @@ impl EngineSnapshotBackend {
         } else {
             self.restore_one_unit(
                 repo,
-                name,
-                meta.uuid,
-                0,
-                &data.commit,
-                &data.files,
+                UnitRestore {
+                    name,
+                    uuid: meta.uuid,
+                    unit: 0,
+                    commit: &data.commit,
+                    files: &data.files,
+                },
                 clustered,
             )
             .await?;

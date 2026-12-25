@@ -382,27 +382,6 @@ fn adjust_restored_settings(stored: &str, req: &RestoreRequest) -> String {
     serde_json::Value::Object(def).to_string()
 }
 
-/// Number of primary shards in an index settings document (default 1).
-fn shard_count_of(settings_json: &str) -> usize {
-    fn find(v: &serde_json::Value) -> Option<usize> {
-        let serde_json::Value::Object(o) = v else {
-            return None;
-        };
-        if let Some(n) = o.get("number_of_shards") {
-            return match n {
-                serde_json::Value::String(t) => t.parse().ok(),
-                other => other.as_u64().and_then(|n| usize::try_from(n).ok()),
-            };
-        }
-        o.values().find_map(find)
-    }
-    serde_json::from_str::<serde_json::Value>(settings_json)
-        .ok()
-        .and_then(|v| find(&v))
-        .unwrap_or(1)
-        .max(1)
-}
-
 /// Errors returned by [`SnapshotEngine`] operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SnapshotError {
@@ -710,6 +689,9 @@ fn invalid_target_name(name: &str) -> Option<String> {
     None
 }
 
+/// `(commit, files)` stored for one physical shard unit in [`InMemoryIndex`].
+pub type InMemoryUnitData = (Vec<u8>, BTreeMap<String, Vec<u8>>);
+
 /// An index of an [`InMemorySnapshotCluster`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InMemoryIndex {
@@ -720,7 +702,7 @@ pub struct InMemoryIndex {
     /// Files of the commit by name for an unsplit index.
     pub files: BTreeMap<String, Vec<u8>>,
     /// Per-unit `(commit, files)` for a split index (`meta.split == true`).
-    pub unit_data: Vec<(Vec<u8>, BTreeMap<String, Vec<u8>>)>,
+    pub unit_data: Vec<InMemoryUnitData>,
 }
 
 struct MemorySource {
@@ -946,7 +928,7 @@ impl SnapshotClusterBackend for InMemorySnapshotCluster {
                 .unit_data
                 .get(unit as usize)
                 .cloned()
-                .ok_or_else(|| SnapshotError::NoPrimary(unit_key))?;
+                .ok_or(SnapshotError::NoPrimary(unit_key))?;
             let files = unit_files
                 .iter()
                 .map(|(name, bytes)| ShardFile {
@@ -2380,15 +2362,6 @@ mod restore_option_tests {
         assert_eq!(out["settings"]["index.number_of_replicas"], 2);
         assert!(out["settings"].get("index.refresh_interval").is_none());
         assert!(out.get("aliases").is_none());
-    }
-
-    #[test]
-    fn shard_count_reads_nested_and_string_values() {
-        assert_eq!(
-            shard_count_of(r#"{"settings":{"index":{"number_of_shards":"3"}}}"#),
-            3
-        );
-        assert_eq!(shard_count_of("{}"), 1);
     }
 }
 

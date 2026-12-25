@@ -91,6 +91,11 @@ mod highlight_hits;
 mod host_stats;
 mod hot_threads;
 mod index_date_math;
+
+/// Resolves index date math expressions such as `<logs-{now/d{yyyy.MM.dd|+01:00}}>`.
+pub fn resolve_index_date_math(text: &str) -> quorix_common::QuorixResult<String> {
+    index_date_math::resolve_text(text)
+}
 mod index_expr;
 mod index_settings;
 pub mod indices_ops;

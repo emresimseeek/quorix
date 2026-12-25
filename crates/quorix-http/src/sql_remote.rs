@@ -20,16 +20,18 @@ use hyper::{HeaderMap, Response, StatusCode};
 use quorix_common::metadata::{FieldMapping, IndexMetadata};
 use quorix_common::{
     BoxFuture, BreakerKind, CancellationToken, ClusterState, MemoryReservation, NodeId, PoolKind,
-    QuorixError, QuorixResult, SecurityContext, wildcard_match,
+    QuorixError, QuorixResult, SecurityContext,
 };
 use quorix_index::ResolvedTarget;
 use quorix_plugins::quorix_sql_ppl::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use quorix_plugins::quorix_sql_ppl::arrow::record_batch::RecordBatch;
 use quorix_plugins::quorix_sql_ppl::{
-    DEFAULT_SCAN_PAGE_ROWS, MAX_SCAN_PAGE_BYTES, OpenCursorList, OpenedUnit, RemoteUnitSource,
-    ScanCursor, ScanOpenRequest, ScanPage, TableExplainSource, UnitSpec,
-    build_record_batch_from_docs, collect_matching_docs_on_segment, decode_ipc_page,
-    discover_schema, encode_ipc_page, field_order, field_type_to_arrow, is_retryable_copy_error,
+    DEFAULT_SCAN_PAGE_ROWS, INDEX_COLUMN_NAME, MAX_SCAN_PAGE_BYTES, OpenCursorList, OpenedUnit,
+    RemoteUnitSource, ScanCursor, ScanOpenRequest, ScanPage, TableExplainSource, UnitSpec,
+    align_batch_to_schema_with_index, build_record_batch_from_docs,
+    collect_matching_docs_on_segment, decode_ipc_page, discover_merged_schema, discover_schema,
+    encode_ipc_page, field_order, field_type_to_arrow, is_retryable_copy_error,
+    keyword_dictionary_type,
 };
 use quorix_query::{AnalyzerRegistry, Query};
 use serde::{Deserialize, Serialize};
@@ -110,6 +112,8 @@ struct OpenStepBody {
     #[serde(default)]
     source_fields: BTreeSet<String>,
     #[serde(default)]
+    doc_value_fields: BTreeSet<String>,
+    #[serde(default)]
     limit: Option<usize>,
     page_rows: usize,
     max_page_bytes: usize,
@@ -134,8 +138,10 @@ pub(crate) struct SqlScanContext {
 }
 
 struct SqlScanState {
+    index_name: String,
     scope: Arc<SearchScope>,
     sec: SecurityContext,
+    scan_schema: SchemaRef,
     projected_schema: SchemaRef,
     multi_value_fields: BTreeSet<String>,
     source_fields: BTreeSet<String>,
@@ -153,8 +159,12 @@ struct SqlScanState {
     hits_reservation: Option<MemoryReservation>,
 }
 
+/// `(segment_index, [(doc_id, score)])` chunk returned by a lazy scan cursor.
+type SegmentDocs = (usize, Vec<(u32, f32)>);
+
 impl SqlScanState {
     fn new(
+        index_name: String,
         scope: Arc<SearchScope>,
         sec: SecurityContext,
         projected_schema: SchemaRef,
@@ -162,16 +172,29 @@ impl SqlScanState {
         pushed_query: Option<Query>,
         analyzers: Arc<AnalyzerRegistry>,
     ) -> Self {
+        let scan_schema = if projected_schema.index_of(INDEX_COLUMN_NAME).is_ok() {
+            let fields: Vec<Field> = projected_schema
+                .fields()
+                .iter()
+                .filter(|f| f.name() != INDEX_COLUMN_NAME)
+                .map(|f| f.as_ref().clone())
+                .collect();
+            Arc::new(Schema::new(fields))
+        } else {
+            Arc::clone(&projected_schema)
+        };
         Self {
+            index_name,
             scope,
             sec,
+            scan_schema,
             projected_schema,
             multi_value_fields: req.multi_value_fields.clone(),
             source_fields: req.source_fields.clone(),
             pushed_query,
             analyzers,
             remaining: req.limit,
-            page_rows: req.page_rows.max(1).min(DEFAULT_SCAN_PAGE_ROWS * 4),
+            page_rows: req.page_rows.clamp(1, DEFAULT_SCAN_PAGE_ROWS * 4),
             max_page_bytes: req.max_page_bytes.clamp(1024, MAX_SCAN_PAGE_BYTES),
             seg_idx: 0,
             next_doc: 0,
@@ -181,6 +204,31 @@ impl SqlScanState {
             pending_docs: Vec::new(),
             hits_reservation: None,
         }
+    }
+
+    fn build_batch(
+        &self,
+        seg: &dyn quorix_index::SegmentReader,
+        docs: &[(u32, f32)],
+    ) -> QuorixResult<RecordBatch> {
+        let raw = build_record_batch_from_docs(
+            seg,
+            &self.sec,
+            &self.scan_schema,
+            &self.multi_value_fields,
+            &self.source_fields,
+            docs,
+        )
+        .map_err(|e| QuorixError::IllegalArgument {
+            reason: e.to_string(),
+        })?;
+        if self.scan_schema.fields().len() == self.projected_schema.fields().len() {
+            return Ok(raw);
+        }
+        align_batch_to_schema_with_index(&raw, &self.projected_schema, Some(&self.index_name))
+            .map_err(|e| QuorixError::IllegalArgument {
+                reason: e.to_string(),
+            })
     }
 
     fn is_exhausted(&self) -> bool {
@@ -193,7 +241,7 @@ impl SqlScanState {
         &mut self,
         max_rows: usize,
         breakers: &quorix_common::CircuitBreakerRegistry,
-    ) -> QuorixResult<Option<(usize, Vec<(u32, f32)>)>> {
+    ) -> QuorixResult<Option<SegmentDocs>> {
         if !self.pending_docs.is_empty()
             && let Some(seg_idx) = self.pending_seg
         {
@@ -306,17 +354,7 @@ impl SqlScanState {
             return Ok((None, true));
         };
         let seg = self.scope.snapshot.segments[seg_idx].as_ref();
-        let batch = build_record_batch_from_docs(
-            seg,
-            &self.sec,
-            &self.projected_schema,
-            &self.multi_value_fields,
-            &self.source_fields,
-            &docs,
-        )
-        .map_err(|e| QuorixError::IllegalArgument {
-            reason: e.to_string(),
-        })?;
+        let batch = self.build_batch(seg, &docs)?;
         // Build one batch per segment segment-order matching QuorixScanExec.
         if let Some(ref mut rem) = self.remaining {
             *rem = rem.saturating_sub(batch.num_rows());
@@ -352,22 +390,12 @@ impl SqlScanState {
         let mut leftover: Vec<(u32, f32)> = Vec::new();
         loop {
             let seg = self.scope.snapshot.segments[seg_idx].as_ref();
-            let batch = build_record_batch_from_docs(
-                seg,
-                &self.sec,
-                &self.projected_schema,
-                &self.multi_value_fields,
-                &self.source_fields,
-                &docs,
-            )
-            .map_err(|e| QuorixError::IllegalArgument {
-                reason: e.to_string(),
-            })?;
+            let batch = self.build_batch(seg, &docs)?;
             let ipc = encode_ipc_page(&self.projected_schema, Some(&batch))?;
             if ipc.len() <= self.max_page_bytes {
                 if !leftover.is_empty() {
                     let mut combined = leftover;
-                    combined.extend(self.pending_docs.drain(..));
+                    combined.append(&mut self.pending_docs);
                     self.pending_docs = combined;
                     self.pending_seg = Some(seg_idx);
                 }
@@ -606,7 +634,7 @@ fn discover_unit_schema(
         );
     }
     collect_mapping_fields("", &visible.fields, sec, multi_value_fields, &mut fields);
-    build_ordered_schema(fields)
+    build_ordered_schema(fields, false)
 }
 
 fn collect_mapping_fields(
@@ -631,7 +659,11 @@ fn collect_mapping_fields(
         ) {
             continue;
         }
-        if path == SCORE_COLUMN_NAME || !sec.is_field_allowed(&path) || out.contains_key(&path) {
+        if path == SCORE_COLUMN_NAME
+            || path == INDEX_COLUMN_NAME
+            || !sec.is_field_allowed(&path)
+            || out.contains_key(&path)
+        {
             continue;
         }
         let ft = mapping.field_type.as_str().to_owned();
@@ -643,9 +675,12 @@ fn collect_mapping_fields(
     }
 }
 
-fn build_ordered_schema(mut fields: BTreeMap<String, (DataType, Option<String>)>) -> SchemaRef {
+fn build_ordered_schema(
+    mut fields: BTreeMap<String, (DataType, Option<String>)>,
+    expose_index_col: bool,
+) -> SchemaRef {
     let names: Vec<String> = fields.keys().cloned().collect();
-    let mut arrow_fields = Vec::with_capacity(names.len() + 1);
+    let mut arrow_fields = Vec::with_capacity(names.len() + 1 + usize::from(expose_index_col));
     for name in field_order::tree_order(&names) {
         let Some((dt, orig_type)) = fields.remove(&name) else {
             continue;
@@ -658,8 +693,35 @@ fn build_ordered_schema(mut fields: BTreeMap<String, (DataType, Option<String>)>
         }
         arrow_fields.push(field);
     }
+    if expose_index_col {
+        arrow_fields.push(Field::new(
+            INDEX_COLUMN_NAME,
+            keyword_dictionary_type(),
+            true,
+        ));
+    }
     arrow_fields.push(Field::new(SCORE_COLUMN_NAME, DataType::Float32, true));
     Arc::new(Schema::new(arrow_fields))
+}
+
+fn derive_unit_source_fields(
+    projected_schema: &SchemaRef,
+    coordinator_source_fields: &BTreeSet<String>,
+    doc_value_fields: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut out = coordinator_source_fields.clone();
+    for field in projected_schema.fields() {
+        if matches!(field.data_type(), DataType::Float64)
+            && field
+                .metadata()
+                .get("quorix.field_type")
+                .is_some_and(|t| t == "scaled_float" || t == "half_float")
+            && !doc_value_fields.contains(field.name())
+        {
+            out.insert(field.name().clone());
+        }
+    }
+    out
 }
 
 fn project_schema_by_names(full: &SchemaRef, columns: &[String]) -> SchemaRef {
@@ -667,6 +729,12 @@ fn project_schema_by_names(full: &SchemaRef, columns: &[String]) -> SchemaRef {
     for name in columns {
         if let Ok(field) = full.field_with_name(name) {
             fields.push(field.clone());
+        } else if name == INDEX_COLUMN_NAME {
+            fields.push(Field::new(
+                INDEX_COLUMN_NAME,
+                keyword_dictionary_type(),
+                true,
+            ));
         } else if name == SCORE_COLUMN_NAME {
             fields.push(Field::new(SCORE_COLUMN_NAME, DataType::Float32, true));
         } else {
@@ -714,7 +782,11 @@ async fn handle_open_step(
         let allowed_columns: Vec<String> = req
             .columns
             .iter()
-            .filter(|name| *name == SCORE_COLUMN_NAME || sec.is_field_allowed(name))
+            .filter(|name| {
+                *name == SCORE_COLUMN_NAME
+                    || *name == INDEX_COLUMN_NAME
+                    || sec.is_field_allowed(name)
+            })
             .cloned()
             .collect();
         let projected_schema = project_schema_by_names(&full_schema, &allowed_columns);
@@ -723,17 +795,21 @@ async fn handle_open_step(
             None => None,
         };
         let analyzers = eng.analyzers_for_targets(std::slice::from_ref(&req.index));
+        let source_fields =
+            derive_unit_source_fields(&projected_schema, &req.source_fields, &req.doc_value_fields);
         let open_req = ScanOpenRequest {
             columns: allowed_columns,
             query_dsl: req.query_dsl,
             multi_value_fields: req.multi_value_fields,
-            source_fields: req.source_fields,
+            source_fields,
+            doc_value_fields: req.doc_value_fields,
             limit: req.limit,
             page_rows: req.page_rows,
             max_page_bytes: req.max_page_bytes,
             include_first_page: req.include_first_page,
         };
         let mut state = SqlScanState::new(
+            req.index,
             scope,
             sec.clone(),
             Arc::clone(&projected_schema),
@@ -866,36 +942,17 @@ fn handle_close_step(
     Ok(resp)
 }
 
-/// Planned placement for one concrete index referenced by a SQL/PPL query.
-pub(crate) enum PlannedTable {
-    Local { name: String },
-    Remote { name: String, units: Vec<UnitSpec> },
-}
-
-/// Result of resolving a query's table patterns against the current cluster state.
-pub(crate) struct ClusterTablePlan {
-    pub(crate) tables: Vec<PlannedTable>,
-    pub(crate) hidden: Vec<String>,
-    pub(crate) any_remote: bool,
-}
-
-impl ClusterTablePlan {
-    pub(crate) fn explain_error(
-        &self,
-        referenced: &[String],
-        sec: &SecurityContext,
-        err: QuorixError,
-    ) -> QuorixError {
-        if self
-            .hidden
-            .iter()
-            .any(|h| referenced.iter().any(|r| r.eq_ignore_ascii_case(h)))
-        {
-            sec.missing_permission(crate::access::SEARCH)
-        } else {
-            err
-        }
-    }
+/// Resolved SQL/PPL table expression carrying concrete target indices, per-index alias filters,
+/// and (when clustered) per-unit placements.
+pub(crate) struct ResolvedSqlTable {
+    /// Exact table name/pattern as written in the statement.
+    pub(crate) name: String,
+    /// Concrete resolved indices and per-index alias filters (exact case, sorted).
+    pub(crate) resolved: ResolvedTarget,
+    /// Physical shard units across all resolved indices (populated when clustered).
+    pub(crate) units: Vec<UnitSpec>,
+    /// `true` when at least one shard unit lives on another node.
+    pub(crate) remote: bool,
 }
 
 fn is_node_present(state: &ClusterState, node: &NodeId) -> bool {
@@ -915,6 +972,7 @@ fn build_unit_specs(
     state: &ClusterState,
     meta: &IndexMetadata,
     me: &NodeId,
+    alias_filters: &[String],
 ) -> QuorixResult<(Vec<UnitSpec>, bool)> {
     let split = meta.is_split();
     let count = if split { meta.unit_count() } else { 1 };
@@ -931,6 +989,7 @@ fn build_unit_specs(
                 split,
                 node: None,
                 in_sync: vec![me.clone()],
+                alias_filters: alias_filters.to_vec(),
             });
             continue;
         }
@@ -941,6 +1000,7 @@ fn build_unit_specs(
                 split,
                 node: None,
                 in_sync: alloc.in_sync.clone(),
+                alias_filters: alias_filters.to_vec(),
             });
             continue;
         }
@@ -974,61 +1034,164 @@ fn build_unit_specs(
             split,
             node: Some(node),
             in_sync: alloc.in_sync.clone(),
+            alias_filters: alias_filters.to_vec(),
         });
     }
     Ok((units, any_remote))
 }
 
-/// Plans all tables referenced by `patterns` (`None` matches every index, e.g. `SHOW TABLES`).
-/// Returns `Ok(None)` when the node is standalone so callers keep the exact single-node path.
-pub(crate) fn plan_cluster_tables(
+/// Lists concrete index names visible to `sec` in deterministic sorted order without pinning
+/// any shards (used for `SHOW TABLES` and `DESCRIBE TABLES`).
+pub(crate) fn list_searchable_index_names(
     engine: &SingleNodeEngine,
-    patterns: Option<&[String]>,
     sec: &SecurityContext,
-) -> QuorixResult<Option<ClusterTablePlan>> {
-    if !engine.cluster().is_clustered() {
-        return Ok(None);
-    }
+) -> Vec<String> {
     let state = engine.store.current_state();
-    let me = engine.cluster().local_node_id();
-    let mut tables = Vec::new();
-    let mut hidden = Vec::new();
-    let mut any_remote = false;
+    state
+        .indices_by_name
+        .keys()
+        .filter(|name| engine.may_search(sec, name))
+        .cloned()
+        .collect()
+}
 
-    for (name, uuid) in state.indices_by_name.iter() {
-        if let Some(pats) = patterns {
-            let lower = name.to_ascii_lowercase();
-            if !pats
-                .iter()
-                .any(|p| wildcard_match(&p.to_ascii_lowercase(), &lower))
-            {
+/// Resolves a SQL/PPL table expression using the search index-expression resolver (exact case,
+/// date math, aliases with OR-combined filters, data streams, wildcards, comma lists,
+/// exclusions) and enforces rights:
+/// - A named index, alias, or data stream that the user may not search returns `403`.
+/// - Forbidden indices behind a wildcard (`*`, `_all`) are omitted; if all matches are
+///   forbidden, returns `403`.
+pub(crate) fn resolve_sql_table_expr(
+    engine: &SingleNodeEngine,
+    expr: &str,
+    sec: &SecurityContext,
+) -> QuorixResult<ResolvedTarget> {
+    let expanded = crate::index_date_math::resolve_text(expr)?;
+    if sec.access.is_some() {
+        let state = engine.store.current_state();
+        for part in expanded.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            if part.starts_with('-') || part.contains('*') || part == "_all" || part == "_none" {
                 continue;
             }
-        }
-        if !engine.may_search(sec, name) {
-            hidden.push(name.clone());
-            continue;
-        }
-        let Some(meta) = state.index_by_uuid(uuid) else {
-            continue;
-        };
-        let (units, is_remote) = build_unit_specs(engine, &state, meta, &me)?;
-        if is_remote {
-            any_remote = true;
-            tables.push(PlannedTable::Remote {
-                name: name.clone(),
-                units,
-            });
-        } else {
-            tables.push(PlannedTable::Local { name: name.clone() });
+            // Check named targets before closed/unassigned checks so forbidden names always
+            // answer 403 without leaking index state.
+            if let Ok(term_target) = quorix_index::resolve_targets(
+                &state,
+                Some(part),
+                quorix_index::TargetOptions {
+                    ignore_unavailable: true,
+                    allow_no_indices: true,
+                },
+            ) && term_target
+                .indices
+                .iter()
+                .any(|name| !engine.may_search(sec, name))
+            {
+                return Err(sec.missing_permission(crate::access::SEARCH));
+            }
         }
     }
+    let mut resolved = engine.resolve_search_targets(Some(&expanded), false, false)?;
+    if sec.access.is_some() {
+        let had_matches = !resolved.indices.is_empty();
+        let mut kept = Vec::with_capacity(resolved.indices.len());
+        for name in resolved.indices {
+            if engine.may_search(sec, &name) {
+                kept.push(name);
+            } else {
+                resolved.index_filters.remove(&name);
+            }
+        }
+        if had_matches && kept.is_empty() {
+            return Err(sec.missing_permission(crate::access::SEARCH));
+        }
+        resolved.indices = kept;
+    }
+    Ok(resolved)
+}
 
-    Ok(Some(ClusterTablePlan {
-        tables,
-        hidden,
-        any_remote,
-    }))
+/// Resolves every referenced SQL/PPL table expression against the search resolver and, when
+/// clustered, computes physical unit placements for each concrete member index.
+pub(crate) fn resolve_sql_tables(
+    engine: &SingleNodeEngine,
+    exprs: &[String],
+    sec: &SecurityContext,
+) -> QuorixResult<Vec<ResolvedSqlTable>> {
+    let clustered = engine.cluster().is_clustered();
+    let state = engine.store.current_state();
+    let me = engine.cluster().local_node_id();
+    let mut out = Vec::with_capacity(exprs.len());
+
+    for expr in exprs {
+        let resolved = resolve_sql_table_expr(engine, expr, sec)?;
+        let mut units = Vec::new();
+        let mut remote = false;
+        if clustered {
+            for idx_name in &resolved.indices {
+                let Some(meta) = state.index_by_name(idx_name) else {
+                    continue;
+                };
+                let (idx_units, idx_remote) =
+                    build_unit_specs(engine, &state, meta, &me, resolved.filters_for(idx_name))?;
+                remote |= idx_remote;
+                units.extend(idx_units);
+            }
+        }
+        out.push(ResolvedSqlTable {
+            name: expr.clone(),
+            resolved,
+            units,
+            remote,
+        });
+    }
+    Ok(out)
+}
+
+/// Resolves all visible concrete indices for `DESCRIBE TABLES` / `DESCRIBE TABLES LIKE ...`.
+pub(crate) fn resolve_all_describe_tables(
+    engine: &SingleNodeEngine,
+    sec: &SecurityContext,
+) -> QuorixResult<Vec<ResolvedSqlTable>> {
+    let clustered = engine.cluster().is_clustered();
+    let state = engine.store.current_state();
+    let me = engine.cluster().local_node_id();
+    let mut out = Vec::new();
+    for name in list_searchable_index_names(engine, sec) {
+        let mut units = Vec::new();
+        let mut remote = false;
+        if clustered && let Some(meta) = state.index_by_name(&name) {
+            let (idx_units, idx_remote) = build_unit_specs(engine, &state, meta, &me, &[])?;
+            remote = idx_remote;
+            units = idx_units;
+        }
+        out.push(ResolvedSqlTable {
+            name: name.clone(),
+            resolved: ResolvedTarget {
+                indices: vec![name],
+                ..ResolvedTarget::default()
+            },
+            units,
+            remote,
+        });
+    }
+    Ok(out)
+}
+
+/// Wraps an optional query with per-index alias filters (OR-combined as in search).
+pub(crate) fn build_member_base_query(
+    base_query: Option<&Query>,
+    alias_filters: &[String],
+) -> QuorixResult<Option<Query>> {
+    if alias_filters.is_empty() {
+        return Ok(base_query.cloned());
+    }
+    let inner = base_query
+        .cloned()
+        .unwrap_or_else(|| Query::MatchAll(quorix_query::MatchAllQuery::default()));
+    Ok(Some(crate::engine::wrap_query_with_alias_filters(
+        &inner,
+        alias_filters,
+    )?))
 }
 
 /// Pins the segments of one completely local table with `limit_scope` DLS/FLS enforcement.
@@ -1041,16 +1204,7 @@ pub(crate) fn local_table_segments(
         indices: vec![name.to_owned()],
         ..ResolvedTarget::default()
     };
-    let open = || {
-        let scope = engine.open_search_scope(resolved)?;
-        engine.limit_scope(Arc::new(scope), sec)
-    };
-    let (scope, scoped_sec) = match tokio::runtime::Handle::try_current() {
-        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(open)
-        }
-        _ => open(),
-    }?;
+    let (scope, scoped_sec) = engine.open_sql_tables(&resolved, sec)?;
     Ok((scope.snapshot.segments.clone(), scoped_sec))
 }
 
@@ -1060,20 +1214,25 @@ pub(crate) fn explain_sources(
     patterns: &[String],
     sec: &SecurityContext,
 ) -> BTreeMap<String, TableExplainSource> {
-    let Ok(Some(plan)) = plan_cluster_tables(engine, Some(patterns), sec) else {
+    if !engine.cluster().is_clustered() {
         return BTreeMap::new();
-    };
+    }
     let mut out = BTreeMap::new();
-    for table in plan.tables {
-        if let PlannedTable::Remote { name, units } = table {
-            let formatted = quorix_plugins::quorix_sql_ppl::format_explain_units(&units);
-            out.insert(
-                name,
-                TableExplainSource {
-                    remote: true,
-                    units: formatted,
-                },
-            );
+    for pat in patterns {
+        let Ok(tables) = resolve_sql_tables(engine, std::slice::from_ref(pat), sec) else {
+            continue;
+        };
+        for table in tables {
+            if table.remote {
+                let formatted = quorix_plugins::quorix_sql_ppl::format_explain_units(&table.units);
+                out.insert(
+                    table.name,
+                    TableExplainSource {
+                        remote: true,
+                        units: formatted,
+                    },
+                );
+            }
         }
     }
     out
@@ -1152,6 +1311,7 @@ impl ClusterUnitSource {
         units: Vec<UnitSpec>,
         sec: SecurityContext,
         multi_value_fields: BTreeSet<String>,
+        expose_index_col: bool,
         req_headers: &HeaderMap,
         cancel: CancellationToken,
     ) -> QuorixResult<Arc<Self>> {
@@ -1165,6 +1325,7 @@ impl ClusterUnitSource {
             &units,
             &sec,
             &multi_value_fields,
+            expose_index_col,
             &headers,
             node_identity,
             &cancel,
@@ -1186,39 +1347,6 @@ impl ClusterUnitSource {
             local_seq: std::sync::atomic::AtomicU64::new(1),
             cursor_list: Arc::new(OpenCursorList::new()),
         }))
-    }
-
-    /// Creates a lightweight schema-only remote stub (used for `SHOW TABLES` where no rows are
-    /// scanned).
-    pub(crate) fn stub(
-        engine: Arc<SingleNodeEngine>,
-        table: String,
-        units: Vec<UnitSpec>,
-        sec: SecurityContext,
-        cancel: CancellationToken,
-    ) -> Arc<Self> {
-        let me = engine.cluster().local_node_id();
-        let breakers = Arc::new(engine.breakers());
-        Arc::new(Self {
-            engine,
-            table,
-            schema: Arc::new(Schema::new(vec![Field::new(
-                SCORE_COLUMN_NAME,
-                DataType::Float32,
-                true,
-            )])),
-            sec,
-            multi_value_fields: BTreeSet::new(),
-            units,
-            headers: Vec::new(),
-            node_identity: false,
-            me,
-            cancel,
-            breakers,
-            local_contexts: Mutex::new(BTreeMap::new()),
-            local_seq: std::sync::atomic::AtomicU64::new(1),
-            cursor_list: Arc::new(OpenCursorList::new()),
-        })
     }
 
     async fn close_all_open(&self) {
@@ -1395,11 +1523,18 @@ impl RemoteUnitSource for ClusterUnitSource {
                     };
                     let analyzers =
                         eng.analyzers_for_targets(std::slice::from_ref(&unit_owned.index));
+                    let mut local_req = req_owned.clone();
+                    local_req.source_fields = derive_unit_source_fields(
+                        &projected_schema,
+                        &req_owned.source_fields,
+                        &req_owned.doc_value_fields,
+                    );
                     let mut state = SqlScanState::new(
+                        unit_owned.index.clone(),
                         scope,
                         sec,
                         projected_schema,
-                        &req_owned,
+                        &local_req,
                         pushed_query,
                         analyzers,
                     );
@@ -1463,6 +1598,7 @@ impl RemoteUnitSource for ClusterUnitSource {
                 query_dsl: req.query_dsl.clone(),
                 multi_value_fields: req.multi_value_fields.clone(),
                 source_fields: req.source_fields.clone(),
+                doc_value_fields: req.doc_value_fields.clone(),
                 limit: req.limit,
                 page_rows: req.page_rows,
                 max_page_bytes: req.max_page_bytes,
@@ -1640,160 +1776,169 @@ async fn discover_remote_table_schema(
     units: &[UnitSpec],
     sec: &SecurityContext,
     multi_value_fields: &BTreeSet<String>,
+    expose_index_col: bool,
     headers: &[(String, String)],
     node_identity: bool,
     cancel: &CancellationToken,
 ) -> QuorixResult<SchemaRef> {
-    let mut fields: BTreeMap<String, (DataType, Option<String>)> = BTreeMap::new();
-    let mut got_any = false;
-    let mut last_err: Option<QuorixError> = None;
-
-    // Prefer a local unit first if present, then fall back to one remote in-sync copy.
+    let mut index_schemas: Vec<(String, SchemaRef)> = Vec::new();
+    let mut by_index: BTreeMap<String, Vec<&UnitSpec>> = BTreeMap::new();
     for unit in units {
-        cancel.check()?;
-        if unit.node.is_none() {
-            let eng = Arc::clone(engine);
-            let index = unit.index.clone();
-            let shard = unit.shard;
-            let split = unit.split;
-            let sec_owned = sec.clone();
-            let mv_owned = multi_value_fields.clone();
-            let schema = run_on_search_pool(engine, move || {
-                let (scope, scoped_sec) = open_unit_scope(&eng, &index, shard, split, &sec_owned)?;
-                Ok(discover_unit_schema(
-                    &eng,
-                    &index,
-                    &scope,
-                    &scoped_sec,
-                    &mv_owned,
-                ))
-            })
-            .await?;
-            merge_schema_fields(&schema, &mut fields);
-            got_any = true;
-            break;
-        }
+        by_index.entry(unit.index.clone()).or_default().push(unit);
+    }
+    if by_index.is_empty() {
+        return Err(QuorixError::IndexNotFound {
+            index: table.to_owned(),
+            index_uuid: Some("_na_".to_owned()),
+        });
     }
 
-    if !got_any {
-        let state = engine.store.current_state();
-        let me = engine.cluster().local_node_id();
-        let mut tried: Vec<NodeId> = Vec::new();
-        for unit in units {
-            let Some(ref node) = unit.node else {
-                continue;
-            };
-            let body = serde_json::to_vec(&SchemaStepBody {
-                index: table.to_owned(),
-                shard: unit.shard,
-                split: unit.split,
-                multi_value_fields: multi_value_fields.clone(),
-            })
-            .map_err(|e| QuorixError::Internal {
-                reason: format!("failed to encode SQL schema step: {e}"),
-                caused_by: None,
-            })?;
-            let mut candidates = Vec::new();
-            if speaks_sql_steps(&state, node) {
-                candidates.push(node.clone());
-            }
-            if let Some(meta) = state.index_by_name(&unit.index)
-                && let Some(alloc) = meta.unit_allocation(unit.shard)
-            {
-                for alt in &alloc.in_sync {
-                    if *alt != me && !candidates.contains(alt) && speaks_sql_steps(&state, alt) {
-                        candidates.push(alt.clone());
-                    }
-                }
-            }
-            if candidates.is_empty() && last_err.is_none() {
-                last_err = Some(QuorixError::ServiceUnavailable {
-                    reason: format!(
-                        "no node running version {} holds an in-sync copy of [{table}][{}] for remote SQL/PPL scan",
-                        env!("CARGO_PKG_VERSION"),
-                        unit.shard
-                    ),
-                });
-            }
-            for cand in candidates {
-                if tried.contains(&cand) {
-                    continue;
-                }
-                tried.push(cand.clone());
-                let timeout = cancel
-                    .deadline()
-                    .map(|d| {
-                        d.saturating_duration_since(Instant::now())
-                            .min(STEP_CALL_TIMEOUT)
-                    })
-                    .unwrap_or(STEP_CALL_TIMEOUT)
-                    .max(Duration::from_millis(1));
-                let mut h = headers.to_vec();
-                h.push((
-                    SQL_STEP_HEADER.to_owned(),
-                    SqlStepKind::Schema.as_str().to_owned(),
-                ));
-                let req = NodeHttpRequest {
-                    method: "POST".to_owned(),
-                    path: "/_plugins/_sql".to_owned(),
-                    headers: h,
-                    body: Bytes::from(body.clone()),
-                    timeout,
-                    node_identity,
-                };
-                match tokio::time::timeout(timeout, engine.cluster().node_http(&cand, req)).await {
-                    Ok(Ok(resp)) if (200..300).contains(&resp.status) => {
-                        let (schema, _) = decode_ipc_page(&resp.body)?;
-                        merge_schema_fields(&schema, &mut fields);
-                        got_any = true;
-                        break;
-                    }
-                    Ok(Ok(resp)) => {
-                        let err = parse_remote_error(resp.status, &resp.body);
-                        if !is_retryable_copy_error(&err) {
-                            return Err(err);
-                        }
-                        last_err = Some(err);
-                    }
-                    Ok(Err(err)) => {
-                        if !is_retryable_copy_error(&err) {
-                            return Err(err);
-                        }
-                        last_err = Some(err);
-                    }
-                    Err(_) => {
-                        last_err = Some(QuorixError::Timeout {
-                            reason: format!("SQL/PPL schema step timed out on node [{cand}]"),
-                        });
-                    }
-                }
-            }
-            if got_any {
+    let state = engine.store.current_state();
+    let me = engine.cluster().local_node_id();
+    for (index_name, index_units) in by_index {
+        let mut got_index = false;
+        let mut last_err: Option<QuorixError> = None;
+
+        // Prefer a local unit first if present for this concrete index.
+        for unit in &index_units {
+            cancel.check()?;
+            if unit.node.is_none() {
+                let eng = Arc::clone(engine);
+                let index = unit.index.clone();
+                let shard = unit.shard;
+                let split = unit.split;
+                let sec_owned = sec.clone();
+                let mv_owned = multi_value_fields.clone();
+                let schema = run_on_search_pool(engine, move || {
+                    let (scope, scoped_sec) =
+                        open_unit_scope(&eng, &index, shard, split, &sec_owned)?;
+                    Ok(discover_unit_schema(
+                        &eng,
+                        &index,
+                        &scope,
+                        &scoped_sec,
+                        &mv_owned,
+                    ))
+                })
+                .await?;
+                index_schemas.push((index_name.clone(), schema));
+                got_index = true;
                 break;
             }
         }
-    }
 
-    if !got_any {
-        return Err(last_err.unwrap_or_else(|| QuorixError::NoShardAvailable {
-            reason: format!("no in-sync copy answered schema request for [{table}]"),
-        }));
-    }
-    Ok(build_ordered_schema(fields))
-}
-
-fn merge_schema_fields(schema: &SchemaRef, out: &mut BTreeMap<String, (DataType, Option<String>)>) {
-    for field in schema.fields() {
-        if field.name() == SCORE_COLUMN_NAME {
-            continue;
+        if !got_index {
+            let mut tried: Vec<NodeId> = Vec::new();
+            for unit in index_units {
+                let Some(ref node) = unit.node else {
+                    continue;
+                };
+                let body = serde_json::to_vec(&SchemaStepBody {
+                    index: index_name.clone(),
+                    shard: unit.shard,
+                    split: unit.split,
+                    multi_value_fields: multi_value_fields.clone(),
+                })
+                .map_err(|e| QuorixError::Internal {
+                    reason: format!("failed to encode SQL schema step: {e}"),
+                    caused_by: None,
+                })?;
+                let mut candidates = Vec::new();
+                if speaks_sql_steps(&state, node) {
+                    candidates.push(node.clone());
+                }
+                if let Some(meta) = state.index_by_name(&unit.index)
+                    && let Some(alloc) = meta.unit_allocation(unit.shard)
+                {
+                    for alt in &alloc.in_sync {
+                        if *alt != me && !candidates.contains(alt) && speaks_sql_steps(&state, alt)
+                        {
+                            candidates.push(alt.clone());
+                        }
+                    }
+                }
+                if candidates.is_empty() && last_err.is_none() {
+                    last_err = Some(QuorixError::ServiceUnavailable {
+                        reason: format!(
+                            "no node running version {} holds an in-sync copy of [{index_name}][{}] for remote SQL/PPL scan",
+                            env!("CARGO_PKG_VERSION"),
+                            unit.shard
+                        ),
+                    });
+                }
+                for cand in candidates {
+                    if tried.contains(&cand) {
+                        continue;
+                    }
+                    tried.push(cand.clone());
+                    let timeout = cancel
+                        .deadline()
+                        .map(|d| {
+                            d.saturating_duration_since(Instant::now())
+                                .min(STEP_CALL_TIMEOUT)
+                        })
+                        .unwrap_or(STEP_CALL_TIMEOUT)
+                        .max(Duration::from_millis(1));
+                    let mut h = headers.to_vec();
+                    h.push((
+                        SQL_STEP_HEADER.to_owned(),
+                        SqlStepKind::Schema.as_str().to_owned(),
+                    ));
+                    let req = NodeHttpRequest {
+                        method: "POST".to_owned(),
+                        path: "/_plugins/_sql".to_owned(),
+                        headers: h,
+                        body: Bytes::from(body.clone()),
+                        timeout,
+                        node_identity,
+                    };
+                    match tokio::time::timeout(timeout, engine.cluster().node_http(&cand, req))
+                        .await
+                    {
+                        Ok(Ok(resp)) if (200..300).contains(&resp.status) => {
+                            let (schema, _) = decode_ipc_page(&resp.body)?;
+                            index_schemas.push((index_name.clone(), schema));
+                            got_index = true;
+                            break;
+                        }
+                        Ok(Ok(resp)) => {
+                            let err = parse_remote_error(resp.status, &resp.body);
+                            if !is_retryable_copy_error(&err) {
+                                return Err(err);
+                            }
+                            last_err = Some(err);
+                        }
+                        Ok(Err(err)) => {
+                            if !is_retryable_copy_error(&err) {
+                                return Err(err);
+                            }
+                            last_err = Some(err);
+                        }
+                        Err(_) => {
+                            last_err = Some(QuorixError::Timeout {
+                                reason: format!("SQL/PPL schema step timed out on node [{cand}]"),
+                            });
+                        }
+                    }
+                }
+                if got_index {
+                    break;
+                }
+            }
         }
-        out.entry(field.name().clone()).or_insert_with(|| {
-            (
-                field.data_type().clone(),
-                field.metadata().get("quorix.field_type").cloned(),
-            )
-        });
+
+        if !got_index {
+            return Err(last_err.unwrap_or_else(|| QuorixError::NoShardAvailable {
+                reason: format!("no in-sync copy answered schema request for [{index_name}]"),
+            }));
+        }
     }
+
+    let refs: Vec<(&str, SchemaRef)> = index_schemas
+        .iter()
+        .map(|(name, schema)| (name.as_str(), Arc::clone(schema)))
+        .collect();
+    discover_merged_schema(&refs, expose_index_col)
 }
 
 fn step_headers(headers: &HeaderMap, me: &NodeId) -> Vec<(String, String)> {
@@ -1868,5 +2013,140 @@ fn parse_remote_error(status: u16, body: &[u8]) -> QuorixError {
             QuorixError::ServiceUnavailable { reason }
         }
         _ => QuorixError::IllegalArgument { reason },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use quorix_common::metadata::{AliasAction, AliasDefinition};
+    use quorix_common::{AccessPolicy, DlsFilter, FlsPolicy, IndexRules, Principal, Tenant};
+
+    use super::*;
+
+    #[derive(Debug)]
+    struct AllowOnly(BTreeSet<String>);
+
+    impl AccessPolicy for AllowOnly {
+        fn allows_cluster(&self, _action: &str) -> bool {
+            true
+        }
+
+        fn allows_index(&self, _action: &str, names: &[&str]) -> bool {
+            names.iter().any(|n| self.0.contains(*n))
+        }
+
+        fn index_rules(&self, _names: &[&str]) -> IndexRules {
+            IndexRules {
+                dls: DlsFilter::Unrestricted,
+                fls: FlsPolicy::Unrestricted,
+                masking: Vec::new(),
+            }
+        }
+
+        fn has_rules(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn resolves_aliases_wildcards_case_rights_and_pins_only_referenced() {
+        let engine = SingleNodeEngine::new().expect("engine");
+        let mapping = br#"{"mappings":{"properties":{"env":{"type":"keyword"}}}}"#;
+        engine.create_index("logs-a", mapping).expect("logs-a");
+        engine.create_index("logs-b", mapping).expect("logs-b");
+        engine.create_index("other", mapping).expect("other");
+        engine
+            .update_aliases(vec![
+                AliasAction::Add {
+                    index: "logs-a".to_owned(),
+                    alias: "al_prod".to_owned(),
+                    definition: AliasDefinition {
+                        filter: Some(r#"{"term":{"env":"prod"}}"#.to_owned()),
+                        ..AliasDefinition::default()
+                    },
+                },
+                AliasAction::Add {
+                    index: "logs-a".to_owned(),
+                    alias: "al_stage".to_owned(),
+                    definition: AliasDefinition {
+                        filter: Some(r#"{"term":{"env":"stage"}}"#.to_owned()),
+                        ..AliasDefinition::default()
+                    },
+                },
+                AliasAction::Add {
+                    index: "logs-b".to_owned(),
+                    alias: "secret_alias".to_owned(),
+                    definition: AliasDefinition::default(),
+                },
+            ])
+            .expect("aliases");
+
+        let admin = SecurityContext::unrestricted();
+        let wrong_case = resolve_sql_table_expr(&engine, "LOGS-A", &admin);
+        assert!(matches!(wrong_case, Err(QuorixError::IndexNotFound { .. })));
+
+        let or_aliases =
+            resolve_sql_table_expr(&engine, "al_prod,al_stage", &admin).expect("or aliases");
+        assert_eq!(or_aliases.indices, vec!["logs-a"]);
+        assert_eq!(or_aliases.filters_for("logs-a").len(), 2);
+
+        let excl = resolve_sql_table_expr(&engine, "logs-*,-logs-b", &admin).expect("excl");
+        assert_eq!(excl.indices, vec!["logs-a"]);
+
+        let resolved_date = crate::index_date_math::resolve_list("<logs-{now/d{yyyy.MM.dd}}>", 0)
+            .expect("date math");
+        assert_eq!(resolved_date, "logs-1970.01.01");
+
+        let reader = SecurityContext::new(Principal::new("reader"), Tenant::Global, 1)
+            .with_access(Arc::new(AllowOnly(BTreeSet::from(["logs-a".to_owned()]))));
+        assert!(matches!(
+            resolve_sql_table_expr(&engine, "logs-b", &reader),
+            Err(QuorixError::Forbidden { .. })
+        ));
+        assert!(matches!(
+            resolve_sql_table_expr(&engine, "secret_alias", &reader),
+            Err(QuorixError::Forbidden { .. })
+        ));
+        let wc = resolve_sql_table_expr(&engine, "logs-*", &reader).expect("wildcard");
+        assert_eq!(wc.indices, vec!["logs-a"]);
+
+        let (scope, _) = engine.open_sql_tables(&wc, &reader).expect("open scope");
+        assert_eq!(scope.indices, vec!["logs-a"]);
+
+        let secret_only = SecurityContext::new(Principal::new("none"), Tenant::Global, 1)
+            .with_access(Arc::new(AllowOnly(BTreeSet::new())));
+        assert!(matches!(
+            resolve_sql_table_expr(&engine, "logs-*", &secret_only),
+            Err(QuorixError::Forbidden { .. })
+        ));
+    }
+
+    #[test]
+    fn remote_unit_derives_source_fields_from_own_schema() {
+        let mut sf_meta = std::collections::HashMap::new();
+        sf_meta.insert("quorix.field_type".to_owned(), "scaled_float".to_owned());
+        let mut hf_meta = std::collections::HashMap::new();
+        hf_meta.insert("quorix.field_type".to_owned(), "half_float".to_owned());
+        let projected = Arc::new(Schema::new(vec![
+            Field::new("price", DataType::Float64, true).with_metadata(sf_meta),
+            Field::new("temp", DataType::Float64, true).with_metadata(hf_meta),
+            Field::new("other", DataType::Float64, true),
+        ]));
+
+        // Coordinator merged scaled_float + double -> sent empty source_fields & doc_value_fields.
+        let derived = derive_unit_source_fields(&projected, &BTreeSet::new(), &BTreeSet::new());
+        assert!(derived.contains("price"));
+        assert!(derived.contains("temp"));
+        assert!(!derived.contains("other"));
+
+        // Explicit doc_value_fields keep doc values; coordinator source_fields are additive.
+        let derived_dv = derive_unit_source_fields(
+            &projected,
+            &BTreeSet::from(["extra".to_owned()]),
+            &BTreeSet::from(["temp".to_owned()]),
+        );
+        assert!(derived_dv.contains("price"));
+        assert!(derived_dv.contains("extra"));
+        assert!(!derived_dv.contains("temp"));
     }
 }

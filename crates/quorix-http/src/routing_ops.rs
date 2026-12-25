@@ -25,12 +25,6 @@ pub(crate) fn partition_size(meta: &IndexMetadata) -> u32 {
     meta.routing_partition_size()
 }
 
-/// Physical allocation unit for the document `(id, routing)`: `0` for a whole index,
-/// `ShardMath::doc_shard(id, routing)` for a split one.
-pub(crate) fn unit_of(meta: &IndexMetadata, id: &str, routing: Option<&str>) -> u32 {
-    meta.unit_of(id, routing)
-}
-
 /// A partitioned index must require routing in its mapping. OpenSearch checks this when a
 /// mapping is merged, so an index created without `mappings` passes here and fails at its first
 /// write.
@@ -556,22 +550,9 @@ fn shard_filter(meta: &IndexMetadata, selected: &BTreeSet<u32>) -> Value {
 /// Limits `resolved` to the shards that the routing of the request, the search routing of the
 /// aliases and a `_shards:` preference select, and returns whether any index was limited.
 ///
-/// Split indices (where `meta.is_split()` is true) only record `index_shards`; they do not add
-/// the whole-index `_quorix_shards` filter because unit selection already restricts the search.
-pub(crate) fn restrict(
-    state: &ClusterState,
-    expr: Option<&str>,
-    routing: Option<&str>,
-    preference: Option<&str>,
-    resolved: &mut ResolvedTarget,
-) -> QuorixResult<bool> {
-    restrict_with(state, expr, routing, preference, resolved, |meta| {
-        meta.is_split()
-    })
-}
-
-/// Like [`restrict`], letting the caller decide which indices already use separate physical shard
-/// engines (so test-enabled multi-unit indices also skip whole-index shard emulation).
+/// Indices for which `is_split(meta)` is true (already using separate physical shard engines)
+/// only record `index_shards`; they do not add the whole-index `_quorix_shards` filter because
+/// unit selection already restricts the search.
 pub(crate) fn restrict_with(
     state: &ClusterState,
     expr: Option<&str>,

@@ -19,8 +19,8 @@ use datafusion::prelude::SessionContext;
 use quorix_common::{CircuitBreakerRegistry, QuorixError, QuorixResult, SecurityContext};
 use quorix_index::SegmentReader;
 
-use crate::ppl::ast::{RexMode, SortKey};
-use crate::ppl::ir::{PplIrAggExpr, PplIrExpr, PplIrGroupExpr, PplLogicalPlan};
+use crate::ppl::ast::{PplJoinType, RexMode, SortKey};
+use crate::ppl::ir::{PplIrAggExpr, PplIrExpr, PplIrFillNullMode, PplIrGroupExpr, PplLogicalPlan};
 use crate::ppl::parse_and_lower_ppl;
 use crate::ppl_exec::grok::{CompiledGrok, CompiledParse, CompiledRex};
 use crate::ppl_exec::ops::{
@@ -29,7 +29,9 @@ use crate::ppl_exec::ops::{
     futures_stream_from_async, make_plan_properties, rows_to_batch,
 };
 use crate::ppl_exec::stateful::{
-    DedupExec, EventStatsExec, JoinAppendExec, LookupExec, StreamStatsExec,
+    DedupExec, EventStatsExec, JoinAppendExec, LookupExec, RunningAgg, StreamStatsExec,
+    is_ppl_integral_type, parse_ppl_agg_spec, ppl_agg_order, ppl_agg_output_type,
+    ppl_expr_data_type, ppl_mapped_field_type, validate_ppl_aggs,
 };
 use crate::scan::{QuorixTableProvider, SCORE_COLUMN_NAME};
 
@@ -170,6 +172,15 @@ impl PplExecutor {
         plan: &PplLogicalPlan,
         security: &SecurityContext,
     ) -> QuorixResult<Arc<dyn ExecutionPlan>> {
+        self.lower_to_plan_with_demand(plan, security, &ConflictScanDemand::default())
+    }
+
+    fn lower_to_plan_with_demand(
+        &self,
+        plan: &PplLogicalPlan,
+        security: &SecurityContext,
+        demand: &ConflictScanDemand,
+    ) -> QuorixResult<Arc<dyn ExecutionPlan>> {
         match plan {
             PplLogicalPlan::Scan {
                 index_pattern,
@@ -187,6 +198,8 @@ impl PplExecutor {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone();
+                let projection = compute_conflict_free_projection(&entry.provider.schema(), demand);
+                let proj_ref = projection.as_deref();
                 let exec = if let Some(ref segments) = entry.segments {
                     let mut mv = entry.multi_value_fields.clone();
                     mv.extend(multi_value_fields.iter().cloned());
@@ -195,14 +208,14 @@ impl PplExecutor {
                     scan_provider.set_doc_value_fields(doc_value_fields);
                     Arc::new(
                         scan_provider
-                            .build_scan_exec(None, &[], None)
+                            .build_scan_exec(proj_ref, &[], None)
                             .map_err(df_to_quorix_error)?,
                     ) as Arc<dyn ExecutionPlan>
                 } else {
                     entry.provider.set_doc_value_fields(doc_value_fields);
                     entry
                         .provider
-                        .build_exec(None, &[], None)
+                        .build_exec(proj_ref, &[], None)
                         .map_err(df_to_quorix_error)?
                 };
                 Ok(exec)
@@ -210,7 +223,9 @@ impl PplExecutor {
             PplLogicalPlan::Filter {
                 input, predicate, ..
             } => {
-                let child = self.lower_to_plan(input, security)?;
+                let mut child_demand = demand.clone();
+                extend_ir_fields(predicate, &mut child_demand.referenced);
+                let child = self.lower_to_plan_with_demand(input, security, &child_demand)?;
                 validate_filter_fields(predicate, &child.schema())?;
                 Ok(Arc::new(PplFilterExec::new(child, predicate.clone())))
             }
@@ -219,7 +234,14 @@ impl PplExecutor {
                 include,
                 fields,
             } => {
-                let child = self.lower_to_plan(input, security)?;
+                let mut child_demand = demand.clone();
+                if *include {
+                    child_demand.output_limited = true;
+                    child_demand.referenced.extend(fields.iter().cloned());
+                } else {
+                    child_demand.excluded.extend(fields.iter().cloned());
+                }
+                let child = self.lower_to_plan_with_demand(input, security, &child_demand)?;
                 let schema = child.schema();
                 let resolved_fields = resolve_project_fields(*include, fields, &schema)?;
                 Ok(Arc::new(PplProjectExec::new(
@@ -229,29 +251,72 @@ impl PplExecutor {
                 )))
             }
             PplLogicalPlan::Rename { input, mappings } => {
-                let child = self.lower_to_plan(input, security)?;
+                let remap = |set: &BTreeSet<String>| -> BTreeSet<String> {
+                    set.iter()
+                        .map(|name| {
+                            mappings
+                                .iter()
+                                .find(|(_, new_name)| new_name == name)
+                                .map_or_else(|| name.clone(), |(old_name, _)| old_name.clone())
+                        })
+                        .collect()
+                };
+                let child_demand = ConflictScanDemand {
+                    output_limited: demand.output_limited,
+                    referenced: remap(&demand.referenced),
+                    excluded: remap(&demand.excluded),
+                };
+                let child = self.lower_to_plan_with_demand(input, security, &child_demand)?;
                 Ok(Arc::new(PplRenameExec::new(child, mappings.clone())))
             }
             PplLogicalPlan::Eval {
                 input, assignments, ..
             } => {
-                let child = self.lower_to_plan(input, security)?;
+                let mut child_demand = demand.clone();
+                for assign in assignments {
+                    child_demand.referenced.remove(&assign.target);
+                    child_demand.excluded.remove(&assign.target);
+                }
+                for assign in assignments {
+                    extend_ir_fields(&assign.expr, &mut child_demand.referenced);
+                }
+                let child = self.lower_to_plan_with_demand(input, security, &child_demand)?;
                 Ok(Arc::new(EvalExec::new(child, assignments.clone())))
             }
             PplLogicalPlan::Stats {
                 input, aggs, by, ..
             } => {
-                let child = self.lower_to_plan(input, security)?;
+                let mut child_demand = ConflictScanDemand {
+                    output_limited: true,
+                    referenced: BTreeSet::new(),
+                    excluded: BTreeSet::new(),
+                };
+                for agg in aggs {
+                    extend_ir_fields(&agg.expr, &mut child_demand.referenced);
+                }
+                for group in by {
+                    extend_ir_fields(&group.expr, &mut child_demand.referenced);
+                }
+                let child = self.lower_to_plan_with_demand(input, security, &child_demand)?;
                 let schema = child.schema();
                 for group in by {
                     validate_filter_fields(&group.expr, &schema)?;
                 }
+                validate_ppl_aggs(aggs, &schema)?;
                 Ok(Arc::new(PplStatsExec::new(child, aggs.clone(), by.clone())))
             }
             PplLogicalPlan::EventStats {
                 input, aggs, by, ..
             } => {
-                let child = self.lower_to_plan(input, security)?;
+                let mut child_demand = demand.clone();
+                for agg in aggs {
+                    extend_ir_fields(&agg.expr, &mut child_demand.referenced);
+                }
+                for group in by {
+                    extend_ir_fields(&group.expr, &mut child_demand.referenced);
+                }
+                let child = self.lower_to_plan_with_demand(input, security, &child_demand)?;
+                validate_ppl_aggs(aggs, &child.schema())?;
                 Ok(Arc::new(EventStatsExec::new(
                     child,
                     aggs.clone(),
@@ -264,11 +329,27 @@ impl PplExecutor {
                 current,
                 window,
                 global,
+                reset_before,
+                reset_after,
                 aggs,
                 by,
                 ..
             } => {
-                let child = self.lower_to_plan(input, security)?;
+                let mut child_demand = demand.clone();
+                if let Some(expr) = reset_before {
+                    extend_ir_fields(expr, &mut child_demand.referenced);
+                }
+                if let Some(expr) = reset_after {
+                    extend_ir_fields(expr, &mut child_demand.referenced);
+                }
+                for agg in aggs {
+                    extend_ir_fields(&agg.expr, &mut child_demand.referenced);
+                }
+                for group in by {
+                    extend_ir_fields(&group.expr, &mut child_demand.referenced);
+                }
+                let child = self.lower_to_plan_with_demand(input, security, &child_demand)?;
+                validate_ppl_aggs(aggs, &child.schema())?;
                 Ok(Arc::new(StreamStatsExec::new(
                     child,
                     *current,
@@ -280,7 +361,11 @@ impl PplExecutor {
                 )))
             }
             PplLogicalPlan::Sort { input, limit, keys } => {
-                let child = self.lower_to_plan(input, security)?;
+                let mut child_demand = demand.clone();
+                for key in keys {
+                    child_demand.referenced.insert(key.field.clone());
+                }
+                let child = self.lower_to_plan_with_demand(input, security, &child_demand)?;
                 let schema = child.schema();
                 for key in keys {
                     validate_field_exists(&key.field, &schema)?;
@@ -288,7 +373,7 @@ impl PplExecutor {
                 Ok(Arc::new(PplSortExec::new(child, *limit, keys.clone())))
             }
             PplLogicalPlan::Head { input, limit, from } => {
-                let child = self.lower_to_plan(input, security)?;
+                let child = self.lower_to_plan_with_demand(input, security, demand)?;
                 Ok(Arc::new(PplHeadExec::new(child, *limit, *from)))
             }
             PplLogicalPlan::Top {
@@ -297,7 +382,12 @@ impl PplExecutor {
                 fields,
                 by,
             } => {
-                let child = self.lower_to_plan(input, security)?;
+                let child_demand = ConflictScanDemand {
+                    output_limited: true,
+                    referenced: fields.iter().chain(by).cloned().collect(),
+                    excluded: BTreeSet::new(),
+                };
+                let child = self.lower_to_plan_with_demand(input, security, &child_demand)?;
                 let schema = child.schema();
                 validate_fields_exist(fields, &schema)?;
                 validate_fields_exist(by, &schema)?;
@@ -315,7 +405,12 @@ impl PplExecutor {
                 fields,
                 by,
             } => {
-                let child = self.lower_to_plan(input, security)?;
+                let child_demand = ConflictScanDemand {
+                    output_limited: true,
+                    referenced: fields.iter().chain(by).cloned().collect(),
+                    excluded: BTreeSet::new(),
+                };
+                let child = self.lower_to_plan_with_demand(input, security, &child_demand)?;
                 let schema = child.schema();
                 validate_fields_exist(fields, &schema)?;
                 validate_fields_exist(by, &schema)?;
@@ -334,7 +429,9 @@ impl PplExecutor {
                 keep_empty,
                 consecutive,
             } => {
-                let child = self.lower_to_plan(input, security)?;
+                let mut child_demand = demand.clone();
+                child_demand.referenced.extend(fields.iter().cloned());
+                let child = self.lower_to_plan_with_demand(input, security, &child_demand)?;
                 validate_fields_exist(fields, &child.schema())?;
                 Ok(Arc::new(DedupExec::new(
                     child,
@@ -346,7 +443,20 @@ impl PplExecutor {
                 )))
             }
             PplLogicalPlan::FillNull { input, mode } => {
-                let child = self.lower_to_plan(input, security)?;
+                let mut child_demand = demand.clone();
+                match mode {
+                    PplIrFillNullMode::WithFields { value, fields } => {
+                        extend_ir_fields(value, &mut child_demand.referenced);
+                        child_demand.referenced.extend(fields.iter().cloned());
+                    }
+                    PplIrFillNullMode::UsingMappings(mappings) => {
+                        for (field, expr) in mappings {
+                            child_demand.referenced.insert(field.clone());
+                            extend_ir_fields(expr, &mut child_demand.referenced);
+                        }
+                    }
+                }
+                let child = self.lower_to_plan_with_demand(input, security, &child_demand)?;
                 Ok(Arc::new(FillNullExec::new(child, mode.clone())))
             }
             PplLogicalPlan::Parse {
@@ -354,7 +464,9 @@ impl PplExecutor {
                 field,
                 pattern,
             } => {
-                let child = self.lower_to_plan(input, security)?;
+                let mut child_demand = demand.clone();
+                child_demand.referenced.insert(field.clone());
+                let child = self.lower_to_plan_with_demand(input, security, &child_demand)?;
                 let compiled = CompiledParse::compile(pattern).map_err(parsing_err)?;
                 Ok(Arc::new(ParseGrokRexExec::new(
                     child,
@@ -367,7 +479,9 @@ impl PplExecutor {
                 field,
                 pattern,
             } => {
-                let child = self.lower_to_plan(input, security)?;
+                let mut child_demand = demand.clone();
+                child_demand.referenced.insert(field.clone());
+                let child = self.lower_to_plan_with_demand(input, security, &child_demand)?;
                 let compiled = CompiledGrok::compile(pattern).map_err(parsing_err)?;
                 Ok(Arc::new(ParseGrokRexExec::new(
                     child,
@@ -382,8 +496,10 @@ impl PplExecutor {
                 max_match,
                 pattern,
             } => {
-                let child = self.lower_to_plan(input, security)?;
                 let target_field = field.clone().unwrap_or_else(|| "_raw".to_owned());
+                let mut child_demand = demand.clone();
+                child_demand.referenced.insert(target_field.clone());
+                let child = self.lower_to_plan_with_demand(input, security, &child_demand)?;
                 let compiled = match mode {
                     RexMode::Extract => CompiledRex::compile_extract(pattern, *max_match),
                     RexMode::Sed => CompiledRex::compile_sed(pattern),
@@ -402,7 +518,11 @@ impl PplExecutor {
                 path,
                 ..
             } => {
-                let child = self.lower_to_plan(input, security)?;
+                let mut child_demand = demand.clone();
+                child_demand
+                    .referenced
+                    .insert(input_field.clone().unwrap_or_else(|| "_raw".to_owned()));
+                let child = self.lower_to_plan_with_demand(input, security, &child_demand)?;
                 Ok(Arc::new(SpathExec::new(
                     child,
                     input_field.clone(),
@@ -416,7 +536,9 @@ impl PplExecutor {
                 limit,
                 ..
             } => {
-                let child = self.lower_to_plan(input, security)?;
+                let mut child_demand = demand.clone();
+                child_demand.referenced.insert(field.clone());
+                let child = self.lower_to_plan_with_demand(input, security, &child_demand)?;
                 Ok(Arc::new(MvExpandExec::new(child, field.clone(), *limit)))
             }
             PplLogicalPlan::Join {
@@ -426,8 +548,23 @@ impl PplExecutor {
                 on,
                 ..
             } => {
-                let l = self.lower_to_plan(left, security)?;
-                let r = self.lower_to_plan(right, security)?;
+                let mut left_demand = demand.clone();
+                let mut right_demand = if matches!(join_type, PplJoinType::Semi | PplJoinType::Anti)
+                {
+                    ConflictScanDemand {
+                        output_limited: true,
+                        referenced: BTreeSet::new(),
+                        excluded: BTreeSet::new(),
+                    }
+                } else {
+                    demand.clone()
+                };
+                if let Some(expr) = on {
+                    extend_ir_fields(expr, &mut left_demand.referenced);
+                    extend_ir_fields(expr, &mut right_demand.referenced);
+                }
+                let l = self.lower_to_plan_with_demand(left, security, &left_demand)?;
+                let r = self.lower_to_plan_with_demand(right, security, &right_demand)?;
                 Ok(Arc::new(JoinAppendExec::new_join(
                     l,
                     r,
@@ -437,8 +574,8 @@ impl PplExecutor {
                 )))
             }
             PplLogicalPlan::Append { left, right } => {
-                let l = self.lower_to_plan(left, security)?;
-                let r = self.lower_to_plan(right, security)?;
+                let l = self.lower_to_plan_with_demand(left, security, demand)?;
+                let r = self.lower_to_plan_with_demand(right, security, demand)?;
                 Ok(Arc::new(JoinAppendExec::new_append(
                     l,
                     r,
@@ -453,14 +590,31 @@ impl PplExecutor {
                 output_mode,
                 output_fields,
             } => {
-                let child = self.lower_to_plan(input, security)?;
-                let lookup_scan = self.lower_to_plan(
+                let mut input_demand = demand.clone();
+                input_demand.referenced.insert(join_field.clone());
+                let child = self.lower_to_plan_with_demand(input, security, &input_demand)?;
+                let lookup_demand = if output_fields.is_empty() {
+                    ConflictScanDemand::default()
+                } else {
+                    let mut referenced = BTreeSet::new();
+                    referenced.insert(join_alias.clone().unwrap_or_else(|| join_field.clone()));
+                    for (src_field, _) in output_fields {
+                        referenced.insert(src_field.clone());
+                    }
+                    ConflictScanDemand {
+                        output_limited: true,
+                        referenced,
+                        excluded: BTreeSet::new(),
+                    }
+                };
+                let lookup_scan = self.lower_to_plan_with_demand(
                     &PplLogicalPlan::Scan {
                         index_pattern: table.clone(),
                         required_fields: BTreeSet::new(),
                         multi_value_fields: BTreeSet::new(),
                     },
                     security,
+                    &lookup_demand,
                 )?;
                 Ok(Arc::new(LookupExec::new(
                     child,
@@ -472,7 +626,14 @@ impl PplExecutor {
                     Arc::clone(&self.breaker),
                 )))
             }
-            PplLogicalPlan::Patterns { input, .. } => self.lower_to_plan(input, security),
+            PplLogicalPlan::Patterns {
+                input, field, by, ..
+            } => {
+                let mut child_demand = demand.clone();
+                child_demand.referenced.insert(field.clone());
+                child_demand.referenced.extend(by.iter().cloned());
+                self.lower_to_plan_with_demand(input, security, &child_demand)
+            }
             PplLogicalPlan::Describe { index_pattern } => {
                 let entry = self.providers.get(index_pattern).ok_or_else(|| {
                     QuorixError::IndexNotFound {
@@ -1142,11 +1303,11 @@ impl PplStatsExec {
                 PplIrExpr::Call { name, .. } => name.clone(),
                 _ => "agg".to_owned(),
             });
-            fields.push(Field::new(
-                name,
-                stats_agg_output_type(&a.expr, &in_schema),
-                true,
-            ));
+            let dt = match parse_ppl_agg_spec(a) {
+                Ok((kind, _, arg)) => ppl_agg_output_type(kind, arg.as_ref(), &in_schema, true),
+                Err(_) => DataType::Float64,
+            };
+            fields.push(Field::new(name, dt, true));
         }
         for g in &by {
             let name = g.alias.clone().unwrap_or_else(|| match &g.expr {
@@ -1157,13 +1318,13 @@ impl PplStatsExec {
             let dt = match &g.expr {
                 PplIrExpr::Field { name: fname, .. } => in_schema
                     .field_with_name(fname)
-                    .map_or(DataType::Utf8, ppl_mapped_type),
+                    .map_or(DataType::Utf8, ppl_mapped_field_type),
                 PplIrExpr::Span { field, .. } => {
                     in_schema
                         .field_with_name(field)
                         .map_or(DataType::Int32, |f| {
-                            let mapped = ppl_mapped_type(f);
-                            if is_integral_type(&mapped) {
+                            let mapped = ppl_mapped_field_type(f);
+                            if is_ppl_integral_type(&mapped) {
                                 mapped
                             } else {
                                 DataType::Int32
@@ -1239,19 +1400,24 @@ impl ExecutionPlan for PplStatsExec {
         let by = self.by.clone();
         let schema = Arc::clone(&self.schema);
         Ok(futures_stream_from_async(schema.clone(), async move {
+            let plan_schema = input.schema();
+            let mut specs = Vec::with_capacity(aggs.len());
+            for a in &aggs {
+                let (kind, _, arg) =
+                    parse_ppl_agg_spec(a).map_err(|e| DataFusionError::External(Box::new(e)))?;
+                let arg_dt = arg
+                    .as_ref()
+                    .and_then(|e| ppl_expr_data_type(e, &plan_schema).map(|(dt, _)| dt));
+                let order = ppl_agg_order(arg_dt.as_ref());
+                let out_type = ppl_agg_output_type(kind, arg.as_ref(), &plan_schema, true);
+                specs.push((kind, arg, order, out_type));
+            }
+
             let (in_schema, rows) = collect_rows(&input, context).await?;
             let col_map = build_col_map(&in_schema);
 
-            #[derive(Clone, Default)]
-            struct StatsAcc {
-                cnt: u64,
-                sum: f64,
-                min: Option<f64>,
-                max: Option<f64>,
-                distinct: BTreeSet<String>,
-            }
             // (group values, per-agg accumulator)
-            let mut groups: BTreeMap<String, (Vec<CellValue>, Vec<StatsAcc>)> = BTreeMap::new();
+            let mut groups: BTreeMap<String, (Vec<CellValue>, Vec<RunningAgg>)> = BTreeMap::new();
             for row in &rows {
                 let gvals: Vec<CellValue> = by
                     .iter()
@@ -1264,85 +1430,21 @@ impl ExecutionPlan for PplStatsExec {
                     .join("\x1e");
                 let entry = groups
                     .entry(gkey)
-                    .or_insert_with(|| (gvals, vec![StatsAcc::default(); aggs.len()]));
-                for (i, a) in aggs.iter().enumerate() {
-                    if let PplIrExpr::Call { name, args, .. } = &a.expr {
-                        let lower = name.to_ascii_lowercase();
-                        match lower.as_str() {
-                            "count" => {
-                                entry.1[i].cnt += 1;
-                            }
-                            "dc" | "distinct_count" | "cardinality" | "dc_exact" => {
-                                if let Some(arg) = args.first() {
-                                    let val = eval_ppl_expr(arg, &col_map, row);
-                                    if !val.is_null() {
-                                        entry.1[i].distinct.insert(val.key_string());
-                                    }
-                                }
-                            }
-                            _ => {
-                                if let Some(arg) = args.first()
-                                    && let Some(v) = eval_ppl_expr(arg, &col_map, row).as_f64()
-                                {
-                                    entry.1[i].cnt += 1;
-                                    entry.1[i].sum += v;
-                                    entry.1[i].min = Some(entry.1[i].min.map_or(v, |m| m.min(v)));
-                                    entry.1[i].max = Some(entry.1[i].max.map_or(v, |m| m.max(v)));
-                                }
-                            }
-                        }
-                    }
+                    .or_insert_with(|| (gvals, vec![RunningAgg::default(); specs.len()]));
+                for (i, (kind, arg, order, _)) in specs.iter().enumerate() {
+                    let val = arg
+                        .as_ref()
+                        .map_or(CellValue::Int(1), |e| eval_ppl_expr(e, &col_map, row));
+                    entry.1[i].push(*kind, &val, *order);
                 }
             }
 
             let out_rows: Vec<Vec<CellValue>> = groups
                 .into_values()
                 .map(|(gvals, accs)| {
-                    let mut row = Vec::with_capacity(aggs.len() + gvals.len());
-                    for (i, a) in aggs.iter().enumerate() {
-                        let acc = &accs[i];
-                        let val = if let PplIrExpr::Call { name, .. } = &a.expr {
-                            let lower = name.to_ascii_lowercase();
-                            let integral = stats_agg_is_integral(&a.expr, &in_schema);
-                            match lower.as_str() {
-                                "count" => CellValue::Int(acc.cnt as i64),
-                                "dc" | "distinct_count" | "cardinality" | "dc_exact" => {
-                                    CellValue::Int(acc.distinct.len() as i64)
-                                }
-                                "sum" => {
-                                    if integral {
-                                        CellValue::Int(acc.sum as i64)
-                                    } else {
-                                        CellValue::Float(acc.sum)
-                                    }
-                                }
-                                "avg" | "mean" => {
-                                    if acc.cnt == 0 {
-                                        CellValue::Null
-                                    } else {
-                                        CellValue::Float(acc.sum / acc.cnt as f64)
-                                    }
-                                }
-                                "min" => acc.min.map_or(CellValue::Null, |v| {
-                                    if integral {
-                                        CellValue::Int(v as i64)
-                                    } else {
-                                        CellValue::Float(v)
-                                    }
-                                }),
-                                "max" => acc.max.map_or(CellValue::Null, |v| {
-                                    if integral {
-                                        CellValue::Int(v as i64)
-                                    } else {
-                                        CellValue::Float(v)
-                                    }
-                                }),
-                                _ => CellValue::Int(acc.cnt as i64),
-                            }
-                        } else {
-                            CellValue::Int(acc.cnt as i64)
-                        };
-                        row.push(val);
+                    let mut row = Vec::with_capacity(specs.len() + gvals.len());
+                    for (i, (kind, arg, _, out_type)) in specs.iter().enumerate() {
+                        row.push(accs[i].finalize(*kind, arg.is_some(), out_type, true));
                     }
                     row.extend(gvals);
                     row
@@ -1351,84 +1453,6 @@ impl ExecutionPlan for PplStatsExec {
 
             rows_to_batch(&schema, &out_rows)
         }))
-    }
-}
-
-fn is_integral_type(dt: &DataType) -> bool {
-    matches!(
-        dt,
-        DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-    )
-}
-
-fn ppl_mapped_type(field: &Field) -> DataType {
-    if let Some(ft) = field.metadata().get("quorix.field_type") {
-        match ft.as_str() {
-            "byte" => return DataType::Int8,
-            "short" => return DataType::Int16,
-            "integer" | "int" => return DataType::Int32,
-            "long" | "i64" => return DataType::Int64,
-            "unsigned_long" => return DataType::UInt64,
-            "float" | "half_float" => return DataType::Float32,
-            "double" | "f64" | "scaled_float" => return DataType::Float64,
-            "boolean" | "bool" => return DataType::Boolean,
-            "date" | "date_nanos" | "timestamp" => {
-                return DataType::Timestamp(
-                    datafusion::arrow::datatypes::TimeUnit::Millisecond,
-                    None,
-                );
-            }
-            _ => {}
-        }
-    }
-    field.data_type().clone()
-}
-
-fn stats_agg_is_integral(expr: &PplIrExpr, schema: &Schema) -> bool {
-    let PplIrExpr::Call { name, args, .. } = expr else {
-        return true;
-    };
-    match name.to_ascii_lowercase().as_str() {
-        "count" | "dc" | "distinct_count" | "cardinality" | "dc_exact" => true,
-        "sum" | "min" | "max" => args.first().is_some_and(|arg| match arg {
-            PplIrExpr::Field { name, .. } => schema
-                .field_with_name(name)
-                .is_ok_and(|f| is_integral_type(&ppl_mapped_type(f))),
-            _ => false,
-        }),
-        _ => false,
-    }
-}
-
-fn stats_agg_output_type(expr: &PplIrExpr, schema: &Schema) -> DataType {
-    let PplIrExpr::Call { name, args, .. } = expr else {
-        return DataType::Float64;
-    };
-    match name.to_ascii_lowercase().as_str() {
-        "count" | "dc" | "distinct_count" | "cardinality" | "dc_exact" => DataType::Int64,
-        "avg" | "mean" => DataType::Float64,
-        "sum" => {
-            if stats_agg_is_integral(expr, schema) {
-                DataType::Int64
-            } else {
-                DataType::Float64
-            }
-        }
-        "min" | "max" => args
-            .first()
-            .and_then(|arg| match arg {
-                PplIrExpr::Field { name, .. } => schema.field_with_name(name).ok(),
-                _ => None,
-            })
-            .map_or(DataType::Float64, ppl_mapped_type),
-        _ => DataType::Float64,
     }
 }
 
@@ -1678,5 +1702,103 @@ fn collect_ir_fields(expr: &PplIrExpr, out: &mut Vec<String>) {
         }
         PplIrExpr::InSubsearch { expr, .. } => collect_ir_fields(expr, out),
         PplIrExpr::Literal(_) | PplIrExpr::Subsearch { .. } => {}
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct ConflictScanDemand {
+    output_limited: bool,
+    referenced: BTreeSet<String>,
+    excluded: BTreeSet<String>,
+}
+
+fn extend_ir_fields(expr: &PplIrExpr, out: &mut BTreeSet<String>) {
+    let mut fields = Vec::new();
+    collect_ir_fields(expr, &mut fields);
+    out.extend(fields);
+}
+
+fn field_referenced_by(field: &str, pattern: &str) -> bool {
+    if pattern.contains('*') {
+        wildcard_matches(pattern, field)
+    } else {
+        field == pattern
+            || (field.len() > pattern.len() + 1
+                && field.starts_with(pattern)
+                && field.as_bytes()[pattern.len()] == b'.')
+            || (pattern.len() > field.len() + 1
+                && pattern.starts_with(field)
+                && pattern.as_bytes()[field.len()] == b'.')
+    }
+}
+
+fn field_excluded_by(field: &str, pattern: &str) -> bool {
+    if pattern.contains('*') {
+        wildcard_matches(pattern, field)
+    } else {
+        field == pattern
+            || (field.len() > pattern.len() + 1
+                && field.starts_with(pattern)
+                && field.as_bytes()[pattern.len()] == b'.')
+    }
+}
+
+/// Omits structural-conflict columns only when the table has conflicts, no command refers to
+/// them, and the plan limits output or explicitly excludes every conflicting column.
+fn compute_conflict_free_projection(
+    schema: &Schema,
+    demand: &ConflictScanDemand,
+) -> Option<Vec<usize>> {
+    let has_conflict = schema.fields().iter().any(|f| {
+        f.metadata()
+            .contains_key(crate::scan::FIELD_CONFLICT_METADATA_KEY)
+    });
+    if !has_conflict {
+        return None;
+    }
+    let mut projection = Vec::with_capacity(schema.fields().len());
+    for (idx, field) in schema.fields().iter().enumerate() {
+        if field
+            .metadata()
+            .contains_key(crate::scan::FIELD_CONFLICT_METADATA_KEY)
+        {
+            if demand
+                .referenced
+                .iter()
+                .any(|p| field_referenced_by(field.name(), p))
+            {
+                return None;
+            }
+            let droppable = demand.output_limited
+                || demand
+                    .excluded
+                    .iter()
+                    .any(|p| field_excluded_by(field.name(), p));
+            if !droppable {
+                return None;
+            }
+        } else {
+            projection.push(idx);
+        }
+    }
+    Some(projection)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conflict_free_projection_leaves_clean_tables_untouched() {
+        let clean = Schema::new(vec![
+            Field::new("msg", DataType::Utf8, true),
+            Field::new("v", DataType::Int64, true),
+        ]);
+        let demand = ConflictScanDemand {
+            output_limited: true,
+            referenced: BTreeSet::from(["msg".to_owned()]),
+            excluded: BTreeSet::new(),
+        };
+        assert_eq!(compute_conflict_free_projection(&clean, &demand), None);
     }
 }

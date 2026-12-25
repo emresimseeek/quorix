@@ -1898,3 +1898,387 @@ async fn datafusion_quorix_scan_aggregation_benchmark_ci() {
         "p95 latency must be positive: {summary}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sql_ppl_multi_index_names_aliases_streams_and_index_col() {
+    let (node, _dir, client) = start_ephemeral_node("sql-ppl-names", "sql-names-node").await;
+
+    // Seed two indices with a missing field (`extra`), compatible differing numeric types
+    // (`long` + `double`), and compatible string types (`keyword` + `text`).
+    create_index(
+        &client,
+        "logs-a",
+        &json!({
+            "mappings": {"properties": {
+                "id": {"type": "long"},
+                "env": {"type": "keyword"},
+                "val": {"type": "long"},
+                "label": {"type": "keyword"}
+            }}
+        }),
+    )
+    .await;
+    bulk_seed(
+        &client,
+        "logs-a",
+        &[
+            json!({"id": 1, "env": "prod", "val": 1, "label": "k1"}),
+            json!({"id": 2, "env": "dev", "val": 2, "label": "k2"}),
+            json!({"id": 3, "env": "stage", "val": 3, "label": "k3"}),
+        ],
+    )
+    .await;
+
+    create_index(
+        &client,
+        "logs-b",
+        &json!({
+            "mappings": {"properties": {
+                "id": {"type": "long"},
+                "env": {"type": "keyword"},
+                "val": {"type": "double"},
+                "label": {"type": "text"},
+                "extra": {"type": "keyword"}
+            }}
+        }),
+    )
+    .await;
+    bulk_seed(
+        &client,
+        "logs-b",
+        &[json!({"id": 4, "env": "prod", "val": 1.6, "label": "t4", "extra": "only-b"})],
+    )
+    .await;
+
+    // Separate indices with scalar conflict (long vs keyword) cast to text; geo_point vs keyword
+    // stays in the schema and errors lazily only when queried.
+    create_index(
+        &client,
+        "bad-a",
+        &json!({"mappings": {"properties": {"bad_val": {"type": "long"}, "msg": {"type": "keyword"}}}}),
+    )
+    .await;
+    create_index(
+        &client,
+        "bad-b",
+        &json!({"mappings": {"properties": {"bad_val": {"type": "keyword"}, "msg": {"type": "keyword"}}}}),
+    )
+    .await;
+    bulk_seed(&client, "bad-a", &[json!({"bad_val": 7, "msg": "a"})]).await;
+    bulk_seed(&client, "bad-b", &[json!({"bad_val": "oops", "msg": "b"})]).await;
+
+    create_index(
+        &client,
+        "geo-a",
+        &json!({"mappings": {"properties": {"geo": {"type": "geo_point"}, "msg": {"type": "keyword"}}}}),
+    )
+    .await;
+    create_index(
+        &client,
+        "geo-b",
+        &json!({"mappings": {"properties": {"geo": {"type": "keyword"}, "msg": {"type": "keyword"}}}}),
+    )
+    .await;
+    bulk_seed(
+        &client,
+        "geo-a",
+        &[json!({"geo": {"lat": 52.5, "lon": 13.4}, "msg": "ga"})],
+    )
+    .await;
+    bulk_seed(&client, "geo-b", &[json!({"geo": "raw", "msg": "gb"})]).await;
+
+    create_index(
+        &client,
+        "logs-old",
+        &json!({
+            "mappings": {"properties": {
+                "id": {"type": "long"},
+                "env": {"type": "keyword"}
+            }}
+        }),
+    )
+    .await;
+    bulk_seed(&client, "logs-old", &[json!({"id": 99, "env": "old"})]).await;
+
+    // Filtered aliases on the same index combine with OR when both are named.
+    send_json_ok(
+        &client,
+        "POST",
+        "/_aliases",
+        Some(&json!({
+            "actions": [
+                {"add": {"index": "logs-a", "alias": "al_prod", "filter": {"term": {"env": "prod"}}}},
+                {"add": {"index": "logs-a", "alias": "al_stage", "filter": {"term": {"env": "stage"}}}}
+            ]
+        })),
+    )
+    .await;
+
+    // Data stream with indexed document.
+    send_json_ok(
+        &client,
+        "PUT",
+        "/_index_template/ds_ev_tpl",
+        Some(&json!({
+            "index_patterns": ["ds_events*"],
+            "data_stream": {},
+            "template": {
+                "mappings": {"properties": {
+                    "@timestamp": {"type": "date"},
+                    "id": {"type": "long"},
+                    "msg": {"type": "keyword"}
+                }}
+            }
+        })),
+    )
+    .await;
+    send_json_ok(&client, "PUT", "/_data_stream/ds_events", None).await;
+    let ds_resp = send_ndjson(
+        &client,
+        "/ds_events/_bulk",
+        "{\"create\":{}}\n{\"@timestamp\":\"2026-01-01T00:00:00Z\",\"id\":50,\"msg\":\"ev1\"}\n",
+    )
+    .await;
+    assert_status(&ds_resp, 200, "seed ds_events");
+    let ds_refresh = send_json(&client, "POST", "/ds_events/_refresh", None).await;
+    assert_status(&ds_refresh, 200, "refresh ds_events");
+
+    // 1. Exact case: wrong case answers 404; missing index/wildcard answers 404.
+    for query in [
+        "SELECT id FROM LOGS-A",
+        "SELECT id FROM missing_idx",
+        "SELECT id FROM missing-*",
+    ] {
+        let resp = send_json(
+            &client,
+            "POST",
+            "/_plugins/_sql",
+            Some(&json!({"query": query})),
+        )
+        .await;
+        assert_status(&resp, 404, query);
+    }
+
+    // 2. Single filtered alias and OR-combined aliases.
+    let single_alias = send_json_ok(
+        &client,
+        "POST",
+        "/_plugins/_sql",
+        Some(&json!({"query": "SELECT id FROM al_prod ORDER BY id ASC"})),
+    )
+    .await;
+    assert_eq!(jdbc_rows(&single_alias), &vec![json!([1])]);
+
+    let or_aliases = send_json_ok(
+        &client,
+        "POST",
+        "/_plugins/_sql",
+        Some(&json!({"query": "SELECT id FROM al_prod,al_stage ORDER BY id ASC"})),
+    )
+    .await;
+    assert_eq!(jdbc_rows(&or_aliases), &vec![json!([1]), json!([3])]);
+
+    // 3. Data stream.
+    let ds_sql = send_json_ok(
+        &client,
+        "POST",
+        "/_plugins/_sql",
+        Some(&json!({"query": "SELECT id, msg FROM ds_events"})),
+    )
+    .await;
+    assert_eq!(jdbc_rows(&ds_sql), &vec![json!([50, "ev1"])]);
+
+    // 4. Backticks, double quotes, wildcard, exclusion, comma list, widened types, missing col.
+    for query in [
+        "SELECT id, val, extra FROM `logs-*` ORDER BY id ASC",
+        "SELECT id, val, extra FROM \"logs-*\" ORDER BY id ASC",
+        "SELECT id, val, extra FROM logs-*,-logs-old ORDER BY id ASC",
+        "SELECT id, val, extra FROM logs-a,logs-b ORDER BY id ASC",
+    ] {
+        let res = send_json_ok(
+            &client,
+            "POST",
+            "/_plugins/_sql",
+            Some(&json!({"query": query})),
+        )
+        .await;
+        assert_eq!(
+            jdbc_rows(&res),
+            &vec![
+                json!([1, 1.0, Value::Null]),
+                json!([2, 2.0, Value::Null]),
+                json!([3, 3.0, Value::Null]),
+                json!([4, 1.6, "only-b"]),
+            ],
+            "{query}"
+        );
+    }
+
+    let sum_filtered = send_json_ok(
+        &client,
+        "POST",
+        "/_plugins/_sql",
+        Some(&json!({"query": "SELECT SUM(val) FROM logs-a,logs-b WHERE val > 1.5"})),
+    )
+    .await;
+    assert_eq!(jdbc_rows(&sum_filtered), &vec![json!([6.6])]);
+
+    let scalar_conflict = send_json_ok(
+        &client,
+        "POST",
+        "/_plugins/_sql",
+        Some(&json!({"query": "SELECT msg, bad_val FROM bad-a,bad-b ORDER BY msg ASC"})),
+    )
+    .await;
+    assert_eq!(
+        jdbc_rows(&scalar_conflict),
+        &vec![json!(["a", "7"]), json!(["b", "oops"])]
+    );
+
+    let sum_on_str = send_json(
+        &client,
+        "POST",
+        "/_plugins/_sql",
+        Some(&json!({"query": "SELECT SUM(bad_val) FROM bad-a,bad-b"})),
+    )
+    .await;
+    assert_status(&sum_on_str, 400, "SUM on merged string column");
+
+    let geo_unused = send_json_ok(
+        &client,
+        "POST",
+        "/_plugins/_sql",
+        Some(&json!({"query": "SELECT msg FROM geo-a,geo-b ORDER BY msg ASC"})),
+    )
+    .await;
+    assert_eq!(jdbc_rows(&geo_unused), &vec![json!(["ga"]), json!(["gb"])]);
+
+    let geo_used = send_json(
+        &client,
+        "POST",
+        "/_plugins/_sql",
+        Some(&json!({"query": "SELECT geo FROM geo-a,geo-b"})),
+    )
+    .await;
+    assert_status(&geo_used, 400, "incompatible geo_point + keyword");
+    let geo_text = geo_used.body_text();
+    for needle in ["geo", "geo_point", "keyword", "geo-a", "geo-b"] {
+        assert!(
+            geo_text.contains(needle),
+            "missing [{needle}] in [{geo_text}]"
+        );
+    }
+
+    // 5. `_index` is omitted from SELECT * and exposed when explicitly referenced.
+    let star = send_json_ok(
+        &client,
+        "POST",
+        "/_plugins/_sql",
+        Some(&json!({"query": "SELECT * FROM logs-a,logs-b ORDER BY id ASC"})),
+    )
+    .await;
+    assert!(!jdbc_schema_names(&star).contains(&"_index".to_owned()));
+
+    let with_idx = send_json_ok(
+        &client,
+        "POST",
+        "/_plugins/_sql",
+        Some(&json!({"query": "SELECT _index, id FROM logs-a,logs-b WHERE _index = 'logs-b'"})),
+    )
+    .await;
+    assert_eq!(jdbc_rows(&with_idx), &vec![json!(["logs-b", 4])]);
+
+    let by_idx = send_json_ok(
+        &client,
+        "POST",
+        "/_plugins/_sql",
+        Some(&json!({"query": "SELECT _index, COUNT(*) FROM logs-a,logs-b GROUP BY _index ORDER BY _index ASC"})),
+    )
+    .await;
+    assert_eq!(
+        jdbc_rows(&by_idx),
+        &vec![json!(["logs-a", 3]), json!(["logs-b", 1])]
+    );
+
+    // 6. UNION, subquery, and DESCRIBE over resolved pattern.
+    let union_res = send_json_ok(
+        &client,
+        "POST",
+        "/_plugins/_sql",
+        Some(&json!({"query": "SELECT id FROM al_prod UNION ALL SELECT id FROM logs-b"})),
+    )
+    .await;
+    assert_eq!(union_res["total"], 2);
+
+    let sub_res = send_json_ok(
+        &client,
+        "POST",
+        "/_plugins/_sql",
+        Some(&json!({"query": "SELECT id FROM (SELECT id FROM logs-a,logs-b) t ORDER BY id ASC"})),
+    )
+    .await;
+    assert_eq!(sub_res["total"], 4);
+
+    let desc_res = send_json_ok(
+        &client,
+        "POST",
+        "/_plugins/_sql",
+        Some(&json!({"query": "DESCRIBE logs-a,logs-b"})),
+    )
+    .await;
+    assert!(desc_res["total"].as_u64().unwrap_or(0) >= 4);
+
+    // 7. PPL: source=a,b, exclusion, index=, data stream, _index grouping, describe.
+    for query in [
+        "source=logs-a,logs-b | sort id | fields id",
+        "source=logs-*,-logs-old | sort id | fields id",
+        "index=logs-a,logs-b | sort id | fields id",
+    ] {
+        let res = send_json_ok(
+            &client,
+            "POST",
+            "/_plugins/_ppl",
+            Some(&json!({"query": query})),
+        )
+        .await;
+        assert_eq!(
+            jdbc_rows(&res),
+            &vec![json!([1]), json!([2]), json!([3]), json!([4])],
+            "{query}"
+        );
+    }
+
+    let ppl_idx = send_json_ok(
+        &client,
+        "POST",
+        "/_plugins/_ppl",
+        Some(&json!({"query": "source=logs-a,logs-b | stats count() by _index | sort _index"})),
+    )
+    .await;
+    assert_eq!(
+        jdbc_rows(&ppl_idx),
+        &vec![json!([3, "logs-a"]), json!([1, "logs-b"])]
+    );
+
+    let ppl_ds = send_json_ok(
+        &client,
+        "POST",
+        "/_plugins/_ppl",
+        Some(&json!({"query": "source=ds_events | fields id, msg"})),
+    )
+    .await;
+    assert_eq!(jdbc_rows(&ppl_ds), &vec![json!([50, "ev1"])]);
+
+    let ppl_desc = send_json_ok(
+        &client,
+        "POST",
+        "/_plugins/_ppl",
+        Some(&json!({"query": "describe logs-a,logs-b"})),
+    )
+    .await;
+    assert!(ppl_desc["total"].as_u64().unwrap_or(0) >= 4);
+
+    node.shutdown_gracefully(Duration::from_secs(30))
+        .await
+        .expect("shutdown sql-ppl-names node");
+}

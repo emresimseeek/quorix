@@ -1730,55 +1730,6 @@ pub(crate) struct TargetSnapshot {
     pub(crate) units: Vec<UnitSlice>,
 }
 
-/// Indices that a SQL or PPL query can read.
-pub(crate) struct IndexTables {
-    /// Name and segments of every index.
-    pub(crate) tables: Vec<(String, Vec<Arc<dyn SegmentReader>>)>,
-    /// Context to read the segments with.
-    pub(crate) sec: SecurityContext,
-    /// Indices that the user may not search.
-    hidden: Vec<String>,
-}
-
-impl IndexTables {
-    /// The error of a failed `query`: a missing permission when it names a hidden index.
-    pub(crate) fn explain_error(&self, query: &str, error: QuorixError) -> QuorixError {
-        let query = query.to_ascii_lowercase();
-        let tables = named_tables(&query);
-        if self
-            .hidden
-            .iter()
-            .any(|name| tables.contains(&name.to_ascii_lowercase().as_str()))
-        {
-            self.sec.missing_permission(crate::access::SEARCH)
-        } else {
-            error
-        }
-    }
-}
-
-/// The tables that a lower-case SQL or PPL query names: identifiers after `from`, `join`,
-/// `source =` and the like, up to the next clause. Table aliases are included.
-fn named_tables(query: &str) -> Vec<&str> {
-    let mut tables = Vec::new();
-    for command in query.split(['|', ';']) {
-        let mut in_tables = false;
-        let words = command
-            .split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.' | '-')))
-            .filter(|word| !word.is_empty());
-        for word in words {
-            match word {
-                "from" | "join" | "source" | "index" | "describe" | "show" => in_tables = true,
-                "where" | "on" | "using" | "group" | "having" | "order" | "limit" | "select"
-                | "union" | "and" | "or" | "by" => in_tables = false,
-                _ if in_tables => tables.push(word),
-                _ => {}
-            }
-        }
-    }
-    tables
-}
-
 /// Resolved targets of a search together with their pinned segments.
 #[derive(Clone)]
 pub struct SearchScope {
@@ -2735,7 +2686,10 @@ fn validate_alias_map_filters(aliases: &BTreeMap<String, AliasDefinition>) -> Qu
     Ok(())
 }
 
-fn wrap_query_with_alias_filters(user_query: &Query, filters: &[String]) -> QuorixResult<Query> {
+pub(crate) fn wrap_query_with_alias_filters(
+    user_query: &Query,
+    filters: &[String],
+) -> QuorixResult<Query> {
     if filters.is_empty() {
         return Ok(user_query.clone());
     }
@@ -10412,57 +10366,28 @@ impl SingleNodeEngine {
         fresh_uuid().to_hyphenated_string()
     }
 
-    /// The indices that the user of `sec` may search, as tables for SQL and PPL.
+    /// Pins only the referenced indices of `resolved` for SQL/PPL execution.
     ///
-    /// Only the indices whose name occurs in `query` are brought up to date with their buffered
-    /// writes (see [`Self::prepare_shard_for_search`]); the other indices keep their last
-    /// published snapshot and are neither marked as searched nor refreshed. The refresh runs on a
-    /// blocking-capable thread when called from the multi-thread runtime.
-    pub(crate) fn index_tables(
+    /// A failed refresh leaves the previous snapshot in place; the error resurfaces on the next
+    /// refresh or search. Unreferenced indices are neither refreshed nor pinned.
+    pub(crate) fn open_sql_tables(
         &self,
-        query: &str,
+        resolved: &ResolvedTarget,
         sec: &SecurityContext,
-    ) -> QuorixResult<IndexTables> {
-        let (names, hidden) = self
-            .list_index_names()
-            .into_iter()
-            .partition(|name| self.may_search(sec, name));
-        let query = query.to_ascii_lowercase();
+    ) -> QuorixResult<(Arc<SearchScope>, SecurityContext)> {
         let open = || {
-            let targets = ResolvedTarget {
-                indices: names,
-                ..ResolvedTarget::default()
-            };
-            let scope = self.pin_targets(targets, |name, shard| {
-                if query.contains(&name.to_ascii_lowercase()) {
-                    // A failed refresh leaves the previous snapshot in place; the error resurfaces
-                    // on the next refresh or search.
-                    let _ = self.prepare_shard_for_search(shard);
-                }
+            let scope = self.pin_targets(resolved.clone(), |_, shard| {
+                let _ = self.prepare_shard_for_search(shard);
                 Ok(())
             })?;
             self.limit_scope(Arc::new(scope), sec)
         };
-        let (scope, sec) = match tokio::runtime::Handle::try_current() {
+        match tokio::runtime::Handle::try_current() {
             Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
                 tokio::task::block_in_place(open)
             }
             _ => open(),
-        }?;
-        let tables = scope
-            .indices
-            .iter()
-            .enumerate()
-            .map(|(position, name)| {
-                let segments = &scope.snapshot.segments[scope.segment_range(position)];
-                (name.clone(), segments.to_vec())
-            })
-            .collect();
-        Ok(IndexTables {
-            tables,
-            sec,
-            hidden,
-        })
+        }
     }
 
     /// Pins the current segments of `resolved` for one search.
@@ -18701,26 +18626,5 @@ mod tests {
         let state = PERMITS.state.lock().unwrap_or_else(|p| p.into_inner());
         assert_eq!(state.serving, state.next_ticket);
         assert_eq!(state.running, 1);
-    }
-}
-
-#[cfg(test)]
-mod named_tables_tests {
-    use super::named_tables;
-
-    #[test]
-    fn only_table_positions_count() {
-        assert_eq!(
-            named_tables("select user, a from logs l, \"other\" where user = 1 order by b"),
-            ["logs", "l", "other"]
-        );
-        assert_eq!(
-            named_tables("source = logs-1 | where user = 1 | fields a"),
-            ["logs-1"]
-        );
-        assert_eq!(
-            named_tables("select x from a join b on a.user = b.user"),
-            ["a", "b"]
-        );
     }
 }

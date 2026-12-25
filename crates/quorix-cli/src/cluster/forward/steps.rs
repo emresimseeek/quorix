@@ -1692,9 +1692,7 @@ pub(super) fn parse_no_local_copy_units(answer: &NodeHttpResponse) -> Option<Vec
     let list = rest.strip_suffix(']')?;
     let mut out = Vec::new();
     for item in list.split(',') {
-        let Some((name, shard_part)) = item.trim().rsplit_once('[') else {
-            return None;
-        };
+        let (name, shard_part) = item.trim().rsplit_once('[')?;
         let shard = shard_part.strip_suffix(']')?.parse::<u32>().ok()?;
         out.push((name.to_owned(), shard));
     }
@@ -2212,7 +2210,10 @@ mod tests {
         };
         let mut meta = (**state.index_by_uuid(&uuid).expect("meta")).clone();
         meta.allocation = alloc(&[n1.clone(), n2.clone()]);
-        meta.shard_allocations = vec![alloc(&[n2.clone()]), alloc(&[n1.clone(), n3.clone()])];
+        meta.shard_allocations = vec![
+            alloc(std::slice::from_ref(&n2)),
+            alloc(&[n1.clone(), n3.clone()]),
+        ];
         Arc::make_mut(&mut state.indices).insert(uuid, Arc::new(meta));
 
         let reply_json = r#"{"context":null,"hits":[],"total":0,"total_is_lower":false,"max_score":null,"timed_out":false,"shards":{"total":1,"successful":1,"skipped":0,"failed":0}}"#;
@@ -2301,7 +2302,7 @@ mod tests {
         };
         let mut meta = (**state.index_by_uuid(&uuid).expect("meta")).clone();
         meta.allocation = alloc(&[n1.clone(), n2.clone(), n3.clone()]);
-        meta.shard_allocations = vec![alloc(&[n2.clone()])];
+        meta.shard_allocations = vec![alloc(std::slice::from_ref(&n2))];
         Arc::make_mut(&mut state.indices).insert(uuid, Arc::new(meta));
 
         let reply_json = r#"{"context":null,"hits":[],"total":0,"total_is_lower":false,"max_score":null,"timed_out":false,"shards":{"total":1,"successful":1,"skipped":0,"failed":0}}"#;

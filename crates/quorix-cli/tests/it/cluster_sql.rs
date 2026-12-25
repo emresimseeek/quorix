@@ -660,7 +660,25 @@ async fn masking_single_holder_agg_and_non_concrete_targets_match_solo() {
     assert_eq!(actual_agg["datarows"], expected_agg["datarows"]);
     assert_eq!(actual_agg["total"], expected_agg["total"]);
 
-    // Aliases, data streams, and wildcards in FROM / source= must match single-node answers.
+    // Parameterized SQL forwarded to the single node holding all shards.
+    let param_body = json!({
+        "query": "SELECT k, COUNT(*), SUM(n) FROM agg_idx WHERE k = ? GROUP BY k",
+        "parameters": [{ "type": "string", "value": "x" }]
+    })
+    .to_string();
+    let expected_param = ok(&solo, None, "POST", "/_plugins/_sql", &param_body).await;
+    let actual_param = ok(
+        coord,
+        Some(&admin_auth),
+        "POST",
+        "/_plugins/_sql",
+        &param_body,
+    )
+    .await;
+    assert_eq!(actual_param["datarows"], expected_param["datarows"]);
+    assert_eq!(actual_param["total"], 1, "{actual_param}");
+
+    // Aliases (with filter), data streams, and wildcards in FROM / source= answer rows matching solo.
     for (target, auth) in [(&solo, None), (coord, Some(admin_auth.as_str()))] {
         ok(
             target,
@@ -669,10 +687,22 @@ async fn masking_single_holder_agg_and_non_concrete_targets_match_solo() {
             "/al_base",
             &json!({
                 "settings": { "number_of_shards": 1, "number_of_replicas": 0 },
-                "aliases": { "al_alias": {} },
-                "mappings": { "properties": { "id": { "type": "long" } } }
+                "aliases": { "al_alias": { "filter": { "term": { "tag": "keep" } } } },
+                "mappings": { "properties": {
+                    "id": { "type": "long" },
+                    "tag": { "type": "keyword" }
+                }}
             })
             .to_string(),
+        )
+        .await;
+        ok(
+            target,
+            auth,
+            "POST",
+            "/al_base/_bulk?refresh=true",
+            "{\"index\":{\"_id\":\"al-1\"}}\n{\"id\":1,\"tag\":\"keep\"}\n\
+             {\"index\":{\"_id\":\"al-2\"}}\n{\"id\":2,\"tag\":\"drop\"}\n",
         )
         .await;
         ok(
@@ -692,7 +722,16 @@ async fn masking_single_holder_agg_and_non_concrete_targets_match_solo() {
         )
         .await;
         ok(target, auth, "PUT", "/_data_stream/ds_logs", "").await;
-        for idx in ["wc_1", "wc_2"] {
+        ok(
+            target,
+            auth,
+            "POST",
+            "/ds_logs/_bulk?refresh=true",
+            "{\"create\":{}}\n{\"@timestamp\":\"2026-01-01T00:00:00Z\",\"id\":10}\n\
+             {\"create\":{}}\n{\"@timestamp\":\"2026-01-02T00:00:00Z\",\"id\":11}\n",
+        )
+        .await;
+        for (idx, doc_id) in [("wc_1", 100_i64), ("wc_2", 200_i64)] {
             ok(
                 target,
                 auth,
@@ -705,30 +744,126 @@ async fn masking_single_holder_agg_and_non_concrete_targets_match_solo() {
                 .to_string(),
             )
             .await;
+            ok(
+                target,
+                auth,
+                "POST",
+                &format!("/{idx}/_bulk?refresh=true"),
+                &format!("{{\"index\":{{\"_id\":\"w-{doc_id}\"}}}}\n{{\"id\":{doc_id}}}\n"),
+            )
+            .await;
         }
+        ok(
+            target,
+            auth,
+            "POST",
+            "/_aliases",
+            &json!({
+                "actions": [{ "add": { "index": "wc_2", "alias": "wc_secret_alias" } }]
+            })
+            .to_string(),
+        )
+        .await;
     }
-    for idx in ["al_base", "wc_1", "wc_2"] {
+    let ds_backing: Vec<String> = {
+        let state = coord.cluster_core().expect("core").state();
+        state
+            .data_stream("ds_logs")
+            .expect("ds_logs")
+            .backing_indices
+            .clone()
+    };
+    for idx in ["al_base", "wc_1", "wc_2"]
+        .into_iter()
+        .chain(ds_backing.iter().map(String::as_str))
+    {
         cluster.wait_in_sync(idx, 1).await;
     }
 
-    for (path, query) in [
-        ("/_plugins/_sql", "SELECT id FROM al_alias"),
-        ("/_plugins/_sql", "SELECT id FROM ds_logs"),
-        ("/_plugins/_sql", "SELECT id FROM wc_*"),
-        ("/_plugins/_ppl", "source=al_alias | fields id"),
-        ("/_plugins/_ppl", "source=ds_logs | fields id"),
-        ("/_plugins/_ppl", "source=wc_* | fields id"),
+    for (path, query, expected_total) in [
+        (
+            "/_plugins/_sql",
+            "SELECT id FROM al_alias ORDER BY id ASC",
+            1,
+        ),
+        (
+            "/_plugins/_sql",
+            "SELECT id FROM ds_logs ORDER BY id ASC",
+            2,
+        ),
+        ("/_plugins/_sql", "SELECT id FROM wc_* ORDER BY id ASC", 2),
+        ("/_plugins/_ppl", "source=al_alias | sort id | fields id", 1),
+        ("/_plugins/_ppl", "source=ds_logs | sort id | fields id", 2),
+        ("/_plugins/_ppl", "source=wc_* | sort id | fields id", 2),
     ] {
         let body = json!({ "query": query }).to_string();
         let (solo_status, solo_val) = send(&solo, None, "POST", path, &body, &[]).await;
         let (cluster_status, cluster_val) =
             send(coord, Some(&admin_auth), "POST", path, &body, &[]).await;
+        assert_eq!(solo_status, 200, "{path} {query}: {solo_val}");
         assert_eq!(
             cluster_status, solo_status,
             "{path} {query}: {cluster_val} vs {solo_val}"
         );
         assert_eq!(cluster_val, solo_val, "{path} {query}");
+        assert_eq!(
+            cluster_val["total"], expected_total,
+            "{path} {query}: {cluster_val}"
+        );
     }
+
+    // Rights: named forbidden index/alias/stream returns 403; wildcard omits forbidden indices.
+    let limited_auth = create_security_user(
+        &cluster,
+        &admin_auth,
+        "wc_reader",
+        "WcReader1!",
+        "wc_only_1",
+        json!({
+            "cluster_permissions": ["cluster:admin/opensearch/ppl"],
+            "index_permissions": [{
+                "index_patterns": ["wc_1"],
+                "allowed_actions": ["indices:data/read/search"]
+            }]
+        }),
+    )
+    .await;
+    for query in [
+        "SELECT id FROM wc_2",
+        "SELECT id FROM wc_secret_alias",
+        "SELECT id FROM ds_logs",
+    ] {
+        let (status, body) = send(
+            coord,
+            Some(&limited_auth),
+            "POST",
+            "/_plugins/_sql",
+            &json!({ "query": query }).to_string(),
+            &[],
+        )
+        .await;
+        assert_eq!(status, 403, "{query}: {body}");
+    }
+    let wc_sql_limited = ok(
+        coord,
+        Some(&limited_auth),
+        "POST",
+        "/_plugins/_sql",
+        &json!({ "query": "SELECT id FROM wc_* ORDER BY id ASC" }).to_string(),
+    )
+    .await;
+    assert_eq!(wc_sql_limited["total"], 1, "{wc_sql_limited}");
+    assert_eq!(wc_sql_limited["datarows"], json!([[100]]));
+    let wc_ppl_limited = ok(
+        coord,
+        Some(&limited_auth),
+        "POST",
+        "/_plugins/_ppl",
+        &json!({ "query": "source=wc_* | fields id" }).to_string(),
+    )
+    .await;
+    assert_eq!(wc_ppl_limited["total"], 1, "{wc_ppl_limited}");
+    assert_eq!(wc_ppl_limited["datarows"], json!([[100]]));
 
     cluster.shutdown().await;
     stop(solo).await;

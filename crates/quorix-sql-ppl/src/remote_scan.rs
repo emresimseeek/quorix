@@ -41,7 +41,10 @@ use std::fmt;
 use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 
-use datafusion::arrow::array::new_null_array;
+use datafusion::arrow::array::{
+    ArrayRef, DictionaryArray, StringArray, UInt32Array, new_null_array,
+};
+use datafusion::arrow::compute::{CastOptions, cast_with_options};
 use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::arrow::ipc::reader::StreamReader;
 use datafusion::arrow::ipc::writer::StreamWriter;
@@ -63,7 +66,8 @@ use quorix_common::{
 use quorix_query::{BoolQuery, Query, RangeBound, RangeValue, TermValue};
 use serde_json::{Map, Number, Value, json};
 
-use crate::ppl::ir::{PplIrExpr, PplLogicalPlan};
+use crate::ppl::ir::{PplIrExpr, PplIrFillNullMode, PplLogicalPlan};
+use crate::scan::INDEX_COLUMN_NAME;
 use crate::sql::ir::{IrExpr, LogicalPlan};
 
 /// Default rows requested per remote scan page.
@@ -85,6 +89,8 @@ pub struct UnitSpec {
     pub node: Option<NodeId>,
     /// In-sync nodes that hold a copy of this unit at planning time.
     pub in_sync: Vec<NodeId>,
+    /// Optional alias filter DSL strings targeting this index (combined with OR).
+    pub alias_filters: Vec<String>,
 }
 
 /// Request sent to open a point-in-time scan context on a single unit.
@@ -98,6 +104,8 @@ pub struct ScanOpenRequest {
     pub multi_value_fields: BTreeSet<String>,
     /// Float fields (`scaled_float` / `half_float`) that read from `_source`.
     pub source_fields: BTreeSet<String>,
+    /// Fields that filters or aggregations read from doc values rather than `_source`.
+    pub doc_value_fields: BTreeSet<String>,
     /// Maximum rows to return from this unit (`None` means unbounded).
     pub limit: Option<usize>,
     /// Rows requested per page.
@@ -346,6 +354,7 @@ pub struct RemoteScanExec {
     pushed_query_dsl: Option<Vec<u8>>,
     multi_value_fields: BTreeSet<String>,
     source_fields: BTreeSet<String>,
+    doc_value_fields: BTreeSet<String>,
     limit: Option<usize>,
     page_rows: usize,
     properties: Arc<PlanProperties>,
@@ -389,10 +398,19 @@ impl RemoteScanExec {
             pushed_query_dsl,
             multi_value_fields,
             source_fields,
+            doc_value_fields: BTreeSet::new(),
             limit,
             page_rows: DEFAULT_SCAN_PAGE_ROWS,
             properties,
         }
+    }
+
+    /// Sets fields read from doc values so remote units derive `_source` fields from their own
+    /// schema without overriding explicit doc-value demands.
+    #[must_use]
+    pub fn with_doc_value_fields(mut self, doc_value_fields: BTreeSet<String>) -> Self {
+        self.doc_value_fields = doc_value_fields;
+        self
     }
 
     /// Overrides the rows requested per remote page (clamped to at least `1`).
@@ -489,6 +507,7 @@ impl ExecutionPlan for RemoteScanExec {
         let query_dsl = self.pushed_query_dsl.clone();
         let multi_value_fields = self.multi_value_fields.clone();
         let source_fields = self.source_fields.clone();
+        let doc_value_fields = self.doc_value_fields.clone();
         let limit = self.limit;
         let page_rows = self.page_rows;
         let cancel = source.cancel_token();
@@ -504,6 +523,7 @@ impl ExecutionPlan for RemoteScanExec {
                 query_dsl,
                 multi_value_fields,
                 source_fields,
+                doc_value_fields,
                 limit,
                 page_rows,
                 cancel,
@@ -536,6 +556,7 @@ async fn drive_remote_scan(
     query_dsl: Option<Vec<u8>>,
     multi_value_fields: BTreeSet<String>,
     source_fields: BTreeSet<String>,
+    doc_value_fields: BTreeSet<String>,
     limit: Option<usize>,
     page_rows: usize,
     cancel: CancellationToken,
@@ -551,6 +572,7 @@ async fn drive_remote_scan(
         query_dsl,
         multi_value_fields,
         source_fields,
+        doc_value_fields,
         limit,
         page_rows,
         max_page_bytes: MAX_SCAN_PAGE_BYTES,
@@ -564,7 +586,12 @@ async fn drive_remote_scan(
             guard.close_all().await;
             return Err(quorix_to_df_err(err));
         }
-        match source.open_unit(unit, &base_req, &[]).await {
+        let mut unit_req = base_req.clone();
+        unit_req.query_dsl = combine_query_dsl_with_alias_filters(
+            base_req.query_dsl.as_deref(),
+            &unit.alias_filters,
+        );
+        match source.open_unit(unit, &unit_req, &[]).await {
             Ok(opened) => {
                 let mut tried = Vec::new();
                 if let Some(ref cursor) = opened.cursor {
@@ -621,6 +648,10 @@ async fn drive_remote_scan(
                         return Err(quorix_to_df_err(err));
                     }
                     let mut retry_req = base_req.clone();
+                    retry_req.query_dsl = combine_query_dsl_with_alias_filters(
+                        base_req.query_dsl.as_deref(),
+                        &state.unit.alias_filters,
+                    );
                     retry_req.limit = remaining;
                     retry_req.include_first_page = false;
                     let reopened = match source
@@ -672,7 +703,11 @@ async fn drive_remote_scan(
                 if matches!(remaining, Some(0)) {
                     break;
                 }
-                let aligned = match align_batch_to_schema(&batch, &schema) {
+                let aligned = match align_batch_to_schema_with_index(
+                    &batch,
+                    &schema,
+                    Some(&state.unit.index),
+                ) {
                     Ok(b) => b,
                     Err(err) => {
                         guard.close_all().await;
@@ -727,10 +762,27 @@ pub fn quorix_to_df_err(err: QuorixError) -> DataFusionError {
     DataFusionError::External(Box::new(err))
 }
 
-/// Aligns `batch` to `target` schema, inserting typed null arrays for missing columns and
-/// dropping unexpected columns so remote replies fail closed.
+/// Aligns `batch` to `target` schema, casting compatible member columns via Arrow `cast`,
+/// inserting typed null arrays only for missing columns (`Err(_)` or `DataType::Null`), and
+/// rejecting incompatible types with a `400` [`QuorixError::IllegalArgument`].
 pub fn align_batch_to_schema(batch: &RecordBatch, target: &SchemaRef) -> DfResult<RecordBatch> {
-    if batch.schema().fields().len() == target.fields().len()
+    align_batch_to_schema_with_index(batch, target, None)
+}
+
+/// Aligns `batch` to `target` schema, casting compatible member columns via Arrow `cast`,
+/// inserting typed null arrays only for missing columns (`Err(_)` or `DataType::Null`),
+/// rejecting incompatible types with a `400` [`QuorixError::IllegalArgument`], and optionally
+/// populating constant `_index` when requested.
+pub fn align_batch_to_schema_with_index(
+    batch: &RecordBatch,
+    target: &SchemaRef,
+    index_name: Option<&str>,
+) -> DfResult<RecordBatch> {
+    let needs_index_fill = index_name.is_some()
+        && target.index_of(INDEX_COLUMN_NAME).is_ok()
+        && batch.schema().index_of(INDEX_COLUMN_NAME).is_err();
+    if !needs_index_fill
+        && batch.schema().fields().len() == target.fields().len()
         && batch
             .schema()
             .fields()
@@ -743,29 +795,105 @@ pub fn align_batch_to_schema(batch: &RecordBatch, target: &SchemaRef) -> DfResul
         });
     }
     let rows = batch.num_rows();
+    let idx_label = index_name.unwrap_or("unknown");
     let mut columns = Vec::with_capacity(target.fields().len());
     for field in target.fields() {
+        if let Some(reason) = field
+            .metadata()
+            .get(crate::scan::FIELD_CONFLICT_METADATA_KEY)
+        {
+            return Err(quorix_to_df_err(QuorixError::IllegalArgument {
+                reason: reason.clone(),
+            }));
+        }
+        if field.name() == INDEX_COLUMN_NAME
+            && let Some(idx_name) = index_name
+            && batch.schema().index_of(INDEX_COLUMN_NAME).is_err()
+        {
+            columns.push(constant_index_array(idx_name, rows, field.data_type()));
+            continue;
+        }
         match batch.schema().index_of(field.name()) {
             Ok(idx) => {
                 let col = batch.column(idx);
-                if !types_match(col.data_type(), field.data_type()) {
-                    return Err(DataFusionError::Execution(format!(
-                        "remote scan column [{}] type mismatch: got {:?}, expected {:?}",
-                        field.name(),
-                        col.data_type(),
-                        field.data_type()
-                    )));
+                if types_match(col.data_type(), field.data_type()) {
+                    columns.push(Arc::clone(col));
+                } else if matches!(col.data_type(), DataType::Null) {
+                    columns.push(new_null_array(field.data_type(), rows));
+                } else {
+                    if !crate::scan::is_safe_member_cast(col.data_type(), field.data_type()) {
+                        return Err(quorix_to_df_err(QuorixError::IllegalArgument {
+                            reason: format!(
+                                "field [{}] has incompatible type in index [{idx_label}]: got [{:?}], expected [{:?}]",
+                                field.name(),
+                                col.data_type(),
+                                field.data_type()
+                            ),
+                        }));
+                    }
+                    let casted = cast_member_column(col, field.data_type()).map_err(|e| {
+                        quorix_to_df_err(QuorixError::IllegalArgument {
+                            reason: format!(
+                                "failed to cast field [{}] in index [{idx_label}] from [{:?}] to [{:?}]: {e}",
+                                field.name(),
+                                col.data_type(),
+                                field.data_type()
+                            ),
+                        })
+                    })?;
+                    columns.push(casted);
                 }
-                columns.push(Arc::clone(col));
             }
             Err(_) => {
                 columns.push(new_null_array(field.data_type(), rows));
             }
         }
     }
+    if columns.is_empty() {
+        return RecordBatch::try_new_with_options(
+            Arc::clone(target),
+            columns,
+            &datafusion::arrow::record_batch::RecordBatchOptions::new().with_row_count(rows),
+        )
+        .map_err(|e| {
+            DataFusionError::ArrowError(Box::new(e), Some("schema alignment failed".to_owned()))
+        });
+    }
     RecordBatch::try_new(Arc::clone(target), columns).map_err(|e| {
         DataFusionError::ArrowError(Box::new(e), Some("schema alignment failed".to_owned()))
     })
+}
+
+fn cast_member_column(
+    col: &ArrayRef,
+    to_type: &DataType,
+) -> Result<ArrayRef, datafusion::arrow::error::ArrowError> {
+    // Format dates as UTC `yyyy-MM-dd HH:mm:ss[.fraction]` to match PPL/OpenSearch text output.
+    if matches!(col.data_type(), DataType::Timestamp(_, _)) && matches!(to_type, DataType::Utf8) {
+        let mut builder =
+            datafusion::arrow::array::StringBuilder::with_capacity(col.len(), col.len() * 24);
+        for row in 0..col.len() {
+            match crate::api::format_timestamp_utc(col, row) {
+                Some(s) => builder.append_value(s),
+                None => builder.append_null(),
+            }
+        }
+        return Ok(Arc::new(builder.finish()));
+    }
+    let cast_opts = CastOptions {
+        safe: false,
+        ..CastOptions::default()
+    };
+    cast_with_options(col, to_type, &cast_opts)
+}
+
+fn constant_index_array(index_name: &str, rows: usize, dt: &DataType) -> ArrayRef {
+    if rows == 0 {
+        return new_null_array(dt, 0);
+    }
+    let values = Arc::new(StringArray::from(vec![index_name]));
+    let keys = UInt32Array::from(vec![0_u32; rows]);
+    Arc::new(DictionaryArray::new(keys, values))
 }
 
 fn types_match(a: &DataType, b: &DataType) -> bool {
@@ -817,6 +945,288 @@ pub fn decode_ipc_page(bytes: &[u8]) -> QuorixResult<(SchemaRef, Vec<RecordBatch
 pub fn query_to_dsl_json(query: &Query) -> Option<Vec<u8>> {
     let value = query_to_value(query)?;
     serde_json::to_vec(&value).ok()
+}
+
+/// Combines an optional raw Query DSL JSON object with alias filter JSON strings.
+///
+/// Filters from multiple aliases targeting the same index are combined with OR
+/// (`bool.should`, `minimum_should_match: 1`), matching search target resolution.
+#[must_use]
+pub fn combine_query_dsl_with_alias_filters(
+    base_dsl: Option<&[u8]>,
+    alias_filters: &[String],
+) -> Option<Vec<u8>> {
+    if alias_filters.is_empty() {
+        return base_dsl.map(<[u8]>::to_vec);
+    }
+    let mut parsed_filters = Vec::with_capacity(alias_filters.len());
+    for raw in alias_filters {
+        if let Ok(val) = serde_json::from_str::<Value>(raw) {
+            parsed_filters.push(val);
+        }
+    }
+    if parsed_filters.is_empty() {
+        return base_dsl.map(<[u8]>::to_vec);
+    }
+    let alias_val = if parsed_filters.len() == 1 {
+        parsed_filters.pop().expect("single filter")
+    } else {
+        json!({
+            "bool": {
+                "should": parsed_filters,
+                "minimum_should_match": 1,
+            }
+        })
+    };
+    match base_dsl {
+        None => serde_json::to_vec(&alias_val).ok(),
+        Some(base) => {
+            let Ok(base_val) = serde_json::from_slice::<Value>(base) else {
+                return serde_json::to_vec(&alias_val).ok();
+            };
+            let combined = json!({
+                "bool": {
+                    "must": [base_val],
+                    "filter": [alias_val],
+                }
+            });
+            serde_json::to_vec(&combined).ok()
+        }
+    }
+}
+
+/// Returns `true` when `plan` references the virtual `_index` metadata column.
+#[must_use]
+pub fn plan_mentions_index_col_sql(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Scan {
+            required_fields, ..
+        } => required_fields.iter().any(|f| f == INDEX_COLUMN_NAME),
+        LogicalPlan::SubqueryScan { input, .. }
+        | LogicalPlan::NestedUnnest { input, .. }
+        | LogicalPlan::Limit { input, .. }
+        | LogicalPlan::Explain(input) => plan_mentions_index_col_sql(input),
+        LogicalPlan::Filter { input, predicate } => {
+            plan_mentions_index_col_sql(input) || expr_mentions_index_col_sql(predicate)
+        }
+        LogicalPlan::Join {
+            left, right, on, ..
+        } => {
+            plan_mentions_index_col_sql(left)
+                || plan_mentions_index_col_sql(right)
+                || on.as_ref().is_some_and(expr_mentions_index_col_sql)
+        }
+        LogicalPlan::Aggregate {
+            input,
+            group_by,
+            aggs,
+        } => {
+            plan_mentions_index_col_sql(input)
+                || group_by.iter().any(expr_mentions_index_col_sql)
+                || aggs.iter().any(expr_mentions_index_col_sql)
+        }
+        LogicalPlan::Project { input, exprs, .. } => {
+            plan_mentions_index_col_sql(input)
+                || exprs.iter().any(|p| expr_mentions_index_col_sql(&p.expr))
+        }
+        LogicalPlan::Sort { input, items } => {
+            plan_mentions_index_col_sql(input)
+                || items.iter().any(|i| expr_mentions_index_col_sql(&i.expr))
+        }
+        LogicalPlan::Union { left, right, .. } => {
+            plan_mentions_index_col_sql(left) || plan_mentions_index_col_sql(right)
+        }
+        LogicalPlan::ShowTables { .. }
+        | LogicalPlan::DescribeTables { .. }
+        | LogicalPlan::EmptyRelation => false,
+    }
+}
+
+fn expr_mentions_index_col_sql(expr: &IrExpr) -> bool {
+    match expr {
+        IrExpr::Column { name, .. } => {
+            name == INDEX_COLUMN_NAME || name.ends_with(&format!(".{INDEX_COLUMN_NAME}"))
+        }
+        IrExpr::UnaryOp { expr, .. } | IrExpr::IsNull { expr, .. } | IrExpr::Cast { expr, .. } => {
+            expr_mentions_index_col_sql(expr)
+        }
+        IrExpr::BinaryOp { left, right, .. } => {
+            expr_mentions_index_col_sql(left) || expr_mentions_index_col_sql(right)
+        }
+        IrExpr::InList { expr, list, .. } => {
+            expr_mentions_index_col_sql(expr) || list.iter().any(expr_mentions_index_col_sql)
+        }
+        IrExpr::InSubquery { expr, plan, .. } => {
+            expr_mentions_index_col_sql(expr) || plan_mentions_index_col_sql(plan)
+        }
+        IrExpr::Exists { plan, .. } | IrExpr::Subquery(plan) => plan_mentions_index_col_sql(plan),
+        IrExpr::Between {
+            expr, low, high, ..
+        } => {
+            expr_mentions_index_col_sql(expr)
+                || expr_mentions_index_col_sql(low)
+                || expr_mentions_index_col_sql(high)
+        }
+        IrExpr::Like { expr, pattern, .. } => {
+            expr_mentions_index_col_sql(expr) || expr_mentions_index_col_sql(pattern)
+        }
+        IrExpr::Case {
+            operand,
+            when_then,
+            else_expr,
+            ..
+        } => {
+            operand.as_deref().is_some_and(expr_mentions_index_col_sql)
+                || when_then
+                    .iter()
+                    .any(|(w, t)| expr_mentions_index_col_sql(w) || expr_mentions_index_col_sql(t))
+                || else_expr
+                    .as_deref()
+                    .is_some_and(expr_mentions_index_col_sql)
+        }
+        IrExpr::FunctionCall { args, .. } | IrExpr::Aggregate { args, .. } => {
+            args.iter().any(expr_mentions_index_col_sql)
+        }
+        IrExpr::Array(items) => items.iter().any(expr_mentions_index_col_sql),
+        IrExpr::Score { boost_expr } => boost_expr
+            .as_deref()
+            .is_some_and(expr_mentions_index_col_sql),
+        IrExpr::Literal(_)
+        | IrExpr::FullText { .. }
+        | IrExpr::Nested { .. }
+        | IrExpr::Wildcard
+        | IrExpr::QualifiedWildcard(_) => false,
+    }
+}
+
+/// Returns `true` when `plan` references the virtual `_index` metadata column.
+#[must_use]
+pub fn plan_mentions_index_col_ppl(plan: &PplLogicalPlan) -> bool {
+    match plan {
+        PplLogicalPlan::Scan {
+            required_fields, ..
+        } => required_fields.contains(INDEX_COLUMN_NAME),
+        PplLogicalPlan::Filter {
+            input, predicate, ..
+        } => plan_mentions_index_col_ppl(input) || expr_mentions_index_col_ppl(predicate),
+        PplLogicalPlan::Project { input, fields, .. } => {
+            plan_mentions_index_col_ppl(input) || fields.iter().any(|f| f == INDEX_COLUMN_NAME)
+        }
+        PplLogicalPlan::Rename { input, mappings } => {
+            plan_mentions_index_col_ppl(input)
+                || mappings.iter().any(|(old, _)| old == INDEX_COLUMN_NAME)
+        }
+        PplLogicalPlan::Eval {
+            input, assignments, ..
+        } => {
+            plan_mentions_index_col_ppl(input)
+                || assignments
+                    .iter()
+                    .any(|a| expr_mentions_index_col_ppl(&a.expr))
+        }
+        PplLogicalPlan::Stats {
+            input, aggs, by, ..
+        }
+        | PplLogicalPlan::EventStats {
+            input, aggs, by, ..
+        }
+        | PplLogicalPlan::StreamStats {
+            input, aggs, by, ..
+        } => {
+            plan_mentions_index_col_ppl(input)
+                || aggs.iter().any(|a| expr_mentions_index_col_ppl(&a.expr))
+                || by.iter().any(|b| expr_mentions_index_col_ppl(&b.expr))
+        }
+        PplLogicalPlan::Sort { input, keys, .. } => {
+            plan_mentions_index_col_ppl(input) || keys.iter().any(|k| k.field == INDEX_COLUMN_NAME)
+        }
+        PplLogicalPlan::Head { input, .. } => plan_mentions_index_col_ppl(input),
+        PplLogicalPlan::Top {
+            input, fields, by, ..
+        }
+        | PplLogicalPlan::Rare {
+            input, fields, by, ..
+        } => {
+            plan_mentions_index_col_ppl(input)
+                || fields.iter().any(|f| f == INDEX_COLUMN_NAME)
+                || by.iter().any(|f| f == INDEX_COLUMN_NAME)
+        }
+        PplLogicalPlan::Dedup { input, fields, .. } => {
+            plan_mentions_index_col_ppl(input) || fields.iter().any(|f| f == INDEX_COLUMN_NAME)
+        }
+        PplLogicalPlan::FillNull { input, mode } => {
+            let mode_hit = match mode {
+                PplIrFillNullMode::WithFields { value, fields } => {
+                    expr_mentions_index_col_ppl(value)
+                        || fields.iter().any(|f| f == INDEX_COLUMN_NAME)
+                }
+                PplIrFillNullMode::UsingMappings(mappings) => mappings
+                    .iter()
+                    .any(|(f, v)| f == INDEX_COLUMN_NAME || expr_mentions_index_col_ppl(v)),
+            };
+            plan_mentions_index_col_ppl(input) || mode_hit
+        }
+        PplLogicalPlan::Parse { input, field, .. }
+        | PplLogicalPlan::Grok { input, field, .. }
+        | PplLogicalPlan::MvExpand { input, field, .. } => {
+            plan_mentions_index_col_ppl(input) || field == INDEX_COLUMN_NAME
+        }
+        PplLogicalPlan::Rex { input, field, .. } => {
+            plan_mentions_index_col_ppl(input) || field.as_deref() == Some(INDEX_COLUMN_NAME)
+        }
+        PplLogicalPlan::Patterns {
+            input, field, by, ..
+        } => {
+            plan_mentions_index_col_ppl(input)
+                || field == INDEX_COLUMN_NAME
+                || by.iter().any(|f| f == INDEX_COLUMN_NAME)
+        }
+        PplLogicalPlan::Spath {
+            input, input_field, ..
+        } => {
+            plan_mentions_index_col_ppl(input) || input_field.as_deref() == Some(INDEX_COLUMN_NAME)
+        }
+        PplLogicalPlan::Join {
+            left, right, on, ..
+        } => {
+            plan_mentions_index_col_ppl(left)
+                || plan_mentions_index_col_ppl(right)
+                || on.as_ref().is_some_and(expr_mentions_index_col_ppl)
+        }
+        PplLogicalPlan::Append { left, right } => {
+            plan_mentions_index_col_ppl(left) || plan_mentions_index_col_ppl(right)
+        }
+        PplLogicalPlan::Lookup {
+            input, join_field, ..
+        } => plan_mentions_index_col_ppl(input) || join_field == INDEX_COLUMN_NAME,
+        PplLogicalPlan::Explain { plan } => plan_mentions_index_col_ppl(plan),
+        PplLogicalPlan::Describe { .. } => false,
+    }
+}
+
+fn expr_mentions_index_col_ppl(expr: &PplIrExpr) -> bool {
+    match expr {
+        PplIrExpr::Field { name, .. } => {
+            name == INDEX_COLUMN_NAME || name.ends_with(&format!(".{INDEX_COLUMN_NAME}"))
+        }
+        PplIrExpr::Unary { expr, .. }
+        | PplIrExpr::IsNull { expr, .. }
+        | PplIrExpr::Span { interval: expr, .. } => expr_mentions_index_col_ppl(expr),
+        PplIrExpr::Binary { left, right, .. } => {
+            expr_mentions_index_col_ppl(left) || expr_mentions_index_col_ppl(right)
+        }
+        PplIrExpr::Call { args, .. } | PplIrExpr::Array { elements: args, .. } => {
+            args.iter().any(expr_mentions_index_col_ppl)
+        }
+        PplIrExpr::InList { expr, values, .. } => {
+            expr_mentions_index_col_ppl(expr) || values.iter().any(expr_mentions_index_col_ppl)
+        }
+        PplIrExpr::InSubsearch {
+            expr, subsearch, ..
+        } => expr_mentions_index_col_ppl(expr) || plan_mentions_index_col_ppl(subsearch),
+        PplIrExpr::Subsearch { plan, .. } => plan_mentions_index_col_ppl(plan),
+        PplIrExpr::Literal(_) => false,
+    }
 }
 
 /// Combines an optional raw Query DSL JSON object with an optional pushed-down [`Query`].
@@ -1390,6 +1800,7 @@ mod tests {
                 split: true,
                 node: Some(node("n1")),
                 in_sync: vec![node("n1"), node("n2")],
+                alias_filters: Vec::new(),
             })
             .collect();
         Arc::new(FakeUnitSource {
@@ -1591,5 +2002,1119 @@ mod tests {
         let bytes = query_to_dsl_json(&q).expect("dsl");
         let parsed = quorix_query::parse_query_dsl_bytes(&bytes).expect("parse");
         assert_eq!(parsed, q);
+    }
+
+    #[test]
+    fn parses_multi_index_patterns_quotes_exclusions_and_date_math() {
+        let bt = parse_and_lower("SELECT id FROM `logs-*`").expect("backtick");
+        assert_eq!(collect_sql_tables(&bt), vec!["logs-*"]);
+        let dq = parse_and_lower("SELECT id FROM \"logs-*\"").expect("double quote");
+        assert_eq!(collect_sql_tables(&dq), vec!["logs-*"]);
+        let excl = parse_and_lower("SELECT id FROM logs-*,-logs-old").expect("exclusion");
+        assert_eq!(collect_sql_tables(&excl), vec!["logs-*,-logs-old"]);
+        let dm = parse_and_lower("SELECT id FROM <logs-{now/d{yyyy.MM.dd|+01:00}}>")
+            .expect("date math sql");
+        assert_eq!(
+            collect_sql_tables(&dm),
+            vec!["<logs-{now/d{yyyy.MM.dd|+01:00}}>"]
+        );
+
+        let ppl_comma = parse_and_lower_ppl("source=a,b | fields id").expect("ppl comma");
+        assert_eq!(collect_ppl_tables(&ppl_comma), vec!["a,b"]);
+        let ppl_excl =
+            parse_and_lower_ppl("source=logs-*,-logs-old | fields id").expect("ppl excl");
+        assert_eq!(collect_ppl_tables(&ppl_excl), vec!["logs-*,-logs-old"]);
+        let ppl_index = parse_and_lower_ppl("index=logs-* | fields id").expect("ppl index=");
+        assert_eq!(collect_ppl_tables(&ppl_index), vec!["logs-*"]);
+        let ppl_dm = parse_and_lower_ppl("source=<logs-{now/d{yyyy.MM.dd|+01:00}}> | fields id")
+            .expect("ppl date math");
+        assert_eq!(
+            collect_ppl_tables(&ppl_dm),
+            vec!["<logs-{now/d{yyyy.MM.dd|+01:00}}>"]
+        );
+
+        assert!(!plan_mentions_index_col_sql(
+            &parse_and_lower("SELECT * FROM logs-*").expect("star")
+        ));
+        assert!(plan_mentions_index_col_sql(
+            &parse_and_lower("SELECT _index, id FROM logs-*").expect("proj _index")
+        ));
+        assert!(plan_mentions_index_col_sql(
+            &parse_and_lower("SELECT id FROM logs-* WHERE _index = 'logs-a'")
+                .expect("where _index")
+        ));
+        assert!(!plan_mentions_index_col_ppl(
+            &parse_and_lower_ppl("source=logs-* | fields id").expect("ppl no _index")
+        ));
+        assert!(plan_mentions_index_col_ppl(
+            &parse_and_lower_ppl("source=logs-* | stats count() by _index").expect("ppl by _index")
+        ));
+    }
+
+    #[test]
+    fn align_batch_handles_missing_conflicting_types_and_index_column() {
+        use datafusion::arrow::array::{Float64Array, Int32Array};
+        use datafusion::arrow::datatypes::TimeUnit;
+
+        // Incompatible string -> Int64 must fail with 400 IllegalArgument (never silent null).
+        let bad_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("val", DataType::Utf8, true),
+        ]));
+        let bad_batch = RecordBatch::try_new(
+            bad_schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec!["x", "y"])),
+            ],
+        )
+        .expect("bad batch");
+        let bad_target = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("val", DataType::Int64, true),
+        ]));
+        let err = align_batch_to_schema_with_index(&bad_batch, &bad_target, Some("logs-b"))
+            .expect_err("keyword vs long must error");
+        let msg = err.to_string();
+        assert!(
+            matches!(
+                crate::ppl_exec::extract_quorix_error(&err),
+                Some(QuorixError::IllegalArgument { .. })
+            ),
+            "{msg}"
+        );
+        for needle in ["val", "logs-b", "Utf8", "Int64"] {
+            assert!(msg.contains(needle), "missing [{needle}] in [{msg}]");
+        }
+
+        // Compatible casts: Int32 -> Int64, Int64 -> Float64, Dict<UInt32, Utf8> -> Utf8,
+        // Timestamp(ms) -> Timestamp(ns), missing column -> typed null, and constant _index.
+        let dict_vals = Arc::new(StringArray::from(vec!["k1", "k2"]));
+        let dict_keys = UInt32Array::from(vec![0_u32, 1]);
+        let dict_arr: ArrayRef = Arc::new(DictionaryArray::new(dict_keys, dict_vals));
+        let ts_ms =
+            datafusion::arrow::array::TimestampMillisecondArray::from(vec![1_000_i64, 2_000])
+                .with_timezone("UTC");
+        let src_schema = Arc::new(Schema::new(vec![
+            Field::new("n", DataType::Int32, true),
+            Field::new("v", DataType::Int64, true),
+            Field::new("s", crate::scan::keyword_dictionary_type(), true),
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
+                true,
+            ),
+        ]));
+        let src_batch = RecordBatch::try_new(
+            src_schema,
+            vec![
+                Arc::new(Int32Array::from(vec![3, 4])),
+                Arc::new(Int64Array::from(vec![10, 20])),
+                dict_arr,
+                Arc::new(ts_ms),
+            ],
+        )
+        .expect("src batch");
+        let target = Arc::new(Schema::new(vec![
+            Field::new("n", DataType::Int64, true),
+            Field::new("v", DataType::Float64, true),
+            Field::new("s", DataType::Utf8, true),
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+                true,
+            ),
+            Field::new("extra", DataType::Utf8, true),
+            Field::new(
+                INDEX_COLUMN_NAME,
+                crate::scan::keyword_dictionary_type(),
+                true,
+            ),
+        ]));
+        let aligned =
+            align_batch_to_schema_with_index(&src_batch, &target, Some("logs-b")).expect("aligned");
+        assert_eq!(aligned.num_rows(), 2);
+        assert_eq!(
+            aligned
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("i64")
+                .values(),
+            &[3, 4]
+        );
+        assert_eq!(
+            aligned
+                .column(1)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .expect("f64")
+                .values(),
+            &[10.0, 20.0]
+        );
+        assert_eq!(
+            aligned
+                .column(2)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("utf8")
+                .value(0),
+            "k1"
+        );
+        assert_eq!(
+            aligned.column(3).data_type(),
+            &DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()))
+        );
+        assert_eq!(aligned.column(4).null_count(), 2);
+        assert_eq!(
+            crate::api::arrow_cell_to_json(aligned.column(5), 0),
+            json!("logs-b")
+        );
+    }
+
+    struct HeterogeneousUnitSource {
+        schema: SchemaRef,
+        sec: SecurityContext,
+        mv: BTreeSet<String>,
+        units: Vec<UnitSpec>,
+        unit_batches: BTreeMap<String, RecordBatch>,
+        cancel: CancellationToken,
+    }
+
+    impl RemoteUnitSource for HeterogeneousUnitSource {
+        fn table_name(&self) -> &str {
+            "logs-*"
+        }
+
+        fn schema(&self) -> SchemaRef {
+            Arc::clone(&self.schema)
+        }
+
+        fn security(&self) -> &SecurityContext {
+            &self.sec
+        }
+
+        fn multi_value_fields(&self) -> &BTreeSet<String> {
+            &self.mv
+        }
+
+        fn units(&self) -> &[UnitSpec] {
+            &self.units
+        }
+
+        fn cancel_token(&self) -> CancellationToken {
+            self.cancel.clone()
+        }
+
+        fn breaker(&self) -> Option<Arc<CircuitBreakerRegistry>> {
+            None
+        }
+
+        fn cursor_list(&self) -> Option<Arc<OpenCursorList>> {
+            None
+        }
+
+        fn open_unit<'a>(
+            &'a self,
+            unit: &'a UnitSpec,
+            _req: &'a ScanOpenRequest,
+            _excluded: &'a [NodeId],
+        ) -> BoxFuture<'a, QuorixResult<OpenedUnit>> {
+            Box::pin(async move {
+                Ok(OpenedUnit {
+                    cursor: Some(ScanCursor {
+                        index: unit.index.clone(),
+                        shard: unit.shard,
+                        node: unit.node.clone(),
+                        context_id: unit.index.clone(),
+                    }),
+                    batches: Vec::new(),
+                    bytes: 0,
+                    done: false,
+                })
+            })
+        }
+
+        fn next_page<'a>(
+            &'a self,
+            cursor: &'a ScanCursor,
+            _cancel: &'a CancellationToken,
+        ) -> BoxFuture<'a, QuorixResult<ScanPage>> {
+            let batch = self.unit_batches.get(&cursor.index).cloned();
+            Box::pin(async move {
+                let Some(batch) = batch else {
+                    return Ok(ScanPage {
+                        batches: Vec::new(),
+                        bytes: 0,
+                        done: true,
+                    });
+                };
+                let ipc = encode_ipc_page(&batch.schema(), Some(&batch))?;
+                let bytes = ipc.len();
+                let (_, decoded) = decode_ipc_page(&ipc)?;
+                Ok(ScanPage {
+                    batches: decoded,
+                    bytes,
+                    done: true,
+                })
+            })
+        }
+
+        fn close_unit<'a>(&'a self, _cursor: ScanCursor) -> BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_ipc_casts_long_double_int_string_and_rejects_incompatible() {
+        use datafusion::arrow::array::{Float64Array, Int32Array};
+
+        let meta = |ft: &str| {
+            std::collections::HashMap::from([(
+                crate::scan::FIELD_TYPE_METADATA_KEY.to_owned(),
+                ft.to_owned(),
+            )])
+        };
+        let s1 = Arc::new(Schema::new(vec![
+            Field::new("v", DataType::Int64, true).with_metadata(meta("long")),
+            Field::new("n", DataType::Int32, true).with_metadata(meta("integer")),
+            Field::new("s", crate::scan::keyword_dictionary_type(), true)
+                .with_metadata(meta("keyword")),
+        ]));
+        let s2 = Arc::new(Schema::new(vec![
+            Field::new("v", DataType::Float64, true).with_metadata(meta("double")),
+            Field::new("n", DataType::Int64, true).with_metadata(meta("long")),
+            Field::new("s", DataType::Utf8, true).with_metadata(meta("text")),
+            Field::new("extra", DataType::Utf8, true).with_metadata(meta("keyword")),
+        ]));
+        let merged = crate::scan::discover_merged_schema(
+            &[("logs-1", Arc::clone(&s1)), ("logs-2", Arc::clone(&s2))],
+            false,
+        )
+        .expect("merged");
+
+        let dict = Arc::new(DictionaryArray::new(
+            UInt32Array::from(vec![0_u32, 1]),
+            Arc::new(StringArray::from(vec!["a", "b"])),
+        ));
+        let b1 = RecordBatch::try_new(
+            s1,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(Int32Array::from(vec![10, 20])),
+                dict,
+            ],
+        )
+        .expect("b1");
+        let b2 = RecordBatch::try_new(
+            s2,
+            vec![
+                Arc::new(Float64Array::from(vec![1.6, 2.5])),
+                Arc::new(Int64Array::from(vec![30, 40])),
+                Arc::new(StringArray::from(vec!["c", "d"])),
+                Arc::new(StringArray::from(vec!["e1", "e2"])),
+            ],
+        )
+        .expect("b2");
+        let src = Arc::new(HeterogeneousUnitSource {
+            schema: Arc::clone(&merged),
+            sec: SecurityContext::new(Principal::new("alice"), Tenant::Global, 1),
+            mv: BTreeSet::new(),
+            units: vec![
+                UnitSpec {
+                    index: "logs-1".to_owned(),
+                    shard: 0,
+                    split: false,
+                    node: Some(node("n1")),
+                    in_sync: vec![node("n1")],
+                    alias_filters: Vec::new(),
+                },
+                UnitSpec {
+                    index: "logs-2".to_owned(),
+                    shard: 0,
+                    split: false,
+                    node: Some(node("n2")),
+                    in_sync: vec![node("n2")],
+                    alias_filters: Vec::new(),
+                },
+            ],
+            unit_batches: BTreeMap::from([("logs-1".to_owned(), b1), ("logs-2".to_owned(), b2)]),
+            cancel: CancellationToken::new(),
+        });
+
+        let executor = crate::executor::QuorixSqlExecutor::new();
+        executor
+            .register_remote_table("logs-*", src, None, None)
+            .expect("register");
+        let batches = executor
+            .execute_sql("SELECT SUM(v) AS total_v, SUM(n) AS total_n FROM logs-* WHERE v > 1.5")
+            .await
+            .expect("execute");
+        let total_v = crate::api::arrow_cell_to_json(batches[0].column(0), 0);
+        let total_n = crate::api::arrow_cell_to_json(batches[0].column(1), 0);
+        assert_eq!(total_v, json!(6.1));
+        assert_eq!(total_n, json!(90));
+
+        // Incompatible remote IPC batch (string for Int64 target) returns 400 IllegalArgument.
+        let bad_target = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, true)]));
+        let bad_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("v", DataType::Utf8, true)])),
+            vec![Arc::new(StringArray::from(vec!["123"]))],
+        )
+        .expect("bad batch");
+        let bad_src = Arc::new(HeterogeneousUnitSource {
+            schema: bad_target,
+            sec: SecurityContext::new(Principal::new("alice"), Tenant::Global, 1),
+            mv: BTreeSet::new(),
+            units: vec![UnitSpec {
+                index: "logs-bad".to_owned(),
+                shard: 0,
+                split: false,
+                node: Some(node("n2")),
+                in_sync: vec![node("n2")],
+                alias_filters: Vec::new(),
+            }],
+            unit_batches: BTreeMap::from([("logs-bad".to_owned(), bad_batch)]),
+            cancel: CancellationToken::new(),
+        });
+        let bad_exec = Arc::new(RemoteScanExec::new(
+            bad_src,
+            Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, true)])),
+            None,
+            BTreeSet::new(),
+            BTreeSet::new(),
+            None,
+        ));
+        let err = datafusion::physical_plan::collect(
+            bad_exec,
+            datafusion::prelude::SessionContext::new().task_ctx(),
+        )
+        .await
+        .expect_err("incompatible IPC column must fail");
+        assert!(matches!(
+            crate::ppl_exec::extract_quorix_error(&err),
+            Some(QuorixError::IllegalArgument { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn scalar_conflict_casts_to_text_sum_errors_and_geo_conflict_is_lazy() {
+        use datafusion::arrow::array::{BooleanArray, Float64Array, TimestampMillisecondArray};
+        use datafusion::arrow::datatypes::{Fields, TimeUnit};
+
+        let meta = |ft: &str| {
+            std::collections::HashMap::from([(
+                crate::scan::FIELD_TYPE_METADATA_KEY.to_owned(),
+                ft.to_owned(),
+            )])
+        };
+        let geo_fields = Fields::from(vec![
+            Field::new("lat", DataType::Float64, true),
+            Field::new("lon", DataType::Float64, true),
+        ]);
+        let s_long = Arc::new(Schema::new(vec![
+            Field::new("msg", DataType::Utf8, true).with_metadata(meta("keyword")),
+            Field::new("v", DataType::Int64, true).with_metadata(meta("long")),
+            Field::new("flag", DataType::Boolean, true).with_metadata(meta("boolean")),
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
+                true,
+            )
+            .with_metadata(meta("date")),
+            Field::new("geo", DataType::Struct(geo_fields.clone()), true)
+                .with_metadata(meta("geo_point")),
+        ]));
+        let s_kw = Arc::new(Schema::new(vec![
+            Field::new("msg", DataType::Utf8, true).with_metadata(meta("keyword")),
+            Field::new("v", DataType::Utf8, true).with_metadata(meta("keyword")),
+            Field::new("flag", DataType::Utf8, true).with_metadata(meta("keyword")),
+            Field::new("ts", DataType::Utf8, true).with_metadata(meta("keyword")),
+            Field::new("geo", DataType::Utf8, true).with_metadata(meta("keyword")),
+        ]));
+        let s_dbl = Arc::new(Schema::new(vec![
+            Field::new("msg", DataType::Utf8, true).with_metadata(meta("keyword")),
+            Field::new("v", DataType::Float64, true).with_metadata(meta("double")),
+        ]));
+
+        let b_long = RecordBatch::try_new(
+            Arc::clone(&s_long),
+            vec![
+                Arc::new(StringArray::from(vec!["m1"])),
+                Arc::new(Int64Array::from(vec![2])),
+                Arc::new(BooleanArray::from(vec![true])),
+                Arc::new(
+                    TimestampMillisecondArray::from(vec![1_700_000_000_000_i64])
+                        .with_timezone("UTC"),
+                ),
+                Arc::new(datafusion::arrow::array::StructArray::new(
+                    geo_fields,
+                    vec![
+                        Arc::new(Float64Array::from(vec![52.5])) as ArrayRef,
+                        Arc::new(Float64Array::from(vec![13.4])) as ArrayRef,
+                    ],
+                    None,
+                )),
+            ],
+        )
+        .expect("b_long");
+        let b_kw = RecordBatch::try_new(
+            Arc::clone(&s_kw),
+            vec![
+                Arc::new(StringArray::from(vec!["m2"])),
+                Arc::new(StringArray::from(vec!["abc"])),
+                Arc::new(StringArray::from(vec!["false"])),
+                Arc::new(StringArray::from(vec!["raw-date"])),
+                Arc::new(StringArray::from(vec!["not-a-geo"])),
+            ],
+        )
+        .expect("b_kw");
+        let b_dbl = RecordBatch::try_new(
+            Arc::clone(&s_dbl),
+            vec![
+                Arc::new(StringArray::from(vec!["m3"])),
+                Arc::new(Float64Array::from(vec![1.6])),
+            ],
+        )
+        .expect("b_dbl");
+
+        // keyword + long in both orders casts directly from each member's own type to text.
+        for (order_name, schemas) in [
+            (
+                "long,kw",
+                vec![
+                    ("logs-1", Arc::clone(&s_long)),
+                    ("logs-2", Arc::clone(&s_kw)),
+                ],
+            ),
+            (
+                "kw,long",
+                vec![
+                    ("logs-2", Arc::clone(&s_kw)),
+                    ("logs-1", Arc::clone(&s_long)),
+                ],
+            ),
+        ] {
+            let merged = crate::scan::discover_merged_schema(&schemas, false).expect("merged");
+            let units = schemas
+                .iter()
+                .map(|(idx, _)| UnitSpec {
+                    index: (*idx).to_owned(),
+                    shard: 0,
+                    split: false,
+                    node: Some(node("n1")),
+                    in_sync: vec![node("n1")],
+                    alias_filters: Vec::new(),
+                })
+                .collect();
+            let src = Arc::new(HeterogeneousUnitSource {
+                schema: merged,
+                sec: SecurityContext::new(Principal::new("alice"), Tenant::Global, 1),
+                mv: BTreeSet::new(),
+                units,
+                unit_batches: BTreeMap::from([
+                    ("logs-1".to_owned(), b_long.clone()),
+                    ("logs-2".to_owned(), b_kw.clone()),
+                ]),
+                cancel: CancellationToken::new(),
+            });
+            let exec = crate::executor::QuorixSqlExecutor::new();
+            exec.register_remote_table("logs-*", src, None, None)
+                .expect("reg");
+
+            // Unused conflicting `geo` column does not block queries on other columns.
+            let msg_rows = exec
+                .execute_sql("SELECT msg, v, flag, ts FROM logs-* ORDER BY msg ASC")
+                .await
+                .expect(order_name);
+            assert_eq!(
+                crate::api::arrow_cell_to_json(msg_rows[0].column(1), 0),
+                json!("2")
+            );
+            assert_eq!(
+                crate::api::arrow_cell_to_json(msg_rows[0].column(1), 1),
+                json!("abc")
+            );
+            assert_eq!(
+                crate::api::arrow_cell_to_json(msg_rows[0].column(2), 0),
+                json!("true")
+            );
+            assert_eq!(
+                crate::api::arrow_cell_to_json(msg_rows[0].column(3), 0),
+                json!("2023-11-14 22:13:20")
+            );
+
+            // SUM on merged keyword/string column is rejected by DataFusion (HTTP 400).
+            assert!(exec.execute_sql("SELECT SUM(v) FROM logs-*").await.is_err());
+
+            // Selecting conflicting `geo` column fails with 400 naming field, types, and indices.
+            let geo_err = exec
+                .execute_sql("SELECT geo FROM logs-*")
+                .await
+                .expect_err("geo conflict must fail");
+            let msg = geo_err.to_string();
+            for needle in ["geo", "geo_point", "keyword", "logs-1", "logs-2"] {
+                assert!(msg.contains(needle), "missing [{needle}] in [{msg}]");
+            }
+        }
+
+        // Three scalar types (long, keyword, double): "2", "abc", "1.6" regardless of merge order.
+        let tri_merged = crate::scan::discover_merged_schema(
+            &[
+                ("logs-1", Arc::clone(&s_long)),
+                ("logs-3", Arc::clone(&s_dbl)),
+                ("logs-2", Arc::clone(&s_kw)),
+            ],
+            false,
+        )
+        .expect("tri merged");
+        let tri_src = Arc::new(HeterogeneousUnitSource {
+            schema: tri_merged,
+            sec: SecurityContext::new(Principal::new("alice"), Tenant::Global, 1),
+            mv: BTreeSet::new(),
+            units: ["logs-1", "logs-3", "logs-2"]
+                .into_iter()
+                .map(|idx| UnitSpec {
+                    index: idx.to_owned(),
+                    shard: 0,
+                    split: false,
+                    node: Some(node("n1")),
+                    in_sync: vec![node("n1")],
+                    alias_filters: Vec::new(),
+                })
+                .collect(),
+            unit_batches: BTreeMap::from([
+                ("logs-1".to_owned(), b_long),
+                ("logs-2".to_owned(), b_kw),
+                ("logs-3".to_owned(), b_dbl),
+            ]),
+            cancel: CancellationToken::new(),
+        });
+        let exec = crate::executor::QuorixSqlExecutor::new();
+        exec.register_remote_table("logs-*", tri_src, None, None)
+            .expect("reg tri");
+        let out = exec
+            .execute_sql("SELECT msg, v FROM logs-* ORDER BY msg ASC")
+            .await
+            .expect("tri exec");
+        let vs: Vec<Value> = (0..3)
+            .map(|r| crate::api::arrow_cell_to_json(out[0].column(1), r))
+            .collect();
+        assert_eq!(vs, vec![json!("2"), json!("abc"), json!("1.6")]);
+    }
+
+    #[test]
+    fn combines_alias_filters_with_or_and_substitutes_sql_params() {
+        let base = br#"{"term":{"active":true}}"#;
+        let filters = vec![
+            r#"{"term":{"env":"prod"}}"#.to_owned(),
+            r#"{"term":{"env":"stage"}}"#.to_owned(),
+        ];
+        let combined = combine_query_dsl_with_alias_filters(Some(base), &filters).expect("dsl");
+        let parsed: Value = serde_json::from_slice(&combined).expect("json");
+        assert_eq!(
+            parsed["bool"]["filter"][0]["bool"]["minimum_should_match"],
+            1
+        );
+        assert_eq!(
+            parsed["bool"]["filter"][0]["bool"]["should"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        let substituted = crate::api::substitute_sql_parameters(
+            "SELECT * FROM logs-* WHERE host = ? AND ok = ? AND n = ? AND note = '?'",
+            &[
+                json!({"type": "string", "value": "o'hare"}),
+                json!({"type": "boolean", "value": true}),
+                json!({"type": "long", "value": 7}),
+            ],
+        )
+        .expect("params");
+        assert_eq!(
+            substituted,
+            "SELECT * FROM logs-* WHERE host = 'o''hare' AND ok = TRUE AND n = 7 AND note = '?'"
+        );
+    }
+
+    #[test]
+    fn timestamp_to_text_formats_utc_with_optional_fraction() {
+        use datafusion::arrow::array::TimestampMillisecondArray;
+
+        let col: ArrayRef = Arc::new(
+            TimestampMillisecondArray::from(vec![
+                Some(1_700_000_000_000_i64),
+                Some(1_700_000_000_125_i64),
+                None,
+            ])
+            .with_timezone("UTC"),
+        );
+        let cast = cast_member_column(&col, &DataType::Utf8).expect("cast ts to utf8");
+        let arr = cast
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8 array");
+        assert_eq!(arr.value(0), "2023-11-14 22:13:20");
+        assert_eq!(arr.value(1), "2023-11-14 22:13:20.125");
+        assert!(arr.is_null(2));
+    }
+
+    #[tokio::test]
+    async fn ppl_aggs_type_order_validation_and_unknown_function() {
+        use datafusion::arrow::array::{BooleanArray, TimestampMillisecondArray};
+        use datafusion::arrow::datatypes::TimeUnit;
+
+        let meta = |ft: &str| {
+            std::collections::HashMap::from([(
+                crate::scan::FIELD_TYPE_METADATA_KEY.to_owned(),
+                ft.to_owned(),
+            )])
+        };
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("s", DataType::Utf8, true).with_metadata(meta("keyword")),
+            Field::new("b", DataType::Boolean, true).with_metadata(meta("boolean")),
+            Field::new("ts", DataType::Timestamp(TimeUnit::Millisecond, None), true)
+                .with_metadata(meta("date")),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec!["2", "10", "abc"])),
+                Arc::new(BooleanArray::from(vec![true, false, true])),
+                Arc::new(TimestampMillisecondArray::from(vec![
+                    1_700_000_000_000_i64,
+                    1_700_000_004_000_i64,
+                    1_700_000_002_000_i64,
+                ])),
+            ],
+        )
+        .expect("batch");
+        let empty_batch = RecordBatch::new_empty(Arc::clone(&schema));
+
+        let make_exec = |name: &str, b: RecordBatch| {
+            let src = Arc::new(HeterogeneousUnitSource {
+                schema: Arc::clone(&schema),
+                sec: SecurityContext::new(Principal::new("alice"), Tenant::Global, 1),
+                mv: BTreeSet::new(),
+                units: vec![UnitSpec {
+                    index: name.to_owned(),
+                    shard: 0,
+                    split: false,
+                    node: Some(node("n1")),
+                    in_sync: vec![node("n1")],
+                    alias_filters: Vec::new(),
+                }],
+                unit_batches: BTreeMap::from([(name.to_owned(), b)]),
+                cancel: CancellationToken::new(),
+            });
+            let breaker = Arc::new(quorix_common::CircuitBreakerRegistry::with_batch_size(
+                quorix_common::BreakerLimits {
+                    parent: 64 * 1024 * 1024,
+                    request: 32 * 1024 * 1024,
+                    in_flight_requests: 32 * 1024 * 1024,
+                    fielddata: 32 * 1024 * 1024,
+                    knn: 32 * 1024 * 1024,
+                    script: 32 * 1024 * 1024,
+                },
+                0,
+            ));
+            let mut exec = crate::ppl_exec::PplExecutor::new(breaker);
+            exec.register_provider(
+                name,
+                Arc::new(crate::scan::QuorixTableProvider::from_remote(src)),
+            );
+            exec
+        };
+
+        let sec = SecurityContext::new(Principal::new("alice"), Tenant::Global, 1);
+        let exec = make_exec("items", batch);
+        let empty_exec = make_exec("empty_items", empty_batch);
+
+        // stats MIN/MAX on text uses alphabetical order ("10" < "2" < "abc"), preserves Utf8.
+        // MIN/MAX on boolean uses false < true, preserves Boolean.
+        // MIN/MAX/AVG on timestamp preserve Timestamp(Millisecond, None).
+        let out = exec
+            .execute(
+                "source=items | stats min(s) as s_min, max(s) as s_max, min(b) as b_min, max(b) as b_max, min(ts) as ts_min, max(ts) as ts_max, avg(ts) as ts_avg",
+                &sec,
+            )
+            .await
+            .expect("ppl stats");
+        assert_eq!(out[0].schema().field(0).data_type(), &DataType::Utf8);
+        assert_eq!(out[0].schema().field(1).data_type(), &DataType::Utf8);
+        assert_eq!(out[0].schema().field(2).data_type(), &DataType::Boolean);
+        assert_eq!(out[0].schema().field(3).data_type(), &DataType::Boolean);
+        assert_eq!(
+            out[0].schema().field(4).data_type(),
+            &DataType::Timestamp(TimeUnit::Millisecond, None)
+        );
+        assert_eq!(
+            out[0].schema().field(5).data_type(),
+            &DataType::Timestamp(TimeUnit::Millisecond, None)
+        );
+        assert_eq!(
+            out[0].schema().field(6).data_type(),
+            &DataType::Timestamp(TimeUnit::Millisecond, None)
+        );
+        assert_eq!(
+            crate::api::arrow_cell_to_json(out[0].column(0), 0),
+            json!("10")
+        );
+        assert_eq!(
+            crate::api::arrow_cell_to_json(out[0].column(1), 0),
+            json!("abc")
+        );
+        assert_eq!(
+            crate::api::arrow_cell_to_json(out[0].column(2), 0),
+            json!(false)
+        );
+        assert_eq!(
+            crate::api::arrow_cell_to_json(out[0].column(3), 0),
+            json!(true)
+        );
+        assert_eq!(
+            out[0]
+                .column(4)
+                .as_any()
+                .downcast_ref::<TimestampMillisecondArray>()
+                .expect("ts_min")
+                .value(0),
+            1_700_000_000_000_i64
+        );
+        assert_eq!(
+            out[0]
+                .column(5)
+                .as_any()
+                .downcast_ref::<TimestampMillisecondArray>()
+                .expect("ts_max")
+                .value(0),
+            1_700_000_004_000_i64
+        );
+        assert_eq!(
+            out[0]
+                .column(6)
+                .as_any()
+                .downcast_ref::<TimestampMillisecondArray>()
+                .expect("ts_avg")
+                .value(0),
+            1_700_000_002_000_i64
+        );
+
+        // eventstats and streamstats share the same typing, ordering, and distinct_count behavior.
+        let es = exec
+            .execute(
+                "source=items | eventstats min(s) as s_min, max(b) as b_max, avg(ts) as ts_avg, dc(s) as s_dc",
+                &sec,
+            )
+            .await
+            .expect("eventstats");
+        assert_eq!(
+            es[0].schema().field_with_name("s_min").unwrap().data_type(),
+            &DataType::Utf8
+        );
+        assert_eq!(
+            es[0].schema().field_with_name("b_max").unwrap().data_type(),
+            &DataType::Boolean
+        );
+        assert_eq!(
+            es[0]
+                .schema()
+                .field_with_name("ts_avg")
+                .unwrap()
+                .data_type(),
+            &DataType::Timestamp(TimeUnit::Millisecond, None)
+        );
+        assert_eq!(
+            es[0]
+                .column_by_name("s_min")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .value(0),
+            "10"
+        );
+        assert_eq!(
+            es[0]
+                .column_by_name("s_dc")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            3
+        );
+
+        let ss = exec
+            .execute(
+                "source=items | streamstats min(s) as s_min, max(b) as b_max, avg(ts) as ts_avg",
+                &sec,
+            )
+            .await
+            .expect("streamstats");
+        let s_min = ss[0]
+            .column_by_name("s_min")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(s_min.value(0), "2");
+        assert_eq!(s_min.value(1), "10");
+        assert_eq!(s_min.value(2), "10");
+
+        // SUM and AVG on text fail with 400 naming field and type, including on an empty index.
+        for (target, label) in [(&exec, "items"), (&empty_exec, "empty_items")] {
+            for query in [
+                format!("source={label} | stats sum(s)"),
+                format!("source={label} | stats avg(s)"),
+                format!("source={label} | eventstats sum(s)"),
+                format!("source={label} | streamstats avg(s)"),
+            ] {
+                let err = target.execute(&query, &sec).await.expect_err(&query);
+                assert!(
+                    matches!(err, QuorixError::IllegalArgument { .. }),
+                    "expected 400 for [{query}], got [{err:?}]"
+                );
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("s") && msg.contains("keyword"),
+                    "missing field/type in [{msg}] for [{query}]"
+                );
+            }
+        }
+
+        // SUM on timestamp and AVG on boolean are rejected at plan time with 400.
+        for query in [
+            "source=empty_items | stats sum(ts)",
+            "source=empty_items | stats avg(b)",
+        ] {
+            let err = empty_exec.execute(query, &sec).await.expect_err(query);
+            assert!(matches!(err, QuorixError::IllegalArgument { .. }));
+        }
+
+        // Unknown aggregation function fails with 400 instead of acting as count.
+        for query in [
+            "source=items | stats bogus(s)",
+            "source=items | eventstats bogus(s)",
+            "source=items | streamstats bogus(s)",
+        ] {
+            let err = exec.execute(query, &sec).await.expect_err(query);
+            assert!(
+                matches!(err, QuorixError::IllegalArgument { .. }),
+                "expected 400 for [{query}], got [{err:?}]"
+            );
+            assert!(err.to_string().contains("bogus"), "got [{err}]");
+        }
+    }
+
+    #[tokio::test]
+    async fn ppl_structural_conflict_projection_is_lazy() {
+        use datafusion::arrow::array::{Float64Array, StructArray};
+        use datafusion::arrow::datatypes::Fields;
+
+        let meta = |ft: &str| {
+            std::collections::HashMap::from([(
+                crate::scan::FIELD_TYPE_METADATA_KEY.to_owned(),
+                ft.to_owned(),
+            )])
+        };
+        let geo_fields = Fields::from(vec![
+            Field::new("lat", DataType::Float64, true),
+            Field::new("lon", DataType::Float64, true),
+        ]);
+        let s_geo = Arc::new(Schema::new(vec![
+            Field::new("msg", DataType::Utf8, true).with_metadata(meta("keyword")),
+            Field::new("geo", DataType::Struct(geo_fields.clone()), true)
+                .with_metadata(meta("geo_point")),
+        ]));
+        let s_kw = Arc::new(Schema::new(vec![
+            Field::new("msg", DataType::Utf8, true).with_metadata(meta("keyword")),
+            Field::new("geo", DataType::Utf8, true).with_metadata(meta("keyword")),
+        ]));
+        let b_geo = RecordBatch::try_new(
+            Arc::clone(&s_geo),
+            vec![
+                Arc::new(StringArray::from(vec!["m1"])),
+                Arc::new(StructArray::new(
+                    geo_fields.clone(),
+                    vec![
+                        Arc::new(Float64Array::from(vec![52.5])) as ArrayRef,
+                        Arc::new(Float64Array::from(vec![13.4])) as ArrayRef,
+                    ],
+                    None,
+                )),
+            ],
+        )
+        .expect("b_geo");
+        let b_kw = RecordBatch::try_new(
+            Arc::clone(&s_kw),
+            vec![
+                Arc::new(StringArray::from(vec!["m2"])),
+                Arc::new(StringArray::from(vec!["not-a-geo"])),
+            ],
+        )
+        .expect("b_kw");
+
+        let make_exec =
+            |name: &str, schemas: &[(&str, SchemaRef)], batches: Vec<(&str, RecordBatch)>| {
+                let merged = crate::scan::discover_merged_schema(schemas, false).expect("merged");
+                let units = schemas
+                    .iter()
+                    .map(|(idx, _)| UnitSpec {
+                        index: (*idx).to_owned(),
+                        shard: 0,
+                        split: false,
+                        node: Some(node("n1")),
+                        in_sync: vec![node("n1")],
+                        alias_filters: Vec::new(),
+                    })
+                    .collect();
+                let src = Arc::new(HeterogeneousUnitSource {
+                    schema: merged,
+                    sec: SecurityContext::new(Principal::new("alice"), Tenant::Global, 1),
+                    mv: BTreeSet::new(),
+                    units,
+                    unit_batches: batches
+                        .into_iter()
+                        .map(|(k, v)| (k.to_owned(), v))
+                        .collect(),
+                    cancel: CancellationToken::new(),
+                });
+                let breaker = Arc::new(quorix_common::CircuitBreakerRegistry::with_batch_size(
+                    quorix_common::BreakerLimits {
+                        parent: 64 * 1024 * 1024,
+                        request: 32 * 1024 * 1024,
+                        in_flight_requests: 32 * 1024 * 1024,
+                        fielddata: 32 * 1024 * 1024,
+                        knn: 32 * 1024 * 1024,
+                        script: 32 * 1024 * 1024,
+                    },
+                    0,
+                ));
+                let mut exec = crate::ppl_exec::PplExecutor::new(breaker);
+                exec.register_provider(
+                    name,
+                    Arc::new(crate::scan::QuorixTableProvider::from_remote(src)),
+                );
+                exec
+            };
+
+        let sec = SecurityContext::new(Principal::new("alice"), Tenant::Global, 1);
+        let exec = make_exec(
+            "geo-*",
+            &[("geo-1", s_geo), ("geo-2", s_kw)],
+            vec![("geo-1", b_geo), ("geo-2", b_kw)],
+        );
+
+        // Queries that limit output without referencing `geo` skip it cleanly.
+        let projected = exec
+            .execute("source=geo-* | fields msg", &sec)
+            .await
+            .expect("fields msg");
+        assert_eq!(projected[0].num_columns(), 1);
+        assert_eq!(projected[0].num_rows(), 2);
+
+        let counted = exec
+            .execute("source=geo-* | stats count() as c", &sec)
+            .await
+            .expect("stats count");
+        assert_eq!(
+            counted[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            2
+        );
+
+        let excluded = exec
+            .execute("source=geo-* | fields - geo", &sec)
+            .await
+            .expect("fields - geo");
+        assert_eq!(excluded[0].num_columns(), 1);
+        assert_eq!(excluded[0].schema().field(0).name(), "msg");
+
+        let renamed_away = exec
+            .execute("source=geo-* | rename geo as g | fields msg", &sec)
+            .await
+            .expect("rename unused");
+        assert_eq!(renamed_away[0].num_rows(), 2);
+
+        let filtered_clean = exec
+            .execute("source=geo-* | fields msg | where msg = 'm1'", &sec)
+            .await
+            .expect("where msg");
+        assert_eq!(filtered_clean[0].num_rows(), 1);
+
+        // Queries that read or emit `geo` fail with 400 naming field, types, and indices.
+        for query in [
+            "source=geo-*",
+            "source=geo-* | fields geo",
+            "source=geo-* | where geo = 'x' | fields msg",
+            "source=geo-* | rename geo as g | fields g",
+            "source=geo-* | fields - msg",
+            "source=geo-* | eventstats count() as c",
+            "source=geo-* | stats count() as c by geo",
+        ] {
+            let err = exec.execute(query, &sec).await.expect_err(query);
+            assert!(
+                matches!(err, QuorixError::IllegalArgument { .. }),
+                "expected 400 for [{query}], got [{err:?}]"
+            );
+            let msg = err.to_string();
+            for needle in ["geo", "geo_point", "keyword", "geo-1", "geo-2"] {
+                assert!(
+                    msg.contains(needle),
+                    "missing [{needle}] in [{msg}] for [{query}]"
+                );
+            }
+        }
+
+        // Empty projected schema (only column conflicts) still counts rows via remote scan.
+        let s_only_geo = Arc::new(Schema::new(vec![
+            Field::new("geo", DataType::Struct(geo_fields.clone()), true)
+                .with_metadata(meta("geo_point")),
+        ]));
+        let s_only_kw = Arc::new(Schema::new(vec![
+            Field::new("geo", DataType::Utf8, true).with_metadata(meta("keyword")),
+        ]));
+        let b_only_geo = RecordBatch::try_new(
+            Arc::clone(&s_only_geo),
+            vec![Arc::new(StructArray::new(
+                geo_fields,
+                vec![
+                    Arc::new(Float64Array::from(vec![52.5])) as ArrayRef,
+                    Arc::new(Float64Array::from(vec![13.4])) as ArrayRef,
+                ],
+                None,
+            ))],
+        )
+        .expect("b_only_geo");
+        let b_only_kw = RecordBatch::try_new(
+            Arc::clone(&s_only_kw),
+            vec![Arc::new(StringArray::from(vec!["not-a-geo"]))],
+        )
+        .expect("b_only_kw");
+        let only_exec = make_exec(
+            "geo_only-*",
+            &[("geo-1", s_only_geo), ("geo-2", s_only_kw)],
+            vec![("geo-1", b_only_geo), ("geo-2", b_only_kw)],
+        );
+        let only_count = only_exec
+            .execute("source=geo_only-* | stats count() as c", &sec)
+            .await
+            .expect("stats count on geo_only");
+        assert_eq!(
+            only_count[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            2
+        );
     }
 }
