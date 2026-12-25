@@ -2087,6 +2087,19 @@ mod tests {
             })
             .expect("create")
             .next_state;
+        let whole_meta = state.index_by_uuid(&uuid).expect("meta");
+        let init_term = whole_meta.allocation.primary_term;
+        let rec_id = whole_meta.allocation.recovery_ids.get(&nid("b")).copied();
+        state = state
+            .apply_delta_pure(ClusterStateDelta::CopyStarted {
+                index_uuid: uuid,
+                shard: 0,
+                node_id: nid("b"),
+                primary_term: init_term,
+                recovery_id: rec_id,
+            })
+            .expect("b started")
+            .next_state;
         let (_, resume_whole) =
             validate_for_convert_or_resume(&state, "logs", &nid("a")).expect("whole");
         assert!(!resume_whole);
