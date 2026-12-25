@@ -384,7 +384,7 @@ pub fn join_parts(
 
 /// Evaluates a `function_score` `script_score` function for one document in `f64`.
 pub fn script_score_f64(
-    script: &crate::dsl::ScriptSpec,
+    script: &crate::ScriptSpec,
     segment: &dyn SegmentReader,
     sec: &SecurityContext,
     doc_id: u32,
