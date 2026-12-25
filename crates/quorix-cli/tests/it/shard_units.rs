@@ -434,7 +434,7 @@ async fn crash_between_wal_of_two_units_recovers_only_committed_unit() {
         .with_initial_lsn(1)
         .with_initial_offset(0)
         .with_segment_size(seg_size);
-    let mut writer0 = WalWriter::open(pool0, cfg.clone()).await.expect("writer0");
+    let mut writer0 = WalWriter::open(pool0, cfg).await.expect("writer0");
     let mut writer1 = WalWriter::open(pool1, cfg).await.expect("writer1");
 
     let rec = |seq: u64, id: &str| WalRecord {

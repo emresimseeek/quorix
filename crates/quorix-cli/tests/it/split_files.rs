@@ -245,7 +245,6 @@ fn write_commit(
     term: u64,
     max_seq_no: i64,
     global_checkpoint: Option<i64>,
-    min_wal_gen: u64,
     segments: Vec<SegmentFileRef>,
 ) {
     let mut meta = CommitMeta::new(
@@ -254,7 +253,7 @@ fn write_commit(
         PrimaryTerm::new(term),
         SeqNo::from_raw(max_seq_no).expect("local checkpoint"),
         SeqNo::from_raw(max_seq_no).expect("max_seq_no"),
-        min_wal_gen,
+        1, // the oldest write-ahead log generation
         segments,
     );
     if let Some(gc) = global_checkpoint {
@@ -281,7 +280,7 @@ fn write_wal_segment(
     )
     .expect("cursor");
     let frames = cursor.encode_records(1, recs).expect("encode wal");
-    let mut data = vec![0u8; (WAL_BLOCK_SIZE * 4) as usize];
+    let mut data = vec![0u8; WAL_BLOCK_SIZE * 4];
     for frame in frames {
         let off = frame.plan.ctx.frame_offset as usize;
         data[off..off + frame.bytes.len()].copy_from_slice(&frame.bytes);
@@ -434,7 +433,7 @@ fn make_rich_source(
 
     let s1 = build_segment(&source, 1, &seg1_docs, true, true);
     let s2 = build_segment(&source, 2, &seg2_docs, true, false);
-    write_commit(&source, uuid, 7, 2, 6, Some(5), 1, vec![s1, s2]);
+    write_commit(&source, uuid, 7, 2, 6, Some(5), vec![s1, s2]);
     // Flushed WAL record (seq 6 <= max_seq_no 6) must be accepted.
     write_wal_segment(
         &source,
@@ -580,7 +579,7 @@ fn split_single_document_leaves_other_shards_empty() {
         false,
         false,
     );
-    write_commit(&source, uuid, 2, 3, 9, None, 1, vec![seg]);
+    write_commit(&source, uuid, 2, 3, 9, None, vec![seg]);
     let expected = collect_live_docs(&source);
     let math = ShardMath {
         routing_num_shards: 6,
@@ -630,7 +629,7 @@ fn split_opens_10x_layout_without_routing_or_block_join_or_global_checkpoint() {
         false,
         false,
     );
-    write_commit(&source, uuid, 1, 1, 2, None, 1, vec![seg]);
+    write_commit(&source, uuid, 1, 1, 2, None, vec![seg]);
     write_wal_segment(
         &source,
         uuid,
