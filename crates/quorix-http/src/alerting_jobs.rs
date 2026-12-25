@@ -633,9 +633,10 @@ impl quorix_plugins::AlertingSearchBackend for LiveBackend {
         const MAX_INDICES: usize = 100;
         let engine = self.engine()?;
         let sec = job_security(&engine, sec);
-        let names = engine
-            .resolve_indices(Some(&indices.join(",")), false, true)
+        let resolved = engine
+            .resolve_search_targets(Some(&indices.join(",")), false, true)
             .map_err(|err| err.to_string())?;
+        let names = &resolved.indices;
         let mut run = quorix_plugins::DocLevelRun {
             matches: Vec::new(),
             checkpoints: BTreeMap::new(),
@@ -643,12 +644,20 @@ impl quorix_plugins::AlertingSearchBackend for LiveBackend {
         };
         let mut by_doc: BTreeMap<(String, String), usize> = BTreeMap::new();
         for index in names.iter().take(MAX_INDICES) {
-            let top = search_value(
-                &engine,
-                index,
-                r#"{"size":1,"seq_no_primary_term":true,"_source":false,"sort":[{"_seq_no":"desc"}],"query":{"match_all":{}}}"#,
-                &sec,
-            )?;
+            let alias_filters = resolved.filters_for(index);
+            let top_query = crate::engine::wrap_json_query_with_alias_filters(
+                serde_json::json!({"match_all": {}}),
+                alias_filters,
+            )
+            .map_err(|err| err.to_string())?;
+            let top_body = serde_json::json!({
+                "size": 1,
+                "seq_no_primary_term": true,
+                "_source": false,
+                "sort": [{"_seq_no": "desc"}],
+                "query": top_query,
+            });
+            let top = search_value(&engine, index, &top_body.to_string(), &sec)?;
             let upper = top
                 .pointer("/hits/hits/0/_seq_no")
                 .and_then(serde_json::Value::as_u64);
@@ -664,14 +673,19 @@ impl quorix_plugins::AlertingSearchBackend for LiveBackend {
             };
             let mut reached = upper + 1;
             for query in queries {
+                let doc_query = crate::engine::wrap_json_query_with_alias_filters(
+                    serde_json::json!({"bool": {
+                        "filter": [{"range": {"_seq_no": {"gte": next, "lte": upper}}}],
+                        "must": [{"query_string": {"query": query.query, "lenient": true}}],
+                    }}),
+                    alias_filters,
+                )
+                .map_err(|err| err.to_string())?;
                 let body = serde_json::json!({
                     "size": PAGE,
                     "seq_no_primary_term": true,
                     "sort": [{"_seq_no": "asc"}],
-                    "query": {"bool": {
-                        "filter": [{"range": {"_seq_no": {"gte": next, "lte": upper}}}],
-                        "must": [{"query_string": {"query": query.query, "lenient": true}}],
-                    }},
+                    "query": doc_query,
                 });
                 let found = search_value(&engine, index, &body.to_string(), &sec)?;
                 let hits = found

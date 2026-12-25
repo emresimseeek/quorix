@@ -1,5 +1,5 @@
-//! Unified Neural Search inference provider trait, deterministic fallback, and query rewrite
-//! helpers.
+//! Unified Neural Search inference provider trait, query rewrite helpers, and a deterministic
+//! test provider.
 //!
 //! Strictly 100% safe Rust (`#![deny(unsafe_code)]`) with zero new external dependencies.
 
@@ -13,6 +13,16 @@ use quorix_query::{EmbeddingProvider, Query};
 
 /// Default vector dimension produced by [`DeterministicNeuralProvider`].
 pub const DEFAULT_FALLBACK_DIM: usize = 16;
+
+/// Error returned when model inference is required and no provider is configured on the node.
+#[must_use]
+pub fn model_unavailable_error(model_id: &str) -> QuorixError {
+    QuorixError::IllegalArgument {
+        reason: format!(
+            "model [{model_id}] cannot be called: this node does not support remote models yet"
+        ),
+    }
+}
 
 /// Object-safe inference provider backing Neural Search ingest processors (`text_embedding`,
 /// `text_image_embedding`, `sparse_encoding`), `neural` / `neural_sparse` query rewriting, and
@@ -83,48 +93,47 @@ impl EmbeddingProvider for NeuralEmbeddingAdapter {
 /// server-side encoding (`query_text` present and `query_tokens` empty).
 #[must_use]
 pub fn contains_pending_neural_sparse(query: &Query) -> bool {
+    first_pending_neural_sparse(query).is_some()
+}
+
+/// Returns the `model_id` of the first `Query::NeuralSparse` node requiring server-side
+/// encoding, if that node sets one.
+#[must_use]
+pub fn pending_neural_sparse_model_id(query: &Query) -> Option<&str> {
+    first_pending_neural_sparse(query).and_then(|q| q.model_id.as_deref())
+}
+
+fn first_pending_neural_sparse(query: &Query) -> Option<&quorix_query::NeuralSparseQuery> {
     match query {
-        Query::NeuralSparse(q) => q.query_text.is_some() && q.query_tokens.is_empty(),
-        Query::Hybrid(q) => {
-            q.queries.iter().any(contains_pending_neural_sparse)
-                || q.filter
-                    .as_deref()
-                    .is_some_and(contains_pending_neural_sparse)
-        }
+        Query::NeuralSparse(q) if q.query_text.is_some() && q.query_tokens.is_empty() => Some(q),
+        Query::Hybrid(q) => q
+            .queries
+            .iter()
+            .find_map(first_pending_neural_sparse)
+            .or_else(|| q.filter.as_deref().and_then(first_pending_neural_sparse)),
         Query::Bool(b) => b
             .must
             .iter()
             .chain(&b.filter)
             .chain(&b.should)
             .chain(&b.must_not)
-            .any(contains_pending_neural_sparse),
-        Query::ConstantScore(cs) => contains_pending_neural_sparse(&cs.filter),
-        Query::Boosting(b) => {
-            contains_pending_neural_sparse(&b.positive)
-                || contains_pending_neural_sparse(&b.negative)
-        }
-        Query::DisMax(dm) => dm.queries.iter().any(contains_pending_neural_sparse),
-        Query::FunctionScore(fs) => {
-            contains_pending_neural_sparse(&fs.query)
-                || fs.functions.iter().any(|f| {
-                    f.filter
-                        .as_ref()
-                        .is_some_and(contains_pending_neural_sparse)
-                })
-        }
-        Query::Pinned(p) => contains_pending_neural_sparse(&p.organic),
-        Query::Nested(n) => contains_pending_neural_sparse(&n.query),
-        Query::HasChild(hc) => contains_pending_neural_sparse(&hc.query),
-        Query::HasParent(hp) => contains_pending_neural_sparse(&hp.query),
-        Query::Knn(k) => k
-            .filter
-            .as_deref()
-            .is_some_and(contains_pending_neural_sparse),
-        Query::Neural(n) => n
-            .filter
-            .as_deref()
-            .is_some_and(contains_pending_neural_sparse),
-        _ => false,
+            .find_map(first_pending_neural_sparse),
+        Query::ConstantScore(cs) => first_pending_neural_sparse(&cs.filter),
+        Query::Boosting(b) => first_pending_neural_sparse(&b.positive)
+            .or_else(|| first_pending_neural_sparse(&b.negative)),
+        Query::DisMax(dm) => dm.queries.iter().find_map(first_pending_neural_sparse),
+        Query::FunctionScore(fs) => first_pending_neural_sparse(&fs.query).or_else(|| {
+            fs.functions
+                .iter()
+                .find_map(|f| f.filter.as_ref().and_then(first_pending_neural_sparse))
+        }),
+        Query::Pinned(p) => first_pending_neural_sparse(&p.organic),
+        Query::Nested(n) => first_pending_neural_sparse(&n.query),
+        Query::HasChild(hc) => first_pending_neural_sparse(&hc.query),
+        Query::HasParent(hp) => first_pending_neural_sparse(&hp.query),
+        Query::Knn(k) => k.filter.as_deref().and_then(first_pending_neural_sparse),
+        Query::Neural(n) => n.filter.as_deref().and_then(first_pending_neural_sparse),
+        _ => None,
     }
 }
 
@@ -274,8 +283,10 @@ pub fn rewrite_neural_sparse_queries(
     }
 }
 
-/// Deterministic zero-dependency [`NeuralInferenceProvider`] used as the default fallback
-/// when no external `quorix-ml` model is registered.
+/// Deterministic zero-dependency [`NeuralInferenceProvider`] for tests only.
+///
+/// Never used as a production fallback; tests must register it explicitly via
+/// `set_neural_provider`.
 ///
 /// Uses bag-of-tokens signed feature hashing for dense vectors so lexically related texts
 /// achieve high cosine similarity, token-frequency weights for sparse encoding, Jaccard/overlap

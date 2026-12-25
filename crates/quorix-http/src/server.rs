@@ -2225,6 +2225,7 @@ async fn handle_request<H: HttpHandler + ?Sized>(
             headers.remove(crate::cluster_service::GENERATED_IDS_HEADER);
             headers.remove(crate::cluster_service::PIPELINE_DONE_HEADER);
             headers.remove(crate::cluster_service::RESIZE_COPY_HEADER);
+            headers.remove(crate::remote_search::FILTERS_HEADER);
             headers.remove(crate::sql_remote::SQL_STEP_HEADER);
         }
         if security_mode == crate::security_gate::HttpSecurityMode::Enforced {

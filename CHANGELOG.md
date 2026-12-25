@@ -27,9 +27,17 @@ Once every node of a cluster runs 1.0.7, the cluster switches to placement versi
     are refused with HTTP 400.
   - Unlike OpenSearch, a semantic field that is set to `null`, emptied or removed also loses its `*_semantic_info`, so the
     old text and vectors are no longer found.
+  - A node cannot call remote models yet ([#126](https://github.com/emresimseeek/quorix/issues/126)). Until then these
+    fields can be mapped, but documents that need an embedding are refused.
 
 ### Fixed
 
+- `_delete_by_query`, `_update_by_query`, and `_reindex` over a filtered alias now keep the alias filter when their
+  indices live on different nodes (including with slices and `wait_for_completion=false`), instead of touching or
+  copying documents outside the alias ([#124](https://github.com/emresimseeek/quorix/issues/124)).
+- Point in time, `_msearch`, `_search/template`, `_msearch/template`, asynchronous search, `_field_caps` with
+  `index_filter`, document-level alerting monitors, and continuous transforms now preserve alias filters across indices
+  and nodes instead of refusing or dropping them, and `SELECT COUNT(*)` works over filtered aliases and split indices.
 - `_mapping` and `_settings` now match OpenSearch 3.10.1 for range `doc_values`, `version` `index: false`, flat `knn_vector` `doc_values`, scriptless `derived` mappings, `geo_point` `index` default, `index.codec.compression_level` sibling keys, and `index.knn.derived_source.enabled` ([#114](https://github.com/emresimseeek/quorix/issues/114)).
 - Mapping, geo query/aggregation, ingest `date`/`date_index_name`/`json`, `PUT /_mapping` conflict, and index-settings errors now match OpenSearch 3.10.1 types, reasons, and nested causes ([#114](https://github.com/emresimseeek/quorix/issues/114)).
 - Bulk writes to a missing index with `action.auto_create_index: false` now report plain `no such index [x]`, and adding a second write index to an alias now returns HTTP 500 `illegal_state_exception` ([#114](https://github.com/emresimseeek/quorix/issues/114)).
@@ -61,6 +69,7 @@ Once every node of a cluster runs 1.0.7, the cluster switches to placement versi
 - `_data_stream/_stats` now reports the greatest timestamp across the primary shards of all backing indices (`0` when
   empty) without reading documents, matching across every node.
 - `_cat/count` no longer double-counts split indices across nodes holding different shards.
+- Without a configured model provider, `semantic` fields, neural ingest processors, `neural`/`neural_sparse` queries requiring encoding, `rerank`/`retrieval_augmented_generation` processors, and `/_plugins/_ml/.../_predict` now fail with HTTP 400 `illegal_argument_exception` instead of writing or returning placeholder vectors ([#126](https://github.com/emresimseeek/quorix/issues/126)).
 
 ## [1.0.6] - 2026-12-25
 
@@ -557,7 +566,7 @@ First release of Quorix, a Rust server compatible with the OpenSearch 3.10.1 RES
   readiness checks, and a guide in `deploy/README.md`.
 - Security: TLS/mTLS with `rustls`, RBAC, document/field-level security and masking, audit logging.
 - Plugins and ML: ISM, alerting, anomaly detection, rollups, transforms, WebAssembly plugins on
-  `wasmtime`, remote and local ML inference.
+  `wasmtime`, registering of ML models and connectors.
 - `quorix` CLI: server (`--config`, `-E key=value`, `--check-config`), `keystore` and `migrate`
   (`preflight`, `clone-meta`, `reindex`, `snapshot-import`, `shadow-diff`, `verify`) subcommands.
 - Packaging: profile-guided optimised builds for Linux `x86_64` (glibc and static musl) and `aarch64`,
@@ -566,23 +575,27 @@ First release of Quorix, a Rust server compatible with the OpenSearch 3.10.1 RES
 
 ### Known differences
 
-Answers were compared with OpenSearch 3.10.1; what still differs is listed in the open issues. The main points:
+Answers are compared with OpenSearch 3.10.1 before each release. What still differs:
 
-- Indices created before 1.0.6 stay unsplit until `POST /{index}/_convert_shards` is run in a cluster at placement version 2, and merged searches over indices on different nodes support the common options only ([#1](https://github.com/emresimseeek/quorix/issues/1)).
-- `POST /_cluster/reroute` supports `move` and `cancel`, not `allocate_replica`, `allocate_stale_primary`, or `allocate_empty_primary` yet ([#115](https://github.com/emresimseeek/quorix/issues/115)).
-- If `_split`, `_shrink`, or `_clone` is interrupted before it finishes, the target index stays blocked for reads and writes; delete it and run the operation again.
-- `date_histogram` and `histogram` ignore an `order` by a sub-aggregation
-  ([#39](https://github.com/emresimseeek/quorix/issues/39)), and a sort with `numeric_type` compares the values before
-  the conversion ([#40](https://github.com/emresimseeek/quorix/issues/40)).
-- Painless has no lambdas ([#41](https://github.com/emresimseeek/quorix/issues/41)).
-- `index_phrases` and `index_prefixes` score differently ([#25](https://github.com/emresimseeek/quorix/issues/25)).
-- A write fails with `500` when the node of the primary dies during the request; send it again
-  ([#50](https://github.com/emresimseeek/quorix/issues/50)).
-- The Helm chart has no value for a shared snapshot directory
-  ([#46](https://github.com/emresimseeek/quorix/issues/46)) and has not been tried on a real Kubernetes cluster
-  ([#47](https://github.com/emresimseeek/quorix/issues/47)).
-- Clearing or removing a `semantic` field (setting it to `null`, empty array, or deleting it via script) removes its sibling `*_semantic_info` so stale vectors do not stay searchable; OpenSearch `neural-search` 3.10 leaves `*_semantic_info` in place ([#113](https://github.com/emresimseeek/quorix/issues/113)).
-- Side cases of finished features are collected in [#38](https://github.com/emresimseeek/quorix/issues/38).
+- Remote models can be registered, but a node does not call them
+  ([#126](https://github.com/emresimseeek/quorix/issues/126)): `semantic` fields, the embedding processors and `neural`
+  queries do not work with a real model. Vectors that the client computes work (`knn_vector`, `knn`, `rank_features`).
+- Index files are Quorix segments: data directories and snapshots of OpenSearch are not read, and JVM plugins do not load.
+  `quorix migrate` copies the data of a running cluster.
+- Indices created before 1.0.6 stay unsplit until `POST /{index}/_convert_shards` is run in a cluster.
+- A `_bulk` request over very many shards of one node is slower than in OpenSearch ([#119](https://github.com/emresimseeek/quorix/issues/119)).
+- Painless leaves out Java classes that scripts rarely need; [README.md](README.md#compatibility) lists them.
+- Fields of the type `semantic`: `model_selection`, `skip_existing_embedding: true`, `fixed_char_length` chunking and
+  `semantic_field_search_analyzer` are refused. A field that is set to `null`, emptied or removed also loses its
+  `*_semantic_info`, which OpenSearch keeps.
+- The highlighter type `semantic` is refused ([#127](https://github.com/emresimseeek/quorix/issues/127)).
+- Searches over remote clusters do not support `scroll`, a point in time and `collapse`
+  ([#125](https://github.com/emresimseeek/quorix/issues/125)).
+- If `_split`, `_shrink` or `_clone` is interrupted before it finishes, the target index stays blocked for reads and writes;
+  delete it and run the operation again.
+- Error texts differ in places while status and error type are the same. Some faulty requests that OpenSearch answers with
+  HTTP 500 get HTTP 400.
+- Scores, distances and the text of `explain` can differ in the last digit.
 
 [Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.0.7...HEAD
 [1.0.7]: https://github.com/emresimseeek/quorix/compare/v1.0.6...v1.0.7

@@ -1343,9 +1343,8 @@ fn apply_response_processor(
             if response.hits.is_empty() {
                 return Ok(());
             }
-            let provider = neural_provider.ok_or_else(|| {
-                illegal("[rerank] processor requires a configured NeuralInferenceProvider")
-            })?;
+            let provider =
+                neural_provider.ok_or_else(|| crate::neural::model_unavailable_error(model_id))?;
             let resolved_query = query_text
                 .clone()
                 .or_else(|| request.and_then(|r| extract_query_text(&r.query)))
@@ -1381,11 +1380,8 @@ fn apply_response_processor(
             message_limit,
             ..
         } => {
-            let provider = neural_provider.ok_or_else(|| {
-                illegal(
-                    "[retrieval_augmented_generation] processor requires a configured NeuralInferenceProvider",
-                )
-            })?;
+            let provider =
+                neural_provider.ok_or_else(|| crate::neural::model_unavailable_error(model_id))?;
             let limit = message_limit.unwrap_or(response.hits.len());
             let context_docs: Vec<String> = response
                 .hits

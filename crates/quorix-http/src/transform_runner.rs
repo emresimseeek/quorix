@@ -106,10 +106,10 @@ fn run_job(
     if job.metadata_id.is_none() {
         transforms.set_metadata_id(&job.id, &jobs::random_id());
     }
-    let sources = engine
-        .resolve_indices(Some(&job.source_index), true, true)
+    let resolved = engine
+        .resolve_search_targets(Some(&job.source_index), true, true)
         .map_err(|err| err.to_string())?;
-    if sources.is_empty() {
+    if resolved.indices.is_empty() {
         return Err(format!("No indices found for [{}]", job.source_index));
     }
     jobs::ensure_target(engine, &job.creator, &job.target_index, &json!({}))?;
@@ -118,7 +118,7 @@ fn run_job(
         pages: 0,
     };
     let result = if job.continuous {
-        continuous(engine, job, &sources, &mut pass, started)
+        continuous(engine, job, &resolved, &mut pass, started)
     } else {
         full_pass(engine, job, &selection(job), &mut pass, started).map(|done| {
             if done {
@@ -217,19 +217,23 @@ fn to_object(map: &BTreeMap<String, u64>) -> JsonValue {
     out
 }
 
-/// The highest sequence number of `index`, if it holds documents.
+/// The highest sequence number of `index` matching `alias_filters`, if it holds documents.
 fn highest_seq_no(
     engine: &SingleNodeEngine,
     job: &TransformJob,
     index: &str,
+    alias_filters: &[String],
 ) -> Result<Option<u64>, String> {
+    let query =
+        crate::engine::wrap_json_query_with_alias_filters(json!({"match_all": {}}), alias_filters)
+            .map_err(|err| err.to_string())?;
     let body = json!({
         "size": 1,
         "_source": false,
         "seq_no_primary_term": true,
         "track_total_hits": false,
         "sort": [{"_seq_no": "desc"}],
-        "query": {"match_all": {}},
+        "query": query,
     });
     let answer = jobs::search(engine, index, &body, &job.creator)?;
     Ok(answer
@@ -240,10 +244,11 @@ fn highest_seq_no(
 fn continuous(
     engine: &Arc<SingleNodeEngine>,
     job: &TransformJob,
-    sources: &[String],
+    resolved: &quorix_index::ResolvedTarget,
     pass: &mut Pass,
     started: Instant,
 ) -> Result<(), String> {
+    let sources = &resolved.indices;
     if sources.len() > MAX_SOURCE_INDICES {
         return Err(format!(
             "A continuous transform can follow at most {MAX_SOURCE_INDICES} source indices, [{}] has {}",
@@ -255,7 +260,7 @@ fn continuous(
     if pass.checkpoint.seq_limits.is_none() {
         let mut limits = BTreeMap::new();
         for index in sources {
-            if let Some(upper) = highest_seq_no(engine, job, index)? {
+            if let Some(upper) = highest_seq_no(engine, job, index, resolved.filters_for(index))? {
                 let changed = marks
                     .as_ref()
                     .is_none_or(|known| known.get(index).is_none_or(|mark| upper > *mark));
@@ -278,7 +283,7 @@ fn continuous(
         }
         done
     } else {
-        modified_buckets(engine, job, pass, started)?
+        modified_buckets(engine, job, resolved, pass, started)?
     };
     if done {
         pass.checkpoint.seq_limits = None;
@@ -338,6 +343,7 @@ fn finish_index(pass: &mut Pass, index: &str, limit: u64) {
 fn modified_buckets(
     engine: &Arc<SingleNodeEngine>,
     job: &TransformJob,
+    resolved: &quorix_index::ResolvedTarget,
     pass: &mut Pass,
     started: Instant,
 ) -> Result<bool, String> {
@@ -356,10 +362,14 @@ fn modified_buckets(
             Some(mark) => json!({"gt": mark, "lte": limit}),
             None => json!({"lte": limit}),
         };
-        let discover = json!({"bool": {
-            "must": [select.clone()],
-            "filter": [{"range": {"_seq_no": range}}],
-        }});
+        let discover = crate::engine::wrap_json_query_with_alias_filters(
+            json!({"bool": {
+                "must": [select.clone()],
+                "filter": [{"range": {"_seq_no": range}}],
+            }}),
+            resolved.filters_for(&index),
+        )
+        .map_err(|err| err.to_string())?;
         loop {
             if out_of_budget(pass, started) {
                 return Ok(false);

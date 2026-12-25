@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use quorix_common::NodeId;
 use quorix_http::cluster_service::NodeHttpRequest;
-use quorix_http::remote_search::{PEER_HEADER, STEP_HEADER, UNITS_HEADER};
+use quorix_http::remote_search::{FILTERS_HEADER, PEER_HEADER, STEP_HEADER, UNITS_HEADER};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -79,6 +79,7 @@ fn clean_headers(base: &NodeHttpRequest, content_type: Option<&str>) -> Vec<(Str
                 STEP_HEADER,
                 PEER_HEADER,
                 UNITS_HEADER,
+                FILTERS_HEADER,
             ]
             .iter()
             .any(|dropped| name.eq_ignore_ascii_case(dropped))

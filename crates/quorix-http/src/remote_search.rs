@@ -26,6 +26,32 @@ pub const PEER_HEADER: &str = "x-quorix-peer-node";
 /// Header carrying selected physical shard units per split index for non-step node calls
 /// (stripped from all external requests).
 pub const UNITS_HEADER: &str = "x-quorix-search-units";
+/// Header carrying coordinator-resolved per-index alias/routing filters for non-step node calls
+/// (stripped from all external requests).
+pub const FILTERS_HEADER: &str = "x-quorix-index-filters";
+
+/// Encodes coordinator-resolved per-index filter DSL lists for [`FILTERS_HEADER`].
+///
+/// # Errors
+///
+/// Returns an internal error if the map cannot be serialized.
+pub fn encode_index_filters(filters: &BTreeMap<String, Vec<String>>) -> QuorixResult<String> {
+    serde_json::to_string(filters).map_err(|err| QuorixError::Internal {
+        reason: format!("failed to encode index filters header: {err}"),
+        caused_by: None,
+    })
+}
+
+/// Decodes coordinator-resolved per-index filter DSL lists from [`FILTERS_HEADER`].
+///
+/// # Errors
+///
+/// Returns `400 illegal_argument_exception` if the header value is malformed.
+pub fn decode_index_filters(raw: &str) -> QuorixResult<BTreeMap<String, Vec<String>>> {
+    serde_json::from_str(raw).map_err(|err| QuorixError::IllegalArgument {
+        reason: format!("invalid index filters header: {err}"),
+    })
+}
 
 /// Contexts that a node holds at the same time. Each one keeps segments alive.
 pub const MAX_CONTEXTS: usize = 1024;
@@ -64,6 +90,11 @@ pub struct QueryStep {
     /// the receiving node's own shard count).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_shards: Option<u32>,
+    /// Coordinator-resolved per-index alias/routing filters. `Some(map)` is authoritative (even
+    /// when empty, e.g. when a direct index name overrides a filtered alias); `None` falls back to
+    /// resolving the path expression on the receiving node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_filters: Option<BTreeMap<String, Vec<String>>>,
 }
 
 /// Fields and terms whose statistics must be aggregated across nodes for `dfs_query_then_fetch`.
@@ -93,6 +124,9 @@ pub struct DfsStep {
     /// indices).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub units: BTreeMap<String, Vec<u32>>,
+    /// Coordinator-resolved per-index alias/routing filters (see [`QueryStep::index_filters`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_filters: Option<BTreeMap<String, Vec<String>>>,
 }
 
 /// What the DFS step of one node collected.

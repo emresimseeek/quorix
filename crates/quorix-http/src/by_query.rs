@@ -120,14 +120,21 @@ impl Kind {
 /// Registry of the tasks of this node.
 pub(crate) fn registry() -> &'static Arc<TaskRegistry> {
     static REGISTRY: OnceLock<Arc<TaskRegistry>> = OnceLock::new();
-    REGISTRY.get_or_init(|| Arc::new(registry_of(local_node().as_deref())))
+    REGISTRY.get_or_init(|| {
+        let node = local_node();
+        let reg = match node.as_deref() {
+            Some(node) => TaskRegistry::new(node_id(), node.name.as_str(), node.roles.clone()),
+            None => registry_of(None),
+        };
+        Arc::new(reg)
+    })
 }
 
 fn registry_of(node: Option<&quorix_common::ClusterNode>) -> TaskRegistry {
     match node {
         Some(node) => TaskRegistry::new(node.id.as_str(), node.name.as_str(), node.roles.clone()),
         None => TaskRegistry::new(
-            "quorix-node-1",
+            node_id(),
             "quorix-node-1",
             ["cluster_manager", "data", "ingest"]
                 .map(str::to_owned)
@@ -1334,10 +1341,12 @@ pub struct ClusterPage {
 /// on different nodes.
 pub trait ClusterByQuery: Send + Sync {
     /// Opens a scroll search with `allow_partial_search_results=false`, `seq_no_primary_term=true`,
-    /// and `version=true`.
+    /// and `version=true`. `targets` carries the resolved concrete indices and their alias/routing
+    /// filters so no caller can drop them when routing across nodes.
     fn scroll_first(
         &self,
         expr: &str,
+        targets: &quorix_index::ResolvedTarget,
         params: BTreeMap<String, String>,
         body: Vec<u8>,
     ) -> quorix_common::BoxFuture<'_, QuorixResult<ClusterPage>>;
@@ -1364,7 +1373,7 @@ pub trait ClusterByQuery: Send + Sync {
 }
 
 struct ClusterView {
-    indices: Vec<String>,
+    targets: quorix_index::ResolvedTarget,
     search_body: Value,
     slices: usize,
     manual_slice: Option<usize>,
@@ -1448,7 +1457,8 @@ fn prepare_cluster(
         plan.ignore_unavailable,
         plan.allow_no_indices,
     )?;
-    let resolved = engine.searchable_targets(resolved, sec)?;
+    let mut resolved = engine.searchable_targets(resolved, sec)?;
+    engine.restrict_search_routing(&mut resolved, Some(&plan.source_expr), &plan.search_params)?;
     if let Some(dest) = &plan.dest {
         let state = engine.metadata_store().current_state();
         check_self_reindex(&state, &resolved.indices, &dest.index)?;
@@ -1543,7 +1553,7 @@ fn prepare_cluster(
         }
     }
     Ok(ClusterView {
-        indices: resolved.indices,
+        targets: resolved,
         search_body,
         slices,
         manual_slice: parsed.slice.as_ref().map(|s| s.id as usize),
@@ -2592,6 +2602,7 @@ struct ClusterPager {
     ops: Arc<dyn ClusterByQuery>,
     handle: Handle,
     expr: String,
+    targets: quorix_index::ResolvedTarget,
     params: BTreeMap<String, String>,
     body: Vec<u8>,
     batch_size: usize,
@@ -2617,7 +2628,7 @@ impl Pager for ClusterPager {
             let fetched = self.handle.block_on(async {
                 tokio::select! {
                     () = quorix_search::wait_cancelled(cancel) => None,
-                    res = self.ops.scroll_first(&self.expr, params, self.body.clone()) => Some(res),
+                    res = self.ops.scroll_first(&self.expr, &self.targets, params, self.body.clone()) => Some(res),
                 }
             });
             match fetched {
@@ -3193,9 +3204,13 @@ impl Run {
         })
         .await
         .map_err(|e| internal(format!("engine task failed: {e}")))??;
-        let expr = view.indices.join(",");
+        let expr = plan.source_expr.clone();
+        let targets = view.targets.clone();
         let mut failures: Vec<(Value, u16)> = Vec::new();
         let mut dest_indices: BTreeSet<String> = BTreeSet::new();
+        if targets.indices.is_empty() {
+            return self.finish_run(started, failures, dest_indices, keep).await;
+        }
         if view.slices > 1 {
             let per_slice_rps = if plan.requests_per_second <= 0.0 {
                 -1.0
@@ -3230,12 +3245,13 @@ impl Run {
                     );
                 }
                 let body_bytes = serde_json::to_vec(&slice_body).unwrap_or_default();
-                let (engine, sec, plan, ops, expr, params, handle) = (
+                let (engine, sec, plan, ops, expr, targets, params, handle) = (
                     Arc::clone(&engine),
                     sec.clone(),
                     Arc::clone(&plan),
                     Arc::clone(&ops),
                     expr.clone(),
+                    targets.clone(),
                     plan.search_params.clone(),
                     handle.clone(),
                 );
@@ -3244,6 +3260,7 @@ impl Run {
                         ops: Arc::clone(&ops),
                         handle: handle.clone(),
                         expr,
+                        targets,
                         params,
                         body: body_bytes,
                         batch_size: plan.batch_size,
@@ -3299,6 +3316,7 @@ impl Run {
                     ops: Arc::clone(&ops),
                     handle: handle.clone(),
                     expr,
+                    targets,
                     params,
                     body: body_bytes,
                     batch_size: plan.batch_size,
@@ -3895,6 +3913,7 @@ mod tests {
         fn scroll_first(
             &self,
             _expr: &str,
+            _targets: &quorix_index::ResolvedTarget,
             _params: BTreeMap<String, String>,
             _body: Vec<u8>,
         ) -> quorix_common::BoxFuture<'_, QuorixResult<ClusterPage>> {
@@ -3939,6 +3958,7 @@ mod tests {
             ops: Arc::new(HangingScroll),
             handle,
             expr: "idx".to_owned(),
+            targets: quorix_index::ResolvedTarget::default(),
             params: BTreeMap::new(),
             body: Vec::new(),
             batch_size: 10,

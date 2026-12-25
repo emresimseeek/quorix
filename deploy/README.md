@@ -370,7 +370,6 @@ a copy of one node's directory does not start as a node of another cluster.
   stay unsplit until `POST /{index}/_convert_shards` is called in a cluster at placement version 2.
 - Copies are spread by unit count (one per shard for split indices, one per index for unsplit indices), so a
   node that joins takes its share of the cluster.
-- `POST /_cluster/reroute` supports `move` and `cancel`, not `allocate_*` commands yet (issue #115).
 - If `_split`, `_shrink`, or `_clone` is interrupted before it finishes, the target index stays blocked for
   reads and writes; delete it and run the operation again.
 - Up to the number of copies minus one nodes may fail without losing a shard; a majority of voters must

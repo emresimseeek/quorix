@@ -1216,3 +1216,535 @@ async fn semantic_field_bulk_pipeline_through_write_alias() {
 
     node.shutdown().await;
 }
+
+fn assert_model_unavailable(status: StatusCode, body: &Value, model_id: &str) {
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body={body}");
+    assert_eq!(
+        body["error"]["type"], "illegal_argument_exception",
+        "body={body}"
+    );
+    let reason = body["error"]["reason"].as_str().unwrap_or_default();
+    let expected = format!(
+        "model [{model_id}] cannot be called: this node does not support remote models yet"
+    );
+    assert!(
+        reason.contains(&expected),
+        "expected [{expected}] in [{reason}] (body={body})"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_provider_rejects_semantic_and_ingest_embeddings_with_partial_bulk_and_on_failure() {
+    let node = Node::start().await;
+    let dense_id = register_test_model(
+        &node,
+        json!({
+            "name": "remote-dense",
+            "function_name": "REMOTE",
+            "model_config": {
+                "model_type": "TEXT_EMBEDDING",
+                "embedding_dimension": 4,
+                "additional_config": { "space_type": "cosinesimil" }
+            }
+        }),
+    )
+    .await;
+    let sparse_id = register_test_model(
+        &node,
+        json!({
+            "name": "remote-sparse",
+            "function_name": "REMOTE",
+            "model_config": { "model_type": "SPARSE_ENCODING" }
+        }),
+    )
+    .await;
+
+    // Creating, reading, and updating a semantic mapping keep working without a provider.
+    let (st, r) = node
+        .send(
+            Method::PUT,
+            "/sem_no_prov",
+            Some(
+                &json!({
+                    "settings": { "index.knn": true },
+                    "mappings": {
+                        "properties": {
+                            "title": { "type": "text" },
+                            "passage": { "type": "semantic", "model_id": dense_id }
+                        }
+                    }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{r}");
+    let (st, mapping) = node.send(Method::GET, "/sem_no_prov/_mapping", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        mapping["sem_no_prov"]["mappings"]["properties"]["passage"]["type"],
+        "semantic"
+    );
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/sem_no_prov/_mapping",
+            Some(&json!({ "properties": { "note": { "type": "keyword" } } }).to_string()),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Single document needing embedding fails cleanly.
+    let (st, err) = node
+        .send(
+            Method::POST,
+            "/sem_no_prov/_doc/need_emb",
+            Some(r#"{"passage":"hello world"}"#),
+        )
+        .await;
+    assert_model_unavailable(st, &err, &dense_id);
+
+    // Single documents without a value to embed succeed.
+    for (id, doc) in [
+        ("missing", r#"{"title":"no passage"}"#),
+        ("null_val", r#"{"passage":null}"#),
+        ("empty_val", r#"{"passage":""}"#),
+    ] {
+        let (st, ok) = node
+            .send(Method::POST, &format!("/sem_no_prov/_doc/{id}"), Some(doc))
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "id={id}: {ok}");
+    }
+
+    // Mixed bulk fails only the item that needs embedding; the others are written.
+    let bulk = concat!(
+        "{\"index\":{\"_id\":\"b_fail\"}}\n",
+        "{\"passage\":\"needs vector\"}\n",
+        "{\"index\":{\"_id\":\"b_missing\"}}\n",
+        "{\"title\":\"kept\"}\n",
+        "{\"index\":{\"_id\":\"b_null\"}}\n",
+        "{\"passage\":null}\n",
+        "{\"index\":{\"_id\":\"b_empty\"}}\n",
+        "{\"passage\":\"\"}\n",
+    );
+    let (st, bresp) = node
+        .send(Method::POST, "/sem_no_prov/_bulk?refresh=true", Some(bulk))
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(bresp["errors"], true, "{bresp}");
+    let items = bresp["items"].as_array().expect("bulk items");
+    assert_eq!(items[0]["index"]["status"], 400, "{items:?}");
+    assert_eq!(
+        items[0]["index"]["error"]["type"], "illegal_argument_exception",
+        "{items:?}"
+    );
+    assert!(
+        items[0]["index"]["error"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(&format!(
+                "model [{dense_id}] cannot be called: this node does not support remote models yet"
+            )),
+        "{items:?}"
+    );
+    for idx in [1, 2, 3] {
+        assert_eq!(items[idx]["index"]["status"], 201, "idx={idx}: {items:?}");
+    }
+    let (st, _) = node
+        .send(Method::GET, "/sem_no_prov/_doc/b_fail", None)
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    for id in ["b_missing", "b_null", "b_empty"] {
+        let (st, doc) = node
+            .send(Method::GET, &format!("/sem_no_prov/_doc/{id}"), None)
+            .await;
+        assert_eq!(st, StatusCode::OK, "id={id}: {doc}");
+        assert!(
+            doc["_source"].get("passage_semantic_info").is_none(),
+            "id={id}: {doc}"
+        );
+    }
+
+    // Ingest pipelines fail when embedding is needed, skip empty/null/missing, and honor
+    // on_failure / ignore_failure.
+    for (pipe_id, body) in [
+        (
+            "p_dense",
+            json!({
+                "processors": [{
+                    "text_embedding": {
+                        "model_id": dense_id,
+                        "field_map": { "body": "body_vec" }
+                    }
+                }]
+            }),
+        ),
+        (
+            "p_dense_on_failure",
+            json!({
+                "processors": [{
+                    "text_embedding": {
+                        "model_id": dense_id,
+                        "field_map": { "body": "body_vec" },
+                        "on_failure": [{ "set": { "field": "embed_failed", "value": true } }]
+                    }
+                }]
+            }),
+        ),
+        (
+            "p_dense_ignore",
+            json!({
+                "processors": [{
+                    "text_embedding": {
+                        "model_id": dense_id,
+                        "field_map": { "body": "body_vec" },
+                        "ignore_failure": true
+                    }
+                }]
+            }),
+        ),
+        (
+            "p_sparse",
+            json!({
+                "processors": [{
+                    "sparse_encoding": {
+                        "model_id": sparse_id,
+                        "field_map": { "body": "body_sparse" }
+                    }
+                }]
+            }),
+        ),
+        (
+            "p_mm",
+            json!({
+                "processors": [{
+                    "text_image_embedding": {
+                        "model_id": dense_id,
+                        "embedding": "mm_vec",
+                        "field_map": { "text": "body" }
+                    }
+                }]
+            }),
+        ),
+    ] {
+        let (st, r) = node
+            .send(
+                Method::PUT,
+                &format!("/_ingest/pipeline/{pipe_id}"),
+                Some(&body.to_string()),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{pipe_id}: {r}");
+    }
+
+    let (st, err) = node
+        .send(
+            Method::POST,
+            "/plain_in/_doc/1?pipeline=p_dense",
+            Some(r#"{"body":"hello"}"#),
+        )
+        .await;
+    assert_model_unavailable(st, &err, &dense_id);
+
+    for (id, body) in [
+        ("m", r#"{"title":"x"}"#),
+        ("n", r#"{"body":null}"#),
+        ("e", r#"{"body":""}"#),
+    ] {
+        let (st, ok) = node
+            .send(
+                Method::POST,
+                &format!("/plain_in/_doc/{id}?pipeline=p_dense"),
+                Some(body),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "id={id}: {ok}");
+    }
+
+    let (st, ok) = node
+        .send(
+            Method::POST,
+            "/plain_in/_doc/on_fail?pipeline=p_dense_on_failure",
+            Some(r#"{"body":"hello"}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{ok}");
+    let (st, doc) = node.send(Method::GET, "/plain_in/_doc/on_fail", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(doc["_source"]["embed_failed"], true, "{doc}");
+    assert!(doc["_source"].get("body_vec").is_none(), "{doc}");
+
+    let (st, ok) = node
+        .send(
+            Method::POST,
+            "/plain_in/_doc/ignored?pipeline=p_dense_ignore",
+            Some(r#"{"body":"hello"}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{ok}");
+    let (st, doc) = node.send(Method::GET, "/plain_in/_doc/ignored", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(doc["_source"].get("body_vec").is_none(), "{doc}");
+
+    let (st, err) = node
+        .send(
+            Method::POST,
+            "/plain_in/_doc/sp?pipeline=p_sparse",
+            Some(r#"{"body":"hello"}"#),
+        )
+        .await;
+    assert_model_unavailable(st, &err, &sparse_id);
+
+    let (st, err) = node
+        .send(
+            Method::POST,
+            "/plain_in/_doc/mm?pipeline=p_mm",
+            Some(r#"{"body":"hello"}"#),
+        )
+        .await;
+    assert_model_unavailable(st, &err, &dense_id);
+
+    // _simulate and _ml _predict fail with the same error.
+    let (st, sim) = node
+        .send(
+            Method::POST,
+            "/_ingest/pipeline/p_dense/_simulate",
+            Some(r#"{"docs":[{"_source":{"body":"hello"}}]}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{sim}");
+    assert_eq!(
+        sim["docs"][0]["error"]["type"], "illegal_argument_exception",
+        "{sim}"
+    );
+    assert!(
+        sim["docs"][0]["error"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(&format!(
+                "model [{dense_id}] cannot be called: this node does not support remote models yet"
+            )),
+        "{sim}"
+    );
+
+    let (st, err) = node
+        .send(
+            Method::POST,
+            &format!("/_plugins/_ml/models/{dense_id}/_predict"),
+            Some(r#"{"text_docs":["hello"]}"#),
+        )
+        .await;
+    assert_model_unavailable(st, &err, &dense_id);
+
+    let (st, err) = node
+        .send(
+            Method::POST,
+            &format!("/_plugins/_ml/_predict/TEXT_EMBEDDING/{dense_id}"),
+            Some(r#"{"text_docs":["hello"]}"#),
+        )
+        .await;
+    assert_model_unavailable(st, &err, &dense_id);
+
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_provider_rejects_neural_queries_and_keeps_existing_vectors_readable() {
+    let node = Node::start().await;
+    let dense_id = register_test_model(
+        &node,
+        json!({
+            "name": "remote-dense-q",
+            "function_name": "REMOTE",
+            "model_config": {
+                "model_type": "TEXT_EMBEDDING",
+                "embedding_dimension": 4,
+                "additional_config": { "space_type": "cosinesimil" }
+            }
+        }),
+    )
+    .await;
+    let sparse_id = register_test_model(
+        &node,
+        json!({
+            "name": "remote-sparse-q",
+            "function_name": "REMOTE",
+            "model_config": { "model_type": "SPARSE_ENCODING" }
+        }),
+    )
+    .await;
+
+    for (idx, model_id, knn) in [
+        ("sem_dense_q", &dense_id, true),
+        ("sem_sparse_q", &sparse_id, false),
+    ] {
+        let mut body = json!({
+            "mappings": {
+                "properties": {
+                    "title": { "type": "text" },
+                    "passage": { "type": "semantic", "model_id": model_id }
+                }
+            }
+        });
+        if knn {
+            body["settings"] = json!({ "index.knn": true });
+        }
+        let (st, r) = node
+            .send(Method::PUT, &format!("/{idx}"), Some(&body.to_string()))
+            .await;
+        assert_eq!(st, StatusCode::OK, "{idx}: {r}");
+    }
+
+    // Seed one document while a provider is explicitly configured, then clear it.
+    node.engine
+        .set_neural_provider(Arc::new(TestSemanticProvider {
+            embed_calls: Arc::new(AtomicUsize::new(0)),
+        }));
+    let (st, r) = node
+        .send(
+            Method::POST,
+            "/sem_dense_q/_doc/1?refresh=true",
+            Some(r#"{"title":"rust","passage":"systems language"}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{r}");
+    node.engine.clear_neural_provider();
+
+    // Reading existing vectors and updating an unrelated field keep working with no provider.
+    let (st, doc) = node.send(Method::GET, "/sem_dense_q/_doc/1", None).await;
+    assert_eq!(st, StatusCode::OK, "{doc}");
+    assert_eq!(
+        doc["_source"]["passage_semantic_info"]["embedding"]
+            .as_array()
+            .map(Vec::len),
+        Some(4)
+    );
+    let (st, upd) = node
+        .send(
+            Method::POST,
+            "/sem_dense_q/_update/1?refresh=true",
+            Some(r#"{"doc":{"title":"rust-updated"}}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{upd}");
+    let (st, hits) = node
+        .send(
+            Method::POST,
+            "/sem_dense_q/_search",
+            Some(r#"{"query":{"match_all":{}}}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{hits}");
+    assert_eq!(hits["hits"]["total"]["value"], 1);
+
+    // Dense and sparse neural queries, and neural_sparse with query_text, fail cleanly.
+    let (st, err) = node
+        .send(
+            Method::POST,
+            "/sem_dense_q/_search",
+            Some(r#"{"query":{"neural":{"passage":{"query_text":"rust"}}}}"#),
+        )
+        .await;
+    assert_model_unavailable(st, &err, &dense_id);
+
+    let (st, err) = node
+        .send(
+            Method::POST,
+            "/sem_sparse_q/_search",
+            Some(r#"{"query":{"neural":{"passage":{"query_text":"rust"}}}}"#),
+        )
+        .await;
+    assert_model_unavailable(st, &err, &sparse_id);
+
+    let (st, err) = node
+        .send(
+            Method::POST,
+            "/sem_sparse_q/_search",
+            Some(
+                &json!({
+                    "query": {
+                        "neural_sparse": {
+                            "passage_semantic_info.embedding": {
+                                "query_text": "rust",
+                                "model_id": sparse_id
+                            }
+                        }
+                    }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+    assert_model_unavailable(st, &err, &sparse_id);
+
+    // Client-supplied query_tokens still work without a provider.
+    let (st, ok) = node
+        .send(
+            Method::POST,
+            "/sem_sparse_q/_search",
+            Some(
+                r#"{"query":{"neural_sparse":{"passage_semantic_info.embedding":{"query_tokens":{"rust":2.0}}}}}"#,
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{ok}");
+
+    // Response processors requiring a model fail cleanly when no provider is configured, and
+    // honor ignore_failure.
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/_search/pipeline/sp_rerank",
+            Some(
+                &json!({
+                    "response_processors": [{
+                        "rerank": {
+                            "ml_opensearch": { "model_id": dense_id },
+                            "context": { "document_fields": ["title"] }
+                        }
+                    }]
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, err) = node
+        .send(
+            Method::POST,
+            "/sem_dense_q/_search?search_pipeline=sp_rerank",
+            Some(r#"{"query":{"match_all":{}}}"#),
+        )
+        .await;
+    assert_model_unavailable(st, &err, &dense_id);
+
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/_search/pipeline/sp_rerank_ignore",
+            Some(
+                &json!({
+                    "response_processors": [{
+                        "rerank": {
+                            "ignore_failure": true,
+                            "ml_opensearch": { "model_id": dense_id },
+                            "context": { "document_fields": ["title"] }
+                        }
+                    }]
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, ok) = node
+        .send(
+            Method::POST,
+            "/sem_dense_q/_search?search_pipeline=sp_rerank_ignore",
+            Some(r#"{"query":{"match_all":{}}}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{ok}");
+
+    node.shutdown().await;
+}

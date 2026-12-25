@@ -11,8 +11,8 @@ use quorix_http::aggs_over_nodes::{self, AggsPlan, AggsReply};
 use quorix_http::cluster_service::{NodeHttpRequest, NodeHttpResponse};
 use quorix_http::core_handler::{Plan, Rendered, plan};
 use quorix_http::remote_search::{
-    DfsNeeds, DfsReply, DfsStep, FetchReply, FetchStep, Merged, PEER_HEADER, QueryReply, QueryStep,
-    STEP_HEADER, UNITS_HEADER, merge,
+    DfsNeeds, DfsReply, DfsStep, FILTERS_HEADER, FetchReply, FetchStep, Merged, PEER_HEADER,
+    QueryReply, QueryStep, STEP_HEADER, UNITS_HEADER, merge,
 };
 use quorix_http::request_phases::{Phase, PhaseMillis, Running};
 use quorix_search::quorix_query::GlobalDfsStats;
@@ -341,6 +341,7 @@ pub(super) fn step_request(
                 STEP_HEADER,
                 PEER_HEADER,
                 UNITS_HEADER,
+                FILTERS_HEADER,
             ]
             .iter()
             .any(|dropped| name.eq_ignore_ascii_case(dropped))
@@ -394,8 +395,9 @@ impl ForwardingHandler {
             )));
         }
         let unassigned = u64::from(targets.unassigned_shards);
-        let names = targets.indices;
-        let selected_shards = targets.index_shards;
+        let names = targets.indices.clone();
+        let selected_shards = targets.index_shards.clone();
+        let index_filters = targets.index_filters.clone();
         let plan = plan(
             &self.engine,
             search.expr.as_deref(),
@@ -421,6 +423,56 @@ impl ForwardingHandler {
             &names,
             &copies,
             &selected_shards,
+            &index_filters,
+            unassigned,
+            false,
+        ))
+        .await;
+        if let Some(Ok(found)) = &mut found {
+            found.shards_total += unassigned;
+            found.shards_unavailable = unassigned;
+            running.finish();
+        }
+        found
+    }
+
+    /// Runs `search` in two steps using an already-resolved [`quorix_index::ResolvedTarget`],
+    /// preserving its per-index alias/routing filters on every node part.
+    pub(super) async fn search_in_steps_resolved(
+        &self,
+        base: &NodeHttpRequest,
+        search: &Search,
+        copies: &[IndexCopies],
+        targets: &quorix_index::ResolvedTarget,
+    ) -> Option<Result<Rendered, Failed>> {
+        let unassigned = u64::from(targets.unassigned_shards);
+        let names = &targets.indices;
+        let plan = plan(
+            &self.engine,
+            search.expr.as_deref(),
+            names,
+            &search.body,
+            &search.params,
+        )?;
+        if let Some(reason) = &plan.refusal {
+            return Some(Err(error_body(400, "illegal_argument_exception", reason)));
+        }
+        let copies: Vec<IndexCopies> = names
+            .iter()
+            .filter_map(|name| copies.iter().find(|c| c.name == *name).cloned())
+            .collect();
+        if copies.len() != names.len() {
+            return None;
+        }
+        let running = self.engine.request_stats().begin(None);
+        let mut found = Box::pin(self.run_steps(
+            base,
+            search,
+            &plan,
+            names,
+            &copies,
+            &targets.index_shards,
+            &targets.index_filters,
             unassigned,
             false,
         ))
@@ -483,6 +535,7 @@ impl ForwardingHandler {
         names: &[String],
         copies: &[IndexCopies],
         selected_shards: &BTreeMap<String, BTreeSet<u32>>,
+        index_filters: &BTreeMap<String, Vec<String>>,
         unassigned: u64,
         // A search for the hits of a group belongs to the expand phase of its search.
         nested: bool,
@@ -512,6 +565,7 @@ impl ForwardingHandler {
                 let (unit_targets, _) = unit_targets_for(&state, names, selected_shards);
                 let (parts, missing) = assign_unit_parts(
                     &unit_targets,
+                    index_filters,
                     &me,
                     &state.data_order,
                     rotate,
@@ -532,6 +586,7 @@ impl ForwardingHandler {
                 let (parts, missing) = if !missing.is_empty() && is_present(&state, &me) {
                     assign_unit_parts(
                         &unit_targets,
+                        index_filters,
                         &me,
                         &state.data_order,
                         rotate,
@@ -551,15 +606,18 @@ impl ForwardingHandler {
                     missing,
                 )
             } else {
-                let (parts, missing) = assign_parts(copies, &me, &state.data_order, |n| {
-                    if *n == me {
-                        local_fresh
-                    } else {
-                        is_present(&state, n)
-                    }
-                });
+                let (parts, missing) =
+                    assign_parts(copies, index_filters, &me, &state.data_order, |n| {
+                        if *n == me {
+                            local_fresh
+                        } else {
+                            is_present(&state, n)
+                        }
+                    });
                 let (parts, missing) = if !missing.is_empty() && is_present(&state, &me) {
-                    assign_parts(copies, &me, &state.data_order, |n| is_present(&state, n))
+                    assign_parts(copies, index_filters, &me, &state.data_order, |n| {
+                        is_present(&state, n)
+                    })
                 } else {
                     (parts, missing)
                 };
@@ -649,6 +707,7 @@ impl ForwardingHandler {
                     names,
                     copies,
                     selected_shards,
+                    index_filters,
                     parts,
                     missing,
                     None,
@@ -689,6 +748,7 @@ impl ForwardingHandler {
                     names,
                     copies,
                     selected_shards,
+                    index_filters,
                     &answered,
                     &mut lost,
                     rotate,
@@ -842,7 +902,16 @@ impl ForwardingHandler {
         if !plan.inner.is_empty() {
             let expanding = phase(Phase::Expand);
             if let Err(error) = self
-                .expand(base, search, plan, names, copies, &groups, &mut out.hits)
+                .expand(
+                    base,
+                    search,
+                    plan,
+                    names,
+                    copies,
+                    index_filters,
+                    &groups,
+                    &mut out.hits,
+                )
                 .await
             {
                 self.close_scrolls(base, &answered).await;
@@ -1003,6 +1072,7 @@ impl ForwardingHandler {
         names: &[String],
         copies: &[IndexCopies],
         selected_shards: &BTreeMap<String, BTreeSet<u32>>,
+        index_filters: &BTreeMap<String, Vec<String>>,
         parts: Vec<Part>,
         missing: Vec<(String, u32)>,
         per_node_pit: Option<(&Value, &BTreeMap<String, String>)>,
@@ -1044,6 +1114,7 @@ impl ForwardingHandler {
                     names,
                     copies,
                     selected_shards,
+                    index_filters,
                     &answered,
                     &mut lost,
                     rotate,
@@ -1169,6 +1240,7 @@ impl ForwardingHandler {
                     terms: missing_terms,
                 }),
                 units: answer.part.units.clone(),
+                index_filters: Some(answer.part.filters().clone()),
             };
             let request = step_request(
                 base,
@@ -1272,6 +1344,7 @@ impl ForwardingHandler {
                     now,
                     fill: fill.clone(),
                     units: part.units.clone(),
+                    index_filters: Some(part.filters().clone()),
                 };
                 let request = step_request(
                     base,
@@ -1363,6 +1436,7 @@ impl ForwardingHandler {
                     shard_bases: shard_bases.clone(),
                     slice_shards: slice_shards.clone(),
                     total_shards: (request_total != own_total).then_some(request_total),
+                    index_filters: Some(part.filters().clone()),
                 };
                 let request = step_request(
                     base,
@@ -1581,6 +1655,7 @@ impl ForwardingHandler {
         plan: &Plan,
         names: &[String],
         copies: &[IndexCopies],
+        index_filters: &BTreeMap<String, Vec<String>>,
         groups: &[Value],
         hits: &mut [String],
     ) -> Result<(), Failed> {
@@ -1617,6 +1692,7 @@ impl ForwardingHandler {
                 group.now = plan.now;
                 let mut inner_targets = quorix_index::ResolvedTarget {
                     indices: names.to_vec(),
+                    index_filters: index_filters.clone(),
                     ..quorix_index::ResolvedTarget::default()
                 };
                 let _ = self.engine.restrict_search_routing(
@@ -1631,6 +1707,7 @@ impl ForwardingHandler {
                     names,
                     copies,
                     &inner_targets.index_shards,
+                    &inner_targets.index_filters,
                     0,
                     true,
                 ))
@@ -1706,6 +1783,7 @@ fn plan_retry_parts_inner(
     names: &[String],
     copies: &[IndexCopies],
     selected_shards: &BTreeMap<String, BTreeSet<u32>>,
+    index_filters: &BTreeMap<String, Vec<String>>,
     answered_units: &BTreeSet<(String, u32)>,
     taken_nodes: &[NodeId],
     lost: &mut Vec<Lost>,
@@ -1724,7 +1802,7 @@ fn plan_retry_parts_inner(
             })
             .cloned()
             .collect();
-        let (again, _) = assign_parts(&wanted, me, &state.data_order, |n| {
+        let (again, _) = assign_parts(&wanted, index_filters, me, &state.data_order, |n| {
             !failed.contains(n) && usable(n)
         });
         let again: Vec<Part> = again
@@ -1808,6 +1886,7 @@ fn plan_retry_parts_inner(
     for target in &retry_targets {
         let (parts, _) = assign_unit_parts(
             std::slice::from_ref(target),
+            index_filters,
             me,
             &state.data_order,
             rotate,
@@ -1841,11 +1920,7 @@ fn plan_retry_parts_inner(
         for list in units.values_mut() {
             list.sort_unstable();
         }
-        chosen_parts.push(Part {
-            node,
-            indices,
-            units,
-        });
+        chosen_parts.push(Part::new(node, indices, units, index_filters));
     }
     for (index, shard) in &assigned_units {
         for item in lost.iter_mut() {
@@ -1882,6 +1957,7 @@ pub(super) fn plan_retry_parts(
     names: &[String],
     copies: &[IndexCopies],
     selected_shards: &BTreeMap<String, BTreeSet<u32>>,
+    index_filters: &BTreeMap<String, Vec<String>>,
     answered: &[Answered],
     lost: &mut Vec<Lost>,
     rotate: usize,
@@ -1902,6 +1978,7 @@ pub(super) fn plan_retry_parts(
         names,
         copies,
         selected_shards,
+        index_filters,
         &answered_units,
         &taken,
         lost,
@@ -1919,6 +1996,7 @@ fn plan_dfs_retry_parts(
     names: &[String],
     copies: &[IndexCopies],
     selected_shards: &BTreeMap<String, BTreeSet<u32>>,
+    index_filters: &BTreeMap<String, Vec<String>>,
     answered: &[DfsAnswered],
     lost: &mut Vec<Lost>,
     rotate: usize,
@@ -1947,6 +2025,7 @@ fn plan_dfs_retry_parts(
         names,
         copies,
         selected_shards,
+        index_filters,
         &answered_units,
         &[],
         lost,
@@ -2219,19 +2298,21 @@ mod tests {
 
         let reply_json = r#"{"context":null,"hits":[],"total":0,"total_is_lower":false,"max_score":null,"timed_out":false,"shards":{"total":1,"successful":1,"skipped":0,"failed":0}}"#;
         let answered = vec![Answered {
-            part: Part {
-                node: n2.clone(),
-                indices: vec!["logs".to_owned()],
-                units: BTreeMap::from([("logs".to_owned(), vec![1])]),
-            },
+            part: Part::new(
+                n2.clone(),
+                vec!["logs".to_owned()],
+                BTreeMap::from([("logs".to_owned(), vec![1])]),
+                &BTreeMap::new(),
+            ),
             reply: QueryReply::read(reply_json.as_bytes()).expect("reply"),
         }];
         let mut lost = vec![Lost::with_no_local(
-            Part {
-                node: n1.clone(),
-                indices: vec!["logs".to_owned()],
-                units: BTreeMap::from([("logs".to_owned(), vec![0, 2])]),
-            },
+            Part::new(
+                n1.clone(),
+                vec!["logs".to_owned()],
+                BTreeMap::from([("logs".to_owned(), vec![0, 2])]),
+                &BTreeMap::new(),
+            ),
             "no_shard_available_action_exception".to_owned(),
             "this node holds no copy of index [logs[2]]".to_owned(),
             vec![("logs".to_owned(), 2)],
@@ -2244,12 +2325,15 @@ mod tests {
             recovering: Vec::new(),
         }];
         let selected = BTreeMap::new();
+        let filters =
+            BTreeMap::from([("logs".to_owned(), vec![r#"{"term":{"k":"k1"}}"#.to_owned()])]);
         let again = plan_retry_parts(
             &state,
             &n1,
             &names,
             &copies,
             &selected,
+            &filters,
             &answered,
             &mut lost,
             0,
@@ -2270,6 +2354,8 @@ mod tests {
             .expect("u2");
         assert_eq!(u0.node, n1);
         assert_eq!(u2.node, n3);
+        assert_eq!(u0.filters(), &filters);
+        assert_eq!(u2.filters(), &filters);
     }
 
     #[test]
@@ -2309,19 +2395,21 @@ mod tests {
 
         let reply_json = r#"{"context":null,"hits":[],"total":0,"total_is_lower":false,"max_score":null,"timed_out":false,"shards":{"total":1,"successful":1,"skipped":0,"failed":0}}"#;
         let answered = vec![Answered {
-            part: Part {
-                node: n2.clone(),
-                indices: vec!["logs".to_owned()],
-                units: BTreeMap::from([("logs".to_owned(), vec![1])]),
-            },
+            part: Part::new(
+                n2.clone(),
+                vec!["logs".to_owned()],
+                BTreeMap::from([("logs".to_owned(), vec![1])]),
+                &BTreeMap::new(),
+            ),
             reply: QueryReply::read(reply_json.as_bytes()).expect("reply"),
         }];
         let mut lost = vec![Lost::with_no_local(
-            Part {
-                node: n1.clone(),
-                indices: vec!["logs".to_owned()],
-                units: BTreeMap::from([("logs".to_owned(), vec![0])]),
-            },
+            Part::new(
+                n1.clone(),
+                vec!["logs".to_owned()],
+                BTreeMap::from([("logs".to_owned(), vec![0])]),
+                &BTreeMap::new(),
+            ),
             "no_shard_available_action_exception".to_owned(),
             "this node holds no copy of index [logs[0]]".to_owned(),
             vec![("logs".to_owned(), 0)],
@@ -2333,12 +2421,14 @@ mod tests {
             in_sync: vec![n1.clone(), n2.clone(), n3.clone()],
             recovering: Vec::new(),
         }];
+        let empty_filters = BTreeMap::new();
         let again = plan_retry_parts(
             &state,
             &n1,
             &names,
             &copies,
             &BTreeMap::new(),
+            &empty_filters,
             &answered,
             &mut lost,
             0,
@@ -2355,11 +2445,12 @@ mod tests {
     #[test]
     fn sorted_answers_map_each_winner_back_to_its_reporting_node() {
         let make_answer = |node: &str, index: &str, score: f32, tag: i64| Answered {
-            part: Part {
-                node: NodeId::new(node).expect("node"),
-                indices: vec![index.to_owned()],
-                units: BTreeMap::new(),
-            },
+            part: Part::new(
+                NodeId::new(node).expect("node"),
+                vec![index.to_owned()],
+                BTreeMap::new(),
+                &BTreeMap::new(),
+            ),
             reply: QueryReply {
                 context: Some(format!("ctx-{node}")),
                 scroll: None,
@@ -2416,11 +2507,12 @@ mod tests {
 
     fn agg_answer(node: &str, indices: &[&str], units: BTreeMap<String, Vec<u32>>) -> Answered {
         Answered {
-            part: Part {
-                node: NodeId::new(node).expect("node"),
-                indices: indices.iter().map(|s| (*s).to_owned()).collect(),
+            part: Part::new(
+                NodeId::new(node).expect("node"),
+                indices.iter().map(|s| (*s).to_owned()).collect(),
                 units,
-            },
+                &BTreeMap::new(),
+            ),
             reply: QueryReply {
                 context: None,
                 scroll: None,

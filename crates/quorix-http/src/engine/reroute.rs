@@ -70,14 +70,14 @@ impl SingleNodeEngine {
             routing.map(str::to_owned),
             source,
         )?;
-        let neural = self.effective_neural_provider();
+        let neural = self.neural_provider();
         let dropped = if initial.is_some() || final_p.is_some() {
             crate::ingest::PipelineExecutor::execute_chain_with_neural(
                 &state,
                 initial.as_deref(),
                 final_p.as_deref(),
                 &mut doc,
-                Some(neural.as_ref()),
+                neural.as_deref(),
             )?
         } else {
             false
@@ -95,7 +95,7 @@ impl SingleNodeEngine {
                 self.ml_state(),
                 &mut docs,
                 &mut errs,
-                neural.as_ref(),
+                neural.as_deref(),
             );
             if let Some(err) = errs[0].take() {
                 return Err(err);
@@ -149,7 +149,7 @@ impl SingleNodeEngine {
         if groups.is_empty() {
             return results;
         }
-        let neural = self.effective_neural_provider();
+        let neural = self.neural_provider();
         for ((initial, final_p, _sem_hint), idxs) in groups {
             let mut docs: Vec<crate::ingest::IngestDoc> = Vec::with_capacity(idxs.len());
             let mut valid_idxs: Vec<usize> = Vec::with_capacity(idxs.len());
@@ -179,7 +179,7 @@ impl SingleNodeEngine {
                     initial.as_deref(),
                     final_p.as_deref(),
                     &mut docs,
-                    Some(neural.as_ref()),
+                    neural.as_deref(),
                 ) {
                     Ok(errs) => errs,
                     Err(batch_err) => {
@@ -221,7 +221,7 @@ impl SingleNodeEngine {
                     &mut docs,
                     &mut errs,
                     &positions,
-                    neural.as_ref(),
+                    neural.as_deref(),
                 );
             }
             for ((job_idx, doc), err_opt) in valid_idxs.into_iter().zip(docs).zip(errs) {
@@ -289,13 +289,13 @@ impl SingleNodeEngine {
             source,
         )?;
         doc.seed_write_options(opts);
-        let neural = self.effective_neural_provider();
+        let neural = self.neural_provider();
         let dropped = crate::ingest::PipelineExecutor::execute_chain_with_neural(
             &state,
             initial.as_deref(),
             final_p.as_deref(),
             &mut doc,
-            Some(neural.as_ref()),
+            neural.as_deref(),
         )?;
         if dropped {
             return Ok(Some(Rerouted::Dropped(Box::new(WriteOutcome {

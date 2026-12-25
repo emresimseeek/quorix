@@ -604,35 +604,8 @@ fn handle_ml(
             )
         }
         "ml.predict.0" => {
-            let algo = param(ctx, "algorithm_name");
             let model_id = param(ctx, "model_id");
-            if let Ok(mut guard) = state.models.write()
-                && let Some(model) = guard.get_mut(model_id)
-                && let Some(obj) = model.as_object_mut()
-            {
-                let next = obj
-                    .get("predict_count")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0)
-                    + 1;
-                obj.insert("predict_count".to_owned(), json!(next));
-            }
-            ok_json_value(
-                StatusCode::OK,
-                json!({
-                    "algorithm": algo,
-                    "model_id": model_id,
-                    "served_by_node": info.name,
-                    "inference_results": [{
-                        "output": [{
-                            "name": "sentence_embedding",
-                            "data_type": "FLOAT32",
-                            "shape": [4],
-                            "data": [0.1, 0.2, 0.3, 0.4]
-                        }]
-                    }]
-                }),
-            )
+            Err(quorix_search::model_unavailable_error(model_id))
         }
         "ml.train.0" => {
             let algo = param(ctx, "algorithm_name");
@@ -1012,35 +985,18 @@ fn handle_ml(
         }
         "ml.predict_model.0" | "ml.predict_model_stream.0" => {
             let mid = param(ctx, "model_id");
-            let mut guard = state.models.write().map_err(|_| QuorixError::Internal {
-                reason: "models lock poisoned".to_owned(),
-                caused_by: None,
-            })?;
-            let model = guard.get_mut(mid).ok_or_else(|| not_found("model", mid))?;
-            if let Some(obj) = model.as_object_mut() {
-                let next = obj
-                    .get("predict_count")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0)
-                    + 1;
-                obj.insert("predict_count".to_owned(), json!(next));
+            let exists = state
+                .models
+                .read()
+                .map_err(|_| QuorixError::Internal {
+                    reason: "models lock poisoned".to_owned(),
+                    caused_by: None,
+                })?
+                .contains_key(mid);
+            if !exists {
+                return Err(not_found("model", mid));
             }
-            ok_json_value(
-                StatusCode::OK,
-                json!({
-                    "model_id": mid,
-                    "served_by_node": info.name,
-                    "stream": op.ends_with("stream.0"),
-                    "inference_results": [{
-                        "output": [{
-                            "name": "sentence_embedding",
-                            "data_type": "FLOAT32",
-                            "shape": [4],
-                            "data": [0.25, 0.5, 0.75, 1.0]
-                        }]
-                    }]
-                }),
-            )
+            Err(quorix_search::model_unavailable_error(mid))
         }
         "ml.chunk_model.0" | "ml.upload_chunk.0" => {
             let mid = param(ctx, "model_id");

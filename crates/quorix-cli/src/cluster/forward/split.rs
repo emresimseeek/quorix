@@ -17,7 +17,9 @@ use tokio::time::Instant;
 
 use super::http_parts::{node_request, percent_encode, to_response};
 use super::merge::{avg_as_stats, merge_count, merge_field_caps, merge_search};
-use super::placement::{IndexCopies, copies_of, has_alias_filter, read_node, read_node_for_unit};
+use super::placement::{
+    IndexCopies, copies_of, filters_for_indices, has_alias_filter, read_node, read_node_for_unit,
+};
 use super::steps::Search;
 use super::{ForwardingHandler, READ_WAIT, call_node_http, error_of, is_present};
 use crate::cluster::core::ClusterCore;
@@ -46,22 +48,46 @@ impl Kind {
     }
 }
 
-/// Indices (and optional physical shard units for split indices) that one node answers for.
+/// Indices (and optional physical shard units for split indices) that one node answers for,
+/// together with their per-index alias/routing filters. `filters` is private so no caller can
+/// construct a `Part` without supplying filters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Part {
     pub(super) node: NodeId,
     pub(super) indices: Vec<String>,
     /// Selected units per split index (empty for whole indices).
     pub(super) units: BTreeMap<String, Vec<u32>>,
+    /// Per-index alias/routing filters scoped to `indices`.
+    filters: BTreeMap<String, Vec<String>>,
 }
 
 impl Part {
+    pub(super) fn new(
+        node: NodeId,
+        indices: Vec<String>,
+        units: BTreeMap<String, Vec<u32>>,
+        index_filters: &BTreeMap<String, Vec<String>>,
+    ) -> Self {
+        let filters = filters_for_indices(&indices, index_filters);
+        Self {
+            node,
+            indices,
+            units,
+            filters,
+        }
+    }
+
     pub(super) fn from_unit_part(part: super::placement::UnitPart) -> Self {
         Self {
             node: part.node,
             indices: part.indices,
             units: part.units,
+            filters: part.filters,
         }
+    }
+
+    pub(super) fn filters(&self) -> &BTreeMap<String, Vec<String>> {
+        &self.filters
     }
 
     pub(super) fn unit_count(&self) -> u64 {
@@ -84,6 +110,7 @@ fn serves(node: &NodeId, index: &IndexCopies) -> bool {
 /// node serves.
 pub(super) fn assign_parts(
     copies: &[IndexCopies],
+    index_filters: &BTreeMap<String, Vec<String>>,
     me: &NodeId,
     order: &[NodeId],
     usable: impl Fn(&NodeId) -> bool,
@@ -111,11 +138,13 @@ pub(super) fn assign_parts(
             break;
         };
         let (take, keep): (Vec<_>, Vec<_>) = remaining.into_iter().partition(|c| serves(node, c));
-        parts.push(Part {
-            node: node.clone(),
-            indices: take.iter().map(|c| c.name.clone()).collect(),
-            units: BTreeMap::new(),
-        });
+        let indices: Vec<String> = take.iter().map(|c| c.name.clone()).collect();
+        parts.push(Part::new(
+            node.clone(),
+            indices,
+            BTreeMap::new(),
+            index_filters,
+        ));
         remaining = keep;
     }
     (parts, remaining.iter().map(|c| c.name.clone()).collect())
@@ -387,11 +416,11 @@ fn refuse(reason: &str) -> (u16, Value) {
     )
 }
 
-/// Refuses an `_msearch` fallback that splits by index name when an alias carries a filter.
-fn msearch_fallback_allowed(filtered: bool) -> Result<(), (u16, Value)> {
-    if filtered {
+/// Refuses a fallback part carrying alias filters when its target node runs an older version.
+fn fallback_filters_allowed(filtered_on_older_peer: bool) -> Result<(), (u16, Value)> {
+    if filtered_on_older_peer {
         Err(refuse(
-            "a filtered alias cannot be used over indices that live on different nodes",
+            "a filtered alias cannot be used over indices on nodes running an older version",
         ))
     } else {
         Ok(())
@@ -453,8 +482,47 @@ fn unsupported(kind: Kind, body: &Value, query: &str) -> Option<String> {
         .then(|| "[scroll] cannot be used over indices that live on different nodes".to_owned())
 }
 
+fn resolve_filters_for(
+    engine: &quorix_http::SingleNodeEngine,
+    expr: Option<&str>,
+    params: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, Vec<String>>, (u16, Value)> {
+    let ignore = params
+        .get("ignore_unavailable")
+        .is_some_and(|v| v != "false");
+    let allow = params.get("allow_no_indices").is_none_or(|v| v != "false");
+    let mut resolved = engine
+        .resolve_search_targets(expr, ignore, allow)
+        .map_err(|err| {
+            super::steps::error_body(err.status_code(), err.error_type(), &err.to_string())
+        })?;
+    engine
+        .restrict_search_routing(&mut resolved, expr, params)
+        .map_err(|err| {
+            super::steps::error_body(err.status_code(), err.error_type(), &err.to_string())
+        })?;
+    Ok(resolved.index_filters)
+}
+
+fn resolve_field_caps_filters(
+    state: &ClusterState,
+    expr: Option<&str>,
+) -> BTreeMap<String, Vec<String>> {
+    quorix_index::resolve_targets(
+        state,
+        expr,
+        quorix_index::TargetOptions {
+            ignore_unavailable: false,
+            allow_no_indices: true,
+        },
+    )
+    .map(|r| r.index_filters)
+    .unwrap_or_default()
+}
+
 /// Runs a search, count, field caps or validate query request over `parts`, attaching
-/// `x-quorix-search-units` for split unit parts, and merges the answers.
+/// `x-quorix-search-units` for split unit parts and `x-quorix-index-filters` when alias/routing
+/// filters are active, and merges the answers.
 #[allow(clippy::too_many_arguments)]
 async fn run_across_parts(
     core: &Arc<ClusterCore>,
@@ -465,6 +533,7 @@ async fn run_across_parts(
     order: &[String],
     parts: Vec<Part>,
     missing: Vec<(String, u32)>,
+    has_filters: bool,
 ) -> Merged {
     if let Some(reason) = unsupported(kind, body, query) {
         return Err(refuse(&reason));
@@ -475,6 +544,13 @@ async fn run_across_parts(
             json!({"error": {"type": "search_phase_execution_exception",
                 "reason": "all shards failed: no node holds a copy of the indices"}, "status": 503}),
         ));
+    }
+    if has_filters {
+        let state = core.state();
+        let old_peer = parts.iter().any(|part| {
+            !part.filters().is_empty() && !super::steps::speaks_steps(&state, &part.node)
+        });
+        fallback_filters_allowed(old_peer)?;
     }
     let window = super::merge::window_of(query, body);
     let mut node_body = body.clone();
@@ -508,9 +584,20 @@ async fn run_across_parts(
         request.method = if has_body { "POST" } else { "GET" }.to_owned();
         request.path = path;
         request.headers = json_headers(base, "application/json");
-        request
-            .headers
-            .retain(|(k, _)| !k.eq_ignore_ascii_case(quorix_http::remote_search::UNITS_HEADER));
+        request.headers.retain(|(k, _)| {
+            !k.eq_ignore_ascii_case(quorix_http::remote_search::UNITS_HEADER)
+                && !k.eq_ignore_ascii_case(quorix_http::remote_search::FILTERS_HEADER)
+        });
+        if has_filters {
+            let encoded = quorix_http::remote_search::encode_index_filters(part.filters())
+                .map_err(|err| {
+                    super::steps::error_body(err.status_code(), err.error_type(), &err.to_string())
+                })?;
+            request.headers.push((
+                quorix_http::remote_search::FILTERS_HEADER.to_owned(),
+                encoded,
+            ));
+        }
         if !part.units.is_empty()
             && let Ok(encoded) = serde_json::to_string(&part.units)
         {
@@ -621,15 +708,29 @@ async fn run_across(
     query: &str,
     body: &Value,
     copies: &[IndexCopies],
+    index_filters: &BTreeMap<String, Vec<String>>,
 ) -> Merged {
     let me = core.node_id.clone();
     let (parts, missing) = {
         let state = core.state();
-        assign_parts(copies, &me, &state.data_order, |n| is_present(&state, n))
+        assign_parts(copies, index_filters, &me, &state.data_order, |n| {
+            is_present(&state, n)
+        })
     };
     let order: Vec<String> = copies.iter().map(|c| c.name.clone()).collect();
     let missing_units = missing.into_iter().map(|name| (name, 0)).collect();
-    run_across_parts(core, kind, base, query, body, &order, parts, missing_units).await
+    run_across_parts(
+        core,
+        kind,
+        base,
+        query,
+        body,
+        &order,
+        parts,
+        missing_units,
+        !index_filters.is_empty(),
+    )
+    .await
 }
 
 /// What serves a read of some indices.
@@ -868,11 +969,11 @@ impl ForwardingHandler {
         let target = expr
             .map(str::to_owned)
             .or_else(|| ctx.query.extra.get("index").cloned());
-        let (copies, filtered) = {
+        let copies = {
             let state = self.core.state();
             match self.serving(&state, target.as_deref()) {
                 Serving::One(_) => return None,
-                Serving::Nobody(copies) => (copies, has_alias_filter(&state, target.as_deref())),
+                Serving::Nobody(copies) => copies,
             }
         };
         let mut base = node_request(ctx, Self::call_timeout(Instant::now() + READ_WAIT));
@@ -904,13 +1005,9 @@ impl ForwardingHandler {
                                 .to_owned(),
                         });
                     }
-                    if filtered {
-                        return Err(quorix_common::QuorixError::IllegalArgument {
-                            reason: "a filtered alias cannot be used over indices that live on \
-                                     different nodes"
-                                .to_owned(),
-                        });
-                    }
+                    let index_filters =
+                        resolve_filters_for(&runner.engine, search.expr.as_deref(), &search.params)
+                            .map_err(failed_to_error)?;
                     let parsed: Value = if search.body.trim_ascii().is_empty() {
                         json!({})
                     } else {
@@ -926,10 +1023,18 @@ impl ForwardingHandler {
                         .map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v)))
                         .collect::<Vec<_>>()
                         .join("&");
-                    run_across(&runner.core, Kind::Search, &base, &query, &parsed, &copies)
-                        .await
-                        .map(|(value, order)| order.to_json_bytes(&value))
-                        .map_err(failed_to_error)
+                    run_across(
+                        &runner.core,
+                        Kind::Search,
+                        &base,
+                        &query,
+                        &parsed,
+                        &copies,
+                        &index_filters,
+                    )
+                    .await
+                    .map(|(value, order)| order.to_json_bytes(&value))
+                    .map_err(failed_to_error)
                 })
             })
             .await;
@@ -986,12 +1091,16 @@ impl ForwardingHandler {
                 None => {}
             }
         }
-        // The parts go by index name, which would drop the filter of an alias.
-        if !matches!(kind, Kind::FieldCaps | Kind::ValidateQuery) && filtered {
-            let (status, value) =
-                refuse("a filtered alias cannot be used over indices that live on different nodes");
-            return Some(json_response(status, &value));
-        }
+        let index_filters = if matches!(kind, Kind::FieldCaps) {
+            resolve_field_caps_filters(&self.core.state(), expr)
+        } else if matches!(kind, Kind::ValidateQuery) {
+            BTreeMap::new()
+        } else {
+            match resolve_filters_for(&self.engine, expr, &ctx.query.extra) {
+                Ok(filters) => filters,
+                Err((status, value)) => return Some(json_response(status, &value)),
+            }
+        };
         let body: Value = if ctx.body.trim_ascii().is_empty() {
             json!({})
         } else {
@@ -1007,6 +1116,7 @@ impl ForwardingHandler {
                     super::placement::unit_targets_for(&state, &order, &BTreeMap::new());
                 super::placement::assign_unit_parts(
                     &targets,
+                    &index_filters,
                     self.me(),
                     &state.data_order,
                     rotate,
@@ -1018,7 +1128,15 @@ impl ForwardingHandler {
             let parts = parts.into_iter().map(Part::from_unit_part).collect();
             return Some(
                 match run_across_parts(
-                    &self.core, kind, &base, &query, &body, &order, parts, missing,
+                    &self.core,
+                    kind,
+                    &base,
+                    &query,
+                    &body,
+                    &order,
+                    parts,
+                    missing,
+                    !index_filters.is_empty(),
                 )
                 .await
                 {
@@ -1037,7 +1155,7 @@ impl ForwardingHandler {
             };
             return Some(
                 match run_across_parts(
-                    &self.core, kind, &base, &query, &body, &order, parts, missing,
+                    &self.core, kind, &base, &query, &body, &order, parts, missing, false,
                 )
                 .await
                 {
@@ -1053,7 +1171,17 @@ impl ForwardingHandler {
             copies
         };
         Some(
-            match run_across(&self.core, kind, &base, &query, &body, &copies).await {
+            match run_across(
+                &self.core,
+                kind,
+                &base,
+                &query,
+                &body,
+                &copies,
+                &index_filters,
+            )
+            .await
+            {
                 Ok((value, order)) => raw_json_response(200, order.to_json_bytes(&value)),
                 Err((status, value)) => json_response(status, &value),
             },
@@ -1103,6 +1231,11 @@ impl ForwardingHandler {
             );
             return Some(json_response(status, &value));
         }
+        let index_filters =
+            match resolve_filters_for(&self.engine, search.expr.as_deref(), &search.params) {
+                Ok(filters) => filters,
+                Err((status, value)) => return Some(json_response(status, &value)),
+            };
         let body: Value = serde_json::from_slice(&search.body).unwrap_or_else(|_| json!({}));
         let query = search
             .params
@@ -1111,7 +1244,17 @@ impl ForwardingHandler {
             .collect::<Vec<_>>()
             .join("&");
         Some(
-            match run_across(&self.core, Kind::Search, &base, &query, &body, &copies).await {
+            match run_across(
+                &self.core,
+                Kind::Search,
+                &base,
+                &query,
+                &body,
+                &copies,
+                &index_filters,
+            )
+            .await
+            {
                 Ok((value, order)) => raw_json_response(200, order.to_json_bytes(&value)),
                 Err((status, value)) => json_response(status, &value),
             },
@@ -1314,9 +1457,11 @@ impl ForwardingHandler {
             }
             let has_split = super::placement::any_split(&state, &copies);
             if !has_split {
-                let (parts, missing) = assign_parts(&copies, self.me(), &state.data_order, |n| {
-                    is_present(&state, n)
-                });
+                let empty = BTreeMap::new();
+                let (parts, missing) =
+                    assign_parts(&copies, &empty, self.me(), &state.data_order, |n| {
+                        is_present(&state, n)
+                    });
                 (false, BTreeMap::new(), Vec::new(), parts, missing)
             } else {
                 let rotate = self.rotate.fetch_add(1, Ordering::Relaxed);
@@ -1711,7 +1856,7 @@ impl ForwardingHandler {
         enum Route {
             Node(NodeId),
             Pit(String, Value, BTreeMap<String, String>),
-            Across(Vec<IndexCopies>, bool, Value, Box<Search>),
+            Across(Vec<IndexCopies>, Value, Box<Search>),
             Remote(
                 quorix_http::remote_clusters::SplitTargets,
                 BTreeMap<String, String>,
@@ -1795,7 +1940,6 @@ impl ForwardingHandler {
                     Serving::One(node) => Route::Node(node),
                     Serving::Nobody(copies) => Route::Across(
                         copies,
-                        has_alias_filter(&state, expr.as_deref()),
                         body_val,
                         Box::new(Search {
                             expr,
@@ -1869,7 +2013,7 @@ impl ForwardingHandler {
                         .await;
                     stepped.push((position, found));
                 }
-                Route::Across(copies, filtered, body, search) => {
+                Route::Across(copies, body, search) => {
                     if remaining_budget(deadline, Instant::now()).is_none() {
                         stepped.push((position, Err(msearch_deadline_error())));
                         continue;
@@ -1881,11 +2025,17 @@ impl ForwardingHandler {
                         stepped.push((position, found));
                         continue;
                     }
-                    // The fallback splits by index name, which would drop an alias filter.
-                    if let Err(err) = msearch_fallback_allowed(*filtered) {
-                        stepped.push((position, Err(err)));
-                        continue;
-                    }
+                    let index_filters = match resolve_filters_for(
+                        &self.engine,
+                        search.expr.as_deref(),
+                        &search.params,
+                    ) {
+                        Ok(filters) => filters,
+                        Err(err) => {
+                            stepped.push((position, Err(err)));
+                            continue;
+                        }
+                    };
                     // The fallback runs whole searches on every node, which would run a pipeline
                     // once per node instead of once for the request.
                     let names: Vec<String> = copies.iter().map(|c| c.name.clone()).collect();
@@ -1905,8 +2055,16 @@ impl ForwardingHandler {
                             return (position, Err(msearch_deadline_error()));
                         }
                         base.timeout = Self::call_timeout(deadline);
-                        let merged =
-                            run_across(&core, Kind::Search, &base, &query, &body, &copies).await;
+                        let merged = run_across(
+                            &core,
+                            Kind::Search,
+                            &base,
+                            &query,
+                            &body,
+                            &copies,
+                            &index_filters,
+                        )
+                        .await;
                         (position, merged)
                     });
                 }
@@ -2145,8 +2303,8 @@ async fn call_local_kind(
             {
                 let parsed = parse_body(&fwd_body)?;
                 let search = Search {
-                    expr: local_expr,
-                    params: fwd_params,
+                    expr: local_expr.clone(),
+                    params: fwd_params.clone(),
                     body: fwd_body,
                 };
                 if let Some(found) = runner.count_in_steps(base, search, &copies).await {
@@ -2155,6 +2313,14 @@ async fn call_local_kind(
                 parsed
             } else {
                 parse_body(&fwd_body)?
+            };
+            let index_filters = if kind == Kind::FieldCaps {
+                resolve_field_caps_filters(&runner.core.state(), local_expr.as_deref())
+            } else if kind == Kind::ValidateQuery {
+                BTreeMap::new()
+            } else {
+                resolve_filters_for(&runner.engine, local_expr.as_deref(), &fwd_params)
+                    .map_err(failed_to_error)?
             };
             if kind == Kind::FieldCaps
                 && super::placement::any_split(&runner.core.state(), &copies)
@@ -2167,6 +2333,7 @@ async fn call_local_kind(
                         super::placement::unit_targets_for(&state, &order, &BTreeMap::new());
                     super::placement::assign_unit_parts(
                         &targets,
+                        &index_filters,
                         runner.me(),
                         &state.data_order,
                         0,
@@ -2185,6 +2352,7 @@ async fn call_local_kind(
                     &order,
                     parts,
                     missing,
+                    !index_filters.is_empty(),
                 )
                 .await
                 .map(|(value, order)| order.to_json_bytes(&value))
@@ -2208,15 +2376,24 @@ async fn call_local_kind(
                     &order,
                     parts,
                     missing,
+                    false,
                 )
                 .await
                 .map(|(value, order)| order.to_json_bytes(&value))
                 .map_err(failed_to_error);
             }
-            run_across(&runner.core, kind, base, &query, &parsed, &copies)
-                .await
-                .map(|(value, order)| order.to_json_bytes(&value))
-                .map_err(failed_to_error)
+            run_across(
+                &runner.core,
+                kind,
+                base,
+                &query,
+                &parsed,
+                &copies,
+                &index_filters,
+            )
+            .await
+            .map(|(value, order)| order.to_json_bytes(&value))
+            .map_err(failed_to_error)
         }
     }
 }
@@ -2262,8 +2439,10 @@ fn validate_query_parts(
         }
         chosen
     };
+    let empty = BTreeMap::new();
     let (parts, missing) = super::placement::assign_unit_parts(
         &targets,
+        &empty,
         me,
         &state.data_order,
         rotate,
@@ -2327,7 +2506,11 @@ mod tests {
             copies("c", &["n3"]),
         ];
         let order = [n("n1"), n("n2"), n("n3")];
-        let (parts, missing) = assign_parts(&indices, &n("n1"), &order, |_| true);
+        let filters = BTreeMap::from([
+            ("a".to_owned(), vec![r#"{"term":{"k":"k1"}}"#.to_owned()]),
+            ("c".to_owned(), vec![r#"{"term":{"k":"k2"}}"#.to_owned()]),
+        ]);
+        let (parts, missing) = assign_parts(&indices, &filters, &n("n1"), &order, |_| true);
         assert!(missing.is_empty());
         let mut seen: Vec<&str> = parts
             .iter()
@@ -2337,6 +2520,14 @@ mod tests {
         assert_eq!(seen, ["a", "b", "c"]);
         // n3 holds both b and c, so it takes them first; n1 keeps a.
         assert_eq!(parts[0].node, n("n3"));
+        assert_eq!(
+            parts[0].filters(),
+            &BTreeMap::from([("c".to_owned(), vec![r#"{"term":{"k":"k2"}}"#.to_owned()])])
+        );
+        assert_eq!(
+            parts[1].filters(),
+            &BTreeMap::from([("a".to_owned(), vec![r#"{"term":{"k":"k1"}}"#.to_owned()])])
+        );
         assert_eq!(parts.len(), 2);
     }
 
@@ -2344,7 +2535,9 @@ mod tests {
     fn an_index_without_a_usable_node_is_reported() {
         let indices = [copies("a", &["n1"]), copies("b", &["n2"])];
         let order = [n("n1"), n("n2")];
-        let (parts, missing) = assign_parts(&indices, &n("n1"), &order, |node| *node != n("n2"));
+        let empty = BTreeMap::new();
+        let (parts, missing) =
+            assign_parts(&indices, &empty, &n("n1"), &order, |node| *node != n("n2"));
         assert_eq!(parts.len(), 1);
         assert_eq!(missing, ["b"]);
     }
@@ -2353,7 +2546,9 @@ mod tests {
     fn local_node_is_skipped_when_not_usable() {
         let indices = [copies("a", &["n1", "n2"])];
         let order = [n("n1"), n("n2")];
-        let (parts, missing) = assign_parts(&indices, &n("n1"), &order, |node| *node != n("n1"));
+        let empty = BTreeMap::new();
+        let (parts, missing) =
+            assign_parts(&indices, &empty, &n("n1"), &order, |node| *node != n("n1"));
         assert!(missing.is_empty());
         assert_eq!(parts.len(), 1);
         assert_eq!(parts[0].node, n("n2"));
@@ -2492,9 +2687,9 @@ mod tests {
     }
 
     #[test]
-    fn msearch_fallback_refuses_filtered_aliases() {
-        assert_eq!(msearch_fallback_allowed(false), Ok(()));
-        let (status, body) = msearch_fallback_allowed(true).expect_err("filtered alias refused");
+    fn fallback_refuses_filtered_aliases_only_on_older_peers() {
+        assert_eq!(fallback_filters_allowed(false), Ok(()));
+        let (status, body) = fallback_filters_allowed(true).expect_err("older peer refused");
         assert_eq!(status, 400);
         assert_eq!(body["error"]["type"], "illegal_argument_exception");
     }

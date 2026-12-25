@@ -67,16 +67,17 @@ variables such as `-e node.name=a` do not. A node without security refuses to li
 
 ## Compatibility
 
-Answers are compared with a real OpenSearch 3.10.1 node; most requests match, some still differ. Known gaps:
+Answers are compared with a real OpenSearch 3.10.1 node before each release. The main differences; the full list is in the
+[changelog](CHANGELOG.md#known-differences):
 
 - indices created before 1.0.6 are not split over nodes until `POST /{index}/_convert_shards` is run in a cluster; on those unsplit indices, each copy is complete, the same `_id` written with two routings is one document, and `_cat/shards` shows the index document count on every shard
-- index files are Quorix segments, and JVM plugins do not load
-- `histogram` aggregations cannot be sorted by a sub-aggregation
+- index files are Quorix segments: OpenSearch data directories and snapshots are not read (`quorix migrate` copies the data of a running cluster), and JVM plugins do not load
 - Painless leaves out Java classes that scripts rarely need: `Bidi`, `BreakIterator`, `Collator`, `Normalizer`, `AttributedString`,
   `ChoiceFormat`, `MessageFormat`, `Currency`, `Formatter`, `DateTimeFormatterBuilder`, `ZoneRules`, `Spliterator`,
   `Character.UnicodeBlock`, `Character.UnicodeScript`, `StackTraceElement`, and calendars other than ISO; texts of dates and
   numbers know the English names and the signs of common locales
-- searches on indices of a remote cluster (`remote:index`) are refused
+- remote models are registered but not called yet, so `semantic` fields, embedding processors and `neural` queries do not work with a real model; `knn` with your own vectors does
+- searches over remote clusters (`remote:index`) do not support `scroll`, a point in time and `collapse`
 
 Please report differences with the [compatibility label](https://github.com/emresimseeek/quorix/issues?q=label%3Acompatibility).
 

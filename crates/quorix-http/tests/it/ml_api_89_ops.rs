@@ -273,8 +273,15 @@ async fn end_to_end_ml_lifecycle_and_rbac_over_http() {
         &[],
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(pred["model_id"], model_id);
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(pred["error"]["type"], "illegal_argument_exception");
+    let reason = pred["error"]["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains(&format!(
+            "model [{model_id}] cannot be called: this node does not support remote models yet"
+        )),
+        "unexpected reason: {reason}"
+    );
 
     let (st, _) = send(
         addr,

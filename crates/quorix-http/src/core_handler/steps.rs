@@ -111,6 +111,13 @@ impl<'a> Asked<'a> {
             _ => None,
         }
     }
+
+    pub(super) fn index_filters(&self) -> Option<&BTreeMap<String, Vec<String>>> {
+        match self {
+            Self::Query { message, .. } => message.index_filters.as_ref(),
+            Self::Dfs { message } => message.index_filters.as_ref(),
+        }
+    }
 }
 
 /// A search of this node, checked and ready for its query phase.
@@ -1472,11 +1479,11 @@ pub fn apply_response_pipeline(
             hits: docs,
             rag_answer: None,
         };
-        let neural = engine.effective_neural_provider();
+        let neural = engine.neural_provider();
         pipeline.execute_response_processors_with_neural(
             &mut response,
             plan.pipeline_request.as_ref(),
-            Some(neural.as_ref()),
+            neural.as_deref(),
             telemetry.as_mut(),
         )?;
         let mut updated = Vec::with_capacity(response.hits.len());
