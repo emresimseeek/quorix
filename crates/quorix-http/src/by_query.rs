@@ -2767,6 +2767,7 @@ fn send_cluster_batch(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_worker(
     handle: &Handle,
     engine: &SingleNodeEngine,
