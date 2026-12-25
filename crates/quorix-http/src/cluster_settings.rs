@@ -378,6 +378,9 @@ fn check_by_key(key: &str, text: &str) -> QuorixResult<()> {
                 "failed to parse [{text}] as integer for [{key}]"
             ))),
         },
+        other if other.starts_with("cluster.remote.") => {
+            crate::remote_clusters::validate_cluster_setting(other, text)
+        }
         _ => Ok(()),
     }
 }
@@ -486,6 +489,11 @@ fn merge(
                 });
             }
             Some(raw) => {
+                if crate::remote_clusters::is_forbidden_cluster_setting(key) {
+                    return Err(illegal(format!(
+                        "remote cluster setting [{key}] cannot be set through cluster settings; configure it in the node configuration file or environment"
+                    )));
+                }
                 let Some(known) = lookup(key) else {
                     return Err(not_recognized(scope, key));
                 };
@@ -838,6 +846,29 @@ impl SingleNodeEngine {
         {
             self.search_contexts
                 .set_max_open_scroll_contexts(usize::try_from(limit).unwrap_or(0));
+        }
+        let remote_changed = before
+            .persistent
+            .iter()
+            .filter(|(k, _)| k.starts_with("cluster.remote."))
+            .ne(after
+                .persistent
+                .iter()
+                .filter(|(k, _)| k.starts_with("cluster.remote.")))
+            || before
+                .transient
+                .iter()
+                .filter(|(k, _)| k.starts_with("cluster.remote."))
+                .ne(after
+                    .transient
+                    .iter()
+                    .filter(|(k, _)| k.starts_with("cluster.remote.")));
+        if remote_changed {
+            crate::remote_clusters::sync_from_settings(
+                &self.remote_clusters,
+                &self.remote_cluster_runtime,
+                after,
+            );
         }
     }
 

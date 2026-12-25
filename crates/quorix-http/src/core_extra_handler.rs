@@ -295,6 +295,11 @@ fn op_create_pit(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> Qu
         })?;
     crate::keep_alive_limit::check_pit_keep_alive(engine, &keep_alive)?;
     let index = ctx.matched.param("index").map(str::to_owned);
+    if crate::remote_clusters::has_remote_target(index.as_deref()) {
+        return Err(QuorixError::IllegalArgument {
+            reason: "[pit] is not supported over remote clusters".to_owned(),
+        });
+    }
     let resolved = engine.resolve_search_targets(index.as_deref(), false, false)?;
     if resolved.indices.is_empty() {
         return Err(QuorixError::IndexNotFound {

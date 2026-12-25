@@ -114,9 +114,10 @@ pub use dsl::{
     contains_hybrid, parse_minimum_should_match, parse_query_dsl, parse_query_dsl_bytes,
 };
 pub use exec::{
-    DisjunctionStrategy, PreparedShardPlan, QueryExecOptions, QueryExecutionResult,
-    QueryExecutionStats, SearchHit, ShardStatsView, TopKSearchOptions, TopKSearchResult,
-    WindowGate, execute_query_on_segment, execute_query_on_shard, execute_query_to_bitset,
+    DisjunctionStrategy, GlobalDfsStats, GlobalFieldStats, GlobalTermEntry, GlobalTermKeyStats,
+    PreparedShardPlan, QueryExecOptions, QueryExecutionResult, QueryExecutionStats, SearchHit,
+    ShardStatsView, TopKSearchOptions, TopKSearchResult, WindowGate, collect_dfs_needs,
+    execute_query_on_segment, execute_query_on_shard, execute_query_to_bitset,
     execute_top_k_on_segment, execute_top_k_on_shard,
 };
 pub use function_score::{

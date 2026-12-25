@@ -3008,6 +3008,13 @@ impl<F: HttpHandler> HttpHandler for AdminHttpHandler<F> {
                             Err(err) => error_response(&err),
                         };
                     }
+                    if ctx.matched.route.operation_group == "cluster.remote_info" {
+                        return match crate::remote_clusters::op_remote_info_live(&self.engine).await
+                        {
+                            Ok(resp) => resp,
+                            Err(err) => error_response(&err),
+                        };
+                    }
                     if let Some(res) = crate::cluster_extra_handler::dispatch_cluster_extra(
                         &self.engine,
                         &self.info,

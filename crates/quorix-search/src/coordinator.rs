@@ -95,6 +95,18 @@ pub struct QueryAnswer {
     pub timed_out: bool,
 }
 
+/// One sub-query hit returned by [`LocalSearchCoordinator::query_hybrid`] before global
+/// normalization and fusion across nodes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HybridSubqueryHit {
+    /// Position of the index among the [`SearchGroup`]s of this node.
+    pub group: u32,
+    /// Slot in the returned `candidates` vector (deduplication key within this node).
+    pub candidate: u32,
+    /// Raw sub-query relevance score.
+    pub score: f64,
+}
+
 /// What the query step keeps for the fetch step and cannot leave the node.
 #[derive(Default)]
 pub struct QueryState {
@@ -667,23 +679,27 @@ impl LocalSearchCoordinator {
         let mut phase = if unwrap_hybrid_query(&request.query).is_some() {
             self.hybrid_query_phase(segments, shards, analyzers, sec, &eff_cancel)?
         } else {
-            // Scores that use the statistics of all indices read the segments of every index.
-            let all_segments: Vec<&dyn SegmentReader> = if request.dfs_statistics {
-                segments
-                    .iter()
-                    .chain(&request.counted_segments.0)
-                    .map(Arc::as_ref)
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            // Scores that use the statistics of all indices read the segments of every index
+            // unless cluster-wide DFS statistics were already supplied.
+            let all_segments: Vec<&dyn SegmentReader> =
+                if request.dfs_statistics && request.global_stats.is_none() {
+                    segments
+                        .iter()
+                        .chain(&request.counted_segments.0)
+                        .map(Arc::as_ref)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
             let run = |idx: usize| {
                 let (range, request) = &shards[idx];
+                let stats = (request.dfs_statistics && request.global_stats.is_none())
+                    .then_some(all_segments.as_slice());
                 self.query_phase(
                     &segments[range.clone()],
                     &offsets[range.clone()],
                     request,
-                    request.dfs_statistics.then_some(all_segments.as_slice()),
+                    stats,
                     k,
                     analyzers,
                     sec,
@@ -957,6 +973,7 @@ impl LocalSearchCoordinator {
             opts.enable_cbo = request.enable_cbo;
             opts.cancel = Some(eff_cancel);
             opts.stats_segments = stats_segments;
+            opts.global_stats = request.global_stats.as_deref();
 
             let res = match execute_top_k_on_shard(active_query, &seg_refs, opts) {
                 Ok(res) => res,
@@ -998,28 +1015,51 @@ impl LocalSearchCoordinator {
             }
         } else {
             // Concurrent Multi-Segment Path: prepare once, fan out per segment on PoolKind::Search.
-            let plan = Arc::new(PreparedShardPlan::prepare_with_stats(
-                active_query,
-                &seg_refs,
-                stats_segments.unwrap_or(&seg_refs),
-                sec,
-                analyzers,
-                QueryExecOptions {
-                    bm25: request.bm25,
-                    enable_cbo: request.enable_cbo,
-                },
-            )?);
-
-            // An explanation shows the clauses as the request has them.
-            let explain_plan = if request.explain {
-                Some(Arc::new(PreparedShardPlan::prepare_unfolded(
+            let plan = Arc::new(match request.global_stats.as_deref() {
+                Some(global) => PreparedShardPlan::prepare_with_global_stats(
+                    active_query,
+                    &seg_refs,
+                    global,
+                    sec,
+                    analyzers,
+                    QueryExecOptions {
+                        bm25: request.bm25,
+                        enable_cbo: request.enable_cbo,
+                    },
+                )?,
+                None => PreparedShardPlan::prepare_with_stats(
                     active_query,
                     &seg_refs,
                     stats_segments.unwrap_or(&seg_refs),
                     sec,
                     analyzers,
-                    request.bm25,
-                )?))
+                    QueryExecOptions {
+                        bm25: request.bm25,
+                        enable_cbo: request.enable_cbo,
+                    },
+                )?,
+            });
+
+            // An explanation shows the clauses as the request has them.
+            let explain_plan = if request.explain {
+                Some(Arc::new(match request.global_stats.as_deref() {
+                    Some(global) => PreparedShardPlan::prepare_unfolded_with_global_stats(
+                        active_query,
+                        &seg_refs,
+                        global,
+                        sec,
+                        analyzers,
+                        request.bm25,
+                    )?,
+                    None => PreparedShardPlan::prepare_unfolded(
+                        active_query,
+                        &seg_refs,
+                        stats_segments.unwrap_or(&seg_refs),
+                        sec,
+                        analyzers,
+                        request.bm25,
+                    )?,
+                }))
             } else {
                 None
             };
@@ -1491,6 +1531,173 @@ impl LocalSearchCoordinator {
             count: total,
             timed_out: false,
         })
+    }
+
+    /// Records the fields and `(field, term)` pairs whose statistics `request` needs on
+    /// `segments` during `dfs_query_then_fetch`.
+    pub fn collect_dfs_needs(
+        &self,
+        segments: &[Arc<dyn SegmentReader>],
+        request: &SearchRequest,
+        analyzers: &AnalyzerRegistry,
+        sec: &SecurityContext,
+    ) -> QuorixResult<(Vec<String>, Vec<(String, Vec<u8>)>)> {
+        let graph_request;
+        let request = match quorix_query::graph_match::expand_graph_queries(
+            &request.query,
+            analyzers,
+            &|field| {
+                segments.iter().find_map(|seg| {
+                    let fid = seg.field_id_by_name(field, sec)?;
+                    seg.field_info(fid, sec)?.analyzer.clone()
+                })
+            },
+        ) {
+            Some(query) => {
+                graph_request = SearchRequest {
+                    query,
+                    ..request.clone()
+                };
+                &graph_request
+            }
+            None => request,
+        };
+        if !request.derived.is_empty()
+            && crate::derived::derived_query_field(&request.query, &request.derived).is_some()
+        {
+            // Derived queries rewrite to `IdsQuery`, which reads no BM25 statistics.
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let seg_refs: Vec<&dyn SegmentReader> = segments.iter().map(Arc::as_ref).collect();
+        quorix_query::collect_dfs_needs(
+            &request.query,
+            &seg_refs,
+            sec,
+            analyzers,
+            QueryExecOptions {
+                bm25: request.bm25,
+                enable_cbo: request.enable_cbo,
+            },
+            request.explain,
+        )
+    }
+
+    /// Runs each sub-query of a `hybrid` query independently on this node without normalizing or
+    /// fusing, returning deduplicated candidates and per-sub-query hit lists for the coordinating
+    /// node to normalize and fuse across all indices.
+    pub fn query_hybrid(
+        &self,
+        segments: &[Arc<dyn SegmentReader>],
+        groups: &[SearchGroup],
+        analyzers: &AnalyzerRegistry,
+        sec: &SecurityContext,
+        cancel: CancellationToken,
+        fetch_depth: usize,
+    ) -> QuorixResult<(Vec<Candidate>, Vec<Vec<HybridSubqueryHit>>, QueryState)> {
+        let shards = shards_of(groups);
+        let mut parts = Vec::with_capacity(shards.len());
+        for (range, request) in &shards {
+            if let Some((hybrid, wrapper_filters)) = unwrap_hybrid_query(&request.query) {
+                hybrid.validate()?;
+                let shared_filter = combine_filters(hybrid.filter.as_deref(), &wrapper_filters);
+                parts.push((range.clone(), *request, hybrid, shared_filter));
+            }
+        }
+        let Some(&(_, first_request, _, _)) = parts.first() else {
+            return Err(QuorixError::Internal {
+                reason: "a hybrid search needs a hybrid query for every index".to_owned(),
+                caused_by: None,
+            });
+        };
+        let num_queries = parts
+            .iter()
+            .map(|(_, _, h, _)| h.queries.len())
+            .max()
+            .unwrap_or(0);
+        let depth = fetch_depth.max(1);
+        let has_sort = !first_request.sort.is_empty();
+        let mut candidates: Vec<Candidate> = Vec::new();
+        let mut cand_map: hashbrown::HashMap<(usize, u32), u32> = hashbrown::HashMap::new();
+        let mut subqueries: Vec<Vec<HybridSubqueryHit>> = Vec::with_capacity(num_queries);
+
+        for position in 0..num_queries {
+            let mut hits: Vec<HybridSubqueryHit> = Vec::new();
+            for (group_idx, (range, request, hybrid, shared_filter)) in parts.iter().enumerate() {
+                cancel.check()?;
+                let Some(sub_query) = hybrid.queries.get(position) else {
+                    continue;
+                };
+                let seg_refs: Vec<&dyn SegmentReader> =
+                    segments[range.clone()].iter().map(Arc::as_ref).collect();
+                let pushed = push_down_hybrid_filter(sub_query, shared_filter.as_ref());
+                let mut opts = TopKSearchOptions::new(analyzers, sec);
+                opts.from = 0;
+                opts.size = depth;
+                opts.track_total_hits = TrackTotalHits::Count(depth as u64);
+                opts.bm25 = request.bm25;
+                opts.enable_cbo = request.enable_cbo;
+                opts.cancel = Some(&cancel);
+                let res = execute_top_k_on_shard(&pushed, &seg_refs, opts)?;
+                for h in res.hits {
+                    let global_seg = h.segment_index + range.start;
+                    let key = (global_seg, h.doc_id);
+                    let candidate = match cand_map.get(&key) {
+                        Some(&id) => id,
+                        None => {
+                            let id = u32::try_from(candidates.len()).unwrap_or(u32::MAX);
+                            candidates.push(Candidate {
+                                doc: DocRef {
+                                    group: u32::try_from(group_idx).unwrap_or(u32::MAX),
+                                    segment: segments[global_seg].segment_ulid(),
+                                    doc_id: h.doc_id,
+                                },
+                                score: h.score,
+                                sort_keys: if has_sort {
+                                    vec![SortValue::Score(h.score)]
+                                } else {
+                                    Vec::new()
+                                },
+                                rescore_trace: None,
+                            });
+                            cand_map.insert(key, id);
+                            id
+                        }
+                    };
+                    hits.push(HybridSubqueryHit {
+                        group: u32::try_from(group_idx).unwrap_or(u32::MAX),
+                        candidate,
+                        score: f64::from(h.score),
+                    });
+                }
+            }
+            hits.sort_by(|a, b| {
+                b.score
+                    .total_cmp(&a.score)
+                    .then_with(|| a.group.cmp(&b.group))
+                    .then_with(|| a.candidate.cmp(&b.candidate))
+            });
+            hits.truncate(depth);
+            subqueries.push(hits);
+        }
+
+        let mut explain_plans = Vec::with_capacity(shards.len());
+        for (range, request) in &shards {
+            explain_plans.push(if request.explain && !candidates.is_empty() {
+                let seg_refs: Vec<&dyn SegmentReader> =
+                    segments[range.clone()].iter().map(Arc::as_ref).collect();
+                Some(Arc::new(PreparedShardPlan::prepare_unfolded(
+                    &request.query,
+                    &seg_refs,
+                    &seg_refs,
+                    sec,
+                    analyzers,
+                    request.bm25,
+                )?))
+            } else {
+                None
+            });
+        }
+        Ok((candidates, subqueries, QueryState { explain_plans }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2109,7 +2316,7 @@ fn merge_query_phases(
 
 /// Extracts a `HybridQuery` directly or when wrapped in a simple `bool.must` + `bool.filter`
 /// (e.g., `post_filter` or alias filter wrapper).
-fn unwrap_hybrid_query(query: &Query) -> Option<(&HybridQuery, Vec<Query>)> {
+pub fn unwrap_hybrid_query(query: &Query) -> Option<(&HybridQuery, Vec<Query>)> {
     match query {
         Query::Hybrid(h) => Some((h, Vec::new())),
         Query::Bool(b)

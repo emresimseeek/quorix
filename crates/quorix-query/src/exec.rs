@@ -5,7 +5,8 @@
 //! All segment accesses flow through [`SegmentReader`] with `&SecurityContext` so tombstones
 //! (`.del`), DLS, and FLS are enforced fail-closed at the storage boundary.
 
-use std::collections::{HashMap, VecDeque};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -21,6 +22,7 @@ use quorix_index::{
 };
 use quorix_vector::{DistanceMetric, FilteredSearchParams, RadialConstraint};
 use roaring::RoaringBitmap;
+use serde::{Deserialize, Serialize};
 
 use crate::automaton::{RewriteMode, compile_regexp, compile_wildcard, expand_fuzzy_terms};
 use crate::batch::{ActiveDocIds, MICRO_BATCH_DOCS, MICRO_BATCH_WORDS, ScoreBuffer, SelectionMask};
@@ -139,6 +141,401 @@ fn lookup_seg_term_meta(
     .copied()
 }
 
+/// Serialisable per-field collection statistics split by scoring mode so mixed mappings match
+/// single-node [`ShardStatsView`] semantics for `dfs_query_then_fetch`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlobalFieldStats {
+    /// Sum of `doc_count` across segments where the field is text-scored.
+    #[serde(default)]
+    pub text_doc_count: u64,
+    /// Sum of `sum_total_term_freq` across text-scored segments.
+    #[serde(default)]
+    pub text_sum_total_term_freq: u64,
+    /// Sum of `doc_count` across segments where the field is constant-scored.
+    #[serde(default)]
+    pub const_doc_count: u64,
+    /// Sum of `sum_total_term_freq` across constant-scored segments.
+    #[serde(default)]
+    pub const_sum_total_term_freq: u64,
+    /// Whether at least one segment maps this field as text-scored.
+    #[serde(default)]
+    pub has_text: bool,
+    /// Whether at least one segment maps this field as constant-scored.
+    #[serde(default)]
+    pub has_constant: bool,
+    /// Whether at least one text segment returned `field_bm25_stats`.
+    #[serde(default)]
+    pub has_text_bm25: bool,
+    /// Whether at least one segment returned `field_bm25_stats`.
+    #[serde(default)]
+    pub has_bm25_stats: bool,
+    /// Live document count across `boolean` segments (clamped per segment to `max_doc`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boolean_doc_count: Option<u64>,
+    /// Summed document frequencies across hidden join link segments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join_link_doc_count: Option<u64>,
+    /// First text segment's similarity string (when non-default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_similarity: Option<String>,
+    /// First segment's similarity string regardless of scoring mode (when non-default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_similarity: Option<String>,
+}
+
+/// Serialisable per-(field, term) frequencies split by scoring mode.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlobalTermEntry {
+    /// Document frequency across text-scored segments.
+    #[serde(default)]
+    pub text_doc_freq: u64,
+    /// Total term frequency across text-scored segments.
+    #[serde(default)]
+    pub text_total_term_freq: u64,
+    /// Document frequency across constant-scored segments.
+    #[serde(default)]
+    pub const_doc_freq: u64,
+    /// Total term frequency across constant-scored segments.
+    #[serde(default)]
+    pub const_total_term_freq: u64,
+}
+
+impl GlobalTermEntry {
+    fn is_zero(&self) -> bool {
+        self.text_doc_freq == 0
+            && self.text_total_term_freq == 0
+            && self.const_doc_freq == 0
+            && self.const_total_term_freq == 0
+    }
+
+    fn merge_from(&mut self, other: &Self) {
+        self.text_doc_freq = self.text_doc_freq.saturating_add(other.text_doc_freq);
+        self.text_total_term_freq = self
+            .text_total_term_freq
+            .saturating_add(other.text_total_term_freq);
+        self.const_doc_freq = self.const_doc_freq.saturating_add(other.const_doc_freq);
+        self.const_total_term_freq = self
+            .const_total_term_freq
+            .saturating_add(other.const_total_term_freq);
+    }
+}
+
+/// One `(field, term)` statistics entry in [`GlobalDfsStats`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlobalTermKeyStats {
+    /// Field name.
+    pub field: String,
+    /// Raw term bytes.
+    pub term: Vec<u8>,
+    /// Aggregated frequencies split by scoring mode.
+    pub stats: GlobalTermEntry,
+}
+
+/// Serialisable cluster-wide DFS statistics sent in `QueryStep` for `dfs_query_then_fetch`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlobalDfsStats {
+    /// Sum of `max_doc` across all participating segments.
+    #[serde(default)]
+    pub max_doc: u64,
+    /// Sum of root document counts (excluding nested children) across all participating segments.
+    #[serde(default)]
+    pub root_doc_count: u64,
+    /// Per-field collection stats keyed by field name.
+    #[serde(default)]
+    pub fields: BTreeMap<String, GlobalFieldStats>,
+    /// Per-term stats in deterministic `(field, term)` order; zero entries are omitted.
+    #[serde(default)]
+    pub terms: Vec<GlobalTermKeyStats>,
+}
+
+impl GlobalDfsStats {
+    /// Collects field and term statistics for `fields` and `terms` across `segments` scoped to
+    /// `sec`. Pass `include_doc_counts = false` for follow-up fill rounds so `max_doc` and
+    /// `root_doc_count` are not double-counted when merged.
+    pub fn collect_from_segments(
+        segments: &[&dyn SegmentReader],
+        sec: &SecurityContext,
+        fields: &[String],
+        terms: &[(String, Vec<u8>)],
+        include_doc_counts: bool,
+    ) -> QuorixResult<Self> {
+        let mut out = Self::default();
+        if include_doc_counts {
+            let priv_token =
+                InternalSystemPrivilege::acquire_audited_internal("quorix-query::shard_stats");
+            out.max_doc = segments
+                .iter()
+                .map(|seg| u64::from(seg.doc_count_internal(&priv_token)))
+                .sum();
+            out.root_doc_count = segments
+                .iter()
+                .map(|seg| {
+                    if let Some(bj) = seg.block_join(sec)
+                        && let Some(pb) = bj.parent_bitset(0)
+                    {
+                        u64::from(pb.as_view().count_ones())
+                    } else {
+                        u64::from(seg.doc_count_internal(&priv_token))
+                    }
+                })
+                .sum();
+        }
+        let unique_fields: BTreeSet<&str> = fields
+            .iter()
+            .map(String::as_str)
+            .chain(terms.iter().map(|(field, _)| field.as_str()))
+            .collect();
+        for field in unique_fields {
+            let mut entry = GlobalFieldStats::default();
+            let mut saw_field = false;
+            let is_join_link = is_join_link_field(field);
+            for seg in segments {
+                let Some(fid) = seg.field_id_by_name(field, sec) else {
+                    continue;
+                };
+                saw_field = true;
+                let info = seg.field_info(fid, sec);
+                let is_const = info
+                    .as_ref()
+                    .is_some_and(|i| is_constant_score_field_type(&i.field_type));
+                let is_boolean = info.as_ref().is_some_and(|i| i.field_type == "boolean");
+                let info_sim = info.as_ref().and_then(|i| i.similarity.as_deref());
+                if is_const {
+                    entry.has_constant = true;
+                } else {
+                    entry.has_text = true;
+                }
+                if let Some(stats) = seg.field_bm25_stats(fid, sec) {
+                    if !entry.has_bm25_stats {
+                        entry.has_bm25_stats = true;
+                        entry.first_similarity = info_sim.map(str::to_owned);
+                    }
+                    if is_const {
+                        entry.const_doc_count =
+                            entry.const_doc_count.saturating_add(stats.doc_count);
+                        entry.const_sum_total_term_freq = entry
+                            .const_sum_total_term_freq
+                            .saturating_add(stats.sum_total_term_freq);
+                    } else {
+                        if !entry.has_text_bm25 {
+                            entry.has_text_bm25 = true;
+                            entry.text_similarity = info_sim.map(str::to_owned);
+                        }
+                        entry.text_doc_count = entry.text_doc_count.saturating_add(stats.doc_count);
+                        entry.text_sum_total_term_freq = entry
+                            .text_sum_total_term_freq
+                            .saturating_add(stats.sum_total_term_freq);
+                    }
+                }
+                if is_boolean {
+                    let mut seg_docs = 0_u64;
+                    if let Some(dict) = seg.term_dict(fid, sec) {
+                        for term in [b"true".as_slice(), b"false".as_slice()] {
+                            if let Some(meta) = dict.seek_exact(term)? {
+                                seg_docs = seg_docs.saturating_add(u64::from(meta.doc_freq));
+                            }
+                        }
+                    }
+                    let seg_max_doc = u64::from(seg.effective_live_docs(sec).max_doc());
+                    let prev = entry.boolean_doc_count.unwrap_or(0);
+                    entry.boolean_doc_count = Some(prev.saturating_add(seg_docs.min(seg_max_doc)));
+                }
+                if is_join_link && let Some(dict) = seg.term_dict(fid, sec) {
+                    let mut total = entry.join_link_doc_count.unwrap_or(0);
+                    let mut iter = dict.iter_all();
+                    while let Some((_, meta)) = iter.next_ref()? {
+                        total = total.saturating_add(u64::from(meta.doc_freq));
+                    }
+                    entry.join_link_doc_count = Some(total);
+                }
+            }
+            if saw_field {
+                out.fields.insert(field.to_owned(), entry);
+            }
+        }
+        let mut term_map: BTreeMap<(String, Vec<u8>), GlobalTermEntry> = BTreeMap::new();
+        for (field, term) in terms {
+            let key = (field.clone(), term.clone());
+            if term_map.contains_key(&key) {
+                continue;
+            }
+            let mut stats = GlobalTermEntry::default();
+            for seg in segments {
+                let Some(fid) = seg.field_id_by_name(field, sec) else {
+                    continue;
+                };
+                let is_const = seg
+                    .field_info(fid, sec)
+                    .is_some_and(|i| is_constant_score_field_type(&i.field_type));
+                let Some(dict) = seg.term_dict(fid, sec) else {
+                    continue;
+                };
+                if let Some(meta) = dict.seek_exact(term)? {
+                    if is_const {
+                        stats.const_doc_freq = stats
+                            .const_doc_freq
+                            .saturating_add(u64::from(meta.doc_freq));
+                        stats.const_total_term_freq = stats
+                            .const_total_term_freq
+                            .saturating_add(meta.total_term_freq);
+                    } else {
+                        stats.text_doc_freq =
+                            stats.text_doc_freq.saturating_add(u64::from(meta.doc_freq));
+                        stats.text_total_term_freq = stats
+                            .text_total_term_freq
+                            .saturating_add(meta.total_term_freq);
+                    }
+                }
+            }
+            if !stats.is_zero() {
+                term_map.insert(key, stats);
+            }
+        }
+        out.terms = term_map
+            .into_iter()
+            .map(|((field, term), stats)| GlobalTermKeyStats { field, term, stats })
+            .collect();
+        Ok(out)
+    }
+
+    /// Merges another node's full DFS reply, including `max_doc` and `root_doc_count`.
+    pub fn merge_node(&mut self, other: &Self) {
+        self.max_doc = self.max_doc.saturating_add(other.max_doc);
+        self.root_doc_count = self.root_doc_count.saturating_add(other.root_doc_count);
+        self.merge_stats_only(other);
+    }
+
+    /// Merges only field and term statistics from `other` (used for follow-up fill replies).
+    pub fn merge_stats_only(&mut self, other: &Self) {
+        for (field, incoming) in &other.fields {
+            let entry = self.fields.entry(field.clone()).or_default();
+            if !entry.has_bm25_stats && incoming.has_bm25_stats {
+                entry.has_bm25_stats = true;
+                entry
+                    .first_similarity
+                    .clone_from(&incoming.first_similarity);
+            }
+            if !entry.has_text_bm25 && incoming.has_text_bm25 {
+                entry.has_text_bm25 = true;
+                entry.text_similarity.clone_from(&incoming.text_similarity);
+            }
+            entry.has_text |= incoming.has_text;
+            entry.has_constant |= incoming.has_constant;
+            entry.text_doc_count = entry.text_doc_count.saturating_add(incoming.text_doc_count);
+            entry.text_sum_total_term_freq = entry
+                .text_sum_total_term_freq
+                .saturating_add(incoming.text_sum_total_term_freq);
+            entry.const_doc_count = entry
+                .const_doc_count
+                .saturating_add(incoming.const_doc_count);
+            entry.const_sum_total_term_freq = entry
+                .const_sum_total_term_freq
+                .saturating_add(incoming.const_sum_total_term_freq);
+            if let Some(count) = incoming.boolean_doc_count {
+                let prev = entry.boolean_doc_count.unwrap_or(0);
+                entry.boolean_doc_count = Some(prev.saturating_add(count));
+            }
+            if let Some(count) = incoming.join_link_doc_count {
+                let prev = entry.join_link_doc_count.unwrap_or(0);
+                entry.join_link_doc_count = Some(prev.saturating_add(count));
+            }
+        }
+        if other.terms.is_empty() {
+            return;
+        }
+        let mut merged: BTreeMap<(String, Vec<u8>), GlobalTermEntry> =
+            std::mem::take(&mut self.terms)
+                .into_iter()
+                .map(|item| ((item.field, item.term), item.stats))
+                .collect();
+        for item in &other.terms {
+            merged
+                .entry((item.field.clone(), item.term.clone()))
+                .or_default()
+                .merge_from(&item.stats);
+        }
+        self.terms = merged
+            .into_iter()
+            .filter(|(_, stats)| !stats.is_zero())
+            .map(|((field, term), stats)| GlobalTermKeyStats { field, term, stats })
+            .collect();
+    }
+}
+
+#[derive(Default)]
+struct DfsNeedsRecorder {
+    fields: BTreeSet<String>,
+    terms: BTreeSet<(String, Vec<u8>)>,
+}
+
+impl DfsNeedsRecorder {
+    fn record_field(&mut self, field: &str) {
+        if !self.fields.contains(field) {
+            self.fields.insert(field.to_owned());
+        }
+    }
+
+    fn record_term(&mut self, field: &str, term: &[u8]) {
+        self.record_field(field);
+        let key = (field.to_owned(), term.to_vec());
+        self.terms.insert(key);
+    }
+}
+
+/// Records every field and `(field, term)` whose statistics `query` reads on `segments`.
+pub fn collect_dfs_needs(
+    query: &Query,
+    segments: &[&dyn SegmentReader],
+    sec: &SecurityContext,
+    analyzers: &AnalyzerRegistry,
+    options: QueryExecOptions,
+    include_unfolded: bool,
+) -> QuorixResult<(Vec<String>, Vec<(String, Vec<u8>)>)> {
+    let recorder = RefCell::new(DfsNeedsRecorder::default());
+    let mut shard_stats = ShardStatsView::from_segments(segments, sec).with_recorder(&recorder);
+    shard_stats.bm25 = options.bm25;
+    let optimized = if options.enable_cbo {
+        optimize_query(query.clone(), &shard_stats)
+    } else {
+        query.clone()
+    };
+    let plan = fold_plan_boosts(
+        lower_multi_field_queries(optimized, &mut shard_stats, segments, sec, analyzers)?,
+        segments,
+        sec,
+        analyzers,
+    );
+    let mut field_stat_cache = HashMap::new();
+    let mut term_stat_cache = HashMap::new();
+    collect_plan_stats(
+        &plan,
+        &mut shard_stats,
+        segments,
+        sec,
+        analyzers,
+        &mut field_stat_cache,
+        &mut term_stat_cache,
+    )?;
+    if include_unfolded {
+        let unfolded =
+            lower_multi_field_queries(query.clone(), &mut shard_stats, segments, sec, analyzers)?;
+        collect_plan_stats(
+            &unfolded,
+            &mut shard_stats,
+            segments,
+            sec,
+            analyzers,
+            &mut field_stat_cache,
+            &mut term_stat_cache,
+        )?;
+    }
+    let recorded = recorder.into_inner();
+    Ok((
+        recorded.fields.into_iter().collect(),
+        recorded.terms.into_iter().collect(),
+    ))
+}
+
 /// Shard-level field and term statistics aggregated across all segments in a shard.
 ///
 /// Mirrors Lucene `IndexReader` semantics via [`ShardFieldStats::from_segment_stats`] so BM25
@@ -156,6 +553,10 @@ pub struct ShardStatsView<'a> {
     /// Segments whose mapping decides the similarity of a field, when the statistics come from
     /// more indices than the ones that are scored.
     similarity_segments: Vec<&'a dyn SegmentReader>,
+    /// Pre-collected cluster-wide statistics when executing `dfs_query_then_fetch` across nodes.
+    global: Option<&'a GlobalDfsStats>,
+    global_terms: FastHashMap<(String, Vec<u8>), GlobalTermEntry>,
+    recorder: Option<&'a RefCell<DfsNeedsRecorder>>,
     /// Occurrences of the term the last document frequency lookup was for.
     last_term_total_freq: u64,
     /// Scoring parameters of the query that is being lowered, for the joins it resolves.
@@ -166,6 +567,7 @@ impl std::fmt::Debug for ShardStatsView<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ShardStatsView")
             .field("segment_count", &self.segments.len())
+            .field("global", &self.global.is_some())
             .field("max_doc", &self.max_doc)
             .field("root_doc_count", &self.root_doc_count)
             .field("cached_fields", &self.field_stats.len())
@@ -204,8 +606,57 @@ impl<'a> ShardStatsView<'a> {
             seg_term_metas: FastHashMap::new(),
             every_field_type: false,
             similarity_segments: Vec::new(),
+            global: None,
+            global_terms: FastHashMap::new(),
+            recorder: None,
             last_term_total_freq: 0,
             bm25: Bm25Params::default(),
+        }
+    }
+
+    /// Creates a view backed by pre-collected cluster-wide [`GlobalDfsStats`], keeping local
+    /// `segments` only for per-field similarity lookup.
+    #[must_use]
+    pub fn from_global_stats(
+        segments: &[&'a dyn SegmentReader],
+        sec: &'a SecurityContext,
+        global: &'a GlobalDfsStats,
+    ) -> Self {
+        let mut global_terms = FastHashMap::with_capacity(global.terms.len());
+        for item in &global.terms {
+            global_terms.insert((item.field.clone(), item.term.clone()), item.stats.clone());
+        }
+        Self {
+            segments: Vec::new(),
+            sec,
+            max_doc: global.max_doc,
+            root_doc_count: global.root_doc_count,
+            field_stats: FastHashMap::new(),
+            seg_term_metas: FastHashMap::new(),
+            every_field_type: false,
+            similarity_segments: segments.to_vec(),
+            global: Some(global),
+            global_terms,
+            recorder: None,
+            last_term_total_freq: 0,
+            bm25: Bm25Params::default(),
+        }
+    }
+
+    fn with_recorder(mut self, recorder: &'a RefCell<DfsNeedsRecorder>) -> Self {
+        self.recorder = Some(recorder);
+        self
+    }
+
+    fn record_field(&self, field: &str) {
+        if let Some(recorder) = self.recorder {
+            recorder.borrow_mut().record_field(field);
+        }
+    }
+
+    fn record_term(&self, field: &str, term: &[u8]) {
+        if let Some(recorder) = self.recorder {
+            recorder.borrow_mut().record_term(field, term);
         }
     }
 
@@ -224,10 +675,54 @@ impl<'a> ShardStatsView<'a> {
 
     /// Returns aggregated shard-level [`ShardFieldStats`] for `field`, caching the result.
     pub fn field_stats(&mut self, field: &str) -> ShardFieldStats {
+        self.record_field(field);
         if !self.every_field_type
             && let Some(&cached) = self.field_stats.get(field)
         {
             return cached;
+        }
+        if let Some(global) = self.global {
+            let entry = global.fields.get(field);
+            let mixed = self.mixed_scoring(field);
+            let (doc_count, sum_ttf) = match entry {
+                Some(e) if mixed => (e.text_doc_count, e.text_sum_total_term_freq),
+                Some(e) => (
+                    e.text_doc_count.saturating_add(e.const_doc_count),
+                    e.text_sum_total_term_freq
+                        .saturating_add(e.const_sum_total_term_freq),
+                ),
+                None => (0, 0),
+            };
+            let mut similarity = crate::bm25::FieldSimilarity::default();
+            let mut similarity_set = false;
+            for seg in &self.similarity_segments {
+                if let Some(fid) = seg.field_id_by_name(field, self.sec) {
+                    similarity_set = true;
+                    if let Some(text) = seg
+                        .field_info(fid, self.sec)
+                        .and_then(|info| info.similarity.as_deref())
+                    {
+                        similarity = crate::bm25::FieldSimilarity::from_segment_string(text);
+                    }
+                    break;
+                }
+            }
+            if !similarity_set
+                && let Some(e) = entry
+                && let Some(text) = if mixed {
+                    e.text_similarity.as_deref()
+                } else {
+                    e.first_similarity.as_deref()
+                }
+            {
+                similarity = crate::bm25::FieldSimilarity::from_segment_string(text);
+            }
+            let agg = ShardFieldStats::new(doc_count, i64::try_from(sum_ttf).unwrap_or(i64::MAX))
+                .with_similarity(similarity);
+            if !self.every_field_type {
+                self.field_stats.insert(field.to_owned(), agg);
+            }
+            return agg;
         }
         let mixed = self.mixed_scoring(field);
         let mut per_seg = Vec::with_capacity(self.segments.len());
@@ -277,8 +772,17 @@ impl<'a> ShardStatsView<'a> {
     /// constant (`keyword`, numbers, dates) in others. The constant ones take no part in the
     /// statistics of scored terms then: neither their documents nor their terms count.
     fn mixed_scoring(&self, field: &str) -> bool {
+        if self.every_field_type {
+            return false;
+        }
+        if let Some(global) = self.global {
+            return global
+                .fields
+                .get(field)
+                .is_some_and(|e| e.has_text && e.has_constant);
+        }
         // Only segments of several indices can map a field differently.
-        if self.similarity_segments.is_empty() || self.every_field_type {
+        if self.similarity_segments.is_empty() {
             return false;
         }
         let (mut text, mut constant) = (false, false);
@@ -315,6 +819,23 @@ impl<'a> ShardStatsView<'a> {
 
     /// Documents with the term and occurrences of the term in all segments.
     pub fn term_freqs_exact(&self, field: &str, term: &[u8]) -> QuorixResult<(u64, u64)> {
+        self.record_term(field, term);
+        if self.global.is_some() {
+            let mixed = self.mixed_scoring(field);
+            let Some(stats) = self.global_terms.get(&(field.to_owned(), term.to_vec())) else {
+                return Ok((0, 0));
+            };
+            return Ok(if mixed {
+                (stats.text_doc_freq, stats.text_total_term_freq)
+            } else {
+                (
+                    stats.text_doc_freq.saturating_add(stats.const_doc_freq),
+                    stats
+                        .text_total_term_freq
+                        .saturating_add(stats.const_total_term_freq),
+                )
+            });
+        }
         let mixed = self.mixed_scoring(field);
         let mut total = 0_u64;
         let mut total_freq = 0_u64;
@@ -336,7 +857,35 @@ impl<'a> ShardStatsView<'a> {
         Ok((total, total_freq))
     }
 
+    /// Returns the shared document frequency across all segments for multi-term rewrites, or
+    /// `None` when the local segments already match the statistics scope.
+    pub(crate) fn shared_doc_freq_for(
+        &self,
+        field: &str,
+        term: &str,
+        local_segments: &[&dyn SegmentReader],
+    ) -> QuorixResult<Option<u64>> {
+        self.record_term(field, term.as_bytes());
+        if self.global.is_some() {
+            let df = self
+                .global_terms
+                .get(&(field.to_owned(), term.as_bytes().to_vec()))
+                .map_or(0, |s| s.text_doc_freq.saturating_add(s.const_doc_freq));
+            return Ok(Some(df));
+        }
+        if self.segments.len() == local_segments.len() {
+            return Ok(None);
+        }
+        crate::multi_term::shared_doc_freq(field, term, &self.segments, self.sec).map(Some)
+    }
+
     fn term_doc_freq_exact_caching(&mut self, field: &str, term: &[u8]) -> QuorixResult<u64> {
+        self.record_term(field, term);
+        if self.global.is_some() {
+            let (total, total_freq) = self.term_freqs_exact(field, term)?;
+            self.last_term_total_freq = total_freq;
+            return Ok(total);
+        }
         let mixed = self.mixed_scoring(field);
         let mut total = 0_u64;
         let mut total_freq = 0_u64;
@@ -403,6 +952,10 @@ impl<'a> ShardStatsView<'a> {
     /// Boolean fields omit BM25 length norms, so `field_bm25_stats` returns `doc_count == 0`.
     /// Returning the true per-field document count aligns `term` BM25 IDF with OpenSearch 3.10.1.
     pub fn boolean_field_doc_count(&self, field: &str) -> QuorixResult<Option<u64>> {
+        self.record_field(field);
+        if let Some(global) = self.global {
+            return Ok(global.fields.get(field).and_then(|e| e.boolean_doc_count));
+        }
         let mut is_boolean = false;
         let mut total = 0_u64;
         for seg in &self.segments {
@@ -435,6 +988,10 @@ impl<'a> ShardStatsView<'a> {
     pub fn join_link_doc_count(&self, field: &str) -> QuorixResult<Option<u64>> {
         if !is_join_link_field(field) {
             return Ok(None);
+        }
+        self.record_field(field);
+        if let Some(global) = self.global {
+            return Ok(global.fields.get(field).and_then(|e| e.join_link_doc_count));
         }
         let mut total = 0_u64;
         for seg in &self.segments {
@@ -476,6 +1033,14 @@ impl QueryCostStats for ShardStatsView<'_> {
     }
 
     fn exists_doc_freq(&self, field: &str) -> Option<u64> {
+        self.record_field(field);
+        if let Some(global) = self.global {
+            return global
+                .fields
+                .get(field)
+                .filter(|e| e.has_bm25_stats)
+                .map(|e| e.text_doc_count.saturating_add(e.const_doc_count));
+        }
         let mut total = 0_u64;
         let mut saw_any = false;
         for seg in &self.segments {
@@ -1185,19 +1750,6 @@ fn materialize_fast_set(
     }
 }
 
-/// The segments of all indices of a search whose statistics are shared, else the segments
-/// that are scored.
-fn statistics_segments<'s, 'a>(
-    shard_stats: &'s ShardStatsView<'a>,
-    segments: &'s [&'a dyn SegmentReader],
-) -> &'s [&'a dyn SegmentReader] {
-    if shard_stats.segments.len() == segments.len() {
-        segments
-    } else {
-        &shard_stats.segments
-    }
-}
-
 fn lower_multi_field_queries(
     query: Query,
     shard_stats: &mut ShardStatsView<'_>,
@@ -1335,19 +1887,9 @@ fn lower_multi_field_queries(
                     crate::multi_term::expand_match_bool_prefix(q, segments, sec, analyzers)?;
                 return lower_multi_field_queries(expanded, shard_stats, segments, sec, analyzers);
             }
-            crate::multi_term::rewrite_to_terms(
-                lowered,
-                segments,
-                statistics_segments(shard_stats, segments),
-                sec,
-            )
+            crate::multi_term::rewrite_to_terms(lowered, segments, shard_stats, sec)
         }
-        Query::Fuzzy(_) => crate::multi_term::rewrite_to_terms(
-            query,
-            segments,
-            statistics_segments(shard_stats, segments),
-            sec,
-        ),
+        Query::Fuzzy(_) => crate::multi_term::rewrite_to_terms(query, segments, shard_stats, sec),
         Query::MoreLikeThis(ref q) => {
             let rewritten = crate::specialized::rewrite_more_like_this(
                 q,
@@ -10133,26 +10675,44 @@ impl PreparedShardPlan {
     ) -> QuorixResult<Self> {
         let mut shard_stats = ShardStatsView::from_segments(stats_segments, sec)
             .with_similarity_from(segments, stats_segments);
+        Self::prepare_with_view(query, segments, &mut shard_stats, sec, analyzers, options)
+    }
+
+    /// Like [`Self::prepare`], with pre-collected cluster-wide statistics for
+    /// `dfs_query_then_fetch`.
+    pub fn prepare_with_global_stats(
+        query: &Query,
+        segments: &[&dyn SegmentReader],
+        global_stats: &GlobalDfsStats,
+        sec: &SecurityContext,
+        analyzers: &AnalyzerRegistry,
+        options: QueryExecOptions,
+    ) -> QuorixResult<Self> {
+        let mut shard_stats = ShardStatsView::from_global_stats(segments, sec, global_stats);
+        Self::prepare_with_view(query, segments, &mut shard_stats, sec, analyzers, options)
+    }
+
+    fn prepare_with_view(
+        query: &Query,
+        segments: &[&dyn SegmentReader],
+        shard_stats: &mut ShardStatsView<'_>,
+        sec: &SecurityContext,
+        analyzers: &AnalyzerRegistry,
+        options: QueryExecOptions,
+    ) -> QuorixResult<Self> {
         let optimized = if options.enable_cbo {
-            optimize_query(query.clone(), &shard_stats)
+            optimize_query(query.clone(), shard_stats)
         } else {
             query.clone()
         };
         shard_stats.bm25 = options.bm25;
         let plan = fold_plan_boosts(
-            lower_multi_field_queries(optimized, &mut shard_stats, segments, sec, analyzers)?,
+            lower_multi_field_queries(optimized, shard_stats, segments, sec, analyzers)?,
             segments,
             sec,
             analyzers,
         );
-        Self::from_lowered(
-            plan,
-            &mut shard_stats,
-            segments,
-            sec,
-            analyzers,
-            options.bm25,
-        )
+        Self::from_lowered(plan, shard_stats, segments, sec, analyzers, options.bm25)
     }
 
     fn from_lowered(
@@ -10211,10 +10771,33 @@ impl PreparedShardPlan {
     ) -> QuorixResult<Self> {
         let mut shard_stats = ShardStatsView::from_segments(stats_segments, sec)
             .with_similarity_from(segments, stats_segments);
+        Self::prepare_unfolded_with_view(query, segments, &mut shard_stats, sec, analyzers, bm25)
+    }
+
+    /// Like [`Self::prepare_unfolded`], with pre-collected cluster-wide statistics.
+    pub fn prepare_unfolded_with_global_stats(
+        query: &Query,
+        segments: &[&dyn SegmentReader],
+        global_stats: &GlobalDfsStats,
+        sec: &SecurityContext,
+        analyzers: &AnalyzerRegistry,
+        bm25: Bm25Params,
+    ) -> QuorixResult<Self> {
+        let mut shard_stats = ShardStatsView::from_global_stats(segments, sec, global_stats);
+        Self::prepare_unfolded_with_view(query, segments, &mut shard_stats, sec, analyzers, bm25)
+    }
+
+    fn prepare_unfolded_with_view(
+        query: &Query,
+        segments: &[&dyn SegmentReader],
+        shard_stats: &mut ShardStatsView<'_>,
+        sec: &SecurityContext,
+        analyzers: &AnalyzerRegistry,
+        bm25: Bm25Params,
+    ) -> QuorixResult<Self> {
         shard_stats.bm25 = bm25;
-        let plan =
-            lower_multi_field_queries(query.clone(), &mut shard_stats, segments, sec, analyzers)?;
-        let mut plan = Self::from_lowered(plan, &mut shard_stats, segments, sec, analyzers, bm25)?;
+        let plan = lower_multi_field_queries(query.clone(), shard_stats, segments, sec, analyzers)?;
+        let mut plan = Self::from_lowered(plan, shard_stats, segments, sec, analyzers, bm25)?;
         plan.request = Some(Box::new(query.clone()));
         Ok(plan)
     }
@@ -11090,6 +11673,8 @@ pub struct TopKSearchOptions<'a> {
     pub security: &'a SecurityContext,
     /// Segments whose statistics score the query, when they are not the searched ones.
     pub stats_segments: Option<&'a [&'a dyn SegmentReader]>,
+    /// Pre-collected cluster-wide statistics for `dfs_query_then_fetch`.
+    pub global_stats: Option<&'a GlobalDfsStats>,
 }
 
 impl std::fmt::Debug for TopKSearchOptions<'_> {
@@ -11102,6 +11687,7 @@ impl std::fmt::Debug for TopKSearchOptions<'_> {
             .field("enable_cbo", &self.enable_cbo)
             .field("force_strategy", &self.force_strategy)
             .field("stats_segments", &self.stats_segments.map(<[_]>::len))
+            .field("global_stats", &self.global_stats.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -11121,6 +11707,7 @@ impl<'a> TopKSearchOptions<'a> {
             analyzers,
             security,
             stats_segments: None,
+            global_stats: None,
         }
     }
 }
@@ -12154,9 +12741,11 @@ pub fn execute_top_k_on_shard(
     let (_in_flight_guard, in_flight) = InFlightSearchGuard::enter();
     let mut collector = TopKCollector::new(k, options.track_total_hits);
     let mut merged_result: Option<(Vec<TopKHit>, TotalHits, Option<f32>)> = None;
-    let mut shard_stats =
-        ShardStatsView::from_segments(options.stats_segments.unwrap_or(segments), sec)
-            .with_similarity_from(segments, options.stats_segments.unwrap_or(segments));
+    let mut shard_stats = match options.global_stats {
+        Some(global) => ShardStatsView::from_global_stats(segments, sec, global),
+        None => ShardStatsView::from_segments(options.stats_segments.unwrap_or(segments), sec)
+            .with_similarity_from(segments, options.stats_segments.unwrap_or(segments)),
+    };
     let optimized_query = if options.enable_cbo {
         optimize_query(query.clone(), &shard_stats)
     } else {

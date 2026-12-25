@@ -294,18 +294,13 @@ pub fn supports_partial(tree: &AggTree) -> Result<(), String> {
     Ok(())
 }
 
-/// All kinds but those whose values only a script of the aggregation itself gives; the parser puts
-/// a script in the place of a field instead.
+/// Value scripts run on the data node and only accumulator states or bucket counts cross the
+/// wire, so scripted metrics and leaf scripted `terms`/`histogram` aggregations merge safely.
+/// Scripted `terms`/`histogram` with sub-aggregations stay refused until the scripted executor
+/// collects sub-aggregations.
 fn is_supported(spec: &AggSpec) -> bool {
     match &spec.kind {
         AggKind::Metric(metric) => match metric {
-            MetricAggSpec::Avg(s)
-            | MetricAggSpec::Sum(s)
-            | MetricAggSpec::Min(s)
-            | MetricAggSpec::Max(s)
-            | MetricAggSpec::ValueCount(s)
-            | MetricAggSpec::Stats(s) => s.script.is_none(),
-            MetricAggSpec::Cardinality(s) => s.script.is_none(),
             // Its pipelines run on a level of their own.
             MetricAggSpec::VariableWidthHistogram(_) => spec
                 .sub_aggs
@@ -313,8 +308,8 @@ fn is_supported(spec: &AggSpec) -> bool {
                 .all(|(_, sub)| !matches!(sub.kind, AggKind::Pipeline(_))),
             _ => true,
         },
-        AggKind::Terms(s) => s.script.is_none(),
-        AggKind::Histogram(s) => s.script.is_none(),
+        AggKind::Terms(s) => s.script.is_none() || spec.sub_aggs.is_empty(),
+        AggKind::Histogram(s) => s.script.is_none() || spec.sub_aggs.is_empty(),
         _ => true,
     }
 }
@@ -1145,6 +1140,165 @@ mod tests {
             term_hash(&BucketKey::Float(-0.0)),
             term_hash(&BucketKey::Integer(0))
         );
+    }
+
+    #[test]
+    #[test]
+    fn supports_partial_allows_scripted_metrics_and_leaf_buckets_only() {
+        let allowed = crate::parser::parse_aggs(
+            r#"{
+                "a": {"avg": {"script": {"source": "doc['x'].value * 2"}}},
+                "s": {"sum": {"script": {"source": "doc['x'].value"}}},
+                "mn": {"min": {"script": {"source": "doc['x'].value"}}},
+                "mx": {"max": {"script": {"source": "doc['x'].value"}}},
+                "vc": {"value_count": {"script": {"source": "doc['x'].value"}}},
+                "st": {"stats": {"script": {"source": "doc['x'].value"}}},
+                "c": {"cardinality": {"script": {"source": "doc['x'].value"}}},
+                "t": {"terms": {"script": {"source": "doc['k'].value"}}},
+                "h": {"histogram": {"script": {"source": "doc['x'].value"}, "interval": 10}}
+            }"#,
+        )
+        .expect("parse allowed");
+        assert!(supports_partial(&allowed).is_ok());
+
+        for rejected_json in [
+            r#"{"t": {"terms": {"script": {"source": "doc['k'].value"}}, "aggs": {"s": {"sum": {"field": "y"}}}}}"#,
+            r#"{"h": {"histogram": {"script": {"source": "doc['x'].value"}, "interval": 10}, "aggs": {"s": {"sum": {"field": "y"}}}}}"#,
+        ] {
+            let tree = crate::parser::parse_aggs(rejected_json).expect("parse rejected");
+            assert!(supports_partial(&tree).is_err(), "{rejected_json}");
+        }
+    }
+
+    #[test]
+    fn scripted_metric_states_merge_in_either_order() {
+        let tree = crate::parser::parse_aggs(
+            r#"{
+                "a": {"avg": {"script": {"source": "doc['x'].value"}}},
+                "s": {"sum": {"script": {"source": "doc['x'].value"}}},
+                "mn": {"min": {"script": {"source": "doc['x'].value"}}},
+                "mx": {"max": {"script": {"source": "doc['x'].value"}}},
+                "vc": {"value_count": {"script": {"source": "doc['x'].value"}}},
+                "st": {"stats": {"script": {"source": "doc['x'].value"}}},
+                "c": {"cardinality": {"script": {"source": "doc['x'].value"}}}
+            }"#,
+        )
+        .expect("parse");
+        let places = HashMap::new();
+        let cases = [
+            (
+                "a",
+                MetricState::Numbers {
+                    count: 2,
+                    values: vec![10.0, 0.0],
+                },
+                MetricState::Numbers {
+                    count: 3,
+                    values: vec![20.0, 0.0],
+                },
+            ),
+            (
+                "s",
+                MetricState::Numbers {
+                    count: 0,
+                    values: vec![10.0, 0.0],
+                },
+                MetricState::Numbers {
+                    count: 0,
+                    values: vec![20.0, 0.0],
+                },
+            ),
+            (
+                "mn",
+                MetricState::Numbers {
+                    count: 2,
+                    values: vec![3.0],
+                },
+                MetricState::Numbers {
+                    count: 1,
+                    values: vec![1.0],
+                },
+            ),
+            (
+                "mx",
+                MetricState::Numbers {
+                    count: 2,
+                    values: vec![7.0],
+                },
+                MetricState::Numbers {
+                    count: 1,
+                    values: vec![9.0],
+                },
+            ),
+            (
+                "vc",
+                MetricState::Numbers {
+                    count: 2,
+                    values: Vec::new(),
+                },
+                MetricState::Numbers {
+                    count: 3,
+                    values: Vec::new(),
+                },
+            ),
+            (
+                "st",
+                MetricState::Numbers {
+                    count: 2,
+                    values: vec![10.0, 0.0, 3.0, 7.0],
+                },
+                MetricState::Numbers {
+                    count: 1,
+                    values: vec![9.0, 0.0, 9.0, 9.0],
+                },
+            ),
+        ];
+        for (name, s1, s2) in cases {
+            let spec = tree.aggs.get(name).expect("spec");
+            let AggKind::Metric(metric) = &spec.kind else {
+                panic!("expected metric");
+            };
+            let mut tracker = AggMemoryTracker::new(None);
+            let ab = MetricState::merge(&spec.kind, vec![s1.clone(), s2.clone()], &places)
+                .expect("merge ab")
+                .finish(metric, None, &mut tracker)
+                .expect("finish ab");
+            let ba = MetricState::merge(&spec.kind, vec![s2, s1], &places)
+                .expect("merge ba")
+                .finish(metric, None, &mut tracker)
+                .expect("finish ba");
+            assert_eq!(ab, ba, "{name}");
+        }
+
+        let mut h1 = crate::cardinality::HllPlusPlus::new(3000);
+        h1.insert_bytes(b"a");
+        h1.insert_bytes(b"b");
+        let mut h2 = crate::cardinality::HllPlusPlus::new(3000);
+        h2.insert_bytes(b"b");
+        h2.insert_bytes(b"c");
+        let c_spec = tree.aggs.get("c").expect("c spec");
+        let AggKind::Metric(c_metric) = &c_spec.kind else {
+            panic!("expected metric");
+        };
+        let mut tracker = AggMemoryTracker::new(None);
+        let c_ab = MetricState::merge(
+            &c_spec.kind,
+            vec![h1.clone().into_state(), h2.clone().into_state()],
+            &places,
+        )
+        .expect("merge c ab")
+        .finish(c_metric, None, &mut tracker)
+        .expect("finish c ab");
+        let c_ba = MetricState::merge(
+            &c_spec.kind,
+            vec![h2.into_state(), h1.into_state()],
+            &places,
+        )
+        .expect("merge c ba")
+        .finish(c_metric, None, &mut tracker)
+        .expect("finish c ba");
+        assert_eq!(c_ab, c_ba);
+        assert_eq!(c_ab, MetricResult::Cardinality { value: 3 });
     }
 
     #[test]

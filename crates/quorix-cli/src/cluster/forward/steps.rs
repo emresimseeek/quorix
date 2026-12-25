@@ -2,7 +2,7 @@
 //! indices, the hits are merged here and only those that won are fetched. What the steps do and
 //! how answers are merged is in `quorix_http::remote_search`; here are the calls.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,9 +11,11 @@ use quorix_http::aggs_over_nodes::{self, AggsPlan, AggsReply};
 use quorix_http::cluster_service::{NodeHttpRequest, NodeHttpResponse};
 use quorix_http::core_handler::{Plan, Rendered, plan};
 use quorix_http::remote_search::{
-    FetchReply, FetchStep, Merged, PEER_HEADER, QueryReply, QueryStep, STEP_HEADER, merge,
+    DfsNeeds, DfsReply, DfsStep, FetchReply, FetchStep, Merged, PEER_HEADER, QueryReply, QueryStep,
+    STEP_HEADER, merge,
 };
 use quorix_http::request_phases::{Phase, PhaseMillis, Running};
+use quorix_search::quorix_query::GlobalDfsStats;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
@@ -56,6 +58,12 @@ pub(super) struct Search {
     pub(super) params: BTreeMap<String, String>,
     /// The body.
     pub(super) body: Vec<u8>,
+}
+
+/// A DFS step that answered.
+struct DfsAnswered {
+    part: Part,
+    reply: DfsReply,
 }
 
 /// A query step that answered.
@@ -123,10 +131,15 @@ pub(super) fn step_request(
     body: Vec<u8>,
     timeout: Duration,
 ) -> NodeHttpRequest {
-    let mut query: Vec<String> = Vec::with_capacity(search.params.len());
+    let mut query: Vec<String> = Vec::with_capacity(search.params.len() + 1);
     for (key, value) in &search.params {
+        if key == "search_pipeline" {
+            continue;
+        }
         query.push(format!("{}={}", percent_encode(key), percent_encode(value)));
     }
+    // The coordinating node executes the search pipeline once for the whole request.
+    query.push("search_pipeline=_none".to_owned());
     let query = without_params(&query.join("&"), &PRESENTATION_PARAMS);
     let mut path = match &search.expr {
         Some(expr) => {
@@ -307,11 +320,83 @@ impl ForwardingHandler {
             }
             (parts, missing)
         };
-        let body = String::from_utf8(search.body.clone()).ok()?;
+        let raw_body = match &plan.step_body {
+            Some(bytes) => bytes.as_slice(),
+            None => search.body.as_slice(),
+        };
+        let rewritten_search;
+        let search = if plan.step_body.is_some()
+            && (search.params.contains_key("size")
+                || (plan.pipeline.is_some()
+                    && search.params.keys().any(|k| {
+                        matches!(
+                            k.as_str(),
+                            "search_pipeline"
+                                | "from"
+                                | "track_total_hits"
+                                | "explain"
+                                | "track_scores"
+                                | "terminate_after"
+                                | "version"
+                                | "seq_no_primary_term"
+                                | "timeout"
+                                | "profile"
+                        )
+                    }))) {
+            let mut updated = search.clone();
+            updated.params.remove("size");
+            if plan.pipeline.is_some() {
+                for key in [
+                    "search_pipeline",
+                    "from",
+                    "track_total_hits",
+                    "explain",
+                    "track_scores",
+                    "terminate_after",
+                    "version",
+                    "seq_no_primary_term",
+                    "timeout",
+                    "profile",
+                ] {
+                    updated.params.remove(key);
+                }
+            }
+            rewritten_search = updated;
+            &rewritten_search
+        } else {
+            search
+        };
+        let resolved_body = match self.resolve_doc_refs(base, names, raw_body, deadline).await {
+            Ok(resolved) => resolved,
+            Err(error) => return Some(Err(error)),
+        };
+        let body = String::from_utf8(resolved_body.unwrap_or_else(|| raw_body.to_vec())).ok()?;
 
         let querying = phase(Phase::Query);
+        let (parts, dfs_lost, dfs_missing, global_stats) = if plan.dfs {
+            match self
+                .dfs_steps(
+                    base, search, plan, &body, names, copies, parts, missing, None, deadline,
+                )
+                .await
+            {
+                Ok(done) => done,
+                Err(error) => return Some(Err(error)),
+            }
+        } else {
+            (parts, Vec::new(), missing, None)
+        };
         let (mut answered, mut lost, refused) = self
-            .query_steps(base, search, plan, &body, names, parts, deadline)
+            .query_steps(
+                base,
+                search,
+                plan,
+                &body,
+                names,
+                parts,
+                global_stats.as_ref(),
+                deadline,
+            )
             .await;
         // Another copy in sync gets one try.
         if !lost.is_empty() {
@@ -343,7 +428,16 @@ impl ForwardingHandler {
             }
             lost.retain(|l| !l.part.indices.is_empty());
             let (more, also_lost, also_refused) = self
-                .query_steps(base, search, plan, &body, names, again, deadline)
+                .query_steps(
+                    base,
+                    search,
+                    plan,
+                    &body,
+                    names,
+                    again,
+                    global_stats.as_ref(),
+                    deadline,
+                )
                 .await;
             answered.extend(more);
             lost.extend(also_lost);
@@ -359,10 +453,11 @@ impl ForwardingHandler {
             return Some(Err(error));
         }
 
+        lost.extend(dfs_lost);
         let queried = Queried {
             answered,
             lost,
-            missing,
+            missing: dfs_missing,
         };
         // Nodes that answered found the request wrong for their indices.
         let status = if queried.lost.is_empty() && queried.missing.is_empty() {
@@ -393,7 +488,21 @@ impl ForwardingHandler {
         }
 
         let replies: Vec<&QueryReply> = answered.iter().map(|a| &a.reply).collect();
-        let merged = merge(&plan.merge, names, &replies);
+        let (merged, scores) = match &plan.hybrid {
+            Some(spec) => match quorix_http::remote_search::merge_hybrid(spec, names, &replies) {
+                Ok(fused) => (fused.merged, Some(fused.scores)),
+                Err(err) => {
+                    self.release(base, search, &answered, deadline).await;
+                    self.close_scrolls(base, &answered).await;
+                    return Some(Err(error_body(
+                        err.status_code(),
+                        err.error_type(),
+                        &err.to_string(),
+                    )));
+                }
+            },
+            None => (merge(&plan.merge, names, &replies), None),
+        };
         if let Err(error) = self
             .reduced(base, search, plan, names, &mut answered, &mut out, deadline)
             .await
@@ -413,7 +522,16 @@ impl ForwardingHandler {
         }
         let fetching = phase(Phase::Fetch);
         let (hits, groups) = match self
-            .fetch_steps(base, search, plan, &answered, &merged, &mut out, deadline)
+            .fetch_steps(
+                base,
+                search,
+                plan,
+                &answered,
+                &merged,
+                scores.as_deref(),
+                &mut out,
+                deadline,
+            )
             .await
         {
             Ok(found) => found,
@@ -424,6 +542,16 @@ impl ForwardingHandler {
         };
         spent[Phase::Fetch as usize] = fetching.map_or(0, Running::finish);
         out.hits = hits;
+        if let Err(err) =
+            quorix_http::core_handler::apply_response_pipeline(&self.engine, plan, &mut out)
+        {
+            self.close_scrolls(base, &answered).await;
+            return Some(Err(error_body(
+                err.status_code(),
+                err.error_type(),
+                &err.to_string(),
+            )));
+        }
         if !plan.inner.is_empty() {
             let expanding = phase(Phase::Expand);
             if let Err(error) = self
@@ -472,7 +600,9 @@ impl ForwardingHandler {
         let kept: Vec<String> = names.iter().filter(|n| !failed(n)).cloned().collect();
         match self.reduce_aggs(aggs, &kept, replies.collect()).await {
             Ok(json) => {
-                out.aggregations = Some(json);
+                let mut aggregations = Some(json);
+                plan.repair_rollup(&mut aggregations);
+                out.aggregations = aggregations;
                 Ok(())
             }
             Err(error) => {
@@ -577,6 +707,300 @@ impl ForwardingHandler {
         })
     }
 
+    /// Collects and merges cluster-wide DFS statistics across `parts` before the query step.
+    /// Runs a single follow-up fill round only when nodes discovered different fields or terms.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn dfs_steps(
+        &self,
+        base: &NodeHttpRequest,
+        search: &Search,
+        plan: &Plan,
+        body: &str,
+        names: &[String],
+        copies: &[IndexCopies],
+        parts: Vec<Part>,
+        missing: Vec<String>,
+        per_node_pit: Option<(&Value, &BTreeMap<String, String>)>,
+        deadline: Instant,
+    ) -> Result<(Vec<Part>, Vec<Lost>, Vec<String>, Option<GlobalDfsStats>), Failed> {
+        let me = self.me().clone();
+        let (mut answered, mut lost, refused) = self
+            .gather_dfs(
+                base,
+                search,
+                body,
+                plan.now,
+                parts,
+                None,
+                per_node_pit,
+                deadline,
+            )
+            .await;
+        if !lost.is_empty() && per_node_pit.is_none() {
+            let failed: Vec<NodeId> = lost.iter().map(|l| l.part.node.clone()).collect();
+            let wanted: Vec<IndexCopies> = copies
+                .iter()
+                .filter(|c| lost.iter().any(|l| l.part.indices.contains(&c.name)))
+                .cloned()
+                .collect();
+            let (again, _) = {
+                let state = self.core.state();
+                assign_parts(&wanted, &me, &state.data_order, |n| {
+                    !failed.contains(n) && is_present(&state, n) && speaks_steps(&state, n)
+                })
+            };
+            let retried: Vec<String> = again.iter().flat_map(|p| p.indices.clone()).collect();
+            for part in &mut lost {
+                part.part.indices.retain(|name| !retried.contains(name));
+            }
+            lost.retain(|l| !l.part.indices.is_empty());
+            let (more, also_lost, also_refused) = self
+                .gather_dfs(
+                    base,
+                    search,
+                    body,
+                    plan.now,
+                    again,
+                    None,
+                    per_node_pit,
+                    deadline,
+                )
+                .await;
+            answered.extend(more);
+            lost.extend(also_lost);
+            if let Some(error) = also_refused {
+                return Err(error);
+            }
+        }
+        if let Some(error) = refused {
+            return Err(error);
+        }
+        if answered.is_empty() || (!plan.allow_partial && (!lost.is_empty() || !missing.is_empty()))
+        {
+            let mut failures = Vec::new();
+            for l in &lost {
+                for index in &l.part.indices {
+                    failures.push(failure_entry(index, Some(&l.part.node), &l.kind, &l.reason));
+                }
+            }
+            for index in &missing {
+                failures.push(failure_entry(
+                    index,
+                    None,
+                    "no_shard_available_action_exception",
+                    "no node holds an in-sync copy",
+                ));
+            }
+            let reason = if answered.is_empty() {
+                "all shards failed"
+            } else {
+                "Partial shards failure"
+            };
+            return Err(all_failed(503, reason, &failures));
+        }
+        // Order by the request's index order so similarity fallback matches a single node
+        // regardless of which node replied first.
+        answered.sort_by_key(|a| {
+            a.part
+                .indices
+                .iter()
+                .filter_map(|name| names.iter().position(|n| n == name))
+                .min()
+                .unwrap_or(usize::MAX)
+        });
+        let mut global = GlobalDfsStats::default();
+        let mut all_fields = BTreeSet::new();
+        let mut all_terms = BTreeSet::new();
+        for answer in &answered {
+            global.merge_node(&answer.reply.stats);
+            all_fields.extend(answer.reply.needs.fields.iter().cloned());
+            all_terms.extend(answer.reply.needs.terms.iter().cloned());
+        }
+        let mut fill_parts = Vec::new();
+        let mut fill_requests = Vec::new();
+        for answer in &answered {
+            let have_fields: BTreeSet<&str> = answer
+                .reply
+                .needs
+                .fields
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let have_terms: BTreeSet<(&str, &[u8])> = answer
+                .reply
+                .needs
+                .terms
+                .iter()
+                .map(|(f, t)| (f.as_str(), t.as_slice()))
+                .collect();
+            let missing_fields: Vec<String> = all_fields
+                .iter()
+                .filter(|f| !have_fields.contains(f.as_str()))
+                .cloned()
+                .collect();
+            let missing_terms: Vec<(String, Vec<u8>)> = all_terms
+                .iter()
+                .filter(|(f, t)| !have_terms.contains(&(f.as_str(), t.as_slice())))
+                .cloned()
+                .collect();
+            if missing_fields.is_empty() && missing_terms.is_empty() {
+                continue;
+            }
+            let step = DfsStep {
+                body: body_with_pit(body, &answer.part.node, per_node_pit),
+                indices: answer.part.indices.clone(),
+                now: plan.now,
+                fill: Some(DfsNeeds {
+                    fields: missing_fields,
+                    terms: missing_terms,
+                }),
+            };
+            let request = step_request(
+                base,
+                search,
+                self.me(),
+                "dfs",
+                serde_json::to_vec(&step).unwrap_or_default(),
+                Self::call_timeout(deadline),
+            );
+            fill_parts.push(answer.part.clone());
+            fill_requests.push((answer.part.node.clone(), request));
+        }
+        if !fill_requests.is_empty() {
+            let results = call_all(&self.core, fill_requests).await;
+            for (part, result) in fill_parts.into_iter().zip(results) {
+                match result {
+                    Ok(answer) if answer.status == 200 => {
+                        match serde_json::from_slice::<DfsReply>(&answer.body) {
+                            Ok(reply) => global.merge_stats_only(&reply.stats),
+                            Err(_) if !plan.allow_partial => {
+                                let failures: Vec<Value> = part
+                                    .indices
+                                    .iter()
+                                    .map(|index| {
+                                        failure_entry(
+                                            index,
+                                            Some(&part.node),
+                                            "illegal_state_exception",
+                                            "the answer of the node could not be read",
+                                        )
+                                    })
+                                    .collect();
+                                return Err(all_failed(503, "Partial shards failure", &failures));
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    Ok(answer)
+                        if (answer.status == 503 || answer.status == 429)
+                            && !has_too_many_buckets(&answer) =>
+                    {
+                        if !plan.allow_partial {
+                            let (kind, reason) = error_of_answer(&answer);
+                            let failures: Vec<Value> = part
+                                .indices
+                                .iter()
+                                .map(|index| failure_entry(index, Some(&part.node), &kind, &reason))
+                                .collect();
+                            return Err(all_failed(503, "Partial shards failure", &failures));
+                        }
+                    }
+                    Ok(answer) => {
+                        let value = serde_json::from_slice(&answer.body).unwrap_or_else(|_| {
+                            let (kind, reason) = error_of_answer(&answer);
+                            error_body(answer.status, &kind, &reason).1
+                        });
+                        return Err((answer.status, value));
+                    }
+                    Err(err) if !plan.allow_partial => {
+                        let failures: Vec<Value> = part
+                            .indices
+                            .iter()
+                            .map(|index| {
+                                failure_entry(index, Some(&part.node), &err.error_type, &err.reason)
+                            })
+                            .collect();
+                        return Err(all_failed(503, "Partial shards failure", &failures));
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        let surviving: Vec<Part> = answered.into_iter().map(|a| a.part).collect();
+        Ok((surviving, lost, missing, Some(global)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn gather_dfs(
+        &self,
+        base: &NodeHttpRequest,
+        search: &Search,
+        body: &str,
+        now: i64,
+        parts: Vec<Part>,
+        fill: Option<DfsNeeds>,
+        per_node_pit: Option<(&Value, &BTreeMap<String, String>)>,
+        deadline: Instant,
+    ) -> (Vec<DfsAnswered>, Vec<Lost>, Option<Failed>) {
+        let requests: Vec<(NodeId, NodeHttpRequest)> = parts
+            .iter()
+            .map(|part| {
+                let step = DfsStep {
+                    body: body_with_pit(body, &part.node, per_node_pit),
+                    indices: part.indices.clone(),
+                    now,
+                    fill: fill.clone(),
+                };
+                let request = step_request(
+                    base,
+                    search,
+                    self.me(),
+                    "dfs",
+                    serde_json::to_vec(&step).unwrap_or_default(),
+                    Self::call_timeout(deadline),
+                );
+                (part.node.clone(), request)
+            })
+            .collect();
+        let results = call_all(&self.core, requests).await;
+        let mut answered = Vec::new();
+        let mut lost = Vec::new();
+        let mut refused = None;
+        for (part, result) in parts.into_iter().zip(results) {
+            match result {
+                Ok(answer) if answer.status == 200 => {
+                    match serde_json::from_slice::<DfsReply>(&answer.body) {
+                        Ok(reply) => answered.push(DfsAnswered { part, reply }),
+                        Err(_) => lost.push(Lost::new(
+                            part,
+                            "illegal_state_exception".to_owned(),
+                            "the answer of the node could not be read".to_owned(),
+                        )),
+                    }
+                }
+                Ok(answer)
+                    if (answer.status == 503 || answer.status == 429)
+                        && !has_too_many_buckets(&answer) =>
+                {
+                    let (kind, reason) = error_of_answer(&answer);
+                    lost.push(Lost::new(part, kind, reason));
+                }
+                Ok(answer) => {
+                    refused.get_or_insert_with(|| {
+                        let value = serde_json::from_slice(&answer.body).unwrap_or_else(|_| {
+                            let (kind, reason) = error_of_answer(&answer);
+                            error_body(answer.status, &kind, &reason).1
+                        });
+                        (answer.status, value)
+                    });
+                }
+                Err(err) => lost.push(Lost::new(part, err.error_type.clone(), err.reason.clone())),
+            }
+        }
+        (answered, lost, refused)
+    }
+
     /// The query step on every part at once. The third value is the first answer that refuses
     /// the request itself.
     #[allow(clippy::too_many_arguments)]
@@ -588,6 +1012,7 @@ impl ForwardingHandler {
         body: &str,
         names: &[String],
         parts: Vec<Part>,
+        global_stats: Option<&GlobalDfsStats>,
         deadline: Instant,
     ) -> (Vec<Answered>, Vec<Lost>, Option<Failed>) {
         let requests: Vec<(NodeId, NodeHttpRequest)> = parts
@@ -599,6 +1024,8 @@ impl ForwardingHandler {
                     several: names.len() > 1,
                     named_scores: plan.named_scores,
                     now: plan.now,
+                    global_stats: global_stats.cloned(),
+                    hybrid_fetch_depth: plan.hybrid.as_ref().map(|h| h.fetch_depth),
                 };
                 let request = step_request(
                     base,
@@ -672,6 +1099,7 @@ impl ForwardingHandler {
                 let step = FetchStep {
                     context: answer.reply.context.clone()?,
                     hits: Vec::new(),
+                    scores: Vec::new(),
                 };
                 let request = step_request(
                     base,
@@ -698,12 +1126,19 @@ impl ForwardingHandler {
         plan: &Plan,
         answered: &[Answered],
         merged: &Merged,
+        fused_scores: Option<&[u32]>,
         out: &mut Rendered,
         deadline: Instant,
     ) -> Result<(Vec<String>, Vec<Value>), Failed> {
         let mut asked: Vec<Vec<u32>> = vec![Vec::new(); answered.len()];
-        for winner in &merged.page {
+        let mut asked_scores: Vec<Vec<u32>> = vec![Vec::new(); answered.len()];
+        for (pos, winner) in merged.page.iter().enumerate() {
             asked[winner.part].push(winner.hit);
+            if let Some(scores) = fused_scores
+                && let Some(&bits) = scores.get(pos)
+            {
+                asked_scores[winner.part].push(bits);
+            }
         }
         let mut parts = Vec::new();
         let mut requests = Vec::new();
@@ -714,6 +1149,7 @@ impl ForwardingHandler {
             let step = FetchStep {
                 context,
                 hits: asked[part].clone(),
+                scores: asked_scores[part].clone(),
             };
             let request = step_request(
                 base,
@@ -845,13 +1281,104 @@ impl ForwardingHandler {
                     String::from_utf8_lossy(&found.hits_object())
                 ));
             }
-            if hit.pop() == Some('}') {
-                hit.push_str(",\"inner_hits\":{");
-                hit.push_str(&members.join(","));
-                hit.push_str("}}");
+            if let Err(err) = merge_collapse_inner_hits(hit, &members) {
+                return Err(err);
             }
         }
         Ok(())
+    }
+}
+
+fn body_with_pit(
+    body: &str,
+    node: &NodeId,
+    per_node_pit: Option<(&Value, &BTreeMap<String, String>)>,
+) -> String {
+    let Some((pit, by_node)) = per_node_pit else {
+        return body.to_owned();
+    };
+    let Some(pit_id) = by_node.get(node.as_str()) else {
+        return body.to_owned();
+    };
+    let Ok(mut value) = serde_json::from_str::<Value>(body) else {
+        return body.to_owned();
+    };
+    if let Value::Object(map) = &mut value {
+        let mut own_pit = pit.clone();
+        own_pit["id"] = json!(pit_id);
+        map.insert("pit".to_owned(), own_pit);
+    }
+    value.to_string()
+}
+
+/// Attaches collapse `inner_hits` members to `hit`, merging into an existing `"inner_hits"`
+/// object when query-level `inner_hits` (`nested`, `has_child`, `has_parent`) are also present.
+fn merge_collapse_inner_hits(hit: &mut String, members: &[String]) -> Result<(), Failed> {
+    if members.is_empty() {
+        return Ok(());
+    }
+    if hit.contains("\"inner_hits\":") {
+        let mut obj: Value = serde_json::from_str(hit).map_err(|_| {
+            error_body(500, "exception", "could not parse hit for inner_hits merge")
+        })?;
+        let extra: Value = serde_json::from_str(&format!("{{{}}}", members.join(",")))
+            .map_err(|_| error_body(500, "exception", "could not parse collapse inner_hits"))?;
+        if let (Some(map), Value::Object(extra_map)) = (obj.as_object_mut(), extra) {
+            let entry = map
+                .entry("inner_hits".to_owned())
+                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+            if let Some(target) = entry.as_object_mut() {
+                for (name, value) in extra_map {
+                    target.insert(name, value);
+                }
+            }
+        }
+        *hit = obj.to_string();
+        return Ok(());
+    }
+    if hit.pop() == Some('}') {
+        hit.push_str(",\"inner_hits\":{");
+        hit.push_str(&members.join(","));
+        hit.push_str("}}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_collapse_inner_hits_merges_with_query_inner_hits() {
+        let mut hit = r#"{"_id":"1","inner_hits":{"nested_items":{"hits":{"total":{"value":1}}}}}"#
+            .to_owned();
+        let members = vec![r#""top_group":{"hits":{"total":{"value":2}}}"#.to_owned()];
+        merge_collapse_inner_hits(&mut hit, &members).expect("merge ok");
+        let parsed: Value = serde_json::from_str(&hit).expect("valid json");
+        assert_eq!(
+            parsed["inner_hits"]["nested_items"]["hits"]["total"]["value"],
+            1
+        );
+        assert_eq!(
+            parsed["inner_hits"]["top_group"]["hits"]["total"]["value"],
+            2
+        );
+        assert_eq!(hit.matches("\"inner_hits\"").count(), 1);
+    }
+
+    #[test]
+    fn body_with_pit_sets_node_pit_id() {
+        let pit = json!({"id": "m.cross", "keep_alive": "1m"});
+        let by_node = BTreeMap::from([("n1".to_owned(), "node-pit-1".to_owned())]);
+        let node = NodeId::new("n1").expect("id");
+        let updated = body_with_pit(
+            r#"{"query":{"match_all":{}}}"#,
+            &node,
+            Some((&pit, &by_node)),
+        );
+        let parsed: Value = serde_json::from_str(&updated).expect("valid json");
+        assert_eq!(parsed["pit"]["id"], "node-pit-1");
+        assert_eq!(parsed["pit"]["keep_alive"], "1m");
     }
 }
 
@@ -876,7 +1403,7 @@ fn all_failed(status: u16, reason: &str, failures: &[Value]) -> Failed {
 }
 
 /// Merges suggestions returned by the query steps of all nodes.
-fn merge_suggest(
+pub(super) fn merge_suggest(
     request: &quorix_search::SuggestRequest,
     typed_keys: bool,
     answered: &mut [Answered],

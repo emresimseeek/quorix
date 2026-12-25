@@ -234,6 +234,11 @@ impl QuorixNode {
             .snapshot_engine()
             .set_allowed_urls(config.repo_allowed_urls.clone());
         quorix_http::set_reindex_remote_allowlist(config.reindex_remote_allowlist.clone());
+        engine.set_remote_cluster_allowlist(config.remote_cluster_allowlist.clone());
+        engine.set_remote_cluster_credentials(config.remote_cluster_credentials.clone());
+        for remote in config.remote_clusters.values() {
+            engine.register_static_remote_cluster(remote.clone())?;
+        }
         engine.restore_snapshot_repositories()?;
 
         // Recover all persisted indices, flushed .qseg bundles, and trailing WAL records.

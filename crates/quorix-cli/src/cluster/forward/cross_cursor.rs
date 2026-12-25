@@ -118,7 +118,7 @@ impl CrossId {
 
 /// Whether `id` claims to name contexts on several nodes. A node may be called `m.x`, so an id
 /// with a node prefix is not one.
-fn is_cross(id: &str) -> bool {
+pub(super) fn is_cross(id: &str) -> bool {
     id.starts_with(PREFIX) && split(id).is_none()
 }
 
@@ -135,7 +135,7 @@ fn failed((status, value): Failed) -> Response<FullBytesBody> {
 }
 
 /// The keys of a search that the merge of its pages reads.
-const MERGE_KEYS: [&str; 2] = ["sort", "size"];
+const MERGE_KEYS: [&str; 4] = ["sort", "size", "seq_no_primary_term", "version"];
 
 /// The `_scroll_id` of a scroll whose first page `answered` gave.
 pub(super) fn scroll_id(
@@ -149,8 +149,10 @@ pub(super) fn scroll_id(
 ) -> String {
     let raw: Value = serde_json::from_slice(&search.body).unwrap_or_default();
     let mut body = Map::new();
-    if let Some(sort) = raw.get("sort") {
-        body.insert("sort".to_owned(), sort.clone());
+    for key in ["sort", "_source", "seq_no_primary_term", "version"] {
+        if let Some(value) = raw.get(key) {
+            body.insert(key.to_owned(), value.clone());
+        }
     }
     body.insert("size".to_owned(), json!(plan.merge.size));
     let mut failed: Vec<String> = missing.to_vec();
@@ -217,40 +219,57 @@ impl ForwardingHandler {
     /// The next page of a scroll: one step on every node that has a context, one merge, one
     /// fetch.
     async fn scroll_page(&self, ctx: &HttpRequestContext, id: &str) -> Response<FullBytesBody> {
-        let started = Instant::now();
-        let Some(cursor) = self.decode_id(id) else {
-            return missing_context(id);
-        };
         let body: Value = serde_json::from_slice(&ctx.body).unwrap_or_default();
         let keep_alive = body["scroll"]
             .as_str()
             .map(str::to_owned)
             .or_else(|| ctx.query.extra.get("scroll").cloned());
-        let Some(mut plan) = plan(
+        let base = node_request(ctx, Self::call_timeout(Instant::now() + READ_WAIT));
+        match self.scroll_page_with_base(&base, id, keep_alive).await {
+            Ok(bytes) => raw_json_response(200, bytes),
+            Err(error) => failed(error),
+        }
+    }
+
+    /// Reads the next page of a cross-node scroll using `base` for node calls and caller auth.
+    pub(super) async fn scroll_page_with_base(
+        &self,
+        base: &NodeHttpRequest,
+        id: &str,
+        keep_alive: Option<String>,
+    ) -> Result<Vec<u8>, Failed> {
+        let started = Instant::now();
+        let missing = || {
+            error_body(
+                404,
+                "search_context_missing_exception",
+                &format!("No search context found for id [{id}]"),
+            )
+        };
+        let cursor = self.decode_id(id).ok_or_else(missing)?;
+        let mut plan = plan(
             &self.engine,
             None,
             &cursor.o,
             cursor.b.as_bytes(),
             &cursor.q,
-        ) else {
-            return missing_context(id);
-        };
+        )
+        .ok_or_else(missing)?;
         plan.count_every_hit();
-        let base = node_request(ctx, Self::call_timeout(started + READ_WAIT));
+        let deadline = started + READ_WAIT;
+        let mut base = base.clone();
+        base.timeout = Self::call_timeout(deadline);
         let search = Search {
             expr: Some(cursor.o.join(",")),
             params: cursor.q.clone(),
             body: Vec::new(),
         };
-        let deadline = started + READ_WAIT;
         let mut parts = Vec::new();
         let mut requests = Vec::new();
         {
             let state = self.core.state();
             for context in &cursor.p {
-                let Ok(node) = NodeId::new(&context.n) else {
-                    return missing_context(id);
-                };
+                let node = NodeId::new(&context.n).map_err(|_| missing())?;
                 if !self.asks(&state, &node) {
                     continue;
                 }
@@ -283,7 +302,7 @@ impl ForwardingHandler {
                 self.close_on_nodes(&base, SCROLL_PATH, "scroll_id", contexts_of(&cursor))
                     .await;
             }
-            return failed((status, value));
+            return Err((status, value));
         }
         // Whatever kept a node from answering, its context is lost to this page.
         let lost = cursor
@@ -313,13 +332,13 @@ impl ForwardingHandler {
                     self.close_on_nodes(&base, SCROLL_PATH, "scroll_id", contexts_of(&cursor))
                         .await;
                 }
-                return failed(error);
+                return Err(error);
             }
         };
         out.shards_total = out.shards_total.saturating_add(cursor.u);
         out.shards_unavailable = cursor.u;
         out.scroll_id = keep_alive.is_some().then(|| id.to_owned());
-        let response = match self
+        let rendered = match self
             .fetched(
                 &base,
                 &search,
@@ -331,13 +350,13 @@ impl ForwardingHandler {
             )
             .await
         {
-            Ok(response) => response,
+            Ok(rendered) => rendered,
             Err(error) => {
                 if keep_alive.is_none() {
                     self.close_on_nodes(&base, SCROLL_PATH, "scroll_id", contexts_of(&cursor))
                         .await;
                 }
-                return failed(error);
+                return Err(error);
             }
         };
         // Without a new time the contexts end with this page.
@@ -345,7 +364,16 @@ impl ForwardingHandler {
             self.close_on_nodes(&base, SCROLL_PATH, "scroll_id", contexts_of(&cursor))
                 .await;
         }
-        response
+        Ok(rendered.response())
+    }
+
+    /// Closes a cross-node scroll id on every node that holds part of it.
+    pub(super) async fn clear_scroll_with_base(&self, base: &NodeHttpRequest, id: &str) {
+        let Some(cursor) = self.decode_id(id) else {
+            return;
+        };
+        self.close_on_nodes(base, SCROLL_PATH, "scroll_id", contexts_of(&cursor))
+            .await;
     }
 
     /// Whether `node` can be asked for a step.
@@ -364,19 +392,52 @@ impl ForwardingHandler {
         mut answered: Vec<Answered>,
         mut out: Rendered,
         started: Instant,
-    ) -> Result<Response<FullBytesBody>, Failed> {
+    ) -> Result<Rendered, Failed> {
         let deadline = started + READ_WAIT;
         self.reduced(base, search, plan, order, &mut answered, &mut out, deadline)
             .await?;
+        if let Some(suggest_req) = &plan.suggest {
+            match super::steps::merge_suggest(suggest_req, plan.typed_keys, &mut answered) {
+                Ok(json) => out.suggest = json,
+                Err(error) => {
+                    self.release(base, search, &answered, deadline).await;
+                    return Err(error);
+                }
+            }
+        }
         let replies: Vec<&QueryReply> = answered.iter().map(|a| &a.reply).collect();
-        let merged = merge(&plan.merge, order, &replies);
+        let (merged, scores) = match &plan.hybrid {
+            Some(spec) => match quorix_http::remote_search::merge_hybrid(spec, order, &replies) {
+                Ok(fused) => (fused.merged, Some(fused.scores)),
+                Err(err) => {
+                    self.release(base, search, &answered, deadline).await;
+                    return Err(error_body(
+                        err.status_code(),
+                        err.error_type(),
+                        &err.to_string(),
+                    ));
+                }
+            },
+            None => (merge(&plan.merge, order, &replies), None),
+        };
         let (hits, _) = self
-            .fetch_steps(base, search, plan, &answered, &merged, &mut out, deadline)
+            .fetch_steps(
+                base,
+                search,
+                plan,
+                &answered,
+                &merged,
+                scores.as_deref(),
+                &mut out,
+                deadline,
+            )
             .await?;
         out.hits = hits;
+        quorix_http::core_handler::apply_response_pipeline(&self.engine, plan, &mut out)
+            .map_err(|err| error_body(err.status_code(), err.error_type(), &err.to_string()))?;
         fill(&mut out, plan, &merged);
         out.took = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        Ok(raw_json_response(200, out.response()))
+        Ok(out)
     }
 
     /// Opens a point in time over indices that no single node holds. `None` when one does.
@@ -518,19 +579,45 @@ impl ForwardingHandler {
         let Some(cursor) = self.decode_id(&id) else {
             return Some(missing_context(&id));
         };
-        Some(match self.pit_page(ctx, &id, &cursor, &mut body).await {
-            Ok(response) => response,
-            Err(error) => failed(error),
-        })
+        let base = node_request(ctx, Self::call_timeout(Instant::now() + READ_WAIT));
+        Some(
+            match self
+                .pit_page_with_base(&base, &id, &cursor, &mut body, &ctx.query.extra)
+                .await
+            {
+                Ok(rendered) => raw_json_response(200, rendered.response()),
+                Err(error) => failed(error),
+            },
+        )
     }
 
-    async fn pit_page(
+    /// Runs a cross-node point-in-time search using `base` for node calls and caller auth.
+    pub(super) async fn pit_page_for_msearch(
         &self,
-        ctx: &HttpRequestContext,
+        base: &NodeHttpRequest,
+        id: &str,
+        body: &mut Value,
+        params: &BTreeMap<String, String>,
+    ) -> Result<Rendered, Failed> {
+        let Some(cursor) = self.decode_id(id) else {
+            return Err(error_body(
+                404,
+                "search_context_missing_exception",
+                &format!("No search context found for id [{id}]"),
+            ));
+        };
+        self.pit_page_with_base(base, id, &cursor, body, params)
+            .await
+    }
+
+    async fn pit_page_with_base(
+        &self,
+        base: &NodeHttpRequest,
         id: &str,
         cursor: &CrossId,
         body: &mut Value,
-    ) -> Result<Response<FullBytesBody>, Failed> {
+        params: &BTreeMap<String, String>,
+    ) -> Result<Rendered, Failed> {
         let started = Instant::now();
         let refused = |reason: &str| error_body(400, "illegal_argument_exception", reason);
         let pit = body["pit"].clone();
@@ -544,7 +631,7 @@ impl ForwardingHandler {
             ));
         }
         let bytes = serde_json::to_vec(body).unwrap_or_default();
-        let plan = plan(&self.engine, None, &cursor.o, &bytes, &ctx.query.extra)
+        let plan = plan(&self.engine, None, &cursor.o, &bytes, params)
             .filter(|plan| plan.inner.is_empty())
             .ok_or_else(|| {
                 refused(
@@ -556,14 +643,26 @@ impl ForwardingHandler {
             return Err(refused(reason));
         }
         let deadline = step_deadline(started, plan.timeout);
-        let base = node_request(ctx, Self::call_timeout(deadline));
+        let mut base = base.clone();
+        base.timeout = Self::call_timeout(deadline);
+        let raw_bytes = plan.step_body.as_deref().unwrap_or(&bytes);
+        let resolved_bytes = self
+            .resolve_doc_refs(&base, &cursor.o, raw_bytes, deadline)
+            .await?;
+        let step_body: Value = match &resolved_bytes {
+            Some(updated) => serde_json::from_slice(updated).unwrap_or_else(|_| body.clone()),
+            None => match &plan.step_body {
+                Some(updated) => serde_json::from_slice(updated).unwrap_or_else(|_| body.clone()),
+                None => body.clone(),
+            },
+        };
         let search = Search {
             expr: None,
-            params: ctx.query.extra.clone(),
+            params: params.clone(),
             body: Vec::new(),
         };
         let mut parts = Vec::new();
-        let mut requests = Vec::new();
+        let mut pit_by_node: BTreeMap<String, String> = BTreeMap::new();
         {
             let state = self.core.state();
             for context in &cursor.p {
@@ -572,32 +671,59 @@ impl ForwardingHandler {
                 if !self.asks(&state, &node) {
                     continue;
                 }
-                let mut own = body.clone();
-                own["pit"] = pit.clone();
-                own["pit"]["id"] = json!(context.c);
-                let step = QueryStep {
-                    body: own.to_string(),
-                    indices: context.i.clone(),
-                    several: cursor.o.len() > 1,
-                    named_scores: plan.named_scores,
-                    now: plan.now,
-                };
-                let request = step_request(
-                    &base,
-                    &search,
-                    self.me(),
-                    "query",
-                    serde_json::to_vec(&step).unwrap_or_default(),
-                    Self::call_timeout(deadline),
-                );
+                pit_by_node.insert(context.n.clone(), context.c.clone());
                 parts.push(Part {
-                    node: node.clone(),
+                    node,
                     indices: context.i.clone(),
                 });
-                requests.push((node, request));
             }
         }
-        let (answered, _, refusal) = self.gather(parts, requests).await;
+        let (active_parts, dfs_lost, dfs_missing, global_stats) = if plan.dfs {
+            let body_text = step_body.to_string();
+            self.dfs_steps(
+                &base,
+                &search,
+                &plan,
+                &body_text,
+                &cursor.o,
+                &[],
+                parts,
+                cursor.l.clone(),
+                Some((&pit, &pit_by_node)),
+                deadline,
+            )
+            .await?
+        } else {
+            (parts, Vec::new(), cursor.l.clone(), None)
+        };
+        let mut requests = Vec::new();
+        for part in &active_parts {
+            let Some(pit_id) = pit_by_node.get(part.node.as_str()) else {
+                continue;
+            };
+            let mut own = step_body.clone();
+            own["pit"] = pit.clone();
+            own["pit"]["id"] = json!(pit_id);
+            let step = QueryStep {
+                body: own.to_string(),
+                indices: part.indices.clone(),
+                several: cursor.o.len() > 1,
+                named_scores: plan.named_scores,
+                now: plan.now,
+                global_stats: global_stats.clone(),
+                hybrid_fetch_depth: plan.hybrid.as_ref().map(|h| h.fetch_depth),
+            };
+            let request = step_request(
+                &base,
+                &search,
+                self.me(),
+                "query",
+                serde_json::to_vec(&step).unwrap_or_default(),
+                Self::call_timeout(deadline),
+            );
+            requests.push((part.node.clone(), request));
+        }
+        let (answered, _, refusal) = self.gather(active_parts, requests).await;
         if let Some((status, value)) = refusal
             && status != 404
         {
@@ -605,16 +731,20 @@ impl ForwardingHandler {
             return Err((status, value));
         }
         // A node has one context in the id of a point in time.
-        let lost = cursor
+        let mut lost: Vec<Lost> = cursor
             .p
             .iter()
-            .filter(|context| !answered.iter().any(|a| a.part.node.as_str() == context.n))
+            .filter(|context| {
+                !answered.iter().any(|a| a.part.node.as_str() == context.n)
+                    && !dfs_lost.iter().any(|l| l.part.node.as_str() == context.n)
+            })
             .filter_map(lost_context)
             .collect();
+        lost.extend(dfs_lost);
         let queried = Queried {
             answered,
             lost,
-            missing: cursor.l.clone(),
+            missing: dfs_missing,
         };
         let mut out = self
             .counted(&base, &search, &plan, &queried, 404, deadline)

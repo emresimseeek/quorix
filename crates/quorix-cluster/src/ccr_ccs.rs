@@ -20,17 +20,69 @@ fn now_unix_ms() -> u64 {
 // CCS: Remote cluster registry + target parsing
 // ---------------------------------------------------------------------------------------------
 
+/// Live connection state of a configured remote cluster (`GET /_remote/info`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteClusterStatus {
+    /// Whether at least one seed/proxy endpoint responded as an OpenSearch/Quorix node.
+    pub connected: bool,
+    /// Number of seed/proxy endpoints currently reachable.
+    pub num_nodes_connected: u64,
+    /// Cluster name reported by the remote node, if discovered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_name: Option<String>,
+    /// Version reported by the remote node, if discovered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Sanitized failure summary from the latest probe/request (never secrets or raw bodies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    /// Timestamp of the latest probe or request in Unix epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_checked_ms: Option<u64>,
+}
+
 /// Configuration for one remote cluster reachable through Cross-Cluster Search.
+///
+/// Credentials are intentionally excluded from this struct so they can never be stored in cluster
+/// settings or exposed through `/_remote/info`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteClusterConfig {
     /// Remote cluster alias used as the `alias:index` prefix in search targets.
     pub alias: String,
-    /// Seed transport addresses (`host:port`) used to discover remote nodes.
+    /// Seed HTTP(S) or `host:port` addresses used to reach remote nodes.
     pub seeds: Vec<String>,
     /// Connection mode (`"sniff"` or `"proxy"`).
     pub mode: String,
     /// When `true`, failures on this remote cluster are skipped instead of failing the search.
     pub skip_unavailable: bool,
+    /// Optional expected cluster name (`cluster.remote.<alias>.cluster_name`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_name: Option<String>,
+    /// Proxy endpoint (`cluster.remote.<alias>.proxy_address`) when `mode == "proxy"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_address: Option<String>,
+    /// Optional SNI server name (`cluster.remote.<alias>.server_name`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
+    /// Optional connection count per node (`cluster.remote.<alias>.node_connections`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_connections: Option<u32>,
+    /// Optional max connections per cluster (`cluster.remote.connections_per_cluster`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_connections_per_cluster: Option<u32>,
+    /// Optional initial connect timeout string (`cluster.remote.initial_connect_timeout`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_connect_timeout: Option<String>,
+    /// Whether connecting to this remote is enabled (`cluster.remote.connect`).
+    #[serde(default = "default_true")]
+    pub connect: bool,
+    /// Whether this entry came from dynamic cluster settings rather than static startup config.
+    #[serde(default)]
+    pub from_settings: bool,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 impl Default for RemoteClusterConfig {
@@ -40,6 +92,14 @@ impl Default for RemoteClusterConfig {
             seeds: Vec::new(),
             mode: "sniff".to_owned(),
             skip_unavailable: false,
+            cluster_name: None,
+            proxy_address: None,
+            server_name: None,
+            node_connections: None,
+            max_connections_per_cluster: None,
+            initial_connect_timeout: None,
+            connect: true,
+            from_settings: false,
         }
     }
 }
@@ -97,6 +157,8 @@ impl RemoteClusterConfig {
 #[derive(Debug, Default)]
 pub struct RemoteClusterRegistry {
     entries: Mutex<BTreeMap<String, RemoteClusterConfig>>,
+    settings_aliases: Mutex<BTreeSet<String>>,
+    statuses: Mutex<BTreeMap<String, RemoteClusterStatus>>,
 }
 
 impl RemoteClusterRegistry {
@@ -108,23 +170,103 @@ impl RemoteClusterRegistry {
 
     /// Registers or replaces a remote cluster configuration.
     pub fn register(&self, config: RemoteClusterConfig) -> QuorixResult<()> {
-        config.validate()?;
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        guard.insert(config.alias.clone(), config);
+        let _ = self.upsert(config)?;
         Ok(())
     }
 
     /// Registers or replaces a remote cluster configuration, returning the previous value.
     pub fn upsert(&self, config: RemoteClusterConfig) -> QuorixResult<Option<RemoteClusterConfig>> {
         config.validate()?;
+        let alias = config.alias.clone();
+        let from_settings = config.from_settings;
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(guard.insert(config.alias.clone(), config))
+        let mut managed = self
+            .settings_aliases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut statuses = self.statuses.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = guard.insert(alias.clone(), config.clone());
+        if from_settings {
+            managed.insert(alias.clone());
+        } else {
+            managed.remove(&alias);
+        }
+        if prev
+            .as_ref()
+            .is_some_and(|old| !same_endpoint(old, &config))
+        {
+            statuses.remove(&alias);
+        }
+        Ok(prev)
+    }
+
+    /// Replaces the entries previously installed from dynamic cluster settings.
+    ///
+    /// Programmatic or static entries not tracked as settings-managed are preserved unless
+    /// overwritten by an entry in `configs`.
+    pub fn replace_settings_entries(&self, configs: Vec<RemoteClusterConfig>) -> QuorixResult<()> {
+        for cfg in &configs {
+            cfg.validate()?;
+        }
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut managed = self
+            .settings_aliases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut statuses = self.statuses.lock().unwrap_or_else(|e| e.into_inner());
+        let incoming: BTreeSet<String> = configs.iter().map(|c| c.alias.clone()).collect();
+        for old_alias in managed.iter() {
+            if !incoming.contains(old_alias) {
+                entries.remove(old_alias);
+                statuses.remove(old_alias);
+            }
+        }
+        let mut next_managed = BTreeSet::new();
+        for cfg in configs {
+            let alias = cfg.alias.clone();
+            if cfg.from_settings {
+                next_managed.insert(alias.clone());
+            }
+            if entries
+                .get(&alias)
+                .is_some_and(|old| !same_endpoint(old, &cfg))
+            {
+                statuses.remove(&alias);
+            }
+            entries.insert(alias, cfg);
+        }
+        *managed = next_managed;
+        Ok(())
     }
 
     /// Removes a remote cluster configuration by alias.
     pub fn remove(&self, alias: &str) -> Option<RemoteClusterConfig> {
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut managed = self
+            .settings_aliases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut statuses = self.statuses.lock().unwrap_or_else(|e| e.into_inner());
+        managed.remove(alias);
+        statuses.remove(alias);
         guard.remove(alias)
+    }
+
+    /// Records the latest observed connection status for `alias` if it is still registered.
+    pub fn set_status(&self, alias: &str, status: RemoteClusterStatus) {
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if !entries.contains_key(alias) {
+            return;
+        }
+        let mut statuses = self.statuses.lock().unwrap_or_else(|e| e.into_inner());
+        statuses.insert(alias.to_owned(), status);
+    }
+
+    /// Returns the last observed connection status for `alias` (disconnected by default).
+    #[must_use]
+    pub fn status(&self, alias: &str) -> RemoteClusterStatus {
+        let guard = self.statuses.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(alias).cloned().unwrap_or_default()
     }
 
     /// Returns the configuration for `alias`, if registered.
@@ -148,6 +290,31 @@ impl RemoteClusterRegistry {
         guard.values().cloned().collect()
     }
 
+    /// Returns all registered cluster aliases sorted ascending.
+    #[must_use]
+    pub fn all_aliases(&self) -> BTreeSet<String> {
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.keys().cloned().collect()
+    }
+
+    /// Resolves a cluster alias expression (exact name or `*` wildcard pattern) against registered
+    /// remote clusters, sorted ascending.
+    #[must_use]
+    pub fn resolve_aliases(&self, pattern: &str) -> Vec<String> {
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.contains_key(pattern) {
+            return vec![pattern.to_owned()];
+        }
+        if pattern.contains('*') {
+            return guard
+                .keys()
+                .filter(|alias| wildcard_match(pattern, alias))
+                .cloned()
+                .collect();
+        }
+        Vec::new()
+    }
+
     /// Returns the registered alias count.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -160,6 +327,14 @@ impl RemoteClusterRegistry {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+fn same_endpoint(a: &RemoteClusterConfig, b: &RemoteClusterConfig) -> bool {
+    a.seeds == b.seeds
+        && a.mode == b.mode
+        && a.proxy_address == b.proxy_address
+        && a.server_name == b.server_name
+        && a.connect == b.connect
 }
 
 /// Parses a Cross-Cluster Search target of the form `remote_alias:index_pattern`.

@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use hyper::body::Bytes;
 use hyper::{Response, StatusCode};
-use quorix_common::{QuorixError, QuorixResult};
+use quorix_common::{QuorixError, QuorixResult, SecurityContext};
 use quorix_index::render_mapping_json;
 use quorix_search::ScoreExplanation;
 use quorix_search::response::ExactNumber;
@@ -928,8 +928,37 @@ async fn op_resolve_index(
             ..quorix_index::IndicesOptions::strict_expand_open()
         },
     )?;
+    if crate::remote_clusters::has_remote_target(Some(&name)) {
+        let split = crate::remote_clusters::split_targets(
+            engine.remote_clusters(),
+            Some(&name),
+            opts.ignore_unavailable,
+            opts.allow_no_indices,
+        )?;
+        let eng = Arc::clone(engine);
+        let body = crate::remote_clusters::execute_resolve_index_with_local(
+            engine,
+            &split,
+            &ctx.query.extra,
+            &ctx.security_context,
+            move |local_expr| async move {
+                blocking(move || {
+                    Ok(render_resolve_index(
+                        &eng.resolve_index_info(&local_expr, &opts),
+                    ))
+                })
+                .await
+            },
+        )
+        .await?;
+        return Ok(ok_json(StatusCode::OK, body));
+    }
     let eng = Arc::clone(engine);
     let info = blocking(move || Ok(eng.resolve_index_info(&name, &opts))).await?;
+    Ok(ok_json(StatusCode::OK, render_resolve_index(&info)))
+}
+
+fn render_resolve_index(info: &crate::indices_ops::ResolvedIndexInfo) -> Vec<u8> {
     let mut out = Vec::with_capacity(256);
     out.extend_from_slice(b"{\"indices\":[");
     for (i, idx) in info.indices.iter().enumerate() {
@@ -975,7 +1004,7 @@ async fn op_resolve_index(
         out.push(b'}');
     }
     out.extend_from_slice(b"]}");
-    Ok(ok_json(StatusCode::OK, out))
+    out
 }
 
 async fn op_get_field_mapping(
@@ -1066,35 +1095,89 @@ async fn op_field_caps(
         });
     }
     let include_unmapped = param_bool(&ctx.query.extra, "include_unmapped", false)?;
-    let index_filter = index_filter_from_body(&ctx.effective_body)?;
+    if crate::remote_clusters::has_remote_target(expr.as_deref()) {
+        let ignore = param_bool(&ctx.query.extra, "ignore_unavailable", false)?;
+        let allow = param_bool(&ctx.query.extra, "allow_no_indices", true)?;
+        let split = crate::remote_clusters::split_targets(
+            engine.remote_clusters(),
+            expr.as_deref(),
+            ignore,
+            allow,
+        )?;
+        let eng = Arc::clone(engine);
+        let sec = ctx.security_context.clone();
+        let body = crate::remote_clusters::execute_field_caps_with_local(
+            engine,
+            &split,
+            &ctx.effective_body,
+            &ctx.query.extra,
+            &ctx.security_context,
+            move |local_expr, fwd_body, _fwd_params| async move {
+                let patterns = patterns.clone();
+                blocking(move || {
+                    compute_field_caps(
+                        &eng,
+                        local_expr.as_deref(),
+                        &patterns,
+                        &fwd_body,
+                        include_unmapped,
+                        &sec,
+                    )
+                })
+                .await
+            },
+        )
+        .await?;
+        return Ok(ok_json(StatusCode::OK, body));
+    }
+    let body_bytes = ctx.effective_body.clone();
     let eng = Arc::clone(engine);
     let sec = ctx.security_context.clone();
-    let (indices, mut caps) = blocking(move || {
-        let mut targets = eng.resolve_indices(expr.as_deref(), false, true)?;
-        // A closed index has no fields to search.
-        targets.retain(|name| {
-            eng.get_index_metadata(name)
-                .is_ok_and(|meta| !crate::indices_ops::is_index_closed(&meta))
-        });
-        if let Some(query) = index_filter {
-            // An index leaves when the filter can match nothing in it. A filter that merely finds
-            // no document keeps it.
-            let mut kept = Vec::with_capacity(targets.len());
-            for target in targets {
-                let request = quorix_search::CountRequest::new(query.clone());
-                let hits =
-                    eng.count_with_security(std::slice::from_ref(&target), &request, &sec)?;
-                if hits.response.count > 0
-                    || !crate::can_match::matches_nothing(&eng, &target, &query, &sec)?
-                {
-                    kept.push(target);
-                }
-            }
-            targets = kept;
-        }
-        eng.field_caps(&targets, &patterns, &sec)
+    let out = blocking(move || {
+        compute_field_caps(
+            &eng,
+            expr.as_deref(),
+            &patterns,
+            &body_bytes,
+            include_unmapped,
+            &sec,
+        )
     })
     .await?;
+    Ok(ok_json(StatusCode::OK, out))
+}
+
+fn compute_field_caps(
+    eng: &SingleNodeEngine,
+    expr: Option<&str>,
+    patterns: &[String],
+    body: &[u8],
+    include_unmapped: bool,
+    sec: &SecurityContext,
+) -> QuorixResult<Vec<u8>> {
+    let index_filter = index_filter_from_body(body)?;
+    let mut targets = eng.resolve_indices(expr, false, true)?;
+    // A closed index has no fields to search.
+    targets.retain(|name| {
+        eng.get_index_metadata(name)
+            .is_ok_and(|meta| !crate::indices_ops::is_index_closed(&meta))
+    });
+    if let Some(query) = index_filter {
+        // An index leaves when the filter can match nothing in it. A filter that merely finds
+        // no document keeps it.
+        let mut kept = Vec::with_capacity(targets.len());
+        for target in targets {
+            let request = quorix_search::CountRequest::new(query.clone());
+            let hits = eng.count_with_security(std::slice::from_ref(&target), &request, sec)?;
+            if hits.response.count > 0
+                || !crate::can_match::matches_nothing(eng, &target, &query, sec)?
+            {
+                kept.push(target);
+            }
+        }
+        targets = kept;
+    }
+    let (indices, mut caps) = eng.field_caps(&targets, patterns, sec)?;
     if include_unmapped {
         add_unmapped_field_caps(&indices, &mut caps);
     }
@@ -1118,7 +1201,7 @@ async fn op_field_caps(
         out.push(b'}');
     }
     out.extend_from_slice(b"}}");
-    Ok(ok_json(StatusCode::OK, out))
+    Ok(out)
 }
 
 /// The query of the `index_filter` of a field caps body.

@@ -15,17 +15,17 @@ use tokio::runtime::Handle;
 use crate::by_query::SourceDoc;
 
 /// Most bytes of one answer of the remote cluster.
-const MAX_RESPONSE_BYTES: usize = 100 * 1024 * 1024;
+pub(crate) const MAX_RESPONSE_BYTES: usize = 100 * 1024 * 1024;
 
 /// How long the remote keeps the scroll between two pages.
 const SCROLL_KEEP_ALIVE: &str = "5m";
 
 /// Default of `socket_timeout` and `connect_timeout`.
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A timeout of `-1` has no end in OpenSearch, and no timeout may hold a worker longer than
 /// this here.
-const UNLIMITED_TIMEOUT: Duration = Duration::from_secs(3600);
+pub(crate) const UNLIMITED_TIMEOUT: Duration = Duration::from_secs(3600);
 
 static ALLOWLIST: RwLock<Vec<String>> = RwLock::new(Vec::new());
 
@@ -83,7 +83,7 @@ fn typed(
     }
 }
 
-/// The `remote` object of a `_reindex` request.
+/// The `remote` object of a `_reindex` request or a remote cluster endpoint.
 #[derive(Clone)]
 pub(crate) struct RemoteSpec {
     scheme: String,
@@ -96,6 +96,24 @@ pub(crate) struct RemoteSpec {
     socket_timeout: Duration,
     connect_timeout: Duration,
     query: Value,
+    use_remote_cluster_tls: bool,
+    max_response_bytes: usize,
+}
+
+/// Failure category of a raw HTTP(S) call before mapping to endpoint-specific error text.
+pub(crate) enum RawCallError {
+    BadScheme(String),
+    BadHeader,
+    ConnectTimeout,
+    ConnectRefused,
+    ConnectIo(String),
+    TlsConfig(String),
+    TlsHandshakeTimeout,
+    TlsHandshake(String),
+    SocketTimeout,
+    Io(String),
+    ResponseTooLarge,
+    InvalidResponse,
 }
 
 impl fmt::Debug for RemoteSpec {
@@ -140,7 +158,7 @@ fn extract_string(map: &mut Map<String, Value>, name: &str) -> QuorixResult<Opti
 }
 
 /// `scheme://host:port/path` as `java.net.URI` reads it: the port is required.
-fn split_host(host: &str) -> Option<(String, String, u16, String)> {
+pub(crate) fn split_host(host: &str) -> Option<(String, String, u16, String)> {
     if host.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return None;
     }
@@ -198,7 +216,7 @@ fn time_number_part(raw: &str) -> String {
     normalized.to_owned()
 }
 
-fn time_value(raw: &str, name: &str) -> QuorixResult<Duration> {
+pub(crate) fn time_value(raw: &str, name: &str) -> QuorixResult<Duration> {
     match crate::async_search::parse_time_value(raw, name) {
         Ok(value) => Ok(u64::try_from(value.millis())
             .map_or(UNLIMITED_TIMEOUT, Duration::from_millis)
@@ -292,10 +310,41 @@ pub(crate) fn parse_remote(
         socket_timeout,
         connect_timeout,
         query,
+        use_remote_cluster_tls: false,
+        max_response_bytes: MAX_RESPONSE_BYTES,
     })
 }
 
 impl RemoteSpec {
+    /// Builds a spec targeting a remote cluster endpoint over HTTP(S).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_remote_cluster(
+        scheme: String,
+        host: String,
+        port: u16,
+        path_prefix: String,
+        username: Option<String>,
+        password: Option<String>,
+        connect_timeout: Duration,
+        socket_timeout: Duration,
+        max_response_bytes: usize,
+    ) -> Self {
+        Self {
+            scheme,
+            host,
+            port,
+            path_prefix,
+            username,
+            password,
+            headers: Vec::new(),
+            socket_timeout,
+            connect_timeout,
+            query: Value::Null,
+            use_remote_cluster_tls: true,
+            max_response_bytes,
+        }
+    }
+
     /// Refuses a host that `reindex.remote.allowlist` does not name.
     pub(crate) fn check_allowed(&self) -> QuorixResult<()> {
         let check = format!("{}:{}", self.host, self.port);
@@ -313,24 +362,28 @@ impl RemoteSpec {
     }
 
     /// `host:port` as shown in messages.
-    fn authority(&self) -> String {
+    pub(crate) fn authority(&self) -> String {
         format!("{}:{}", self.host, self.port)
     }
 
-    async fn call(
+    /// Executes one HTTP(S) call without following redirects or wrapping status >= 400 bodies.
+    pub(crate) async fn call_raw(
         &self,
         method: &str,
         path: &str,
         body: Option<&[u8]>,
-    ) -> QuorixResult<(u16, Vec<u8>)> {
+    ) -> Result<(u16, Vec<u8>), RawCallError> {
         let tls = match self.scheme.as_str() {
             "http" => None,
-            "https" => Some(OutboundTls::for_reindex()?),
-            other => {
-                return Err(illegal(format!(
-                    "reindex from a remote cluster over [{other}] is not supported, use [http] or [https]"
-                )));
+            "https" => {
+                let loaded = if self.use_remote_cluster_tls {
+                    OutboundTls::for_remote_clusters()
+                } else {
+                    OutboundTls::for_reindex()
+                };
+                Some(loaded.map_err(|err| RawCallError::TlsConfig(err.to_string()))?)
             }
+            other => return Err(RawCallError::BadScheme(other.to_owned())),
         };
         let authority = self.authority();
         let stream = match tokio::time::timeout(
@@ -339,22 +392,11 @@ impl RemoteSpec {
         )
         .await
         {
-            Err(_) => {
-                return Err(typed(
-                    500,
-                    "connect_timeout_exception",
-                    format!("Connect to [{authority}] timed out"),
-                    None,
-                ));
+            Err(_) => return Err(RawCallError::ConnectTimeout),
+            Ok(Err(err)) if err.kind() == std::io::ErrorKind::ConnectionRefused => {
+                return Err(RawCallError::ConnectRefused);
             }
-            Ok(Err(err)) => {
-                let reason = if err.kind() == std::io::ErrorKind::ConnectionRefused {
-                    "Connection refused".to_owned()
-                } else {
-                    err.to_string()
-                };
-                return Err(typed(500, "connect_exception", reason, None));
-            }
+            Ok(Err(err)) => return Err(RawCallError::ConnectIo(err.to_string())),
             Ok(Ok(stream)) => stream,
         };
         let mut request = format!(
@@ -376,9 +418,7 @@ impl RemoteSpec {
         }
         for (key, value) in &self.headers {
             if key.contains(['\r', '\n', ':']) || value.contains(['\r', '\n']) {
-                return Err(illegal(
-                    "a remote request header must not contain line breaks",
-                ));
+                return Err(RawCallError::BadHeader);
             }
             if ["host", "content-length", "connection"]
                 .iter()
@@ -389,62 +429,93 @@ impl RemoteSpec {
             request.push_str(&format!("{key}: {value}\r\n"));
         }
         request.push_str("\r\n");
+        let max_bytes = self.max_response_bytes;
         let answer = match tls {
             None => {
-                tokio::time::timeout(self.socket_timeout, exchange(stream, &request, body)).await
+                tokio::time::timeout(
+                    self.socket_timeout,
+                    exchange(stream, &request, body, max_bytes),
+                )
+                .await
             }
             Some(tls) => {
                 let handshake = tls.connect(stream, &self.host);
                 match tokio::time::timeout(self.connect_timeout, handshake).await {
-                    Err(_) => {
-                        return Err(typed(
-                            500,
-                            "connect_timeout_exception",
-                            format!("TLS handshake with [{authority}] timed out"),
-                            None,
-                        ));
-                    }
-                    Ok(Err(err)) => {
-                        return Err(typed(
-                            500,
-                            "s_s_l_handshake_exception",
-                            err.to_string(),
-                            None,
-                        ));
-                    }
+                    Err(_) => return Err(RawCallError::TlsHandshakeTimeout),
+                    Ok(Err(err)) => return Err(RawCallError::TlsHandshake(err.to_string())),
                     Ok(Ok(stream)) => {
-                        tokio::time::timeout(self.socket_timeout, exchange(stream, &request, body))
-                            .await
+                        tokio::time::timeout(
+                            self.socket_timeout,
+                            exchange(stream, &request, body, max_bytes),
+                        )
+                        .await
                     }
                 }
             }
         };
         let raw = match answer {
-            Err(_) => {
-                return Err(typed(
-                    500,
-                    "socket_timeout_exception",
-                    format!("{authority} did not answer in time"),
-                    None,
-                ));
-            }
-            Ok(Err(err)) => return Err(typed(500, "i_o_exception", err.to_string(), None)),
+            Err(_) => return Err(RawCallError::SocketTimeout),
+            Ok(Err(err)) => return Err(RawCallError::Io(err.to_string())),
             Ok(Ok(raw)) => raw,
         };
-        if raw.len() > MAX_RESPONSE_BYTES {
-            return Err(illegal(
-                "Remote responded with a chunk that was too large. Use a smaller batch size.",
-            ));
+        if raw.len() > max_bytes {
+            return Err(RawCallError::ResponseTooLarge);
         }
-        let (status, body) = quorix_search::by_query::remote::parse_http_response(&raw, &authority)
-            .map_err(|_| {
-                typed(
-                    500,
-                    "exception",
-                    "Error deserializing response, remote is likely not an OpenSearch instance",
-                    None,
-                )
-            })?;
+        quorix_search::by_query::remote::parse_http_response(&raw, &authority)
+            .map_err(|_| RawCallError::InvalidResponse)
+    }
+
+    async fn call(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+    ) -> QuorixResult<(u16, Vec<u8>)> {
+        let authority = self.authority();
+        let (status, body) = self.call_raw(method, path, body).await.map_err(|err| match err {
+            RawCallError::BadScheme(other) => illegal(format!(
+                "reindex from a remote cluster over [{other}] is not supported, use [http] or [https]"
+            )),
+            RawCallError::BadHeader => {
+                illegal("a remote request header must not contain line breaks")
+            }
+            RawCallError::ConnectTimeout => typed(
+                500,
+                "connect_timeout_exception",
+                format!("Connect to [{authority}] timed out"),
+                None,
+            ),
+            RawCallError::ConnectRefused => {
+                typed(500, "connect_exception", "Connection refused", None)
+            }
+            RawCallError::ConnectIo(reason) => typed(500, "connect_exception", reason, None),
+            RawCallError::TlsConfig(reason) => illegal(reason),
+            RawCallError::TlsHandshakeTimeout => typed(
+                500,
+                "connect_timeout_exception",
+                format!("TLS handshake with [{authority}] timed out"),
+                None,
+            ),
+            RawCallError::TlsHandshake(reason) => {
+                typed(500, "s_s_l_handshake_exception", reason, None)
+            }
+            RawCallError::SocketTimeout => typed(
+                500,
+                "socket_timeout_exception",
+                format!("{authority} did not answer in time"),
+                None,
+            ),
+            RawCallError::Io(reason) => typed(500, "i_o_exception", reason, None),
+            RawCallError::ResponseTooLarge => illegal(
+                "Remote responded with a chunk that was too large. Use a smaller batch size.",
+            ),
+            RawCallError::InvalidResponse => typed(
+                500,
+                "exception",
+                "Error deserializing response, remote is likely not an OpenSearch instance",
+                None,
+            ),
+        })?;
         if status >= 400 {
             let text = String::from_utf8_lossy(&body).into_owned();
             let cause = CausedBy::new(
@@ -506,6 +577,7 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     request: &str,
     body: Option<&[u8]>,
+    max_bytes: usize,
 ) -> std::io::Result<Vec<u8>> {
     stream.write_all(request.as_bytes()).await?;
     if let Some(body) = body {
@@ -513,7 +585,7 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     }
     stream.flush().await?;
     let mut raw = Vec::new();
-    let mut limited = (&mut stream).take(MAX_RESPONSE_BYTES as u64 + 1);
+    let mut limited = (&mut stream).take(max_bytes as u64 + 1);
     match limited.read_to_end(&mut raw).await {
         // Many servers close a TLS connection without the closing message; a body that was cut
         // off does not parse.
@@ -540,7 +612,7 @@ pub(crate) struct RemotePage {
 }
 
 /// Percent-encodes an index name for a path, as `URLEncoder` does.
-fn encode_index(name: &str) -> String {
+pub(crate) fn encode_index(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for byte in name.bytes() {
         match byte {
@@ -719,6 +791,8 @@ mod tests {
                 socket_timeout: DEFAULT_TIMEOUT,
                 connect_timeout: DEFAULT_TIMEOUT,
                 query: Value::Null,
+                use_remote_cluster_tls: false,
+                max_response_bytes: MAX_RESPONSE_BYTES,
             };
             let answer = spec.json("GET", "/", None).await;
             if accepted {

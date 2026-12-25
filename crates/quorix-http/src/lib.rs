@@ -19,10 +19,20 @@ mod analysis_flat;
 mod async_search;
 pub use async_search::submit_with as submit_async_search;
 mod reindex_remote;
+pub mod remote_clusters;
 pub mod remote_search;
 pub mod request_phases;
 pub use reindex_remote::set_reindex_remote_allowlist;
-mod by_query;
+pub use remote_clusters::RemoteClusterCredentials;
+
+/// Checks index and cluster permissions for `ctx` against `engine`.
+pub fn authorize_request(
+    engine: &SingleNodeEngine,
+    ctx: &mut HttpRequestContext,
+) -> quorix_common::QuorixResult<()> {
+    access::authorize(engine, ctx)
+}
+pub mod by_query;
 mod cat_cluster;
 mod cat_columns;
 pub mod cat_list;
@@ -170,6 +180,7 @@ pub mod templates_handler;
 pub mod term_vectors;
 mod terms_lookup_body;
 mod terms_lookup_fetch;
+pub use terms_lookup_fetch::{decode_terms_bitmap, extract_terms_json};
 pub mod tls_handler;
 mod top_hits_support;
 mod total_hits;

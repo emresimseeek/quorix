@@ -18,8 +18,8 @@ use serde_json::value::RawValue;
 
 use crate::aggs_over_nodes::AggsReply;
 
-/// Header that makes a `_search` of another node one step of its search: `query`, `scroll` or
-/// `fetch`.
+/// Header that makes a `_search` of another node one step of its search: `dfs`, `query`,
+/// `scroll` or `fetch`.
 pub const STEP_HEADER: &str = "x-quorix-search-step";
 /// Header with the id of the node that asks. The receiving node sets it from the connection.
 pub const PEER_HEADER: &str = "x-quorix-peer-node";
@@ -41,6 +41,50 @@ pub struct QueryStep {
     pub named_scores: bool,
     /// The moment that `now` stands for on every node, in milliseconds since the epoch.
     pub now: i64,
+    /// Pre-collected cluster-wide statistics for `dfs_query_then_fetch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_stats: Option<quorix_query::GlobalDfsStats>,
+    /// Per-sub-query fetch depth for a `hybrid` query (computed on the coordinating node after
+    /// running any search pipeline).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hybrid_fetch_depth: Option<usize>,
+}
+
+/// Fields and terms whose statistics must be aggregated across nodes for `dfs_query_then_fetch`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DfsNeeds {
+    /// Field names whose collection statistics are needed.
+    #[serde(default)]
+    pub fields: Vec<String>,
+    /// `(field, raw_term_bytes)` pairs whose document/term frequencies are needed.
+    #[serde(default)]
+    pub terms: Vec<(String, Vec<u8>)>,
+}
+
+/// The DFS statistics step run before [`QueryStep`] when `search_type=dfs_query_then_fetch`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DfsStep {
+    /// The request body.
+    pub body: String,
+    /// The indices this node answers for.
+    pub indices: Vec<String>,
+    /// The moment that `now` stands for on every node, in milliseconds since the epoch.
+    pub now: i64,
+    /// Present only on a follow-up fill round to collect fields/terms discovered on other nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill: Option<DfsNeeds>,
+}
+
+/// What the DFS step of one node collected.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DfsReply {
+    /// Local contribution to cluster-wide DFS statistics.
+    pub stats: quorix_query::GlobalDfsStats,
+    /// Fields and terms lowered by this node (empty on a fill reply).
+    #[serde(default)]
+    pub needs: DfsNeeds,
+    /// The `_shards` object of these indices.
+    pub shards: Box<RawValue>,
 }
 
 /// The query step of a later page of a scroll, on the context that the first query step opened.
@@ -61,6 +105,9 @@ pub struct FetchStep {
     pub context: String,
     /// Places in [`QueryReply::hits`].
     pub hits: Vec<u32>,
+    /// Optional fused scores (`f32` bits) aligned with [`Self::hits`] for `hybrid` searches.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scores: Vec<u32>,
 }
 
 /// A sort value with every bit kept.
@@ -141,6 +188,18 @@ pub struct SuggestStepReply {
     pub sources: std::collections::BTreeMap<String, String>,
 }
 
+/// Raw hit from one sub-query of a `hybrid` search, returned before global normalization and
+/// fusion on the coordinating node.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HybridSubHit {
+    /// Index name of the hit.
+    pub index: String,
+    /// Raw sub-query score, as `f64` bits.
+    pub score: u64,
+    /// Slot in the data node's held candidates list (deduplication key within the node).
+    pub candidate: u32,
+}
+
 /// What the query step of one node found.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct QueryReply {
@@ -170,6 +229,9 @@ pub struct QueryReply {
     /// The suggestions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggest: Option<SuggestStepReply>,
+    /// Raw per-sub-query hit lists for a `hybrid` query, fused on the coordinating node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hybrid_subqueries: Option<Vec<Vec<HybridSubHit>>>,
 }
 
 impl QueryReply {
@@ -515,4 +577,150 @@ pub fn merge(spec: &MergeSpec, order: &[String], replies: &[&QueryReply]) -> Mer
         timed_out: replies.iter().any(|r| r.timed_out),
         terminated_early,
     }
+}
+
+/// How raw sub-query hit lists of a `hybrid` search are normalized and fused on the coordinator.
+#[derive(Debug, Clone)]
+pub struct HybridMergeSpec {
+    /// Hits to skip.
+    pub from: usize,
+    /// Hits to return.
+    pub size: usize,
+    /// Number of sub-queries in the `hybrid` query.
+    pub num_queries: usize,
+    /// Per-sub-query hit limit before fusion.
+    pub fetch_depth: usize,
+    /// Normalization/combination or RRF configuration.
+    pub fusion: quorix_query::HybridFusionConfig,
+    /// Outer `hybrid` boost.
+    pub boost: f32,
+    /// Optional `min_score` applied to fused scores.
+    pub min_score: Option<f32>,
+    /// Total hits tracking mode.
+    pub track_total_hits: TrackTotalHits,
+    /// Optional `terminate_after` limit.
+    pub terminate_after: Option<u64>,
+}
+
+/// Fused result of a `hybrid` search across nodes.
+#[derive(Debug, PartialEq)]
+pub struct MergedHybrid {
+    /// The merged result without fused scores.
+    pub merged: Merged,
+    /// Fused scores (`f32` bits) aligned with `merged.page`.
+    pub scores: Vec<u32>,
+}
+
+/// Normalizes and fuses raw per-sub-query hit lists from all nodes. Keying documents by
+/// `(index_pos, candidate)` keeps the tie-break order independent of which node replied first.
+///
+/// # Errors
+///
+/// Returns an error if the fusion configuration or boost is invalid.
+pub fn merge_hybrid(
+    spec: &HybridMergeSpec,
+    order: &[String],
+    replies: &[&QueryReply],
+) -> QuorixResult<MergedHybrid> {
+    let position: hashbrown::HashMap<&str, usize> = order
+        .iter()
+        .enumerate()
+        .map(|(at, name)| (name.as_str(), at))
+        .collect();
+    let mut part_of_index: hashbrown::HashMap<usize, usize> = hashbrown::HashMap::new();
+    let mut subquery_hits: Vec<Vec<quorix_query::HybridDocHit>> =
+        Vec::with_capacity(spec.num_queries);
+    let depth = spec.fetch_depth.max(1);
+
+    for q_idx in 0..spec.num_queries {
+        let mut hits: Vec<quorix_query::HybridDocHit> = Vec::new();
+        for (part, reply) in replies.iter().enumerate() {
+            let Some(list) = reply
+                .hybrid_subqueries
+                .as_deref()
+                .and_then(|all| all.get(q_idx))
+            else {
+                continue;
+            };
+            for sub in list {
+                let idx_pos = position
+                    .get(sub.index.as_str())
+                    .copied()
+                    .unwrap_or(usize::MAX);
+                part_of_index.entry(idx_pos).or_insert(part);
+                hits.push(quorix_query::HybridDocHit {
+                    segment_index: idx_pos,
+                    doc_id: sub.candidate,
+                    score: f64::from_bits(sub.score),
+                });
+            }
+        }
+        hits.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.segment_index.cmp(&b.segment_index))
+                .then_with(|| a.doc_id.cmp(&b.doc_id))
+        });
+        hits.truncate(depth);
+        subquery_hits.push(hits);
+    }
+
+    let mut fused = quorix_query::fuse_subquery_hits(&subquery_hits, &spec.fusion, spec.boost)?;
+    if let Some(min_score) = spec.min_score {
+        let threshold = f64::from(min_score);
+        fused.retain(|h| h.score >= threshold);
+    }
+
+    let matched = fused.len() as u64;
+    let max_score = fused.first().map(|h| h.score as f32);
+    let mut total = match spec.track_total_hits {
+        TrackTotalHits::Accurate => TotalHits {
+            value: matched,
+            relation: TotalHitsRelation::Eq,
+        },
+        TrackTotalHits::Count(cap) => {
+            if matched > cap {
+                TotalHits {
+                    value: cap,
+                    relation: TotalHitsRelation::Gte,
+                }
+            } else {
+                TotalHits {
+                    value: matched,
+                    relation: TotalHitsRelation::Eq,
+                }
+            }
+        }
+    };
+    let mut terminated_early = false;
+    let mut size = spec.size;
+    if let Some(limit) = spec.terminate_after.filter(|&limit| limit > 0)
+        && (total.value > limit || fused.len().saturating_sub(spec.from) as u64 > limit)
+    {
+        total.value = total.value.min(limit);
+        size = size.min(usize::try_from(limit).unwrap_or(usize::MAX));
+        terminated_early = true;
+    }
+
+    let mut page = Vec::new();
+    let mut scores = Vec::new();
+    for hit in fused.into_iter().skip(spec.from).take(size) {
+        if let Some(&part) = part_of_index.get(&hit.segment_index) {
+            page.push(Winner {
+                part,
+                hit: hit.doc_id,
+            });
+            scores.push((hit.score as f32).to_bits());
+        }
+    }
+    Ok(MergedHybrid {
+        merged: Merged {
+            page,
+            total,
+            max_score,
+            timed_out: replies.iter().any(|r| r.timed_out),
+            terminated_early,
+        },
+        scores,
+    })
 }

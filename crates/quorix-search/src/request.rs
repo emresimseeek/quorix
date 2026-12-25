@@ -407,6 +407,8 @@ pub struct SearchRequest {
     /// Segments that only their statistics take part with when `dfs_statistics` is set: shards
     /// that failed after they had given them.
     pub counted_segments: CountedSegments,
+    /// Pre-collected cluster-wide statistics for `dfs_query_then_fetch` across nodes.
+    pub global_stats: Option<std::sync::Arc<quorix_query::GlobalDfsStats>>,
     /// `_source` filtering policy.
     pub source_filter: SourceFilter,
     /// Whether the request has a `_source` clause, as opposed to the default filter.
@@ -526,6 +528,7 @@ impl SearchRequest {
             track_scores: false,
             dfs_statistics: false,
             counted_segments: CountedSegments::default(),
+            global_stats: None,
             source_filter: SourceFilter::All,
             source_requested: false,
             stored_fields: None,

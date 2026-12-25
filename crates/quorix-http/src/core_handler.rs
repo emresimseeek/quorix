@@ -10,7 +10,7 @@
 mod steps;
 
 pub(crate) use steps::HeldSearch;
-pub use steps::{InnerSearch, Plan, Rendered, plan};
+pub use steps::{InnerSearch, Plan, Rendered, apply_response_pipeline, plan};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -384,6 +384,7 @@ const FLAT_OBJECT_TOKEN_ERROR: &str = "in flat_object field value";
 impl<F> CoreHttpHandler<F> {
     async fn op_index(&self, ctx: &HttpRequestContext, force_create: bool) -> QuorixResult<Resp> {
         let index = required_param(ctx, "index")?;
+        crate::remote_clusters::refuse_remote_write(&index)?;
         let id = ctx.matched.param("id").map(str::to_owned);
         let mut opts = WriteOptions {
             user: Some(ctx.security_context.clone()),
@@ -556,6 +557,7 @@ impl<F> CoreHttpHandler<F> {
 
     async fn op_delete(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
         let index = required_param(ctx, "index")?;
+        crate::remote_clusters::refuse_remote_write(&index)?;
         let id = required_param(ctx, "id")?;
         let opts = write_options(&ctx.query.extra, false)?;
         let engine = Arc::clone(&self.engine);
@@ -573,6 +575,7 @@ impl<F> CoreHttpHandler<F> {
 
     async fn op_update(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
         let index = required_param(ctx, "index")?;
+        crate::remote_clusters::refuse_remote_write(&index)?;
         let id = required_param(ctx, "id")?;
         let opts = write_options(&ctx.query.extra, false)?;
         crate::doc_checks::require_alias(&self.engine, &ctx.query.extra, &index)?;
@@ -617,6 +620,9 @@ impl<F> CoreHttpHandler<F> {
 
     async fn op_bulk(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
         let default_index = ctx.matched.param("index").map(str::to_owned);
+        if let Some(ref idx) = default_index {
+            crate::remote_clusters::refuse_remote_write(idx)?;
+        }
         let default_pipeline = ctx.query.extra.get("pipeline").cloned();
         let default_routing = ctx.query.extra.get("routing").cloned();
         let refresh = RefreshPolicy::parse(ctx.query.extra.get("refresh").map(String::as_str))?;
@@ -706,24 +712,63 @@ impl<F> CoreHttpHandler<F> {
         let engine = Arc::clone(&self.engine);
         let sec = ctx.security_context.clone();
         let step = steps::Step::of(&self.engine, &ctx.headers);
-        let result = blocking(move || {
-            let mut out = Vec::with_capacity(1024);
-            if let Some(step) = step {
-                step.run(&engine, expr.as_deref(), &payload, &params, &sec, &mut out)?;
-                return Ok(out);
-            }
-            run_search(
-                &engine,
+        let result = if step.is_none() && crate::remote_clusters::has_remote_target(expr.as_deref())
+        {
+            let ignore = param_bool(&params, "ignore_unavailable", false)?;
+            let allow = param_bool(&params, "allow_no_indices", true)?;
+            let split = crate::remote_clusters::split_targets(
+                engine.remote_clusters(),
                 expr.as_deref(),
+                ignore,
+                allow,
+            )?;
+            let eng = Arc::clone(&engine);
+            let sec_for_local = sec.clone();
+            crate::remote_clusters::execute_search_with_local(
+                &engine,
+                &split,
                 &payload,
                 &params,
                 &sec,
-                &mut out,
                 None,
-            )?;
-            Ok(out)
-        })
-        .await;
+                move |local_expr, fwd_body, fwd_params| async move {
+                    blocking(move || {
+                        let mut out = Vec::with_capacity(1024);
+                        run_search(
+                            &eng,
+                            local_expr.as_deref(),
+                            &fwd_body,
+                            &fwd_params,
+                            &sec_for_local,
+                            &mut out,
+                            None,
+                        )?;
+                        Ok(out)
+                    })
+                    .await
+                },
+            )
+            .await
+        } else {
+            blocking(move || {
+                let mut out = Vec::with_capacity(1024);
+                if let Some(step) = step {
+                    step.run(&engine, expr.as_deref(), &payload, &params, &sec, &mut out)?;
+                    return Ok(out);
+                }
+                run_search(
+                    &engine,
+                    expr.as_deref(),
+                    &payload,
+                    &params,
+                    &sec,
+                    &mut out,
+                    None,
+                )?;
+                Ok(out)
+            })
+            .await
+        };
         match result {
             Ok(body) => {
                 drop(guard);
@@ -747,43 +792,119 @@ impl<F> CoreHttpHandler<F> {
         let payload = ctx.effective_body.clone();
         let engine = Arc::clone(&self.engine);
         let sec = ctx.security_context.clone();
-        let body = blocking(move || {
+        let body = if crate::remote_clusters::has_remote_target(expr.as_deref()) {
             let ignore = param_bool(&params, "ignore_unavailable", false)?;
             let allow = param_bool(&params, "allow_no_indices", true)?;
-            let mut resolved = engine.resolve_search_targets(expr.as_deref(), ignore, allow)?;
-            engine.restrict_search_routing(&mut resolved, expr.as_deref(), &params)?;
-            let mut parsed =
-                quorix_query::sltr::scoped(crate::ltr_sltr::resolver_for(&engine, &sec), || {
-                    parse_count_request_with_limit(
-                        &payload,
-                        &params,
-                        engine.bool_max_clause_count(),
-                    )
-                })?;
-            if parsed.request.timeout.is_none() && !params.contains_key("timeout") {
-                parsed.request.timeout = engine.default_search_timeout();
-            }
-            let unassigned = resolved.unassigned_shards;
-            let scope = Arc::new(engine.open_search_scope(resolved)?);
-            let (scope, sec) = engine.scope_for_user(scope, &sec)?;
-            if let Some(fields) = engine.index_default_fields(&scope.indices) {
-                crate::search_limits::fill_default_fields(&mut parsed.request.query, &fields);
-            }
-            let allow_partial = allow_partial_results(&engine, &params)?;
-            let mut result =
-                engine.count_scope_partial(&scope, &parsed.request, &sec, allow_partial)?;
-            if let Some(limit) = parsed.terminate_after
-                && limit > 0
-                && result.response.count > limit
-            {
-                result.response.count = limit;
-                result.terminated_early = true;
-            }
-            let mut out = Vec::with_capacity(96);
-            write_count_response(&mut out, &result, unassigned);
-            Ok(out)
-        })
-        .await?;
+            let split = crate::remote_clusters::split_targets(
+                engine.remote_clusters(),
+                expr.as_deref(),
+                ignore,
+                allow,
+            )?;
+            let eng = Arc::clone(&engine);
+            let sec_for_local = sec.clone();
+            crate::remote_clusters::execute_count_with_local(
+                &engine,
+                &split,
+                &payload,
+                &params,
+                &sec,
+                move |local_expr, fwd_body, fwd_params| async move {
+                    blocking(move || {
+                        let ignore = param_bool(&fwd_params, "ignore_unavailable", false)?;
+                        let allow = param_bool(&fwd_params, "allow_no_indices", true)?;
+                        let mut resolved =
+                            eng.resolve_search_targets(local_expr.as_deref(), ignore, allow)?;
+                        eng.restrict_search_routing(
+                            &mut resolved,
+                            local_expr.as_deref(),
+                            &fwd_params,
+                        )?;
+                        let mut parsed = quorix_query::sltr::scoped(
+                            crate::ltr_sltr::resolver_for(&eng, &sec_for_local),
+                            || {
+                                parse_count_request_with_limit(
+                                    &fwd_body,
+                                    &fwd_params,
+                                    eng.bool_max_clause_count(),
+                                )
+                            },
+                        )?;
+                        if parsed.request.timeout.is_none() && !fwd_params.contains_key("timeout") {
+                            parsed.request.timeout = eng.default_search_timeout();
+                        }
+                        let unassigned = resolved.unassigned_shards;
+                        let scope = Arc::new(eng.open_search_scope(resolved)?);
+                        let (scope, sec_for_local) = eng.scope_for_user(scope, &sec_for_local)?;
+                        if let Some(fields) = eng.index_default_fields(&scope.indices) {
+                            crate::search_limits::fill_default_fields(
+                                &mut parsed.request.query,
+                                &fields,
+                            );
+                        }
+                        let allow_partial = allow_partial_results(&eng, &fwd_params)?;
+                        let mut result = eng.count_scope_partial(
+                            &scope,
+                            &parsed.request,
+                            &sec_for_local,
+                            allow_partial,
+                        )?;
+                        if let Some(limit) = parsed.terminate_after
+                            && limit > 0
+                            && result.response.count > limit
+                        {
+                            result.response.count = limit;
+                            result.terminated_early = true;
+                        }
+                        let mut out = Vec::with_capacity(96);
+                        write_count_response(&mut out, &result, unassigned);
+                        Ok(out)
+                    })
+                    .await
+                },
+            )
+            .await?
+        } else {
+            blocking(move || {
+                let ignore = param_bool(&params, "ignore_unavailable", false)?;
+                let allow = param_bool(&params, "allow_no_indices", true)?;
+                let mut resolved = engine.resolve_search_targets(expr.as_deref(), ignore, allow)?;
+                engine.restrict_search_routing(&mut resolved, expr.as_deref(), &params)?;
+                let mut parsed = quorix_query::sltr::scoped(
+                    crate::ltr_sltr::resolver_for(&engine, &sec),
+                    || {
+                        parse_count_request_with_limit(
+                            &payload,
+                            &params,
+                            engine.bool_max_clause_count(),
+                        )
+                    },
+                )?;
+                if parsed.request.timeout.is_none() && !params.contains_key("timeout") {
+                    parsed.request.timeout = engine.default_search_timeout();
+                }
+                let unassigned = resolved.unassigned_shards;
+                let scope = Arc::new(engine.open_search_scope(resolved)?);
+                let (scope, sec) = engine.scope_for_user(scope, &sec)?;
+                if let Some(fields) = engine.index_default_fields(&scope.indices) {
+                    crate::search_limits::fill_default_fields(&mut parsed.request.query, &fields);
+                }
+                let allow_partial = allow_partial_results(&engine, &params)?;
+                let mut result =
+                    engine.count_scope_partial(&scope, &parsed.request, &sec, allow_partial)?;
+                if let Some(limit) = parsed.terminate_after
+                    && limit > 0
+                    && result.response.count > limit
+                {
+                    result.response.count = limit;
+                    result.terminated_early = true;
+                }
+                let mut out = Vec::with_capacity(96);
+                write_count_response(&mut out, &result, unassigned);
+                Ok(out)
+            })
+            .await?
+        };
         Ok(ok_json(StatusCode::OK, body))
     }
 
@@ -794,7 +915,7 @@ impl<F> CoreHttpHandler<F> {
         let payload = ctx.effective_body.clone();
         let engine = Arc::clone(&self.engine);
         let sec = ctx.security_context.clone();
-        let result = blocking(move || {
+        let result: QuorixResult<Result<Vec<u8>, OpenSearchErrorEnvelope>> = async {
             let started = Instant::now();
             if payload.is_empty() {
                 return Err(QuorixError::Parsing {
@@ -845,17 +966,70 @@ impl<F> CoreHttpHandler<F> {
                     merged.insert(k.clone(), v.clone());
                 }
                 let expr = item.index.clone().or_else(|| default_expr.clone());
-                let mut item_out = Vec::with_capacity(512);
-                match run_search(
-                    &engine,
-                    expr.as_deref(),
-                    &item.body,
-                    &merged,
-                    &sec,
-                    &mut item_out,
-                    Some(200),
-                ) {
-                    Ok(()) => out.extend_from_slice(&item_out),
+                let item_res = if crate::remote_clusters::has_remote_target(expr.as_deref()) {
+                    let split_res = (|| {
+                        let ignore = param_bool(&merged, "ignore_unavailable", false)?;
+                        let allow = param_bool(&merged, "allow_no_indices", true)?;
+                        crate::remote_clusters::split_targets(
+                            engine.remote_clusters(),
+                            expr.as_deref(),
+                            ignore,
+                            allow,
+                        )
+                    })();
+                    match split_res {
+                        Ok(split) => {
+                            let eng = Arc::clone(&engine);
+                            let sec_for_local = sec.clone();
+                            crate::remote_clusters::execute_search_with_local(
+                                &engine,
+                                &split,
+                                &item.body,
+                                &merged,
+                                &sec,
+                                Some(200),
+                                move |local_expr, fwd_body, fwd_params| async move {
+                                    blocking(move || {
+                                        let mut item_out = Vec::with_capacity(512);
+                                        run_search(
+                                            &eng,
+                                            local_expr.as_deref(),
+                                            &fwd_body,
+                                            &fwd_params,
+                                            &sec_for_local,
+                                            &mut item_out,
+                                            Some(200),
+                                        )?;
+                                        Ok(item_out)
+                                    })
+                                    .await
+                                },
+                            )
+                            .await
+                        }
+                        Err(err) => Err(err),
+                    }
+                } else {
+                    let eng = Arc::clone(&engine);
+                    let sec_local = sec.clone();
+                    let body_local = item.body.clone();
+                    blocking(move || {
+                        let mut item_out = Vec::with_capacity(512);
+                        run_search(
+                            &eng,
+                            expr.as_deref(),
+                            &body_local,
+                            &merged,
+                            &sec_local,
+                            &mut item_out,
+                            Some(200),
+                        )?;
+                        Ok(item_out)
+                    })
+                    .await
+                };
+                match item_res {
+                    Ok(item_out) => out.extend_from_slice(&item_out),
                     Err(err) if matches!(err, QuorixError::Parsing { .. }) => return Err(err),
                     Err(QuorixError::IllegalArgument { reason })
                         if reason.starts_with("[rest_total_hits_as_int] cannot be used") =>
@@ -863,8 +1037,7 @@ impl<F> CoreHttpHandler<F> {
                         return Err(QuorixError::IllegalArgument { reason });
                     }
                     Err(err) => {
-                        let trace = error_trace;
-                        write_msearch_error(&mut out, &err, trace);
+                        write_msearch_error(&mut out, &err, error_trace);
                     }
                 }
             }
@@ -877,7 +1050,7 @@ impl<F> CoreHttpHandler<F> {
             final_out.extend_from_slice(patched.as_bytes());
             final_out.extend_from_slice(&tail);
             Ok(Ok(final_out))
-        })
+        }
         .await;
         match result {
             Ok(Ok(body)) => Ok(ok_json(StatusCode::OK, body)),
@@ -1687,7 +1860,7 @@ fn probe_indices(
 
 /// Search pipeline of a request (`?search_pipeline=` before `index.search.default_pipeline`);
 /// `_none` switches the default of the index off.
-fn active_search_pipeline(
+pub(super) fn active_search_pipeline(
     engine: &SingleNodeEngine,
     requested: Option<&str>,
     indices: &[String],
@@ -2677,14 +2850,18 @@ fn run_search_as(
             .get_stored_script(id)
             .map(|record| (record.lang, record.source))
     })?;
-    let rollup = crate::rollup_search::prepare(
-        engine,
-        expr,
-        rewritten_body.as_deref().unwrap_or(body),
-        params,
-        ignore,
-        allow,
-    )?;
+    let rollup = if step.is_none() {
+        crate::rollup_search::prepare(
+            engine,
+            expr,
+            rewritten_body.as_deref().unwrap_or(body),
+            params,
+            ignore,
+            allow,
+        )?
+    } else {
+        crate::rollup_search::Prepared::default()
+    };
     let effective_body = rollup
         .body
         .as_deref()
@@ -2788,7 +2965,7 @@ fn run_search_as(
             if let Some(step) = step {
                 resolved
                     .indices
-                    .retain(|name| step.message.indices.contains(name));
+                    .retain(|name| step.indices().contains(name));
             }
             let mut opened = engine.open_search_scope(resolved)?;
             opened.stats_groups = crate::stats_counters::search_stats_groups(effective_body);
@@ -2856,23 +3033,24 @@ fn run_search_as(
     )?;
 
     if let Some(step) = step {
-        return steps::query(
-            step,
-            &steps::Prepared {
-                engine,
-                open_scope: &open_scope,
-                scroll: scroll.map(String::as_str),
-                scope: &scope,
-                parsed: &parsed,
-                request: &request,
-                body: effective_body,
-                sec,
-                allow_partial,
-                total_shards,
-            },
-            failures,
-            out,
-        );
+        let prepared = steps::Prepared {
+            engine,
+            open_scope: &open_scope,
+            scroll: scroll.map(String::as_str),
+            scope: &scope,
+            parsed: &parsed,
+            request: &request,
+            body: effective_body,
+            sec,
+            allow_partial,
+            total_shards,
+        };
+        return match step {
+            steps::Asked::Query { message, peer } => {
+                steps::query(message, peer, &prepared, failures, out)
+            }
+            steps::Asked::Dfs { message } => steps::dfs(message, &prepared, failures, out),
+        };
     }
 
     // Suggest-only request: the suggesters run, no query phase does.
@@ -2890,8 +3068,11 @@ fn run_search_as(
         return Ok(());
     }
 
-    let active_pipeline =
-        active_search_pipeline(engine, parsed.search_pipeline.as_deref(), &scope.indices)?;
+    let active_pipeline = if step.is_none() {
+        active_search_pipeline(engine, parsed.search_pipeline.as_deref(), &scope.indices)?
+    } else {
+        None
+    };
     let want_telemetry = parsed.verbose_pipeline || parsed.profile;
     let mut telemetry = active_pipeline
         .as_ref()
@@ -3832,6 +4013,13 @@ fn execute_bulk(
             item.id.as_deref(),
         )
     }))?;
+    for item in &items {
+        if item.parse_error.is_none()
+            && let Some(idx) = item.index.as_deref().or(default_index)
+        {
+            crate::remote_clusters::refuse_remote_write(idx)?;
+        }
+    }
 
     let mut permissions = BulkPermissions::new(engine, sec);
     let denied: Vec<Option<QuorixError>> = items

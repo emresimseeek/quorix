@@ -31,8 +31,8 @@ pub use allocator::{
 pub use ars::{AdaptiveReplicaSelector, ArsConfig, InFlightGuard, NodeArsSnapshot};
 pub use ccr_ccs::{
     AutofollowRule, AutofollowStats, CcrReplicationManager, FollowerReplication, FollowerState,
-    FollowerStats, LeaderStats, RemoteClusterConfig, RemoteClusterRegistry, parse_ccs_target,
-    resolve_ccs_target,
+    FollowerStats, LeaderStats, RemoteClusterConfig, RemoteClusterRegistry, RemoteClusterStatus,
+    parse_ccs_target, resolve_ccs_target,
 };
 pub use dangling::{DanglingIndexInfo, DanglingIndicesManager};
 pub use distributed_tasks::{

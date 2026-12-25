@@ -48,6 +48,7 @@ mod pull_ingestion_http;
 mod rank_feature_queries;
 mod recovery_target;
 mod relevance_insights_http;
+mod remote_clusters;
 mod remote_search;
 mod remote_store_http;
 mod replication_two_engines;

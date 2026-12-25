@@ -143,6 +143,7 @@ fn reply(hits: Vec<WireHit>, total: u64) -> QueryReply {
         profile: None,
         aggs: None,
         suggest: None,
+        hybrid_subqueries: None,
     }
 }
 
@@ -232,6 +233,180 @@ fn max_score_ignores_nan_in_any_reply_order() {
         let merged = merge(&spec(0, 10), &names, &replies);
         assert_eq!(merged.max_score, Some(1.5));
     }
+}
+
+#[test]
+fn global_dfs_stats_merge_is_order_independent_and_round_trips() {
+    use quorix_query::{GlobalDfsStats, GlobalFieldStats, GlobalTermEntry, GlobalTermKeyStats};
+
+    let mut a = GlobalDfsStats {
+        max_doc: 10,
+        root_doc_count: 8,
+        fields: Default::default(),
+        terms: vec![GlobalTermKeyStats {
+            field: "body".to_owned(),
+            term: b"rust".to_vec(),
+            stats: GlobalTermEntry {
+                text_doc_freq: 3,
+                text_total_term_freq: 5,
+                const_doc_freq: 0,
+                const_total_term_freq: 0,
+            },
+        }],
+    };
+    a.fields.insert(
+        "body".to_owned(),
+        GlobalFieldStats {
+            text_doc_count: 8,
+            text_sum_total_term_freq: 40,
+            has_text: true,
+            has_text_bm25: true,
+            has_bm25_stats: true,
+            ..GlobalFieldStats::default()
+        },
+    );
+    let mut b = GlobalDfsStats {
+        max_doc: 5,
+        root_doc_count: 5,
+        fields: Default::default(),
+        terms: vec![
+            GlobalTermKeyStats {
+                field: "body".to_owned(),
+                term: b"rust".to_vec(),
+                stats: GlobalTermEntry {
+                    text_doc_freq: 1,
+                    text_total_term_freq: 2,
+                    const_doc_freq: 2,
+                    const_total_term_freq: 2,
+                },
+            },
+            GlobalTermKeyStats {
+                field: "body".to_owned(),
+                term: b"go".to_vec(),
+                stats: GlobalTermEntry {
+                    text_doc_freq: 0,
+                    text_total_term_freq: 0,
+                    const_doc_freq: 1,
+                    const_total_term_freq: 1,
+                },
+            },
+        ],
+    };
+    b.fields.insert(
+        "body".to_owned(),
+        GlobalFieldStats {
+            const_doc_count: 5,
+            const_sum_total_term_freq: 5,
+            has_constant: true,
+            has_bm25_stats: true,
+            ..GlobalFieldStats::default()
+        },
+    );
+
+    let mut ab = GlobalDfsStats::default();
+    ab.merge_node(&a);
+    ab.merge_node(&b);
+    let mut ba = GlobalDfsStats::default();
+    ba.merge_node(&b);
+    ba.merge_node(&a);
+    assert_eq!(ab, ba);
+    assert_eq!(ab.max_doc, 15);
+    assert_eq!(ab.root_doc_count, 13);
+    assert_eq!(ab.fields["body"].text_doc_count, 8);
+    assert_eq!(ab.fields["body"].const_doc_count, 5);
+    assert!(ab.fields["body"].has_text && ab.fields["body"].has_constant);
+
+    let encoded = serde_json::to_vec(&ab).unwrap();
+    let decoded: GlobalDfsStats = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(decoded, ab);
+
+    let step = QueryStep {
+        body: "{}".to_owned(),
+        indices: vec!["a".to_owned()],
+        several: true,
+        named_scores: false,
+        now: 0,
+        global_stats: Some(ab.clone()),
+        hybrid_fetch_depth: None,
+    };
+    let wire = serde_json::to_vec(&step).unwrap();
+    let round: QueryStep = decode(&wire).unwrap();
+    assert_eq!(round.global_stats, Some(ab));
+}
+
+#[test]
+fn hybrid_merge_normalizes_globally_in_every_reply_order() {
+    use quorix_http::remote_search::{HybridMergeSpec, HybridSubHit, merge_hybrid};
+    use quorix_query::{CombinationTechnique, HybridFusionConfig, NormalizationTechnique};
+
+    let names = order(&["a", "b"]);
+    let mut node_a = reply(Vec::new(), 0);
+    node_a.hybrid_subqueries = Some(vec![
+        vec![HybridSubHit {
+            index: "a".to_owned(),
+            score: 10.0_f64.to_bits(),
+            candidate: 0,
+        }],
+        vec![HybridSubHit {
+            index: "a".to_owned(),
+            score: 2.0_f64.to_bits(),
+            candidate: 0,
+        }],
+    ]);
+    let mut node_b = reply(Vec::new(), 0);
+    node_b.hybrid_subqueries = Some(vec![
+        vec![HybridSubHit {
+            index: "b".to_owned(),
+            score: 0.0_f64.to_bits(),
+            candidate: 0,
+        }],
+        vec![HybridSubHit {
+            index: "b".to_owned(),
+            score: 10.0_f64.to_bits(),
+            candidate: 0,
+        }],
+    ]);
+    let spec = HybridMergeSpec {
+        from: 0,
+        size: 10,
+        num_queries: 2,
+        fetch_depth: 10,
+        fusion: HybridFusionConfig::NormalizationAndCombination {
+            normalization: NormalizationTechnique::MinMax,
+            combination: CombinationTechnique::ArithmeticMean {
+                weights: Some(vec![0.5, 0.5]),
+            },
+            lower_bound: None,
+        },
+        boost: 1.0,
+        min_score: None,
+        track_total_hits: TrackTotalHits::Accurate,
+        terminate_after: None,
+    };
+    let ab = merge_hybrid(&spec, &names, &[&node_a, &node_b]).unwrap();
+    let ba = merge_hybrid(&spec, &names, &[&node_b, &node_a]).unwrap();
+    let key = |m: &quorix_http::remote_search::MergedHybrid,
+               replies: &[&QueryReply]|
+     -> Vec<(String, u32, u32)> {
+        m.merged
+            .page
+            .iter()
+            .zip(&m.scores)
+            .map(|(w, &s)| {
+                let idx = replies[w.part].hybrid_subqueries.as_ref().unwrap()[0][0]
+                    .index
+                    .clone();
+                (idx, w.hit, s)
+            })
+            .collect()
+    };
+    assert_eq!(key(&ab, &[&node_a, &node_b]), key(&ba, &[&node_b, &node_a]));
+    // Both docs score 0.5 after global min-max (a: 1.0 and 0.0, b: 0.0 and 1.0); index "a" wins tie.
+    assert_eq!(key(&ab, &[&node_a, &node_b])[0].0, "a");
+    assert_eq!(key(&ab, &[&node_a, &node_b])[1].0, "b");
+    assert_eq!(f32::from_bits(ab.scores[0]), 0.5);
+    assert_eq!(f32::from_bits(ab.scores[1]), 0.5);
+    assert_eq!(ab.merged.total.value, 2);
 }
 
 #[test]

@@ -790,39 +790,10 @@ fn op_delete_weighted_routing(
 
 fn op_remote_info(engine: &SingleNodeEngine) -> QuorixResult<Resp> {
     let remotes = engine.remote_clusters().list();
-    let mut out = Vec::with_capacity(256);
-    out.push(b'{');
-    for (i, remote) in remotes.iter().enumerate() {
-        if i > 0 {
-            out.push(b',');
-        }
-        write_key(&mut out, &remote.alias);
-        out.extend_from_slice(b"{\"seeds\":[");
-        for (j, seed) in remote.seeds.iter().enumerate() {
-            if j > 0 {
-                out.push(b',');
-            }
-            write_json_str(&mut out, seed);
-        }
-        out.extend_from_slice(b"],\"http_addresses\":[");
-        for (j, seed) in remote.seeds.iter().enumerate() {
-            if j > 0 {
-                out.push(b',');
-            }
-            write_json_str(&mut out, seed);
-        }
-        out.extend_from_slice(b"],\"connected\":true,\"mode\":");
-        write_json_str(&mut out, &remote.mode);
-        out.extend_from_slice(b",\"skip_unavailable\":");
-        write_bool(&mut out, remote.skip_unavailable);
-        out.extend_from_slice(b",\"cluster_name\":");
-        write_json_str(&mut out, &remote.alias);
-        out.extend_from_slice(b",\"num_nodes_connected\":");
-        write_u64(&mut out, remote.seeds.len() as u64);
-        out.extend_from_slice(b",\"max_connections_per_cluster\":6,\"initial_connect_timeout\":\"30s\",\"use_single_seed\":true}");
-    }
-    out.push(b'}');
-    Ok(ok_json(StatusCode::OK, out))
+    Ok(crate::remote_clusters::render_remote_info(
+        engine.remote_clusters(),
+        &remotes,
+    ))
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -1,0 +1,645 @@
+//! Cross-node backend for `_delete_by_query`, `_update_by_query`, and `_reindex`.
+//!
+//! Reads run as a scroll search (single-node or stepped across nodes) with
+//! `allow_partial_search_results=false`, `seq_no_primary_term=true`, and `version=true`.
+//! Writes go through the bulk forwarder so every action lands on its target primary with the
+//! caller's credentials and optimistic concurrency (`if_seq_no` / `if_primary_term`).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::time::Duration;
+
+use quorix_common::{BoxFuture, NodeId, QuorixError, QuorixResult};
+use quorix_http::by_query::{ClusterByQuery, ClusterPage, Kind, SourceDoc};
+use quorix_http::cluster_service::NodeHttpRequest;
+use quorix_http::remote_search::{PEER_HEADER, STEP_HEADER};
+use quorix_http::{FullBytesBody, HttpRequestContext, Response, error_response};
+use quorix_index::FlakeIdGenerator;
+use serde::Deserialize;
+use serde_json::value::RawValue;
+use serde_json::{Value, json};
+use tokio::time::Instant;
+
+use super::cursor_ids::{prefix, split};
+use super::http_parts::{node_request, percent_encode, to_response};
+use super::placement::{copies_of, copy_holders, read_node};
+use super::split::call_all;
+use super::steps::{Failed, Search};
+use super::{ForwardingHandler, READ_WAIT, WRITE_TIMEOUT, bulk, call_node_http, is_present};
+
+fn clean_headers(base: &NodeHttpRequest, content_type: Option<&str>) -> Vec<(String, String)> {
+    let mut headers: Vec<(String, String)> = base
+        .headers
+        .iter()
+        .filter(|(name, _)| {
+            ![
+                "content-type",
+                "content-length",
+                "content-encoding",
+                "accept",
+                "accept-encoding",
+                STEP_HEADER,
+                PEER_HEADER,
+            ]
+            .iter()
+            .any(|dropped| name.eq_ignore_ascii_case(dropped))
+        })
+        .cloned()
+        .collect();
+    if let Some(ct) = content_type {
+        headers.push(("content-type".to_owned(), ct.to_owned()));
+    }
+    headers
+}
+
+fn failed_to_error((status, value): Failed) -> QuorixError {
+    let err = value.get("error");
+    let error_type = err
+        .and_then(|e| e.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("search_phase_execution_exception")
+        .to_owned();
+    let reason = err
+        .and_then(|e| e.get("reason"))
+        .and_then(Value::as_str)
+        .unwrap_or("cluster by-query step failed")
+        .to_owned();
+    QuorixError::Typed {
+        status,
+        error_type,
+        reason,
+        caused_by: None,
+    }
+}
+
+fn parse_error_bytes(status: u16, body: &[u8]) -> QuorixError {
+    match serde_json::from_slice::<Value>(body) {
+        Ok(value) => failed_to_error((status, value)),
+        Err(_) => {
+            let (error_type, reason) = super::error_of(&String::from_utf8_lossy(body));
+            QuorixError::Typed {
+                status,
+                error_type,
+                reason,
+                caused_by: None,
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct RawScrollId<'a> {
+    #[serde(rename = "_scroll_id")]
+    scroll_id: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+struct RawPage<'a> {
+    #[serde(rename = "_scroll_id")]
+    scroll_id: Option<&'a str>,
+    #[serde(rename = "_shards", borrow)]
+    shards: Option<RawShards<'a>>,
+    #[serde(borrow)]
+    hits: Option<RawHits<'a>>,
+}
+
+#[derive(Deserialize)]
+struct RawShards<'a> {
+    #[serde(default)]
+    failed: u64,
+    #[serde(default, borrow)]
+    failures: Vec<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct RawHits<'a> {
+    total: Option<RawTotal>,
+    #[serde(default, borrow)]
+    hits: Vec<RawHit<'a>>,
+}
+
+#[derive(Deserialize)]
+struct RawTotal {
+    value: u64,
+}
+
+#[derive(Deserialize)]
+struct RawHit<'a> {
+    #[serde(rename = "_index")]
+    index: Option<&'a str>,
+    #[serde(rename = "_id")]
+    id: Option<&'a str>,
+    #[serde(rename = "_routing")]
+    routing: Option<&'a str>,
+    #[serde(rename = "_version")]
+    version: Option<u64>,
+    #[serde(rename = "_seq_no")]
+    seq_no: Option<i64>,
+    #[serde(rename = "_primary_term")]
+    primary_term: Option<u64>,
+    #[serde(rename = "_source", borrow)]
+    source: Option<&'a RawValue>,
+}
+
+/// Keeps raw `_source` bytes intact (decimals, >u64 integers, `1.0` vs `1`, `1e400`, key order
+/// and duplicate keys). Strips literal `\r`/`\n` outside JSON strings only if present so the
+/// line stays valid NDJSON.
+fn raw_source_bytes(raw: &RawValue) -> Vec<u8> {
+    let text = raw.get();
+    if !text.as_bytes().iter().any(|b| matches!(b, b'\n' | b'\r')) {
+        return text.as_bytes().to_vec();
+    }
+    let mut out = Vec::with_capacity(text.len());
+    let mut in_str = false;
+    let mut esc = false;
+    for &b in text.as_bytes() {
+        if in_str {
+            out.push(b);
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        if matches!(b, b'\n' | b'\r') {
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+        }
+        out.push(b);
+    }
+    out
+}
+
+fn prefix_scroll_id(raw: &str, node_prefix: Option<&NodeId>) -> String {
+    match node_prefix {
+        Some(node) if !super::cross_cursor::is_cross(raw) && split(raw).is_none() => {
+            prefix(node, raw)
+        }
+        _ => raw.to_owned(),
+    }
+}
+
+fn extract_scroll_id(bytes: &[u8], node_prefix: Option<&NodeId>) -> Option<String> {
+    let page: RawScrollId<'_> = serde_json::from_slice(bytes).ok()?;
+    page.scroll_id.map(|raw| prefix_scroll_id(raw, node_prefix))
+}
+
+fn parse_cluster_page(bytes: &[u8], node_prefix: Option<&NodeId>) -> QuorixResult<ClusterPage> {
+    let page: RawPage<'_> = serde_json::from_slice(bytes).map_err(|_| QuorixError::Internal {
+        reason: "by-query search response could not be read".to_owned(),
+        caused_by: None,
+    })?;
+    if let Some(shards) = &page.shards
+        && (shards.failed > 0 || !shards.failures.is_empty())
+    {
+        let reason = shards
+            .failures
+            .first()
+            .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
+            .and_then(|f| {
+                f.get("reason")
+                    .and_then(|r| r.get("reason"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "one or more shards failed during by-query scroll".to_owned());
+        return Err(QuorixError::Typed {
+            status: 503,
+            error_type: "search_phase_execution_exception".to_owned(),
+            reason: format!("partial shard failure ({} failed): {reason}", shards.failed),
+            caused_by: None,
+        });
+    }
+    let scroll_id = page.scroll_id.map(|raw| prefix_scroll_id(raw, node_prefix));
+    let hits = page.hits.ok_or_else(|| QuorixError::Internal {
+        reason: "by-query search response is missing [hits]".to_owned(),
+        caused_by: None,
+    })?;
+    let total = hits
+        .total
+        .ok_or_else(|| QuorixError::Internal {
+            reason: "by-query search response is missing [hits.total]".to_owned(),
+            caused_by: None,
+        })?
+        .value;
+    let mut docs = Vec::with_capacity(hits.hits.len());
+    for hit in hits.hits {
+        let index = hit
+            .index
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| QuorixError::Internal {
+                reason: "by-query search hit is missing [_index]".to_owned(),
+                caused_by: None,
+            })?
+            .to_owned();
+        let id = hit
+            .id
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| QuorixError::Internal {
+                reason: "by-query search hit is missing [_id]".to_owned(),
+                caused_by: None,
+            })?
+            .to_owned();
+        docs.push(SourceDoc {
+            index,
+            id,
+            source: hit.source.map(raw_source_bytes),
+            routing: hit.routing.map(str::to_owned),
+            version: hit.version,
+            seq_no: hit.seq_no,
+            primary_term: hit.primary_term,
+        });
+    }
+    Ok(ClusterPage {
+        scroll_id,
+        docs,
+        total,
+    })
+}
+
+fn encode_query(params: &BTreeMap<String, String>) -> String {
+    params
+        .iter()
+        .map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+struct NodeByQuery {
+    runner: ForwardingHandler,
+    base: NodeHttpRequest,
+}
+
+impl ClusterByQuery for NodeByQuery {
+    fn scroll_first(
+        &self,
+        expr: &str,
+        mut params: BTreeMap<String, String>,
+        body: Vec<u8>,
+    ) -> BoxFuture<'_, QuorixResult<ClusterPage>> {
+        let expr = expr.to_owned();
+        params.remove("size");
+        Box::pin(async move {
+            let (single, copies) = {
+                let state = self.runner.core.state();
+                let copies = copies_of(&state, Some(&expr));
+                let node = read_node(
+                    self.runner.me(),
+                    &copies,
+                    &state.data_order,
+                    0,
+                    |n| is_present(&state, n),
+                    &[],
+                );
+                (node, copies)
+            };
+            match single {
+                Some(node) => {
+                    let query = encode_query(&params);
+                    let names: Vec<String> = expr.split(',').map(percent_encode).collect();
+                    let mut path = format!("/{}/_search", names.join(","));
+                    if !query.is_empty() {
+                        path.push('?');
+                        path.push_str(&query);
+                    }
+                    let req = NodeHttpRequest {
+                        method: "POST".to_owned(),
+                        path,
+                        headers: clean_headers(&self.base, Some("application/json")),
+                        node_identity: self.base.node_identity,
+                        body: body.into(),
+                        timeout: READ_WAIT.max(Duration::from_secs(10)),
+                    };
+                    match call_node_http(&self.runner.core, &node, req).await {
+                        Ok(answer) if (200..300).contains(&answer.status) => {
+                            let parsed = parse_cluster_page(&answer.body, Some(&node));
+                            if parsed.is_err()
+                                && let Some(id) = extract_scroll_id(&answer.body, Some(&node))
+                            {
+                                self.scroll_clear(id).await;
+                            }
+                            parsed
+                        }
+                        Ok(answer) => Err(parse_error_bytes(answer.status, &answer.body)),
+                        Err(err) => Err(super::call_error(&err)),
+                    }
+                }
+                None => {
+                    let search = Search {
+                        expr: Some(expr),
+                        params,
+                        body,
+                    };
+                    match self
+                        .runner
+                        .search_in_steps(&self.base, &search, &copies)
+                        .await
+                    {
+                        Some(Ok(rendered)) => {
+                            let bytes = rendered.response();
+                            let parsed = parse_cluster_page(&bytes, None);
+                            if parsed.is_err()
+                                && let Some(id) = extract_scroll_id(&bytes, None)
+                            {
+                                self.scroll_clear(id).await;
+                            }
+                            parsed
+                        }
+                        Some(Err(err)) => Err(failed_to_error(err)),
+                        None => Err(QuorixError::IllegalArgument {
+                            reason: "by-query scroll cannot run across these nodes".to_owned(),
+                        }),
+                    }
+                }
+            }
+        })
+    }
+
+    fn scroll_next(
+        &self,
+        scroll_id: String,
+        keep_alive: String,
+    ) -> BoxFuture<'_, QuorixResult<ClusterPage>> {
+        Box::pin(async move {
+            if super::cross_cursor::is_cross(&scroll_id) {
+                let bytes = self
+                    .runner
+                    .scroll_page_with_base(&self.base, &scroll_id, Some(keep_alive))
+                    .await
+                    .map_err(failed_to_error)?;
+                return parse_cluster_page(&bytes, None);
+            }
+            let (node, raw_id) = match split(&scroll_id) {
+                Some((n, rest)) => (
+                    NodeId::new(n).map_err(|_| QuorixError::ResourceNotFound {
+                        resource_type: "scroll".to_owned(),
+                        resource_id: scroll_id.clone(),
+                        reason: format!("No search context found for id [{scroll_id}]"),
+                    })?,
+                    rest.to_owned(),
+                ),
+                None => (self.runner.me().clone(), scroll_id.clone()),
+            };
+            let req = NodeHttpRequest {
+                method: "POST".to_owned(),
+                path: "/_search/scroll".to_owned(),
+                headers: clean_headers(&self.base, Some("application/json")),
+                node_identity: self.base.node_identity,
+                body: serde_json::to_vec(&json!({"scroll": keep_alive, "scroll_id": raw_id}))
+                    .unwrap_or_default()
+                    .into(),
+                timeout: READ_WAIT.max(Duration::from_secs(10)),
+            };
+            match call_node_http(&self.runner.core, &node, req).await {
+                Ok(answer) if (200..300).contains(&answer.status) => {
+                    parse_cluster_page(&answer.body, Some(&node))
+                }
+                Ok(answer) => Err(parse_error_bytes(answer.status, &answer.body)),
+                Err(err) => Err(super::call_error(&err)),
+            }
+        })
+    }
+
+    fn scroll_clear(&self, scroll_id: String) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            if super::cross_cursor::is_cross(&scroll_id) {
+                self.runner
+                    .clear_scroll_with_base(&self.base, &scroll_id)
+                    .await;
+                return;
+            }
+            let (node, raw_id) = match split(&scroll_id) {
+                Some((n, rest)) => match NodeId::new(n) {
+                    Ok(id) => (id, rest.to_owned()),
+                    Err(_) => return,
+                },
+                None => (self.runner.me().clone(), scroll_id),
+            };
+            let req = NodeHttpRequest {
+                method: "DELETE".to_owned(),
+                path: "/_search/scroll".to_owned(),
+                headers: clean_headers(&self.base, Some("application/json")),
+                node_identity: self.base.node_identity,
+                body: serde_json::to_vec(&json!({"scroll_id": [raw_id]}))
+                    .unwrap_or_default()
+                    .into(),
+                timeout: READ_WAIT.max(Duration::from_secs(5)),
+            };
+            let _ = call_node_http(&self.runner.core, &node, req).await;
+        })
+    }
+
+    fn bulk(
+        &self,
+        params: BTreeMap<String, String>,
+        ndjson: Vec<u8>,
+    ) -> BoxFuture<'_, QuorixResult<String>> {
+        Box::pin(async move {
+            let text = std::str::from_utf8(&ndjson).map_err(|_| QuorixError::Internal {
+                reason: "bulk batch was not valid UTF-8".to_owned(),
+                caused_by: None,
+            })?;
+            let actions = bulk::parse_actions(text, None).ok_or_else(|| QuorixError::Internal {
+                reason: "bulk batch could not be parsed".to_owned(),
+                caused_by: None,
+            })?;
+            if actions.is_empty() {
+                return Ok(r#"{"took":0,"errors":false,"items":[]}"#.to_owned());
+            }
+            let deadline = Instant::now() + WRITE_TIMEOUT;
+            let mut creates: Vec<&str> = actions
+                .iter()
+                .filter(|a| matches!(a.op, "index" | "create"))
+                .filter_map(|a| a.index.as_deref())
+                .collect();
+            creates.sort_unstable();
+            creates.dedup();
+            for name in creates {
+                if let Some(resp) = self
+                    .runner
+                    .ensure_index_with_base(&self.base, name, deadline)
+                    .await
+                {
+                    let (parts, body) = resp.into_parts();
+                    return Err(parse_error_bytes(parts.status.as_u16(), &body.into_bytes()));
+                }
+            }
+            let query = encode_query(&params);
+            let query_opt = (!query.is_empty()).then_some(query.as_str());
+            let mut bulk_base = self.base.clone();
+            bulk_base.method = "POST".to_owned();
+            bulk_base.path = if query.is_empty() {
+                "/_bulk".to_owned()
+            } else {
+                format!("/_bulk?{query}")
+            };
+            bulk_base.headers = clean_headers(&self.base, Some("application/x-ndjson"));
+            let answer = self
+                .runner
+                .bulk_split_with_base(&bulk_base, query_opt, text, &actions, deadline)
+                .await;
+            if !(200..300).contains(&answer.status) {
+                return Err(parse_error_bytes(answer.status, &answer.body));
+            }
+            String::from_utf8(answer.body.to_vec()).map_err(|_| QuorixError::Internal {
+                reason: "bulk answer was not valid UTF-8".to_owned(),
+                caused_by: None,
+            })
+        })
+    }
+
+    fn refresh(&self, indices: Vec<String>) -> BoxFuture<'_, QuorixResult<()>> {
+        Box::pin(async move {
+            if indices.is_empty() {
+                return Ok(());
+            }
+            let expr = indices.join(",");
+            let holders = {
+                let state = self.runner.core.state();
+                let copies = copies_of(&state, Some(&expr));
+                let all: Vec<NodeId> = state.nodes.keys().cloned().collect();
+                copy_holders(&copies, &all, |n| is_present(&state, n))
+            };
+            let names: Vec<String> = indices.iter().map(|n| percent_encode(n)).collect();
+            let path = format!("/{}/_refresh", names.join(","));
+            let mut requests = Vec::with_capacity(holders.len());
+            for node in holders {
+                let req = NodeHttpRequest {
+                    method: "POST".to_owned(),
+                    path: path.clone(),
+                    headers: clean_headers(&self.base, None),
+                    node_identity: self.base.node_identity,
+                    body: Default::default(),
+                    timeout: READ_WAIT.max(Duration::from_secs(10)),
+                };
+                requests.push((node, req));
+            }
+            let results = call_all(&self.runner.core, requests).await;
+            for result in results {
+                match result {
+                    Ok(answer) if (200..300).contains(&answer.status) => {}
+                    Ok(answer) => return Err(parse_error_bytes(answer.status, &answer.body)),
+                    Err(err) => return Err(super::call_error(&err)),
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+impl ForwardingHandler {
+    pub(super) async fn by_query_across(
+        &self,
+        ctx: &HttpRequestContext,
+        kind: Kind,
+    ) -> Response<FullBytesBody> {
+        let base = node_request(ctx, Self::call_timeout(Instant::now() + READ_WAIT));
+        let runner = ForwardingHandler {
+            inner: Arc::clone(&self.inner),
+            core: Arc::clone(&self.core),
+            engine: Arc::clone(&self.engine),
+            rotate: AtomicUsize::new(0),
+            ids: FlakeIdGenerator::system(),
+        };
+        let ops: Arc<dyn ClusterByQuery> = Arc::new(NodeByQuery { runner, base });
+        match quorix_http::by_query::handle_with_cluster(&self.engine, ctx, kind, ops).await {
+            Ok((status, value)) => to_response(
+                quorix_http::cluster_service::NodeHttpResponse {
+                    status: status.as_u16(),
+                    headers: vec![(
+                        "content-type".to_owned(),
+                        "application/json; charset=UTF-8".to_owned(),
+                    )],
+                    body: serde_json::to_vec(&value).unwrap_or_default().into(),
+                },
+                None,
+            ),
+            Err(err) => error_response(&err),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_cluster_page_reads_versions_and_rejects_partial_failures() {
+        let ok = serde_json::to_vec(&json!({
+            "_scroll_id": "raw-1",
+            "_shards": {"total": 2, "successful": 2, "failed": 0},
+            "hits": {
+                "total": {"value": 1, "relation": "eq"},
+                "hits": [{
+                    "_index": "idx-a",
+                    "_id": "42",
+                    "_version": 3,
+                    "_seq_no": 7,
+                    "_primary_term": 2,
+                    "_routing": "r1",
+                    "_source": {"k": "v"}
+                }]
+            }
+        }))
+        .unwrap();
+        let node = NodeId::new("n1").unwrap();
+        let page = parse_cluster_page(&ok, Some(&node)).unwrap();
+        assert_eq!(page.scroll_id.as_deref(), Some("n1~raw-1"));
+        assert_eq!(page.total, 1);
+        assert_eq!(page.docs.len(), 1);
+        let d = &page.docs[0];
+        assert_eq!((d.index.as_str(), d.id.as_str()), ("idx-a", "42"));
+        assert_eq!(
+            (d.version, d.seq_no, d.primary_term),
+            (Some(3), Some(7), Some(2))
+        );
+        assert_eq!(d.routing.as_deref(), Some("r1"));
+        assert!(d.source.is_some());
+
+        let partial = serde_json::to_vec(&json!({
+            "_shards": {
+                "total": 2,
+                "successful": 1,
+                "failed": 1,
+                "failures": [{"reason": {"reason": "node down"}}]
+            },
+            "hits": {"total": {"value": 1}, "hits": []}
+        }))
+        .unwrap();
+        let err = parse_cluster_page(&partial, None).expect_err("must reject failed shard");
+        assert_eq!(err.status_code(), 503);
+
+        let exact_source =
+            br#"{"a":1.0,"b":12345678901234567890123,"c":0.1234567890123456789,"b2":1e400}"#;
+        let raw_page = format!(
+            r#"{{"_scroll_id":"s1","_shards":{{"total":1,"successful":1,"failed":0}},"hits":{{"total":{{"value":1,"relation":"eq"}},"hits":[{{"_index":"idx-a","_id":"1","_source":{}}}]}}}}"#,
+            std::str::from_utf8(exact_source).unwrap()
+        );
+        let exact = parse_cluster_page(raw_page.as_bytes(), None).expect("raw page");
+        assert_eq!(
+            exact.docs[0].source.as_deref(),
+            Some(exact_source.as_slice())
+        );
+        assert_eq!(
+            extract_scroll_id(raw_page.as_bytes(), None).as_deref(),
+            Some("s1")
+        );
+
+        let no_id = br#"{"_shards":{"failed":0},"hits":{"total":{"value":1},"hits":[{"_index":"idx-a","_source":{}}]}}"#;
+        assert!(parse_cluster_page(no_id, None).is_err());
+        let no_index = br#"{"_shards":{"failed":0},"hits":{"total":{"value":1},"hits":[{"_id":"1","_source":{}}]}}"#;
+        assert!(parse_cluster_page(no_index, None).is_err());
+        let no_total = br#"{"_shards":{"failed":0},"hits":{"hits":[{"_index":"idx-a","_id":"1","_source":{}}]}}"#;
+        assert!(parse_cluster_page(no_total, None).is_err());
+        let no_source = br#"{"_shards":{"failed":0},"hits":{"total":{"value":1},"hits":[{"_index":"idx-a","_id":"1"}]}}"#;
+        let ns =
+            parse_cluster_page(no_source, None).expect("delete path reads missing source as None");
+        assert!(ns.docs[0].source.is_none());
+    }
+}

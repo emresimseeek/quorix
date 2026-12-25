@@ -31,7 +31,9 @@ use crate::ast::{
     AsString, BucketKey, GapPolicy, HistogramBucket, HistogramResult, MetricAggSpec, MetricResult,
     TermsBucket, TermsResult, format_optional_value,
 };
+use crate::cardinality::HllPlusPlus;
 use crate::metrics::WelfordState;
+use crate::partial::MetricState;
 use crate::traits::AggContext;
 
 /// Specification for OpenSearch `scripted_metric` aggregation.
@@ -385,8 +387,27 @@ pub fn execute_script_metric_agg<F>(
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
     ctx: AggContext<'_>,
-    mut fill_mask: F,
+    fill_mask: F,
 ) -> QuorixResult<MetricResult>
+where
+    F: FnMut(usize, u32, &mut SelectionMask),
+{
+    let (result, _) =
+        execute_script_metric_agg_with_state(spec, script, format, segments, sec, ctx, fill_mask)?;
+    Ok(result)
+}
+
+/// Like [`execute_script_metric_agg`], also returning the mergeable [`MetricState`] for
+/// cross-node partial reduction.
+pub(crate) fn execute_script_metric_agg_with_state<F>(
+    spec: &MetricAggSpec,
+    script: &ScriptSpec,
+    format: Option<&str>,
+    segments: &[Arc<dyn SegmentReader>],
+    sec: &SecurityContext,
+    ctx: AggContext<'_>,
+    mut fill_mask: F,
+) -> QuorixResult<(MetricResult, MetricState)>
 where
     F: FnMut(usize, u32, &mut SelectionMask),
 {
@@ -454,53 +475,160 @@ where
 
     let _ = welford;
     match spec {
-        MetricAggSpec::Sum(_) => Ok(MetricResult::Single {
-            value: Some(sum),
-            value_as_string: format_optional_value(Some(sum), format),
-        }),
+        MetricAggSpec::Sum(_) => Ok((
+            MetricResult::Single {
+                value: Some(sum),
+                value_as_string: format_optional_value(Some(sum), format),
+            },
+            MetricState::Numbers {
+                count: 0,
+                values: vec![sum, 0.0],
+            },
+        )),
         MetricAggSpec::Avg(_) => {
             let v = (count > 0).then_some(sum / count as f64);
-            Ok(MetricResult::Single {
-                value: v,
-                value_as_string: format_optional_value(v, format),
-            })
+            Ok((
+                MetricResult::Single {
+                    value: v,
+                    value_as_string: format_optional_value(v, format),
+                },
+                MetricState::Numbers {
+                    count,
+                    values: vec![sum, 0.0],
+                },
+            ))
         }
         MetricAggSpec::Min(_) => {
             let v = (count > 0).then_some(min);
-            Ok(MetricResult::Single {
-                value: v,
-                value_as_string: format_optional_value(v, format),
-            })
+            Ok((
+                MetricResult::Single {
+                    value: v,
+                    value_as_string: format_optional_value(v, format),
+                },
+                MetricState::Numbers {
+                    count,
+                    values: vec![min],
+                },
+            ))
         }
         MetricAggSpec::Max(_) => {
             let v = (count > 0).then_some(max);
-            Ok(MetricResult::Single {
-                value: v,
-                value_as_string: format_optional_value(v, format),
-            })
+            Ok((
+                MetricResult::Single {
+                    value: v,
+                    value_as_string: format_optional_value(v, format),
+                },
+                MetricState::Numbers {
+                    count,
+                    values: vec![max],
+                },
+            ))
         }
         MetricAggSpec::Stats(_) => {
             let min_v = (count > 0).then_some(min);
             let max_v = (count > 0).then_some(max);
             let avg_v = (count > 0).then_some(sum / count as f64);
-            Ok(MetricResult::Stats {
-                count,
-                min: min_v,
-                max: max_v,
-                avg: avg_v,
-                sum,
-                min_as_string: format_optional_value(min_v, format).map(AsString::from),
-                max_as_string: format_optional_value(max_v, format).map(AsString::from),
-                avg_as_string: format_optional_value(avg_v, format).map(AsString::from),
-                sum_as_string: format_optional_value(Some(sum), format).map(AsString::from),
-            })
+            Ok((
+                MetricResult::Stats {
+                    count,
+                    min: min_v,
+                    max: max_v,
+                    avg: avg_v,
+                    sum,
+                    min_as_string: format_optional_value(min_v, format).map(AsString::from),
+                    max_as_string: format_optional_value(max_v, format).map(AsString::from),
+                    avg_as_string: format_optional_value(avg_v, format).map(AsString::from),
+                    sum_as_string: format_optional_value(Some(sum), format).map(AsString::from),
+                },
+                MetricState::Numbers {
+                    count,
+                    values: vec![sum, 0.0, min, max],
+                },
+            ))
         }
-        MetricAggSpec::ValueCount(_) => Ok(MetricResult::ValueCount { value: count }),
+        MetricAggSpec::ValueCount(_) => Ok((
+            MetricResult::ValueCount { value: count },
+            MetricState::Numbers {
+                count,
+                values: Vec::new(),
+            },
+        )),
         other => Err(agg_err(format!(
             "script value source is not supported for metric aggregation [{}]",
             other.type_name()
         ))),
     }
+}
+
+/// Executes a scripted `cardinality` aggregation into a mergeable HLL++ [`MetricState`] for
+/// cross-node partial reduction.
+pub(crate) fn execute_script_cardinality_state<F>(
+    script: &ScriptSpec,
+    precision_threshold: usize,
+    segments: &[Arc<dyn SegmentReader>],
+    sec: &SecurityContext,
+    ctx: AggContext<'_>,
+    mut fill_mask: F,
+) -> QuorixResult<(MetricResult, MetricState)>
+where
+    F: FnMut(usize, u32, &mut SelectionMask),
+{
+    let mut sketch = HllPlusPlus::new(precision_threshold);
+    for (seg_idx, segment) in segments.iter().enumerate() {
+        let mut compiled = CompiledSearchScript::compile(script, ScriptContext::Aggs)?;
+        let mut bridge =
+            SegmentDocValuesBridge::new(segment.as_ref(), sec, compiled.referenced_fields());
+        compiled.maybe_promote_tier1(bridge.live_doc_count());
+
+        let priv_token = quorix_common::InternalSystemPrivilege::acquire_audited_internal(
+            "quorix-agg::script_cardinality",
+        );
+        let max_doc = segment.doc_count_internal(&priv_token);
+        let mut base = 0_u32;
+        while base < max_doc {
+            let mut mask = SelectionMask::new_empty();
+            fill_mask(seg_idx, base, &mut mask);
+            let mut err: Option<QuorixError> = None;
+            mask.for_each_active(|rel| {
+                if err.is_some() {
+                    return;
+                }
+                let doc_id = base + u32::from(rel);
+                if !bridge.load_doc(doc_id) {
+                    return;
+                }
+                match compiled.eval_value_on_bridge(&bridge, sec, ctx.score(seg_idx, doc_id), None)
+                {
+                    Ok(ScriptValue::Null) => {}
+                    Ok(ScriptValue::Bool(b)) => {
+                        sketch.insert_bytes(b.to_string().as_bytes());
+                    }
+                    Ok(ScriptValue::Int(i)) => {
+                        sketch.insert_bytes(i.to_string().as_bytes());
+                    }
+                    Ok(ScriptValue::Float(f)) => {
+                        sketch.insert_bytes(f.to_string().as_bytes());
+                    }
+                    Ok(ScriptValue::String(s)) => {
+                        sketch.insert_bytes(s.as_bytes());
+                    }
+                    Ok(other) => {
+                        sketch.insert_bytes(format!("{other:?}").as_bytes());
+                    }
+                    Err(e) => err = Some(e),
+                }
+            });
+            if let Some(e) = err {
+                return Err(e);
+            }
+            let Some(next) = base.checked_add(MICRO_BATCH_DOCS as u32) else {
+                break;
+            };
+            base = next;
+        }
+    }
+    let value = sketch.finalize_estimate();
+    Ok((MetricResult::Cardinality { value }, sketch.into_state()))
 }
 
 /// Executes a `cardinality` aggregation with a Painless `script` value source.

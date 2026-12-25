@@ -926,6 +926,8 @@ pub(crate) struct QueryStepRun {
     pub(crate) timed_out: bool,
     /// For a scroll, what the page after each candidate continues from.
     pub(crate) positions: Vec<Vec<quorix_search::SortValue>>,
+    /// Per-sub-query hit lists for a `hybrid` query, fused on the coordinating node.
+    pub(crate) hybrid_subqueries: Option<Vec<Vec<crate::remote_search::HybridSubHit>>>,
 }
 
 /// Result of [`SingleNodeEngine::count`].
@@ -3051,6 +3053,7 @@ pub struct SingleNodeEngine {
     /// Copies that are being recovered: the operations that reached them meanwhile.
     recoveries: Mutex<HashMap<IndexUuid, recovery::RecoveryEntry>>,
     pub(crate) remote_clusters: Arc<RemoteClusterRegistry>,
+    pub(crate) remote_cluster_runtime: Arc<crate::remote_clusters::RemoteClusterRuntime>,
     pub(crate) ccr_replication: Arc<CcrReplicationManager>,
     pub(crate) wlm: Arc<WlmManager>,
     cluster: RwLock<Arc<dyn crate::cluster_service::ClusterService>>,
@@ -3108,6 +3111,37 @@ impl SingleNodeEngine {
     #[must_use]
     pub const fn remote_clusters(&self) -> &Arc<RemoteClusterRegistry> {
         &self.remote_clusters
+    }
+
+    /// Returns the remote-cluster runtime (allowlist, static seeds, credentials).
+    #[must_use]
+    pub const fn remote_cluster_runtime(
+        &self,
+    ) -> &Arc<crate::remote_clusters::RemoteClusterRuntime> {
+        &self.remote_cluster_runtime
+    }
+
+    /// Sets `cluster.remote.allowlist` for runtime-configured remote cluster addresses.
+    pub fn set_remote_cluster_allowlist(&self, patterns: Vec<String>) {
+        self.remote_cluster_runtime.set_allowlist(patterns);
+    }
+
+    /// Sets credentials loaded from node config file or environment for remote clusters.
+    pub fn set_remote_cluster_credentials(
+        &self,
+        creds: BTreeMap<String, crate::remote_clusters::RemoteClusterCredentials>,
+    ) {
+        self.remote_cluster_runtime.set_credentials(creds);
+    }
+
+    /// Registers a static remote cluster from node startup config and trusts its seed authorities
+    /// for that alias.
+    pub fn register_static_remote_cluster(
+        &self,
+        config: quorix_cluster::RemoteClusterConfig,
+    ) -> QuorixResult<()> {
+        self.remote_cluster_runtime
+            .register_static(&self.remote_clusters, config)
     }
 
     /// Registers a remote cluster in the CCS registry.
@@ -3589,6 +3623,7 @@ impl SingleNodeEngine {
             recoveries: Mutex::new(HashMap::new()),
             pending_noops: AtomicUsize::new(0),
             remote_clusters: Arc::new(RemoteClusterRegistry::new()),
+            remote_cluster_runtime: Arc::new(crate::remote_clusters::RemoteClusterRuntime::new()),
             ccr_replication: Arc::new(CcrReplicationManager::new()),
             wlm: Arc::new(WlmManager::new()),
             cluster: RwLock::new(Arc::new(
@@ -10247,8 +10282,88 @@ impl SingleNodeEngine {
         std::time::Duration::from_millis(millis)
     }
 
+    /// Collects DFS field/term needs and local statistics across all indices of `scope`.
+    pub(crate) fn dfs_step(
+        &self,
+        scope: &SearchScope,
+        request: &SearchRequest,
+        post_filter: Option<&Query>,
+        sec: &SecurityContext,
+    ) -> QuorixResult<(quorix_query::GlobalDfsStats, crate::remote_search::DfsNeeds)> {
+        let mut request = request.clone();
+        let mut scope = Arc::new(scope.clone());
+        if !request.derived.is_empty() {
+            scope = self.with_derived_overlays(scope, &request.derived);
+            request.derived.clear();
+        }
+        if let Some(pf) = post_filter {
+            request.query = Query::Bool(BoolQuery {
+                must: vec![request.query.clone()],
+                filter: vec![pf.clone()],
+                should: Vec::new(),
+                must_not: Vec::new(),
+                minimum_should_match: None,
+                boost: 1.0,
+            });
+        }
+        let analyzers = self.analyzers_for_targets(&scope.indices);
+        let mut fields = std::collections::BTreeSet::new();
+        let mut terms = std::collections::BTreeSet::new();
+        for position in 0..scope.indices.len().max(1) {
+            let mut req = self.request_for_target(&scope, position, &request, &analyzers, sec)?;
+            req.query = self.rewrite_neural_for_search(&req.query, false)?;
+            let range = scope.segment_range(position);
+            let (group_fields, group_terms) = self.coordinator.collect_dfs_needs(
+                &scope.snapshot.segments[range],
+                &req,
+                &analyzers,
+                sec,
+            )?;
+            fields.extend(group_fields);
+            terms.extend(group_terms);
+        }
+        let field_list: Vec<String> = fields.into_iter().collect();
+        let term_list: Vec<(String, Vec<u8>)> = terms.into_iter().collect();
+        let seg_refs: Vec<&dyn SegmentReader> =
+            scope.snapshot.segments.iter().map(Arc::as_ref).collect();
+        let stats = quorix_query::GlobalDfsStats::collect_from_segments(
+            &seg_refs,
+            sec,
+            &field_list,
+            &term_list,
+            true,
+        )?;
+        Ok((
+            stats,
+            crate::remote_search::DfsNeeds {
+                fields: field_list,
+                terms: term_list,
+            },
+        ))
+    }
+
+    /// Collects local statistics only for the requested `needs` without adding `max_doc` or
+    /// `root_doc_count` (used for the follow-up DFS fill round).
+    pub(crate) fn dfs_fill_step(
+        &self,
+        scope: &SearchScope,
+        needs: &crate::remote_search::DfsNeeds,
+        sec: &SecurityContext,
+    ) -> QuorixResult<quorix_query::GlobalDfsStats> {
+        let seg_refs: Vec<&dyn SegmentReader> =
+            scope.snapshot.segments.iter().map(Arc::as_ref).collect();
+        quorix_query::GlobalDfsStats::collect_from_segments(
+            &seg_refs,
+            sec,
+            &needs.fields,
+            &needs.terms,
+            false,
+        )
+    }
+
     /// The query step of a search that another node received: like
     /// [`Self::search_scope_with_aggs`] without aggregations and without reading the hits.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn query_step(
         &self,
         scope: &SearchScope,
@@ -10257,8 +10372,11 @@ impl SingleNodeEngine {
         sec: &SecurityContext,
         several: bool,
         scroll: bool,
+        global_stats: Option<Arc<quorix_query::GlobalDfsStats>>,
+        hybrid_fetch_depth: Option<usize>,
     ) -> QuorixResult<QueryStepRun> {
         let mut request = request.clone();
+        request.global_stats = global_stats;
         let mut scope = Arc::new(scope.clone());
         if !request.derived.is_empty() {
             scope = self.with_derived_overlays(scope, &request.derived);
@@ -10278,6 +10396,74 @@ impl SingleNodeEngine {
             shard.search_total.fetch_add(1, Ordering::Relaxed);
         }
         let started = std::time::Instant::now();
+        if let Some(fetch_depth) = hybrid_fetch_depth {
+            let analyzers = self.analyzers_for_targets(&scope.indices);
+            let mut groups = Vec::with_capacity(scope.indices.len().max(1));
+            for position in 0..scope.indices.len().max(1) {
+                let mut req =
+                    self.request_for_target(&scope, position, &request, &analyzers, sec)?;
+                req.query = self.rewrite_neural_for_search(&req.query, position == 0)?;
+                groups.push(quorix_search::SearchGroup {
+                    segments: scope.segment_range(position),
+                    request: req,
+                });
+            }
+            let result = self.coordinator.query_hybrid(
+                &scope.snapshot.segments,
+                &groups,
+                &analyzers,
+                sec,
+                CancellationToken::new(),
+                fetch_depth,
+            );
+            let took = started.elapsed();
+            for shard in &scope.snapshot.shards {
+                shard
+                    .stats
+                    .on_search(took, result.is_err(), false, &scope.stats_groups);
+            }
+            let search_pool = self.pools().pool(PoolKind::Search);
+            for _ in &scope.snapshot.shards {
+                search_pool.note_inline();
+            }
+            let (candidates, subqueries, state) = result?;
+            let hybrid_subqueries = subqueries
+                .into_iter()
+                .map(|list| {
+                    list.into_iter()
+                        .map(|h| crate::remote_search::HybridSubHit {
+                            index: scope
+                                .indices
+                                .get(h.group as usize)
+                                .cloned()
+                                .unwrap_or_default(),
+                            score: h.score.to_bits(),
+                            candidate: h.candidate,
+                        })
+                        .collect()
+                })
+                .collect();
+            let context = QueryContext {
+                groups,
+                analyzers,
+                state,
+                force_shard_doc: scroll,
+            };
+            return Ok(QueryStepRun {
+                scope,
+                context,
+                candidates,
+                hits: Vec::new(),
+                total_hits: TotalHits {
+                    value: 0,
+                    relation: TotalHitsRelation::Eq,
+                },
+                max_score: None,
+                timed_out: false,
+                positions: Vec::new(),
+                hybrid_subqueries: Some(hybrid_subqueries),
+            });
+        }
         let result = self.query_scope(&scope, &request, sec, scroll);
         let took = started.elapsed();
         for shard in &scope.snapshot.shards {
@@ -10336,6 +10522,7 @@ impl SingleNodeEngine {
             max_score,
             timed_out: answer.timed_out,
             positions,
+            hybrid_subqueries: None,
         })
     }
 
@@ -11847,6 +12034,16 @@ impl SingleNodeEngine {
 
     /// Lowest value of the numeric index setting `index.<name>` among `targets`; `default` for
     /// indices that do not set it.
+    /// Effective `index.max_terms_count` for `targets`.
+    #[must_use]
+    pub fn max_terms_count(&self, targets: &[String]) -> usize {
+        self.index_limit(
+            targets,
+            "max_terms_count",
+            crate::index_settings::DEFAULT_MAX_TERMS_COUNT,
+        )
+    }
+
     pub(crate) fn index_limit(&self, targets: &[String], name: &str, default: usize) -> usize {
         targets
             .iter()
