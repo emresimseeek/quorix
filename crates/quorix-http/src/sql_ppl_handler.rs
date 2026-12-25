@@ -387,7 +387,11 @@ async fn op_sql_query(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> Qu
 
     // Cursor continuation path: {"cursor": "..."}
     if let Some(cursor_id) = body.get("cursor").and_then(Value::as_str) {
-        match engine.sql_ppl_service.cursors.fetch_next(cursor_id) {
+        match engine
+            .sql_ppl_service
+            .cursors
+            .fetch_next(cursor_id, &ctx.security_context)
+        {
             Ok((batches, next_cursor, _total)) => {
                 engine
                     .sql_ppl_service
@@ -493,6 +497,7 @@ async fn op_sql_query(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> Qu
             batches,
             fetch_size,
             settings.cursor_keep_alive(),
+            &ctx.security_context,
         )
     } else {
         let total: usize = batches.iter().map(|b| b.num_rows()).sum();
@@ -648,7 +653,10 @@ fn op_sql_close(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> QuorixRe
             reason: "Missing required field 'cursor'".to_owned(),
         });
     };
-    let succeeded = engine.sql_ppl_service.cursors.close_cursor(cursor_id);
+    let succeeded = engine
+        .sql_ppl_service
+        .cursors
+        .close_cursor(cursor_id, &ctx.security_context);
     Ok(json_val_response(
         StatusCode::OK,
         json!({ "succeeded": succeeded }),
