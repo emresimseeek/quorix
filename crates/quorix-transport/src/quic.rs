@@ -1224,7 +1224,14 @@ impl QuicTransport {
     ) {
         self.search_pool.drop_peer(peer).await;
         self.bulk_pool
-            .drop_peer_unless(peer, &self.identity, CallClass::Bulk, method, timeout, &keep)
+            .drop_peer_unless(
+                peer,
+                &self.identity,
+                CallClass::Bulk,
+                method,
+                timeout,
+                &keep,
+            )
             .await;
     }
 
@@ -1252,7 +1259,14 @@ impl QuicTransport {
             )
             .await;
         self.bulk_pool
-            .drop_peer_unless(peer, &self.identity, CallClass::Bulk, method, timeout, &keep)
+            .drop_peer_unless(
+                peer,
+                &self.identity,
+                CallClass::Bulk,
+                method,
+                timeout,
+                &keep,
+            )
             .await;
     }
 

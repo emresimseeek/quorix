@@ -870,7 +870,10 @@ async fn drop_connections_unless_keeps_matching_live_peer_and_drops_mismatch() {
         bytes.is_empty()
     })
     .await;
-    assert_eq!(b.handler.invoked.load(Ordering::Relaxed), invoked_before + 2);
+    assert_eq!(
+        b.handler.invoked.load(Ordering::Relaxed),
+        invoked_before + 2
+    );
     assert_eq!(
         qt.plane_stats(Plane::Control).active_connections,
         control_before
