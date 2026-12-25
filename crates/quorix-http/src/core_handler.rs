@@ -4884,7 +4884,7 @@ fn execute_bulk(
             }) {
                 continue;
             }
-            match engine.refresh_unit(index, *unit) {
+            match engine.refresh_unit_number(index, *unit) {
                 Ok(()) | Err(QuorixError::IndexNotFound { .. }) => {}
                 Err(err) => return Err(err),
             }

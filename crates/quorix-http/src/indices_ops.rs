@@ -2054,14 +2054,13 @@ impl SingleNodeEngine {
         for name in targets {
             let units = self.shard_units(name)?;
             let index_name = units[0].name.clone();
+            let metadata = Self::lock(&units[0]).metadata.clone();
             let mut flat = BTreeMap::new();
+            collect_flat_fields("", &metadata.mapping.fields, &mut flat);
             let mut store_size_bytes = 0u64;
             let mut doc_count = 0u64;
-            for (idx, shard) in units.iter().enumerate() {
+            for shard in &units {
                 let state = Self::lock(shard);
-                if idx == 0 {
-                    collect_flat_fields("", &state.metadata.mapping.fields, &mut flat);
-                }
                 store_size_bytes = store_size_bytes.saturating_add(state.store_size_bytes);
                 doc_count += state
                     .segments

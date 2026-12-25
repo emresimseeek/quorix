@@ -4389,7 +4389,7 @@ impl SingleNodeEngine {
             .ok_or_else(|| Self::no_local_shard_error(name, wanted))
     }
 
-    fn shard_for_doc(
+    pub(crate) fn shard_for_doc(
         &self,
         name: &str,
         id: &str,
@@ -6310,8 +6310,8 @@ impl SingleNodeEngine {
         shard.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Refreshes a single physical shard unit of `name`.
-    pub(crate) fn refresh_unit(&self, name: &str, unit: u32) -> QuorixResult<()> {
+    /// Refreshes the shard `unit` of `name`.
+    pub(crate) fn refresh_unit_number(&self, name: &str, unit: u32) -> QuorixResult<()> {
         let shard = self.shard_unit(name, unit)?;
         self.refresh_shard(&shard)
     }
@@ -11582,7 +11582,7 @@ impl SingleNodeEngine {
                         template.clone()
                     } else {
                         let mut req =
-                            self.request_for_target(scope, target, &request, &analyzers, sec)?;
+                            self.request_for_target(&scope, target, &request, &analyzers, sec)?;
                         req.query = self.rewrite_neural_for_search(&req.query, target == 0)?;
                         if cache_templates {
                             per_target_req[target] = Some(req.clone());

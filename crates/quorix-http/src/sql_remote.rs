@@ -953,7 +953,7 @@ fn build_unit_specs(
             let has_older = alloc
                 .in_sync
                 .iter()
-                .any(|n| *n != me && is_node_present(state, n));
+                .any(|n| n != me && is_node_present(state, n));
             if has_older {
                 return Err(QuorixError::ServiceUnavailable {
                     reason: format!(
@@ -995,7 +995,7 @@ pub(crate) fn plan_cluster_tables(
     let mut hidden = Vec::new();
     let mut any_remote = false;
 
-    for (name, uuid) in &state.indices_by_name {
+    for (name, uuid) in state.indices_by_name.iter() {
         if let Some(pats) = patterns {
             let lower = name.to_ascii_lowercase();
             if !pats

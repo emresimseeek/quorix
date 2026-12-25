@@ -205,6 +205,7 @@ fn elements<'a>(parser: &str, field: &str, value: &'a Value) -> Parsed<Vec<&'a V
 // The specification of a ranking evaluation.
 // ---------------------------------------------------------------------------------------------
 
+#[derive(Clone)]
 struct RatedDoc {
     index: String,
     id: String,
