@@ -5,6 +5,7 @@ pub mod ascii_folding;
 pub mod case_folding;
 pub mod extra;
 pub mod icu;
+mod kstem;
 pub mod language;
 pub mod lucene_stem;
 pub mod phonetic;

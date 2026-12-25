@@ -296,6 +296,12 @@ impl Parser {
                         return Err(err("expected a token member in script".to_owned()));
                     };
                     self.pos += 1;
+                    if member == "getTerm" {
+                        if !(self.eat_sym("(") && self.eat_sym(")")) {
+                            return Err(err("expected [getTerm()] in script".to_owned()));
+                        }
+                        return variable("term");
+                    }
                     variable(&member)
                 }
                 other => variable(other),
@@ -469,6 +475,14 @@ mod tests {
         .unwrap();
         assert!(multi.test(&facts("x", 1)));
         assert!(!multi.test(&facts("x", 0)));
+    }
+
+    #[test]
+    fn accepts_get_term_call() {
+        let expr = ScriptExpr::parse("token.getTerm().length() < 5").unwrap();
+        assert!(expr.test(&facts("the", 0)));
+        assert!(!expr.test(&facts("foxes", 1)));
+        assert!(ScriptExpr::parse("token.getTerm").is_err());
     }
 
     #[test]

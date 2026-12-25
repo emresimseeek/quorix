@@ -1650,23 +1650,12 @@ impl Tokenizer for PathHierarchyTokenizer {
             let emit_idx = cursor.state as usize;
             if emit_idx == 0 && self.skip > 0 {
                 // Advance `cursor.byte_pos` past `skip` segments (skip delimiters).
-                let mut skipped = 0usize;
-                let mut pos = 0usize;
-                let mut found_start = None;
-                for (byte_idx, ch) in input.char_indices() {
-                    if ch == delim {
-                        skipped += 1;
-                        if skipped == self.skip {
-                            found_start = Some(byte_idx);
-                            break;
-                        }
-                        if byte_idx == 0 {
-                            // Leading delimiter counts as delimiter boundary when skip > 0.
-                            pos = ch.len_utf8();
-                        }
-                    }
-                    let _ = pos;
-                }
+                // A delimiter at the very start belongs to the first segment.
+                let found_start = input
+                    .match_indices(delim)
+                    .map(|(at, _)| at)
+                    .filter(|&at| at > 0)
+                    .nth(self.skip - 1);
                 let Some(new_start) = found_start else {
                     cursor.state = u32::MAX;
                     return None;

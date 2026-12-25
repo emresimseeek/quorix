@@ -20,6 +20,8 @@ pub struct ConfigError {
     pub tag: Option<String>,
     /// Property the error is about.
     pub property: Option<String>,
+    /// Underlying script compile failure, when a processor `script` or `if` did not compile.
+    pub script_error: Option<Box<QuorixError>>,
 }
 
 impl ConfigError {
@@ -31,6 +33,7 @@ impl ConfigError {
             processor_type: None,
             tag: None,
             property: None,
+            script_error: None,
         }
     }
 
@@ -47,6 +50,7 @@ impl ConfigError {
             processor_type: (!kind.is_empty()).then(|| kind.to_owned()),
             tag: tag.map(str::to_owned),
             property: Some(property.to_owned()),
+            script_error: None,
         }
     }
 
@@ -58,12 +62,54 @@ impl ConfigError {
             processor_type: Some(kind.to_owned()),
             tag: tag.map(str::to_owned),
             property: None,
+            script_error: None,
         }
     }
 
-    /// The error as a JSON object body like OpenSearch prints a `parse_exception`.
+    /// Script compile error attached to a processor.
+    #[must_use]
+    pub fn script(kind: &str, tag: Option<&str>, err: QuorixError) -> Self {
+        Self {
+            reason: err.formatted_reason().into_owned(),
+            processor_type: Some(kind.to_owned()),
+            tag: tag.map(str::to_owned),
+            property: None,
+            script_error: Some(Box::new(err)),
+        }
+    }
+
+    /// The error as a JSON object body like OpenSearch prints a `parse_exception` or
+    /// `script_exception`.
     #[must_use]
     pub fn to_error_json(&self) -> String {
+        if let Some(ref err) = self.script_error {
+            let env = crate::server::err_to_http_envelope(err);
+            let mut val = serde_json::to_value(&env).unwrap_or(serde_json::Value::Null);
+            if let Some(proc_type) = &self.processor_type
+                && let Some(err_obj) = val
+                    .get_mut("error")
+                    .and_then(serde_json::Value::as_object_mut)
+            {
+                err_obj.insert(
+                    "processor_type".to_owned(),
+                    serde_json::Value::String(proc_type.clone()),
+                );
+                if let Some(roots) = err_obj
+                    .get_mut("root_cause")
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    for rc in roots {
+                        if let Some(rc_obj) = rc.as_object_mut() {
+                            rc_obj.insert(
+                                "processor_type".to_owned(),
+                                serde_json::Value::String(proc_type.clone()),
+                            );
+                        }
+                    }
+                }
+            }
+            return val.to_string();
+        }
         use crate::json_out::{write_json_str, write_key};
         let mut out = Vec::with_capacity(256);
         let mut cause = Vec::with_capacity(128);
@@ -94,7 +140,11 @@ impl ConfigError {
 
 impl From<ConfigError> for QuorixError {
     fn from(err: ConfigError) -> Self {
-        QuorixError::IllegalArgument { reason: err.reason }
+        if let Some(script_err) = err.script_error {
+            *script_err
+        } else {
+            QuorixError::IllegalArgument { reason: err.reason }
+        }
     }
 }
 
@@ -242,7 +292,7 @@ pub fn schema(kind: &str) -> Option<&'static [(&'static str, Spec)]> {
             ("target_field", OptStr),
             ("add_to_root", Bool),
         ],
-        "dot_expander" => &[("field", ReqStr), ("path", OptStr), ("override", Bool)],
+        "dot_expander" => &[("field", ReqStr), ("path", OptStr)],
         "drop" => &[],
         "fail" => &[("message", ReqStr)],
         "foreach" => &[

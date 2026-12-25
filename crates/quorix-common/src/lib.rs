@@ -9,6 +9,7 @@ pub mod cancel;
 pub mod clock_rng;
 pub mod decimal;
 pub mod error;
+pub mod geo;
 pub mod hash;
 pub mod ids;
 pub mod memory;
@@ -35,6 +36,9 @@ pub use error::{
     OpenSearchErrorBody, OpenSearchErrorEnvelope, QuorixError, QuorixResult, ReplicationFault,
     RootCause, ScriptDetails, ScriptFailure, ScriptPosition, ShardSearchFailure,
     group_shard_failures,
+};
+pub use geo::{
+    EARTH_MEAN_RADIUS_METERS, haversin_meters, haversin_sort_key, plane_distance_meters,
 };
 pub use ids::{FieldId, IndexUuid, NodeId, PrimaryTerm, SegmentUlid, SeqNo, ShardId};
 pub use memory::{

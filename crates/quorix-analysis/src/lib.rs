@@ -65,7 +65,7 @@ pub use registry::{
     AnalyzerConfig, AnalyzerRegistry, CharFilterFactory, ComponentConfig, CustomAnalyzerConfig,
     DEFAULT_POSITION_INCREMENT_GAP, DEFAULT_POSITION_OFFSET_GAP, ENGLISH_STOP_WORDS,
     IndexAnalysisSettings, LanguageAnalyzerConfig, StopWordsConfig, TokenFilterFactory,
-    TokenizerFactory, resolve_stop_words,
+    TokenizerFactory, check_new_analysis, resolve_stop_words,
 };
 pub use standard_tokenizer::{
     DEFAULT_MAX_TOKEN_LENGTH, MAX_TOKEN_LENGTH_LIMIT, StandardTokenStream, StandardTokenizer,

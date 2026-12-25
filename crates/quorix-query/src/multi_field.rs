@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use quorix_analysis::{AnalysisScratch, AnalyzerRegistry, TokenStream as _};
 use quorix_common::{FieldId, QuorixError, QuorixResult, SecurityContext};
-use quorix_index::{SegmentReader, byte4_to_int};
+use quorix_index::{SegmentReader, byte4_to_int, int_to_byte4};
 
 use crate::batch::{Bm25NormLut, MICRO_BATCH_DOCS, ScoreBuffer, SelectionMask};
 use crate::bm25::{Bm25Params, OMITTED_NORM_BYTE, ShardFieldStats, compute_avgdl, compute_idf};
@@ -1096,7 +1096,8 @@ pub fn eval_cross_fields_window(
                 .map(|f| {
                     (
                         lookup_term_df(&f.name, tok.as_bytes(), segment, sec, term_stat_cache),
-                        lookup_field_stats(&f.name, segment, sec, field_stat_cache),
+                        lookup_field_stats(&f.name, segment, sec, field_stat_cache)
+                            .unwrap_or_else(|| ShardFieldStats::new(1, 1)),
                     )
                 })
                 .collect();
@@ -1240,10 +1241,12 @@ pub fn eval_cross_fields_window(
 }
 
 /// Evaluates a `combined_fields` query on a single 1024-doc micro-batch window using exact
-/// Lucene 10 BM25F (`CombinedFieldQuery`) scoring in `f64`:
-/// - `pseudo_tf(d, t) = sum_f(weight_f * tf_{d,t,f})`
-/// - `pseudo_dl(d) = sum_f(weight_f * dl_{d,f})`
-/// - `pseudo_avgdl = sum_f(weight_f * avgdl_f)`
+/// Lucene 10 BM25F (`CombinedFieldQuery` + `MultiNormsLeafSimScorer`):
+/// - `doc_count = max_f(doc_count_f)`
+/// - `sum_total_term_freq = sum_f(weight_f * sum_total_term_freq_f)` (accumulated as `i64`)
+/// - `avgdl = sum_total_term_freq / doc_count`
+/// - `pseudo_tf(d, t) = sum_f(weight_f * tf_{d,t,f})` in `f32`
+/// - `pseudo_dl(d) = byte4_to_int(int_to_byte4(round(sum_f(weight_f * dl_{d,f}))))`
 /// - `combined_df(t) = max_f(df_{t,f}).min(pseudo_doc_count)`
 /// - `score = boost * idf * pseudo_tf / (pseudo_tf + k1 * (1 - b + b * pseudo_dl / pseudo_avgdl))`
 #[allow(clippy::too_many_arguments)]
@@ -1290,19 +1293,24 @@ pub fn eval_combined_fields_window(
         return Ok(());
     };
 
-    // Shard-level pseudo statistics across all expanded fields.
-    let mut pseudo_doc_count = 1_u64;
-    let mut pseudo_avgdl = 0.0_f64;
+    // Shard-level pseudo statistics matching Lucene CombinedFieldQuery.mergeCollectionStatistics.
+    let mut pseudo_doc_count = 0_u64;
+    let mut pseudo_sum_ttf = 0_i64;
     let mut field_handles = Vec::with_capacity(fields.len());
 
     for f in &fields {
-        let fs = lookup_field_stats(&f.name, segment, sec, field_stat_cache);
-        if fs.doc_count > pseudo_doc_count {
-            pseudo_doc_count = fs.doc_count;
+        let weight_f = f.boost;
+        if let Some(fs) = lookup_field_stats(&f.name, segment, sec, field_stat_cache)
+            && fs.doc_count > 0
+        {
+            if fs.doc_count > pseudo_doc_count {
+                pseudo_doc_count = fs.doc_count;
+            }
+            // Java `long += (double) weight * sumTotalTermFreq`.
+            pseudo_sum_ttf = (pseudo_sum_ttf as f64
+                + f64::from(weight_f) * (fs.sum_total_term_freq as f64))
+                as i64;
         }
-        let avgdl_f = compute_avgdl(fs.sum_total_term_freq, fs.doc_count);
-        let weight_f = f64::from(f.boost);
-        pseudo_avgdl += weight_f * avgdl_f;
         let fid = segment.field_id_by_name(&f.name, sec);
         let norms = fid.and_then(|id| {
             if needs_score {
@@ -1313,25 +1321,32 @@ pub fn eval_combined_fields_window(
         });
         field_handles.push((f, fid, norms, weight_f));
     }
-    if pseudo_avgdl <= 0.0 || !pseudo_avgdl.is_finite() {
-        pseudo_avgdl = 1.0;
+    if pseudo_doc_count == 0 {
+        pseudo_doc_count = 1;
     }
+    let pseudo_avgdl = compute_avgdl(pseudo_sum_ttf, pseudo_doc_count);
 
-    // Precompute pseudo_dl[rel] = sum_f(weight_f * dl_{doc,f}) for active docs.
-    let mut pseudo_dl = [0.0_f64; MICRO_BATCH_DOCS];
+    // Precompute quantized combined norm per active doc matching MultiNormsLeafSimScorer:
+    // missing fields contribute 0; summed length is rounded and encoded with SmallFloat byte4.
+    let mut pseudo_dl = [0.0_f32; MICRO_BATCH_DOCS];
     if needs_score {
         active_mask.for_each_active(|rel| {
             let doc = base_doc + u32::from(rel);
-            let mut dl_sum = 0.0_f64;
+            let mut norm_value = 0.0_f32;
             for &(_, fid, norms, weight_f) in &field_handles {
-                if fid.is_some() {
-                    let norm_byte = norms
-                        .and_then(|n| n.get(doc as usize).copied())
-                        .unwrap_or(OMITTED_NORM_BYTE);
-                    dl_sum += weight_f * f64::from(byte4_to_int(norm_byte));
+                if fid.is_some()
+                    && let Some(n) = norms
+                    && let Some(&norm_byte) = n.get(doc as usize)
+                {
+                    norm_value += weight_f * (byte4_to_int(norm_byte) as f32);
                 }
             }
-            pseudo_dl[rel as usize] = dl_sum;
+            let combined_byte = if norm_value == 0.0 {
+                OMITTED_NORM_BYTE
+            } else {
+                int_to_byte4((norm_value + 0.5_f32).floor().min(i32::MAX as f32) as u32)
+            };
+            pseudo_dl[rel as usize] = byte4_to_int(combined_byte) as f32;
         });
     }
 
@@ -1340,7 +1355,7 @@ pub fn eval_combined_fields_window(
     let one_minus_b = 1.0_f32 - b;
     let avgdl = pseudo_avgdl as f32;
     let mut term_match_counts = [0_u16; MICRO_BATCH_DOCS];
-    let mut local_scores = ScoreBuffer::new();
+    let mut local_scores = [0.0_f64; MICRO_BATCH_DOCS];
     let end_doc = base_doc.saturating_add(MICRO_BATCH_DOCS as u32);
 
     for tok in &tokens {
@@ -1360,7 +1375,7 @@ pub fn eval_combined_fields_window(
         let weight =
             q.boost * (compute_idf(pseudo_doc_count, combined_df.min(pseudo_doc_count)) as f32);
 
-        let mut pseudo_tf = [0.0_f64; MICRO_BATCH_DOCS];
+        let mut pseudo_tf = [0.0_f32; MICRO_BATCH_DOCS];
         let mut term_matched = SelectionMask::new_empty();
 
         for &(f, fid_opt, _, weight_f) in &field_handles {
@@ -1382,8 +1397,8 @@ pub fn eval_combined_fields_window(
                 let rel = (doc - base_doc) as usize;
                 if active_mask.is_set(rel) {
                     if needs_score {
-                        let tf = f64::from(cursor.freq().max(1));
-                        pseudo_tf[rel] += weight_f * tf;
+                        let tf = cursor.freq().max(1) as f32;
+                        pseudo_tf[rel] += tf * weight_f;
                     }
                     term_matched.set(rel);
                 }
@@ -1400,11 +1415,11 @@ pub fn eval_combined_fields_window(
             let idx = rel as usize;
             term_match_counts[idx] = term_match_counts[idx].saturating_add(1);
             if needs_score {
-                let freq = pseudo_tf[idx] as f32;
-                let dl = pseudo_dl[idx] as f32;
+                let freq = pseudo_tf[idx];
+                let dl = pseudo_dl[idx];
                 let inverse_norm = 1.0_f32 / (k1 * (one_minus_b + b * dl / avgdl));
                 let s = weight - weight / (1.0_f32 + freq * inverse_norm);
-                local_scores.0[idx] += s;
+                local_scores[idx] += f64::from(s);
             }
         });
     }
@@ -1415,7 +1430,7 @@ pub fn eval_combined_fields_window(
         if term_match_counts[idx] >= req_u16 {
             out_mask.set(idx);
             if needs_score {
-                out_scores.0[idx] += local_scores.0[idx];
+                out_scores.0[idx] += local_scores[idx] as f32;
             }
         }
     });
@@ -1451,14 +1466,14 @@ fn lookup_field_stats(
     segment: &dyn SegmentReader,
     sec: &SecurityContext,
     field_stat_cache: &HashMap<String, ShardFieldStats>,
-) -> ShardFieldStats {
+) -> Option<ShardFieldStats> {
     if let Some(&fs) = field_stat_cache.get(field) {
-        return fs;
+        return Some(fs);
     }
     segment
         .field_id_by_name(field, sec)
         .and_then(|fid| segment.field_bm25_stats(fid, sec))
-        .map_or(ShardFieldStats::new(1, 1), |s| {
+        .map(|s| {
             ShardFieldStats::new(
                 s.doc_count,
                 i64::try_from(s.sum_total_term_freq).unwrap_or(i64::MAX),

@@ -4427,6 +4427,7 @@ dependencies = [
 name = "quorix-analysis"
 version = "1.0.2"
 dependencies = [
+ "fancy-regex 0.21.0",
  "fst",
  "hashbrown 0.17.2",
  "icu_casemap",

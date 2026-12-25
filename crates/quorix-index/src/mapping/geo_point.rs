@@ -75,6 +75,36 @@ fn number_text(value: f64) -> String {
 }
 
 /// `Double.parseDouble`: blanks around the number and a type letter behind it are allowed.
+pub fn parse_double_text(text: &str) -> Result<f64, Box<CausedBy>> {
+    parse_double(text)
+}
+
+/// Geohash precision levels needed so cells do not exceed `meters` in diagonal, matching
+/// OpenSearch `GeoUtils.geoHashLevelsForPrecision`.
+#[must_use]
+pub fn geohash_levels_for_precision(meters: f64) -> i32 {
+    const EARTH_SEMI_MAJOR_AXIS: f64 = 6_378_137.0;
+    const EARTH_SEMI_MINOR_AXIS: f64 = 6_356_752.314_245;
+    const EARTH_EQUATOR: f64 = 2.0 * std::f64::consts::PI * EARTH_SEMI_MAJOR_AXIS;
+    const EARTH_POLAR_DISTANCE: f64 = std::f64::consts::PI * EARTH_SEMI_MINOR_AXIS;
+    if meters <= 0.0 {
+        return GEOHASH_LEVELS as i32;
+    }
+    let ratio = 1.0 + (EARTH_POLAR_DISTANCE / EARTH_EQUATOR);
+    let width = ((meters * meters) / (ratio * ratio)).sqrt();
+    let part = (EARTH_EQUATOR / width).ceil();
+    if part == 1.0 {
+        return 1;
+    }
+    let bits = (part.ln() / 2.0_f64.ln()).ceil().round() as i32;
+    let full = bits / 5;
+    let left = bits - full * 5;
+    let even = full + i32::from(left > 0);
+    let odd = full + i32::from(left > 3);
+    even + odd
+}
+
+/// `Double.parseDouble`: blanks around the number and a type letter behind it are allowed.
 fn parse_double(text: &str) -> Result<f64, Box<CausedBy>> {
     let trimmed = text.trim_matches(|c: char| c <= ' ');
     let unsigned = trimmed.trim_start_matches(['+', '-']);
@@ -101,9 +131,22 @@ fn parse_double(text: &str) -> Result<f64, Box<CausedBy>> {
     ))
 }
 
-/// The lower left corner of a geohash cell, which is where OpenSearch puts a point that is given as
-/// a geohash.
-pub fn geohash_corner(hash: &str) -> Result<(f64, f64), Box<CausedBy>> {
+/// Which corner of a geohash cell represents a point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EffectivePoint {
+    /// North-west corner (`max_lat`, `min_lon`).
+    TopLeft,
+    /// North-east corner (`max_lat`, `max_lon`).
+    TopRight,
+    /// South-west corner (`min_lat`, `min_lon`), the OpenSearch default.
+    #[default]
+    BottomLeft,
+    /// South-east corner (`min_lat`, `max_lon`).
+    BottomRight,
+}
+
+/// The bounding box `(min_lat, max_lat, min_lon, max_lon)` of a geohash cell.
+pub fn geohash_bbox(hash: &str) -> Result<(f64, f64, f64, f64), Box<CausedBy>> {
     let refuse = |reason: String| Err(because_of(parse_failure(reason.clone()), argument(reason)));
     if hash.is_empty() {
         return refuse("empty geohash".to_owned());
@@ -128,7 +171,27 @@ pub fn geohash_corner(hash: &str) -> Result<(f64, f64), Box<CausedBy>> {
             is_lon = !is_lon;
         }
     }
-    Ok((lat, lon))
+    Ok((lat, lat + lat_step, lon, lon + lon_step))
+}
+
+/// The chosen corner of a geohash cell.
+pub fn geohash_effective_point(
+    hash: &str,
+    corner: EffectivePoint,
+) -> Result<(f64, f64), Box<CausedBy>> {
+    let (min_lat, max_lat, min_lon, max_lon) = geohash_bbox(hash)?;
+    Ok(match corner {
+        EffectivePoint::TopLeft => (max_lat, min_lon),
+        EffectivePoint::TopRight => (max_lat, max_lon),
+        EffectivePoint::BottomLeft => (min_lat, min_lon),
+        EffectivePoint::BottomRight => (min_lat, max_lon),
+    })
+}
+
+/// The lower left corner of a geohash cell, which is where OpenSearch puts a point that is given as
+/// a geohash.
+pub fn geohash_corner(hash: &str) -> Result<(f64, f64), Box<CausedBy>> {
+    geohash_effective_point(hash, EffectivePoint::BottomLeft)
 }
 
 /// Refuses a third coordinate unless the field ignores it.
@@ -142,8 +205,17 @@ fn check_altitude(z: f64, ignore_z: bool) -> Result<(), Box<CausedBy>> {
     )))
 }
 
-/// Reads `"lat,lon"`, `"POINT (lon lat)"` and geohashes.
+/// Reads `"lat,lon"`, `"POINT (lon lat)"` and geohashes using the lower-left corner.
 pub fn parse_point_text(text: &str, ignore_z: bool) -> Result<(f64, f64), Box<CausedBy>> {
+    parse_point_text_at(text, ignore_z, EffectivePoint::BottomLeft)
+}
+
+/// Reads `"lat,lon"`, `"POINT (lon lat)"` and geohashes using the chosen cell corner.
+pub fn parse_point_text_at(
+    text: &str,
+    ignore_z: bool,
+    corner: EffectivePoint,
+) -> Result<(f64, f64), Box<CausedBy>> {
     if text.len() >= 5
         && text
             .as_bytes()
@@ -153,7 +225,7 @@ pub fn parse_point_text(text: &str, ignore_z: bool) -> Result<(f64, f64), Box<Ca
         return well_known_text(text, ignore_z);
     }
     if !text.contains(',') {
-        return geohash_corner(text);
+        return geohash_effective_point(text, corner);
     }
     // Empty parts at the end do not count.
     let kept = text.trim_end_matches(',');
@@ -315,12 +387,72 @@ fn centered_modulus(value: f64, divisor: f64) -> f64 {
     rest
 }
 
-/// Wraps coordinates outside of the range around the earth: over a pole the point continues on the
-/// other side.
-fn wrap_around(mut lat: f64, mut lon: f64) -> (f64, f64) {
-    if !(-90.0..=90.0).contains(&lat) {
+/// Returns `true` if `lat` is finite and in `[-90.0, 90.0]`.
+#[must_use]
+pub fn is_valid_lat(lat: f64) -> bool {
+    lat.is_finite() && (-90.0..=90.0).contains(&lat)
+}
+
+/// Returns `true` if `lon` is finite and in `[-180.0, 180.0]`.
+#[must_use]
+pub fn is_valid_lon(lon: f64) -> bool {
+    lon.is_finite() && (-180.0..=180.0).contains(&lon)
+}
+
+/// Top-left `(lat, lon)` and bottom-right `(lat, lon)` corners of a bounding box.
+pub type BboxCorners = ((f64, f64), (f64, f64));
+
+/// Reads a WKT `BBOX` / `ENVELOPE` into `((top, left), (bottom, right))`.
+pub fn parse_wkt_bbox(text: &str) -> Result<BboxCorners, Box<CausedBy>> {
+    use crate::lucene_shape::{Part, ShapeOptions, parse_shape};
+    let opts = ShapeOptions {
+        cartesian: false,
+        right_handed: true,
+        coerce: false,
+        ignore_z: true,
+        for_index: false,
+        lenient: true,
+    };
+    let parts = parse_shape(text, &opts).map_err(|reason| {
+        because_of(
+            parse_failure("failed to parse WKT bounding box"),
+            parse_failure(reason),
+        )
+    })?;
+    match parts.as_slice() {
+        [
+            Part::Rect {
+                min_x,
+                max_x,
+                min_y,
+                max_y,
+            },
+        ] => Ok(((*max_y, *min_x), (*min_y, *max_x))),
+        [other] => {
+            let kind = match other {
+                Part::Point(_) => "POINT",
+                Part::Line(_) => "LINESTRING",
+                Part::Polygon { .. } => "POLYGON",
+                Part::Rect { .. } => "ENVELOPE",
+                Part::Circle { .. } => "CIRCLE",
+            };
+            Err(parse_failure(format!(
+                "failed to parse WKT bounding box. [{kind}] found. expected [ENVELOPE]"
+            )))
+        }
+        _ => Err(parse_failure("failed to parse WKT bounding box")),
+    }
+}
+
+/// Wraps coordinates outside of the range around the earth following `GeoUtils.normalizePoint`.
+/// Over a pole the point continues on the opposite meridian.
+#[must_use]
+pub fn normalize_point(mut lat: f64, mut lon: f64, norm_lat: bool, norm_lon: bool) -> (f64, f64) {
+    let do_lat = norm_lat && !(-90.0..=90.0).contains(&lat);
+    let do_lon = norm_lon && (lon > 180.0 || lon < -180.0 || do_lat);
+    if do_lat {
         lat = centered_modulus(lat, 360.0);
-        let crosses_pole = if lat < -90.0 {
+        let shift = if lat < -90.0 {
             lat = -180.0 - lat;
             true
         } else if lat > 90.0 {
@@ -329,14 +461,28 @@ fn wrap_around(mut lat: f64, mut lon: f64) -> (f64, f64) {
         } else {
             false
         };
-        if crosses_pole {
-            lon += 180.0;
+        if shift {
+            if do_lon {
+                lon += 180.0;
+            } else {
+                let mut norm = lon;
+                if norm > 180.0 || norm <= -180.0 {
+                    norm = centered_modulus(norm, 360.0);
+                }
+                lon += if norm > 0.0 { -180.0 } else { 180.0 };
+            }
         }
     }
-    if !(-180.0..=180.0).contains(&lon) {
+    if do_lon {
         lon = centered_modulus(lon, 360.0);
     }
-    (lat, lon)
+    (lat + 0.0, lon + 0.0)
+}
+
+/// Wraps coordinates outside of the range around the earth: over a pole the point continues on the
+/// other side.
+fn wrap_around(lat: f64, lon: f64) -> (f64, f64) {
+    normalize_point(lat, lon, true, true)
 }
 
 /// Checks the range of a point, or brings it into the range.
@@ -361,13 +507,26 @@ fn finish(field: &str, point: (f64, f64), rules: PointRules) -> Result<(f64, f64
     Ok(point)
 }
 
-/// Reads one object, list or string that stands for one point.
-fn one_point(value: &PointValue<'_>, rules: PointRules) -> Result<(f64, f64), Box<CausedBy>> {
+/// Reads one object, list or string that stands for one point (lower-left geohash corner).
+pub fn one_point(value: &PointValue<'_>, rules: PointRules) -> Result<(f64, f64), Box<CausedBy>> {
+    one_point_at(value, rules, EffectivePoint::BottomLeft)
+}
+
+/// Reads one object, list or string that stands for one point using `corner` for geohashes.
+/// Does not check the coordinate range; callers apply their own `validation_method`.
+pub fn one_point_at(
+    value: &PointValue<'_>,
+    rules: PointRules,
+    corner: EffectivePoint,
+) -> Result<(f64, f64), Box<CausedBy>> {
     match value {
-        PointValue::Text(text) if rules.lenient => parse_point_text(text, rules.ignore_z)
-            .or_else(|_| parse_point_text(&text.trim().to_ascii_lowercase(), rules.ignore_z)),
-        PointValue::Text(text) => parse_point_text(text, rules.ignore_z),
-        PointValue::Object(entries) => point_object(entries, rules),
+        PointValue::Text(text) if rules.lenient => {
+            parse_point_text_at(text, rules.ignore_z, corner).or_else(|_| {
+                parse_point_text_at(&text.trim().to_ascii_lowercase(), rules.ignore_z, corner)
+            })
+        }
+        PointValue::Text(text) => parse_point_text_at(text, rules.ignore_z, corner),
+        PointValue::Object(entries) => point_object(entries, rules, corner),
         PointValue::Array(items) => geo_json_coordinates(items, rules),
         PointValue::Null | PointValue::Bool(_) | PointValue::Number(_) => {
             Err(parse_failure("geo_point expected"))
@@ -406,6 +565,7 @@ fn missing(key: &str) -> Box<CausedBy> {
 fn point_object(
     entries: &[(&str, PointValue<'_>)],
     rules: PointRules,
+    corner: EffectivePoint,
 ) -> Result<(f64, f64), Box<CausedBy>> {
     let unknown =
         || parse_failure("field must be either [lon|lat], [type|coordinates], or [geohash]");
@@ -475,7 +635,7 @@ fn point_object(
         ));
     }
     match form[0] {
-        "geohash" => geohash_corner(hash.unwrap_or_default()),
+        "geohash" => geohash_effective_point(hash.unwrap_or_default(), corner),
         "lat" => Ok((
             lat.ok_or_else(|| missing("lat"))?,
             lon.ok_or_else(|| missing("lon"))?,
@@ -690,5 +850,51 @@ mod tests {
         assert_eq!(read_points("g", &extra, old).points, [(1.0, 2.0)]);
         let list = PointValue::Array(vec![PointValue::Null, PointValue::Text("U33 ")]);
         assert_eq!(read_points("g", &list, old).points, [(52.03125, 12.65625)]);
+    }
+
+    #[test]
+    fn geohash_effective_corners_and_wkt_bbox() {
+        let (min_lat, max_lat, min_lon, max_lon) = geohash_bbox("u33").unwrap();
+        let strict = PointRules::default();
+        assert_eq!(
+            one_point_at(&PointValue::Text("u33"), strict, EffectivePoint::TopLeft).unwrap(),
+            (max_lat, min_lon)
+        );
+        assert_eq!(
+            one_point_at(
+                &PointValue::Object(vec![("geohash", PointValue::Text("u33"))]),
+                strict,
+                EffectivePoint::BottomRight,
+            )
+            .unwrap(),
+            (min_lat, max_lon)
+        );
+        assert_eq!(
+            one_point_at(&PointValue::Text("u33"), strict, EffectivePoint::TopRight).unwrap(),
+            (max_lat, max_lon)
+        );
+        assert_eq!(
+            one_point_at(&PointValue::Text("u33"), strict, EffectivePoint::BottomLeft).unwrap(),
+            (min_lat, min_lon)
+        );
+        assert_eq!(
+            parse_wkt_bbox("BBOX (10, 30, 60, 40)").unwrap(),
+            ((60.0, 10.0), (40.0, 30.0))
+        );
+        assert_eq!(
+            parse_wkt_bbox("bbox (10, 30, 60, 40)").unwrap(),
+            ((60.0, 10.0), (40.0, 30.0))
+        );
+        assert_eq!(
+            parse_wkt_bbox("POINT (1 2)").unwrap_err().reason,
+            "failed to parse WKT bounding box. [POINT] found. expected [ENVELOPE]"
+        );
+        assert_eq!(normalize_point(95.0, 10.0, true, true), (85.0, -170.0));
+        assert_eq!(normalize_point(10.0, -180.0, true, true), (10.0, -180.0));
+        assert!(is_valid_lat(90.0) && !is_valid_lat(91.0) && !is_valid_lat(f64::NAN));
+        assert!(is_valid_lon(-180.0) && !is_valid_lon(181.0) && !is_valid_lon(f64::INFINITY));
+        assert_eq!(geohash_levels_for_precision(10_000.0), 5);
+        assert_eq!(geohash_levels_for_precision(1.0), 11);
+        assert_eq!(geohash_levels_for_precision(0.0), 12);
     }
 }

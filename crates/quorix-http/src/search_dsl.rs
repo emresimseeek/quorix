@@ -352,54 +352,50 @@ fn spec_for_name(name: &str) -> SortSpec {
     }
 }
 
-fn arena_geo_point(value: &ArenaValue<'_>) -> QuorixResult<GeoPoint> {
+fn arena_to_point_value<'a>(
+    value: &'a ArenaValue<'a>,
+) -> quorix_index::mapping::geo_point::PointValue<'a> {
+    use quorix_index::mapping::geo_point::PointValue;
     match value {
-        ArenaValue::Object(obj) => {
-            let lat = obj
-                .get("lat")
-                .and_then(ArenaValue::as_number)
-                .and_then(|n| n.as_f64())
-                .ok_or_else(|| parse_err("[geo_point] requires numeric [lat]"))?;
-            let lon = obj
-                .get("lon")
-                .and_then(ArenaValue::as_number)
-                .and_then(|n| n.as_f64())
-                .ok_or_else(|| parse_err("[geo_point] requires numeric [lon]"))?;
-            Ok(GeoPoint::new(lat, lon))
-        }
+        ArenaValue::Null => PointValue::Null,
+        ArenaValue::Bool(b) => PointValue::Bool(*b),
+        ArenaValue::Number(n) => PointValue::Number(n.as_f64().unwrap_or(f64::NAN)),
+        ArenaValue::Str(s) => PointValue::Text(s),
         ArenaValue::Array(items) => {
-            if items.len() < 2 {
-                return Err(parse_err("[geo_point] array requires [lon, lat]"));
-            }
-            let lon = items
-                .iter()
-                .next()
-                .and_then(ArenaValue::as_number)
-                .and_then(|n| n.as_f64())
-                .ok_or_else(|| parse_err("invalid geo_point longitude"))?;
-            let lat = items
-                .get(1)
-                .and_then(ArenaValue::as_number)
-                .and_then(|n| n.as_f64())
-                .ok_or_else(|| parse_err("invalid geo_point latitude"))?;
-            Ok(GeoPoint::new(lat, lon))
+            PointValue::Array(items.iter().map(arena_to_point_value).collect())
         }
-        ArenaValue::Str(raw) => {
-            let Some((lat_s, lon_s)) = raw.split_once(',') else {
-                return Err(parse_err(format!("invalid geo_point string [{raw}]")));
-            };
-            let lat = lat_s
-                .trim()
-                .parse::<f64>()
-                .map_err(|_| parse_err(format!("invalid geo_point string [{raw}]")))?;
-            let lon = lon_s
-                .trim()
-                .parse::<f64>()
-                .map_err(|_| parse_err(format!("invalid geo_point string [{raw}]")))?;
-            Ok(GeoPoint::new(lat, lon))
-        }
-        _ => Err(parse_err("invalid geo_point value")),
+        ArenaValue::Object(obj) => PointValue::Object(
+            obj.iter()
+                .map(|f| (f.key, arena_to_point_value(&f.value)))
+                .collect(),
+        ),
     }
+}
+
+fn arena_token_name(value: &ArenaValue<'_>) -> &'static str {
+    match value {
+        ArenaValue::Null => "VALUE_NULL",
+        ArenaValue::Bool(true) => "VALUE_TRUE",
+        ArenaValue::Bool(false) => "VALUE_FALSE",
+        ArenaValue::Number(n) if n.is_float() => "VALUE_NUMBER_FLOAT",
+        ArenaValue::Number(_) => "VALUE_NUMBER_INT",
+        ArenaValue::Str(_) => "VALUE_STRING",
+        ArenaValue::Array(_) => "START_ARRAY",
+        ArenaValue::Object(_) => "START_OBJECT",
+    }
+}
+
+fn arena_geo_point(value: &ArenaValue<'_>) -> QuorixResult<GeoPoint> {
+    let pv = arena_to_point_value(value);
+    quorix_index::mapping::geo_point::one_point(
+        &pv,
+        quorix_index::mapping::geo_point::PointRules::default(),
+    )
+    .map(|(lat, lon)| GeoPoint::new(lat, lon))
+    .map_err(|cause| QuorixError::ParseException {
+        reason: cause.reason,
+        caused_by: cause.caused_by,
+    })
 }
 
 fn parse_sort_value(
@@ -450,38 +446,119 @@ fn parse_sort_value(
                     };
                     let mut target_field: Option<String> = None;
                     let mut points: Vec<GeoPoint> = Vec::new();
+                    let mut validation = quorix_query::GeoValidationMethod::Strict;
                     for opt in opts.iter() {
                         match opt.key {
                             "order" | "missing" | "mode" | "unit" | "distance_type"
-                            | "ignore_unmapped" | "validation_method" | "nested" => {}
-                            other => {
-                                target_field = Some(other.to_owned());
-                                match &opt.value {
-                                    ArenaValue::Array(items)
-                                        if items.len() >= 2
-                                            && items
-                                                .iter()
-                                                .all(|v| matches!(v, ArenaValue::Number(_))) =>
+                            | "ignore_unmapped" | "nested" | "nested_path" | "nested_filter" => {}
+                            "validation_method" => {
+                                let Some(s) = opt.value.as_str() else {
+                                    return Err(parse_err("validation_method must be a string"));
+                                };
+                                validation = quorix_query::GeoValidationMethod::parse(s)?;
+                            }
+                            other => match &opt.value {
+                                ArenaValue::Object(_) | ArenaValue::Str(_) => {
+                                    if let Some(prev) = &target_field
+                                        && prev != other
                                     {
-                                        points.push(arena_geo_point(&opt.value)?);
+                                        return Err(parse_err(format!(
+                                            "Trying to reset fieldName to [{other}], already set to [{prev}]."
+                                        )));
                                     }
-                                    ArenaValue::Array(items) => {
-                                        for item in items.iter() {
-                                            points.push(arena_geo_point(item)?);
+                                    target_field = Some(other.to_owned());
+                                    points.push(arena_geo_point(&opt.value)?);
+                                }
+                                ArenaValue::Array(items) => {
+                                    if let Some(prev) = &target_field
+                                        && prev != other
+                                    {
+                                        return Err(parse_err(format!(
+                                            "Trying to reset fieldName to [{other}], already set to [{prev}]."
+                                        )));
+                                    }
+                                    target_field = Some(other.to_owned());
+                                    let mut idx = 0;
+                                    while idx < items.len() {
+                                        if let ArenaValue::Number(lon_n) = &items[idx] {
+                                            let lon = lon_n.as_f64().unwrap_or(f64::NAN);
+                                            let Some(next_val) = items.get(idx + 1) else {
+                                                return Err(QuorixError::ParseException {
+                                                        reason: "geo point parsing: expected second number but got [END_ARRAY] instead".to_owned(),
+                                                        caused_by: None,
+                                                    });
+                                            };
+                                            let ArenaValue::Number(lat_n) = next_val else {
+                                                return Err(QuorixError::ParseException {
+                                                    reason: format!(
+                                                        "geo point parsing: expected second number but got [{}] instead",
+                                                        arena_token_name(next_val)
+                                                    ),
+                                                    caused_by: None,
+                                                });
+                                            };
+                                            let lat = lat_n.as_f64().unwrap_or(f64::NAN);
+                                            points.push(GeoPoint::new(lat, lon));
+                                            idx += 2;
+                                        } else {
+                                            points.push(arena_geo_point(&items[idx])?);
+                                            idx += 1;
                                         }
                                     }
-                                    other_val => points.push(arena_geo_point(other_val)?),
                                 }
-                            }
+                                _ if target_field.as_deref() == Some(other) => {
+                                    return Err(parse_err(format!(
+                                        "Only geohashes of type string supported for field [{other}]"
+                                    )));
+                                }
+                                _ => {
+                                    return Err(parse_err(format!(
+                                        "[_geo_distance] does not support [{other}]"
+                                    )));
+                                }
+                            },
                         }
                     }
                     let Some(target_field) = target_field else {
-                        return Err(parse_err("[_geo_distance] sort requires a target field"));
+                        return Err(illegal("Geo distance sorting needs at least one point."));
                     };
                     if points.is_empty() {
-                        return Err(parse_err(
-                            "[_geo_distance] sort requires at least one origin point",
-                        ));
+                        return Err(illegal("Geo distance sorting needs at least one point."));
+                    }
+                    match validation {
+                        quorix_query::GeoValidationMethod::Strict => {
+                            let shown =
+                                quorix_search::quorix_painless::stdlib_math::java_double_to_string;
+                            for p in &points {
+                                if !quorix_index::mapping::geo_point::is_valid_lat(p.lat) {
+                                    return Err(QuorixError::ParseException {
+                                        reason: format!(
+                                            "illegal latitude value [{}] for [GeoDistanceSort] for field [{target_field}].",
+                                            shown(p.lat)
+                                        ),
+                                        caused_by: None,
+                                    });
+                                }
+                                if !quorix_index::mapping::geo_point::is_valid_lon(p.lon) {
+                                    return Err(QuorixError::ParseException {
+                                        reason: format!(
+                                            "illegal longitude value [{}] for [GeoDistanceSort] for field [{target_field}].",
+                                            shown(p.lon)
+                                        ),
+                                        caused_by: None,
+                                    });
+                                }
+                            }
+                        }
+                        quorix_query::GeoValidationMethod::Coerce => {
+                            for p in &mut points {
+                                let (lat, lon) = quorix_index::mapping::geo_point::normalize_point(
+                                    p.lat, p.lon, true, true,
+                                );
+                                *p = GeoPoint::new(lat, lon);
+                            }
+                        }
+                        quorix_query::GeoValidationMethod::IgnoreMalformed => {}
                     }
                     let mut geo = GeoDistanceSortSpec::new(target_field.clone(), points[0]);
                     geo.points = points;
@@ -502,15 +579,17 @@ fn parse_sort_value(
                     if let Some(order) = opts.get("order").and_then(ArenaValue::as_str) {
                         geo_spec = geo_spec.with_order(parse_order(order)?);
                     }
-                    // Only the modes that a geo distance sort refuses are kept; they are checked
-                    // against the mapping with the other sort clauses.
                     if let Some(mode) = opts.get("mode").and_then(ArenaValue::as_str) {
                         match mode.to_ascii_lowercase().as_str() {
+                            "min" => geo_spec = geo_spec.with_mode(SortMode::Min),
+                            "max" => geo_spec = geo_spec.with_mode(SortMode::Max),
                             "sum" => geo_spec = geo_spec.with_mode(SortMode::Sum),
                             "avg" => geo_spec = geo_spec.with_mode(SortMode::Avg),
                             "median" => geo_spec = geo_spec.with_mode(SortMode::Median),
                             _ => {}
                         }
+                    } else if geo_spec.order == SortOrder::Desc {
+                        geo_spec = geo_spec.with_mode(SortMode::Max);
                     }
                     out.push(geo_spec);
                     continue;

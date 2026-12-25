@@ -198,7 +198,7 @@ fn stemmers_and_keyword_repeat_remove_duplicates_pipeline() {
         "whitespace",
         json!({ "type": "kstem" }),
     );
-    assert_eq!(kstem, vec!["jump", "news", "child"]);
+    assert_eq!(kstem, vec!["jump", "news", "children"]);
 
     for lang in [
         "english",

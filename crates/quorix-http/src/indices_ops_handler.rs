@@ -1057,28 +1057,6 @@ async fn op_field_caps(
             reason: "specified fields can't be null or empty".to_owned(),
         });
     }
-    for key in ctx.query.extra.keys() {
-        if !matches!(
-            key.as_str(),
-            "fields"
-                | "include_unmapped"
-                | "allow_no_indices"
-                | "expand_wildcards"
-                | "ignore_unavailable"
-                | "index_filter"
-                | "pretty"
-                | "human"
-                | "filter_path"
-                | "error_trace"
-                | "format"
-                | "source"
-                | "source_content_type"
-        ) {
-            return Err(QuorixError::IllegalArgument {
-                reason: format!("request [/_field_caps] contains unrecognized parameter: [{key}]"),
-            });
-        }
-    }
     if patterns.is_empty() {
         return Err(QuorixError::IllegalArgument {
             reason: "Required [fields]".to_owned(),

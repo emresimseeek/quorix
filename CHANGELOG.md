@@ -16,6 +16,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Ingest processors now match OpenSearch for `date` timezone handling, `date_index_name` date-math names,
+  `csv` leading-only `trim`, `dissect` empty/skipped keys, `grok` literal named captures, `dot_expander`
+  parameters, multi-key and empty processor objects, `gsub` Java replacement rules, `kv` validation and
+  list appending, list inputs across text processors, `split` empty separator, `join` Java formatting,
+  `bytes` `parse_exception`, `fingerprint` dotted lookups, `foreach` `_ingest._value`, and empty simulate
+  `docs` ([#87](https://github.com/emresimseeek/quorix/issues/87)).
+- Scores of `function_score`, `match_phrase` on `match_only_text` and `combined_fields` now follow OpenSearch 3.10.1,
+  so the order of hits can change
+  ([#93](https://github.com/emresimseeek/quorix/issues/93)).
 - `terms`, `multi_terms`, `significant_terms`, and `significant_text` aggregations now reject `size: 0` and
   `shard_size: 0`, and `moving_avg` rejects `minimize: true` for `simple` and `linear` models
   ([#74](https://github.com/emresimseeek/quorix/issues/74)).
@@ -24,6 +33,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Unknown query parameters are now rejected with `400` and OpenSearch-style `did you mean` suggestions across the
+  verified routes instead of being silently ignored ([#88](https://github.com/emresimseeek/quorix/issues/88)).
+- Geo queries, `_geo_distance` sorting, decay functions, `distance_feature`, and geo aggregations now share the
+  `geo_point` reader. `geo_bounding_box` and geo grid `bounds` support `top_right`/`bottom_left`, `wkt` envelopes,
+  and geohash cell outer corners; `validation_method` (`STRICT`, `COERCE`, `IGNORE_MALFORMED`) is enforced for boxes,
+  distances, polygons, and sorts; and unknown parameters are rejected ([#89](https://github.com/emresimseeek/quorix/issues/89)).
+- `kstem` and the stemmers `kstem` and `light_english` return the words of OpenSearch: `running` and
+  `dogs` stay as they are, as their dictionary has them. Index documents again to get the new tokens
+  ([#90](https://github.com/emresimseeek/quorix/issues/90)).
+- Analyzers follow OpenSearch in more places: `char_group` without `tokenize_on_chars` keeps the text whole,
+  `path_hierarchy` `skip` works for paths that start with the delimiter, `keep_words_case: true` ignores case
+  (and the default now respects it), long tokens of `standard` end where a word may end, `minimal_galician`
+  is known, the `keyword` tokenizer keeps empty values, `greek` folds `İ` to `i`, `fingerprint` leaves a
+  position between texts, `pattern_replace` character filters take look-around,
+  `condition` scripts may call `token.getTerm()`, filter numbers may be strings, and new indices refuse a
+  `mapping` key given twice and a `synonym` rule with two arrows (existing indices still open with them).
+  Several `_analyze` error types and texts match, including missing `word_list` for
+  `hyphenation_decompounder`. Index documents again to get the new tokens
+  ([#90](https://github.com/emresimseeek/quorix/issues/90)).
 - An empty string in a numeric field and `null` in a `geo_point` field count as missing values instead of refusing the
   document, and a `binary` field that nothing can read takes any value. A single number in a range field is refused. Errors
   of values that do not fit name the document, the value and the cause
@@ -38,6 +66,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that is not carried out, `_cluster/allocation/explain` refuses incomplete questions, `_segments` and `_cache/clear` count
   all shards, and errors of scripts, pipelines, data streams and unknown paths are those of OpenSearch
   ([#91](https://github.com/emresimseeek/quorix/issues/91)).
+- Index settings and mapping parameters are now validated like OpenSearch 3.10.1 on create, update, and template requests:
+  bad values (durations, byte sizes, numeric bounds, enums, private settings, `codec.compression_level`, `soft_deletes.enabled`,
+  `null_value`, unsupported parameters, reserved names `_id`/`_source`, and forbidden mapping updates) are refused, while
+  valid forms (`skip_list`, `locale`, `coerce`/`ignore_malformed` on ranges, stringified scalars, `geo_point` object
+  `null_value`, alias `path` updates, `_meta`, and empty analyzers at creation) are accepted. Existing stored settings and
+  mappings continue to load unchecked ([#92](https://github.com/emresimseeek/quorix/issues/92)).
 - A text that is no date is refused by `term`, `terms`, `match` and phrase queries on `date` fields, with the format of the
   field, and by `missing` of numeric aggregations. Geo grids refuse fields of other types, `reverse_nested` outside of
   `nested`, unknown keys in `ext`, and `after` keys without a source are refused

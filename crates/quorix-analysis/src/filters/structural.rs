@@ -1113,30 +1113,27 @@ impl TokenFilter for DecimalDigitFilter {
 #[derive(Debug, Clone)]
 pub struct KeepWordsFilter {
     words: HashSet<String>,
-    keep_words_case: bool,
+    ignore_case: bool,
 }
 
 impl KeepWordsFilter {
-    /// Creates a new [`KeepWordsFilter`].
+    /// Creates a new [`KeepWordsFilter`]; `ignore_case` is the `keep_words_case` setting.
     #[must_use]
-    pub fn new(keep_words: Vec<String>, keep_words_case: bool) -> Self {
+    pub fn new(keep_words: Vec<String>, ignore_case: bool) -> Self {
         let words = keep_words
             .into_iter()
-            .map(|w| if keep_words_case { w } else { w.to_lowercase() })
+            .map(|w| if ignore_case { w.to_lowercase() } else { w })
             .collect();
-        Self {
-            words,
-            keep_words_case,
-        }
+        Self { words, ignore_case }
     }
 }
 
 impl TokenFilter for KeepWordsFilter {
     fn apply(&self, token: TokenRef<'_>, out: &mut TokenEmitter<'_>) {
-        let matched = if self.keep_words_case {
-            self.words.contains(token.text)
-        } else {
+        let matched = if self.ignore_case {
             self.words.contains(&token.text.to_lowercase())
+        } else {
+            self.words.contains(token.text)
         };
         if matched {
             out.emit(token);

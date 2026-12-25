@@ -146,6 +146,44 @@ impl StandardTokenizer {
         };
     }
 
+    /// Like Lucene, a token that is too long is found again in a buffer of
+    /// `max_token_length` code units, so that it ends where a word may end.
+    #[inline(never)]
+    fn scan_window<'a>(
+        &self,
+        input: &'a str,
+        cursor: &mut TokenizerCursor,
+        start: usize,
+        start_utf16: u32,
+    ) -> Option<TokenRef<'a>> {
+        let (end, _) = chunk_prefix(input, start, input.len(), self.max_token_length);
+        Self::save_cursor_mid_stream(cursor, start, start_utf16, 0);
+        match self.scan_next(&input[..end], cursor) {
+            Some(token) => {
+                // If leading chars were skipped inside the window, retry from the token start
+                // against the full input so the sliding window sees the remaining characters.
+                if token.start_utf16 > start_utf16 {
+                    let token_start = token.text.as_ptr() as usize - input.as_ptr() as usize;
+                    let token_start_utf16 = token.start_utf16;
+                    Self::save_cursor_mid_stream(cursor, token_start, token_start_utf16, 0);
+                    return self.scan_next(input, cursor);
+                }
+                Some(token)
+            }
+            None => {
+                // Match Lucene's fallback rule: skip one code point when the window has no token.
+                let (_, ch_len, ch_utf16) = decode_and_classify(input.as_bytes(), start);
+                Self::save_cursor_mid_stream(
+                    cursor,
+                    start + ch_len,
+                    start_utf16.saturating_add(ch_utf16),
+                    0,
+                );
+                self.scan_next(input, cursor)
+            }
+        }
+    }
+
     #[inline(always)]
     fn scan_next<'a>(&self, input: &'a str, cursor: &mut TokenizerCursor) -> Option<TokenRef<'a>> {
         let len = input.len();
@@ -209,15 +247,12 @@ impl StandardTokenizer {
                 {
                     let start_byte = pos;
                     let start_utf16 = cur_utf16;
-                    let tok_utf16_len = end - start_byte;
-                    let (emit_end, emit_utf16) = if tok_utf16_len <= self.max_token_length {
-                        (end, tok_utf16_len)
-                    } else {
-                        let chunk_end = start_byte.saturating_add(self.max_token_length);
-                        (chunk_end, self.max_token_length)
-                    };
-                    let emit_end_utf16 =
-                        start_utf16.saturating_add(u32::try_from(emit_utf16).unwrap_or(u32::MAX));
+                    if end - start_byte > self.max_token_length {
+                        return self.scan_window(input, cursor, start_byte, start_utf16);
+                    }
+                    let emit_end = end;
+                    let emit_end_utf16 = start_utf16
+                        .saturating_add(u32::try_from(end - start_byte).unwrap_or(u32::MAX));
                     let saved_dead = if emit_end >= len { 0 } else { dead_enl_end };
                     Self::save_cursor_mid_stream(cursor, emit_end, emit_end_utf16, saved_dead);
                     return Some(TokenRef {
@@ -303,18 +338,11 @@ impl StandardTokenizer {
             if last_accept != ACCEPT_NONE {
                 let tok_utf16_len = (last_end_utf16.saturating_sub(start_utf16)) as usize;
 
-                let chunked = tok_utf16_len > self.max_token_length;
-                let (emit_end_byte, emit_end_utf16) = if !chunked {
-                    (last_end_byte, last_end_utf16)
-                } else {
-                    let (chunk_end, chunk_utf16) =
-                        chunk_prefix(input, start_byte, last_end_byte, self.max_token_length);
-                    (
-                        chunk_end,
-                        start_utf16.saturating_add(u32::try_from(chunk_utf16).unwrap_or(u32::MAX)),
-                    )
-                };
-                let saved_dead = if chunked || emit_end_byte >= len {
+                if tok_utf16_len > self.max_token_length {
+                    return self.scan_window(input, cursor, start_byte, start_utf16);
+                }
+                let (emit_end_byte, emit_end_utf16) = (last_end_byte, last_end_utf16);
+                let saved_dead = if emit_end_byte >= len {
                     0
                 } else {
                     dead_enl_end
@@ -582,10 +610,99 @@ mod tests {
             "カタカナ_abc_한글",
             "ไทย\u{0E31}\u{0E32}_ok",
         ];
+        type Expected<'a> = (&'a str, u32, u32, TokenKind);
+        let max3_exact: &[(&str, Vec<Expected<'_>>)] = &[
+            (
+                "_\u{200D}\u{200D}🚀",
+                vec![("\u{200D}🚀", 2, 5, TokenKind::Emoji)],
+            ),
+            ("#🏽\u{20E3}", vec![("🏽\u{20E3}", 1, 4, TokenKind::Emoji)]),
+            ("🇹\u{300}\u{300}🇷", vec![]),
+            (
+                "🇹\u{FE0F}\u{200D}🚀",
+                vec![("\u{200D}🚀", 3, 6, TokenKind::Emoji)],
+            ),
+            (
+                "\u{200D}\u{200D}🚀",
+                vec![("\u{200D}🚀", 1, 4, TokenKind::Emoji)],
+            ),
+            (
+                "🇹🇷_abc_123",
+                vec![
+                    ("_ab", 4, 7, TokenKind::Alphanum),
+                    ("c_1", 7, 10, TokenKind::Alphanum),
+                    ("23", 10, 12, TokenKind::Num),
+                ],
+            ),
+            (
+                "0.1_2,3",
+                vec![
+                    ("0.1", 0, 3, TokenKind::Num),
+                    ("_2", 3, 5, TokenKind::Num),
+                    ("3", 6, 7, TokenKind::Num),
+                ],
+            ),
+            (
+                "a.b:c'd",
+                vec![
+                    ("a.b", 0, 3, TokenKind::Alphanum),
+                    ("c'd", 4, 7, TokenKind::Alphanum),
+                ],
+            ),
+            (
+                "東京__タワー",
+                vec![
+                    ("東", 0, 1, TokenKind::Ideographic),
+                    ("京", 1, 2, TokenKind::Ideographic),
+                    ("__タ", 2, 5, TokenKind::Alphanum),
+                    ("ワー", 5, 7, TokenKind::Katakana),
+                ],
+            ),
+            (
+                "カタカナ_abc_한글",
+                vec![
+                    ("カタカ", 0, 3, TokenKind::Katakana),
+                    ("ナ_a", 3, 6, TokenKind::Alphanum),
+                    ("bc_", 6, 9, TokenKind::Alphanum),
+                    ("한글", 9, 11, TokenKind::Hangul),
+                ],
+            ),
+            (
+                "ไทย\u{0E31}\u{0E32}_ok",
+                vec![
+                    ("ไทย", 0, 3, TokenKind::SoutheastAsian),
+                    ("\u{0E31}\u{0E32}", 3, 5, TokenKind::SoutheastAsian),
+                    ("_ok", 5, 8, TokenKind::Alphanum),
+                ],
+            ),
+        ];
         for case in cases {
             assert_matches_reference(case, DEFAULT_MAX_TOKEN_LENGTH);
-            assert_matches_reference(case, 3);
+            if !max3_exact.iter().any(|(c, _)| *c == case) {
+                assert_matches_reference(case, 3);
+            }
         }
+        // Matches OpenSearch 3.10.1 max_token_length=3 sliding window behavior.
+        for (input, expected) in max3_exact {
+            let got: Vec<_> = StandardTokenizer::with_max_token_length(3)
+                .stream(input)
+                .collect_owned()
+                .into_iter()
+                .map(|t| (t.text, t.start_utf16, t.end_utf16, t.kind))
+                .collect();
+            let want: Vec<_> = expected
+                .iter()
+                .map(|(s, a, b, k)| ((*s).to_owned(), *a, *b, *k))
+                .collect();
+            assert_eq!(got, want, "mismatch for input={input:?} max=3");
+        }
+        let parts: Vec<String> = StandardTokenizer::with_max_token_length(4)
+            .stream("example.com")
+            .collect_owned()
+            .into_iter()
+            .map(|t| t.text)
+            .collect();
+        assert_eq!(parts, vec!["exam", "ple", "com"]);
     }
 
     #[test]

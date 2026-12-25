@@ -111,6 +111,8 @@ mod plugin_index_settings;
 pub mod pprof_handler;
 mod profile;
 mod query_param_errors;
+mod query_params;
+mod query_params_table;
 mod range_strict;
 mod rank_eval;
 pub mod recovery;
@@ -145,6 +147,7 @@ pub mod security_gate;
 mod security_token_handler;
 pub mod segment_sink;
 pub mod server;
+mod setting_values;
 #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
 pub(crate) mod sm_runner;
 pub mod snapshot_backend;

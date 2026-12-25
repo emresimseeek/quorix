@@ -52,8 +52,8 @@ use quorix_index::{
     SegmentMergeInfo, SegmentReader, TargetOptions, TieredMergePolicy, VersionType,
     evaluate_rollover_conditions, format_backing_index_name, format_rollover_alias_index_name,
     is_valid_timestamp_i64, is_valid_timestamp_str, merge_create_index_body,
-    parse_create_index_mapping, parse_put_mapping_delta, resolve_field_alias, resolve_targets,
-    resolve_template, validate_data_stream_template,
+    parse_create_index_mapping, parse_create_index_mapping_lenient, parse_put_mapping_delta,
+    resolve_field_alias, resolve_targets, resolve_template, validate_data_stream_template,
 };
 use quorix_query::{BoolQuery, Query, TotalHits, TotalHitsRelation, parse_query_dsl};
 use quorix_search::{
@@ -4064,6 +4064,7 @@ impl SingleNodeEngine {
                     | QuorixError::Parsing { reason, .. } => {
                         QuorixError::IllegalArgument { reason }
                     }
+                    other @ QuorixError::Typed { .. } => other,
                     other => QuorixError::IllegalArgument {
                         reason: other.to_string(),
                     },
@@ -4147,12 +4148,55 @@ impl SingleNodeEngine {
         walk(index_name, &mapping.fields, registry)
     }
 
+    fn validate_mapping_normalizers(
+        index_name: &str,
+        fields: impl IntoIterator<Item = impl std::borrow::Borrow<FieldMapping>>,
+        extra: &BTreeMap<String, String>,
+    ) -> QuorixResult<()> {
+        fn walk(
+            index_name: &str,
+            field: &FieldMapping,
+            extra: &BTreeMap<String, String>,
+        ) -> QuorixResult<()> {
+            if let Some(normalizer) = quorix_index::field_normalizer(field) {
+                let known = normalizer == "lowercase"
+                    || extra.contains_key(&format!("__quorix_normalizer.{normalizer}"))
+                    || extra.keys().any(|k| {
+                        k.starts_with(&format!("index.analysis.normalizer.{normalizer}."))
+                    });
+                if !known {
+                    let leaf = field.name.rsplit('.').next().unwrap_or(&field.name);
+                    return Err(QuorixError::MapperParsing {
+                        reason: format!(
+                            "Failed to parse mapping [_doc]: normalizer [{normalizer}] not found for field [{leaf}]"
+                        ),
+                        index: Some(index_name.to_owned()),
+                        caused_by: None,
+                    });
+                }
+            }
+            for sub in field.sub_fields.values() {
+                walk(index_name, sub, extra)?;
+            }
+            Ok(())
+        }
+        for field in fields {
+            walk(index_name, field.borrow(), extra)?;
+        }
+        Ok(())
+    }
+
     /// Creates an index from an optional `PUT /{index}` body (`mappings` / `settings`).
     ///
     /// Automatically resolves matching composable `_index_template` (with `composed_of`
     /// components) or fallback legacy `_template` entries and merges them beneath explicit
     /// request settings, mappings, and aliases.
     pub fn create_index(&self, name: &str, body: &[u8]) -> QuorixResult<Arc<IndexMetadata>> {
+        validate_index_name(name)?;
+        // Only what the request itself brings: a template of an earlier version still works.
+        if let Ok(own) = self.read_index_settings(body) {
+            crate::template_checks::check_analysis(&own)?;
+        }
         self.create_index_routed(name, body, None)
     }
 
@@ -4163,14 +4207,56 @@ impl SingleNodeEngine {
         body: &[u8],
         routing_num_shards: Option<u32>,
     ) -> QuorixResult<Arc<IndexMetadata>> {
+        self.create_index_routed_mode(name, body, routing_num_shards, true)
+    }
+
+    pub(crate) fn create_index_routed_lenient(
+        &self,
+        name: &str,
+        body: &[u8],
+        routing_num_shards: Option<u32>,
+    ) -> QuorixResult<Arc<IndexMetadata>> {
+        self.create_index_routed_mode(name, body, routing_num_shards, false)
+    }
+
+    fn create_index_routed_mode(
+        &self,
+        name: &str,
+        body: &[u8],
+        routing_num_shards: Option<u32>,
+        strict: bool,
+    ) -> QuorixResult<Arc<IndexMetadata>> {
         validate_index_name(name)?;
-        let resolved = resolve_template(&self.store.current_state(), name);
+        let resolved = if strict {
+            resolve_template(&self.store.current_state(), name)
+        } else {
+            None
+        };
+        let has_request_body = !body.iter().all(u8::is_ascii_whitespace);
+        let request_fields = if strict && resolved.is_some() && has_request_body {
+            // Validate only what the request brings; stored templates from 1.0.2 must still
+            // create indices after an upgrade.
+            let req_mapping = parse_create_index_mapping(name, body)?;
+            parse_create_settings(body, self.default_replicas())?;
+            Some(req_mapping.fields)
+        } else {
+            None
+        };
         let merged_body = match &resolved {
             Some(tpl) => merge_create_index_body(tpl, body)?,
             None => body.to_vec(),
         };
-        let mut mapping = parse_create_index_mapping(name, &merged_body)?;
-        let mut settings = parse_create_settings(&merged_body, self.default_replicas())?;
+        let (mut mapping, mut settings) = if strict && resolved.is_none() {
+            (
+                parse_create_index_mapping(name, &merged_body)?,
+                parse_create_settings(&merged_body, self.default_replicas())?,
+            )
+        } else {
+            (
+                parse_create_index_mapping_lenient(name, &merged_body)?,
+                parse_create_settings_lenient(&merged_body, self.default_replicas())?,
+            )
+        };
         crate::routing_ops::check_partitioned_mapping(name, &merged_body, &settings, &mapping)?;
         if let Some(routing) = routing_num_shards {
             settings.routing_num_shards = routing;
@@ -4200,6 +4286,13 @@ impl SingleNodeEngine {
         );
         let registry = self.build_index_analyzer_registry(&settings.extra)?;
         self.validate_mapping_analyzers(name, &mapping, &registry)?;
+        if strict {
+            if let Some(req_fields) = request_fields.as_ref() {
+                Self::validate_mapping_normalizers(name, req_fields.values(), &settings.extra)?;
+            } else if resolved.is_none() {
+                Self::validate_mapping_normalizers(name, mapping.fields.values(), &settings.extra)?;
+            }
+        }
         let metadata = self.create_index_with(name, mapping, settings)?;
         let mut combined_aliases: BTreeMap<String, AliasDefinition> =
             resolved.map(|tpl| tpl.aliases).unwrap_or_default();
@@ -4675,9 +4768,9 @@ impl SingleNodeEngine {
             .clone()
             .unwrap_or_else(|| quorix_common::DEFAULT_DATA_STREAM_TIMESTAMP_FIELD.to_owned());
         let merged_body = merge_create_index_body(&resolved, b"")?;
-        let mut mapping = parse_create_index_mapping(name, &merged_body)?;
+        let mut mapping = parse_create_index_mapping_lenient(name, &merged_body)?;
         ensure_timestamp_field_mapping(&mut mapping, &timestamp_field);
-        let mut settings = parse_create_settings(&merged_body, self.default_replicas())?;
+        let mut settings = parse_create_settings_lenient(&merged_body, self.default_replicas())?;
         quorix_index::resolve_field_similarities(
             name,
             mapping.fields.values_mut(),
@@ -4808,13 +4901,27 @@ impl SingleNodeEngine {
             }
 
             let resolved = resolve_template(&state, &ds.name);
+            let has_body = !body.iter().all(u8::is_ascii_whitespace);
+            if resolved.is_some() && has_body {
+                parse_create_index_mapping(&new_backing_index, body)?;
+                parse_create_settings(body, self.default_replicas())?;
+            }
             let merged_body = match &resolved {
                 Some(tpl) => merge_create_index_body(tpl, body)?,
                 None => body.to_vec(),
             };
-            let mut mapping = parse_create_index_mapping(&new_backing_index, &merged_body)?;
+            let (mut mapping, mut settings) = if resolved.is_some() {
+                (
+                    parse_create_index_mapping_lenient(&new_backing_index, &merged_body)?,
+                    parse_create_settings_lenient(&merged_body, self.default_replicas())?,
+                )
+            } else {
+                (
+                    parse_create_index_mapping(&new_backing_index, &merged_body)?,
+                    parse_create_settings(&merged_body, self.default_replicas())?,
+                )
+            };
             ensure_timestamp_field_mapping(&mut mapping, &ds.timestamp_field);
-            let mut settings = parse_create_settings(&merged_body, self.default_replicas())?;
             quorix_index::resolve_field_similarities(
                 &new_backing_index,
                 mapping.fields.values_mut(),
@@ -5130,6 +5237,7 @@ impl SingleNodeEngine {
         crate::indices_ops::check_metadata_write_allowed(&meta)?;
         let mut delta = parse_put_mapping_delta(name, meta.uuid, &meta.mapping, body)?;
         for group in &delta.groups {
+            Self::validate_mapping_normalizers(name, &group.fields, &meta.settings.extra)?;
             crate::mapping_limits::check_update(&group.fields, &meta.settings)?;
             crate::mapping_limits::check_update_nested(
                 &meta.mapping,
@@ -5194,14 +5302,8 @@ impl SingleNodeEngine {
                 .insert("index.translog.durability".to_owned(), value);
         }
         if let Some(Some(raw)) = update.extra.get("index.translog.durability") {
+            crate::index_settings::validate_value("index.translog.durability", raw)?;
             let durability = raw.trim().to_ascii_lowercase();
-            if durability != "request" && durability != "async" {
-                return Err(QuorixError::IllegalArgument {
-                    reason: format!(
-                        "invalid index.translog.durability [{raw}]: expected [request] or [async]"
-                    ),
-                });
-            }
             update
                 .extra
                 .insert("index.translog.durability".to_owned(), Some(durability));
@@ -5596,7 +5698,7 @@ impl SingleNodeEngine {
                 reason: format!("failed to find global analyzer [{name}]"),
             });
         }
-        self.analyzers.analyze(request)
+        self.analyzers.analyze_without_index(request)
     }
 
     // ----- refresh / flush ------------------------------------------------------------------
@@ -12202,38 +12304,12 @@ fn monotonic_ms() -> u64 {
 /// Parses an OpenSearch time value (`<n>ms`, `<n>s`, `<n>m`, `<n>h`, `<n>d`, or a bare `0`) into
 /// milliseconds.
 fn parse_time_value_ms(setting: &str, raw: &str) -> QuorixResult<u64> {
-    let s = raw.trim();
-    let fail = || QuorixError::IllegalArgument {
-        reason: format!(
-            "failed to parse setting [{setting}] with value [{raw}] as a time value: unit is missing or unrecognized"
-        ),
-    };
-    if s == "0" {
-        return Ok(0);
-    }
-    let (num, mult) = if let Some(num) = s.strip_suffix("ms") {
-        (num, 1)
-    } else if let Some(num) = s.strip_suffix('s') {
-        (num, 1_000)
-    } else if let Some(num) = s.strip_suffix('m') {
-        (num, 60_000)
-    } else if let Some(num) = s.strip_suffix('h') {
-        (num, 3_600_000)
-    } else if let Some(num) = s.strip_suffix('d') {
-        (num, 86_400_000)
-    } else {
-        return Err(fail());
-    };
-    let value = num.trim().parse::<u64>().map_err(|_| fail())?;
-    Ok(value.saturating_mul(mult))
+    crate::setting_values::parse_time_ms(setting, raw).map(|v| v.unwrap_or(0))
 }
 
 /// Parses `index.gc_deletes`: a time value, or `-1` (OpenSearch's minimum), which retains
 /// nothing and is treated like `0`.
 fn parse_gc_deletes_ms(raw: &str) -> QuorixResult<u64> {
-    if raw.trim() == "-1" {
-        return Ok(0);
-    }
     parse_time_value_ms("index.gc_deletes", raw)
 }
 
@@ -12286,17 +12362,22 @@ fn is_search_idle(now_ms: u64, last_search_ms: u64, idle_after_ms: u64) -> bool 
 }
 
 fn parse_refresh_interval_setting(raw: &str) -> QuorixResult<u64> {
+    crate::setting_values::parse_time_ms("index.refresh_interval", raw)
+        .map(|v| v.unwrap_or(u64::MAX))
+}
+
+/// Parses `refresh_interval` as 1.0.2 did for stored templates/snapshots/resized indices:
+/// bare integers like `"5"` are milliseconds and unparseable values are ignored.
+fn parse_refresh_interval_legacy(raw: &str) -> Option<u64> {
     let s = raw.trim();
     if s == "-1" {
-        return Ok(u64::MAX);
+        return Some(u64::MAX);
     }
-    let parse_num = |text: &str, mult: u64| -> QuorixResult<u64> {
+    let parse_num = |text: &str, mult: u64| {
         text.trim()
             .parse::<u64>()
+            .ok()
             .map(|v| v.saturating_mul(mult))
-            .map_err(|_| QuorixError::IllegalArgument {
-                reason: format!("failed to parse refresh_interval [{raw}]"),
-            })
     };
     if let Some(num) = s.strip_suffix("ms") {
         return parse_num(num, 1);
@@ -12455,6 +12536,21 @@ fn validate_create_settings_keys(body: &[u8]) -> QuorixResult<()> {
 }
 
 fn parse_create_settings(body: &[u8], default_replicas: u32) -> QuorixResult<IndexSettings> {
+    parse_create_settings_mode(body, default_replicas, true)
+}
+
+fn parse_create_settings_lenient(
+    body: &[u8],
+    default_replicas: u32,
+) -> QuorixResult<IndexSettings> {
+    parse_create_settings_mode(body, default_replicas, false)
+}
+
+fn parse_create_settings_mode(
+    body: &[u8],
+    default_replicas: u32,
+    strict: bool,
+) -> QuorixResult<IndexSettings> {
     #[derive(serde::Deserialize)]
     #[serde(untagged)]
     enum Count {
@@ -12622,6 +12718,23 @@ fn parse_create_settings(body: &[u8], default_replicas: u32) -> QuorixResult<Ind
     let mut extra: BTreeMap<String, String> = BTreeMap::new();
     let mut flat_analysis: Option<serde_json::Value> = None;
     if !body.iter().all(u8::is_ascii_whitespace) {
+        if strict {
+            // Validate keys and values before typed deserialization so invalid scalars return
+            // OpenSearch's setting error instead of a serde variant mismatch.
+            validate_create_settings_keys(body)?;
+        }
+        if let Ok(root) = serde_json::from_slice::<serde_json::Value>(body)
+            && let Some(settings) = root.get("settings").and_then(serde_json::Value::as_object)
+        {
+            if strict {
+                crate::index_settings::store_create_settings(settings, &mut extra)?;
+            } else {
+                crate::index_settings::store_create_settings_lenient(settings, &mut extra);
+            }
+            if let Some(flat) = crate::analysis_flat::expand_flat_analysis(settings) {
+                flat_analysis = Some(flat);
+            }
+        }
         let parsed: Body = serde_json::from_slice(body).map_err(|err| {
             let msg = err.to_string();
             if msg.contains("invalid value")
@@ -12640,15 +12753,6 @@ fn parse_create_settings(body: &[u8], default_replicas: u32) -> QuorixResult<Ind
                 }
             }
         })?;
-        validate_create_settings_keys(body)?;
-        if let Ok(root) = serde_json::from_slice::<serde_json::Value>(body)
-            && let Some(settings) = root.get("settings").and_then(serde_json::Value::as_object)
-        {
-            crate::index_settings::store_create_settings(settings, &mut extra)?;
-            if let Some(flat) = crate::analysis_flat::expand_flat_analysis(settings) {
-                flat_analysis = Some(flat);
-            }
-        }
         if let Some(block) = parsed.settings {
             let mut blocks = vec![&block];
             if let Some(inner) = block.index.as_deref() {
@@ -12678,7 +12782,11 @@ fn parse_create_settings(body: &[u8], default_replicas: u32) -> QuorixResult<Ind
                         Scalar::Num(n) => n.to_string(),
                         Scalar::Text(s) => s.clone(),
                     };
-                    refresh_interval_ms = Some(parse_refresh_interval_setting(&text)?);
+                    if strict {
+                        refresh_interval_ms = Some(parse_refresh_interval_setting(&text)?);
+                    } else if let Some(ms) = parse_refresh_interval_legacy(&text) {
+                        refresh_interval_ms = Some(ms);
+                    }
                 }
                 let idle_after = b
                     .search_idle_after
@@ -12696,7 +12804,9 @@ fn parse_create_settings(body: &[u8], default_replicas: u32) -> QuorixResult<Ind
                         )
                     });
                 if let Some(text) = idle_after {
-                    parse_time_value_ms("index.search.idle.after", &text)?;
+                    if strict {
+                        parse_time_value_ms("index.search.idle.after", &text)?;
+                    }
                     extra.insert("index.search.idle.after".to_owned(), text);
                 }
                 if let Some(raw) = b.gc_deletes.as_ref() {
@@ -12704,7 +12814,9 @@ fn parse_create_settings(body: &[u8], default_replicas: u32) -> QuorixResult<Ind
                         Scalar::Num(n) => n.to_string(),
                         Scalar::Text(s) => s.clone(),
                     };
-                    parse_gc_deletes_ms(&text)?;
+                    if strict {
+                        parse_gc_deletes_ms(&text)?;
+                    }
                     extra.insert("index.gc_deletes".to_owned(), text);
                 }
                 for (name, flag) in [

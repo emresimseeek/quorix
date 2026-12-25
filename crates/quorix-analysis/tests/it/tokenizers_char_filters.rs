@@ -412,7 +412,7 @@ fn registry_path_hierarchy_forward_reverse_skip_and_replacement() {
         .into_iter()
         .map(|t| t.token)
         .collect();
-    assert_eq!(repl_tokens, vec!["\\a", "\\a\\b", "\\a\\b\\c"]);
+    assert_eq!(repl_tokens, vec!["\\b", "\\b\\c"]);
 }
 
 #[test]

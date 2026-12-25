@@ -844,7 +844,7 @@ impl KeywordTokenizer {
 impl Tokenizer for KeywordTokenizer {
     #[inline]
     fn next_token<'a>(&self, input: &'a str, cursor: &mut TokenizerCursor) -> Option<TokenRef<'a>> {
-        if input.is_empty() || cursor.state != 0 {
+        if cursor.state != 0 {
             return None;
         }
         let end_utf16 = if cursor.is_ascii {
@@ -1229,7 +1229,11 @@ mod tests {
     fn keyword_tokenizer_empty_whitespace_oversized_and_emoji() {
         let tok = KeywordTokenizer::new();
         assert_eq!(tok.buffer_size(), DEFAULT_KEYWORD_BUFFER_SIZE);
-        assert!(tok.stream("").collect_owned().is_empty());
+        let empty = tok.stream("").collect_owned();
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].text, "");
+        assert_eq!((empty[0].start_utf16, empty[0].end_utf16), (0, 0));
+        assert_eq!(empty[0].kind, TokenKind::Word);
 
         let ws = tok.stream("   ").collect_owned();
         assert_eq!(ws.len(), 1);
@@ -1256,6 +1260,9 @@ mod tests {
         assert!(stream.next_token().is_none());
 
         stream.reset("");
+        let reset_empty = stream.next_token().unwrap().to_owned_token();
+        assert_eq!(reset_empty.text, "");
+        assert_eq!((reset_empty.start_utf16, reset_empty.end_utf16), (0, 0));
         assert!(stream.next_token().is_none());
         stream.reset("abc");
         let after_reset = stream.next_token().unwrap().to_owned_token();

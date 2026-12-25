@@ -365,6 +365,10 @@ impl TokenFilter for FingerprintFilter {
         true
     }
 
+    fn trailing_pos_inc(&self) -> u32 {
+        1
+    }
+
     fn apply_stream(&self, src: &TokenBuffer, dst: &mut TokenBuffer) {
         dst.clear();
         let mut unique: Vec<&str> = Vec::new();

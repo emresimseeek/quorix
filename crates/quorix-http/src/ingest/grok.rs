@@ -99,6 +99,15 @@ pub fn compile_grok(
         .map_err(|err| QuorixError::IllegalArgument {
             reason: format!("{err}"),
         })?;
+    for name in regex.capture_names().flatten() {
+        if !captures.iter().any(|c| c.group == name) {
+            captures.push(GrokCapture {
+                group: name.to_owned(),
+                semantic: name.to_owned(),
+                ty: GrokFieldType::String,
+            });
+        }
+    }
     let compiled = std::sync::Arc::new(CompiledGrok { regex, captures });
     if let Ok(mut cache) = CACHE.lock() {
         if cache.len() >= GROK_CACHE_CAP {

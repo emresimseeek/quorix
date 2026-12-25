@@ -705,8 +705,9 @@ fn retype_parser_cause(error_type: &mut String, reason: &mut String) {
     } else if let Some(stripped) = reason.strip_prefix("__unexpected_eof: ") {
         "unexpected_end_of_input_exception".clone_into(error_type);
         *reason = stripped.to_owned();
-    } else if reason == "geo context must be an object or string"
-        || reason.starts_with("unsupported symbol [")
+    } else if error_type != "illegal_argument_exception"
+        && (reason == "geo context must be an object or string"
+            || reason.starts_with("unsupported symbol ["))
     {
         "parse_exception".clone_into(error_type);
     }
@@ -2060,6 +2061,17 @@ async fn handle_request<H: HttpHandler + ?Sized>(
 
     let mut matched = matched;
     if let Err(err) = crate::index_date_math::resolve_route(&mut matched) {
+        return maybe_close_http1(finalize_response(error_response(&err), &meta), version);
+    }
+
+    if !params.extra.is_empty()
+        && let Err(err) = crate::query_params::validate(
+            matched.route.id,
+            &path,
+            matched.route.param_names,
+            &params.extra,
+        )
+    {
         return maybe_close_http1(finalize_response(error_response(&err), &meta), version);
     }
 

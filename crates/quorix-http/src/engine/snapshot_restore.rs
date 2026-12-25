@@ -24,8 +24,8 @@ impl SingleNodeEngine {
         stream: Option<&RestoredStream<'_>>,
     ) -> QuorixResult<Arc<IndexMetadata>> {
         validate_index_name(name)?;
-        let mut mapping = parse_create_index_mapping(name, body)?;
-        let mut settings = parse_create_settings(body, self.default_replicas())?;
+        let mut mapping = parse_create_index_mapping_lenient(name, body)?;
+        let mut settings = parse_create_settings_lenient(body, self.default_replicas())?;
         quorix_index::resolve_field_similarities(
             name,
             mapping.fields.values_mut(),

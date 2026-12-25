@@ -604,8 +604,12 @@ fn function_score_modes_max_boost_and_min_score() {
     .unwrap();
     let scores = score_map(&q, &seg, &sec);
     assert_close(scores[&0], 8.0, "sum+replace matching");
-    // Doc 1 matched no function -> preserves base query score (2.0).
-    assert_close(scores[&1], 2.0, "no function matched preserves query score");
+    // Doc 1 matched no function -> factor is 1.0, so boost_mode=replace gives 1.0.
+    assert_close(
+        scores[&1],
+        1.0,
+        "no function matched combines 1.0 with replace",
+    );
 
     // max_boost clamps combined function score; min_score excludes low-scoring docs.
     let q_clamped = parse_query_dsl(

@@ -1170,11 +1170,6 @@ fn parse_reindex(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> QuorixR
         };
     }
     let common = parse_common(params)?;
-    if params.contains_key("scroll_size") {
-        return Err(illegal(
-            "request [/_reindex] contains unrecognized parameter: [scroll_size]",
-        ));
-    }
     if let Some(n) = common.url_max_docs {
         set_max_docs(&mut max_docs, n)?;
     }

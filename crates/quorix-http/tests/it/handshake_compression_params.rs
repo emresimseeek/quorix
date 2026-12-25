@@ -137,7 +137,9 @@ struct InspectHandler;
 impl HttpHandler for InspectHandler {
     fn handle(&self, ctx: HttpRequestContext) -> BoxFuture<'_, Response<FullBytesBody>> {
         Box::pin(async move {
-            if ctx.uri.path() == "/_cluster/health" && ctx.query.extra_param("fail") == Some("1") {
+            if ctx.uri.path() == "/_cluster/health"
+                && ctx.query.extra_param("wait_for_events") == Some("fail")
+            {
                 return error_response(&QuorixError::IllegalArgument {
                     reason: "simulated query failure".to_owned(),
                 });
@@ -604,7 +606,7 @@ async fn global_params_filter_path_pretty_error_trace_opaque_id_and_cors() {
         addr,
         Request::builder()
             .method(Method::GET)
-            .uri("/_cluster/health?fail=1&pretty=true&error_trace=true")
+            .uri("/_cluster/health?wait_for_events=fail&pretty=true&error_trace=true")
             .header("host", "localhost")
             .header(X_OPAQUE_ID_HEADER, "err-opaque-7")
             .body(FullBytesBody::empty())
@@ -829,5 +831,62 @@ async fn get_body_source_param_and_content_type_contract() {
 
     assert_eq!(breakers.estimated_bytes(BreakerKind::InFlightRequests), 0);
     assert_eq!(breakers.estimated_bytes(BreakerKind::Parent), 0);
+    server.shutdown_and_wait().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn unknown_query_parameters_are_rejected_with_suggestions() {
+    let breakers = exact_breakers(1024 * 1024, 1024 * 1024);
+    let server = start_inspect_server(loopback_config(1024 * 1024), breakers).await;
+    let addr = server.local_addr();
+
+    let cases = [
+        (
+            "/?foo=1",
+            "request [/] contains unrecognized parameter: [foo]",
+        ),
+        (
+            "/_cat/indices?foo=1&bar=2",
+            "request [/_cat/indices] contains unrecognized parameters: [bar], [foo]",
+        ),
+        (
+            "/_cluster/health?levl=shards",
+            "request [/_cluster/health] contains unrecognized parameter: [levl] -> did you mean [level]?",
+        ),
+        (
+            "/_search?preferenc=1&siz=2",
+            "request [/_search] contains unrecognized parameters: [preferenc] -> did you mean [preference]?, [siz] -> did you mean [size]?",
+        ),
+    ];
+
+    for (uri, expected_reason) in cases {
+        let (status, _, body) = send_h1(
+            addr,
+            Request::builder()
+                .method(Method::GET)
+                .uri(uri)
+                .header("host", "localhost")
+                .body(FullBytesBody::empty())
+                .expect("req"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "uri={uri}");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(json["error"]["type"], "illegal_argument_exception");
+        assert_eq!(json["error"]["reason"], expected_reason, "uri={uri}");
+    }
+
+    let (status, _, _) = send_h1(
+        addr,
+        Request::builder()
+            .method(Method::GET)
+            .uri("/_cluster/health?level=shards&pretty=true")
+            .header("host", "localhost")
+            .body(FullBytesBody::empty())
+            .expect("valid req"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
     server.shutdown_and_wait().await.expect("shutdown");
 }

@@ -12,6 +12,7 @@ mod dwpt_indexing;
 mod dynamic_mapping;
 mod dynamic_mapping_rules;
 mod float_precision_codecs;
+mod geo_point_corners;
 mod id_primary_index;
 mod knn_on_disk_mapping;
 mod lucene_shape;

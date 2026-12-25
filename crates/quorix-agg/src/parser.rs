@@ -5762,17 +5762,11 @@ impl<'a> AggParser<'a> {
             .map_err(|_| self.error_at_prev(format!("invalid integer [{raw}] for [{field_name}]")))
     }
 
-    fn parse_geo_point_value(
-        &mut self,
-        field_name: &str,
-        depth: usize,
-    ) -> QuorixResult<GeoPointValue> {
+    fn read_point_buf(&mut self, field_name: &str, depth: usize) -> QuorixResult<OwnedPointValue> {
         self.check_depth(depth)?;
-        match self.peek_ws() {
+        match self.skip_ws() {
             Some(b'{') => {
-                self.parser.read.eat(1);
-                let mut lat: Option<f64> = None;
-                let mut lon: Option<f64> = None;
+                let mut entries = Vec::new();
                 let mut first = true;
                 loop {
                     match self.peek_ws() {
@@ -5793,54 +5787,199 @@ impl<'a> AggParser<'a> {
                     first = false;
                     let key = self.read_string()?;
                     self.expect_byte(b':', field_name)?;
-                    match key.as_str() {
-                        "lat" => lat = Some(self.read_f64_value("lat")?),
-                        "lon" => lon = Some(self.read_f64_value("lon")?),
+                    let value = self.read_point_buf(field_name, depth + 1)?;
+                    entries.push((key, value));
+                }
+                Ok(OwnedPointValue::Object(entries))
+            }
+            Some(b'[') => {
+                let mut items = Vec::new();
+                let mut first = true;
+                loop {
+                    match self.peek_ws() {
+                        Some(b']') => {
+                            self.parser.read.eat(1);
+                            break;
+                        }
+                        Some(b',') if !first => {
+                            self.parser.read.eat(1);
+                        }
+                        Some(_) if first => {}
+                        _ => {
+                            return Err(self.error_at_prev(format!(
+                                "unexpected token in [{field_name}] geo_point array"
+                            )));
+                        }
+                    }
+                    first = false;
+                    items.push(self.read_point_buf(field_name, depth + 1)?);
+                }
+                Ok(OwnedPointValue::Array(items))
+            }
+            Some(b'"') => Ok(OwnedPointValue::Text(self.read_string_after_quote()?)),
+            Some(b'n') => {
+                self.parse_literal_after_first(b"null")?;
+                Ok(OwnedPointValue::Null)
+            }
+            Some(b't') => {
+                self.parse_literal_after_first(b"true")?;
+                Ok(OwnedPointValue::Bool(true))
+            }
+            Some(b'f') => {
+                self.parse_literal_after_first(b"false")?;
+                Ok(OwnedPointValue::Bool(false))
+            }
+            Some(b) if b == b'-' || b.is_ascii_digit() => {
+                let raw = self.read_number_raw(b)?;
+                let n = raw.parse::<f64>().map_err(|_| {
+                    self.error_at_prev(format!("invalid numeric value [{raw}] for [{field_name}]"))
+                })?;
+                Ok(OwnedPointValue::Number(n))
+            }
+            Some(_) => Err(self.error_at_prev("geo_point expected")),
+            None => Err(self.error(format!("unexpected EOF while reading [{field_name}]"))),
+        }
+    }
+
+    /// Matches OpenSearch `GeoDistanceAggregationBuilder.parseGeoPoint`:
+    /// strings go through `parse_point_text`; arrays accept up to two numeric/string coordinates
+    /// (empty `[]` produces `(NaN, NaN)`); objects accept only numeric `lat` and `lon` and ignore
+    /// other fields.
+    fn parse_geo_distance_origin(
+        &mut self,
+        field_name: &str,
+        depth: usize,
+    ) -> QuorixResult<GeoPointValue> {
+        self.check_depth(depth)?;
+        match self.skip_ws() {
+            Some(b'"') => {
+                let s = self.read_string_after_quote()?;
+                quorix_index::mapping::geo_point::parse_point_text(&s, false)
+                    .map(|(lat, lon)| GeoPointValue { lat, lon })
+                    .map_err(|cause| QuorixError::ParseException {
+                        reason: cause.reason,
+                        caused_by: cause.caused_by,
+                    })
+            }
+            Some(b'[') => {
+                let mut lon = f64::NAN;
+                let mut lat = f64::NAN;
+                let mut first = true;
+                loop {
+                    match self.peek_ws() {
+                        Some(b']') => {
+                            self.parser.read.eat(1);
+                            break;
+                        }
+                        Some(b',') if !first => {
+                            self.parser.read.eat(1);
+                        }
+                        Some(_) if first => {}
+                        _ => {
+                            return Err(self.error_at_prev(format!(
+                                "malformed [{field_name}]: a geo point array must be of the form [lon, lat]"
+                            )));
+                        }
+                    }
+                    first = false;
+                    let v = self.read_f64_value(field_name)?;
+                    if lon.is_nan() {
+                        lon = v;
+                    } else if lat.is_nan() {
+                        lat = v;
+                    } else {
+                        return Err(self.error_at_prev(
+                            "malformed [origin]: a geo point array must be of the form [lon, lat]",
+                        ));
+                    }
+                }
+                Ok(GeoPointValue { lat, lon })
+            }
+            Some(b'{') => {
+                let mut lat = f64::NAN;
+                let mut lon = f64::NAN;
+                let mut last_field: Option<String> = None;
+                let mut first = true;
+                loop {
+                    match self.peek_ws() {
+                        Some(b'}') => {
+                            self.parser.read.eat(1);
+                            break;
+                        }
+                        Some(b',') if !first => {
+                            self.parser.read.eat(1);
+                        }
+                        Some(_) if first => {}
+                        _ => {
+                            return Err(self.error_at_prev(format!(
+                                "unexpected token in [{field_name}] geo_point object"
+                            )));
+                        }
+                    }
+                    first = false;
+                    let key = self.read_string()?;
+                    self.expect_byte(b':', field_name)?;
+                    last_field = Some(key.clone());
+                    match (key.as_str(), self.peek_ws()) {
+                        ("lat", Some(b)) if b == b'-' || b.is_ascii_digit() => {
+                            self.parser.read.eat(1);
+                            let raw = self.read_number_raw(b)?;
+                            lat = raw.parse::<f64>().map_err(|_| {
+                                self.error_at_prev(format!("invalid numeric value [{raw}]"))
+                            })?;
+                        }
+                        ("lon", Some(b)) if b == b'-' || b.is_ascii_digit() => {
+                            self.parser.read.eat(1);
+                            let raw = self.read_number_raw(b)?;
+                            lon = raw.parse::<f64>().map_err(|_| {
+                                self.error_at_prev(format!("invalid numeric value [{raw}]"))
+                            })?;
+                        }
                         _ => self.skip_json_value(depth + 1)?,
                     }
                 }
-                let lat = lat.ok_or_else(|| {
-                    self.error_at_prev(format!("missing [lat] in [{field_name}]"))
-                })?;
-                let lon = lon.ok_or_else(|| {
-                    self.error_at_prev(format!("missing [lon] in [{field_name}]"))
-                })?;
-                Ok(GeoPointValue { lat, lon })
-            }
-            Some(b'[') => {
-                // GeoJSON array format: [lon, lat]
-                self.parser.read.eat(1);
-                let lon = self.read_f64_value(field_name)?;
-                self.expect_byte(b',', field_name)?;
-                let lat = self.read_f64_value(field_name)?;
-                self.expect_byte(b']', field_name)?;
-                Ok(GeoPointValue { lat, lon })
-            }
-            Some(b'"') => {
-                // String format: "lat,lon"
-                let s = self.read_string()?;
-                let (lat_s, lon_s) = s.split_once(',').ok_or_else(|| {
-                    self.error_at_prev(format!("invalid geo_point string [{s}] for [{field_name}]"))
-                })?;
-                let lat = lat_s.trim().parse::<f64>().map_err(|_| {
-                    self.error_at_prev(format!("invalid latitude in [{s}] for [{field_name}]"))
-                })?;
-                let lon = lon_s.trim().parse::<f64>().map_err(|_| {
-                    self.error_at_prev(format!("invalid longitude in [{s}] for [{field_name}]"))
-                })?;
+                if lat.is_nan() || lon.is_nan() {
+                    let shown = last_field.as_deref().unwrap_or("null");
+                    return Err(self.error_at_prev(format!(
+                        "malformed [{shown}] geo point object. either [lat] or [lon] (or both) are missing"
+                    )));
+                }
                 Ok(GeoPointValue { lat, lon })
             }
             _ => Err(self.error_at_prev(format!(
-                "expected geo_point object, [lon, lat] array, or \"lat,lon\" string for [{field_name}]"
+                "Unexpected token while parsing geo point for [{field_name}]"
             ))),
         }
     }
 
+    fn parse_geo_point_at(
+        &mut self,
+        field_name: &str,
+        depth: usize,
+        corner: quorix_index::mapping::geo_point::EffectivePoint,
+    ) -> QuorixResult<GeoPointValue> {
+        let buf = self.read_point_buf(field_name, depth)?;
+        quorix_index::mapping::geo_point::one_point_at(
+            &buf.as_point_value(),
+            quorix_index::mapping::geo_point::PointRules::default(),
+            corner,
+        )
+        .map(|(lat, lon)| GeoPointValue { lat, lon })
+        .map_err(|cause| QuorixError::ParseException {
+            reason: cause.reason,
+            caused_by: cause.caused_by,
+        })
+    }
+
     fn parse_geo_grid_bounds(&mut self, depth: usize) -> QuorixResult<GeoGridBounds> {
+        use quorix_index::mapping::geo_point::EffectivePoint;
         self.check_depth(depth)?;
         self.expect_byte(b'{', "bounds")?;
-        let mut top_left: Option<GeoPointValue> = None;
-        let mut bottom_right: Option<GeoPointValue> = None;
+        let mut top = f64::NAN;
+        let mut bottom = f64::NAN;
+        let mut left = f64::NAN;
+        let mut right = f64::NAN;
+        let mut wkt_box: Option<quorix_index::mapping::geo_point::BboxCorners> = None;
         let mut first = true;
         loop {
             match self.peek_ws() {
@@ -5859,19 +5998,89 @@ impl<'a> AggParser<'a> {
             self.expect_byte(b':', "bounds")?;
             match key.as_str() {
                 "top_left" => {
-                    top_left = Some(self.parse_geo_point_value("bounds.top_left", depth + 1)?);
+                    let p = self.parse_geo_point_at(
+                        "bounds.top_left",
+                        depth + 1,
+                        EffectivePoint::TopLeft,
+                    )?;
+                    top = p.lat;
+                    left = p.lon;
                 }
                 "bottom_right" => {
-                    bottom_right =
-                        Some(self.parse_geo_point_value("bounds.bottom_right", depth + 1)?);
+                    let p = self.parse_geo_point_at(
+                        "bounds.bottom_right",
+                        depth + 1,
+                        EffectivePoint::BottomRight,
+                    )?;
+                    bottom = p.lat;
+                    right = p.lon;
                 }
-                _ => self.skip_json_value(depth + 1)?,
+                "top_right" => {
+                    let p = self.parse_geo_point_at(
+                        "bounds.top_right",
+                        depth + 1,
+                        EffectivePoint::TopRight,
+                    )?;
+                    top = p.lat;
+                    right = p.lon;
+                }
+                "bottom_left" => {
+                    let p = self.parse_geo_point_at(
+                        "bounds.bottom_left",
+                        depth + 1,
+                        EffectivePoint::BottomLeft,
+                    )?;
+                    bottom = p.lat;
+                    left = p.lon;
+                }
+                "top" => top = self.read_f64_value("top")?,
+                "bottom" => bottom = self.read_f64_value("bottom")?,
+                "left" => left = self.read_f64_value("left")?,
+                "right" => right = self.read_f64_value("right")?,
+                "wkt" => {
+                    let wkt = self.read_string()?;
+                    wkt_box = Some(
+                        quorix_index::mapping::geo_point::parse_wkt_bbox(&wkt).map_err(
+                            |cause| QuorixError::ParseException {
+                                reason: cause.reason,
+                                caused_by: cause.caused_by,
+                            },
+                        )?,
+                    );
+                }
+                other => {
+                    return Err(QuorixError::ParseException {
+                        reason: format!("failed to parse bounding box. unexpected field [{other}]"),
+                        caused_by: None,
+                    });
+                }
             }
         }
-        let top_left =
-            top_left.ok_or_else(|| self.error_at_prev("missing [top_left] in [bounds]"))?;
-        let bottom_right =
-            bottom_right.ok_or_else(|| self.error_at_prev("missing [bottom_right] in [bounds]"))?;
+        let (top_left, bottom_right) = if let Some(((t, l), (b, r))) = wkt_box {
+            if !top.is_nan() || !bottom.is_nan() || !left.is_nan() || !right.is_nan() {
+                return Err(QuorixError::ParseException {
+                    reason: "failed to parse bounding box. Conflicting definition found using well-known text and explicit corners.".to_owned(),
+                    caused_by: None,
+                });
+            }
+            (
+                GeoPointValue { lat: t, lon: l },
+                GeoPointValue { lat: b, lon: r },
+            )
+        } else if top.is_nan() || bottom.is_nan() || left.is_nan() || right.is_nan() {
+            return Err(self.error_at_prev("missing bounding box corner in [bounds]"));
+        } else {
+            (
+                GeoPointValue {
+                    lat: top,
+                    lon: left,
+                },
+                GeoPointValue {
+                    lat: bottom,
+                    lon: right,
+                },
+            )
+        };
         Ok(GeoGridBounds {
             top_left,
             bottom_right,
@@ -6677,7 +6886,8 @@ impl<'a> AggParser<'a> {
             match key.as_str() {
                 "field" => field = Some(self.read_string()?),
                 "origin" | "center" | "point" | "por" => {
-                    origin = Some(self.parse_geo_point_value("geo_distance.origin", depth + 1)?);
+                    origin =
+                        Some(self.parse_geo_distance_origin("geo_distance.origin", depth + 1)?);
                 }
                 "unit" => {
                     let u = self.read_string()?;
@@ -6865,13 +7075,41 @@ impl<'a> AggParser<'a> {
             match key.as_str() {
                 "field" => field = Some(self.read_string()?),
                 "precision" => {
-                    let p = self.read_u64_value("precision")?;
-                    if p < u64::from(min_precision) || p > u64::from(max_precision) {
-                        return Err(names::unknown_field_text(&format!(
-                            "{agg_type} [precision] must be in {min_precision}..={max_precision}, got {p}"
-                        )));
+                    if agg_type == "geohash_grid" && self.peek_ws() == Some(b'"') {
+                        let s = self.read_string()?;
+                        let parsed = if let Ok(level) = s.trim().parse::<i64>() {
+                            if !(1..=12).contains(&level) {
+                                return Err(names::unknown_field_text(&format!(
+                                    "Invalid geohash aggregation precision of {level}. Must be between 1 and 12."
+                                )));
+                            }
+                            level as u8
+                        } else if let Ok(meters) = quorix_query::parse_distance_str(&s) {
+                            let level =
+                                quorix_index::mapping::geo_point::geohash_levels_for_precision(
+                                    meters,
+                                );
+                            if !(1..=12).contains(&level) {
+                                return Err(names::unknown_field_text(&format!(
+                                    "precision too high [{s}]"
+                                )));
+                            }
+                            level as u8
+                        } else {
+                            return Err(names::unknown_field_text(&format!(
+                                "For input string: \"{s}\""
+                            )));
+                        };
+                        precision = parsed;
+                    } else {
+                        let p = self.read_u64_value("precision")?;
+                        if p < u64::from(min_precision) || p > u64::from(max_precision) {
+                            return Err(names::unknown_field_text(&format!(
+                                "{agg_type} [precision] must be in {min_precision}..={max_precision}, got {p}"
+                            )));
+                        }
+                        precision = p as u8;
                     }
-                    precision = p as u8;
                 }
                 "size" => {
                     let s = self.read_u64_value("size")?;
@@ -6908,6 +7146,36 @@ impl<'a> AggParser<'a> {
 }
 
 type ParsedGeoGridParams = (String, u8, usize, Option<i64>, Option<GeoGridBounds>);
+
+enum OwnedPointValue {
+    Null,
+    Bool(bool),
+    Number(f64),
+    Text(String),
+    Array(Vec<Self>),
+    Object(Vec<(String, Self)>),
+}
+
+impl OwnedPointValue {
+    fn as_point_value(&self) -> quorix_index::mapping::geo_point::PointValue<'_> {
+        use quorix_index::mapping::geo_point::PointValue;
+        match self {
+            Self::Null => PointValue::Null,
+            Self::Bool(b) => PointValue::Bool(*b),
+            Self::Number(n) => PointValue::Number(*n),
+            Self::Text(s) => PointValue::Text(s),
+            Self::Array(items) => {
+                PointValue::Array(items.iter().map(Self::as_point_value).collect())
+            }
+            Self::Object(entries) => PointValue::Object(
+                entries
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_point_value()))
+                    .collect(),
+            ),
+        }
+    }
+}
 
 /// Field names of a `docvalue_fields` value: strings or `{field, format}` objects.
 fn docvalue_field_names(raw: &str) -> Vec<String> {

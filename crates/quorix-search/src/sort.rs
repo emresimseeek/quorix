@@ -213,6 +213,14 @@ pub fn compare_sort_value(a: &SortValue, b: &SortValue, spec: &SortSpec) -> Orde
     match (a.is_missing(), b.is_missing()) {
         (true, true) => return Ordering::Equal,
         (true, false) => {
+            // OpenSearch replaces missing `_geo_distance` values with `+Infinity`, so they sort
+            // last ascending and first descending.
+            if matches!(spec.field, SortField::GeoDistance(_)) {
+                return match spec.order {
+                    SortOrder::Asc => Ordering::Greater,
+                    SortOrder::Desc => Ordering::Less,
+                };
+            }
             return match spec.missing {
                 SortMissing::First => Ordering::Less,
                 SortMissing::Last => Ordering::Greater,
@@ -220,6 +228,12 @@ pub fn compare_sort_value(a: &SortValue, b: &SortValue, spec: &SortSpec) -> Orde
             };
         }
         (false, true) => {
+            if matches!(spec.field, SortField::GeoDistance(_)) {
+                return match spec.order {
+                    SortOrder::Asc => Ordering::Less,
+                    SortOrder::Desc => Ordering::Greater,
+                };
+            }
             return match spec.missing {
                 SortMissing::First => Ordering::Greater,
                 SortMissing::Last => Ordering::Less,
@@ -746,6 +760,12 @@ pub fn apply_missing_sort_sentinels(
     keys: &mut [SortValue],
 ) {
     for (key, spec) in keys.iter_mut().zip(sort_specs.iter()) {
+        if matches!(spec.field, SortField::GeoDistance(_)) {
+            if key.is_missing() {
+                *key = SortValue::Keyword("Infinity".to_owned());
+            }
+            continue;
+        }
         let SortField::Field(name) = &spec.field else {
             continue;
         };
@@ -835,6 +855,12 @@ pub fn normalize_search_after_missing_sentinels(
 ) {
     for (key, spec) in cursor.iter_mut().zip(sort_specs.iter()) {
         if key.is_missing() {
+            continue;
+        }
+        if matches!(spec.field, SortField::GeoDistance(_)) {
+            if matches!(key, SortValue::Keyword(s) if s == "Infinity") {
+                *key = SortValue::Missing;
+            }
             continue;
         }
         let SortField::Field(name) = &spec.field else {

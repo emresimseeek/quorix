@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-use quorix_common::{QuorixError, QuorixResult};
+use quorix_common::{CausedBy, QuorixError, QuorixResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -14,7 +14,7 @@ use crate::analyze_api::{
     ComponentSpec, ExplainToken, TokenDetail, format_lucene_bytes,
 };
 pub use crate::char_filters::MappingCharFilter;
-use crate::char_filters::{HtmlStripCharFilter, PatternReplaceCharFilter};
+use crate::char_filters::{HtmlStripCharFilter, PatternReplaceCharFilter, unescape_rule};
 use crate::extra_tokenizers::{
     CharGroupTokenizer, ClassicTokenizer, DEFAULT_MAX_GRAM, DEFAULT_MIN_GRAM,
     DEFAULT_PATH_BUFFER_SIZE, EdgeNGramTokenizer, IcuTokenizer, NGramTokenizer,
@@ -908,6 +908,13 @@ impl AnalyzerRegistry {
         self.register_token_filter_factory(
             "hyphenation_decompounder",
             Arc::new(|params| {
+                let has_words = params.contains_key("word_list")
+                    || params.contains_key("word_list_path");
+                if !has_words {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: "word_list must be provided for [__anonymous__hyphenation_decompounder], either as a path to a file, or directly".to_owned(),
+                    });
+                }
                 if !params.contains_key("hyphenation_patterns_path") {
                     return Err(QuorixError::IllegalArgument {
                         reason: "hyphenation_patterns_path is a required setting.".to_owned(),
@@ -1537,6 +1544,10 @@ impl AnalyzerRegistry {
             }
         };
         let mut analysis_obj = analysis_obj.clone();
+        // Drop empty analyzer definitions before normalization inserts default fields.
+        if let Some(Value::Object(analyzers)) = analysis_obj.get_mut("analyzer") {
+            analyzers.retain(|_, def| !matches!(def, Value::Object(map) if map.is_empty()));
+        }
         normalize_analysis_json(&mut analysis_obj);
         if let Some(Value::Object(analyzers)) = analysis_obj.get("analyzer") {
             for (name, def) in analyzers {
@@ -1638,6 +1649,37 @@ impl AnalyzerRegistry {
             .map(|entry| entry.position_increment_gap)
     }
 
+    /// [`Self::analyze`] for a request that names no index: a prebuilt analyzer then puts no
+    /// gap between the positions of several texts.
+    pub fn analyze_without_index(&self, request: &AnalyzeRequest) -> QuorixResult<AnalyzeResponse> {
+        let refuse = |reason: &str| {
+            Err(QuorixError::IllegalArgument {
+                reason: reason.to_owned(),
+            })
+        };
+        if request.normalizer.is_some() {
+            return Err(QuorixError::ActionRequestValidation {
+                reason: "Validation Failed: 1: index is required if normalizer is specified;"
+                    .to_owned(),
+            });
+        }
+        if request.field.is_some() {
+            return refuse("analysis based on a specific field requires an index");
+        }
+        let custom = request.tokenizer.is_some()
+            || request.char_filter.is_some()
+            || request.filter.is_some();
+        if let Some(name) = &request.analyzer
+            && !custom
+            && let Some(entry) = self.analyzers.get(name)
+        {
+            let mut entry = entry.clone();
+            entry.position_increment_gap = 0;
+            return self.run_entry(request, entry);
+        }
+        self.analyze(request)
+    }
+
     /// Executes an OpenSearch 3.10.1 `POST /_analyze` request against this registry.
     pub fn analyze(&self, request: &AnalyzeRequest) -> QuorixResult<AnalyzeResponse> {
         let has_tokenizer = request.tokenizer.is_some();
@@ -1650,10 +1692,20 @@ impl AnalyzerRegistry {
             .as_ref()
             .is_some_and(|items| !items.is_empty());
         let has_custom_component = has_tokenizer || has_char_filters || has_filters;
+        for spec in request
+            .char_filter
+            .iter()
+            .flatten()
+            .chain(request.filter.iter().flatten())
+        {
+            if let ComponentSpec::Inline(definition) = spec {
+                check_new_component(definition)?;
+            }
+        }
 
         if request.analyzer.is_some() && has_custom_component {
-            return Err(QuorixError::IllegalArgument {
-                reason: "Cannot specify [analyzer] with [tokenizer], [filter] or [char_filter]"
+            return Err(QuorixError::ActionRequestValidation {
+                reason: "Validation Failed: 1: cannot define extra components on a named analyzer;"
                     .to_owned(),
             });
         }
@@ -2193,6 +2245,58 @@ impl AnalyzerRegistry {
     }
 }
 
+/// What a definition may not hold in a new index or in `_analyze`. An index that exists
+/// still opens with it.
+fn check_new_component(definition: &Map<String, Value>) -> QuorixResult<()> {
+    let refuse = |reason: String| Err(QuorixError::IllegalArgument { reason });
+    let lines = |key: &str| {
+        definition
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+    };
+    match definition.get("type").and_then(Value::as_str) {
+        Some("mapping") => {
+            let mut keys = std::collections::HashSet::new();
+            for (key, _) in lines("mappings").filter_map(|rule| rule.split_once("=>")) {
+                let key = unescape_rule(key.trim());
+                if keys.contains(&key) {
+                    return refuse(format!("match \"{key}\" was already added"));
+                }
+                keys.insert(key);
+            }
+        }
+        Some("synonym" | "synonym_graph")
+            if definition.get("format").and_then(Value::as_str) != Some("wordnet")
+                && lines("synonyms").any(|rule| rule.matches("=>").count() > 1) =>
+        {
+            return refuse("Failed to build synonyms".to_owned());
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Checks the `analysis` settings of an index that is being created.
+///
+/// # Errors
+/// When a filter or character filter breaks a rule that only new definitions must keep.
+pub fn check_new_analysis(settings: &Value) -> QuorixResult<()> {
+    let mut analysis = settings.get("analysis").unwrap_or(settings).clone();
+    normalize_analysis_json(&mut analysis);
+    for kind in ["char_filter", "filter"] {
+        let definitions = analysis.get(kind).and_then(Value::as_object);
+        for definition in definitions.into_iter().flat_map(Map::values) {
+            if let Some(definition) = definition.as_object() {
+                check_new_component(definition)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Runs `analyzer` over a synonym rule phrase and returns the terms.
 fn analyzer_terms(analyzer: &Analyzer, phrase: &str) -> Vec<String> {
     let mut scratch = AnalysisScratch::new();
@@ -2256,7 +2360,14 @@ fn parse_usize_param(
     let Some(val) = params.get(key) else {
         return Ok(default);
     };
-    let Some(raw) = val.as_u64() else {
+    let number = match val {
+        Value::String(text) => match text.parse::<i64>() {
+            Ok(number) => u64::try_from(number).ok(),
+            Err(_) => return Err(int_setting_error(key, text)),
+        },
+        other => other.as_u64(),
+    };
+    let Some(raw) = number else {
         return Err(QuorixError::IllegalArgument {
             reason: format!("{context} parameter [{key}] must be a non-negative integer"),
         });
@@ -2264,6 +2375,18 @@ fn parse_usize_param(
     usize::try_from(raw).map_err(|_| QuorixError::IllegalArgument {
         reason: format!("{context} parameter [{key}] exceeds platform limit"),
     })
+}
+
+fn int_setting_error(key: &str, text: &str) -> QuorixError {
+    QuorixError::Typed {
+        status: 400,
+        error_type: "settings_exception".to_owned(),
+        reason: format!("Failed to parse int setting [{key}] with value [{text}]"),
+        caused_by: Some(Box::new(CausedBy::new(
+            "number_format_exception",
+            format!("For input string: \"{text}\""),
+        ))),
+    }
 }
 
 fn parse_max_token_length_param(params: &Map<String, Value>, context: &str) -> QuorixResult<usize> {
@@ -2630,7 +2753,7 @@ fn build_path_hierarchy_tokenizer(params: &Map<String, Value>) -> QuorixResult<B
 fn build_char_group_tokenizer(params: &Map<String, Value>) -> QuorixResult<BuiltTokenizer> {
     let max_len = parse_max_token_length_param(params, "char_group tokenizer")?;
     let specs = match params.get("tokenize_on_chars") {
-        None => vec!["whitespace".to_owned()],
+        None => Vec::new(),
         Some(Value::Array(items)) => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
@@ -4105,5 +4228,199 @@ mod tests {
         assert_eq!(toks[0].position, 1);
         assert_eq!(toks[1].token, "Fox");
         assert_eq!(toks[1].position, 3);
+    }
+
+    #[test]
+    fn changed_filters_and_tokenizers_match_opensearch() {
+        let registry = AnalyzerRegistry::with_builtins();
+
+        // char_group without tokenize_on_chars keeps the whole text as one token.
+        let cg = registry
+            .analyze(&AnalyzeRequest {
+                tokenizer: Some(ComponentSpec::Inline(
+                    serde_json::json!({ "type": "char_group" })
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                )),
+                text: Some(AnalyzeText::from("a b-c")),
+                ..Default::default()
+            })
+            .unwrap()
+            .tokens
+            .unwrap();
+        assert_eq!(
+            cg.iter().map(|t| t.token.as_str()).collect::<Vec<_>>(),
+            vec!["a b-c"]
+        );
+
+        // keep_words_case defaults to false (case-sensitive); true ignores case.
+        let keep_sensitive = analyze_inline(
+            "standard",
+            serde_json::json!([{ "type": "keep", "keep_words": ["quick", "dogs"] }]),
+            "The Quick dogs",
+        );
+        assert_eq!(
+            keep_sensitive
+                .iter()
+                .map(|t| t.0.as_str())
+                .collect::<Vec<_>>(),
+            vec!["dogs"]
+        );
+        let keep_insensitive = analyze_inline(
+            "standard",
+            serde_json::json!([{ "type": "keep", "keep_words": ["quick", "dogs"], "keep_words_case": true }]),
+            "The Quick dogs",
+        );
+        assert_eq!(
+            keep_insensitive
+                .iter()
+                .map(|t| t.0.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Quick", "dogs"]
+        );
+
+        // minimal_galician only applies plural rules.
+        let gl = analyze_inline(
+            "standard",
+            serde_json::json!(["lowercase", { "type": "stemmer", "language": "minimal_galician" }]),
+            "os estudantes estudan nas escolas",
+        );
+        assert_eq!(
+            gl.iter().map(|t| t.0.as_str()).collect::<Vec<_>>(),
+            vec!["os", "estudante", "estudan", "na", "escola"]
+        );
+
+        // Numeric filter params accept strings; invalid strings return settings_exception.
+        let num_str = analyze_inline(
+            "standard",
+            serde_json::json!([{ "type": "length", "min": "4" }]),
+            "one four",
+        );
+        assert_eq!(
+            num_str.iter().map(|t| t.0.as_str()).collect::<Vec<_>>(),
+            vec!["four"]
+        );
+        let bad_num = registry
+            .analyze(&AnalyzeRequest {
+                tokenizer: Some(ComponentSpec::Name("standard".to_owned())),
+                filter: Some(vec![ComponentSpec::Inline(
+                    serde_json::json!({ "type": "length", "min": "x" })
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                )]),
+                text: Some(AnalyzeText::from("one")),
+                ..Default::default()
+            })
+            .unwrap_err();
+        match bad_num {
+            QuorixError::Typed {
+                status: 400,
+                error_type,
+                ..
+            } => assert_eq!(error_type, "settings_exception"),
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        // greek analyzer folds dotted capital I to ASCII i.
+        let gr = registry
+            .analyze(&AnalyzeRequest {
+                analyzer: Some("greek".to_owned()),
+                text: Some(AnalyzeText::from("İstanbul'da")),
+                ..Default::default()
+            })
+            .unwrap()
+            .tokens
+            .unwrap();
+        assert_eq!(gr[0].token, "istanbul'da");
+
+        // Without an index, built-in analyzers use gap 0; fingerprint still leaves trailing 1.
+        let ws = registry
+            .analyze_without_index(&AnalyzeRequest {
+                analyzer: Some("whitespace".to_owned()),
+                text: Some(AnalyzeText::Multiple(vec![
+                    "a b".to_owned(),
+                    "c d".to_owned(),
+                ])),
+                ..Default::default()
+            })
+            .unwrap()
+            .tokens
+            .unwrap();
+        assert_eq!(
+            ws.iter().map(|t| t.position).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3]
+        );
+        let fp = registry
+            .analyze_without_index(&AnalyzeRequest {
+                analyzer: Some("fingerprint".to_owned()),
+                text: Some(AnalyzeText::Multiple(vec![
+                    "a b".to_owned(),
+                    "c d".to_owned(),
+                ])),
+                ..Default::default()
+            })
+            .unwrap()
+            .tokens
+            .unwrap();
+        assert_eq!(
+            fp.iter().map(|t| t.position).collect::<Vec<_>>(),
+            vec![0, 2]
+        );
+
+        // hyphenation_decompounder checks word_list first.
+        let hy = registry
+            .analyze(&AnalyzeRequest {
+                tokenizer: Some(ComponentSpec::Name("standard".to_owned())),
+                filter: Some(vec![ComponentSpec::Inline(
+                    serde_json::json!({ "type": "hyphenation_decompounder", "hyphenation_patterns_path": "x" })
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                )]),
+                text: Some(AnalyzeText::from("abc")),
+                ..Default::default()
+            })
+            .unwrap_err();
+        match hy {
+            QuorixError::IllegalArgument { reason } => assert_eq!(
+                reason,
+                "word_list must be provided for [__anonymous__hyphenation_decompounder], either as a path to a file, or directly"
+            ),
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        // check_new_analysis rejects duplicate mapping keys and chained synonym arrows,
+        // while apply_index_settings_json still opens existing index settings.
+        let legacy = serde_json::json!({
+            "analysis": {
+                "char_filter": {
+                    "dup": { "type": "mapping", "mappings": ["a => b", "a => c"] }
+                },
+                "filter": {
+                    "bad_syn": { "type": "synonym", "synonyms": ["a => b => c"] }
+                }
+            }
+        });
+        assert!(check_new_analysis(&legacy).is_err());
+        let mut legacy_reg = AnalyzerRegistry::with_builtins();
+        legacy_reg.apply_index_settings_json(&legacy).unwrap();
+    }
+
+    #[test]
+    fn stored_normalizer_with_tokenizer_loads() {
+        let mut registry = AnalyzerRegistry::with_builtins();
+        let legacy = serde_json::json!({
+            "normalizer": {
+                "nz": {
+                    "filter": ["lowercase"],
+                    "tokenizer": "standard"
+                }
+            }
+        });
+        registry
+            .apply_index_settings_json(&legacy)
+            .expect("stored normalizer with tokenizer must still load");
     }
 }
