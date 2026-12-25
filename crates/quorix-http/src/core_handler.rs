@@ -1501,7 +1501,7 @@ fn suggest_only_result(took: Duration, shards_total: u32) -> crate::engine::Engi
         pipeline_telemetry: None,
         profile: None,
         hit_extras: Vec::new(),
-        terminated_early: false,
+        terminated_early: None,
         omit_hit_id: false,
         suggest_json: None,
         failures: Vec::new(),
@@ -2660,20 +2660,22 @@ impl SearchRun<'_> {
         result: &mut crate::engine::EngineSearchResult,
     ) -> QuorixResult<()> {
         let cap = usize::try_from(limit).unwrap_or(usize::MAX);
-        if self.scope.has_unit_groups() {
+        if self.scope.has_unit_groups() || self.scope.indices.len() > 1 {
             let Some(mut limited) = self
                 .engine
                 .terminate_after_units(self.scope, request, cap, self.sec)?
             else {
+                result.terminated_early = Some(false);
                 return Ok(());
             };
             limited.aggregations_json = result.aggregations_json.take();
-            limited.terminated_early = true;
+            limited.terminated_early = Some(true);
             *result = limited;
             return Ok(());
         }
         let exceeded_total = result.response.total_hits.value > limit;
         if !exceeded_total && result.response.hits.len() as u64 <= limit {
+            result.terminated_early = Some(false);
             return Ok(());
         }
         if !request.sort.is_empty() {
@@ -2704,7 +2706,7 @@ impl SearchRun<'_> {
             result.response.hits.truncate(cap);
             result.hit_indices.truncate(cap);
         }
-        result.terminated_early = true;
+        result.terminated_early = Some(true);
         Ok(())
     }
 }
@@ -3076,7 +3078,10 @@ fn run_search_as_with_filters(
     let resolved_body = engine.resolve_terms_lookups_in_body(effective_body, sec)?;
     let effective_body = resolved_body.as_deref().unwrap_or(effective_body);
     let percolated = if effective_body.windows(11).any(|w| w == b"\"percolate\"") {
-        let targets = engine.resolve_search_targets(expr, ignore, allow)?.indices;
+        let targets = match step {
+            Some(asked) => asked.indices().to_vec(),
+            None => engine.resolve_search_targets(expr, ignore, allow)?.indices,
+        };
         engine.resolve_percolate_in_body(&targets, effective_body, sec)?
     } else {
         None
@@ -3577,12 +3582,15 @@ fn run_search_as_with_filters(
                 engine.field_or_flat_leaf_type_for_targets(&scope.indices, field)
             })?;
         }
-        // OpenSearch does not collect the hits of a whole index when only aggregations are asked for.
-        if request.size == 0
-            && matches!(request.query, Query::MatchAll(_))
-            && result.response.total_hits.value > 0
+        // OpenSearch does not collect the hits of a non-nested index when only aggregations are asked for.
+        if result.terminated_early.is_none()
+            && request.size == 0
+            && parsed.post_filter.is_none()
+            && !scope.snapshot.segments.is_empty()
+            && !engine.scope_has_nested_fields(&scope)
+            && !steps::aggs_skip_early_termination(tree)
         {
-            result.terminated_early = true;
+            result.terminated_early = Some(true);
         }
     }
     crate::rollup_search::finish(&rollup, &mut result.aggregations_json);

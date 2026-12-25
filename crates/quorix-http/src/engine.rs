@@ -1009,8 +1009,9 @@ pub struct EngineSearchResult {
     pub profile: Option<serde_json::Value>,
     /// Additional per-hit JSON members (e.g. `highlight`, `inner_hits`) aligned with hits.
     pub hit_extras: Vec<Option<serde_json::Map<String, serde_json::Value>>>,
-    /// Whether `terminate_after` stopped collection early.
-    pub terminated_early: bool,
+    /// Whether `terminate_after` stopped collection early (`Some(false)` when explicitly requested
+    /// and not reached; `None` when omitted from the response).
+    pub terminated_early: Option<bool>,
     /// Whether `_id` should be omitted from hits (`stored_fields: "_none_"`).
     pub omit_hit_id: bool,
     /// Pre-formatted JSON object for `"suggest": {...}` when suggesters were requested.
@@ -4541,6 +4542,15 @@ impl SingleNodeEngine {
             .find(|s| s.key.shard == wanted)
             .cloned()
             .ok_or_else(|| Self::no_local_shard_error(name, wanted))
+    }
+
+    /// Returns `true` if any target index in `scope` declares a `nested` field.
+    pub(crate) fn scope_has_nested_fields(&self, scope: &SearchScope) -> bool {
+        scope
+            .snapshot
+            .shards
+            .iter()
+            .any(|shard| mapping_has_nested_fields(&shard.mapping_snapshot.load()))
     }
 
     pub(crate) fn shard_for_doc(
@@ -12400,7 +12410,7 @@ impl SingleNodeEngine {
             pipeline_telemetry: None,
             profile: None,
             hit_extras: Vec::new(),
-            terminated_early: false,
+            terminated_early: None,
             omit_hit_id: false,
             suggest_json: None,
             failures: Vec::new(),
@@ -12976,7 +12986,7 @@ impl SingleNodeEngine {
             pipeline_telemetry: None,
             profile: None,
             hit_extras: Vec::new(),
-            terminated_early: false,
+            terminated_early: None,
             omit_hit_id: false,
             suggest_json: None,
             failures: Vec::new(),
@@ -13003,15 +13013,23 @@ impl SingleNodeEngine {
             shards,
             ..
         } = scope.snapshot.as_ref();
-        if scope.has_unit_groups() && quorix_agg::supports_partial(tree).is_ok() {
-            let (unit_owners, unit_names) = scope.unit_owners_and_names();
+        if (scope.has_unit_groups() || scope.indices.len() > 1)
+            && quorix_agg::supports_partial(tree).is_ok()
+        {
+            let unit_grouping = scope
+                .has_unit_groups()
+                .then(|| scope.unit_owners_and_names());
+            let (agg_owners, agg_names): (&[usize], &[String]) = match &unit_grouping {
+                Some((unit_owners, unit_names)) => (unit_owners.as_slice(), unit_names.as_slice()),
+                None => (owners.as_slice(), scope.indices.as_slice()),
+            };
             let partial = quorix_agg::execute_partial(
                 tree,
                 segments,
                 sec,
                 Some(breakers),
-                &unit_owners,
-                &unit_names,
+                agg_owners,
+                agg_names,
                 matches,
                 score_of,
             )?;
@@ -13193,7 +13211,7 @@ impl SingleNodeEngine {
                 pipeline_telemetry: None,
                 profile: None,
                 hit_extras: Vec::new(),
-                terminated_early: false,
+                terminated_early: None,
                 omit_hit_id: false,
                 suggest_json: None,
                 failures: Vec::new(),

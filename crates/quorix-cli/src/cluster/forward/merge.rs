@@ -432,6 +432,11 @@ pub(super) fn merge_search(
         .any(|a| a.get("terminated_early").and_then(Value::as_bool) == Some(true))
     {
         out.insert("terminated_early".to_owned(), json!(true));
+    } else if answers
+        .iter()
+        .any(|a| a.get("terminated_early").and_then(Value::as_bool) == Some(false))
+    {
+        out.insert("terminated_early".to_owned(), json!(false));
     }
     out.insert(
         "_shards".to_owned(),
@@ -496,7 +501,11 @@ pub(super) fn merge_field_caps(answers: &[Value]) -> Value {
                         object.insert(flag.to_owned(), json!(both));
                     }
                 }
-                for name in &own {
+                let sources = entry
+                    .get("indices")
+                    .and_then(Value::as_array)
+                    .map_or(own.as_slice(), Vec::as_slice);
+                for name in sources {
                     if !slot.1.contains(name) {
                         slot.1.push(name.clone());
                     }
@@ -504,15 +513,29 @@ pub(super) fn merge_field_caps(answers: &[Value]) -> Value {
             }
         }
     }
+    indices.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
     let mut out_fields = Map::new();
     for (field, types) in fields {
         let conflict = types.len() > 1;
+        let mapped: std::collections::BTreeSet<String> = types
+            .iter()
+            .filter(|(k, _)| k.as_str() != "unmapped")
+            .flat_map(|(_, (_, own))| own.iter().filter_map(Value::as_str).map(str::to_owned))
+            .collect();
         let mut by_type = Map::new();
-        for (kind, (mut entry, own)) in types {
-            if conflict
-                && entry.get("indices").is_none()
-                && let Some(object) = entry.as_object_mut()
-            {
+        for (kind, (mut entry, mut own)) in types {
+            if conflict && let Some(object) = entry.as_object_mut() {
+                if kind == "unmapped" {
+                    for name in &indices {
+                        if let Some(s) = name.as_str()
+                            && !mapped.contains(s)
+                            && !own.iter().any(|v| v.as_str() == Some(s))
+                        {
+                            own.push(name.clone());
+                        }
+                    }
+                }
+                own.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
                 object.insert("indices".to_owned(), Value::Array(own));
             }
             by_type.insert(kind, entry);
@@ -1292,5 +1315,81 @@ mod tests {
         assert_eq!(merged["indices"], json!(["i1", "i2"]));
         assert_eq!(merged["fields"]["f"]["keyword"]["aggregatable"], false);
         assert!(merged["fields"]["g"]["long"].is_object());
+    }
+
+    #[test]
+    fn field_caps_sorts_and_merges_conflicting_and_unmapped_indices() {
+        let a = json!({
+            "indices": ["u3", "u0", "n0"],
+            "fields": {
+                "m": {
+                    "integer": {"type": "integer", "searchable": true, "aggregatable": true, "indices": ["u3"]},
+                    "keyword": {"type": "keyword", "searchable": true, "aggregatable": true, "indices": ["u0"]}
+                },
+                "j": {
+                    "nested": {"type": "nested", "searchable": false, "aggregatable": false, "indices": ["n0"]},
+                    "unmapped": {"type": "unmapped", "searchable": false, "aggregatable": false, "indices": ["u0"]}
+                }
+            }
+        });
+        let b = json!({
+            "indices": ["u5", "u2"],
+            "fields": {
+                "m": {
+                    "integer": {"type": "integer", "searchable": true, "aggregatable": true, "indices": ["u5"]},
+                    "keyword": {"type": "keyword", "searchable": true, "aggregatable": true, "indices": ["u2"]}
+                }
+            }
+        });
+        let merged = merge_field_caps(&[a, b]);
+        assert_eq!(merged["indices"], json!(["n0", "u0", "u2", "u3", "u5"]));
+        assert_eq!(
+            merged["fields"]["m"]["integer"]["indices"],
+            json!(["u3", "u5"])
+        );
+        assert_eq!(
+            merged["fields"]["m"]["keyword"]["indices"],
+            json!(["u0", "u2"])
+        );
+        assert_eq!(merged["fields"]["j"]["nested"]["indices"], json!(["n0"]));
+        assert_eq!(
+            merged["fields"]["j"]["unmapped"]["indices"],
+            json!(["u0", "u2", "u3", "u5"])
+        );
+    }
+
+    #[test]
+    fn merge_search_propagates_false_terminated_early() {
+        let answer = |idx: &str, te: bool| {
+            json!({
+                "timed_out": false,
+                "terminated_early": te,
+                "_shards": {"total": 1, "successful": 1, "skipped": 0, "failed": 0},
+                "hits": {
+                    "total": {"value": 1, "relation": "eq"},
+                    "max_score": 1.0,
+                    "hits": [{"_index": idx, "_id": "1", "_score": 1.0, "_source": {}}]
+                }
+            })
+        };
+        let (merged, _) = merge_search(
+            &[answer("a", false), answer("b", false)],
+            &json!({"terminate_after": 100}),
+            "",
+            &[],
+            0,
+        )
+        .expect("merge");
+        assert_eq!(merged["terminated_early"], json!(false));
+
+        let (early, _) = merge_search(
+            &[answer("a", false), answer("b", true)],
+            &json!({"terminate_after": 1}),
+            "",
+            &[],
+            0,
+        )
+        .expect("merge");
+        assert_eq!(early["terminated_early"], json!(true));
     }
 }

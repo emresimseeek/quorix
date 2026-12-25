@@ -731,8 +731,13 @@ fn build_single_doc_segment(
     default_analyzer: &str,
     analyzers: &AnalyzerRegistry,
 ) -> QuorixResult<SingleDocSegment> {
-    let ulid =
-        SegmentUlid::from_bytes([0x50, 0x45, 0x52, 0x43, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    // Assign a unique ULID to each ephemeral segment so segment-keyed filter caches never reuse
+    // a prior percolated document's match result.
+    static NEXT_SEGMENT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = NEXT_SEGMENT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut ulid_bytes = [0x50, 0x45, 0x52, 0x43, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    ulid_bytes[8..16].copy_from_slice(&seq.to_be_bytes());
+    let ulid = SegmentUlid::from_bytes(ulid_bytes);
     let mut qseg = QsegWriter::new(ulid, 1).map_err(|e| QuorixError::Internal {
         reason: format!("percolator QsegWriter::new failed: {e}"),
         caused_by: None,
@@ -1126,4 +1131,43 @@ fn build_single_doc_segment(
             caused_by: None,
         })?;
     Ok((Arc::new(seg_reader), doc_terms))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sequential_percolate_calls_do_not_reuse_filter_cache() {
+        let mut index = PercolatorIndex::new();
+        index.register_field_type("n", PercolatorFieldType::Long);
+        let analyzers = AnalyzerRegistry::with_builtins();
+        let sec = SecurityContext::unrestricted();
+        let q1 = quorix_query::parse_query_dsl(r#"{"range":{"n":{"gte":10}}}"#).expect("q1");
+        let q3 = quorix_query::parse_query_dsl(r#"{"range":{"n":{"gte":30}}}"#).expect("q3");
+        index
+            .register(PercolatedQuery::new("pq1", q1), &analyzers)
+            .expect("reg1");
+        index
+            .register(PercolatedQuery::new("pq3", q3), &analyzers)
+            .expect("reg3");
+
+        let d25 = PercolatorDocument::from_json_bytes(br#"{"n":25}"#).expect("d25");
+        let d45 = PercolatorDocument::from_json_bytes(br#"{"n":45}"#).expect("d45");
+
+        let ids = |doc: &PercolatorDocument| -> Vec<String> {
+            let mut found: Vec<String> = index
+                .percolate(doc, &analyzers, &sec)
+                .expect("percolate")
+                .into_iter()
+                .map(|m| m.id)
+                .collect();
+            found.sort();
+            found
+        };
+
+        assert_eq!(ids(&d25), vec!["pq1"]);
+        assert_eq!(ids(&d45), vec!["pq1", "pq3"]);
+        assert_eq!(ids(&d25), vec!["pq1"]);
+    }
 }

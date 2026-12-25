@@ -395,12 +395,7 @@ pub(crate) fn execute_variable_width_histogram(
         clustering.cluster_buffer();
     }
 
-    let clusters = if ctx.partial().is_some() {
-        // The clusters of all parts are merged down together.
-        clustering.clusters
-    } else {
-        reduce(clustering.clusters, spec.buckets)
-    };
+    let clusters = reduce(clustering.clusters, spec.buckets);
     let mut buckets = Vec::new();
     for cluster in clusters {
         let sub = if sub_aggs.is_empty() {

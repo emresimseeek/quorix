@@ -534,11 +534,12 @@ fn extract_window_sort_keys_inner(
                 });
             }
             SortField::Doc => {
+                let local_seg_offset = seg_doc_offset.saturating_sub(group_base_offset);
                 active_mask.for_each_active(|rel| {
-                    let global_doc = seg_doc_offset
+                    let local_doc = local_seg_offset
                         .saturating_add(base_doc)
                         .saturating_add(u32::from(rel));
-                    col_buf[rel as usize] = SortValue::Doc(global_doc);
+                    col_buf[rel as usize] = SortValue::Doc(local_doc);
                 });
             }
             SortField::ShardDoc => {

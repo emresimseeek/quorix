@@ -661,8 +661,12 @@ pub fn merge(spec: &MergeSpec, order: &[String], replies: &[&QueryReply]) -> Mer
     if let Some(limit) = spec.terminate_after.filter(|&limit| limit > 0)
         && (total.value > limit || entries.len().saturating_sub(spec.from) as u64 > limit)
     {
-        total.value = total.value.min(limit);
-        size = size.min(usize::try_from(limit).unwrap_or(usize::MAX));
+        // When data nodes already capped each shard unit to `limit`, keep the summed total and
+        // requested page size (matching OpenSearch's per-shard `terminate_after` behavior).
+        if !terminated_early {
+            total.value = total.value.min(limit);
+            size = size.min(usize::try_from(limit).unwrap_or(usize::MAX));
+        }
         terminated_early = true;
     }
     let max_score = replies
@@ -756,6 +760,7 @@ pub fn merge_hybrid(
     let mut subquery_hits: Vec<Vec<quorix_query::HybridDocHit>> =
         Vec::with_capacity(spec.num_queries);
     let depth = spec.fetch_depth.max(1);
+    let _ = depth;
 
     for q_idx in 0..spec.num_queries {
         let mut hits: Vec<quorix_query::HybridDocHit> = Vec::new();
@@ -790,7 +795,6 @@ pub fn merge_hybrid(
                 .then_with(|| a.segment_index.cmp(&b.segment_index))
                 .then_with(|| a.doc_id.cmp(&b.doc_id))
         });
-        hits.truncate(depth);
         subquery_hits.push(hits);
     }
 
@@ -852,4 +856,82 @@ pub fn merge_hybrid(
         },
         scores,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reply(
+        total: u64,
+        terminated_early: bool,
+        hybrid: Option<Vec<Vec<HybridSubHit>>>,
+    ) -> QueryReply {
+        QueryReply {
+            context: None,
+            scroll: None,
+            hits: Vec::new(),
+            total,
+            total_is_lower: false,
+            max_score: None,
+            timed_out: false,
+            terminated_early,
+            shards: serde_json::value::RawValue::from_string("{}".to_owned()).expect("raw"),
+            profile: None,
+            aggs: None,
+            suggest: None,
+            hybrid_subqueries: hybrid,
+        }
+    }
+
+    #[test]
+    fn merge_keeps_summed_total_and_size_when_nodes_terminated_early() {
+        let spec = MergeSpec {
+            from: 0,
+            size: 5,
+            sort: Vec::new(),
+            rescored: false,
+            track_total_hits: TrackTotalHits::Accurate,
+            terminate_after: Some(2),
+        };
+        let r1 = reply(6, true, None);
+        let r2 = reply(6, true, None);
+        let merged = merge(&spec, &["a".to_owned(), "b".to_owned()], &[&r1, &r2]);
+        assert!(merged.terminated_early);
+        assert_eq!(merged.total.value, 12);
+    }
+
+    #[test]
+    fn merge_hybrid_keeps_all_per_shard_candidates_before_fusion() {
+        let spec = HybridMergeSpec {
+            from: 0,
+            size: 2,
+            num_queries: 1,
+            fetch_depth: 2,
+            fusion: quorix_query::HybridFusionConfig::default(),
+            boost: 1.0,
+            min_score: None,
+            track_total_hits: TrackTotalHits::Accurate,
+            terminate_after: None,
+        };
+        let sub = |index: &str, candidate: u32, score: f64| HybridSubHit {
+            index: index.to_owned(),
+            shard: 0,
+            score: score.to_bits(),
+            candidate,
+        };
+        let r1 = reply(
+            0,
+            false,
+            Some(vec![vec![sub("a", 0, 1.0), sub("a", 1, 0.9)]]),
+        );
+        let r2 = reply(
+            0,
+            false,
+            Some(vec![vec![sub("b", 0, 0.8), sub("b", 1, 0.7)]]),
+        );
+        let out = merge_hybrid(&spec, &["a".to_owned(), "b".to_owned()], &[&r1, &r2])
+            .expect("merge_hybrid");
+        assert_eq!(out.merged.total.value, 4);
+    }
 }

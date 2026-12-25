@@ -803,6 +803,47 @@ fn clusters_of_parts_are_those_of_one_node() {
     );
 }
 
+#[test]
+fn vwh_reduces_each_shard_before_combining_parts() {
+    let docs: Vec<Vec<Doc>> = (0..6)
+        .map(|shard| {
+            (shard..180)
+                .step_by(6)
+                .map(|n| Doc {
+                    price: Some(f64::from(n)),
+                    ..doc(n)
+                })
+                .collect()
+        })
+        .collect();
+    let segments: Vec<Segment> = docs
+        .iter()
+        .enumerate()
+        .map(|(i, list)| segment(10 + i as u128, list, Fields::All))
+        .collect();
+    let tree = parse_aggs(
+        r#"{ "v": { "variable_width_histogram": { "field": "price", "buckets": 4 } } }"#,
+    )
+    .expect("parse");
+    let found = several_nodes(
+        &tree,
+        &segments,
+        &[&[0], &[1], &[2], &[3], &[4], &[5]],
+        &SecurityContext::unrestricted(),
+    );
+    let counts = |res: &BTreeMap<String, AggResult>| -> Vec<u64> {
+        match &res["v"] {
+            AggResult::Metric(quorix_agg::MetricResult::VariableWidthHistogram(h)) => {
+                h.buckets.iter().map(|b| b.doc_count).collect()
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+    };
+    assert_eq!(counts(&found), vec![48, 48, 48, 36]);
+    let single = one_node(&tree, &segments, &SecurityContext::unrestricted());
+    assert_ne!(counts(&single), counts(&found));
+}
+
 /// One aggregation of every group, for the test of the bytes.
 const EVERYTHING: &str = r#"{
     "stats": { "extended_stats": { "field": "price" } },

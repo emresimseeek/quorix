@@ -405,8 +405,8 @@ impl ForwardingHandler {
             &search.body,
             &search.params,
         )?;
-        if let Some(reason) = &plan.refusal {
-            return Some(Err(error_body(400, "illegal_argument_exception", reason)));
+        if let Some(error) = &plan.refusal {
+            return Some(Err(error.clone()));
         }
         let copies: Vec<IndexCopies> = names
             .iter()
@@ -454,8 +454,8 @@ impl ForwardingHandler {
             &search.body,
             &search.params,
         )?;
-        if let Some(reason) = &plan.refusal {
-            return Some(Err(error_body(400, "illegal_argument_exception", reason)));
+        if let Some(error) = &plan.refusal {
+            return Some(Err(error.clone()));
         }
         let copies: Vec<IndexCopies> = names
             .iter()
@@ -2060,7 +2060,10 @@ fn body_with_pit(
 
 /// Attaches collapse `inner_hits` members to `hit`, merging into an existing top-level
 /// `"inner_hits"` object without re-serializing `_source` or other raw fields.
-fn merge_collapse_inner_hits(hit: &mut String, members: &[String]) -> Result<(), Failed> {
+pub(super) fn merge_collapse_inner_hits(
+    hit: &mut String,
+    members: &[String],
+) -> Result<(), Failed> {
     if members.is_empty() {
         return Ok(());
     }
@@ -2169,9 +2172,11 @@ pub(super) fn fill(out: &mut Rendered, plan: &Plan, merged: &Merged) {
     out.total = (!plan.omit_total).then_some(merged.total);
     out.max_score = merged.max_score;
     out.timed_out |= merged.timed_out;
-    // The collection of hits stops when only aggregations are asked for and there are hits.
-    out.terminated_early = merged.terminated_early
-        || (merged.total.value > 0 && plan.aggs.as_ref().is_some_and(AggsPlan::no_hits));
+    out.terminated_early = if plan.merge.terminate_after.is_some_and(|n| n > 0) {
+        Some(merged.terminated_early)
+    } else {
+        merged.terminated_early.then_some(true)
+    };
 }
 
 #[cfg(test)]

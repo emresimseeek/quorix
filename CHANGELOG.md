@@ -62,6 +62,19 @@ Once every node of a cluster runs 1.0.7, the cluster switches to placement versi
 - Alias and data stream `_rollover` with `max_age` now measure age from the write index's `index.creation_date`
   (alias rollover previously always evaluated age as 0, and data stream rollover used the stream's creation time)
   ([#122](https://github.com/emresimseeek/quorix/issues/122)).
+- Searches over indices placed on different nodes now match OpenSearch 3.10.1 more closely:
+  - Search-time `derived` fields no longer evaluate on nested child documents (which previously dropped matches to 0).
+  - `terminated_early` is omitted on plain `size: 0` searches, empty indices, nested `size: 0` aggregation searches, and
+    `sampler`/`diversified_sampler`/`parent` aggregations, and is reported as `false` when `terminate_after` is not reached.
+  - `variable_width_histogram` reduces each shard before combining shard buckets, and `percentiles` merges shard digests
+    with the public compression.
+  - `_field_caps` merges per-node `indices` lists (including `unmapped` entries on conflicts) and returns them sorted.
+  - Sorting by `_doc` subtracts each shard group's base offset, `terminate_after` caps per shard without dropping the
+    summed total when nodes terminated early, and `hybrid` merges keep every shard's top candidates before fusion.
+  - Point-in-time searches now allow `collapse.inner_hits`, `percolate` resolves across nodes without cross-document
+    filter cache reuse, `_search/template` includes `"status": 200`, async search defaults `batched_reduce_size` to `5`,
+    and invalid search parameters, `pit` with an index path, unknown `search_pipeline`, and malformed
+    `collapse.inner_hits` return HTTP 400 validation errors instead of falling through.
 - Index State Management now reads `index.creation_date` instead of when a shard was opened in memory, compares
   `min_primary_shard_size` against the largest primary shard instead of the average, stops instead of shrinking to 1
   shard when stats are unavailable, and reads background data stats without pinning a stale primary or remembering a

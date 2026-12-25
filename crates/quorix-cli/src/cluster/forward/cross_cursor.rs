@@ -466,10 +466,26 @@ impl ForwardingHandler {
         search: &Search,
         plan: &Plan,
         order: &[String],
+        answered: Vec<Answered>,
+        out: Rendered,
+        started: Instant,
+    ) -> Result<Rendered, Failed> {
+        self.fetched_with_groups(base, search, plan, order, answered, out, started)
+            .await
+            .map(|(out, _)| out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fetched_with_groups(
+        &self,
+        base: &NodeHttpRequest,
+        search: &Search,
+        plan: &Plan,
+        order: &[String],
         mut answered: Vec<Answered>,
         mut out: Rendered,
         started: Instant,
-    ) -> Result<Rendered, Failed> {
+    ) -> Result<(Rendered, Vec<Value>), Failed> {
         let deadline = started + READ_WAIT;
         sort_answered_deterministically(&mut answered, order);
         self.reduced(base, search, plan, order, &mut answered, &mut out, deadline)
@@ -498,7 +514,7 @@ impl ForwardingHandler {
             },
             None => (merge(&plan.merge, order, &replies), None),
         };
-        let (hits, _) = self
+        let (hits, groups) = self
             .fetch_steps(
                 base,
                 search,
@@ -515,7 +531,7 @@ impl ForwardingHandler {
             .map_err(|err| error_body(err.status_code(), err.error_type(), &err.to_string()))?;
         fill(&mut out, plan, &merged);
         out.took = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        Ok(out)
+        Ok((out, groups))
     }
 
     /// Opens a point in time over indices that no single node holds. `None` when one does.
@@ -777,7 +793,7 @@ impl ForwardingHandler {
         let base = node_request(ctx, Self::call_timeout(Instant::now() + READ_WAIT));
         Some(
             match self
-                .pit_page_with_base(&base, &id, &cursor, &mut body, &ctx.query.extra)
+                .pit_page_with_base(&base, &id, &cursor, &mut body, &ctx.query.extra, true)
                 .await
             {
                 Ok(rendered) => raw_json_response(200, rendered.response()),
@@ -801,7 +817,7 @@ impl ForwardingHandler {
                 &format!("No search context found for id [{id}]"),
             ));
         };
-        self.pit_page_with_base(base, id, &cursor, body, params)
+        self.pit_page_with_base(base, id, &cursor, body, params, true)
             .await
     }
 
@@ -812,6 +828,7 @@ impl ForwardingHandler {
         cursor: &CrossId,
         body: &mut Value,
         params: &BTreeMap<String, String>,
+        allow_expand: bool,
     ) -> Result<Rendered, Failed> {
         let started = Instant::now();
         let refused = |reason: &str| error_body(400, "illegal_argument_exception", reason);
@@ -821,15 +838,15 @@ impl ForwardingHandler {
         }
         let bytes = serde_json::to_vec(body).unwrap_or_default();
         let plan = plan(&self.engine, None, &cursor.o, &bytes, params)
-            .filter(|plan| plan.inner.is_empty())
+            .filter(|plan| allow_expand || plan.inner.is_empty())
             .ok_or_else(|| {
                 refused(
                     "this search with a point in time cannot be used over indices that live on \
                      different nodes",
                 )
             })?;
-        if let Some(reason) = &plan.refusal {
-            return Err(refused(reason));
+        if let Some(error) = &plan.refusal {
+            return Err(error.clone());
         }
         let deadline = step_deadline(started, plan.timeout);
         let mut base = base.clone();
@@ -993,16 +1010,60 @@ impl ForwardingHandler {
             .counted(&base, &search, &plan, &queried, 404, deadline)
             .await?;
         out.pit_id = Some(id.to_owned());
-        self.fetched(
-            &base,
-            &search,
-            &plan,
-            &cursor.o,
-            queried.answered,
-            out,
-            started,
-        )
-        .await
+        let (mut out, groups) = self
+            .fetched_with_groups(
+                &base,
+                &search,
+                &plan,
+                &cursor.o,
+                queried.answered,
+                out,
+                started,
+            )
+            .await?;
+        if !plan.inner.is_empty() {
+            let group_params: BTreeMap<String, String> = params
+                .iter()
+                .filter(|(key, _)| {
+                    matches!(
+                        key.as_str(),
+                        "ignore_unavailable"
+                            | "allow_no_indices"
+                            | "expand_wildcards"
+                            | "routing"
+                            | "preference"
+                            | "allow_partial_search_results"
+                    )
+                })
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            for (hit, value) in out.hits.iter_mut().zip(&groups) {
+                let mut members = Vec::with_capacity(plan.inner.len());
+                for inner in &plan.inner {
+                    let inner_bytes = plan.inner_body(inner, value);
+                    let mut inner_body: Value =
+                        serde_json::from_slice(&inner_bytes).unwrap_or_else(|_| json!({}));
+                    inner_body["pit"] = pit.clone();
+                    let found = Box::pin(self.pit_page_with_base(
+                        &base,
+                        id,
+                        cursor,
+                        &mut inner_body,
+                        &group_params,
+                        false,
+                    ))
+                    .await?;
+                    members.push(format!(
+                        "{}:{{\"hits\":{}}}",
+                        json!(inner.name),
+                        String::from_utf8_lossy(&found.hits_object())
+                    ));
+                }
+                super::steps::merge_collapse_inner_hits(hit, &members)?;
+            }
+            out.took = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        }
+        Ok(out)
     }
 
     /// Frees the contexts that the ids name, on every node that has one. A node that is gone

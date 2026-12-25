@@ -472,7 +472,7 @@ impl<'a> Run<'a> {
             pipeline_telemetry: None,
             profile: None,
             hit_extras: extras,
-            terminated_early: false,
+            terminated_early: None,
             // A nested hit always names its root document.
             omit_hit_id: nested.is_none()
                 && request

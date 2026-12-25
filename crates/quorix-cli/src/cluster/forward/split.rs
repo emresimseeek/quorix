@@ -985,9 +985,14 @@ impl ForwardingHandler {
             rotate: std::sync::atomic::AtomicUsize::new(0),
             ids: quorix_index::FlakeIdGenerator::system(),
         };
-        let result =
-            quorix_http::submit_async_search(&self.engine, ctx, move |expr, body, params, _sec| {
+        let result = quorix_http::submit_async_search(
+            &self.engine,
+            ctx,
+            move |expr, body, mut params, _sec| {
                 Box::pin(async move {
+                    params
+                        .entry("batched_reduce_size".to_owned())
+                        .or_insert_with(|| "5".to_owned());
                     let search = Search {
                         expr,
                         params,
@@ -1036,8 +1041,9 @@ impl ForwardingHandler {
                     .map(|(value, order)| order.to_json_bytes(&value))
                     .map_err(failed_to_error)
                 })
-            })
-            .await;
+            },
+        )
+        .await;
         Some(match result {
             Ok(response) => super::http_parts::prefix_local(
                 response,
@@ -1188,6 +1194,14 @@ impl ForwardingHandler {
         )
     }
 
+    fn with_status(mut bytes: Vec<u8>, status: u16) -> Vec<u8> {
+        if bytes.len() > 2 && bytes.last() == Some(&b'}') {
+            bytes.pop();
+            bytes.extend_from_slice(format!(",\"status\":{status}}}").as_bytes());
+        }
+        bytes
+    }
+
     async fn search_template_split(
         &self,
         ctx: &HttpRequestContext,
@@ -1220,7 +1234,7 @@ impl ForwardingHandler {
         };
         if let Some(found) = self.search_in_steps(&base, &search, &copies).await {
             return Some(match found {
-                Ok(rendered) => raw_json_response(200, rendered.response()),
+                Ok(rendered) => raw_json_response(200, Self::with_status(rendered.response(), 200)),
                 Err((status, value)) => json_response(status, &value),
             });
         }
@@ -1255,7 +1269,9 @@ impl ForwardingHandler {
             )
             .await
             {
-                Ok((value, order)) => raw_json_response(200, order.to_json_bytes(&value)),
+                Ok((value, order)) => {
+                    raw_json_response(200, Self::with_status(order.to_json_bytes(&value), 200))
+                }
                 Err((status, value)) => json_response(status, &value),
             },
         )
