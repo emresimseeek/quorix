@@ -36,7 +36,7 @@ jobs:
   build:
     name: Build candidate binary and image
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
@@ -302,7 +302,7 @@ jobs:
             -e DISABLE_INSTALL_DEMO_CONFIG=true \
             -e OPENSEARCH_JAVA_OPTS="-Xms1g -Xmx1g" \
             -p 127.0.0.1:19200:9200 \
-            opensearchproject/opensearch:3.10.1@sha256:02358b2be62b268a404a54581184d027ac0dfa8f875be15fe4c4fa3f8884f464
+            opensearchproject/opensearch:3.10.1@sha256:e4376b22e50c281676aba06a35eefcb28c6481d956ac751c71f2a4551eb4a108
 
           "$RUNNER_TEMP/bin/quorix" \
             -E network.host=127.0.0.1 \
