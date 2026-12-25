@@ -482,6 +482,9 @@ impl DfsNeedsRecorder {
     }
 }
 
+/// The fields, and the `(field, term)` pairs, whose statistics a query needs.
+pub type DfsNeeds = (Vec<String>, Vec<(String, Vec<u8>)>);
+
 /// Records every field and `(field, term)` whose statistics `query` reads on `segments`.
 pub fn collect_dfs_needs(
     query: &Query,
@@ -490,7 +493,7 @@ pub fn collect_dfs_needs(
     analyzers: &AnalyzerRegistry,
     options: QueryExecOptions,
     include_unfolded: bool,
-) -> QuorixResult<(Vec<String>, Vec<(String, Vec<u8>)>)> {
+) -> QuorixResult<DfsNeeds> {
     let recorder = RefCell::new(DfsNeedsRecorder::default());
     let mut shard_stats = ShardStatsView::from_segments(segments, sec).with_recorder(&recorder);
     shard_stats.bm25 = options.bm25;

@@ -130,10 +130,8 @@ impl ColumnInfo {
                     self.type_name = other.type_name;
                 }
             }
-            (Some(_), Some(_)) => {
-                if other.type_name < self.type_name {
-                    self.type_name = other.type_name;
-                }
+            (Some(_), Some(_)) if other.type_name < self.type_name => {
+                self.type_name = other.type_name;
             }
             _ => {}
         }

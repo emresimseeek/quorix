@@ -89,7 +89,13 @@ jobs:
         run: cargo deny check
 
       - name: Run Clippy
+        id: clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+      # The step above stops at the first crate with a finding; this one shows those of all crates.
+      - name: List the Clippy findings of all crates
+        if: failure() && steps.clippy.outcome == 'failure'
+        run: cargo clippy --workspace --all-targets --keep-going
 
       - name: Run workspace unit tests
         run: cargo nextest run --workspace --tests
