@@ -514,7 +514,8 @@ Answers were compared with OpenSearch 3.10.1; what still differs is listed in th
   ([#47](https://github.com/emresimseeek/quorix/issues/47)).
 - Side cases of finished features are collected in [#38](https://github.com/emresimseeek/quorix/issues/38).
 
-[Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.0.5...HEAD
+[Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.0.6...HEAD
+[1.0.6]: https://github.com/emresimseeek/quorix/compare/v1.0.5...v1.0.6
 [1.0.5]: https://github.com/emresimseeek/quorix/compare/v1.0.4...v1.0.5
 [1.0.4]: https://github.com/emresimseeek/quorix/compare/v1.0.3...v1.0.4
 [1.0.3]: https://github.com/emresimseeek/quorix/compare/v1.0.2...v1.0.3
