@@ -1052,10 +1052,15 @@ impl SingleNodeEngine {
                 }
             }
         }
+        let mut pending_dels: BTreeMap<SegmentUlid, (Vec<u32>, i64, i64)> = BTreeMap::new();
         for op in by_seq.into_values() {
             if i64::try_from(op.seq_no).is_ok_and(|seq| seq > committed_max_seq_no) {
-                self.replay_op(&shard, &op)?;
+                self.replay_op(&shard, &op, &mut pending_dels)?;
             }
+        }
+        if !pending_dels.is_empty() {
+            let mut guard = Self::lock(&shard);
+            Self::apply_recovered_segment_deletes(&shard, &mut guard, pending_dels)?;
         }
         if complete_holes {
             vmap.complete_holes();
@@ -1064,22 +1069,53 @@ impl SingleNodeEngine {
     }
 
     /// Replays one operation of the WAL into a restored shard without logging it again.
-    fn replay_op(&self, shard: &Arc<IndexShard>, op: &ReplicatedOp) -> QuorixResult<()> {
+    fn replay_op(
+        &self,
+        shard: &Arc<IndexShard>,
+        op: &ReplicatedOp,
+        pending_dels: &mut BTreeMap<SegmentUlid, (Vec<u32>, i64, i64)>,
+    ) -> QuorixResult<()> {
         let vmap = shard.pool.live_version_map();
         let seq_no = seq_of(op.seq_no)?;
+        if matches!(op.kind, OpKind::NoOp) {
+            vmap.note_seq_no(seq_no);
+            vmap.mark_seq_no_completed(seq_no);
+            return Ok(());
+        }
         let term = op.primary_term.max(1);
         let stamp = ReplicatedStamp {
             seq_no,
             version: (op.version > 0).then_some(op.version),
         };
         let mut guard = Self::lock(shard);
-        let seg_entry = Self::latest_recovered_segment_entry(&guard, &op.id);
+        let entries = Self::live_recovered_segment_entries(&guard, &op.id);
+        let best_idx = entries
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, (_, _, version, seq))| (*seq, *version))
+            .map(|(idx, _)| idx);
+        let seg_entry = best_idx.map(|idx| entries[idx]);
+        // A commit can include a newer segment without an older segment's withheld `.del` file;
+        // tombstone every older live copy even when the replayed op is already in the newest one.
+        if let Some(best_idx) = best_idx
+            && entries.len() > 1
+        {
+            let del_seq = entries[best_idx].3.max(seq_no.as_i64());
+            for (idx, &(ulid, doc_id, _, _)) in entries.iter().enumerate() {
+                if idx == best_idx {
+                    continue;
+                }
+                let slot = pending_dels
+                    .entry(ulid)
+                    .or_insert_with(|| (Vec::new(), i64::MAX, i64::MIN));
+                slot.0.push(doc_id);
+                slot.1 = slot.1.min(del_seq);
+                slot.2 = slot.2.max(del_seq);
+            }
+        }
         let in_segment = seg_entry.is_some_and(|(_, _, _, seg_seq)| seg_seq >= seq_no.as_i64());
         match &op.kind {
-            OpKind::NoOp => {
-                vmap.note_seq_no(seq_no);
-                vmap.mark_seq_no_completed(seq_no);
-            }
+            OpKind::NoOp => unreachable!(),
             _ if in_segment => {
                 vmap.note_seq_no(seq_no);
                 vmap.mark_seq_no_completed(seq_no);
@@ -1104,6 +1140,15 @@ impl SingleNodeEngine {
                 }
             }
             OpKind::Index { source, routing } => {
+                // Flush queued older-copy tombstones before `write_locked_inner` can refresh and
+                // commit a sequence number past them.
+                if !pending_dels.is_empty() {
+                    Self::apply_recovered_segment_deletes(
+                        shard,
+                        &mut guard,
+                        std::mem::take(pending_dels),
+                    )?;
+                }
                 self.write_locked_inner(
                     shard,
                     &mut guard,

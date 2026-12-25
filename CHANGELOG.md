@@ -20,6 +20,9 @@ New multi-shard indices are split into one engine per shard; during a rolling up
 
 - A document that was written twice before its segment was flushed could come back as a second, outdated hit after a crash
   or on a new replica. The older copy is now removed before the segment is stored.
+- After a crash, the version of a document from before its last change could come back beside the new one, so searches
+  found the document twice. The older version is now removed when the node starts, and copies that already hold such
+  documents are cleaned when their segments are merged (`POST /{index}/_forcemerge?max_num_segments=1` does it at once).
 - A write that waited while its primary moved to another node could be missing on a replica. The new primary now waits for
   such writes first.
 - A forwarded request whose caller has gone is no longer run afterwards, so a retried write is not overwritten by its

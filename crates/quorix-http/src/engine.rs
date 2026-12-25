@@ -5211,21 +5211,69 @@ impl SingleNodeEngine {
         Ok(())
     }
 
-    fn latest_recovered_segment_entry(
+    /// Returns every live segment entry for `id` across `state.segments` as
+    /// `(segment_ulid, doc_id, version, seq_no)`. Uses the cached Bloom filter per segment so
+    /// segments that do not hold `id` skip table parsing.
+    fn live_recovered_segment_entries(
         state: &ShardState,
         id: &str,
-    ) -> Option<(SegmentUlid, u32, u64, i64)> {
-        let sec = SecurityContext::unrestricted();
-        let mut best: Option<(SegmentUlid, u32, u64, i64)> = None;
+    ) -> Vec<(SegmentUlid, u32, u64, i64)> {
+        let privilege = quorix_common::InternalSystemPrivilege::acquire_audited_internal(
+            "quorix-http WAL replay version resolution",
+        );
+        let hash = quorix_index::id_index::hash_doc_id(id);
+        let mut found = Vec::new();
         for segment in &state.segments {
-            if let Some(found) = segment.reader.id_primary_index(&sec).lookup(id) {
-                let seq = found.seq_no.as_i64();
-                if best.is_none_or(|(_, _, _, prev)| seq > prev) {
-                    best = Some((segment.ulid, found.doc_id, found.version, seq));
-                }
+            if let Some(entry) = segment.reader.lookup_live_id(&privilege, id, hash) {
+                found.push((
+                    segment.ulid,
+                    entry.doc_id,
+                    entry.version,
+                    entry.seq_no.as_i64(),
+                ));
             }
         }
-        best
+        found
+    }
+
+    /// Applies batched tombstones discovered during WAL replay to the recovered segment live docs.
+    fn apply_recovered_segment_deletes(
+        shard: &IndexShard,
+        state: &mut ShardState,
+        pending_dels: BTreeMap<SegmentUlid, (Vec<u32>, i64, i64)>,
+    ) -> QuorixResult<()> {
+        if pending_dels.is_empty() {
+            return Ok(());
+        }
+        let mut changed = false;
+        for (ulid, (mut doc_ids, min_seq_no, max_seq_no)) in pending_dels {
+            let Some(entry) = state.segments.iter_mut().find(|s| s.ulid == ulid) else {
+                continue;
+            };
+            doc_ids.sort_unstable();
+            doc_ids.dedup();
+            let mut live = match entry.reader.live_docs() {
+                Some(existing) => (**existing).clone(),
+                None => LiveDocs::new_all_live(ulid, entry.doc_count).map_err(internal)?,
+            };
+            let mut deleted_any = false;
+            for doc_id in doc_ids {
+                deleted_any |= live.delete(doc_id).map_err(internal)?;
+            }
+            if deleted_any {
+                live.advance_del_gen().map_err(internal)?;
+                entry.reader = Arc::new(entry.reader.try_with_live_docs(Some(Arc::new(live)))?);
+                entry.del_floor = entry.del_floor.min(min_seq_no);
+                entry.del_max_seq = entry.del_max_seq.max(max_seq_no);
+                changed = true;
+            }
+        }
+        if changed {
+            state.commit_pending = true;
+            shard.has_unrefreshed_writes.store(true, Ordering::Release);
+            Self::publish_readers(shard, state);
+        }
+        Ok(())
     }
 
     /// The copy to write `name` to, created when the index does not exist. Called outside all
