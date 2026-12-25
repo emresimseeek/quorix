@@ -455,6 +455,7 @@ impl ConnectionPool {
         &self,
         peer: &NodeId,
         identity: &HelloIdentity,
+        class: CallClass,
         method: &str,
         timeout: Duration,
         keep: &(dyn Fn(&[u8]) -> bool + Send + Sync),
@@ -478,8 +479,7 @@ impl ConnectionPool {
             let deadline = tokio::time::Instant::now() + timeout;
             match tokio::time::timeout_at(deadline, connection.open_bi()).await {
                 Ok(Ok((send, recv))) => {
-                    let request =
-                        NodeCallRequest::new(CallClass::Bulk, method, Vec::new(), timeout);
+                    let request = NodeCallRequest::new(class, method, Vec::new(), timeout);
                     match run_client_call(
                         CallRead::Quic(recv),
                         CallWrite::Quic(send),
@@ -1224,7 +1224,35 @@ impl QuicTransport {
     ) {
         self.search_pool.drop_peer(peer).await;
         self.bulk_pool
-            .drop_peer_unless(peer, &self.identity, method, timeout, &keep)
+            .drop_peer_unless(peer, &self.identity, CallClass::Bulk, method, timeout, &keep)
+            .await;
+    }
+
+    /// Closes the search connection to `peer` and probes its existing control and bulk
+    /// connections with `method` (control first, so a bulk drop cannot send `CopyFailed` over a
+    /// doomed control connection). Any pooled connection that is dead or does not satisfy `keep`
+    /// is closed immediately so state changes (such as `CopyFailed`) and replication calls do not
+    /// wait for the control idle timeout after a peer restart.
+    pub async fn drop_connections_unless(
+        &self,
+        peer: &NodeId,
+        method: &str,
+        timeout: Duration,
+        keep: impl Fn(&[u8]) -> bool + Send + Sync,
+    ) {
+        self.search_pool.drop_peer(peer).await;
+        self.control_pool
+            .drop_peer_unless(
+                peer,
+                &self.identity,
+                CallClass::Control,
+                method,
+                timeout,
+                &keep,
+            )
+            .await;
+        self.bulk_pool
+            .drop_peer_unless(peer, &self.identity, CallClass::Bulk, method, timeout, &keep)
             .await;
     }
 

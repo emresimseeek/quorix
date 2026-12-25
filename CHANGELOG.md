@@ -35,6 +35,10 @@ New multi-shard indices are split into one engine per shard; during a rolling up
 - A forwarded request whose caller has gone is no longer run afterwards, so a retried write is not overwritten by its
   first attempt.
 - When a node restarts, requests that already run on a connection to it are no longer cut off.
+- When the node that manages the cluster was killed and came back at once, the other nodes kept using their old connection
+  to it for up to a minute. Copies on that node missed the writes of that moment for so long, although the cluster was
+  green, and writes to their shards waited. The old connection is now closed at once, and a copy that is found behind is
+  taken out and built again.
 - `_stats?level=shards` shows on a replica that it is one, with its own counters, and the real global checkpoint.
 - SQL and PPL table names (quoted with backticks or double quotes, joins, subqueries, `UNION`, `DESCRIBE`, `source=`,
   `index=`, `join`, `lookup`, `append`) now resolve through the search index expression resolver: aliases with

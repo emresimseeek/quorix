@@ -652,3 +652,133 @@ fn replicate_batch_drops_each_shards_permit_as_soon_as_it_finishes() {
     assert!(low_dropped.load(Ordering::Acquire));
     assert!(high_dropped.load(Ordering::Acquire));
 }
+
+struct NoopPermitHook {
+    mode: std::sync::Mutex<NoopHookMode>,
+    timeouts: std::sync::Mutex<Vec<(ShardKey, Option<std::time::Duration>)>>,
+    replicated: std::sync::Mutex<Vec<(ShardKey, usize, usize)>>,
+    permits_live: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+enum NoopHookMode {
+    Unavailable,
+    NotPrimary,
+    Open,
+}
+
+impl crate::replication::ReplicationHook for NoopPermitHook {
+    fn begin_write(
+        &self,
+        _uuid: &IndexUuid,
+        _index: &str,
+        _wait_for_active_shards: Option<&str>,
+    ) -> QuorixResult<crate::replication::WritePermit> {
+        Ok(crate::replication::WritePermit {
+            term: 1,
+            guard: Box::new(()),
+        })
+    }
+
+    fn begin_write_shard(
+        &self,
+        key: ShardKey,
+        index: &str,
+        _wait_for_active_shards: Option<&str>,
+        timeout: Option<std::time::Duration>,
+    ) -> QuorixResult<crate::replication::WritePermit> {
+        self.timeouts.lock().expect("lock").push((key, timeout));
+        match *self.mode.lock().expect("mode") {
+            NoopHookMode::Unavailable => Err(QuorixError::UnavailableShards {
+                index: index.to_owned(),
+                index_uuid: Some(key.uuid.to_string()),
+                shard: Some(ShardId::new(key.shard)),
+                reason: "promoting".to_owned(),
+            }),
+            NoopHookMode::NotPrimary => Err(QuorixError::Replication {
+                fault: ReplicationFault::NotPrimary,
+                reason: "not primary".to_owned(),
+            }),
+            NoopHookMode::Open => {
+                self.permits_live.fetch_add(1, Ordering::AcqRel);
+                Ok(crate::replication::WritePermit {
+                    term: 1,
+                    guard: Box::new(LivePermitGuard(Arc::clone(&self.permits_live))),
+                })
+            }
+        }
+    }
+
+    fn replicate(&self, batch: OpBatch) -> QuorixResult<crate::replication::ShardAck> {
+        let held = self.permits_live.load(Ordering::Acquire);
+        self.replicated
+            .lock()
+            .expect("lock")
+            .push((batch.key, batch.ops.len(), held));
+        Ok(crate::replication::ShardAck::single())
+    }
+}
+
+#[test]
+fn pending_noops_acquire_non_blocking_permit_and_respect_faults() {
+    let engine = SingleNodeEngine::new().expect("engine");
+    let uuid = engine
+        .create_index(
+            "idx",
+            br#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#,
+        )
+        .expect("idx")
+        .uuid;
+    let key = ShardKey::whole(uuid);
+    let shard = engine.shard_by_key(key).expect("shard");
+    let permits_live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hook = Arc::new(NoopPermitHook {
+        mode: std::sync::Mutex::new(NoopHookMode::Unavailable),
+        timeouts: std::sync::Mutex::new(Vec::new()),
+        replicated: std::sync::Mutex::new(Vec::new()),
+        permits_live: Arc::clone(&permits_live),
+    });
+    engine
+        .set_replication_hook(Arc::clone(&hook) as Arc<dyn crate::replication::ReplicationHook>)
+        .expect("set hook");
+
+    let noop = |seq_no| ReplicatedOp {
+        seq_no,
+        primary_term: 1,
+        version: 0,
+        id: String::new(),
+        kind: OpKind::NoOp,
+    };
+
+    // Blocked/promoting shard leaves the queued no-op untouched.
+    shard.repl.lock_noops().push(noop(0));
+    engine.pending_noops.fetch_add(1, Ordering::AcqRel);
+    drop(engine.replicate_batch(WriteBatch::default()));
+    assert_eq!(shard.repl.lock_noops().len(), 1);
+    assert_eq!(engine.pending_noops.load(Ordering::Acquire), 1);
+    assert!(hook.replicated.lock().expect("lock").is_empty());
+
+    // Open shard acquires a non-blocking permit, replicates the no-op under it, and releases it.
+    *hook.mode.lock().expect("mode") = NoopHookMode::Open;
+    drop(engine.replicate_batch(WriteBatch::default()));
+    assert!(shard.repl.lock_noops().is_empty());
+    assert_eq!(engine.pending_noops.load(Ordering::Acquire), 0);
+    assert_eq!(*hook.replicated.lock().expect("lock"), vec![(key, 1, 1)]);
+    assert_eq!(permits_live.load(Ordering::Acquire), 0);
+
+    // Losing primary drops queued no-ops and decrements pending_noops without replicating.
+    *hook.mode.lock().expect("mode") = NoopHookMode::NotPrimary;
+    shard.repl.lock_noops().push(noop(1));
+    engine.pending_noops.fetch_add(1, Ordering::AcqRel);
+    drop(engine.replicate_batch(WriteBatch::default()));
+    assert!(shard.repl.lock_noops().is_empty());
+    assert_eq!(engine.pending_noops.load(Ordering::Acquire), 0);
+    assert_eq!(hook.replicated.lock().expect("lock").len(), 1);
+    assert_eq!(
+        *hook.timeouts.lock().expect("lock"),
+        vec![
+            (key, Some(std::time::Duration::ZERO)),
+            (key, Some(std::time::Duration::ZERO)),
+            (key, Some(std::time::Duration::ZERO)),
+        ]
+    );
+}

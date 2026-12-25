@@ -654,7 +654,7 @@ fn term_lost_error(index: &str) -> QuorixError {
 }
 
 /// Runs `work`, returning [`term_lost_error`] immediately if `tracker` stops serving `term`.
-async fn wait_for_term_or<T>(
+pub(super) async fn wait_for_term_or<T>(
     tracker: &ShardTracker,
     term: u64,
     index: &str,

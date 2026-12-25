@@ -114,16 +114,11 @@ impl PeerBook {
         if self.restarted(node, state_version) {
             let expected = node.process_id.clone();
             self.transport
-                .drop_data_connections_unless(
-                    &node.id,
-                    METHOD_PING,
-                    PEER_PROBE_TIMEOUT,
-                    move |bytes| {
-                        decode::<PingReply>(bytes).is_ok_and(|reply| {
-                            !expected.is_empty() && reply.node.process_id == expected
-                        })
-                    },
-                )
+                .drop_connections_unless(&node.id, METHOD_PING, PEER_PROBE_TIMEOUT, move |bytes| {
+                    decode::<PingReply>(bytes).is_ok_and(|reply| {
+                        !expected.is_empty() && reply.node.process_id == expected
+                    })
+                })
                 .await;
         }
         let known = self

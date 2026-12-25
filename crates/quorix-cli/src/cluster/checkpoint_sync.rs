@@ -7,13 +7,15 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
+use quorix_common::{NodeId, QuorixError};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 use super::apply_frames::{ApplyHead, send_frames};
 use super::copy_outcomes::{CopyReport, settle};
 use super::engine_port::ShardEngineOps;
 use super::repl_wire::index_ref_for_placement;
-use super::replicator::Replicator;
+use super::replicator::{Replicator, wait_for_term_or};
 use super::tracker::{NO_CHECKPOINT, ShardTracker};
 
 /// What is known about the global checkpoint that the copies of one index have been sent.
@@ -159,9 +161,50 @@ impl Replicator {
                 Err(_) => return false,
             }
         }
+        let lagging = lagging_below_global(&reports, targets.global_checkpoint);
         let verdict = settle(tracker, reports);
         if verdict.higher_term.is_some() {
             tracker.suspend();
+            return false;
+        }
+        if !lagging.is_empty() {
+            let mut changes = tracker.subscribe();
+            let deadline = Instant::now() + self.settings.write_timeout;
+            let key = tracker.key();
+            for (node, error) in lagging {
+                self.core.logger.warn(
+                    "replication",
+                    "copy_failed",
+                    &[
+                        ("index", tracker.name()),
+                        ("node", node.as_str()),
+                        ("error", &error.to_string()),
+                    ],
+                );
+                let version = match wait_for_term_or(
+                    tracker,
+                    targets.term,
+                    tracker.name(),
+                    &mut changes,
+                    self.commit_copy_failed_at(key, &node, targets.term, deadline),
+                )
+                .await
+                {
+                    Ok(version) => version,
+                    Err(err) => {
+                        if tracker.serves_term(targets.term) {
+                            tracker.suspend();
+                            self.core.logger.warn(
+                                "replication",
+                                "copy_failure_not_committed",
+                                &[("index", tracker.name()), ("error", &err.to_string())],
+                            );
+                        }
+                        return false;
+                    }
+                };
+                tracker.mark_failed(&node, version);
+            }
             return false;
         }
         if !verdict.failed.is_empty() {
@@ -189,9 +232,32 @@ impl Replicator {
     }
 }
 
+fn lagging_below_global(reports: &[CopyReport], global: i64) -> Vec<(NodeId, QuorixError)> {
+    if global < 0 {
+        return Vec::new();
+    }
+    reports
+        .iter()
+        .filter(|report| report.in_sync)
+        .filter_map(|report| match &report.result {
+            Ok(reply) if !reply.buffered && reply.local_checkpoint < global => Some((
+                report.node.clone(),
+                QuorixError::ServiceUnavailable {
+                    reason: format!(
+                        "copy local checkpoint [{}] is behind primary global checkpoint [{global}]",
+                        reply.local_checkpoint
+                    ),
+                },
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cluster::repl_wire::ApplyReply;
 
     #[test]
     fn the_sent_value_only_rises_and_one_task_runs_at_a_time() {
@@ -204,5 +270,47 @@ mod tests {
         assert!(!sync.claim());
         sync.release();
         assert!(sync.claim());
+    }
+
+    #[test]
+    fn lagging_in_sync_copy_below_global_checkpoint_is_flagged() {
+        let node = |s: &str| NodeId::new(s).expect("node id");
+        let reply = |local: i64, buffered: bool| {
+            Ok(ApplyReply {
+                local_checkpoint: local,
+                buffered,
+                ..ApplyReply::default()
+            })
+        };
+        let reports = vec![
+            CopyReport {
+                node: node("behind"),
+                in_sync: true,
+                joining: false,
+                result: reply(10, false),
+            },
+            CopyReport {
+                node: node("equal"),
+                in_sync: true,
+                joining: false,
+                result: reply(12, false),
+            },
+            CopyReport {
+                node: node("buffering"),
+                in_sync: true,
+                joining: false,
+                result: reply(-1, true),
+            },
+            CopyReport {
+                node: node("recovering"),
+                in_sync: false,
+                joining: false,
+                result: reply(5, false),
+            },
+        ];
+        assert!(lagging_below_global(&reports, -1).is_empty());
+        let flagged = lagging_below_global(&reports, 12);
+        assert_eq!(flagged.len(), 1);
+        assert_eq!(flagged[0].0, node("behind"));
     }
 }

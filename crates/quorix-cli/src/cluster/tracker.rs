@@ -751,12 +751,24 @@ impl ShardTracker {
     }
 
     /// Notes the version of the state that holds the `CopyFailed` of `node`, committed after the
-    /// tracker found the copy lost.
-    pub fn failure_committed(&self, node: &NodeId, state_version: u64) {
+    /// tracker found the copy lost. Returns `false` when the tracker already applied a state at or
+    /// past `state_version` while `u64::MAX` still holds the copy out of `in_sync`; the caller
+    /// must re-check whether the copy is still listed in sync and commit `CopyFailed` again.
+    #[must_use]
+    pub fn failure_committed(&self, node: &NodeId, state_version: u64) -> bool {
         let mut inner = self.lock();
-        if let Some(until) = inner.failed.get_mut(node) {
-            *until = state_version;
+        let current_version = inner.state_version;
+        let Some(until) = inner.failed.get_mut(node) else {
+            return true;
+        };
+        if *until != u64::MAX {
+            return true;
         }
+        if current_version != 0 && state_version <= current_version {
+            return false;
+        }
+        *until = state_version;
+        true
     }
 
     /// Copies that the state lists in sync although they missed an operation: the caller commits
@@ -867,9 +879,13 @@ impl ShardTracker {
     /// Counts a copy as failed from now on: it gets no operations and does not hold the global
     /// checkpoint back. The state shows it once `CopyFailed` is committed. Returns the new
     /// global checkpoint when it rose. `state_version` is the version of the state that holds the
-    /// `CopyFailed` change.
+    /// `CopyFailed` change. A stale version already applied by the tracker is ignored so it
+    /// cannot evict a copy that recovered later or reset a newly started recovery.
     pub fn mark_failed(&self, node: &NodeId, state_version: u64) -> Option<i64> {
         let mut inner = self.lock();
+        if inner.state_version != 0 && state_version <= inner.state_version {
+            return None;
+        }
         inner.in_sync.remove(node);
         inner.failed.insert(node.clone(), state_version);
         inner.joining.remove(node);
@@ -1597,5 +1613,57 @@ mod tests {
         assert_eq!(tracker.phase(), Phase::Idle);
         assert_eq!(tracker.record_primary_checkpoint(25), None);
         assert_eq!(tracker.global_checkpoint(), 10);
+    }
+
+    #[test]
+    fn stale_mark_failed_does_not_evict_recovered_copy_or_reset_started_recovery() {
+        let tracker = active(&["a", "b"], &[]);
+        tracker.record_primary_checkpoint(20);
+        // CopyStarted already moved `b` back into `in_sync` at state_version 8.
+        tracker.apply_state(&alloc(2, "a", &["a", "b"], &[]), 8);
+        assert_eq!(tracker.mark_failed(&node("b"), 7), None);
+        assert_eq!(tracker.in_sync_copies(), vec![(node("b"), NO_CHECKPOINT)]);
+        assert_eq!(tracker.global_checkpoint(), 10);
+
+        // At equal state_version (7), a stale failure must not reset a Started/joining recovery.
+        let rec = active(&["a"], &["b"]);
+        rec.apply_state(&alloc(2, "a", &["a"], &["b"]), 7);
+        rec.add_recovering_target(&node("b")).expect("start");
+        rec.record_checkpoint(&node("b"), 14);
+        assert!(rec.begin_join(&node("b"), 2));
+        assert_eq!(rec.mark_failed(&node("b"), 7), None);
+        let recovering = rec.recovering_copies();
+        assert_eq!(recovering.len(), 1);
+        assert_eq!(recovering[0].0, node("b"));
+        assert_eq!(recovering[0].1.phase, RecoveryPhase::Started);
+        assert_eq!(recovering[0].1.local_checkpoint, 14);
+        assert_eq!(rec.targets().joining, vec![node("b")]);
+    }
+
+    #[test]
+    fn stale_failure_committed_preserves_version_and_requests_retry_when_behind() {
+        let tracker = active(&["a", "b"], &[]);
+        tracker.record_primary_checkpoint(20);
+        // Concrete failed version is never overwritten by a later/stale commit report.
+        assert_eq!(tracker.mark_failed(&node("b"), 9), Some(20));
+        assert!(tracker.failure_committed(&node("b"), 7));
+        assert!(!tracker.targets().in_sync.contains(&node("b")));
+        // State version 8 is still below the recorded concrete version 9.
+        tracker.apply_state(&alloc(2, "a", &["a", "b"], &[]), 8);
+        assert!(!tracker.targets().in_sync.contains(&node("b")));
+
+        // With `u64::MAX` held out of `in_sync`, a stale committed version returns false and
+        // leaves `u64::MAX` intact so the caller retries while `b` is still listed in sync.
+        let retry = active(&["a", "b"], &[]);
+        retry.record_primary_checkpoint(20);
+        assert_eq!(retry.mark_failed(&node("b"), u64::MAX), Some(20));
+        retry.apply_state(&alloc(2, "a", &["a", "b"], &[]), 8);
+        assert!(!retry.failure_committed(&node("b"), 7));
+        assert!(!retry.failure_committed(&node("b"), 8));
+        assert!(!retry.targets().in_sync.contains(&node("b")));
+        assert!(retry.failure_committed(&node("b"), 9));
+        // Version 9 clears the held failure once applied.
+        retry.apply_state(&alloc(2, "a", &["a", "b"], &[]), 9);
+        assert!(retry.targets().in_sync.contains(&node("b")));
     }
 }

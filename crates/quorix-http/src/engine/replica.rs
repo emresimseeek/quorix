@@ -576,8 +576,41 @@ impl SingleNodeEngine {
                 .cloned()
                 .collect();
             for shard in shards {
+                if shard.repl.lock_noops().is_empty() {
+                    continue;
+                }
+                let took_permit = if let std::collections::btree_map::Entry::Vacant(entry) =
+                    permits.entry(shard.key)
+                {
+                    match hook.begin_write_shard(shard.key, &shard.name, None, Some(Duration::ZERO))
+                    {
+                        Ok(permit) => {
+                            entry.insert(permit);
+                            true
+                        }
+                        Err(QuorixError::Replication {
+                            fault: ReplicationFault::NotPrimary,
+                            ..
+                        }) => {
+                            let dropped = std::mem::take(&mut *shard.repl.lock_noops());
+                            if !dropped.is_empty() {
+                                self.pending_noops
+                                    .fetch_sub(dropped.len(), Ordering::AcqRel);
+                            }
+                            continue;
+                        }
+                        // Leave no-ops queued while this shard is promoting, blocked, or suspended;
+                        // a later batch will flush them under a live write guard.
+                        Err(_) => continue,
+                    }
+                } else {
+                    false
+                };
                 let noops = std::mem::take(&mut *shard.repl.lock_noops());
                 if noops.is_empty() {
+                    if took_permit {
+                        permits.remove(&shard.key);
+                    }
                     continue;
                 }
                 self.pending_noops.fetch_sub(noops.len(), Ordering::AcqRel);

@@ -31,7 +31,9 @@ use super::repl_wire::{
     RecoveryReleaseRequest, RecoveryStartReply, RecoveryStartRequest, index_ref_for_placement,
     require_shard_for_placement,
 };
-use super::tracker::{NO_CHECKPOINT, Phase, ShardTracker, TrackerRefusal, Trackers, WriteBlock};
+use super::tracker::{
+    NO_CHECKPOINT, Phase, RecoveryPhase, ShardTracker, TrackerRefusal, Trackers, WriteBlock,
+};
 
 /// Sources a node serves at the same time, at most.
 const MAX_SOURCES: usize = 256;
@@ -85,7 +87,7 @@ struct Entry<T> {
 
 impl<T> Entry<T> {
     /// The primary of the handle still serves it: same term, writing, and the copy is still
-    /// listed as recovering.
+    /// recovering in the `Started` phase (receiving live operations).
     fn serves(&self) -> bool {
         self.tracker.phase() == Phase::Active
             && self.tracker.term() == self.term
@@ -93,7 +95,7 @@ impl<T> Entry<T> {
                 .tracker
                 .recovering_copies()
                 .iter()
-                .any(|(node, _)| *node == self.target)
+                .any(|(node, copy)| *node == self.target && copy.phase == RecoveryPhase::Started)
     }
 }
 
@@ -908,6 +910,23 @@ mod tests {
             ..IndexAllocation::default()
         };
         tracker.apply_state(&synced, 2);
+        assert_eq!(sources.touch(&id, now).err(), Some(Gone::Invalid));
+        assert_eq!(sources.len(), 0);
+    }
+
+    #[test]
+    fn a_handle_ends_when_its_target_leaves_started_phase() {
+        let index = uuid();
+        let tracker = active_tracker(index);
+        let sources: Sources<u32> = Sources::new();
+        let now = StdInstant::now();
+        tracker.add_recovering_target(&node("b")).expect("added");
+        let id = sources
+            .register(key_of(index), 2, node("b"), Arc::clone(&tracker), 7, now)
+            .expect("registered");
+        assert!(sources.touch(&id, now).is_ok());
+        // Cancelling moves the copy from Started back to Listed; the source must stop serving.
+        tracker.cancel_recovering_target(&node("b"));
         assert_eq!(sources.touch(&id, now).err(), Some(Gone::Invalid));
         assert_eq!(sources.len(), 0);
     }
