@@ -3709,9 +3709,12 @@ impl<'de> QueryParser<'de> {
                 }
                 // The feature values are not cached here, so both settings answer alike.
                 "cache" => {
-                    let flag = this
-                        .parse_bool_value()
-                        .map_err(|_| this.error("[sltr] failed to parse field [cache]"))?;
+                    let flag = this.parse_bool_value().map_err(|_| QuorixError::Parsing {
+                        reason: "[sltr] failed to parse field [cache]".to_owned(),
+                        line: None,
+                        col: None,
+                        cause: None,
+                    })?;
                     request.cache = Some(flag);
                 }
                 "boost" => boost = this.parse_f32_finite("boost")?,

@@ -476,6 +476,15 @@ fn op_reroute(
     }
     // Copies of an index are placed whole: `move` and `cancel` work on the copy of the index
     // that is on a node, whatever shard number the command names.
+    // Without `explain`, check every command with a dry run first so a later refusal applies
+    // nothing.
+    if !explain {
+        for command in &commands {
+            if let Err(reason) = run_command(engine, command, true) {
+                return Err(QuorixError::IllegalArgument { reason });
+            }
+        }
+    }
     let verdicts: Vec<Result<String, String>> = commands
         .iter()
         .map(|command| run_command(engine, command, dry_run))
