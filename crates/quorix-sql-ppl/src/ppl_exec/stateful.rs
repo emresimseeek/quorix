@@ -16,7 +16,9 @@ use datafusion::execution::TaskContext;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
 };
-use quorix_common::{BreakerKind, CircuitBreakerRegistry, MemoryReservation, QuorixError};
+use quorix_common::{
+    BreakerKind, CircuitBreakerRegistry, MemoryReservation, QuorixError, QuorixResult,
+};
 
 use crate::ppl::ast::{LookupOutputMode, PplJoinType};
 use crate::ppl::ir::{PplIrAggExpr, PplIrExpr, PplIrGroupExpr};

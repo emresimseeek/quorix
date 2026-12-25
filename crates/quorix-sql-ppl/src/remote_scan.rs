@@ -853,7 +853,7 @@ pub fn align_batch_to_schema_with_index(
         return RecordBatch::try_new_with_options(
             Arc::clone(target),
             columns,
-            &datafusion::arrow::record_batch::RecordBatchOptions::new().with_row_count(rows),
+            &datafusion::arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(rows)),
         )
         .map_err(|e| {
             DataFusionError::ArrowError(Box::new(e), Some("schema alignment failed".to_owned()))
@@ -2641,7 +2641,7 @@ mod tests {
 
     #[test]
     fn timestamp_to_text_formats_utc_with_optional_fraction() {
-        use datafusion::arrow::array::TimestampMillisecondArray;
+        use datafusion::arrow::array::{Array as _, TimestampMillisecondArray};
 
         let col: ArrayRef = Arc::new(
             TimestampMillisecondArray::from(vec![

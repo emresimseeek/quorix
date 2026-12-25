@@ -1779,7 +1779,8 @@ fn build_record_batch(
         return RecordBatch::try_new_with_options(
             Arc::clone(schema),
             Vec::new(),
-            &datafusion::arrow::record_batch::RecordBatchOptions::new().with_row_count(docs.len()),
+            &datafusion::arrow::record_batch::RecordBatchOptions::new()
+                .with_row_count(Some(docs.len())),
         )
         .map_err(|e| {
             DataFusionError::ArrowError(
