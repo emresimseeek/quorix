@@ -71,9 +71,14 @@ pub struct ClusterNode {
 /// finished by the primary.
 pub const PLACEMENT_VERSION: u32 = 1;
 
-/// The highest placement version this build understands: per-shard allocation units.
+/// The highest placement version that enables per-shard allocation units (1.0.6).
 /// Nodes report it only when [`SPLIT_INDICES_ENABLED`] is on.
 pub const SHARD_PLACEMENT_VERSION: u32 = 2;
+
+/// Placement version for preserved primary terms on restore/takeover and `RaisePrimaryTerm`
+/// healing (1.0.7+). Kept separate from [`SHARD_PLACEMENT_VERSION`] so 1.0.6 nodes never see
+/// version-3 deltas or fields.
+pub const PRIMARY_TERM_PLACEMENT_VERSION: u32 = 3;
 
 /// Switch enabling split-index placement version reporting and per-shard engines for new indices.
 pub const SPLIT_INDICES_ENABLED: bool = true;
@@ -82,7 +87,7 @@ pub const SPLIT_INDICES_ENABLED: bool = true;
 #[must_use]
 pub const fn reported_placement_version(split_indices: bool) -> u32 {
     if split_indices {
-        SHARD_PLACEMENT_VERSION
+        PRIMARY_TERM_PLACEMENT_VERSION
     } else {
         PLACEMENT_VERSION
     }
@@ -1395,22 +1400,42 @@ impl ClusterState {
         self.nodes.len() > 1 || self.placement_version > 0
     }
 
-    /// Builds the metadata of a whole (single-unit) index from this state.
-    ///
-    /// Never reads [`SPLIT_INDICES_ENABLED`]: only explicit split deltas pass `force_split = true`
-    /// to [`Self::new_index_metadata_with_layout`].
-    pub(crate) fn new_index_metadata(
+    pub(super) fn validate_primary_terms(
         &self,
-        uuid: IndexUuid,
-        name: String,
-        settings: IndexSettings,
-        mapping: IndexMapping,
-    ) -> Arc<IndexMetadata> {
-        self.new_index_metadata_with_layout(uuid, name, settings, mapping, false)
+        name: &str,
+        settings: &IndexSettings,
+        force_split: bool,
+        primary_terms: &[u64],
+    ) -> QuorixResult<()> {
+        if primary_terms.is_empty() {
+            return Ok(());
+        }
+        if self.is_clustered_state() && self.placement_version < PRIMARY_TERM_PLACEMENT_VERSION {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "initial primary terms for [{name}] require placement version [{PRIMARY_TERM_PLACEMENT_VERSION}], cluster runs [{}]",
+                    self.placement_version
+                ),
+            });
+        }
+        let unit_count = if force_split && settings.number_of_shards > 1 {
+            settings.number_of_shards as usize
+        } else {
+            1
+        };
+        if primary_terms.len() != unit_count {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "initial primary terms for [{name}] has length {}, expected {unit_count}",
+                    primary_terms.len()
+                ),
+            });
+        }
+        Ok(())
     }
 
     /// Builds the metadata of a new index, optionally forcing per-shard layout (e.g. when
-    /// restoring a split-index snapshot).
+    /// restoring a split-index snapshot) and seeding per-unit primary terms before allocation.
     pub(crate) fn new_index_metadata_with_layout(
         &self,
         uuid: IndexUuid,
@@ -1418,6 +1443,7 @@ impl ClusterState {
         mut settings: IndexSettings,
         mapping: IndexMapping,
         force_split: bool,
+        initial_primary_terms: &[u64],
     ) -> Arc<IndexMetadata> {
         let unit_count = if force_split && settings.number_of_shards > 1 {
             settings.number_of_shards
@@ -1425,17 +1451,24 @@ impl ClusterState {
             1
         };
         let extra_len = (unit_count - 1) as usize;
-        let none = IndexAllocation::default();
+        let seed_for = |unit: usize| IndexAllocation {
+            primary_term: initial_primary_terms.get(unit).copied().unwrap_or(0),
+            ..IndexAllocation::default()
+        };
         let (allocation, shard_allocations) =
             match self.planner(&self.nodes, &self.data_order, &self.indices) {
                 Planner::Legacy(_) if self.data_order.is_empty() => {
-                    (none.clone(), vec![none; extra_len])
+                    let alloc = seed_for(0);
+                    let extra = (1..unit_count as usize).map(seed_for).collect();
+                    (alloc, extra)
                 }
                 Planner::Legacy(mut placement) => {
-                    let alloc = placement.reconcile(&none, settings.number_of_replicas);
+                    let alloc = placement.reconcile(&seed_for(0), settings.number_of_replicas);
                     let mut extra = Vec::with_capacity(extra_len);
-                    for _ in 1..unit_count {
-                        extra.push(placement.reconcile(&none, settings.number_of_replicas));
+                    for unit in 1..unit_count as usize {
+                        extra.push(
+                            placement.reconcile(&seed_for(unit), settings.number_of_replicas),
+                        );
                     }
                     (alloc, extra)
                 }
@@ -1449,10 +1482,11 @@ impl ClusterState {
                         &settings.extra,
                     );
                     settings.number_of_replicas = subject.replicas;
-                    let alloc = placement.reconcile(&subject, &none, &none);
+                    let empty = IndexAllocation::default();
+                    let alloc = placement.reconcile(&subject, &empty, &seed_for(0));
                     let mut extra = Vec::with_capacity(extra_len);
-                    for _ in 1..unit_count {
-                        extra.push(placement.reconcile(&subject, &none, &none));
+                    for unit in 1..unit_count as usize {
+                        extra.push(placement.reconcile(&subject, &empty, &seed_for(unit)));
                     }
                     (alloc, extra)
                 }
@@ -2263,7 +2297,7 @@ impl ClusterState {
         if version <= self.placement_version {
             return Ok(self.unchanged_transition(delta));
         }
-        if version > SHARD_PLACEMENT_VERSION {
+        if version > PRIMARY_TERM_PLACEMENT_VERSION {
             return Err(QuorixError::IllegalArgument {
                 reason: format!("placement version [{version}] is not known to this node"),
             });
@@ -2475,6 +2509,52 @@ impl ClusterState {
             next_state.replanned()
         };
         Ok(self.changed_transition(next_state, delta))
+    }
+
+    /// Raises the primary term of `shard` to at least `primary_term` when `node_id` is its
+    /// current primary. Repeat-safe when the state already holds that term or higher.
+    pub(super) fn apply_raise_primary_term(
+        &self,
+        index_uuid: IndexUuid,
+        shard: u32,
+        node_id: NodeId,
+        primary_term: u64,
+    ) -> QuorixResult<StateTransition> {
+        if self.placement_version < PRIMARY_TERM_PLACEMENT_VERSION {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "raising primary term requires placement version [{PRIMARY_TERM_PLACEMENT_VERSION}], cluster runs [{}]",
+                    self.placement_version
+                ),
+            });
+        }
+        let delta = ClusterStateDelta::RaisePrimaryTerm {
+            index_uuid,
+            shard,
+            node_id: node_id.clone(),
+            primary_term,
+        };
+        let Some(meta) = self.indices.get(&index_uuid) else {
+            return Err(index_not_found(index_uuid));
+        };
+        let Some(alloc) = meta.unit_allocation(shard) else {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("shard [{shard}] does not exist in index [{}]", meta.name),
+            });
+        };
+        if alloc.primary.as_ref() != Some(&node_id) {
+            return Err(conflicting_unit(
+                meta,
+                shard,
+                format!("node [{node_id}] is not the primary of shard [{shard}]"),
+            ));
+        }
+        if primary_term <= alloc.primary_term {
+            return Ok(self.unchanged_transition(delta));
+        }
+        let mut next = alloc.clone();
+        next.primary_term = primary_term;
+        self.index_unit_transition(meta, shard, meta.settings.number_of_replicas, next, delta)
     }
 
     /// Rolls a converting index back to a whole index when no copy has finished converting yet.

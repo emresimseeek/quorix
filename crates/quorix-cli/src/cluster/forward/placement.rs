@@ -1130,6 +1130,7 @@ mod tests {
                 settings: IndexSettings::new(2, 0),
                 mapping: IndexMapping::default(),
                 shards: Vec::new(),
+                primary_terms: Vec::new(),
             })
             .unwrap()
             .next_state;
@@ -1206,6 +1207,7 @@ mod tests {
                     settings: IndexSettings::new(shards, 0),
                     mapping: IndexMapping::default(),
                     shards: Vec::new(),
+                    primary_terms: Vec::new(),
                 })
                 .unwrap()
                 .next_state;
@@ -1283,6 +1285,7 @@ mod tests {
                     settings: IndexSettings::new(2, 0),
                     mapping: IndexMapping::default(),
                     shards: Vec::new(),
+                    primary_terms: Vec::new(),
                 })
                 .unwrap()
                 .next_state;
@@ -1539,6 +1542,7 @@ mod tests {
                     settings: IndexSettings::new(shards, replicas),
                     mapping: IndexMapping::default(),
                     shards: Vec::new(),
+                    primary_terms: Vec::new(),
                 })
                 .unwrap()
                 .next_state;
@@ -1639,6 +1643,7 @@ mod tests {
                 settings: IndexSettings::new(1, 1),
                 mapping: IndexMapping::default(),
                 shards: Vec::new(),
+                primary_terms: Vec::new(),
             })
             .unwrap()
             .next_state;
@@ -1673,6 +1678,7 @@ mod tests {
                     settings: IndexSettings::new(shards, replicas),
                     mapping: IndexMapping::default(),
                     shards: Vec::new(),
+                    primary_terms: Vec::new(),
                 })
                 .unwrap()
                 .next_state;
@@ -1766,6 +1772,7 @@ mod tests {
                 settings: IndexSettings::new(2, 1),
                 mapping: IndexMapping::default(),
                 shards: Vec::new(),
+                primary_terms: Vec::new(),
             })
             .unwrap()
             .next_state;

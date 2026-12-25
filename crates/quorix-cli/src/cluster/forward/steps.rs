@@ -2197,6 +2197,7 @@ mod tests {
                 settings: IndexSettings::new(3, 1),
                 mapping: IndexMapping::default(),
                 shards: Vec::new(),
+                primary_terms: Vec::new(),
             })
             .expect("create")
             .next_state;
@@ -2289,6 +2290,7 @@ mod tests {
                 settings: IndexSettings::new(2, 1),
                 mapping: IndexMapping::default(),
                 shards: Vec::new(),
+                primary_terms: Vec::new(),
             })
             .expect("create")
             .next_state;

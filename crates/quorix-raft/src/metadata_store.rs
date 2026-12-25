@@ -19,7 +19,7 @@ use openraft::type_config::async_runtime::WatchReceiver;
 use openraft::{Config, Raft};
 use quorix_common::{
     ApplyOutcome, BoxFuture, ClusterState, ClusterStateDelta, IndexUuid, MetadataStore,
-    QuorixError, QuorixResult, SHARD_PLACEMENT_VERSION, SPLIT_INDICES_ENABLED,
+    QuorixError, QuorixResult, SPLIT_INDICES_ENABLED,
 };
 use quorix_storage::StorageIo;
 use tokio::sync::{Mutex, RwLock, watch};
@@ -726,19 +726,7 @@ impl<S: StorageIo> MetadataStore for OpenRaftMetadataStore<S> {
             // Refuse unknown placement versions and shard-layout deltas before they enter the
             // Raft log.
             let max_known = quorix_common::reported_placement_version(SPLIT_INDICES_ENABLED);
-            let required = match &delta {
-                ClusterStateDelta::SetPlacementVersion { version, .. } => Some(*version),
-                ClusterStateDelta::ConvertLayout { .. }
-                | ClusterStateDelta::ConversionReady { .. }
-                | ClusterStateDelta::RollbackConvertLayout { .. }
-                | ClusterStateDelta::CreateSplitIndex { .. }
-                | ClusterStateDelta::CreateSplitDataStream { .. }
-                | ClusterStateDelta::RolloverSplitDataStream { .. } => {
-                    Some(SHARD_PLACEMENT_VERSION)
-                }
-                _ => None,
-            };
-            if let Some(version) = required
+            if let Some(version) = delta.required_placement_version()
                 && version > max_known
             {
                 return Err(QuorixError::IllegalArgument {

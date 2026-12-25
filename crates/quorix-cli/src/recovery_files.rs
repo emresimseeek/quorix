@@ -151,6 +151,14 @@ fn latest_commit(dir: &Path, shard_uuid: [u8; 16]) -> QuorixResult<Option<(Vec<u
     Ok(None)
 }
 
+/// Primary term of the newest valid commit in `dir`, or `0` when there is none.
+pub(crate) fn latest_commit_primary_term(dir: &Path, shard_uuid: [u8; 16]) -> u64 {
+    latest_commit(dir, shard_uuid)
+        .ok()
+        .flatten()
+        .map_or(0, |(_, meta)| meta.primary_term.as_u64())
+}
+
 /// A pinned commit of a live copy.
 pub(crate) struct DiskCommitPin {
     dir: PathBuf,

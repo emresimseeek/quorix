@@ -487,6 +487,7 @@ fn converting_layout_does_not_create_empty_units_or_start_recoveries() {
             settings: quorix_common::IndexSettings::new(2, 0),
             mapping: quorix_common::IndexMapping::default(),
             shards: Vec::new(),
+            primary_terms: Vec::new(),
         })
         .expect("create solo");
     let solo_meta = store
@@ -518,6 +519,7 @@ fn converting_layout_does_not_create_empty_units_or_start_recoveries() {
             settings: quorix_common::IndexSettings::new(2, 1),
             mapping: quorix_common::IndexMapping::default(),
             shards: Vec::new(),
+            primary_terms: Vec::new(),
         })
         .expect("create pair");
     let pair_meta = store

@@ -290,10 +290,10 @@ curl -XPOST 'localhost:9200/{index}/_convert_shards?wait_for_completion=true'
 During a rolling upgrade from 1.0.5 or older, nothing is split and `_convert_shards` is refused while any
 known node (including a down node, until forgotten after `index.unassigned.node_left.delayed_timeout`) still
 reports an older placement version. Once every known node runs 1.0.6 or newer, the cluster switches to
-placement version 2 automatically (`placement_version_set` in the log). **There is no way back to 1.0.5 or
+placement version 3 automatically (`placement_version_set` in the log); split indices need version 2, restores
+that keep the primary term of their shards need version 3. **There is no way back to 1.0.5 or
 older after that switch**: older binaries are refused when joining and will not start on cluster state or
-snapshots written after the switch. Take a snapshot before upgrading; a restored index can need a
-restart of its node before it accepts writes, see [#116](https://github.com/emresimseeek/quorix/issues/116). A converted index can only return to
+snapshots written after the switch. Take a snapshot before upgrading. A converted index can only return to
 a single-unit layout by reindexing, shrinking, or restoring a snapshot taken before conversion.
 
 **Standalone nodes:** Without a cluster, 1.0.6 splits new indices and data streams with `number_of_shards > 1`

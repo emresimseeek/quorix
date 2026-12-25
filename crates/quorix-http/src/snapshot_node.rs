@@ -157,9 +157,15 @@ async fn restore_call(
     {
         files.push(SnapshotFileRef::from_value(f)?);
     }
-    // The node learns of the new index from the cluster state; its files go in once it has it.
+    // The node learns of the new index from the cluster state; a restored index with term > 1
+    // has no empty local unit created beforehand, so wait for cluster state rather than the shard.
     let mut waited = Duration::ZERO;
-    while !engine.has_local_shard(target_key) {
+    while engine
+        .store
+        .current_state()
+        .index_by_uuid(&target_key.uuid)
+        .is_none()
+    {
         if waited >= COPY_WAIT {
             return Err(SnapshotError::Store(format!(
                 "index [{name}] shard [{shard}] did not appear on this node"

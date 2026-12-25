@@ -416,6 +416,7 @@ async fn upgraded_102_indices_templates_and_clone_keep_working() {
             settings: legacy_settings,
             mapping: legacy_mapping,
             shards: Vec::new(),
+            primary_terms: Vec::new(),
         })
         .await
         .expect("seed old_idx");

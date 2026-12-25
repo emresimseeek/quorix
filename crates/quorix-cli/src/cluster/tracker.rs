@@ -1389,6 +1389,7 @@ mod tests {
                 settings: quorix_common::IndexSettings::default(),
                 mapping: Default::default(),
                 shards: Vec::new(),
+                primary_terms: Vec::new(),
             })
             .expect("create")
             .next_state;

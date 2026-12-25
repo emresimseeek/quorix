@@ -3139,6 +3139,7 @@ mod tests {
                     settings: IndexSettings::new(2, 0),
                     mapping: IndexMapping::default(),
                     shards: Vec::new(),
+                    primary_terms: Vec::new(),
                 })
                 .unwrap()
                 .next_state;

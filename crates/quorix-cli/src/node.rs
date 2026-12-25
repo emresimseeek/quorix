@@ -408,6 +408,16 @@ impl QuorixNode {
                 .is_none_or(|alloc| without_other_copies(alloc, &node_id));
             let (segments, records) =
                 restore_local_index(&engine, &persistence, &index_name, key, complete_holes)?;
+            // Standalone has no promoter; keep the reopened shard term at least at state term.
+            if !clustered
+                && let Some(state_term) = cluster_state
+                    .index_by_uuid(&key.uuid)
+                    .and_then(|meta| meta.unit_allocation(key.shard))
+                    .map(|alloc| alloc.primary_term)
+                && state_term > 1
+            {
+                engine.set_primary_term_of(key, state_term)?;
+            }
             recovered_segments += segments;
             replayed_wal_records += records;
             recovered_indices += 1;
@@ -1252,6 +1262,7 @@ mod bind_tests {
                 settings: quorix_common::IndexSettings::new(2, 0),
                 mapping: quorix_common::IndexMapping::default(),
                 shards: Vec::new(),
+                primary_terms: Vec::new(),
             })
             .expect("create legacy whole index");
         engine.apply_cluster_state().expect("apply");

@@ -52,6 +52,7 @@ async fn three_node_cluster_replicates_all_deltas_and_converges() {
             settings: IndexSettings::default(),
             mapping: IndexMapping::default(),
             shards: Vec::new(),
+            primary_terms: Vec::new(),
         })
         .await
         .expect("CreateIndex");
@@ -160,6 +161,7 @@ async fn three_node_cluster_replicates_all_deltas_and_converges() {
             settings: IndexSettings::default(),
             mapping: IndexMapping::default(),
             shards: Vec::new(),
+            primary_terms: Vec::new(),
         })
         .await
         .expect("CreateDataStream");
@@ -172,6 +174,7 @@ async fn three_node_cluster_replicates_all_deltas_and_converges() {
             settings: IndexSettings::default(),
             mapping: IndexMapping::default(),
             shards: Vec::new(),
+            primary_terms: Vec::new(),
         })
         .await
         .expect("RolloverDataStream");
@@ -369,6 +372,7 @@ async fn snapshot_and_reopen_preserves_cluster_state() {
             settings: IndexSettings::default(),
             mapping: IndexMapping::default(),
             shards: Vec::new(),
+            primary_terms: Vec::new(),
         })
         .await
         .expect("CreateIndex");

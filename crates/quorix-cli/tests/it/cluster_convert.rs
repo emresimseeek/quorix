@@ -26,6 +26,7 @@ async fn three_node_cluster_writes_converts_and_counts_every_acked_document() {
             settings: IndexSettings::new(3, 2),
             mapping: IndexMapping::default(),
             shards: Vec::new(),
+            primary_terms: Vec::new(),
         })
         .expect("create legacy whole index");
     let _primary = cluster.wait_in_sync("conv", 3).await;

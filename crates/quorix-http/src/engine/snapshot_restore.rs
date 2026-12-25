@@ -23,6 +23,7 @@ impl SingleNodeEngine {
         body: &[u8],
         stream: Option<&RestoredStream<'_>>,
         split: bool,
+        primary_terms: Vec<u64>,
     ) -> QuorixResult<Arc<IndexMetadata>> {
         validate_index_name(name)?;
         let mut mapping = parse_create_index_mapping_lenient(name, body)?;
@@ -43,9 +44,9 @@ impl SingleNodeEngine {
             // Preserve the snapshot layout verbatim: unsplit snapshots always restore as one unit
             // even if `SPLIT_INDICES_ENABLED` is turned on later.
             let metadata = if split {
-                self.create_split_index_with(name, mapping, settings)?
+                self.create_split_index_with(name, mapping, settings, primary_terms)?
             } else {
-                self.create_whole_index_with(name, mapping, settings)?
+                self.create_whole_index_with(name, mapping, settings, primary_terms)?
             };
             if let Some(aliases) = parse_inline_aliases(body)? {
                 let actions: Vec<AliasAction> = aliases
@@ -88,6 +89,7 @@ impl SingleNodeEngine {
                 backing_uuid: uuid,
                 settings,
                 mapping,
+                primary_terms,
             },
             None => ClusterStateDelta::CreateDataStream {
                 data_stream: DataStreamMetadata {
@@ -104,6 +106,7 @@ impl SingleNodeEngine {
                 settings,
                 mapping,
                 shards: Vec::new(),
+                primary_terms,
             },
             Some(existing) if split => ClusterStateDelta::RolloverSplitDataStream {
                 name: stream.name.to_owned(),
@@ -112,6 +115,7 @@ impl SingleNodeEngine {
                 new_backing_uuid: uuid,
                 settings,
                 mapping,
+                primary_terms,
             },
             Some(existing) => ClusterStateDelta::RolloverDataStream {
                 name: stream.name.to_owned(),
@@ -121,6 +125,7 @@ impl SingleNodeEngine {
                 settings,
                 mapping,
                 shards: Vec::new(),
+                primary_terms,
             },
         };
         self.store
@@ -162,7 +167,7 @@ impl SingleNodeEngine {
         crate::plugin_index_settings::extract_plugin_index_settings(body, &mut settings.extra);
         let registry = self.build_index_analyzer_registry(&settings.extra)?;
         self.validate_mapping_analyzers(name, &mapping, &registry)?;
-        self.create_split_index_with(name, mapping, settings)
+        self.create_split_index_with(name, mapping, settings, Vec::new())
     }
 
     /// Decides at proposal time whether a newly created index or backing index should be split.
@@ -177,6 +182,7 @@ impl SingleNodeEngine {
         name: &str,
         mapping: IndexMapping,
         settings: IndexSettings,
+        primary_terms: Vec<u64>,
     ) -> QuorixResult<Arc<IndexMetadata>> {
         crate::index_settings::validate_new_index(name, &mapping, &settings)?;
         if let Some(existing) = self.store.current_state().index_by_name(name) {
@@ -202,6 +208,7 @@ impl SingleNodeEngine {
                 settings,
                 mapping,
                 shards: Vec::new(),
+                primary_terms,
             })
             .map_err(normalize_mapping_limit_error)?;
         self.apply_cluster_state()?;
@@ -218,6 +225,7 @@ impl SingleNodeEngine {
         name: &str,
         mapping: IndexMapping,
         settings: IndexSettings,
+        primary_terms: Vec<u64>,
     ) -> QuorixResult<Arc<IndexMetadata>> {
         crate::index_settings::validate_new_index(name, &mapping, &settings)?;
         if let Some(existing) = self.store.current_state().index_by_name(name) {
@@ -242,6 +250,7 @@ impl SingleNodeEngine {
                 name: name.to_owned(),
                 settings,
                 mapping,
+                primary_terms,
             })
             .map_err(normalize_mapping_limit_error)?;
         self.apply_cluster_state()?;

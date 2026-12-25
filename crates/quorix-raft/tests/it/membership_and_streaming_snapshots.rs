@@ -74,6 +74,7 @@ fn make_create_index_delta(i: u64) -> ClusterStateDelta {
         settings: meta.settings,
         mapping: meta.mapping,
         shards: meta.shards.to_vec(),
+        primary_terms: Vec::new(),
     }
 }
 

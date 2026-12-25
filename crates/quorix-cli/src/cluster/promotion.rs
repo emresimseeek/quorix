@@ -99,6 +99,8 @@ pub struct Promoter {
     pub settings: ReplicationSettings,
     /// The promotion that runs for a shard unit: its term and the way to stop it.
     running: Mutex<HashMap<ShardKey, (u64, AbortHandle)>>,
+    /// Term-raise proposals that heal stuck indices whose commit term exceeds cluster state.
+    raising: Mutex<HashMap<ShardKey, (u64, AbortHandle)>>,
 }
 
 impl Promoter {
@@ -120,6 +122,7 @@ impl Promoter {
             runtime,
             settings,
             running: Mutex::new(HashMap::new()),
+            raising: Mutex::new(HashMap::new()),
         })
     }
 
@@ -137,6 +140,13 @@ impl Promoter {
                         let _ = self
                             .engine
                             .shard_set_global_checkpoint(tracker.key(), global);
+                    }
+                    if self.core.state().placement_version
+                        >= quorix_common::PRIMARY_TERM_PLACEMENT_VERSION
+                        && let Ok(own) = self.engine.shard_checkpoints(tracker.key())
+                        && own.primary_term > tracker.term()
+                    {
+                        self.start_term_raise(&tracker, own.primary_term);
                     }
                     self.replicator.spawn_stale_failures(&tracker);
                     self.replicator.spawn_checkpoint_sync(&tracker);
@@ -172,6 +182,73 @@ impl Promoter {
         if let Some((_, handle)) = self.lock().remove(key) {
             handle.abort();
         }
+        if let Some((_, handle)) = self
+            .raising
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(key)
+        {
+            handle.abort();
+        }
+    }
+
+    fn start_term_raise(self: &Arc<Self>, tracker: &Arc<ShardTracker>, target_term: u64) {
+        let key = tracker.key();
+        let mut raising = self.raising.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((running_term, handle)) = raising.get(&key) {
+            if *running_term >= target_term && !handle.is_finished() {
+                return;
+            }
+            handle.abort();
+        }
+        let this = Arc::clone(self);
+        let tracker = Arc::clone(tracker);
+        let task = self.runtime.spawn(async move {
+            let mut pause = RETRY_FIRST;
+            while tracker.phase() == Phase::Active
+                && tracker.term() < target_term
+                && !this.core.is_shutting_down()
+                && this.core.state().placement_version
+                    >= quorix_common::PRIMARY_TERM_PLACEMENT_VERSION
+            {
+                match this.propose_term_raise(key, target_term).await {
+                    Ok(()) => break,
+                    Err(err) => {
+                        this.core.logger.warn(
+                            "promotion",
+                            "raise_term_failed",
+                            &[
+                                ("index", tracker.name()),
+                                ("shard", &key.shard.to_string()),
+                                ("target_term", &target_term.to_string()),
+                                ("error", &err.to_string()),
+                            ],
+                        );
+                        tokio::time::sleep(pause).await;
+                        pause = (pause * 2).min(RETRY_LONGEST);
+                    }
+                }
+            }
+            let mut raising = this.raising.lock().unwrap_or_else(|p| p.into_inner());
+            if raising.get(&key).is_some_and(|(t, _)| *t == target_term) {
+                raising.remove(&key);
+            }
+        });
+        raising.insert(key, (target_term, task.abort_handle()));
+    }
+
+    async fn propose_term_raise(&self, key: ShardKey, target_term: u64) -> QuorixResult<()> {
+        let delta = ClusterStateDelta::RaisePrimaryTerm {
+            index_uuid: key.uuid,
+            shard: key.shard,
+            node_id: self.core.node_id.clone(),
+            primary_term: target_term,
+        };
+        self.core
+            .raft
+            .apply_delta_at_leader(delta, &self.core.forwarder, self.settings.copy_call_timeout)
+            .await
+            .map(|_| ())
     }
 
     fn forget(&self, key: &ShardKey, term: u64) {
@@ -275,6 +352,27 @@ impl Promoter {
                     key.shard
                 ),
             });
+        }
+        // A copy restored by an older version can carry a commit term above cluster state.
+        // Raise cluster state first so primary writes and replicas agree on the term.
+        if let Ok(own) = self
+            .with_engine(move |engine| engine.shard_checkpoints(key))
+            .await
+            && own.primary_term > term
+            && self.core.state().placement_version >= quorix_common::PRIMARY_TERM_PLACEMENT_VERSION
+        {
+            self.core.logger.info(
+                "promotion",
+                "raising_primary_term",
+                &[
+                    ("index", tracker.name()),
+                    ("shard", &key.shard.to_string()),
+                    ("state_term", &term.to_string()),
+                    ("copy_term", &own.primary_term.to_string()),
+                ],
+            );
+            self.propose_term_raise(key, own.primary_term).await?;
+            return Err(superseded(tracker.name()));
         }
         self.with_engine(move |engine| engine.shard_set_primary_term(key, term))
             .await?;

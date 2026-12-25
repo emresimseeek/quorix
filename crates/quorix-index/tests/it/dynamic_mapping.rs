@@ -75,6 +75,7 @@ fn create_store_with_index(
         settings: IndexSettings::new(1, 0),
         mapping,
         shards: Vec::new(),
+        primary_terms: Vec::new(),
     }))
     .expect("create index");
     store

@@ -102,6 +102,7 @@ pub async fn open(
             settings,
             node_id,
             state_dir: state_dir.to_path_buf(),
+            path_data: config.path_data.clone(),
             storage,
             cluster_uuid,
             tls,

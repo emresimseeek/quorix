@@ -50,6 +50,7 @@ async fn bulk_atomic_partial_apply_leaks_zero_phantom_fields_across_three_nodes(
             settings: IndexSettings::default(),
             mapping: IndexMapping::default(),
             shards: Vec::new(),
+            primary_terms: Vec::new(),
         })
         .await
         .expect("CreateIndex");
@@ -188,6 +189,7 @@ async fn total_fields_limit_rejects_overflowing_group_atomically() {
             settings,
             mapping: IndexMapping::default(),
             shards: Vec::new(),
+            primary_terms: Vec::new(),
         })
         .await
         .expect("CreateIndex");
@@ -370,6 +372,7 @@ async fn plane2_wal_frame_waits_on_mapping_version_barrier_and_times_out_when_mi
             settings: IndexSettings::default(),
             mapping: IndexMapping::default(),
             shards: Vec::new(),
+            primary_terms: Vec::new(),
         })
         .await
         .expect("CreateIndex");

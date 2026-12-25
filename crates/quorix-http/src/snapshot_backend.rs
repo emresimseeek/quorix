@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use hyper::body::Bytes;
 use quorix_common::{
-    BoxFuture, IndexSettingsUpdate, IndexUuid, NodeId, QuorixError, SHARD_PLACEMENT_VERSION,
-    ShardKey,
+    BoxFuture, IndexSettingsUpdate, IndexUuid, NodeId, PRIMARY_TERM_PLACEMENT_VERSION, QuorixError,
+    SHARD_PLACEMENT_VERSION, ShardKey,
 };
 use quorix_plugins::{
     RestoreNote, RestoreSink, RestoredIndexData, ShardFile, SnapshotClusterBackend,
@@ -288,7 +288,20 @@ pub(crate) async fn restore_local_unit(
         .recovery_target_of(&meta, unit)
         .map_err(|e| store_error(&e))?;
     let mut sink = TargetSink { target };
-    restore_files(repo, commit, files, &mut sink).await
+    restore_files(repo, commit, files, &mut sink).await?;
+    // A standalone node has no promoter, so align the shard term with the allocated state term.
+    if !engine.cluster().is_clustered() {
+        let state_term = meta
+            .unit_allocation(unit)
+            .unwrap_or(&meta.allocation)
+            .primary_term;
+        if state_term > 1 {
+            engine
+                .set_primary_term_of(ShardKey::new(meta.uuid, unit), state_term)
+                .map_err(|e| store_error(&e))?;
+        }
+    }
+    Ok(())
 }
 
 struct UnitRestore<'a> {
@@ -636,28 +649,58 @@ impl EngineSnapshotBackend {
         let name = &data.target_name;
         let began = now_millis();
         let stream = data.data_stream.as_ref();
-        if self.engine.exists_index(name) {
-            let closed = self
+        let unit_count = if data.is_split {
+            data.shard_count.max(1)
+        } else {
+            1
+        };
+        let mut primary_terms: Vec<u64> = (0..unit_count)
+            .map(|u| data.primary_terms.get(u).copied().unwrap_or(1).max(1))
+            .collect();
+        let closed_existing = if self.engine.exists_index(name) {
+            let meta = self
                 .engine
                 .get_index_metadata(name)
-                .is_ok_and(|m| is_index_closed(&m));
-            if !closed || stream.is_some() {
+                .map_err(|e| store_error(&e))?;
+            if !is_index_closed(&meta) || stream.is_some() {
                 return Err(SnapshotError::Store(open_index_message(name)));
             }
-            self.engine
-                .delete_index(name)
-                .map_err(|e| store_error(&e))?;
+            for (unit, slot) in primary_terms.iter_mut().enumerate() {
+                let u = u32::try_from(unit).unwrap_or(0);
+                let closed_term = meta
+                    .unit_allocation(u)
+                    .unwrap_or(&meta.allocation)
+                    .primary_term;
+                *slot = (*slot).max(closed_term);
+            }
+            true
+        } else {
+            false
+        };
+        if primary_terms.iter().all(|&t| t <= 1) {
+            primary_terms.clear();
         }
         let stored: Value =
             serde_json::from_str(&data.settings_json).unwrap_or_else(|_| Value::Object(Map::new()));
         let clustered = self.engine.cluster().is_clustered();
-        if data.is_split && clustered {
+        if clustered {
             let version = self.engine.store.current_state().placement_version;
-            if version < SHARD_PLACEMENT_VERSION {
+            if !primary_terms.is_empty() && version < PRIMARY_TERM_PLACEMENT_VERSION {
+                let max_term = primary_terms.iter().copied().max().unwrap_or(1);
+                return Err(SnapshotError::Store(format!(
+                    "cannot restore index [{name}] because its primary term [{max_term}] requires all cluster nodes to be upgraded first; upgrade all nodes to 1.0.7 or newer, then restore the index again"
+                )));
+            }
+            if data.is_split && version < SHARD_PLACEMENT_VERSION {
                 return Err(SnapshotError::Store(format!(
                     "cannot restore split index [{name}] into a cluster running placement version [{version}]; requires version [{SHARD_PLACEMENT_VERSION}]"
                 )));
             }
+        }
+        if closed_existing {
+            self.engine
+                .delete_index(name)
+                .map_err(|e| store_error(&e))?;
         }
         let mut settings = stored
             .get("settings")
@@ -707,6 +750,7 @@ impl EngineSnapshotBackend {
                 body.as_bytes(),
                 restored_stream.as_ref(),
                 data.is_split,
+                primary_terms,
             )
             .map_err(|e| store_error(&e))?;
         if let Some(ds) = stream {

@@ -309,6 +309,7 @@ fn disable_objects_survives_metadata_reload_and_put_mapping() {
                 settings: IndexSettings::new(1, 0),
                 mapping,
                 shards: Vec::new(),
+                primary_terms: Vec::new(),
             })
             .expect("create index");
         let existing = store

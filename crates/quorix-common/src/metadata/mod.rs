@@ -46,8 +46,8 @@ mod tests;
 
 pub use cluster::{
     ClusterNode, CopyMove, IndexAllocation, MAX_CLUSTER_NODES, PLACEMENT_VERSION,
-    SHARD_PLACEMENT_VERSION, SPLIT_INDICES_ENABLED, reported_placement_version,
-    should_split_new_index, should_split_new_index_with,
+    PRIMARY_TERM_PLACEMENT_VERSION, SHARD_PLACEMENT_VERSION, SPLIT_INDICES_ENABLED,
+    reported_placement_version, should_split_new_index, should_split_new_index_with,
 };
 pub use local_wal::{LocalWalMetadataStore, WalRecoveryStats};
 pub use state::{

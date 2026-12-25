@@ -255,6 +255,7 @@ pub fn create_index_delta(i: u64) -> ClusterStateDelta {
         settings: IndexSettings::default(),
         mapping: IndexMapping::default(),
         shards: Vec::new(),
+        primary_terms: Vec::new(),
     }
 }
 

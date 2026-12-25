@@ -132,6 +132,8 @@ pub struct ClusterCore {
     pub membership_lock: tokio::sync::Mutex<()>,
     /// The state directory of the node.
     pub state_dir: std::path::PathBuf,
+    /// Data directories of the node (for reading standalone shard commits during takeover).
+    pub path_data: Vec<std::path::PathBuf>,
     /// Uuid that this node gives to a cluster it founds.
     pub own_cluster_uuid: IndexUuid,
     base_node: ClusterNode,
@@ -151,6 +153,8 @@ pub struct CoreInput {
     pub node_id: NodeId,
     /// `_state` directory of the first data path.
     pub state_dir: std::path::PathBuf,
+    /// Data directories of the node.
+    pub path_data: Vec<std::path::PathBuf>,
     /// Storage backend for the Raft files.
     pub storage: Arc<NativeStorageIo>,
     /// Cluster uuid of this node's own state.
@@ -180,6 +184,7 @@ impl ClusterCore {
             settings,
             node_id,
             state_dir,
+            path_data,
             storage,
             cluster_uuid,
             tls,
@@ -297,6 +302,7 @@ impl ClusterCore {
             heard_leader: AtomicBool::new(false),
             membership_lock: tokio::sync::Mutex::new(()),
             state_dir,
+            path_data,
             own_cluster_uuid: cluster_uuid,
             base_node,
             http_addr: OnceLock::new(),
@@ -566,6 +572,7 @@ mod tests {
                 settings: IndexSettings::new(1, 0),
                 mapping: IndexMapping::default(),
                 shards: Vec::new(),
+                primary_terms: Vec::new(),
             },
         );
         assert!(!primaries_missing(&joined, None, &me), "no index is here");

@@ -1048,6 +1048,7 @@ impl Simulator {
                 settings: IndexSettings::default(),
                 mapping: IndexMapping::default(),
                 shards: Vec::new(),
+                primary_terms: Vec::new(),
             },
             _ => ClusterStateDelta::PutMappingDelta(PutMappingDelta::new(
                 uuid_from_u64(1),
@@ -1750,6 +1751,7 @@ fn create_base_index_command(proposal_id: u64) -> SimCommand {
             settings: IndexSettings::default(),
             mapping: IndexMapping::default(),
             shards: Vec::new(),
+            primary_terms: Vec::new(),
         }),
     }
 }
@@ -1882,6 +1884,7 @@ fn decode_wal_entry(bytes: &[u8]) -> Option<LogEntry> {
                         settings: IndexSettings::default(),
                         mapping: IndexMapping::default(),
                         shards: Vec::new(),
+                        primary_terms: Vec::new(),
                     }
                 }
                 2 => {

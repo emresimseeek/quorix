@@ -567,6 +567,7 @@ pub(crate) mod tests {
             settings: IndexSettings::new(2, replicas),
             mapping: IndexMapping::default(),
             shards: Vec::new(),
+            primary_terms: Vec::new(),
         };
         Arc::new(state.apply_delta_pure(delta).unwrap().next_state)
     }

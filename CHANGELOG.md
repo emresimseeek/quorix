@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.0.6] - 2026-12-25
 
-New multi-shard indices are split into one engine per shard; during a rolling upgrade, nothing is split until every node runs 1.0.6 and the cluster switches to placement version 2. **After that switch, there is no way back to 1.0.5 or older** except restoring a snapshot taken before the upgrade, so take a snapshot first. A standalone node splits new multi-shard indices immediately, and 1.0.5 refuses to start on that data directory afterwards.
+New multi-shard indices are split into one engine per shard; during a rolling upgrade, nothing is split until every node runs 1.0.6 and the cluster switches to placement version 3. **After that switch, there is no way back to 1.0.5 or older** except restoring a snapshot taken before the upgrade, so take a snapshot first. A standalone node splits new multi-shard indices immediately, and 1.0.5 refuses to start on that data directory afterwards.
 
 ### Added
 
@@ -18,6 +18,7 @@ New multi-shard indices are split into one engine per shard; during a rolling up
 
 ### Fixed
 
+- Restored indices whose original index had changed its primary refused writes and never built replicas because they started at primary term 1 ([#116](https://github.com/emresimseeek/quorix/issues/116)). Stuck indices heal automatically after all nodes are upgraded.
 - A document that was written twice before its segment was flushed could come back as a second, outdated hit after a crash
   or on a new replica. The older copy is now removed before the segment is stored.
 - After a crash, the version of a document from before its last change could come back beside the new one, so searches
@@ -508,9 +509,6 @@ First release of Quorix, a Rust server compatible with the OpenSearch 3.10.1 RES
 Answers were compared with OpenSearch 3.10.1; what still differs is listed in the open issues. The main points:
 
 - Indices created before 1.0.6 stay unsplit until `POST /{index}/_convert_shards` is run in a cluster at placement version 2, and merged searches over indices on different nodes support the common options only ([#1](https://github.com/emresimseeek/quorix/issues/1)).
-- In a cluster, an index restored from a snapshot refuses writes and builds no replicas when the original index had
-  changed its primary, for example after a node restart. Restart the node that holds the restored copy, once for each
-  change ([#116](https://github.com/emresimseeek/quorix/issues/116)).
 - `POST /_cluster/reroute` supports `move` and `cancel`, not `allocate_replica`, `allocate_stale_primary`, or `allocate_empty_primary` yet ([#115](https://github.com/emresimseeek/quorix/issues/115)).
 - If `_split`, `_shrink`, or `_clone` is interrupted before it finishes, the target index stays blocked for reads and writes; delete it and run the operation again.
 - `date_histogram` and `histogram` ignore an `order` by a sub-aggregation

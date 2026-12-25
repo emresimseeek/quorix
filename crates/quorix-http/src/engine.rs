@@ -4876,6 +4876,7 @@ impl SingleNodeEngine {
                 name: name.to_owned(),
                 settings,
                 mapping,
+                primary_terms: Vec::new(),
             }
         } else {
             ClusterStateDelta::CreateIndex {
@@ -4884,6 +4885,7 @@ impl SingleNodeEngine {
                 settings,
                 mapping,
                 shards: Vec::new(),
+                primary_terms: Vec::new(),
             }
         };
         self.store
@@ -5411,6 +5413,7 @@ impl SingleNodeEngine {
                 backing_uuid,
                 settings,
                 mapping,
+                primary_terms: Vec::new(),
             }
         } else {
             ClusterStateDelta::CreateDataStream {
@@ -5419,6 +5422,7 @@ impl SingleNodeEngine {
                 settings,
                 mapping,
                 shards: Vec::new(),
+                primary_terms: Vec::new(),
             }
         };
         self.store
@@ -5568,6 +5572,7 @@ impl SingleNodeEngine {
                     new_backing_uuid,
                     settings,
                     mapping,
+                    primary_terms: Vec::new(),
                 }
             } else {
                 ClusterStateDelta::RolloverDataStream {
@@ -5578,6 +5583,7 @@ impl SingleNodeEngine {
                     settings,
                     mapping,
                     shards: Vec::new(),
+                    primary_terms: Vec::new(),
                 }
             };
             self.store

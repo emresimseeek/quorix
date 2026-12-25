@@ -655,6 +655,7 @@ async fn node_holding_only_unit_two_refuses_other_units_and_serves_reads() {
         settings: IndexSettings::new(3, 0),
         mapping,
         shards: Vec::new(),
+        primary_terms: Vec::new(),
     })
     .expect("create");
 

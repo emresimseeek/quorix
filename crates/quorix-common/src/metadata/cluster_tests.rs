@@ -3,10 +3,11 @@
 use std::collections::BTreeSet;
 
 use super::{
-    ClusterNode, ClusterState, ClusterStateDelta, IndexAllocation, IndexMapping, IndexMetadata,
-    IndexSettings, IndexSettingsUpdate, PLACEMENT_VERSION, SHARD_PLACEMENT_VERSION,
-    SPLIT_INDICES_ENABLED, ShardState, cluster::derive_shards_units, reported_placement_version,
-    should_split_new_index, should_split_new_index_with,
+    ClusterNode, ClusterState, ClusterStateDelta, DataStreamMetadata, IndexAllocation,
+    IndexMapping, IndexMetadata, IndexSettings, IndexSettingsUpdate, PLACEMENT_VERSION,
+    PRIMARY_TERM_PLACEMENT_VERSION, SHARD_PLACEMENT_VERSION, SPLIT_INDICES_ENABLED, ShardState,
+    cluster::derive_shards_units, reported_placement_version, should_split_new_index,
+    should_split_new_index_with,
 };
 use crate::error::QuorixError;
 use crate::ids::{IndexUuid, NodeId};
@@ -92,6 +93,7 @@ fn create(state: &ClusterState, byte: u8, replicas: u32) -> ClusterState {
             settings: IndexSettings::new(1, replicas),
             mapping: IndexMapping::default(),
             shards: Vec::new(),
+            primary_terms: Vec::new(),
         },
     )
 }
@@ -418,6 +420,7 @@ fn repeat_safe_flags_match_what_a_second_application_does() {
         settings: IndexSettings::new(1, 0),
         mapping: IndexMapping::default(),
         shards: Vec::new(),
+        primary_terms: Vec::new(),
     };
     assert!(create_again.is_repeat_safe());
     let again = state.apply_delta_pure(create_again).expect("create twice");
@@ -431,6 +434,7 @@ fn repeat_safe_flags_match_what_a_second_application_does() {
         settings: IndexSettings::new(1, 0),
         mapping: IndexMapping::default(),
         shards: Vec::new(),
+        primary_terms: Vec::new(),
     };
     assert!(matches!(
         state.apply_delta_pure(other),
@@ -563,6 +567,7 @@ fn random_delta(rng: &mut Rng, state: &ClusterState, next_index: &mut u8) -> Clu
                 settings: IndexSettings::new(1, rng.below(3) as u32),
                 mapping: IndexMapping::default(),
                 shards: Vec::new(),
+                primary_terms: Vec::new(),
             }
         }
         7 if !uuids.is_empty() => ClusterStateDelta::UpdateSettings {
@@ -1013,6 +1018,7 @@ fn create_with(
             settings,
             mapping: IndexMapping::default(),
             shards: Vec::new(),
+            primary_terms: Vec::new(),
         },
     )
 }
@@ -1249,6 +1255,7 @@ fn index_filters_limits_and_enable_switches_decide_where_copies_go() {
             },
             mapping: IndexMapping::default(),
             shards: Vec::new(),
+            primary_terms: Vec::new(),
         },
     );
     assert_eq!(alloc(&wide, 5).1, None);
@@ -1421,6 +1428,7 @@ fn planning_a_thousand_indices_on_fifty_nodes_stays_cheap() {
                 settings: IndexSettings::new(1, 1),
                 mapping: IndexMapping::default(),
                 shards: Vec::new(),
+                primary_terms: Vec::new(),
             },
         );
     }
@@ -1711,6 +1719,7 @@ fn replanning_5000_indices_on_5_nodes() {
         settings: IndexSettings::new(1, 1),
         mapping: IndexMapping::default(),
         shards: Vec::new(),
+        primary_terms: Vec::new(),
     };
     let mut state = ["a", "b", "c", "d"]
         .into_iter()
@@ -2054,10 +2063,13 @@ fn placement_version_two_waits_for_all_nodes_and_enables_switch() {
     const { assert!(SPLIT_INDICES_ENABLED) };
     assert_eq!(
         reported_placement_version(SPLIT_INDICES_ENABLED),
-        SHARD_PLACEMENT_VERSION
+        PRIMARY_TERM_PLACEMENT_VERSION
     );
     assert_eq!(reported_placement_version(false), PLACEMENT_VERSION);
-    assert_eq!(reported_placement_version(true), SHARD_PLACEMENT_VERSION);
+    assert_eq!(
+        reported_placement_version(true),
+        PRIMARY_TERM_PLACEMENT_VERSION
+    );
 
     let state = step(
         &empty(),
@@ -2560,6 +2572,7 @@ fn deleting_a_data_stream_with_a_recovering_backing_index_triggers_rebalance() {
                 settings: settings_a.clone(),
                 mapping: IndexMapping::default(),
                 shards: Vec::new(),
+                primary_terms: Vec::new(),
             },
         );
     }
@@ -2584,6 +2597,7 @@ fn deleting_a_data_stream_with_a_recovering_backing_index_triggers_rebalance() {
             settings: IndexSettings::new(1, 1),
             mapping: IndexMapping::default(),
             shards: Vec::new(),
+            primary_terms: Vec::new(),
         },
     );
     let mut clear = IndexSettingsUpdate::default();
@@ -2737,6 +2751,7 @@ fn should_split_gate_and_create_split_deltas_keep_apply_pure() {
             settings: five.clone(),
             mapping: IndexMapping::default(),
             shards: Vec::new(),
+            primary_terms: Vec::new(),
         },
     );
     let legacy_meta = after_legacy
@@ -2754,6 +2769,7 @@ fn should_split_gate_and_create_split_deltas_keep_apply_pure() {
             name: "split-five".to_owned(),
             settings: five.clone(),
             mapping: IndexMapping::default(),
+            primary_terms: Vec::new(),
         },
     );
     let split_meta = after_split_standalone
@@ -2782,6 +2798,7 @@ fn should_split_gate_and_create_split_deltas_keep_apply_pure() {
             settings: five.clone(),
             mapping: IndexMapping::default(),
             shards: Vec::new(),
+            primary_terms: Vec::new(),
         },
     );
     assert!(
@@ -2801,6 +2818,7 @@ fn should_split_gate_and_create_split_deltas_keep_apply_pure() {
             settings: five,
             mapping: IndexMapping::default(),
             shards: Vec::new(),
+            primary_terms: Vec::new(),
         },
     );
     assert!(
@@ -2823,6 +2841,7 @@ fn should_split_gate_and_create_split_deltas_keep_apply_pure() {
         name: "split-restored".to_owned(),
         settings: three.clone(),
         mapping: IndexMapping::default(),
+        primary_terms: Vec::new(),
     };
     assert!(v1.apply_delta_pure(create_split.clone()).is_err());
     let ds_split = crate::DataStreamMetadata {
@@ -2841,6 +2860,7 @@ fn should_split_gate_and_create_split_deltas_keep_apply_pure() {
             backing_uuid: IndexUuid::from_bytes([0x46; 16]),
             settings: three.clone(),
             mapping: IndexMapping::default(),
+            primary_terms: Vec::new(),
         })
         .is_err()
     );
@@ -2894,6 +2914,7 @@ fn should_split_gate_and_create_split_deltas_keep_apply_pure() {
             backing_uuid: ds_split_uuid,
             settings: three.clone(),
             mapping: IndexMapping::default(),
+            primary_terms: Vec::new(),
         },
     );
     assert_eq!(
@@ -2912,6 +2933,7 @@ fn should_split_gate_and_create_split_deltas_keep_apply_pure() {
             new_backing_uuid: ds_roll_split_uuid,
             settings: three.clone(),
             mapping: IndexMapping::default(),
+            primary_terms: Vec::new(),
         },
     );
     assert_eq!(
@@ -2928,6 +2950,7 @@ fn should_split_gate_and_create_split_deltas_keep_apply_pure() {
             name: "split-restored".to_owned(),
             settings: three.clone(),
             mapping: IndexMapping::default(),
+            primary_terms: Vec::new(),
         })
         .expect("repeat safe");
     assert!(!repeat.mutated);
@@ -2940,6 +2963,7 @@ fn should_split_gate_and_create_split_deltas_keep_apply_pure() {
                 ..three
             },
             mapping: IndexMapping::default(),
+            primary_terms: Vec::new(),
         })
         .is_err()
     );
@@ -2968,6 +2992,7 @@ fn convert_layout_refuses_invalid_states_and_repeat_and_omits_empty_converting()
             settings: IndexSettings::new(3, 1),
             mapping: IndexMapping::default(),
             shards: Vec::new(),
+            primary_terms: Vec::new(),
         },
     );
     let term_v1 = v1_idx.indices[&index(1)].allocation.primary_term;
@@ -3002,6 +3027,7 @@ fn convert_layout_refuses_invalid_states_and_repeat_and_omits_empty_converting()
             settings: IndexSettings::new(3, 2),
             mapping: IndexMapping::default(),
             shards: Vec::new(),
+            primary_terms: Vec::new(),
         },
     );
     let term = created.indices[&index(3)].allocation.primary_term;
@@ -3180,6 +3206,7 @@ fn copy_failed_cannot_remove_last_ready_copy_during_conversion_and_late_ready_ig
             settings: IndexSettings::new(2, 2),
             mapping: IndexMapping::default(),
             shards: Vec::new(),
+            primary_terms: Vec::new(),
         },
     );
     let settled = finish_unit_recoveries(created);
@@ -3267,6 +3294,349 @@ fn copy_failed_cannot_remove_last_ready_copy_during_conversion_and_late_ready_ig
 }
 
 #[test]
+fn primary_terms_seed_restored_indices_and_gate_on_v3() {
+    // 1.0.4/1.0.5 JSON without `primary_terms` decodes cleanly, and empty `primary_terms` is omitted.
+    let old_json = serde_json::json!({
+        "CreateIndex": {
+            "uuid": index(1),
+            "name": "books",
+            "settings": IndexSettings::new(1, 1),
+        }
+    });
+    let decoded: ClusterStateDelta =
+        serde_json::from_value(old_json).expect("decode 1.0.5 CreateIndex");
+    assert_eq!(decoded.required_placement_version(), None);
+    let encoded = serde_json::to_string(&decoded).expect("encode");
+    assert!(
+        !encoded.contains("primary_terms"),
+        "empty primary_terms must be omitted: {encoded}"
+    );
+
+    let v2 = nodes_up_v2(&["a", "b"]);
+    let term_create = ClusterStateDelta::CreateIndex {
+        uuid: index(2),
+        name: "restored-books".to_owned(),
+        settings: IndexSettings::new(1, 1),
+        mapping: IndexMapping::default(),
+        shards: Vec::new(),
+        primary_terms: vec![2],
+    };
+    assert_eq!(
+        term_create.required_placement_version(),
+        Some(PRIMARY_TERM_PLACEMENT_VERSION)
+    );
+    assert!(
+        v2.apply_delta_pure(term_create.clone()).is_err(),
+        "non-empty primary_terms must require placement version 3 in a cluster"
+    );
+
+    // Split index without primary_terms still works at version 2 (1.0.6).
+    let plain_split = step(
+        &v2,
+        ClusterStateDelta::CreateSplitIndex {
+            uuid: index(7),
+            name: "split-v2".to_owned(),
+            settings: IndexSettings::new(2, 0),
+            mapping: IndexMapping::default(),
+            primary_terms: Vec::new(),
+        },
+    );
+    assert_eq!(plain_split.indices[&index(7)].allocation.primary_term, 1);
+
+    let v3 = step(
+        &step(
+            &step(
+                &v2,
+                ClusterStateDelta::NodeJoined {
+                    node: node_v("a", true, PRIMARY_TERM_PLACEMENT_VERSION),
+                },
+            ),
+            ClusterStateDelta::NodeJoined {
+                node: node_v("b", true, PRIMARY_TERM_PLACEMENT_VERSION),
+            },
+        ),
+        ClusterStateDelta::SetPlacementVersion {
+            version: PRIMARY_TERM_PLACEMENT_VERSION,
+            nodes: vec![nid("a"), nid("b")],
+        },
+    );
+    let bad_len = ClusterStateDelta::CreateIndex {
+        uuid: index(3),
+        name: "bad".to_owned(),
+        settings: IndexSettings::new(2, 0),
+        mapping: IndexMapping::default(),
+        shards: Vec::new(),
+        primary_terms: vec![2, 3],
+    };
+    assert!(
+        v3.apply_delta_pure(bad_len).is_err(),
+        "whole index accepts 1 term"
+    );
+
+    // Whole index: seeded with 2, primary allocation bumps 2 -> 3.
+    let restored = step(&v3, term_create);
+    assert_eq!(restored.indices[&index(2)].allocation.primary_term, 3);
+    assert!(
+        restored.indices[&index(2)]
+            .shards
+            .iter()
+            .filter(|s| s.primary)
+            .all(|s| s.primary_term.as_u64() == 3)
+    );
+
+    // Split index: each unit keeps its own snapshot term and bumps by 1 on allocation.
+    let split = step(
+        &restored,
+        ClusterStateDelta::CreateSplitIndex {
+            uuid: index(4),
+            name: "split-books".to_owned(),
+            settings: IndexSettings::new(2, 0),
+            mapping: IndexMapping::default(),
+            primary_terms: vec![2, 5],
+        },
+    );
+    assert_eq!(split.indices[&index(4)].allocation.primary_term, 3);
+    assert_eq!(
+        split.indices[&index(4)].shard_allocations[0].primary_term,
+        6
+    );
+
+    // Data stream create + rollover preserve backing index primary terms (whole and split).
+    let ds = step(
+        &split,
+        ClusterStateDelta::CreateDataStream {
+            data_stream: DataStreamMetadata {
+                name: "logs".to_owned(),
+                timestamp_field: "@timestamp".to_owned(),
+                generation: 1,
+                backing_indices: vec![".ds-logs-000001".to_owned()],
+                template: "logs-tpl".to_owned(),
+                hidden: false,
+                allow_custom_routing: false,
+                created_at_ms: 0,
+            },
+            backing_uuid: index(5),
+            settings: IndexSettings::new(1, 0),
+            mapping: IndexMapping::default(),
+            shards: Vec::new(),
+            primary_terms: vec![3],
+        },
+    );
+    assert_eq!(ds.indices[&index(5)].allocation.primary_term, 4);
+    let rolled = step(
+        &ds,
+        ClusterStateDelta::RolloverDataStream {
+            name: "logs".to_owned(),
+            expected_generation: 1,
+            new_backing_index: ".ds-logs-000002".to_owned(),
+            new_backing_uuid: index(6),
+            settings: IndexSettings::new(1, 0),
+            mapping: IndexMapping::default(),
+            shards: Vec::new(),
+            primary_terms: vec![4],
+        },
+    );
+    assert_eq!(rolled.indices[&index(6)].allocation.primary_term, 5);
+    let split_ds = step(
+        &rolled,
+        ClusterStateDelta::CreateSplitDataStream {
+            data_stream: DataStreamMetadata {
+                name: "slogs".to_owned(),
+                timestamp_field: "@timestamp".to_owned(),
+                generation: 1,
+                backing_indices: vec![".ds-slogs-000001".to_owned()],
+                template: "slogs-tpl".to_owned(),
+                hidden: false,
+                allow_custom_routing: false,
+                created_at_ms: 0,
+            },
+            backing_uuid: index(8),
+            settings: IndexSettings::new(2, 0),
+            mapping: IndexMapping::default(),
+            primary_terms: vec![2, 4],
+        },
+    );
+    assert_eq!(split_ds.indices[&index(8)].allocation.primary_term, 3);
+    assert_eq!(
+        split_ds.indices[&index(8)].shard_allocations[0].primary_term,
+        5
+    );
+    let split_rolled = step(
+        &split_ds,
+        ClusterStateDelta::RolloverSplitDataStream {
+            name: "slogs".to_owned(),
+            expected_generation: 1,
+            new_backing_index: ".ds-slogs-000002".to_owned(),
+            new_backing_uuid: index(9),
+            settings: IndexSettings::new(2, 0),
+            mapping: IndexMapping::default(),
+            primary_terms: vec![3, 6],
+        },
+    );
+    assert_eq!(split_rolled.indices[&index(9)].allocation.primary_term, 4);
+    assert_eq!(
+        split_rolled.indices[&index(9)].shard_allocations[0].primary_term,
+        7
+    );
+}
+
+#[test]
+fn placement_version_three_waits_for_107_and_allows_jump_from_one() {
+    let raw = step(
+        &step(
+            &empty(),
+            ClusterStateDelta::NodeJoined {
+                node: node_v("a", true, PRIMARY_TERM_PLACEMENT_VERSION),
+            },
+        ),
+        ClusterStateDelta::NodeJoined {
+            node: node_v("b", true, SHARD_PLACEMENT_VERSION),
+        },
+    );
+    // Cannot jump directly from 0 to 3.
+    assert!(
+        raw.apply_delta_pure(ClusterStateDelta::SetPlacementVersion {
+            version: PRIMARY_TERM_PLACEMENT_VERSION,
+            nodes: vec![nid("a"), nid("b")],
+        })
+        .is_err()
+    );
+    let v1 = step(&raw, set_placement(&raw));
+    let v1 = step(
+        &step(
+            &v1,
+            ClusterStateDelta::NodeJoined {
+                node: node_v("a", true, PRIMARY_TERM_PLACEMENT_VERSION),
+            },
+        ),
+        ClusterStateDelta::NodeJoined {
+            node: node_v("b", true, SHARD_PLACEMENT_VERSION),
+        },
+    );
+    // Node b is 1.0.6 (version 2), so version 3 is refused.
+    assert!(
+        v1.apply_delta_pure(ClusterStateDelta::SetPlacementVersion {
+            version: PRIMARY_TERM_PLACEMENT_VERSION,
+            nodes: vec![nid("a"), nid("b")],
+        })
+        .is_err()
+    );
+    // Jumping from 1 directly to 3 (1.0.5 -> 1.0.7) works once every node reports 3.
+    let all_107 = step(
+        &v1,
+        ClusterStateDelta::NodeJoined {
+            node: node_v("b", true, PRIMARY_TERM_PLACEMENT_VERSION),
+        },
+    );
+    let v3 = step(
+        &all_107,
+        ClusterStateDelta::SetPlacementVersion {
+            version: PRIMARY_TERM_PLACEMENT_VERSION,
+            nodes: vec![nid("a"), nid("b")],
+        },
+    );
+    assert_eq!(v3.placement_version, PRIMARY_TERM_PLACEMENT_VERSION);
+    // Once at version 3, a 1.0.6 node (version 2) cannot join.
+    assert!(
+        v3.apply_delta_pure(ClusterStateDelta::NodeJoined {
+            node: node_v("c", true, SHARD_PLACEMENT_VERSION),
+        })
+        .is_err()
+    );
+}
+
+#[test]
+fn raise_primary_term_is_monotonic_primary_only_and_requires_v3() {
+    let v2 = nodes_up_v2(&["a", "b"]);
+    let v2 = step(
+        &v2,
+        ClusterStateDelta::CreateIndex {
+            uuid: index(1),
+            name: "stuck".to_owned(),
+            settings: IndexSettings::new(1, 1),
+            mapping: IndexMapping::default(),
+            shards: Vec::new(),
+            primary_terms: Vec::new(),
+        },
+    );
+    let primary = v2.indices[&index(1)].allocation.primary.clone().expect("p");
+    let other = if primary == nid("a") {
+        nid("b")
+    } else {
+        nid("a")
+    };
+    assert!(
+        v2.apply_delta_pure(ClusterStateDelta::RaisePrimaryTerm {
+            index_uuid: index(1),
+            shard: 0,
+            node_id: primary.clone(),
+            primary_term: 4,
+        })
+        .is_err(),
+        "RaisePrimaryTerm must require placement version 3"
+    );
+
+    let v3 = step(
+        &step(
+            &step(
+                &v2,
+                ClusterStateDelta::NodeJoined {
+                    node: node_v("a", true, PRIMARY_TERM_PLACEMENT_VERSION),
+                },
+            ),
+            ClusterStateDelta::NodeJoined {
+                node: node_v("b", true, PRIMARY_TERM_PLACEMENT_VERSION),
+            },
+        ),
+        ClusterStateDelta::SetPlacementVersion {
+            version: PRIMARY_TERM_PLACEMENT_VERSION,
+            nodes: vec![nid("a"), nid("b")],
+        },
+    );
+    assert!(matches!(
+        v3.apply_delta_pure(ClusterStateDelta::RaisePrimaryTerm {
+            index_uuid: index(1),
+            shard: 0,
+            node_id: other,
+            primary_term: 4,
+        }),
+        Err(QuorixError::VersionConflict { .. })
+    ));
+
+    let raised = v3
+        .apply_delta_pure(ClusterStateDelta::RaisePrimaryTerm {
+            index_uuid: index(1),
+            shard: 0,
+            node_id: primary.clone(),
+            primary_term: 4,
+        })
+        .expect("raise");
+    assert!(raised.mutated);
+    assert_eq!(
+        raised.next_state.indices[&index(1)].allocation.primary_term,
+        4
+    );
+
+    // Repeating the same or a lower term is a no-op.
+    for term in [4, 2] {
+        let again = raised
+            .next_state
+            .apply_delta_pure(ClusterStateDelta::RaisePrimaryTerm {
+                index_uuid: index(1),
+                shard: 0,
+                node_id: primary.clone(),
+                primary_term: term,
+            })
+            .expect("repeat-safe");
+        assert!(!again.mutated);
+        assert_eq!(
+            again.next_state.indices[&index(1)].allocation.primary_term,
+            4
+        );
+    }
+}
+
+#[test]
 fn rollback_convert_layout_reverts_when_no_copy_ready_and_refuses_after_ready() {
     let base = nodes_up_v2(&["a", "b"]);
     let created = step(
@@ -3277,6 +3647,7 @@ fn rollback_convert_layout_reverts_when_no_copy_ready_and_refuses_after_ready() 
             settings: IndexSettings::new(2, 1),
             mapping: IndexMapping::default(),
             shards: Vec::new(),
+            primary_terms: Vec::new(),
         },
     );
     let settled = finish_unit_recoveries(created);

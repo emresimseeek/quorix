@@ -563,6 +563,15 @@ pub struct RestoredDataStream {
     pub created_at_ms: i64,
 }
 
+/// Reads the primary term recorded in a raw `commit_<gen>.qmeta` payload.
+/// Returns `1` when the commit is empty or cannot be decoded.
+fn commit_primary_term(commit: &[u8]) -> u64 {
+    if commit.is_empty() {
+        return 1;
+    }
+    quorix_storage::decode_commit_meta(commit).map_or(1, |meta| meta.primary_term.as_u64().max(1))
+}
+
 /// Everything a backend needs to restore one index.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoredIndexData {
@@ -588,6 +597,8 @@ pub struct RestoredIndexData {
     pub files: Vec<SnapshotFileRef>,
     /// Per-unit commit and files for a split index (succeeded units only on partial restore).
     pub units: Vec<RestoredUnitData>,
+    /// Primary term per allocation unit extracted from the snapshot commit files.
+    pub primary_terms: Vec<u64>,
     /// The stream the index belongs to; the first index of it creates the stream, the next
     /// ones (oldest first) are added to it.
     pub data_stream: Option<RestoredDataStream>,
@@ -2241,6 +2252,17 @@ impl SnapshotEngine {
             } else {
                 0
             };
+            let primary_terms: Vec<u64> = if is_split {
+                let mut terms = vec![1u64; idx.shard_count.max(1)];
+                for unit in &units {
+                    if let Some(slot) = terms.get_mut(unit.shard as usize) {
+                        *slot = commit_primary_term(&unit.commit);
+                    }
+                }
+                terms
+            } else {
+                vec![commit_primary_term(&idx.commit)]
+            };
             let data = RestoredIndexData {
                 repository: repo_name.to_owned(),
                 snapshot: snap_name.to_owned(),
@@ -2253,6 +2275,7 @@ impl SnapshotEngine {
                 commit: idx.commit.clone(),
                 files: idx.files.clone(),
                 units,
+                primary_terms,
                 data_stream: stream.map(|ds| RestoredDataStream {
                     name: req.apply_rename(&ds.name),
                     timestamp_field: ds.timestamp_field.clone(),
