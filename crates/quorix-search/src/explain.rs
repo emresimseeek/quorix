@@ -182,6 +182,7 @@ impl Sum {
 struct Bm25 {
     boost: f32,
     idf: Vec<ScoreExplanation>,
+    sum_idf: Option<f64>,
     freq: f32,
     freq_text: String,
     k1: f32,
@@ -197,10 +198,15 @@ impl Bm25 {
         let mut idf = if self.idf.len() == 1 {
             self.idf
         } else {
-            let sum: f64 = self.idf.iter().map(|part| f64::from(part.value)).sum();
+            let sum = self
+                .sum_idf
+                .unwrap_or_else(|| self.idf.iter().map(|part| f64::from(part.value)).sum());
             vec![ScoreExplanation::new(sum as f32, "idf, sum of:", self.idf)]
         };
-        let weight = self.boost * idf.first().map_or(0.0, |idf| idf.value);
+        let weight = match self.sum_idf {
+            Some(sum) => self.boost * sum as f32,
+            None => self.boost * idf.first().map_or(0.0, |idf| idf.value),
+        };
         let score = weight - weight / (1.0 + self.freq * self.norm_inverse);
         let tf = 1.0 - 1.0 / (1.0 + self.freq * self.norm_inverse);
         let mut parts = Vec::with_capacity(3);
@@ -474,6 +480,7 @@ impl Explainer<'_> {
         &self,
         field: &str,
         statistics: &[(ShardFieldStats, u64)],
+        sum_idf: Option<f64>,
         (freq, freq_text): (f32, String),
         boost: f32,
     ) -> Option<Bm25> {
@@ -497,6 +504,7 @@ impl Explainer<'_> {
         Some(Bm25 {
             boost: boost * factor,
             idf,
+            sum_idf,
             freq,
             freq_text,
             k1: params.k1,
@@ -542,7 +550,7 @@ impl Explainer<'_> {
             format!("termFreq={}", float(freq))
         };
         let freq_part = (freq, freq_text);
-        match statistics.and_then(|s| self.bm25(field, &[s], freq_part, boost)) {
+        match statistics.and_then(|s| self.bm25(field, &[s], None, freq_part, boost)) {
             Some(bm25) => bm25.explain(&format!("{what}, result of:")),
             None => {
                 let query = Query::Bool(quorix_query::BoolQuery {
@@ -593,16 +601,24 @@ impl Explainer<'_> {
             .flat_map(|(_, terms)| terms)
             .map(|term| self.statistics(&phrase.field, term))
             .collect();
-        self.explain_freq(&phrase.field, &statistics, freq as f32, text, boost, || {
-            self.run(phrase.query.clone()).map(|score| score * boost)
-        })
+        self.explain_freq(
+            &phrase.field,
+            &statistics,
+            None,
+            freq as f32,
+            text,
+            boost,
+            || self.run(phrase.query.clone()).map(|score| score * boost),
+        )
     }
 
     /// A phrase or a span that occurs `freq` times.
+    #[allow(clippy::too_many_arguments)]
     fn explain_freq(
         &self,
         field: &str,
         statistics: &[(ShardFieldStats, u64)],
+        sum_idf: Option<f64>,
         freq: f32,
         text: &str,
         boost: f32,
@@ -610,7 +626,7 @@ impl Explainer<'_> {
     ) -> Found {
         let what = format!("weight({text} in {}) [PerFieldSimilarity]", self.doc);
         let freq_part = (freq, format!("phraseFreq={}", float(freq)));
-        match self.bm25(field, statistics, freq_part, boost) {
+        match self.bm25(field, statistics, sum_idf, freq_part, boost) {
             Some(bm25) => bm25.explain(&format!("{what}, result of:")),
             None => matched(score().unwrap_or(boost), what, Vec::new()),
         }
@@ -629,12 +645,20 @@ impl Explainer<'_> {
         };
         let terms = span_terms(expanded);
         let field = expanded.field();
-        let masked_stats = self
-            .segment
-            .field_id_by_name(field, self.sec)
-            .and_then(|fid| self.segment.field_bm25_stats(fid, self.sec))
-            .map(|s| ShardFieldStats::from_segment_stats(std::iter::once(s)))
-            .filter(|s| s.doc_count > 0);
+        let cached = self.plan.cached_span_stats(query);
+        let masked_stats = cached.map(|(fs, _)| fs).or_else(|| {
+            terms
+                .iter()
+                .any(|(term_field, _)| term_field.as_str() != field)
+                .then(|| {
+                    self.segment
+                        .field_id_by_name(field, self.sec)
+                        .and_then(|fid| self.segment.field_bm25_stats(fid, self.sec))
+                        .map(|s| ShardFieldStats::from_segment_stats(std::iter::once(s)))
+                        .filter(|s| s.doc_count > 0)
+                })
+                .flatten()
+        });
         let statistics: Vec<_> = terms
             .iter()
             .map(|(term_field, term)| {
@@ -642,9 +666,15 @@ impl Explainer<'_> {
                 (masked_stats.unwrap_or(leaf_stats), doc_freq)
             })
             .collect();
-        self.explain_freq(field, &statistics, freq as f32, text, boost, || {
-            self.run(Query::Span(query.clone())).map(|s| s * boost)
-        })
+        self.explain_freq(
+            field,
+            &statistics,
+            cached.map(|(_, sum)| sum),
+            freq as f32,
+            text,
+            boost,
+            || self.run(Query::Span(query.clone())).map(|s| s * boost),
+        )
     }
 
     fn explain_intervals(&self, query: &IntervalsQuery, text: &str, boost: f32) -> Found {
@@ -696,6 +726,7 @@ impl Explainer<'_> {
         Bm25 {
             boost,
             idf: vec![idf_part(idf as f32, found.doc_freq, parts.doc_count)],
+            sum_idf: None,
             freq,
             freq_text: format!("termFreq={}", float(freq)),
             k1: params.k1,
