@@ -3265,3 +3265,62 @@ fn copy_failed_cannot_remove_last_ready_copy_during_conversion_and_late_ready_ig
         Err(QuorixError::VersionConflict { .. })
     ));
 }
+
+#[test]
+fn rollback_convert_layout_reverts_when_no_copy_ready_and_refuses_after_ready() {
+    let base = nodes_up_v2(&["a", "b"]);
+    let created = step(
+        &base,
+        ClusterStateDelta::CreateIndex {
+            uuid: index(9),
+            name: "logs".to_owned(),
+            settings: IndexSettings::new(2, 1),
+            mapping: IndexMapping::default(),
+            shards: Vec::new(),
+        },
+    );
+    let settled = finish_unit_recoveries(created);
+    let term = settled.indices[&index(9)].allocation.primary_term;
+    let converting = step(
+        &settled,
+        ClusterStateDelta::ConvertLayout {
+            index_uuid: index(9),
+            primary_term: term,
+        },
+    );
+    let rolled_back = step(
+        &converting,
+        ClusterStateDelta::RollbackConvertLayout {
+            index_uuid: index(9),
+            primary_term: term,
+        },
+    );
+    let meta = &rolled_back.indices[&index(9)];
+    assert!(!meta.is_split());
+    assert!(!meta.allocation.is_converting());
+    assert_eq!(meta.allocation.primary_term, term);
+    assert_eq!(meta.allocation.in_sync, vec![nid("a"), nid("b")]);
+
+    let repeat = rolled_back
+        .apply_delta_pure(ClusterStateDelta::RollbackConvertLayout {
+            index_uuid: index(9),
+            primary_term: term,
+        })
+        .expect("repeat-safe rollback");
+    assert!(!repeat.mutated);
+
+    let a_ready = step(
+        &converting,
+        ClusterStateDelta::ConversionReady {
+            index_uuid: index(9),
+            node_id: nid("a"),
+        },
+    );
+    assert!(matches!(
+        a_ready.apply_delta_pure(ClusterStateDelta::RollbackConvertLayout {
+            index_uuid: index(9),
+            primary_term: term,
+        }),
+        Err(QuorixError::VersionConflict { .. })
+    ));
+}

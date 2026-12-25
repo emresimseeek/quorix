@@ -435,7 +435,10 @@ impl SingleNodeEngine {
 
     /// Closes one local shard unit and deletes its data.
     fn drop_local_unit(&self, shard: &Arc<IndexShard>) -> QuorixResult<()> {
-        shard.stop_merges();
+        shard.detach();
+        // Wait for any in-flight refresh or merge swap holding the shard lock before deleting
+        // its directory.
+        drop(Self::lock(shard));
         if let Some(p) = &self.persistence {
             p.on_index_deleted(&shard.name, shard.key)?;
         }

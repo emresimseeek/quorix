@@ -730,6 +730,7 @@ impl<S: StorageIo> MetadataStore for OpenRaftMetadataStore<S> {
                 ClusterStateDelta::SetPlacementVersion { version, .. } => Some(*version),
                 ClusterStateDelta::ConvertLayout { .. }
                 | ClusterStateDelta::ConversionReady { .. }
+                | ClusterStateDelta::RollbackConvertLayout { .. }
                 | ClusterStateDelta::CreateSplitIndex { .. }
                 | ClusterStateDelta::CreateSplitDataStream { .. }
                 | ClusterStateDelta::RolloverSplitDataStream { .. } => {

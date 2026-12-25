@@ -7203,10 +7203,13 @@ impl SingleNodeEngine {
 
         match result {
             CompactionResult::AllDeleted { .. } => {
-                if options.is_cancelled() {
+                if options.is_cancelled() || shard.merges_stopped.load(Ordering::Acquire) {
                     return Ok(false);
                 }
                 let mut state = Self::lock(shard);
+                if options.is_cancelled() || shard.merges_stopped.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
                 if !retired_ulids
                     .iter()
                     .all(|ulid| state.segments.iter().any(|s| s.ulid == *ulid))
@@ -7266,11 +7269,20 @@ impl SingleNodeEngine {
                         &knn_configs,
                     )?;
                 }
-                let built = Self::build_merged_segment(
+                let built = match Self::build_merged_segment(
                     writer,
                     file_store.as_deref(),
                     persistence.is_some(),
-                )?;
+                ) {
+                    Ok(built) => built,
+                    Err(_)
+                        if options.is_cancelled()
+                            || shard.merges_stopped.load(Ordering::Acquire) =>
+                    {
+                        return Ok(false);
+                    }
+                    Err(err) => return Err(err),
+                };
                 let BuiltSegment {
                     summary,
                     qseg,
@@ -7282,12 +7294,17 @@ impl SingleNodeEngine {
                         store.discard_segment(summary.segment_ulid);
                     }
                 };
-                if options.is_cancelled() {
+                if options.is_cancelled() || shard.merges_stopped.load(Ordering::Acquire) {
                     discard_output();
                     return Ok(false);
                 }
 
                 let mut state = Self::lock(shard);
+                if options.is_cancelled() || shard.merges_stopped.load(Ordering::Acquire) {
+                    drop(state);
+                    discard_output();
+                    return Ok(false);
+                }
                 if !retired_ulids
                     .iter()
                     .all(|ulid| state.segments.iter().any(|s| s.ulid == *ulid))
@@ -18608,6 +18625,61 @@ mod tests {
         engine.delete_index("fm_cancel").expect("delete");
         assert!(flag.load(Ordering::Acquire));
         assert!(shard.merges_stopped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn merge_snapshot_stops_silently_when_file_store_fails_after_stop_merges() {
+        struct MissingDirStore;
+        impl SegmentFileStore for MissingDirStore {
+            fn write_segment(
+                &self,
+                _writer: QsegWriter,
+            ) -> QuorixResult<(QsegWriteSummary, Arc<QsegReader>)> {
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound).into())
+            }
+            fn discard_segment(&self, _ulid: SegmentUlid) {}
+        }
+
+        let engine = SingleNodeEngine::new().expect("engine");
+        engine
+            .create_index(
+                "stopped_merge",
+                br#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#,
+            )
+            .expect("index");
+        let shard = engine.shard_units("stopped_merge").expect("units")[0].clone();
+        engine
+            .index_doc(
+                "stopped_merge",
+                Some("a"),
+                br#"{"n":1}"#,
+                &WriteOptions::default(),
+            )
+            .expect("doc a");
+        engine.refresh_index("stopped_merge").expect("refresh a");
+        engine
+            .index_doc(
+                "stopped_merge",
+                Some("b"),
+                br#"{"n":2}"#,
+                &WriteOptions::default(),
+            )
+            .expect("doc b");
+        engine.refresh_index("stopped_merge").expect("refresh b");
+
+        let mut snapshot = {
+            let state = SingleNodeEngine::lock(&shard);
+            SingleNodeEngine::snapshot_merge_inputs(&shard, &state, &[0, 1])
+                .expect("snapshot")
+                .expect("two segments")
+        };
+        snapshot.file_store = Some(Arc::new(MissingDirStore));
+        shard.detach();
+        let options = CompactionOptions::default().with_cancel(Arc::new(AtomicBool::new(false)));
+        let merged = SingleNodeEngine::merge_snapshot(&shard, None, snapshot, &options)
+            .expect("stopped merge must not error on missing dir");
+        assert!(!merged);
+        assert_eq!(SingleNodeEngine::lock(&shard).segments.len(), 2);
     }
 
     #[test]

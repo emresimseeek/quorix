@@ -249,3 +249,40 @@ fn a_detached_shard_refuses_a_write_that_waited_for_a_permit() {
         }
     ));
 }
+
+#[test]
+fn quiesce_detaches_and_abandon_recovery_clears_detached() {
+    let engine = SingleNodeEngine::new().expect("engine");
+    let uuid = engine
+        .create_index(
+            "rec_idx",
+            br#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#,
+        )
+        .expect("index")
+        .uuid;
+    let key = ShardKey::whole(uuid);
+    let shard = engine.shard_by_key(key).expect("shard");
+    super::recovery::quiesce(&shard);
+    assert!(shard.is_detached());
+    assert!(shard.merges_stopped.load(Ordering::Acquire));
+
+    let mut batch = WriteBatch::default();
+    let err = engine
+        .begin_primary_write(&mut batch, &shard, &WriteOptions::default())
+        .expect_err("quiesced shard must refuse waiting writer");
+    assert!(matches!(
+        err,
+        QuorixError::Replication {
+            fault: ReplicationFault::NotPrimary,
+            ..
+        }
+    ));
+
+    engine.recoveries.lock().expect("lock").insert(
+        key,
+        super::recovery::RecoveryEntry::for_test(Arc::clone(&shard)),
+    );
+    engine.abandon_recovery(key, true);
+    assert!(!shard.is_detached());
+    assert!(!shard.merges_stopped.load(Ordering::Acquire));
+}

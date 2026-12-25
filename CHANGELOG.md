@@ -25,7 +25,7 @@ New multi-shard indices are split into one engine per shard; during a rolling up
 - A forwarded request whose caller has gone is no longer run afterwards, so a retried write is not overwritten by its
   first attempt.
 - When a node restarts, requests that already run on a connection to it are no longer cut off.
-- `_stats?level=shards` shows on a replica that it is one, with its own counters.
+- `_stats?level=shards` shows on a replica that it is one, with its own counters, and the real global checkpoint.
 - SQL and PPL table names (quoted with backticks or double quotes, joins, subqueries, `UNION`, `DESCRIBE`, `source=`,
   `index=`, `join`, `lookup`, `append`) now resolve through the search index expression resolver: aliases with
   OR-combined filters, data streams, wildcards, comma lists, exclusions, and date math. Multi-index tables merge

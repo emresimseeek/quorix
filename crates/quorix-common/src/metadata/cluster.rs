@@ -2477,6 +2477,91 @@ impl ClusterState {
         Ok(self.changed_transition(next_state, delta))
     }
 
+    /// Rolls a converting index back to a whole index when no copy has finished converting yet.
+    /// Repeat-safe once the index is already whole at the same primary term.
+    pub(super) fn apply_rollback_convert_layout(
+        &self,
+        index_uuid: IndexUuid,
+        primary_term: u64,
+    ) -> QuorixResult<StateTransition> {
+        if self.placement_version < SHARD_PLACEMENT_VERSION {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "rolling back an index conversion requires placement version [{SHARD_PLACEMENT_VERSION}], cluster runs [{}]",
+                    self.placement_version
+                ),
+            });
+        }
+        let delta = ClusterStateDelta::RollbackConvertLayout {
+            index_uuid,
+            primary_term,
+        };
+        let Some(meta) = self.indices.get(&index_uuid) else {
+            return Err(index_not_found(index_uuid));
+        };
+        if !meta.is_split() {
+            if !meta.allocation.is_converting() && meta.allocation.primary_term == primary_term {
+                return Ok(self.unchanged_transition(delta));
+            }
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("index [{}] is not converting its shard layout", meta.name),
+            });
+        }
+        let base_in_sync = &meta.allocation.in_sync;
+        let base_primary = &meta.allocation.primary;
+        for (unit, alloc) in meta.unit_allocations() {
+            if alloc.primary_term != primary_term {
+                return Err(conflicting_unit(
+                    meta,
+                    unit,
+                    format!(
+                        "primary term {primary_term} is not the current term {}",
+                        alloc.primary_term
+                    ),
+                ));
+            }
+            if alloc.primary != *base_primary || alloc.in_sync != *base_in_sync {
+                return Err(conflicting_unit(
+                    meta,
+                    unit,
+                    "unit placement changed during conversion; cannot roll back".to_owned(),
+                ));
+            }
+            if alloc.is_moving() || !alloc.recovering.is_empty() {
+                return Err(conflicting_unit(
+                    meta,
+                    unit,
+                    "unit is moving or recovering; cannot roll back conversion".to_owned(),
+                ));
+            }
+            let all_converting = alloc.converting.len() == alloc.in_sync.len()
+                && alloc.in_sync.iter().all(|n| alloc.converting.contains(n));
+            if !all_converting {
+                return Err(conflicting_unit(
+                    meta,
+                    unit,
+                    "at least one copy has already converted; cannot roll back".to_owned(),
+                ));
+            }
+        }
+        let mut whole_alloc = meta.allocation.clone();
+        whole_alloc.converting.clear();
+        whole_alloc.moves.clear();
+        whole_alloc.recovering.clear();
+        whole_alloc.recovery_ids.clear();
+        let mut indices = (*self.indices).clone();
+        indices.insert(
+            meta.uuid,
+            with_unit_plans(meta, meta.settings.number_of_replicas, vec![whole_alloc]),
+        );
+        let next_state = ClusterState {
+            state_version: self.next_state_version()?,
+            indices: Arc::new(indices),
+            ..self.clone()
+        };
+        Ok(self.changed_transition(next_state, delta))
+    }
+
     /// Gives every copy that is recovering and has no id the id of this state.
     pub(crate) fn stamp_recoveries(&mut self) {
         if self.placement_version == 0 {

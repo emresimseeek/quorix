@@ -196,91 +196,99 @@ pub fn split_shard_files_with_hook(
     verify_source_wal_flushed(source_dir, &source_commit)?;
 
     let n_shards = opts.number_of_shards as usize;
-    let mut hard_linked_files = 0u64;
-    let mut copied_files = 0u64;
-    let mut written_del_files = 0u64;
-    let mut per_shard_segments: Vec<Vec<SegmentFileRef>> = vec![Vec::new(); n_shards];
-    let mut shard_live_docs = vec![0u64; n_shards];
+    let mut stage_and_commit = || -> QuorixResult<SplitReport> {
+        let mut hard_linked_files = 0u64;
+        let mut copied_files = 0u64;
+        let mut written_del_files = 0u64;
+        let mut per_shard_segments: Vec<Vec<SegmentFileRef>> = vec![Vec::new(); n_shards];
+        let mut shard_live_docs = vec![0u64; n_shards];
 
-    // Stage empty directories and WAL subdirs for every shard before copying artifacts.
-    for n in 0..opts.number_of_shards {
-        let tmp_dir = shard_tmp_dir(parent, n);
-        fs::create_dir(&tmp_dir)?;
-        on_step(SplitStep::CreateTmpDir(n))?;
-        fs::create_dir(tmp_dir.join("wal"))?;
-        on_step(SplitStep::CreateTmpWalDir(n))?;
-    }
+        // Stage empty directories and WAL subdirs for every shard before copying artifacts.
+        for n in 0..opts.number_of_shards {
+            let tmp_dir = shard_tmp_dir(parent, n);
+            fs::create_dir(&tmp_dir)?;
+            on_step(SplitStep::CreateTmpDir(n))?;
+            fs::create_dir(tmp_dir.join("wal"))?;
+            on_step(SplitStep::CreateTmpWalDir(n))?;
+        }
 
-    // Process one segment at a time so memory stays bounded to per-segment bitsets and metadata.
-    for seg_ref in &source_commit.segments {
-        let stats = split_one_segment(
-            source_dir,
-            parent,
-            seg_ref,
-            &opts,
-            force_copy_links,
-            &mut per_shard_segments,
-            &mut shard_live_docs,
-            on_step,
+        // Process one segment at a time so memory stays bounded to per-segment bitsets and metadata.
+        for seg_ref in &source_commit.segments {
+            let stats = split_one_segment(
+                source_dir,
+                parent,
+                seg_ref,
+                &opts,
+                force_copy_links,
+                &mut per_shard_segments,
+                &mut shard_live_docs,
+                on_step,
+            )?;
+            hard_linked_files += stats.hard_linked;
+            copied_files += stats.copied;
+            written_del_files += stats.written_del;
+        }
+
+        // Write and fsync each shard's commit manifest, empty WAL dir, and staging dir.
+        for (idx, segments) in per_shard_segments.iter().enumerate() {
+            let n = idx as u32;
+            let tmp_dir = shard_tmp_dir(parent, n);
+            let meta = build_shard_commit(&source_commit, segments.clone());
+            let encoded = encode_commit_meta(&meta)?;
+            let commit_path = tmp_dir.join(commit_meta_filename(meta.commit_gen));
+            let commit_tmp = sibling(&commit_path, ".tmp");
+            write_bytes(&commit_tmp, &encoded)?;
+            on_step(SplitStep::WriteCommitTemp(n))?;
+            sync_file(&commit_tmp)?;
+            on_step(SplitStep::SyncCommitTemp(n))?;
+            fs::rename(&commit_tmp, &commit_path)?;
+            on_step(SplitStep::RenameCommit(n))?;
+            write_split_unit_marker(&tmp_dir, opts.number_of_shards)?;
+
+            sync_dir(&tmp_dir.join("wal"))?;
+            on_step(SplitStep::SyncTmpWalDir(n))?;
+            sync_dir(&tmp_dir)?;
+            on_step(SplitStep::SyncTmpDir(n))?;
+        }
+
+        // Ensure every staged directory and entry is durable before publishing the commit marker.
+        sync_dir(parent)?;
+        on_step(SplitStep::SyncParentBeforeMarker)?;
+
+        let marker_tmp = parent.join(SPLIT_COMPLETE_TEMP);
+        let marker = parent.join(SPLIT_COMPLETE_MARKER);
+        write_bytes(
+            &marker_tmp,
+            format!("{}\n", opts.number_of_shards).as_bytes(),
         )?;
-        hard_linked_files += stats.hard_linked;
-        copied_files += stats.copied;
-        written_del_files += stats.written_del;
+        on_step(SplitStep::WriteMarkerTemp)?;
+        sync_file(&marker_tmp)?;
+        on_step(SplitStep::SyncMarkerTemp)?;
+        fs::rename(&marker_tmp, &marker)?;
+        on_step(SplitStep::RenameMarker)?;
+        sync_dir(parent)?;
+        on_step(SplitStep::SyncParentAfterMarker)?;
+
+        // Execute the exact same forward-completion path used during startup crash recovery.
+        finish_committed_split(parent, opts.number_of_shards, on_step)?;
+
+        let shard_segments = per_shard_segments.iter().map(Vec::len).collect();
+        Ok(SplitReport {
+            number_of_shards: opts.number_of_shards,
+            source_segments: source_commit.segments.len(),
+            shard_segments,
+            shard_live_docs,
+            hard_linked_files,
+            copied_files,
+            written_del_files,
+        })
+    };
+    let result = stage_and_commit();
+    // Free staging space immediately on failures before SPLIT_COMPLETE commits the split.
+    if result.is_err() && matches!(path_present(&parent.join(SPLIT_COMPLETE_MARKER)), Ok(None)) {
+        let _ = undo_uncommitted_split(parent, &mut |_| Ok(()));
     }
-
-    // Write and fsync each shard's commit manifest, empty WAL dir, and staging dir.
-    for (idx, segments) in per_shard_segments.iter().enumerate() {
-        let n = idx as u32;
-        let tmp_dir = shard_tmp_dir(parent, n);
-        let meta = build_shard_commit(&source_commit, segments.clone());
-        let encoded = encode_commit_meta(&meta)?;
-        let commit_path = tmp_dir.join(commit_meta_filename(meta.commit_gen));
-        let commit_tmp = sibling(&commit_path, ".tmp");
-        write_bytes(&commit_tmp, &encoded)?;
-        on_step(SplitStep::WriteCommitTemp(n))?;
-        sync_file(&commit_tmp)?;
-        on_step(SplitStep::SyncCommitTemp(n))?;
-        fs::rename(&commit_tmp, &commit_path)?;
-        on_step(SplitStep::RenameCommit(n))?;
-        write_split_unit_marker(&tmp_dir, opts.number_of_shards)?;
-
-        sync_dir(&tmp_dir.join("wal"))?;
-        on_step(SplitStep::SyncTmpWalDir(n))?;
-        sync_dir(&tmp_dir)?;
-        on_step(SplitStep::SyncTmpDir(n))?;
-    }
-
-    // Ensure every staged directory and entry is durable before publishing the commit marker.
-    sync_dir(parent)?;
-    on_step(SplitStep::SyncParentBeforeMarker)?;
-
-    let marker_tmp = parent.join(SPLIT_COMPLETE_TEMP);
-    let marker = parent.join(SPLIT_COMPLETE_MARKER);
-    write_bytes(
-        &marker_tmp,
-        format!("{}\n", opts.number_of_shards).as_bytes(),
-    )?;
-    on_step(SplitStep::WriteMarkerTemp)?;
-    sync_file(&marker_tmp)?;
-    on_step(SplitStep::SyncMarkerTemp)?;
-    fs::rename(&marker_tmp, &marker)?;
-    on_step(SplitStep::RenameMarker)?;
-    sync_dir(parent)?;
-    on_step(SplitStep::SyncParentAfterMarker)?;
-
-    // Execute the exact same forward-completion path used during startup crash recovery.
-    finish_committed_split(parent, opts.number_of_shards, on_step)?;
-
-    let shard_segments = per_shard_segments.iter().map(Vec::len).collect();
-    Ok(SplitReport {
-        number_of_shards: opts.number_of_shards,
-        source_segments: source_commit.segments.len(),
-        shard_segments,
-        shard_live_docs,
-        hard_linked_files,
-        copied_files,
-        written_del_files,
-    })
+    result
 }
 
 /// Runs at startup for an `<uuid>` index directory to recover an interrupted split.
@@ -1533,5 +1541,56 @@ mod tests {
             reconcile_disk_layout(DiskShardLayout::Whole, &meta, &c),
             LayoutAction::DiscardAndRecover
         );
+    }
+
+    #[test]
+    fn split_failure_before_marker_removes_tmp_directories() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "quorix-split-cleanup-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let idx_dir = root.join("idx");
+        let src = idx_dir.join("0");
+        fs::create_dir_all(src.join("wal")).expect("dirs");
+        let commit = CommitMeta::new(
+            1,
+            [0x22; 16],
+            PrimaryTerm::new(1),
+            SeqNo::new(0).expect("seq"),
+            SeqNo::new(0).expect("seq"),
+            1,
+            Vec::new(),
+        );
+        let encoded = encode_commit_meta(&commit).expect("encode");
+        fs::write(src.join(commit_meta_filename(1)), encoded).expect("write commit");
+        let opts = SplitOptions {
+            number_of_shards: 2,
+            math: ShardMath {
+                routing_num_shards: 4,
+                routing_factor: 2,
+                partition_size: 1,
+            },
+            source_closed: true,
+            expected_uuid: None,
+        };
+        let err = split_shard_files_with_hook(&src, opts, false, &mut |step| {
+            if step == SplitStep::WriteMarkerTemp {
+                Err(std::io::Error::other("simulated disk full").into())
+            } else {
+                Ok(())
+            }
+        })
+        .expect_err("simulated failure");
+        assert!(err.to_string().contains("simulated disk full"));
+        assert!(src.is_dir());
+        assert!(!idx_dir.join("0.tmp").exists());
+        assert!(!idx_dir.join("1.tmp").exists());
+        assert!(!idx_dir.join(SPLIT_COMPLETE_TEMP).exists());
+        assert!(!idx_dir.join(SPLIT_COMPLETE_MARKER).exists());
+        let _ = fs::remove_dir_all(&root);
     }
 }

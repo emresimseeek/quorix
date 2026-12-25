@@ -1150,7 +1150,7 @@ impl SingleNodeEngine {
                 })
             };
             if let Some(stale) = stale {
-                stale.stop_merges();
+                stale.detach();
                 drop(Self::lock(&stale));
             }
             // Install while `store` is still alive so `DiskRecoveryStore::drop` does not remove

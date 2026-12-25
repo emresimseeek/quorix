@@ -69,6 +69,7 @@ pub(crate) struct StatsData {
     pub file_sizes: BTreeMap<String, FileSize>,
     pub max_seq_no: i64,
     pub local_checkpoint: i64,
+    pub global_checkpoint: i64,
     /// Phase times of the searches a node received: in the node statistics only.
     pub request: Option<crate::request_phases::Snapshot>,
 }
@@ -132,6 +133,13 @@ impl StatsData {
             self.local_checkpoint
         } else {
             self.local_checkpoint.min(other.local_checkpoint)
+        };
+        self.global_checkpoint = if self.global_checkpoint < 0 {
+            other.global_checkpoint
+        } else if other.global_checkpoint < 0 {
+            self.global_checkpoint
+        } else {
+            self.global_checkpoint.min(other.global_checkpoint)
         };
         for (name, g) in &other.groups {
             let mine = self.groups.entry(name.clone()).or_default();
@@ -783,14 +791,26 @@ mod tests {
         let mut a = StatsData {
             docs_count: 2,
             last_index_ms: 5,
+            local_checkpoint: 7,
+            global_checkpoint: 4,
             ..StatsData::default()
         };
         let b = StatsData {
             docs_count: 3,
             last_index_ms: 9,
+            local_checkpoint: 5,
+            global_checkpoint: 2,
             ..StatsData::default()
         };
         a.add(&b);
-        assert_eq!((a.docs_count, a.last_index_ms), (5, 9));
+        assert_eq!(
+            (
+                a.docs_count,
+                a.last_index_ms,
+                a.local_checkpoint,
+                a.global_checkpoint
+            ),
+            (5, 9, 5, 2)
+        );
     }
 }

@@ -39,7 +39,7 @@
 //!   `ConversionReady`; otherwise it discards `<uuid>/0` and recovers units from the primary
 //!   (never opening `<uuid>/0` as unit `0` of the split layout).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -51,6 +51,7 @@ use quorix_http::SingleNodeEngine;
 use quorix_http::cluster_service::ConvertProgress;
 use quorix_transport::{CallClass, NodeCallContext, NodeCallError};
 use tokio::runtime::Handle;
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::calls::{CallSpec, call_collect};
@@ -65,8 +66,8 @@ use super::state_loop::StateListener;
 use super::tracker::Trackers;
 use super::wire::respond_bytes;
 use crate::split_files::{
-    LayoutAction, SplitOptions, discard_whole_dir, inspect_index_layout, reconcile_disk_layout,
-    split_shard_files,
+    DiskShardLayout, LayoutAction, SplitOptions, discard_whole_dir, finish_or_undo_split,
+    inspect_index_layout, reconcile_disk_layout, split_shard_files,
 };
 use crate::storage_backend::DiskNodePersistence;
 
@@ -74,6 +75,11 @@ use crate::storage_backend::DiskNodePersistence;
 pub const PREFIX_CONVERT: &str = "convert.";
 /// Flushes unit `0` on one copy and returns its `(max_seq_no, local_checkpoint)`.
 pub const METHOD_CONVERT_FLUSH: &str = "convert.flush";
+/// Checks whether a peer is still whole and holds it out of `StateListener` conversion while the
+/// primary attempts `RollbackConvertLayout`.
+pub const METHOD_CONVERT_HOLD_ROLLBACK: &str = "convert.hold_rollback";
+/// Releases a rollback hold placed by [`METHOD_CONVERT_HOLD_ROLLBACK`].
+pub const METHOD_CONVERT_RELEASE_ROLLBACK: &str = "convert.release_rollback";
 
 const HOLD_LIMIT: Duration = Duration::from_secs(10);
 const CONVERT_WAIT_LIMIT: Duration = Duration::from_secs(120);
@@ -102,6 +108,25 @@ pub struct ConvertFlushReply {
     /// Replication fault when the copy refused the call (for example a higher primary term).
     #[prost(message, optional, tag = "3")]
     pub fault: Option<Fault>,
+}
+
+/// Request sent to peers to hold local conversion before rolling back `ConvertLayout`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ConvertRollbackRequest {
+    /// Target index (`shard == 0`).
+    #[prost(message, optional, tag = "1")]
+    pub index: Option<IndexRef>,
+    /// Primary term of unit `0` driving the conversion.
+    #[prost(uint64, tag = "2")]
+    pub primary_term: u64,
+}
+
+/// Reply returned by [`METHOD_CONVERT_HOLD_ROLLBACK`] and [`METHOD_CONVERT_RELEASE_ROLLBACK`].
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ConvertRollbackReply {
+    /// `true` when the peer is not splitting and its disk layout is still whole or absent.
+    #[prost(bool, tag = "1")]
+    pub can_rollback: bool,
 }
 
 /// Discrete phase of the cluster-wide conversion state machine.
@@ -266,6 +291,8 @@ pub fn run_convert_sequence(
     })
 }
 
+type InFlightMap = HashMap<IndexUuid, watch::Receiver<Option<QuorixResult<()>>>>;
+
 /// Coordinates in-place shard conversions on the unit-`0` primary and reacts to committed
 /// `ConvertLayout` states on every node.
 pub struct ConversionCoordinator {
@@ -274,32 +301,89 @@ pub struct ConversionCoordinator {
     persistence: Arc<DiskNodePersistence>,
     trackers: Arc<Trackers>,
     runtime: Handle,
-    in_flight: Arc<Mutex<HashSet<IndexUuid>>>,
+    in_flight: Arc<Mutex<InFlightMap>>,
+    rollback_hold: Arc<Mutex<HashSet<IndexUuid>>>,
+    detached_for_convert: Arc<Mutex<HashSet<IndexUuid>>>,
 }
 
 struct InFlightGuard {
-    set: Arc<Mutex<HashSet<IndexUuid>>>,
+    map: Arc<Mutex<InFlightMap>>,
     uuid: IndexUuid,
+    tx: Option<watch::Sender<Option<QuorixResult<()>>>>,
+    finished: bool,
+}
+
+impl InFlightGuard {
+    fn finish(mut self, result: QuorixResult<()>) {
+        self.finished = true;
+        self.map
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.uuid);
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(result));
+        }
+    }
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        self.set
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&self.uuid);
+        if !self.finished {
+            self.map
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&self.uuid);
+            if let Some(tx) = self.tx.take() {
+                let _ = tx.send(Some(Err(QuorixError::Internal {
+                    reason: "local shard conversion aborted unexpectedly".to_owned(),
+                    caused_by: None,
+                })));
+            }
+        }
     }
 }
 
-fn try_claim(set: &Arc<Mutex<HashSet<IndexUuid>>>, uuid: IndexUuid) -> Option<InFlightGuard> {
-    let mut guard = set.lock().unwrap_or_else(|p| p.into_inner());
-    if guard.insert(uuid) {
-        Some(InFlightGuard {
-            set: Arc::clone(set),
-            uuid,
-        })
-    } else {
-        None
+enum ClaimOutcome {
+    Claimed(InFlightGuard),
+    Running(watch::Receiver<Option<QuorixResult<()>>>),
+    HeldForRollback,
+}
+
+fn try_claim(
+    map: &Arc<Mutex<InFlightMap>>,
+    rollback_hold: &Arc<Mutex<HashSet<IndexUuid>>>,
+    uuid: IndexUuid,
+    ignore_rollback_hold: bool,
+) -> ClaimOutcome {
+    // Lock order: `rollback_hold` before `in_flight` everywhere.
+    let mut hold = rollback_hold.lock().unwrap_or_else(|p| p.into_inner());
+    if ignore_rollback_hold {
+        hold.remove(&uuid);
+    } else if hold.contains(&uuid) {
+        return ClaimOutcome::HeldForRollback;
+    }
+    let mut guard = map.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(rx) = guard.get(&uuid) {
+        return ClaimOutcome::Running(rx.clone());
+    }
+    let (tx, rx) = watch::channel(None);
+    guard.insert(uuid, rx);
+    ClaimOutcome::Claimed(InFlightGuard {
+        map: Arc::clone(map),
+        uuid,
+        tx: Some(tx),
+        finished: false,
+    })
+}
+
+async fn wait_for_in_flight(mut rx: watch::Receiver<Option<QuorixResult<()>>>) -> QuorixResult<()> {
+    loop {
+        if let Some(res) = rx.borrow_and_update().clone() {
+            return res;
+        }
+        if rx.changed().await.is_err() {
+            return Ok(());
+        }
     }
 }
 
@@ -319,14 +403,20 @@ impl ConversionCoordinator {
             persistence,
             trackers,
             runtime,
-            in_flight: Arc::new(Mutex::new(HashSet::new())),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
+            rollback_hold: Arc::new(Mutex::new(HashSet::new())),
+            detached_for_convert: Arc::new(Mutex::new(HashSet::new())),
         })
     }
 
-    /// Registers `convert.flush` and installs the `ClusterCore::convert_hook`.
+    /// Registers conversion RPCs and installs the `ClusterCore::convert_hook`.
     pub fn register(self: &Arc<Self>) {
         let handler = Arc::new(ConvertRpcHandler {
+            core: Arc::clone(&self.core),
             engine: Arc::clone(&self.engine),
+            persistence: Arc::clone(&self.persistence),
+            in_flight: Arc::clone(&self.in_flight),
+            rollback_hold: Arc::clone(&self.rollback_hold),
         });
         self.core.methods.register(PREFIX_CONVERT, handler);
         let this = Arc::clone(self);
@@ -336,19 +426,20 @@ impl ConversionCoordinator {
         }));
     }
 
-    /// Runs the full primary-side conversion protocol for `index`.
+    /// Runs the full primary-side conversion protocol for `index`, or resumes a stuck converting
+    /// index whose `ConvertLayout` already committed.
     pub async fn convert_index(
         self: &Arc<Self>,
         index: &str,
         progress: ConvertProgress,
     ) -> QuorixResult<bool> {
         let state = self.core.state();
-        let meta = validate_for_convert(&state, index, &self.core.node_id)?;
+        let (meta, resume) = validate_for_convert_or_resume(&state, index, &self.core.node_id)?;
         let uuid = meta.uuid;
         let name = meta.name.clone();
         let term = meta.allocation.primary_term;
         let total_units = meta.settings.number_of_shards;
-        if quorix_http::snapshot_backend::has_active_snapshot(uuid) {
+        if !resume && quorix_http::snapshot_backend::has_active_snapshot(uuid) {
             return Err(QuorixError::IllegalState {
                 reason: format!(
                     "index [{name}] cannot be converted while a snapshot of it is running"
@@ -390,155 +481,179 @@ impl ConversionCoordinator {
         }
         let _claim = ClaimGuard(Arc::clone(&tracker));
 
-        // 1. Block new writes and wait for running ones to drain.
+        // 1. Block new writes and wait for running ones to drain. On resume, `converting` already
+        // blocks writes, and `block` keeps them blocked across a rollback reopen.
         progress("blocking_writes", 0, total_units);
         let block = tracker.block_writes();
-        let limit = Instant::now() + HOLD_LIMIT;
-        if !wait_for_no_writes(&tracker, limit).await {
-            return Err(QuorixError::Timeout {
-                reason: format!("writes on [{name}] did not drain in time for conversion"),
-            });
-        }
+        let mut versions = self.core.raft.subscribe();
+        if resume {
+            let index_ref =
+                index_ref_for_placement(ShardKey::whole(uuid), &name, state.placement_version)?;
+            self.release_rollback_peers(&replicas, &index_ref, term)
+                .await;
+            let needs_self = meta
+                .unit_allocations()
+                .any(|(_, alloc)| alloc.converting.contains(&self.core.node_id));
+            if needs_self {
+                progress("converting_files", 0, total_units);
+                if let Err(err) = self.convert_local_index(uuid).await {
+                    return Err(self
+                        .handle_local_convert_error(uuid, &name, term, &replicas, &index_ref, err)
+                        .await);
+                }
+            }
+        } else {
+            let limit = Instant::now() + HOLD_LIMIT;
+            if !wait_for_no_writes(&tracker, limit).await {
+                return Err(QuorixError::Timeout {
+                    reason: format!("writes on [{name}] did not drain in time for conversion"),
+                });
+            }
 
-        // 2. Flush unit 0 locally and verify every in-sync replica matches `(max_seq_no, local)`.
-        progress("flushing_copies", 0, total_units);
-        let engine = Arc::clone(&self.engine);
-        let flush_name = name.clone();
-        let local = tokio::task::spawn_blocking(move || {
-            let whole = ShardKey::whole(uuid);
-            engine.shard_flush(whole, &flush_name)?;
-            engine.shard_checkpoints(whole)
-        })
-        .await
-        .map_err(|err| QuorixError::Internal {
-            reason: format!("local flush before conversion failed: {err}"),
-            caused_by: None,
-        })??;
-        if local.local != local.max_seq_no {
-            return Err(QuorixError::IllegalState {
-                reason: format!(
-                    "index [{name}] has sequence gaps (local_checkpoint={}, max_seq_no={})",
-                    local.local, local.max_seq_no
-                ),
-            });
-        }
-        let index_ref =
-            index_ref_for_placement(ShardKey::whole(uuid), &name, state.placement_version)?;
-        for peer in &replicas {
-            let timeout = limit
-                .saturating_duration_since(Instant::now())
-                .max(CALL_TIMEOUT);
-            let reply = call_convert_flush(
-                &self.core,
-                peer,
-                &ConvertFlushRequest {
-                    index: Some(index_ref.clone()),
-                    primary_term: term,
-                },
-                timeout,
-            )
-            .await?;
-            if reply.max_seq_no != local.max_seq_no || reply.local_checkpoint != local.local {
+            // 2. Flush unit 0 locally and verify every in-sync replica matches `(max_seq_no, local)`.
+            progress("flushing_copies", 0, total_units);
+            let engine = Arc::clone(&self.engine);
+            let flush_name = name.clone();
+            let local = tokio::task::spawn_blocking(move || {
+                let whole = ShardKey::whole(uuid);
+                engine.shard_flush(whole, &flush_name)?;
+                engine.shard_checkpoints(whole)
+            })
+            .await
+            .map_err(|err| QuorixError::Internal {
+                reason: format!("local flush before conversion failed: {err}"),
+                caused_by: None,
+            })??;
+            if local.local != local.max_seq_no {
                 return Err(QuorixError::IllegalState {
                     reason: format!(
-                        "copy [{peer}] of [{name}] is at ({}, {}), expected ({}, {})",
-                        reply.max_seq_no, reply.local_checkpoint, local.max_seq_no, local.local
+                        "index [{name}] has sequence gaps (local_checkpoint={}, max_seq_no={})",
+                        local.local, local.max_seq_no
                     ),
                 });
             }
-        }
+            let index_ref =
+                index_ref_for_placement(ShardKey::whole(uuid), &name, state.placement_version)?;
+            for peer in &replicas {
+                let timeout = limit
+                    .saturating_duration_since(Instant::now())
+                    .max(CALL_TIMEOUT);
+                let reply = call_convert_flush(
+                    &self.core,
+                    peer,
+                    &ConvertFlushRequest {
+                        index: Some(index_ref.clone()),
+                        primary_term: term,
+                    },
+                    timeout,
+                )
+                .await?;
+                if reply.max_seq_no != local.max_seq_no || reply.local_checkpoint != local.local {
+                    return Err(QuorixError::IllegalState {
+                        reason: format!(
+                            "copy [{peer}] of [{name}] is at ({}, {}), expected ({}, {})",
+                            reply.max_seq_no, reply.local_checkpoint, local.max_seq_no, local.local
+                        ),
+                    });
+                }
+            }
 
-        // Re-check cluster state after draining and flushing so a replica that became in sync
-        // after step 0 (or a changed term) never enters `ConvertLayout` unchecked.
-        let pre_commit_state = self.core.state();
-        let pre_commit_meta = validate_for_convert(&pre_commit_state, &name, &self.core.node_id)?;
-        if pre_commit_meta.allocation.primary_term != term {
-            return Err(QuorixError::VersionConflict {
-                index: name,
-                index_uuid: Some(uuid.to_string()),
-                shard: Some(quorix_common::ShardId::new(0)),
-                reason: format!(
-                    "primary term changed from [{term}] to [{}] before ConvertLayout",
-                    pre_commit_meta.allocation.primary_term
-                ),
-            });
-        }
-        if !replicas_match_flushed(
-            &pre_commit_meta.allocation.in_sync,
-            &self.core.node_id,
-            &replicas,
-        ) {
-            return Err(QuorixError::IllegalState {
-                reason: format!(
-                    "in-sync copies of [{name}] changed during flush before conversion"
-                ),
-            });
-        }
+            // Re-check cluster state after draining and flushing so a replica that became in sync
+            // after step 0 (or a changed term) never enters `ConvertLayout` unchecked.
+            let pre_commit_state = self.core.state();
+            let pre_commit_meta =
+                validate_for_convert(&pre_commit_state, &name, &self.core.node_id)?;
+            if pre_commit_meta.allocation.primary_term != term {
+                return Err(QuorixError::VersionConflict {
+                    index: name,
+                    index_uuid: Some(uuid.to_string()),
+                    shard: Some(quorix_common::ShardId::new(0)),
+                    reason: format!(
+                        "primary term changed from [{term}] to [{}] before ConvertLayout",
+                        pre_commit_meta.allocation.primary_term
+                    ),
+                });
+            }
+            if !replicas_match_flushed(
+                &pre_commit_meta.allocation.in_sync,
+                &self.core.node_id,
+                &replicas,
+            ) {
+                return Err(QuorixError::IllegalState {
+                    reason: format!(
+                        "in-sync copies of [{name}] changed during flush before conversion"
+                    ),
+                });
+            }
 
-        // 3. Commit `ConvertLayout` through the leader. On an unclear outcome, check state and
-        // suspend the tracker before dropping `block` so no write slips through while the commit
-        // may still be in flight or waiting to be applied.
-        progress("committing_layout", 0, total_units);
-        let delta = ClusterStateDelta::ConvertLayout {
-            index_uuid: uuid,
-            primary_term: term,
-        };
-        let timeout = limit
-            .saturating_duration_since(Instant::now())
-            .max(CALL_TIMEOUT);
-        match self
-            .core
-            .raft
-            .apply_delta_at_leader(delta, &self.core.forwarder, timeout)
-            .await
-        {
-            Ok(_) => {}
-            Err(err) => {
-                let latest = self.core.state();
-                if !latest.index_by_uuid(&uuid).is_some_and(|m| m.is_split()) {
-                    if !is_definitive_convert_rejection(&err) {
-                        tracker.suspend();
+            // 3. Commit `ConvertLayout` through the leader. On an unclear outcome, check state and
+            // suspend the tracker before dropping `block` so no write slips through while the commit
+            // may still be in flight or waiting to be applied.
+            progress("committing_layout", 0, total_units);
+            let delta = ClusterStateDelta::ConvertLayout {
+                index_uuid: uuid,
+                primary_term: term,
+            };
+            let timeout = limit
+                .saturating_duration_since(Instant::now())
+                .max(CALL_TIMEOUT);
+            match self
+                .core
+                .raft
+                .apply_delta_at_leader(delta, &self.core.forwarder, timeout)
+                .await
+            {
+                Ok(_) => {}
+                Err(err) => {
+                    let latest = self.core.state();
+                    if !latest.index_by_uuid(&uuid).is_some_and(|m| m.is_split()) {
+                        if !is_definitive_convert_rejection(&err) {
+                            tracker.suspend();
+                        }
+                        return Err(err);
                     }
-                    return Err(err);
                 }
             }
-        }
 
-        // Keep `block` held until the local tracker observes the converting state (or conversion
-        // has finished / the index was removed) using a fresh timeout instead of the possibly
-        // expired drain deadline.
-        let apply_deadline = Instant::now() + CALL_TIMEOUT;
-        let mut versions = self.core.raft.subscribe();
-        let mut tracker_changes = tracker.subscribe();
-        let tracker_ready = |core: &ClusterCore, tracker: &super::tracker::ShardTracker| {
-            tracker.is_converting()
-                || core.state().index_by_uuid(&uuid).is_none_or(|m| {
-                    m.is_split() && m.unit_allocations().all(|(_, a)| !a.is_converting())
+            // Keep `block` held until the local tracker observes the converting state (or conversion
+            // has finished / the index was removed) using a fresh timeout instead of the possibly
+            // expired drain deadline.
+            let apply_deadline = Instant::now() + CALL_TIMEOUT;
+            let mut tracker_changes = tracker.subscribe();
+            let tracker_ready = |core: &ClusterCore, tracker: &super::tracker::ShardTracker| {
+                tracker.is_converting()
+                    || core.state().index_by_uuid(&uuid).is_none_or(|m| {
+                        m.is_split() && m.unit_allocations().all(|(_, a)| !a.is_converting())
+                    })
+            };
+            while !tracker_ready(&self.core, &tracker) {
+                let woke = tokio::time::timeout_at(apply_deadline, async {
+                    tokio::select! {
+                        r = versions.changed() => r.is_ok(),
+                        r = tracker_changes.changed() => r.is_ok(),
+                    }
                 })
-        };
-        while !tracker_ready(&self.core, &tracker) {
-            let woke = tokio::time::timeout_at(apply_deadline, async {
-                tokio::select! {
-                    r = versions.changed() => r.is_ok(),
-                    r = tracker_changes.changed() => r.is_ok(),
+                .await;
+                if !matches!(woke, Ok(true)) {
+                    break;
                 }
-            })
-            .await;
-            if !matches!(woke, Ok(true)) {
-                break;
+            }
+            if !tracker_ready(&self.core, &tracker) {
+                tracker.suspend();
+                return Err(QuorixError::Timeout {
+                    reason: format!(
+                        "timed out waiting for local tracker to apply ConvertLayout for [{name}]"
+                    ),
+                });
+            }
+            // Wait for our own local conversion (even if already started by StateListener).
+            progress("converting_files", 0, total_units);
+            if let Err(err) = self.convert_local_index(uuid).await {
+                return Err(self
+                    .handle_local_convert_error(uuid, &name, term, &replicas, &index_ref, err)
+                    .await);
             }
         }
-        if !tracker_ready(&self.core, &tracker) {
-            tracker.suspend();
-            return Err(QuorixError::Timeout {
-                reason: format!(
-                    "timed out waiting for local tracker to apply ConvertLayout for [{name}]"
-                ),
-            });
-        }
-        // Wait for our own local conversion (if not already started by StateListener).
-        progress("converting_files", 0, total_units);
-        self.convert_local_index(uuid).await?;
         drop(block);
 
         // 4. Wait until every remaining copy finishes converting; fail stuck non-sole nodes.
@@ -627,52 +742,294 @@ impl ConversionCoordinator {
         Ok(shards_acknowledged)
     }
 
+    async fn release_rollback_peers(&self, peers: &[NodeId], index_ref: &IndexRef, term: u64) {
+        let req = ConvertRollbackRequest {
+            index: Some(index_ref.clone()),
+            primary_term: term,
+        };
+        for peer in peers {
+            let _ = call_convert_rollback(
+                &self.core,
+                peer,
+                METHOD_CONVERT_RELEASE_ROLLBACK,
+                &req,
+                CALL_TIMEOUT,
+            )
+            .await;
+        }
+    }
+
+    async fn handle_local_convert_error(
+        &self,
+        uuid: IndexUuid,
+        name: &str,
+        term: u64,
+        replicas: &[NodeId],
+        index_ref: &IndexRef,
+        err: QuorixError,
+    ) -> QuorixError {
+        self.core.logger.warn(
+            "conversion",
+            "local_convert_failed",
+            &[("index", name), ("error", &err.to_string())],
+        );
+        let rolled_back = self
+            .try_rollback_convert(uuid, name, term, replicas, index_ref)
+            .await;
+        if rolled_back {
+            append_error_note(
+                err,
+                "conversion rolled back; index remains whole and writable",
+            )
+        } else {
+            append_error_note(
+                err,
+                &format!(
+                    "conversion could not roll back automatically; resolve the cause and retry POST /{name}/_convert_shards"
+                ),
+            )
+        }
+    }
+
+    /// Rolls `ConvertLayout` back only when this node and every in-sync peer are confirmed to
+    /// still hold an uncommitted whole (or absent) directory and no copy finished converting.
+    async fn try_rollback_convert(
+        &self,
+        uuid: IndexUuid,
+        name: &str,
+        term: u64,
+        replicas: &[NodeId],
+        index_ref: &IndexRef,
+    ) -> bool {
+        let cur = self.core.state();
+        let Some(meta) = cur.index_by_uuid(&uuid).cloned() else {
+            return false;
+        };
+        if !all_copies_still_converting(&meta, term) {
+            return false;
+        }
+        // Hold local conversion before inspecting disk so StateListener cannot start splitting.
+        let held_local = {
+            let mut hold = self.rollback_hold.lock().unwrap_or_else(|p| p.into_inner());
+            let running = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains_key(&uuid);
+            if running {
+                false
+            } else {
+                hold.insert(uuid);
+                true
+            }
+        };
+        if !held_local {
+            return false;
+        }
+        let local_whole = {
+            let persistence = Arc::clone(&self.persistence);
+            let check_name = name.to_owned();
+            tokio::task::spawn_blocking(move || {
+                is_disk_whole_or_absent(&persistence, &check_name, uuid)
+            })
+            .await
+            .unwrap_or(Ok(false))
+            .unwrap_or(false)
+        };
+        if !local_whole {
+            self.rollback_hold
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&uuid);
+            return false;
+        }
+        let mut held_peers: Vec<NodeId> = Vec::new();
+        let req = ConvertRollbackRequest {
+            index: Some(index_ref.clone()),
+            primary_term: term,
+        };
+        for peer in replicas {
+            let ok = call_convert_rollback(
+                &self.core,
+                peer,
+                METHOD_CONVERT_HOLD_ROLLBACK,
+                &req,
+                CALL_TIMEOUT,
+            )
+            .await
+            .is_ok_and(|reply| reply.can_rollback);
+            if !ok {
+                self.rollback_hold
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&uuid);
+                self.release_rollback_peers(&held_peers, index_ref, term)
+                    .await;
+                return false;
+            }
+            held_peers.push(peer.clone());
+        }
+        let delta = ClusterStateDelta::RollbackConvertLayout {
+            index_uuid: uuid,
+            primary_term: term,
+        };
+        let committed = self
+            .core
+            .raft
+            .apply_delta_at_leader(delta, &self.core.forwarder, CALL_TIMEOUT)
+            .await
+            .is_ok()
+            || self
+                .core
+                .state()
+                .index_by_uuid(&uuid)
+                .is_some_and(|m| !m.is_split());
+        self.rollback_hold
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&uuid);
+        self.release_rollback_peers(&held_peers, index_ref, term)
+            .await;
+        if !committed {
+            return false;
+        }
+        let reopen_state = self.core.state();
+        if let Some(whole_meta) = reopen_state.index_by_uuid(&uuid).cloned()
+            && !whole_meta.is_split()
+        {
+            let engine = Arc::clone(&self.engine);
+            let persistence = Arc::clone(&self.persistence);
+            let me = self.core.node_id.clone();
+            let detached = Arc::clone(&self.detached_for_convert);
+            let _ = tokio::task::spawn_blocking(move || {
+                let res = open_missing_units(&engine, &persistence, &whole_meta, &me);
+                if res.is_ok() {
+                    detached
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&uuid);
+                }
+                res
+            })
+            .await;
+        }
+        self.core
+            .logger
+            .warn("conversion", "convert_rolled_back", &[("index", name)]);
+        true
+    }
+
     /// Converts this node's own copy of `uuid` if the state marks it converting on every unit,
     /// or discards an obsolete whole `<uuid>/0` if the node is no longer converting on all units.
     pub async fn convert_local_index(&self, uuid: IndexUuid) -> QuorixResult<()> {
-        let Some(_guard) = try_claim(&self.in_flight, uuid) else {
-            return Ok(());
+        let guard = match try_claim(&self.in_flight, &self.rollback_hold, uuid, true) {
+            ClaimOutcome::Claimed(guard) => guard,
+            ClaimOutcome::Running(rx) => return wait_for_in_flight(rx).await,
+            ClaimOutcome::HeldForRollback => return Ok(()),
         };
         let state = self.core.state();
         let Some(meta) = state.index_by_uuid(&uuid).cloned() else {
+            guard.finish(Ok(()));
             return Ok(());
         };
         if !meta.is_split() {
+            guard.finish(Ok(()));
             return Ok(());
         }
         let me = self.core.node_id.clone();
-        let should_report_ready = {
+        let run = {
             let core = Arc::clone(&self.core);
             let engine = Arc::clone(&self.engine);
             let persistence = Arc::clone(&self.persistence);
+            let detached = Arc::clone(&self.detached_for_convert);
             let meta = meta.clone();
             let me_clone = me.clone();
             tokio::task::spawn_blocking(move || {
-                convert_local_blocking(&core, &engine, &persistence, &meta, &me_clone)
+                convert_local_blocking(&core, &engine, &persistence, &detached, &meta, &me_clone)
             })
             .await
             .map_err(|err| QuorixError::Internal {
                 reason: format!("local shard conversion failed: {err}"),
                 caused_by: None,
-            })??
+            })
         };
-        // Re-check cluster state so a slow copy failed mid-conversion never reports ready.
-        let still_member = self.core.state().index_by_uuid(&uuid).is_some_and(|m| {
-            m.unit_allocations()
-                .all(|(_, alloc)| alloc.in_sync.contains(&me) && alloc.converting.contains(&me))
-        });
-        if should_report_ready && still_member {
-            let delta = ClusterStateDelta::ConversionReady {
-                index_uuid: uuid,
-                node_id: me,
-            };
-            self.core
-                .raft
-                .apply_delta_at_leader(delta, &self.core.forwarder, CALL_TIMEOUT)
-                .await?;
-        }
-        Ok(())
+        let result = match run {
+            Ok(Ok(should_report_ready)) => {
+                // Re-check cluster state so a slow copy failed mid-conversion never reports ready.
+                let still_member = self.core.state().index_by_uuid(&uuid).is_some_and(|m| {
+                    m.unit_allocations().all(|(_, alloc)| {
+                        alloc.in_sync.contains(&me) && alloc.converting.contains(&me)
+                    })
+                });
+                if should_report_ready && still_member {
+                    let delta = ClusterStateDelta::ConversionReady {
+                        index_uuid: uuid,
+                        node_id: me,
+                    };
+                    self.core
+                        .raft
+                        .apply_delta_at_leader(delta, &self.core.forwarder, CALL_TIMEOUT)
+                        .await
+                        .map(|_| ())
+                } else {
+                    Ok(())
+                }
+            }
+            Ok(Err(err)) => Err(err),
+            Err(err) => Err(err),
+        };
+        guard.finish(result.clone());
+        result
     }
+}
+
+fn append_error_note(err: QuorixError, note: &str) -> QuorixError {
+    match err {
+        QuorixError::IllegalState { reason } => QuorixError::IllegalState {
+            reason: format!("{reason}; {note}"),
+        },
+        QuorixError::IllegalArgument { reason } => QuorixError::IllegalArgument {
+            reason: format!("{reason}; {note}"),
+        },
+        QuorixError::Io { reason, caused_by } => QuorixError::Io {
+            reason: format!("{reason}; {note}"),
+            caused_by,
+        },
+        QuorixError::StorageCorruption { reason, caused_by } => QuorixError::StorageCorruption {
+            reason: format!("{reason}; {note}"),
+            caused_by,
+        },
+        other => QuorixError::Internal {
+            reason: format!("{other}; {note}"),
+            caused_by: None,
+        },
+    }
+}
+
+fn all_copies_still_converting(meta: &IndexMetadata, term: u64) -> bool {
+    meta.is_split()
+        && meta.unit_allocations().all(|(_, alloc)| {
+            alloc.primary_term == term
+                && alloc.primary == meta.allocation.primary
+                && alloc.in_sync == meta.allocation.in_sync
+                && !alloc.is_moving()
+                && alloc.recovering.is_empty()
+                && alloc.converting.len() == alloc.in_sync.len()
+                && alloc.in_sync.iter().all(|n| alloc.converting.contains(n))
+        })
+}
+
+fn is_disk_whole_or_absent(
+    persistence: &DiskNodePersistence,
+    name: &str,
+    uuid: IndexUuid,
+) -> QuorixResult<bool> {
+    let index_dir = persistence.index_dir_for(name, uuid);
+    let _ = finish_or_undo_split(&index_dir)?;
+    Ok(matches!(
+        inspect_index_layout(&index_dir)?,
+        DiskShardLayout::Whole | DiskShardLayout::Absent
+    ))
 }
 
 fn is_definitive_convert_rejection(err: &QuorixError) -> bool {
@@ -706,12 +1063,15 @@ fn convert_local_blocking(
     core: &ClusterCore,
     engine: &SingleNodeEngine,
     persistence: &DiskNodePersistence,
+    detached: &Mutex<HashSet<IndexUuid>>,
     meta: &IndexMetadata,
     me: &NodeId,
 ) -> QuorixResult<bool> {
     let uuid = meta.uuid;
     let name = &meta.name;
     let index_dir = persistence.index_dir_for(name, uuid);
+    // Clean up any leftover staging dirs or finish a committed SPLIT_COMPLETE before retrying.
+    let _ = finish_or_undo_split(&index_dir)?;
     let layout = inspect_index_layout(&index_dir)?;
     let action = reconcile_disk_layout(layout, meta, me);
     let whole = ShardKey::whole(uuid);
@@ -720,7 +1080,12 @@ fn convert_local_blocking(
             if engine.shard_has_local_copy(whole) {
                 engine.shard_flush(whole, name)?;
             }
-            let _ = engine.detach_unit_zero(uuid)?;
+            if engine.detach_unit_zero(uuid)?.is_some() {
+                detached
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(uuid);
+            }
             persistence.close_shard_handle(whole)?;
             let opts = SplitOptions {
                 number_of_shards: meta.settings.number_of_shards,
@@ -736,6 +1101,10 @@ fn convert_local_blocking(
             let latest_state = core.state();
             let latest = latest_state.index_by_uuid(&uuid).map_or(meta, Arc::as_ref);
             open_missing_units(engine, persistence, latest, me)?;
+            detached
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&uuid);
             Ok(true)
         }
         LayoutAction::Open => {
@@ -743,12 +1112,20 @@ fn convert_local_blocking(
                 return Ok(false);
             }
             open_missing_units(engine, persistence, meta, me)?;
+            detached
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&uuid);
             Ok(true)
         }
         LayoutAction::DiscardAndRecover => {
             let _ = engine.detach_unit_zero(uuid)?;
             persistence.close_shard_handle(whole)?;
             discard_whole_dir(&index_dir)?;
+            detached
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&uuid);
             Ok(false)
         }
         LayoutAction::Absent => Ok(false),
@@ -795,6 +1172,46 @@ fn open_missing_units(
         let _ = restore_local_index(engine, persistence, &meta.name, key, complete_holes)?;
     }
     Ok(())
+}
+
+fn validate_for_convert_or_resume(
+    state: &ClusterState,
+    index: &str,
+    me: &NodeId,
+) -> QuorixResult<(Arc<IndexMetadata>, bool)> {
+    if state.placement_version < SHARD_PLACEMENT_VERSION {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!(
+                "converting an index layout requires placement version [{SHARD_PLACEMENT_VERSION}], cluster runs [{}]",
+                state.placement_version
+            ),
+        });
+    }
+    let meta = state
+        .index_by_name(index)
+        .cloned()
+        .ok_or_else(|| QuorixError::IndexNotFound {
+            index: index.to_owned(),
+            index_uuid: Some("_na_".to_owned()),
+        })?;
+    if meta.is_split() {
+        let converting = meta
+            .unit_allocations()
+            .any(|(_, alloc)| alloc.is_converting());
+        if converting {
+            if meta.allocation.primary.as_ref() != Some(me) {
+                return Err(QuorixError::Replication {
+                    fault: ReplicationFault::NotPrimary,
+                    reason: format!("this node is not the primary of [{}]", meta.name),
+                });
+            }
+            return Ok((meta, true));
+        }
+        return Err(QuorixError::IllegalArgument {
+            reason: format!("index [{}] is already split into shards", meta.name),
+        });
+    }
+    Ok((validate_for_convert(state, index, me)?, false))
 }
 
 fn validate_for_convert(
@@ -863,7 +1280,49 @@ impl StateListener for ConversionCoordinator {
     fn state_applied(&self, state: &Arc<ClusterState>) {
         let me = &self.core.node_id;
         for meta in state.indices.values() {
+            let uuid = meta.uuid;
             if !meta.is_split() {
+                self.rollback_hold
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&uuid);
+                let should_reopen = self
+                    .detached_for_convert
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .contains(&uuid)
+                    && meta.allocation.in_sync.contains(me)
+                    && !self.engine.is_unit_open(uuid, 0);
+                if should_reopen {
+                    let engine = Arc::clone(&self.engine);
+                    let persistence = Arc::clone(&self.persistence);
+                    let detached = Arc::clone(&self.detached_for_convert);
+                    let meta = Arc::clone(meta);
+                    let me = me.clone();
+                    let core = Arc::clone(&self.core);
+                    self.runtime.spawn(async move {
+                        let name = meta.name.clone();
+                        let res = tokio::task::spawn_blocking(move || {
+                            if !is_disk_whole_or_absent(&persistence, &meta.name, uuid)? {
+                                return Ok(());
+                            }
+                            open_missing_units(&engine, &persistence, &meta, &me)?;
+                            detached
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .remove(&uuid);
+                            Ok::<_, QuorixError>(())
+                        })
+                        .await;
+                        if let Ok(Err(err)) = res {
+                            core.logger.warn(
+                                "conversion",
+                                "rollback_reopen_failed",
+                                &[("index", &name), ("error", &err.to_string())],
+                            );
+                        }
+                    });
+                }
                 continue;
             }
             let needs_local = meta
@@ -872,131 +1331,267 @@ impl StateListener for ConversionCoordinator {
             if !needs_local {
                 continue;
             }
-            let uuid = meta.uuid;
             let name = meta.name.clone();
-            let Some(guard) = try_claim(&self.in_flight, uuid) else {
+            let ClaimOutcome::Claimed(guard) =
+                try_claim(&self.in_flight, &self.rollback_hold, uuid, false)
+            else {
                 continue;
             };
             let core = Arc::clone(&self.core);
             let engine = Arc::clone(&self.engine);
             let persistence = Arc::clone(&self.persistence);
+            let detached = Arc::clone(&self.detached_for_convert);
             self.runtime.spawn(async move {
-                let _guard = guard;
                 let state = core.state();
                 let Some(meta) = state.index_by_uuid(&uuid).cloned() else {
+                    guard.finish(Ok(()));
                     return;
                 };
                 let me = core.node_id.clone();
                 let core_check = Arc::clone(&core);
                 let ready = tokio::task::spawn_blocking(move || {
-                    convert_local_blocking(&core_check, &engine, &persistence, &meta, &me)
+                    convert_local_blocking(
+                        &core_check,
+                        &engine,
+                        &persistence,
+                        &detached,
+                        &meta,
+                        &me,
+                    )
                 })
                 .await;
-                match ready {
+                let outcome = match ready {
                     Ok(Ok(true)) if still_converting_member(&core, uuid, &core.node_id) => {
                         let delta = ClusterStateDelta::ConversionReady {
                             index_uuid: uuid,
                             node_id: core.node_id.clone(),
                         };
-                        if let Err(err) = core
+                        match core
                             .raft
                             .apply_delta_at_leader(delta, &core.forwarder, CALL_TIMEOUT)
                             .await
                         {
-                            core.logger.warn(
-                                "conversion",
-                                "ready_not_committed",
-                                &[("index", &name), ("error", &err.to_string())],
-                            );
+                            Ok(_) => Ok(()),
+                            Err(err) => {
+                                core.logger.warn(
+                                    "conversion",
+                                    "ready_not_committed",
+                                    &[("index", &name), ("error", &err.to_string())],
+                                );
+                                Err(err)
+                            }
                         }
                     }
                     // Already removed from converting or no local conversion needed.
-                    Ok(Ok(_)) => {}
-                    Ok(Err(err)) => core.logger.warn(
-                        "conversion",
-                        "local_convert_failed",
-                        &[("index", &name), ("error", &err.to_string())],
-                    ),
-                    Err(err) => core.logger.warn(
-                        "conversion",
-                        "local_convert_panicked",
-                        &[("index", &name), ("error", &err.to_string())],
-                    ),
-                }
+                    Ok(Ok(_)) => Ok(()),
+                    Ok(Err(err)) => {
+                        core.logger.warn(
+                            "conversion",
+                            "local_convert_failed",
+                            &[("index", &name), ("error", &err.to_string())],
+                        );
+                        Err(err)
+                    }
+                    Err(err) => {
+                        core.logger.warn(
+                            "conversion",
+                            "local_convert_panicked",
+                            &[("index", &name), ("error", &err.to_string())],
+                        );
+                        Err(QuorixError::Internal {
+                            reason: format!("local shard conversion panicked: {err}"),
+                            caused_by: None,
+                        })
+                    }
+                };
+                guard.finish(outcome);
             });
         }
     }
 }
 
 struct ConvertRpcHandler {
+    core: Arc<ClusterCore>,
     engine: Arc<SingleNodeEngine>,
+    persistence: Arc<DiskNodePersistence>,
+    in_flight: Arc<Mutex<InFlightMap>>,
+    rollback_hold: Arc<Mutex<HashSet<IndexUuid>>>,
 }
 
 impl NodeCallHandler for ConvertRpcHandler {
     fn handle(&self, call: NodeCallContext) -> BoxFuture<'_, Result<(), NodeCallError>> {
         Box::pin(async move {
-            if call.method != METHOD_CONVERT_FLUSH {
-                return Err(NodeCallError::unsupported_method(&call.method));
+            match call.method.as_str() {
+                METHOD_CONVERT_FLUSH => self.handle_flush(call).await,
+                METHOD_CONVERT_HOLD_ROLLBACK => self.handle_hold_rollback(call).await,
+                METHOD_CONVERT_RELEASE_ROLLBACK => self.handle_release_rollback(call).await,
+                _ => Err(NodeCallError::unsupported_method(&call.method)),
             }
-            let bytes = call.body.collect(MAX_SMALL_ANSWER_BYTES).await?;
-            let req: ConvertFlushRequest = decode_message(&bytes)?;
-            let Some(index) = req.index.as_ref() else {
-                return Err(NodeCallError::new(
-                    400,
-                    "illegal_argument_exception",
-                    "convert.flush names no index",
-                    false,
-                ));
-            };
-            let key = index.shard_key()?;
-            let name = index.name.clone();
-            let req_term = req.primary_term;
-            let engine = Arc::clone(&self.engine);
-            let res = tokio::task::spawn_blocking(move || -> QuorixResult<ConvertFlushReply> {
-                let before = engine.shard_checkpoints(key)?;
-                if before.primary_term > req_term {
-                    return Err(QuorixError::Replication {
-                        fault: ReplicationFault::StalePrimaryTerm {
-                            known: before.primary_term,
-                            got: req_term,
-                        },
-                        reason: format!(
-                            "convert.flush term [{req_term}] is below copy term [{}]",
-                            before.primary_term
-                        ),
-                    });
-                }
-                engine.shard_flush(key, &name)?;
-                let after = engine.shard_checkpoints(key)?;
-                Ok(ConvertFlushReply {
-                    max_seq_no: after.max_seq_no,
-                    local_checkpoint: after.local,
-                    fault: None,
-                })
-            })
-            .await
-            .map_err(|err| {
-                NodeCallError::new(
-                    500,
-                    "internal_exception",
-                    format!("convert.flush task failed: {err}"),
-                    false,
-                )
-            })?;
-            let reply = match res {
-                Ok(reply) => reply,
-                Err(err) => match Fault::from_error(&err) {
-                    Some(fault) => ConvertFlushReply {
-                        max_seq_no: -1,
-                        local_checkpoint: -1,
-                        fault: Some(fault),
-                    },
-                    None => return Err(handler_failure(&err)),
-                },
-            };
-            respond_bytes(&call.respond, &encode_message(&reply)).await
         })
     }
+}
+
+impl ConvertRpcHandler {
+    async fn handle_flush(&self, call: NodeCallContext) -> Result<(), NodeCallError> {
+        let bytes = call.body.collect(MAX_SMALL_ANSWER_BYTES).await?;
+        let req: ConvertFlushRequest = decode_message(&bytes)?;
+        let Some(index) = req.index.as_ref() else {
+            return Err(NodeCallError::new(
+                400,
+                "illegal_argument_exception",
+                "convert.flush names no index",
+                false,
+            ));
+        };
+        let key = index.shard_key()?;
+        let name = index.name.clone();
+        let req_term = req.primary_term;
+        let engine = Arc::clone(&self.engine);
+        let res = tokio::task::spawn_blocking(move || -> QuorixResult<ConvertFlushReply> {
+            let before = engine.shard_checkpoints(key)?;
+            if before.primary_term > req_term {
+                return Err(QuorixError::Replication {
+                    fault: ReplicationFault::StalePrimaryTerm {
+                        known: before.primary_term,
+                        got: req_term,
+                    },
+                    reason: format!(
+                        "convert.flush term [{req_term}] is below copy term [{}]",
+                        before.primary_term
+                    ),
+                });
+            }
+            engine.shard_flush(key, &name)?;
+            let after = engine.shard_checkpoints(key)?;
+            Ok(ConvertFlushReply {
+                max_seq_no: after.max_seq_no,
+                local_checkpoint: after.local,
+                fault: None,
+            })
+        })
+        .await
+        .map_err(|err| {
+            NodeCallError::new(
+                500,
+                "internal_exception",
+                format!("convert.flush task failed: {err}"),
+                false,
+            )
+        })?;
+        let reply = match res {
+            Ok(reply) => reply,
+            Err(err) => match Fault::from_error(&err) {
+                Some(fault) => ConvertFlushReply {
+                    max_seq_no: -1,
+                    local_checkpoint: -1,
+                    fault: Some(fault),
+                },
+                None => return Err(handler_failure(&err)),
+            },
+        };
+        respond_bytes(&call.respond, &encode_message(&reply)).await
+    }
+
+    async fn handle_hold_rollback(&self, call: NodeCallContext) -> Result<(), NodeCallError> {
+        let bytes = call.body.collect(MAX_SMALL_ANSWER_BYTES).await?;
+        let req: ConvertRollbackRequest = decode_message(&bytes)?;
+        let Some(index) = req.index.as_ref() else {
+            return Err(NodeCallError::new(
+                400,
+                "illegal_argument_exception",
+                "convert.hold_rollback names no index",
+                false,
+            ));
+        };
+        let key = index.shard_key()?;
+        let uuid = key.uuid;
+        let name = index.name.clone();
+        let can_hold = self
+            .core
+            .state()
+            .index_by_uuid(&uuid)
+            .is_some_and(|meta| all_copies_still_converting(meta, req.primary_term));
+        if !can_hold {
+            let reply = ConvertRollbackReply {
+                can_rollback: false,
+            };
+            return respond_bytes(&call.respond, &encode_message(&reply)).await;
+        }
+        let held = {
+            let mut hold = self.rollback_hold.lock().unwrap_or_else(|p| p.into_inner());
+            let running = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains_key(&uuid);
+            if running {
+                false
+            } else {
+                hold.insert(uuid);
+                true
+            }
+        };
+        if !held {
+            let reply = ConvertRollbackReply {
+                can_rollback: false,
+            };
+            return respond_bytes(&call.respond, &encode_message(&reply)).await;
+        }
+        let persistence = Arc::clone(&self.persistence);
+        let disk_ok =
+            tokio::task::spawn_blocking(move || is_disk_whole_or_absent(&persistence, &name, uuid))
+                .await
+                .unwrap_or(Ok(false))
+                .unwrap_or(false);
+        if !disk_ok {
+            self.rollback_hold
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&uuid);
+        }
+        let reply = ConvertRollbackReply {
+            can_rollback: disk_ok,
+        };
+        respond_bytes(&call.respond, &encode_message(&reply)).await
+    }
+
+    async fn handle_release_rollback(&self, call: NodeCallContext) -> Result<(), NodeCallError> {
+        let bytes = call.body.collect(MAX_SMALL_ANSWER_BYTES).await?;
+        let req: ConvertRollbackRequest = decode_message(&bytes)?;
+        if let Some(index) = req.index.as_ref() {
+            let uuid = index.shard_key()?.uuid;
+            self.rollback_hold
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&uuid);
+        }
+        let reply = ConvertRollbackReply { can_rollback: true };
+        respond_bytes(&call.respond, &encode_message(&reply)).await
+    }
+}
+
+async fn call_convert_rollback(
+    core: &ClusterCore,
+    peer: &NodeId,
+    method: &str,
+    request: &ConvertRollbackRequest,
+    timeout: Duration,
+) -> QuorixResult<ConvertRollbackReply> {
+    let bytes = call_collect(
+        &core.network,
+        peer,
+        CallSpec {
+            class: CallClass::Bulk,
+            method,
+            header: Vec::new(),
+            body: encode_message(request),
+            timeout,
+        },
+        MAX_SMALL_ANSWER_BYTES,
+    )
+    .await
+    .map_err(|err| super::wire::call_error(&err))?;
+    decode_message(&bytes).map_err(|err| super::wire::call_error(&err))
 }
 
 async fn call_convert_flush(
@@ -1356,10 +1951,25 @@ mod tests {
             })
             .expect("fail b on 0")
             .next_state;
-        let after_fail = state.index_by_uuid(&uuid).expect("after fail").clone();
-        // Wait: b is failed out and removed from in_sync/converting, so old whole <uuid>/0 is discarded.
+        let after_fail_shard0 = state.index_by_uuid(&uuid).expect("after fail 0").clone();
+        // Node b still holds shard 1, so its whole <uuid>/0 must not be discarded yet.
         assert_eq!(
-            reconcile_disk_layout(DiskShardLayout::Whole, &after_fail, &nid("b")),
+            reconcile_disk_layout(DiskShardLayout::Whole, &after_fail_shard0, &nid("b")),
+            LayoutAction::RefuseMissingSplitMarker
+        );
+        state = state
+            .apply_delta_pure(ClusterStateDelta::CopyFailed {
+                index_uuid: uuid,
+                shard: 1,
+                node_id: nid("b"),
+                primary_term: term,
+            })
+            .expect("fail b on 1")
+            .next_state;
+        let after_fail_all = state.index_by_uuid(&uuid).expect("after fail all").clone();
+        // Once b is failed out of every shard, its old whole <uuid>/0 is discarded.
+        assert_eq!(
+            reconcile_disk_layout(DiskShardLayout::Whole, &after_fail_all, &nid("b")),
             LayoutAction::DiscardAndRecover
         );
         // Sole remaining copy with a whole layout keeps its files and fails only that index.
@@ -1417,5 +2027,102 @@ mod tests {
             &[nid("b")],
         ));
         assert!(!replicas_match_flushed(&[nid("a")], &nid("a"), &[nid("b")],));
+    }
+
+    #[test]
+    fn validate_for_convert_or_resume_allows_primary_to_resume_converting_index() {
+        let mut state = ClusterState::empty(IndexUuid::from_bytes([1; 16]), "c");
+        let make_node = |name: &str| quorix_common::ClusterNode {
+            id: nid(name),
+            raft_id: quorix_common::ClusterNode::raft_id_for(&nid(name)),
+            name: name.to_owned(),
+            control_addr: "127.0.0.1:9301".to_owned(),
+            data_addr: "127.0.0.1:9300".to_owned(),
+            http_addr: "127.0.0.1:9200".to_owned(),
+            roles: vec!["data".to_owned()],
+            version: "1.0.0".to_owned(),
+            attributes: std::collections::BTreeMap::new(),
+            present: true,
+            placement_version: SHARD_PLACEMENT_VERSION,
+            process_id: format!("{name}-1"),
+        };
+        for name in ["a", "b"] {
+            state = state
+                .apply_delta_pure(ClusterStateDelta::NodeJoined {
+                    node: make_node(name),
+                })
+                .expect("join")
+                .next_state;
+        }
+        state = state
+            .apply_delta_pure(ClusterStateDelta::SetPlacementVersion {
+                version: 1,
+                nodes: vec![nid("a"), nid("b")],
+            })
+            .expect("v1")
+            .next_state;
+        for name in ["a", "b"] {
+            state = state
+                .apply_delta_pure(ClusterStateDelta::NodeJoined {
+                    node: make_node(name),
+                })
+                .expect("rejoin")
+                .next_state;
+        }
+        state = state
+            .apply_delta_pure(ClusterStateDelta::SetPlacementVersion {
+                version: SHARD_PLACEMENT_VERSION,
+                nodes: vec![nid("a"), nid("b")],
+            })
+            .expect("v2")
+            .next_state;
+        let uuid = IndexUuid::from_bytes([10; 16]);
+        state = state
+            .apply_delta_pure(ClusterStateDelta::CreateIndex {
+                uuid,
+                name: "logs".to_owned(),
+                settings: IndexSettings::new(2, 1),
+                mapping: quorix_common::IndexMapping::default(),
+                shards: Vec::new(),
+            })
+            .expect("create")
+            .next_state;
+        let (_, resume_whole) =
+            validate_for_convert_or_resume(&state, "logs", &nid("a")).expect("whole");
+        assert!(!resume_whole);
+        let term = state
+            .index_by_uuid(&uuid)
+            .expect("meta")
+            .allocation
+            .primary_term;
+        state = state
+            .apply_delta_pure(ClusterStateDelta::ConvertLayout {
+                index_uuid: uuid,
+                primary_term: term,
+            })
+            .expect("convert")
+            .next_state;
+        let (_, resume_conv) =
+            validate_for_convert_or_resume(&state, "logs", &nid("a")).expect("resume");
+        assert!(resume_conv);
+        assert!(validate_for_convert_or_resume(&state, "logs", &nid("b")).is_err());
+    }
+
+    #[tokio::test]
+    async fn try_claim_waiter_receives_in_flight_error() {
+        let map: Arc<Mutex<InFlightMap>> = Arc::new(Mutex::new(HashMap::new()));
+        let hold: Arc<Mutex<HashSet<IndexUuid>>> = Arc::new(Mutex::new(HashSet::new()));
+        let uuid = IndexUuid::from_bytes([11; 16]);
+        let ClaimOutcome::Claimed(guard) = try_claim(&map, &hold, uuid, false) else {
+            panic!("expected claim");
+        };
+        let ClaimOutcome::Running(rx) = try_claim(&map, &hold, uuid, true) else {
+            panic!("expected running receiver");
+        };
+        guard.finish(Err(QuorixError::IllegalState {
+            reason: "disk full".to_owned(),
+        }));
+        let err = wait_for_in_flight(rx).await.expect_err("propagated error");
+        assert!(err.to_string().contains("disk full"));
     }
 }

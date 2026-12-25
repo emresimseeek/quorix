@@ -338,6 +338,7 @@ impl SingleNodeEngine {
             return;
         };
         if restore_stale {
+            stale.detached.store(false, Ordering::Release);
             stale.merges_stopped.store(false, Ordering::Release);
             let mut indices = self.indices.write().unwrap_or_else(|p| p.into_inner());
             let units = indices.entry(stale.name.clone()).or_default();
@@ -349,13 +350,23 @@ impl SingleNodeEngine {
     }
 }
 
-/// Stops the merges of a copy that leaves the engine and waits for the one that runs.
-fn quiesce(shard: &Arc<IndexShard>) {
-    shard.stop_merges();
+/// Detaches a copy that leaves the engine, stops its merges, and waits for the lock holder.
+pub(super) fn quiesce(shard: &Arc<IndexShard>) {
+    shard.detach();
     drop(SingleNodeEngine::lock(shard));
 }
 
 impl RecoveryEntry {
+    #[cfg(test)]
+    pub(super) fn for_test(stale: Arc<IndexShard>) -> Self {
+        Self {
+            stale: Some(stale),
+            batches: Vec::new(),
+            bytes: 0,
+            overflow: false,
+        }
+    }
+
     fn push(
         &mut self,
         term: u64,

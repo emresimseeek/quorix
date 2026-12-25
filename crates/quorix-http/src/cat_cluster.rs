@@ -137,6 +137,7 @@ pub(crate) fn cat_nodes(
     let mut total = crate::stats_model::StatsData {
         max_seq_no: -1,
         local_checkpoint: -1,
+        global_checkpoint: -1,
         ..crate::stats_model::StatsData::default()
     };
     for name in engine.list_index_names() {

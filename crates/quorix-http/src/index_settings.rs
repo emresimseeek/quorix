@@ -597,6 +597,14 @@ pub(crate) fn store_create_settings_lenient(
                 "__quorix_refresh_interval_null".to_owned(),
                 "true".to_owned(),
             );
+        } else if !value.is_null()
+            && key.strip_prefix("index.").unwrap_or(&key)
+                == crate::indices_ops::RESIZE_IN_PROGRESS_KEY
+        {
+            extra.insert(
+                crate::indices_ops::RESIZE_IN_PROGRESS_KEY.to_owned(),
+                canonical_value(&key, &json_text(&value)),
+            );
         } else if !value.is_null() && (is_stored(&key) || keeps_at_create(&key)) {
             extra.insert(key.clone(), canonical_value(&key, &json_text(&value)));
         }

@@ -352,6 +352,16 @@ async fn clone_shrink_and_split_copy_docs_and_validate_shards() {
     let clone_r = node.send(Method::POST, "/src/_clone/cloned", "").await;
     assert_eq!(clone_r.status, StatusCode::OK);
     assert_eq!(clone_r.json()["acknowledged"], true);
+    let cloned_settings = node.send(Method::GET, "/cloned/_settings", "").await;
+    assert_eq!(cloned_settings.status, StatusCode::OK);
+    let cloned_idx = &cloned_settings.json()["cloned"]["settings"]["index"];
+    assert!(cloned_idx.get("__quorix_resize_in_progress").is_none());
+    assert!(
+        cloned_idx
+            .get("blocks")
+            .and_then(|b| b.get("read"))
+            .is_none()
+    );
     let cloned_search = node.send(Method::GET, "/cloned/_search", "").await;
     assert_eq!(cloned_search.status, StatusCode::OK);
     assert_eq!(cloned_search.json()["hits"]["total"]["value"], json!(2));

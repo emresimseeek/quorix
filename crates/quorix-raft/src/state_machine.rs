@@ -108,6 +108,7 @@ fn required_delta_placement_version(delta: &ClusterStateDelta) -> Option<u32> {
         ClusterStateDelta::SetPlacementVersion { version, .. } => Some(*version),
         ClusterStateDelta::ConvertLayout { .. }
         | ClusterStateDelta::ConversionReady { .. }
+        | ClusterStateDelta::RollbackConvertLayout { .. }
         | ClusterStateDelta::CreateSplitIndex { .. }
         | ClusterStateDelta::CreateSplitDataStream { .. }
         | ClusterStateDelta::RolloverSplitDataStream { .. } => Some(SHARD_PLACEMENT_VERSION),
@@ -932,7 +933,11 @@ mod tests {
             },
             ClusterStateDelta::ConversionReady {
                 index_uuid: uuid,
-                node_id: node_a,
+                node_id: node_a.clone(),
+            },
+            ClusterStateDelta::RollbackConvertLayout {
+                index_uuid: uuid,
+                primary_term: 1,
             },
             ClusterStateDelta::CreateSplitIndex {
                 uuid,

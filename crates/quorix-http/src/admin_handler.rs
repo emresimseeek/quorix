@@ -1675,11 +1675,13 @@ impl<F> AdminHttpHandler<F> {
                 let mut primary_data = StatsData {
                     max_seq_no: -1,
                     local_checkpoint: -1,
+                    global_checkpoint: -1,
                     ..StatsData::default()
                 };
                 let mut total_data = StatsData {
                     max_seq_no: -1,
                     local_checkpoint: -1,
+                    global_checkpoint: -1,
                     ..StatsData::default()
                 };
                 for (unit, data) in &unit_rows {
@@ -1744,6 +1746,7 @@ impl<F> AdminHttpHandler<F> {
             let mut all = StatsData {
                 max_seq_no: -1,
                 local_checkpoint: -1,
+                global_checkpoint: -1,
                 ..StatsData::default()
             };
             for (_, _, d) in rows {
@@ -1814,7 +1817,8 @@ impl<F> AdminHttpHandler<F> {
         let node_id = self.engine.local_node().id.to_string();
         let make_copy = |primary: bool, state: &str, data: &crate::stats_model::StatsData| {
             let max = data.max_seq_no.max(0);
-            let checkpoint = data.local_checkpoint.max(0);
+            let local_cp = data.local_checkpoint.max(0);
+            let global_cp = data.global_checkpoint.max(0);
             let mut copy = vec![(
                 "routing".to_owned(),
                 Obj::new(h)
@@ -1844,8 +1848,8 @@ impl<F> AdminHttpHandler<F> {
                 "seq_no".to_owned(),
                 Obj::new(h)
                     .i("max_seq_no", max)
-                    .i("local_checkpoint", checkpoint)
-                    .i("global_checkpoint", checkpoint)
+                    .i("local_checkpoint", local_cp)
+                    .i("global_checkpoint", global_cp)
                     .done(),
             ));
             Json::Obj(copy)
@@ -2536,6 +2540,7 @@ impl<F> AdminHttpHandler<F> {
         let mut total = crate::stats_model::StatsData {
             max_seq_no: -1,
             local_checkpoint: -1,
+            global_checkpoint: -1,
             ..crate::stats_model::StatsData::default()
         };
         for (_, d) in &per_index {

@@ -114,6 +114,10 @@ impl SingleNodeEngine {
             translog_age_ms: c.translog_age_ms(),
             max_seq_no: vmap.max_seq_no().as_i64(),
             local_checkpoint: vmap.local_checkpoint().as_i64(),
+            global_checkpoint: shard
+                .repl
+                .global()
+                .unwrap_or_else(|| vmap.local_checkpoint().as_i64()),
             ..StatsData::default()
         };
         if !state.segments.is_empty() {
@@ -237,5 +241,37 @@ impl Drop for MergeWatch<'_> {
             self.started.elapsed(),
             now < self.segments,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stats_data_units_reports_tracked_global_checkpoint() {
+        let engine = SingleNodeEngine::new().expect("engine");
+        let uuid = engine
+            .create_index(
+                "cp_idx",
+                br#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#,
+            )
+            .expect("index")
+            .uuid;
+        for i in 0..3 {
+            let id = format!("d{i}");
+            engine
+                .index_doc("cp_idx", Some(&id), br#"{"n":1}"#, &WriteOptions::default())
+                .expect("index doc");
+        }
+        engine
+            .set_global_checkpoint_of(ShardKey::whole(uuid), 1)
+            .expect("set global checkpoint");
+        let rows = engine
+            .stats_data_units("cp_idx", false)
+            .expect("stats_data_units");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1.local_checkpoint, 2);
+        assert_eq!(rows[0].1.global_checkpoint, 1);
     }
 }

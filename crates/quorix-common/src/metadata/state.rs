@@ -2650,6 +2650,14 @@ pub enum ClusterStateDelta {
         /// Node whose files for units `0..N` are ready and open.
         node_id: NodeId,
     },
+    /// Rolls a failed [`Self::ConvertLayout`] back to a whole index when no copy finished
+    /// converting yet.
+    RollbackConvertLayout {
+        /// Index to roll back to a whole layout.
+        index_uuid: IndexUuid,
+        /// Expected primary term of unit `0` when the conversion started.
+        primary_term: u64,
+    },
 }
 
 impl ClusterStateDelta {
@@ -2936,6 +2944,10 @@ impl ClusterState {
                 index_uuid,
                 node_id,
             } => self.apply_conversion_ready(index_uuid, node_id),
+            ClusterStateDelta::RollbackConvertLayout {
+                index_uuid,
+                primary_term,
+            } => self.apply_rollback_convert_layout(index_uuid, primary_term),
         }
     }
 
