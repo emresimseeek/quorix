@@ -3550,12 +3550,6 @@ fn validate_field_parameters(
         }
         // OpenSearch names the leaf of the field, and builds dynamic templates lazily.
         let leaf = full_path.rsplit('.').next().unwrap_or(full_path);
-        let unknown_param = |param: &str| {
-            mapper_err(
-                index_name,
-                format!("unknown parameter [{param}] on mapper [{leaf}] of type [{field_type}]"),
-            )
-        };
         if !full_path.starts_with("dynamic_templates.")
             && let Err(reason) = super::date_format_check::validate_date_format(format)
         {
@@ -3738,14 +3732,6 @@ fn validate_field_parameters(
     ] {
         if given && !allowed {
             let leaf = full_path.rsplit('.').next().unwrap_or(full_path);
-            let unknown_param = |param: &str| {
-                mapper_err(
-                    index_name,
-                    format!(
-                        "unknown parameter [{param}] on mapper [{leaf}] of type [{field_type}]"
-                    ),
-                )
-            };
             if shape_family {
                 let shown = match name {
                     "orientation" => raw.orientation.clone().unwrap_or_default(),
