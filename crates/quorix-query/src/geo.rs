@@ -776,9 +776,34 @@ fn eval_geo_bbox_on_reader(
 ) -> QuorixResult<()> {
     let mut raw = [0u64; MICRO_BATCH_WORDS];
     for part in bbox.split_dateline() {
-        let (q_min, q_max) = part
-            .to_quantized_bounds()
-            .map_err(|e| parsing_err(e.to_string()))?;
+        let (q_min, q_max) = part.to_quantized_bounds().map_err(|e| {
+            let reason = match e {
+                quorix_index::BkdError::InvalidCoordinate { reason } => {
+                    // Match Lucene `GeoUtils` formatting used by OpenSearch `LatLonPoint.newBoxQuery`.
+                    if let Some(rest) = reason.strip_prefix("latitude ")
+                        && let Some((val, _)) = rest.split_once(" out of range")
+                        && let Ok(num) = val.parse::<f64>()
+                    {
+                        format!(
+                            "invalid latitude {}; must be between -90.0 and 90.0",
+                            quorix_painless::stdlib_math::java_double_to_string(num)
+                        )
+                    } else if let Some(rest) = reason.strip_prefix("longitude ")
+                        && let Some((val, _)) = rest.split_once(" out of range")
+                        && let Ok(num) = val.parse::<f64>()
+                    {
+                        format!(
+                            "invalid longitude {}; must be between -180.0 and 180.0",
+                            quorix_painless::stdlib_math::java_double_to_string(num)
+                        )
+                    } else {
+                        reason
+                    }
+                }
+                other => other.to_string(),
+            };
+            parsing_err(reason)
+        })?;
         nd.intersect_query_window_1024(
             base_doc,
             |min_b, max_b| {
@@ -832,21 +857,23 @@ pub fn eval_geo_distance_window(
         return Ok(());
     };
     if !quorix_index::mapping::geo_point::is_valid_lat(query.point.lat) {
+        let inner = format!(
+            "invalid latitude {}; must be between -90.0 and 90.0",
+            quorix_painless::stdlib_math::java_double_to_string(query.point.lat)
+        );
         return Err(QuorixError::QueryShard {
-            reason: format!(
-                "failed to create query: invalid latitude {}; must be between -90.0 and 90.0",
-                quorix_painless::stdlib_math::java_double_to_string(query.point.lat)
-            ),
-            cause: None,
+            reason: format!("failed to create query: {inner}"),
+            cause: Some(Box::new(QuorixError::IllegalArgument { reason: inner })),
         });
     }
     if !quorix_index::mapping::geo_point::is_valid_lon(query.point.lon) {
+        let inner = format!(
+            "invalid longitude {}; must be between -180.0 and 180.0",
+            quorix_painless::stdlib_math::java_double_to_string(query.point.lon)
+        );
         return Err(QuorixError::QueryShard {
-            reason: format!(
-                "failed to create query: invalid longitude {}; must be between -180.0 and 180.0",
-                quorix_painless::stdlib_math::java_double_to_string(query.point.lon)
-            ),
-            cause: None,
+            reason: format!("failed to create query: {inner}"),
+            cause: Some(Box::new(QuorixError::IllegalArgument { reason: inner })),
         });
     }
     if matches!(

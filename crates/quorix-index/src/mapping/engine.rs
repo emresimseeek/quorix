@@ -1493,7 +1493,8 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
         };
 
         // Emit primary field value when indexed (or doc_values enabled for non-text fields).
-        let emit_primary = match field.field_type {
+        let eff_type = super::semantic::semantic_raw_field_type(field);
+        let emit_primary = match eff_type {
             FieldType::Text | FieldType::MatchOnlyText | FieldType::SearchAsYouType => {
                 field.indexed
             }
@@ -1520,7 +1521,7 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
 
         let val_needed_later = !field.copy_to.is_empty()
             || !field.sub_fields.is_empty()
-            || (field.field_type == FieldType::SearchAsYouType && field.indexed);
+            || (eff_type == FieldType::SearchAsYouType && field.indexed);
         let val = if emit_primary {
             if val_needed_later {
                 self.record_emitted(full_path, val.clone());
@@ -1806,7 +1807,8 @@ impl<'m, 'r> EvalContext<'m, 'r, '_> {
             }
         };
 
-        match field.field_type {
+        let eff_type = super::semantic::semantic_raw_field_type(field);
+        match eff_type {
             FieldType::Text => match node {
                 SaxNode::Str(span) => Ok(Some(MappedValue::Text(
                     self.scratch.resolve_str_cow(span, self.raw_str),

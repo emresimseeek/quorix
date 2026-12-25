@@ -64,6 +64,7 @@ mod search_review;
 mod security_api_145_ops;
 mod security_enforced_http;
 mod security_freshness_http;
+mod semantic_fixes;
 mod setting_values;
 mod shard_search;
 mod shard_units;

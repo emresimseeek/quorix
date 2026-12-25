@@ -533,6 +533,7 @@ fn official_ism_stories_policy_crud_concurrency_add_explain_change_retry_remove_
     assert_eq!(create.status, 201);
     let created = response_json(&create);
     assert_eq!(created.get_str("_id"), Some("p1"));
+    assert_eq!(created.get_u64("_version"), Some(1));
     assert_eq!(created.get_u64("_seq_no"), Some(0));
     assert_eq!(created.get_u64("_primary_term"), Some(1));
     assert_eq!(
@@ -556,7 +557,9 @@ fn official_ism_stories_policy_crud_concurrency_add_explain_change_retry_remove_
         &admin,
     );
     assert_eq!(update.status, 200);
-    assert_eq!(response_json(&update).get_u64("_seq_no"), Some(1));
+    let updated = response_json(&update);
+    assert_eq!(updated.get_u64("_version"), Some(2));
+    assert_eq!(updated.get_u64("_seq_no"), Some(1));
     let conflict = dispatch_with_query(
         &registry,
         "PUT",
@@ -581,7 +584,9 @@ fn official_ism_stories_policy_crud_concurrency_add_explain_change_retry_remove_
         &admin,
     );
     assert_eq!(update2.status, 200);
-    assert_eq!(response_json(&update2).get_u64("_seq_no"), Some(2));
+    let updated2 = response_json(&update2);
+    assert_eq!(updated2.get_u64("_version"), Some(3));
+    assert_eq!(updated2.get_u64("_seq_no"), Some(2));
 
     let head = dispatch(&registry, "HEAD", "/_plugins/_ism/policies/p1", "", &admin);
     assert_eq!(head.status, 200);

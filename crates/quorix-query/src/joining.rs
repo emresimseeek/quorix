@@ -910,14 +910,38 @@ fn nested_match_groups_mode(
     let Some(bj) = segment.block_join(sec) else {
         return Ok(Vec::new());
     };
-    let depth = nested_level_for_path(&q.path);
+    let live = bj.effective_live_docs();
+    let on_path = nested_path_bitset(segment, sec, &q.path)?;
+    // When a `nested` field lives inside an `object` field (such as
+    // `passage_semantic_info.chunks`), dot-segment count overestimates the block-join level.
+    // Derive the actual nesting level from the first live document carrying `_quorix_nested_path`.
+    let depth = on_path
+        .as_ref()
+        .and_then(|bits| {
+            let mut doc = bits.next_set_bit(0);
+            while let Some(d) = doc {
+                if live.is_live(d) {
+                    let mut actual = 0_usize;
+                    for level in 0..bj.level_count() {
+                        if let Some(pb) = bj.parent_bitset(level)
+                            && !pb.is_parent(d)
+                        {
+                            actual = level;
+                        }
+                    }
+                    return Some(actual);
+                }
+                doc = d.checked_add(1).and_then(|n| bits.next_set_bit(n));
+            }
+            None
+        })
+        .unwrap_or_else(|| nested_level_for_path(&q.path));
     if depth >= bj.level_count() {
         return Ok(Vec::new());
     }
     let Some(parent_bits) = bj.parent_bitset(depth) else {
         return Ok(Vec::new());
     };
-    let live = bj.effective_live_docs();
     if let Query::Knn(knn) = &*q.query {
         let Some(field_id) = segment.field_id_by_name(&knn.field, sec) else {
             return Ok(Vec::new());
@@ -933,7 +957,7 @@ fn nested_match_groups_mode(
         } else {
             parent_bits
         };
-        let filter_bitmap = if let Some(filter_q) = knn.filter.as_deref() {
+        let mut filter_bitmap = if let Some(filter_q) = knn.filter.as_deref() {
             let matched =
                 eval_inner_query_contextual(filter_q, segment, sec, analyzers, bm25, stats)?;
             let mut bm = RoaringBitmap::new();
@@ -944,6 +968,16 @@ fn nested_match_groups_mode(
         } else {
             None
         };
+        if let Some(path_bits) = on_path.as_ref() {
+            let mut path_bm = RoaringBitmap::new();
+            path_bits.for_each_set_bit(|doc_id| {
+                path_bm.insert(doc_id);
+            });
+            filter_bitmap = Some(match filter_bitmap {
+                Some(bm) => bm & path_bm,
+                None => path_bm,
+            });
+        }
         let inner_hits_per_parent = if let Some(spec) = &q.inner_hits {
             spec.from.saturating_add(spec.size).max(1)
         } else if matches!(
@@ -991,7 +1025,6 @@ fn nested_match_groups_mode(
     let inner = eval_inner_query_contextual(&q.query, segment, sec, analyzers, bm25, stats)?;
     // Documents one level deeper than `path` sit in the same block and are not its children.
     let deeper = bj.parent_bitset(depth + 1);
-    let on_path = nested_path_bitset(segment, sec, &q.path)?;
     let root_bits = if climb_to_root {
         bj.parent_bitset(0)
     } else {

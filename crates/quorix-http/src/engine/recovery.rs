@@ -131,7 +131,8 @@ impl SingleNodeEngine {
                 ),
             });
         }
-        let store = persistence.begin_recovery(&metadata.name, key)?;
+        let history_id = metadata.unit_allocation(shard).map_or(0, |a| a.history_id);
+        let store = persistence.begin_recovery_with_history(&metadata.name, key, history_id)?;
         let stale = {
             let mut indices = self.indices.write().unwrap_or_else(|p| p.into_inner());
             let mut removed = None;

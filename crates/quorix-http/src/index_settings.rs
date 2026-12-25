@@ -854,11 +854,11 @@ fn check_sort_field(mapping: &IndexMapping, name: &str) -> QuorixResult<()> {
             Err(QuorixError::Typed {
                 status: 400,
                 error_type: "illegal_argument_exception".to_owned(),
-                reason: format!("Failed to parse value [{name}] for setting [index.sort.field]"),
+                reason: format!("docvalues not found for index sort field:[{name}]"),
                 caused_by: Some(Box::new(quorix_common::CausedBy::new(
                     "illegal_argument_exception",
                     format!(
-                        "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{name}] in order to load field data by uninverting the inverted index. Note that this use significant memory."
+                        "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{name}] in order to load field data by uninverting the inverted index. Note that this can use significant memory."
                     ),
                 ))),
             })

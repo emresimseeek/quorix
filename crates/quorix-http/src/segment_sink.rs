@@ -70,7 +70,10 @@ struct SinkRegistry {
     file_store: Option<Arc<dyn SegmentFileStore>>,
     capture_bytes: bool,
     field_types: BTreeMap<String, FieldType>,
+    raw_field_types: BTreeMap<String, FieldType>,
     knn_configs: BTreeMap<String, (usize, String)>,
+    /// Maps nested `knn_vector` full path -> `(innermost_nested_path, relative_field_path)`.
+    nested_knn_parents: BTreeMap<String, (String, String)>,
     /// Sort of the index; flushed segments are written in this order.
     index_sort: Option<Arc<quorix_index::IndexSortPlan>>,
 }
@@ -279,6 +282,15 @@ impl SearchSegmentSink {
             .clone()
     }
 
+    /// Returns nested `knn_vector` field paths mapped to `(nested_parent_path, relative_path)`.
+    pub fn nested_knn_parents(&self) -> BTreeMap<String, (String, String)> {
+        self.registry
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .nested_knn_parents
+            .clone()
+    }
+
     /// Removes retired segment ULIDs from the sink registry after compaction.
     pub fn retire_segments(&self, ulids: &[SegmentUlid]) {
         if ulids.is_empty() {
@@ -298,28 +310,45 @@ impl SearchSegmentSink {
     /// `geo_point` doc values and `geo_point`/`ip` ND BKD-Tree indices.
     pub fn sync_mapping(&self, mapping: &IndexMapping) {
         let mut map = BTreeMap::new();
+        let mut raw_map = BTreeMap::new();
         let mut knn_configs = BTreeMap::new();
-        let mut stack: Vec<(String, &FieldMapping)> = mapping
+        let mut nested_knn_parents = BTreeMap::new();
+        let mut stack: Vec<(String, &FieldMapping, Option<String>)> = mapping
             .fields
             .iter()
             .rev()
-            .map(|(k, v)| (k.clone(), v))
+            .map(|(k, v)| (k.clone(), v, None))
             .collect();
-        while let Some((path, field)) = stack.pop() {
+        while let Some((path, field, nested_parent)) = stack.pop() {
             map.insert(path.clone(), field.field_type);
+            if field.field_type == FieldType::Semantic {
+                raw_map.insert(path.clone(), quorix_index::semantic_raw_field_type(field));
+            }
             if field.field_type == FieldType::KnnVector
                 && let Some(ref cfg) = field.knn
             {
                 let space = cfg.space_type.to_string();
                 knn_configs.insert(path.clone(), (cfg.dimension as usize, space));
+                if let Some(ref parent) = nested_parent
+                    && let Some(rel) = path.strip_prefix(parent).and_then(|s| s.strip_prefix('.'))
+                {
+                    nested_knn_parents.insert(path.clone(), (parent.clone(), rel.to_owned()));
+                }
             }
+            let next_nested = if field.field_type == FieldType::Nested {
+                Some(path.clone())
+            } else {
+                nested_parent
+            };
             for (sub_name, sub_field) in field.sub_fields.iter().rev() {
-                stack.push((format!("{path}.{sub_name}"), sub_field));
+                stack.push((format!("{path}.{sub_name}"), sub_field, next_nested.clone()));
             }
         }
         let mut guard = self.registry.write().unwrap_or_else(|p| p.into_inner());
         guard.field_types = map;
+        guard.raw_field_types = raw_map;
         guard.knn_configs = knn_configs;
+        guard.nested_knn_parents = nested_knn_parents;
     }
 
     /// Sets the index sort that flushed segments follow (`None` for an unsorted index).
@@ -341,15 +370,22 @@ impl SearchSegmentSink {
             .clone()
     }
 
-    fn snapshot_mapping_info(
-        &self,
-    ) -> (
-        BTreeMap<String, FieldType>,
-        BTreeMap<String, (usize, String)>,
-    ) {
+    fn snapshot_mapping_info(&self) -> MappingSnapshot {
         let guard = self.registry.read().unwrap_or_else(|p| p.into_inner());
-        (guard.field_types.clone(), guard.knn_configs.clone())
+        MappingSnapshot {
+            field_types: guard.field_types.clone(),
+            raw_field_types: guard.raw_field_types.clone(),
+            knn_configs: guard.knn_configs.clone(),
+            nested_knn_parents: guard.nested_knn_parents.clone(),
+        }
     }
+}
+
+struct MappingSnapshot {
+    field_types: BTreeMap<String, FieldType>,
+    raw_field_types: BTreeMap<String, FieldType>,
+    knn_configs: BTreeMap<String, (usize, String)>,
+    nested_knn_parents: BTreeMap<String, (String, String)>,
 }
 
 fn parse_geo_point_lat_lon(raw: &str) -> Option<(f64, f64)> {
@@ -877,6 +913,7 @@ struct FieldVectorBatch<'a> {
 fn add_vector_section(
     dwpt: &DwptBuffer,
     knn_configs: &BTreeMap<String, (usize, String)>,
+    nested_knn_parents: &BTreeMap<String, (String, String)>,
     writer: &mut quorix_index::qseg::QsegWriter,
 ) -> QuorixResult<()> {
     if knn_configs.is_empty() {
@@ -887,6 +924,30 @@ fn add_vector_section(
     if doc_count == 0 {
         return Ok(());
     }
+    let mut doc_nested_paths: Vec<Option<String>> = if nested_knn_parents.is_empty() {
+        Vec::new()
+    } else {
+        let mut paths = vec![None; doc_count as usize];
+        if let Some(path_buf) = dwpt
+            .fields()
+            .iter()
+            .find(|f| f.name() == "_quorix_nested_path")
+        {
+            let unique_parents: std::collections::BTreeSet<&str> = nested_knn_parents
+                .values()
+                .map(|(p, _)| p.as_str())
+                .collect();
+            for parent in unique_parents {
+                for (doc_id, _) in path_buf.postings_for_term(parent) {
+                    if let Some(slot) = paths.get_mut(doc_id as usize) {
+                        *slot = Some(parent.to_owned());
+                    }
+                }
+            }
+        }
+        paths
+    };
+    let _ = &mut doc_nested_paths;
     let mut per_field: BTreeMap<&str, FieldVectorBatch<'_>> = BTreeMap::new();
     for (field_name, (dim, space_type)) in knn_configs {
         per_field.insert(
@@ -906,8 +967,20 @@ fn add_vector_section(
         let Ok(doc) = crate::sax::parse_document_dedup(raw, &mut pool) else {
             continue;
         };
+        let doc_parent = doc_nested_paths
+            .get(doc_id as usize)
+            .and_then(Option::as_deref);
         for (&field_name, batch) in &mut per_field {
-            if let Some(vec) = extract_f32_vector(&doc.root, field_name)
+            let extracted = if let Some((parent, rel)) = nested_knn_parents.get(field_name) {
+                if doc_parent == Some(parent.as_str()) {
+                    extract_f32_vector(&doc.root, rel)
+                } else {
+                    None
+                }
+            } else {
+                extract_f32_vector(&doc.root, field_name)
+            };
+            if let Some(vec) = extracted
                 && vec.len() == batch.dimension
             {
                 batch.entries.push((doc_id, vec));
@@ -944,7 +1017,10 @@ struct MergeVectorBatch {
 /// Parses `raw` and appends its vector of every configured field to `per_field` under `new_doc`.
 fn push_merged_vectors(
     raw: &[u8],
+    old_doc: u32,
     new_doc: u32,
+    nested_knn_parents: &BTreeMap<String, (String, String)>,
+    nested_doc_bits: &BTreeMap<String, quorix_common::FixedBitset>,
     pool: &mut crate::sax::DocArenaPool,
     per_field: &mut BTreeMap<String, MergeVectorBatch>,
 ) {
@@ -952,12 +1028,49 @@ fn push_merged_vectors(
         return;
     };
     for (field_name, batch) in per_field.iter_mut() {
-        if let Some(vec) = extract_f32_vector(&doc.root, field_name)
+        let extracted = if let Some((parent, rel)) = nested_knn_parents.get(field_name) {
+            if nested_doc_bits
+                .get(parent)
+                .is_some_and(|bits| bits.contains(old_doc))
+            {
+                extract_f32_vector(&doc.root, rel)
+            } else {
+                None
+            }
+        } else {
+            extract_f32_vector(&doc.root, field_name)
+        };
+        if let Some(vec) = extracted
             && vec.len() == batch.dimension
         {
             batch.entries.push((new_doc, vec));
         }
     }
+}
+
+fn nested_bits_for_qseg(
+    qseg: &Arc<QsegReader>,
+    nested_knn_parents: &BTreeMap<String, (String, String)>,
+) -> BTreeMap<String, quorix_common::FixedBitset> {
+    let mut out = BTreeMap::new();
+    if nested_knn_parents.is_empty() {
+        return out;
+    }
+    let Ok(reader) = quorix_index::QsegSegmentReader::from_qseg(Arc::clone(qseg), None, None)
+    else {
+        return out;
+    };
+    let sec = quorix_common::SecurityContext::unrestricted();
+    let unique_parents: std::collections::BTreeSet<&str> = nested_knn_parents
+        .values()
+        .map(|(p, _)| p.as_str())
+        .collect();
+    for parent in unique_parents {
+        if let Ok(Some(bits)) = quorix_query::nested_path_bitset(&reader, &sec, parent) {
+            out.insert(parent.to_owned(), bits);
+        }
+    }
+    out
 }
 
 /// Rebuilds Section 6 (`Vectors`) for a compacted `.qseg` writer by reading live source
@@ -967,6 +1080,7 @@ pub(crate) fn add_merged_vectors_section(
     inputs: &[quorix_index::MergeSegmentInput],
     remap: &quorix_index::DocIdRemap,
     knn_configs: &BTreeMap<String, (usize, String)>,
+    nested_knn_parents: &BTreeMap<String, (String, String)>,
 ) -> QuorixResult<()> {
     if knn_configs.is_empty() {
         return Ok(());
@@ -987,6 +1101,7 @@ pub(crate) fn add_merged_vectors_section(
     let mut pool = crate::sax::DocArenaPool::new();
     for input in inputs {
         let qseg = &input.qseg;
+        let nested_doc_bits = nested_bits_for_qseg(qseg, nested_knn_parents);
         let Some(stored_bytes) = qseg.section_bytes(SectionKind::StoredFields) else {
             continue;
         };
@@ -1006,7 +1121,15 @@ pub(crate) fn add_merged_vectors_section(
                         return Ok(());
                     }
                     if let Some(raw) = source {
-                        push_merged_vectors(raw, new_doc, &mut pool, &mut per_field);
+                        push_merged_vectors(
+                            raw,
+                            old_doc,
+                            new_doc,
+                            nested_knn_parents,
+                            &nested_doc_bits,
+                            &mut pool,
+                            &mut per_field,
+                        );
                     }
                     Ok(())
                 },
@@ -1048,7 +1171,15 @@ pub(crate) fn add_merged_vectors_section(
             let Some(raw) = raw_source else {
                 continue;
             };
-            push_merged_vectors(&raw, new_doc, &mut pool, &mut per_field);
+            push_merged_vectors(
+                &raw,
+                old_doc,
+                new_doc,
+                nested_knn_parents,
+                &nested_doc_bits,
+                &mut pool,
+                &mut per_field,
+            );
         }
     }
     for batch in per_field.values_mut() {
@@ -1085,12 +1216,21 @@ struct BuiltSegmentWriter {
 fn build_writer_with_mapping_types(
     dwpt: &DwptBuffer,
     field_types: &BTreeMap<String, FieldType>,
+    raw_field_types: &BTreeMap<String, FieldType>,
     stored_dicts: &StoredDictCache,
 ) -> QuorixResult<BuiltSegmentWriter> {
     let mut field_infos = dwpt.build_field_infos();
     for entry in &mut field_infos.fields {
         match field_types.get(&entry.name) {
             Some(FieldType::Join) => entry.field_type = "join".to_owned(),
+            Some(FieldType::Semantic) => {
+                entry.field_type = raw_field_types
+                    .get(&entry.name)
+                    .copied()
+                    .unwrap_or(FieldType::Text)
+                    .as_str()
+                    .to_owned();
+            }
             Some(kind) => entry.field_type = kind.as_str().to_owned(),
             None => {}
         }
@@ -1148,6 +1288,7 @@ fn rewrite_flushed_segment(
     writer: QsegWriter,
     plan: Option<&quorix_index::IndexSortPlan>,
     knn_configs: &BTreeMap<String, (usize, String)>,
+    nested_knn_parents: &BTreeMap<String, (String, String)>,
     superseded_doc_ids: &[u32],
 ) -> QuorixResult<(QsegWriter, Option<Vec<u32>>)> {
     let (bytes, summary) = writer.into_bytes()?;
@@ -1190,7 +1331,13 @@ fn rewrite_flushed_segment(
             "rewriting a flushed segment dropped every document",
         ));
     };
-    add_merged_vectors_section(&mut writer, &inputs, &remap, knn_configs)?;
+    add_merged_vectors_section(
+        &mut writer,
+        &inputs,
+        &remap,
+        knn_configs,
+        nested_knn_parents,
+    )?;
     let doc_remap = (0..summary.doc_count)
         .map(|old| {
             if dead_mask.get(old as usize).copied().unwrap_or(false) {
@@ -1206,18 +1353,28 @@ fn rewrite_flushed_segment(
 impl DwptFlushSink for SearchSegmentSink {
     fn flush_dwpt(&self, dwpt: DwptBuffer) -> QuorixResult<FlushedSegmentInfo> {
         let bytes_flushed = dwpt.estimated_bytes();
-        let (field_types, knn_configs) = self.snapshot_mapping_info();
+        let MappingSnapshot {
+            field_types,
+            raw_field_types,
+            knn_configs,
+            nested_knn_parents,
+        } = self.snapshot_mapping_info();
         let BuiltSegmentWriter {
             mut writer,
             field_infos,
             bm25_stats,
             min_max_stats,
             superseded_doc_ids,
-        } = build_writer_with_mapping_types(&dwpt, &field_types, &self.stored_dicts)?;
+        } = build_writer_with_mapping_types(
+            &dwpt,
+            &field_types,
+            &raw_field_types,
+            &self.stored_dicts,
+        )?;
         add_inverted_sections(&dwpt, &mut writer)?;
         add_doc_values_section(&dwpt, &field_types, &mut writer)?;
         add_bkd_section(&dwpt, &field_types, &mut writer)?;
-        add_vector_section(&dwpt, &knn_configs, &mut writer)?;
+        add_vector_section(&dwpt, &knn_configs, &nested_knn_parents, &mut writer)?;
         if let Some(root_bits) = dwpt.block_join_parent_bitset() {
             let mut bj = quorix_index::block_join::BlockJoinWriter::from_root_bitset(root_bits)
                 .map_err(internal)?;
@@ -1228,9 +1385,13 @@ impl DwptFlushSink for SearchSegmentSink {
         }
         let (writer, doc_remap) = match self.index_sort() {
             None if superseded_doc_ids.is_empty() => (writer, None),
-            plan => {
-                rewrite_flushed_segment(writer, plan.as_deref(), &knn_configs, &superseded_doc_ids)?
-            }
+            plan => rewrite_flushed_segment(
+                writer,
+                plan.as_deref(),
+                &knn_configs,
+                &nested_knn_parents,
+                &superseded_doc_ids,
+            )?,
         };
         let (file_store, capture_bytes) = {
             let guard = self.registry.read().unwrap_or_else(|p| p.into_inner());

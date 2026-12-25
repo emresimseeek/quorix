@@ -493,7 +493,7 @@ fn next_placement_version(state: &ClusterState) -> Option<u32> {
     let target = if state.placement_version == 0 {
         lowest.min(quorix_common::PLACEMENT_VERSION)
     } else {
-        lowest.min(quorix_common::PRIMARY_TERM_PLACEMENT_VERSION)
+        lowest.min(quorix_common::HISTORY_PLACEMENT_VERSION)
     };
     (target > state.placement_version).then_some(target)
 }
@@ -682,6 +682,79 @@ mod tests {
         );
         all_v3.placement_version = quorix_common::PRIMARY_TERM_PLACEMENT_VERSION;
         assert_eq!(next_placement_version(&all_v3), None);
+
+        // Mixed v3 + v4 cluster holds at placement version 3 until every node supports 4.
+        let mut mixed_v3_v4 = ClusterState::empty(IndexUuid::from_bytes([0x14; 16]), "c");
+        for (idx, (name, ver)) in [
+            ("a", quorix_common::PRIMARY_TERM_PLACEMENT_VERSION),
+            ("b", quorix_common::HISTORY_PLACEMENT_VERSION),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let node = ClusterNode {
+                id: NodeId::new(name).expect("id"),
+                raft_id: (idx + 1) as u64,
+                name: name.to_owned(),
+                control_addr: format!("{name}:9301"),
+                data_addr: format!("{name}:9300"),
+                http_addr: format!("{name}:9200"),
+                roles: vec!["cluster_manager".to_owned()],
+                version: "1".to_owned(),
+                attributes: Default::default(),
+                present: true,
+                placement_version: ver,
+                process_id: String::new(),
+            };
+            mixed_v3_v4 = mixed_v3_v4
+                .apply_delta_pure(ClusterStateDelta::NodeJoined { node })
+                .expect("joins")
+                .next_state;
+        }
+        assert_eq!(next_placement_version(&mixed_v3_v4), Some(1));
+        mixed_v3_v4.placement_version = 1;
+        assert_eq!(
+            next_placement_version(&mixed_v3_v4),
+            Some(quorix_common::PRIMARY_TERM_PLACEMENT_VERSION)
+        );
+        mixed_v3_v4.placement_version = quorix_common::PRIMARY_TERM_PLACEMENT_VERSION;
+        assert_eq!(next_placement_version(&mixed_v3_v4), None);
+
+        // Once every node supports placement version 4, the cluster advances from 3 to 4.
+        let mut all_v4 = ClusterState::empty(IndexUuid::from_bytes([0x15; 16]), "c");
+        for (raft_id, name) in [(1, "a"), (2, "b")] {
+            let node = ClusterNode {
+                id: NodeId::new(name).expect("id"),
+                raft_id,
+                name: name.to_owned(),
+                control_addr: format!("{name}:9301"),
+                data_addr: format!("{name}:9300"),
+                http_addr: format!("{name}:9200"),
+                roles: vec!["cluster_manager".to_owned()],
+                version: "1".to_owned(),
+                attributes: Default::default(),
+                present: true,
+                placement_version: quorix_common::HISTORY_PLACEMENT_VERSION,
+                process_id: String::new(),
+            };
+            all_v4 = all_v4
+                .apply_delta_pure(ClusterStateDelta::NodeJoined { node })
+                .expect("joins")
+                .next_state;
+        }
+        assert_eq!(next_placement_version(&all_v4), Some(1));
+        all_v4.placement_version = 1;
+        assert_eq!(
+            next_placement_version(&all_v4),
+            Some(quorix_common::HISTORY_PLACEMENT_VERSION)
+        );
+        all_v4.placement_version = quorix_common::PRIMARY_TERM_PLACEMENT_VERSION;
+        assert_eq!(
+            next_placement_version(&all_v4),
+            Some(quorix_common::HISTORY_PLACEMENT_VERSION)
+        );
+        all_v4.placement_version = quorix_common::HISTORY_PLACEMENT_VERSION;
+        assert_eq!(next_placement_version(&all_v4), None);
     }
 
     #[test]

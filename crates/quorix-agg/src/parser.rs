@@ -5946,6 +5946,28 @@ impl<'a> AggParser<'a> {
                 }
                 Ok(GeoPointValue { lat, lon })
             }
+            Some(b'n') => {
+                self.parse_literal_after_first(b"null")?;
+                Err(QuorixError::IllegalArgument {
+                    reason: "[geo_distance] origin doesn't support values of type: VALUE_NULL"
+                        .to_owned(),
+                })
+            }
+            Some(b @ (b't' | b'f')) => {
+                let literal: &[u8] = if b == b't' { b"true" } else { b"false" };
+                self.parse_literal_after_first(literal)?;
+                Err(QuorixError::IllegalArgument {
+                    reason: "[geo_distance] origin doesn't support values of type: VALUE_BOOLEAN"
+                        .to_owned(),
+                })
+            }
+            Some(b) if b == b'-' || b.is_ascii_digit() => {
+                let _ = self.read_number_raw(b)?;
+                Err(QuorixError::IllegalArgument {
+                    reason: "[geo_distance] origin doesn't support values of type: VALUE_NUMBER"
+                        .to_owned(),
+                })
+            }
             _ => Err(self.error_at_prev(format!(
                 "Unexpected token while parsing geo point for [{field_name}]"
             ))),
@@ -6889,12 +6911,39 @@ impl<'a> AggParser<'a> {
                     origin = Some(
                         self.parse_geo_distance_origin("geo_distance.origin", depth + 1)
                             .map_err(|err| {
-                                names::failed_field(
-                                    "geo_distance",
-                                    &key,
+                                let reason = err.formatted_reason().into_owned();
+                                // OpenSearch rejects VALUE_NUMBER/VALUE_NULL directly with the
+                                // parser token message rather than wrapping `failed to parse field`.
+                                if reason.starts_with("[geo_distance] origin doesn't support") {
+                                    return QuorixError::Parsing {
+                                        reason: format!("__x_content_parse: {reason}"),
+                                        line: Some(1),
+                                        col: None,
+                                        caused_by: None,
+                                    };
+                                }
+                                let (inner_line, inner_cause) = match &err {
+                                    QuorixError::Parsing {
+                                        line, caused_by, ..
+                                    } => (*line, caused_by.clone()),
+                                    QuorixError::ParseException { caused_by, .. } => {
+                                        (Some(1), caused_by.clone())
+                                    }
+                                    _ => (Some(1), None),
+                                };
+                                let mut wrapped = quorix_common::CausedBy::new(
                                     err.error_type(),
-                                    err.formatted_reason().into_owned(),
-                                )
+                                    reason,
+                                );
+                                wrapped.caused_by = inner_cause;
+                                QuorixError::Parsing {
+                                    reason: format!(
+                                        "__x_content_parse: [geo_distance] failed to parse field [{key}]"
+                                    ),
+                                    line: inner_line.or(Some(1)),
+                                    col: None,
+                                    caused_by: Some(Box::new(wrapped)),
+                                }
                             })?,
                     );
                 }
@@ -7283,8 +7332,6 @@ mod validation_tests {
         for origin in [
             r#""52,13,4""#,
             r#""U33""#,
-            r#"5"#,
-            r#"null"#,
             r#"{}"#,
             r#"{"lat":52}"#,
             r#"{"geohash":"u33"}"#,
@@ -7295,7 +7342,10 @@ mod validation_tests {
             );
             let err = parse_aggs_bytes(raw.as_bytes()).unwrap_err();
             let QuorixError::Parsing {
-                reason, caused_by, ..
+                reason,
+                line,
+                caused_by,
+                ..
             } = err
             else {
                 panic!("expected Parsing for origin={origin}, got {err:?}");
@@ -7306,6 +7356,7 @@ mod validation_tests {
                 ),
                 "origin={origin}: {reason}"
             );
+            assert_eq!(line, Some(1), "origin={origin}");
             assert!(caused_by.is_some(), "origin={origin}: missing caused_by");
             if origin == r#""52,13,4""# {
                 assert_eq!(
@@ -7314,6 +7365,33 @@ mod validation_tests {
                     "origin={origin}: {caused_by:?}"
                 );
             }
+            if origin == r#""U33""# {
+                let inner = caused_by
+                    .as_deref()
+                    .and_then(|c| c.caused_by.as_deref())
+                    .expect("inner geohash cause");
+                assert_eq!(inner.error_type, "illegal_argument_exception");
+            }
+        }
+        for (origin, token) in [
+            ("5", "VALUE_NUMBER"),
+            ("null", "VALUE_NULL"),
+            ("true", "VALUE_BOOLEAN"),
+            ("false", "VALUE_BOOLEAN"),
+        ] {
+            let raw = format!(
+                r#"{{"a":{{"geo_distance":{{"field":"g","origin":{origin},"ranges":[{{"to":10}}]}}}}}}"#
+            );
+            let err = parse_aggs_bytes(raw.as_bytes()).unwrap_err();
+            let QuorixError::Parsing { reason, .. } = err else {
+                panic!("expected Parsing for origin={origin}, got {err:?}");
+            };
+            assert_eq!(
+                reason,
+                format!(
+                    "__x_content_parse: [geo_distance] origin doesn't support values of type: {token}"
+                )
+            );
         }
     }
 }

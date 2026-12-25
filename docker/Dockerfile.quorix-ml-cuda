@@ -10,7 +10,7 @@
 ARG RUST_VERSION=1.100.1
 ARG RUSTUP_VERSION=1.29.3
 ARG ORT_VERSION=1.20.1
-ARG QUORIX_VERSION=1.0.6
+ARG QUORIX_VERSION=1.0.7
 
 # ---------------------------------------------------------------------------------------
 # Stage 1: fetch ONNX Runtime GPU shared libraries

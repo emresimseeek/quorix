@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.7] - 2026-12-25
+
+Once every node of a cluster runs 1.0.7, the cluster switches to placement version 4. **After that switch, there is no way back to 1.0.6 or older** except restoring a snapshot taken before the upgrade, so take a snapshot first. A cluster with at least one node of 1.0.6 stays on version 3 and can still go back.
+
+### Added
+
+- A single node with data streams now grows into a cluster and brings the streams, generations, and backing indices along ([#111](https://github.com/emresimseeek/quorix/issues/111)).
+- `POST /_cluster/reroute` accepts `allocate_replica`, `allocate_stale_primary` and `allocate_empty_primary` for each shard
+  ([#115](https://github.com/emresimseeek/quorix/issues/115)), once the cluster is on placement version 4. `allocate_stale_primary` is refused when the node holds no
+  data of the shard, all commands of a request are applied together or not at all, and a node that returns with an older
+  copy deletes it only after another node confirms that it has the new one open.
+- Fields of the type `semantic` ([#113](https://github.com/emresimseeek/quorix/issues/113)): the embeddings are written by themselves to `*_semantic_info` (dense vectors
+  or sparse tokens, with optional chunks) for `_doc`, `_bulk`, `_update` and `_reindex`, without an ingest pipeline. A
+  document whose model call fails does not fail the others, unchanged text does not call the model again, and other writes
+  to the shard go on while the model answers. `neural` queries find the model from the mapping or from `search_model_id`,
+  and a field that a user may not see hides its `*_semantic_info` too.
+  - `model_selection`, `skip_existing_embedding: true`, `fixed_char_length` chunking and `semantic_field_search_analyzer`
+    are refused with HTTP 400.
+  - Unlike OpenSearch, a semantic field that is set to `null`, emptied or removed also loses its `*_semantic_info`, so the
+    old text and vectors are no longer found.
+
+### Fixed
+
+- `_mapping` and `_settings` now match OpenSearch 3.10.1 for range `doc_values`, `version` `index: false`, flat `knn_vector` `doc_values`, scriptless `derived` mappings, `geo_point` `index` default, `index.codec.compression_level` sibling keys, and `index.knn.derived_source.enabled` ([#114](https://github.com/emresimseeek/quorix/issues/114)).
+- Mapping, geo query/aggregation, ingest `date`/`date_index_name`/`json`, `PUT /_mapping` conflict, and index-settings errors now match OpenSearch 3.10.1 types, reasons, and nested causes ([#114](https://github.com/emresimseeek/quorix/issues/114)).
+- Bulk writes to a missing index with `action.auto_create_index: false` now report plain `no such index [x]`, and adding a second write index to an alias now returns HTTP 500 `illegal_state_exception` ([#114](https://github.com/emresimseeek/quorix/issues/114)).
+- Pruning of sparse vectors (`top_k`, `alpha_mass`) keeps the same tokens on every node when their weights are equal, and
+  ingest processors write whole float numbers as `1.0` like OpenSearch.
+
 ## [1.0.6] - 2026-12-25
 
 New multi-shard indices are split into one engine per shard; during a rolling upgrade, nothing is split until every node runs 1.0.6 and the cluster switches to placement version 3. **After that switch, there is no way back to 1.0.5 or older** except restoring a snapshot taken before the upgrade, so take a snapshot first. A standalone node splits new multi-shard indices immediately, and 1.0.5 refuses to start on that data directory afterwards.
@@ -526,9 +555,11 @@ Answers were compared with OpenSearch 3.10.1; what still differs is listed in th
 - The Helm chart has no value for a shared snapshot directory
   ([#46](https://github.com/emresimseeek/quorix/issues/46)) and has not been tried on a real Kubernetes cluster
   ([#47](https://github.com/emresimseeek/quorix/issues/47)).
+- Clearing or removing a `semantic` field (setting it to `null`, empty array, or deleting it via script) removes its sibling `*_semantic_info` so stale vectors do not stay searchable; OpenSearch `neural-search` 3.10 leaves `*_semantic_info` in place ([#113](https://github.com/emresimseeek/quorix/issues/113)).
 - Side cases of finished features are collected in [#38](https://github.com/emresimseeek/quorix/issues/38).
 
-[Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.0.6...HEAD
+[Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.0.7...HEAD
+[1.0.7]: https://github.com/emresimseeek/quorix/compare/v1.0.6...v1.0.7
 [1.0.6]: https://github.com/emresimseeek/quorix/compare/v1.0.5...v1.0.6
 [1.0.5]: https://github.com/emresimseeek/quorix/compare/v1.0.4...v1.0.5
 [1.0.4]: https://github.com/emresimseeek/quorix/compare/v1.0.3...v1.0.4

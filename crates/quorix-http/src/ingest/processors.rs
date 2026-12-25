@@ -1470,7 +1470,7 @@ fn parse_chunking_algorithm(val: Option<&IngestValue>) -> (usize, f64, Option<St
     (100, 0.0, None)
 }
 
-fn chunk_fixed_tokens(text: &str, token_limit: usize, overlap_rate: f64) -> Vec<String> {
+pub(crate) fn chunk_fixed_tokens(text: &str, token_limit: usize, overlap_rate: f64) -> Vec<String> {
     let tokens: Vec<&str> = text.split_whitespace().collect();
     if tokens.is_empty() {
         return Vec::new();
@@ -1850,7 +1850,7 @@ fn exec_batch_sparse_encoding(
     Ok(())
 }
 
-fn float_vec_to_ingest(vec: Vec<f32>) -> IngestValue {
+pub(crate) fn float_vec_to_ingest(vec: Vec<f32>) -> IngestValue {
     IngestValue::Array(
         vec.into_iter()
             .map(|f| IngestValue::Float(f64::from(f)))
@@ -1858,7 +1858,7 @@ fn float_vec_to_ingest(vec: Vec<f32>) -> IngestValue {
     )
 }
 
-fn sparse_map_to_ingest(map: std::collections::HashMap<String, f32>) -> IngestValue {
+pub(crate) fn sparse_map_to_ingest(map: std::collections::HashMap<String, f32>) -> IngestValue {
     let mut out = BTreeMap::new();
     for (k, v) in map {
         if v.is_finite() && v > 0.0 {
@@ -1868,14 +1868,24 @@ fn sparse_map_to_ingest(map: std::collections::HashMap<String, f32>) -> IngestVa
     IngestValue::Object(out)
 }
 
-fn prune_sparse_map(
+pub(crate) fn prune_sparse_map(
     mut map: std::collections::HashMap<String, f32>,
     prune_type: Option<&str>,
     prune_ratio: Option<f64>,
 ) -> std::collections::HashMap<String, f32> {
+    if prune_type == Some("none") {
+        return map;
+    }
     let (Some(pt), Some(ratio)) = (prune_type, prune_ratio) else {
         return map;
     };
+    if pt == "abs_value" {
+        if ratio.is_finite() && ratio >= 0.0 {
+            let thresh = ratio as f32;
+            map.retain(|_, w| *w >= thresh);
+        }
+        return map;
+    }
     if ratio <= 0.0 || !ratio.is_finite() || map.is_empty() {
         return map;
     }
@@ -1889,7 +1899,7 @@ fn prune_sparse_map(
             let k = (ratio.ceil() as usize).max(1);
             if map.len() > k {
                 let mut entries: Vec<(String, f32)> = map.into_iter().collect();
-                entries.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                entries.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                 entries.truncate(k);
                 return entries.into_iter().collect();
             }
@@ -1898,7 +1908,7 @@ fn prune_sparse_map(
             let total: f32 = map.values().sum();
             let target = total * (ratio.clamp(0.0, 1.0) as f32);
             let mut entries: Vec<(String, f32)> = map.into_iter().collect();
-            entries.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            entries.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             let mut acc = 0.0_f32;
             let mut kept = std::collections::HashMap::new();
             for (k, v) in entries {
@@ -2594,8 +2604,13 @@ fn proc_json(p: &BTreeMap<String, IngestValue>, doc: &mut IngestDoc) -> QuorixRe
         Some(IngestValue::Null) => "null".to_owned(),
         Some(v) => v.to_string_value(),
     };
-    let parsed = parse_ingest_value(raw.as_bytes(), true)
-        .map_err(|e| illegal(e.formatted_reason().into_owned()))?;
+    let parsed = parse_ingest_value(raw.as_bytes(), true).map_err(|e| {
+        let reason = e.formatted_reason();
+        let reason = reason
+            .strip_prefix(crate::sax::parser::XCONTENT_PARSE_PREFIX)
+            .unwrap_or(&reason);
+        illegal(reason.to_owned())
+    })?;
     if add_to_root {
         let IngestValue::Object(map) = parsed else {
             return Err(illegal("cannot add non-map fields to root of document"));

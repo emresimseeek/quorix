@@ -887,7 +887,7 @@ impl<'a> Fields<'a> {
         };
         match kind.as_str() {
             "date" | "date_nanos" => match self.dates(query.clone(), &q.field, &kind) {
-                Query::Range(range) => self.points(&range, &kind),
+                Query::Range(range) => self.points(&range, &kind, kind != "date_nanos"),
                 _ => self.point(query, &q.field, &q.value, &kind),
             },
             kind if is_numeric(kind) => {
@@ -1002,9 +1002,10 @@ impl<'a> Fields<'a> {
     }
 
     /// A range of numbers or of dates that are numbers already.
-    fn points(&self, q: &RangeQuery, kind: &str) -> Node {
+    fn points(&self, q: &RangeQuery, kind: &str, allow_exists_rewrite: bool) -> Node {
         let query = unboosted(Query::Range(q.clone()));
-        if matches!(kind, "date" | "date_nanos")
+        if allow_exists_rewrite
+            && matches!(kind, "date" | "date_nanos")
             && let Some(rw) = self.bkd_1d_rewrite(&q.field, q, kind, true)
         {
             return self.rewrite_node(rw, &q.field, query, true);
@@ -1038,7 +1039,7 @@ impl<'a> Fields<'a> {
                 } else {
                     q.clone()
                 };
-                self.points(&lowered, kind)
+                self.points(&lowered, kind, true)
             }
             "ip" => {
                 let bound = |bound: &RangeBound, up: bool| match bound {
@@ -1110,6 +1111,9 @@ impl<'a> Fields<'a> {
                             MatchOperator::Or,
                             None,
                         )),
+                        Query::Range(range) if self.segment.is_none() => {
+                            constant(self.points(range, kind, false))
+                        }
                         other => constant(self.build(other)),
                     },
                     _ => plain_leaf(query, format!("{}:({})", q.field, texts.join(" "))),
@@ -1268,7 +1272,7 @@ impl<'a> Fields<'a> {
         kind: &str,
         all_segments: bool,
     ) -> Option<BkdRewrite> {
-        if self.sec.has_dls() {
+        if self.sec.has_dls() || !self.storage(field).0 {
             return None;
         }
         let segs: &[&dyn SegmentReader] = if let Some(ref seg) = self.segment {

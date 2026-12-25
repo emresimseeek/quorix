@@ -103,6 +103,11 @@
       "case": "stemmer *",
       "path": "[1].error.caused_by",
       "reason": "OpenSearch leaks Java class_not_found_exception (org.tartarus.snowball.ext.*) in caused_by; status and error type match"
+    },
+    {
+      "case": "tokenizer cfg bad",
+      "path": "[1].error.reason",
+      "reason": "Regex syntax wording differs between Rust regex and Java Pattern; status and error type match"
     }
   ],
   "mapping": [

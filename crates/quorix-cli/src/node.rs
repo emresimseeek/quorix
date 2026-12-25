@@ -239,6 +239,7 @@ impl QuorixNode {
         engine.set_cluster(cluster_service);
         if let Some(core) = &cluster_core {
             crate::cluster::service::register_repo_verify(core, Arc::clone(&engine));
+            crate::cluster::service::register_shard_history(core, Arc::clone(&engine));
         }
         engine
             .snapshot_engine()

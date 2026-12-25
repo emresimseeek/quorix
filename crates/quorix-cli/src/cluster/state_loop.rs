@@ -74,7 +74,9 @@ pub fn spawn(
             let caught_up = core.is_caught_up();
             let need_apply = match applied {
                 Some((ver, was_caught_up)) => {
-                    ver != state.state_version || (!was_caught_up && caught_up)
+                    ver != state.state_version
+                        || (!was_caught_up && caught_up)
+                        || engine.has_deferred_history_ops()
                 }
                 None => true,
             };
@@ -116,7 +118,7 @@ pub fn spawn(
                     }
                 }
             }
-            let wait = if failed {
+            let wait = if failed || engine.has_deferred_history_ops() {
                 RETRY_AFTER_FAILURE
             } else {
                 REFRESH_EVERY

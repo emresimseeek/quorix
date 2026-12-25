@@ -406,8 +406,25 @@ fn arena_geo_point(value: &ArenaValue<'_>) -> QuorixResult<GeoPoint> {
     })
 }
 
+fn geo_sort_option_col(body: &[u8], key: &str) -> Option<u32> {
+    let text = std::str::from_utf8(body).ok()?;
+    let geo_pos = text.find("\"_geo_distance\"")?;
+    let needle = format!("\"{key}\"");
+    let key_pos = geo_pos + text[geo_pos..].find(&needle)?;
+    let after_key = key_pos + needle.len();
+    let colon = after_key + text[after_key..].find(':')?;
+    let mut i = colon + 1;
+    let bytes = text.as_bytes();
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let line_start = text[..i].rfind('\n').map_or(0, |p| p + 1);
+    u32::try_from(i - line_start + 1).ok()
+}
+
 fn parse_sort_value(
     value: &ArenaValue<'_>,
+    raw_body: &[u8],
     out: &mut Vec<SortSpec>,
     unmapped_sort_fields: &mut std::collections::BTreeSet<String>,
 ) -> QuorixResult<()> {
@@ -526,7 +543,7 @@ fn parse_sort_value(
                                             "[_geo_distance] does not support [{other}]"
                                         ),
                                         line: Some(1),
-                                        col: None,
+                                        col: geo_sort_option_col(raw_body, other),
                                         caused_by: None,
                                     });
                                 }
@@ -1485,6 +1502,7 @@ pub fn parse_search_request_with_limit(
         total_in_body = doc.root.get("track_total_hits").is_some();
         apply_body(
             &doc.root,
+            trimmed,
             &mut request,
             &mut omit_total,
             &mut query_bytes,
@@ -1691,6 +1709,7 @@ pub fn parse_search_request_with_limit(
 #[allow(clippy::too_many_arguments)]
 fn apply_body(
     root: &DedupObject<'_>,
+    raw_body: &[u8],
     request: &mut SearchRequest,
     omit_total: &mut bool,
     query_bytes: &mut Option<Vec<u8>>,
@@ -1739,10 +1758,10 @@ fn apply_body(
                 match value {
                     ArenaValue::Array(items) => {
                         for item in items.iter() {
-                            parse_sort_value(item, &mut specs, unmapped_sort_fields)?;
+                            parse_sort_value(item, raw_body, &mut specs, unmapped_sort_fields)?;
                         }
                     }
-                    other => parse_sort_value(other, &mut specs, unmapped_sort_fields)?,
+                    other => parse_sort_value(other, raw_body, &mut specs, unmapped_sort_fields)?,
                 }
                 request.sort = specs;
             }

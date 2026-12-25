@@ -828,12 +828,21 @@ pub(crate) fn validate_value(key: &str, raw: &str) -> QuorixResult<()> {
 pub(crate) fn validate_create_value(key: &str, raw: &str, codec: Option<&str>) -> QuorixResult<()> {
     if CREATE_PRIVATE.contains(&key) {
         if key == "index.version.created" {
-            if raw.trim().parse::<i32>().is_err() {
+            let parsed = raw.trim().parse::<i32>().ok();
+            // OpenSearch encodes versions as 7-digit+ ids (e.g. 137317927 for 3.10.1); tiny ints fail parsing.
+            if parsed.is_none() {
                 return Err(illegal_arg_caused(
                     format!("Failed to parse value [{raw}] for setting [{key}]"),
                     "number_format_exception",
                     format!("For input string: \"{raw}\""),
                 ));
+            }
+            if let Some(id) = parsed
+                && id < 1_000_000
+            {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!("Failed to parse value [{raw}] for setting [{key}]"),
+                });
             }
             return Err(QuorixError::IllegalArgument {
                 reason: format!(

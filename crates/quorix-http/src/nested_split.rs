@@ -53,7 +53,42 @@ fn take_nested(
 ) -> bool {
     let mut modified = false;
     for (name, field) in fields {
-        if field.field_type != FieldType::Nested || depth >= MAX_DEPTH {
+        if depth >= MAX_DEPTH {
+            continue;
+        }
+        if field.field_type == FieldType::Object && !field.sub_fields.is_empty() {
+            let obj_path = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}.{name}")
+            };
+            match object.get_mut(name) {
+                Some(Value::Object(child)) => {
+                    if take_nested(&field.sub_fields, child, &obj_path, depth, out, root_copies) {
+                        modified = true;
+                    }
+                }
+                Some(Value::Array(items)) => {
+                    for item in items {
+                        if let Value::Object(child) = item
+                            && take_nested(
+                                &field.sub_fields,
+                                child,
+                                &obj_path,
+                                depth,
+                                out,
+                                root_copies,
+                            )
+                        {
+                            modified = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if field.field_type != FieldType::Nested {
             continue;
         }
         // A scalar stays in place so that the mapping rejects the document.

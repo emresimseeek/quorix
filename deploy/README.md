@@ -57,7 +57,7 @@ curl -s 'http://127.0.0.1:9200/_cluster/health?wait_for_status=green&timeout=120
 reachable from this machine only, on `127.0.0.1:9200`, `9201` and `9202`. Each has its own volume and a
 2 GiB memory limit. `docker compose -f docker/compose.cluster.yml down` keeps the volumes, `down -v`
 deletes the data. The nodes run the released image
-`ghcr.io/emresimseeek/quorix:1.0.6`; to use another one, set `QUORIX_IMAGE`.
+`ghcr.io/emresimseeek/quorix:1.0.7`; to use another one, set `QUORIX_IMAGE`.
 
 ### Plain processes
 
@@ -214,9 +214,16 @@ and `total_primary_shards_per_node` apply to split indices only. When `_cat/allo
 the node, stop it. Copies also move on request:
 `POST /_cluster/reroute {"commands":[{"move":{"index":"logs","shard":0,"from_node":"quorix-1","to_node":"quorix-3"}}]}`
 moves that shard copy for a split index, or the whole index copy for an unsplit index (where the shard
-number is ignored); `cancel` with the node of the move stops it. The `allocate_replica`,
-`allocate_stale_primary`, and `allocate_empty_primary` commands are not supported yet (issue #115; they are
-refused unless `explain=true`).
+number is ignored); `cancel` with the node of the move stops it. `allocate_replica` places an unassigned
+replica on a data node and checks allocation deciders. `allocate_stale_primary` checks that the target node
+actually holds data for the shard (including on `dry_run=true`; unreachable targets are refused).
+`allocate_stale_primary` and `allocate_empty_primary` require `accept_data_loss: true`, ignore deciders,
+raise the primary term, and start a new shard history; returning old copies are discarded only after a
+present in-sync peer confirms it has the shard open under the new history. Multiple commands in one reroute
+request apply atomically at placement version 4 (on mixed clusters below version 4, `move`/`cancel` batches
+run sequentially). These commands require placement version 4 (all nodes on 1.0.7+); once a cluster advances
+to placement version 4, a 1.0.6 node (max placement version 3) refuses its snapshots and version-4 deltas,
+so it cannot go back to 1.0.6 without restoring from a pre-upgrade snapshot.
 A cluster with a single data node keeps its own rules for single shards.
 
 ## Remove a node
@@ -301,6 +308,8 @@ immediately. Once one has been created, 1.0.5 refuses to start on that data dire
 the metadata log entry; take a snapshot first if you may need to go back. Existing unsplit indices on a
 standalone node cannot be converted with `_convert_shards` (reindex or restore instead). When a standalone
 node with split indices later founds a cluster, takeover waits until the cluster reaches placement version 2.
+Data streams grow with the node too: their generation, timestamp field, template, and backing indices move
+over in order, without reindexing.
 
 **Interrupted resize operations:** If `_split`, `_shrink`, or `_clone` is interrupted before it finishes
 (for example, the coordinating node stops or crashes), the target index stays blocked for reads and writes.

@@ -12,7 +12,7 @@ use quorix_common::{
 };
 pub use quorix_http::engine::RoutedPipelineOutput;
 use quorix_http::{
-    Checkpoints, RecoverySource, RecoveryTarget, ReplicaCheckpoints, ReplicatedOp,
+    Checkpoints, NodePersistence, RecoverySource, RecoveryTarget, ReplicaCheckpoints, ReplicatedOp,
     SingleNodeEngine, WriteOptions, WriteOutcome,
 };
 
@@ -247,6 +247,12 @@ pub trait EnginePort: Send + Sync + 'static {
 
     /// Copies the state wants here that the node does not hold yet, sorted by index name.
     fn pending_recoveries(&self) -> Vec<PendingRecovery>;
+
+    /// `true` when the last state application deferred history work (empty-primary init or
+    /// peer-confirmed stale-copy deletion) that should be retried even without a state change.
+    fn has_deferred_history_ops(&self) -> bool {
+        false
+    }
 }
 
 /// `true` when no other node is listed in sync: nothing can be missing here that another copy
@@ -265,7 +271,22 @@ pub fn restore_local_index(
     key: ShardKey,
     complete_holes: bool,
 ) -> QuorixResult<(usize, usize)> {
-    let rec = persistence.recover_index(name, key)?;
+    restore_local_index_checked(engine, persistence, name, key, complete_holes, false)
+}
+
+fn restore_local_index_checked(
+    engine: &SingleNodeEngine,
+    persistence: &DiskNodePersistence,
+    name: &str,
+    key: ShardKey,
+    complete_holes: bool,
+    require_existing: bool,
+) -> QuorixResult<(usize, usize)> {
+    let rec = if require_existing {
+        persistence.recover_existing_index(name, key)?
+    } else {
+        persistence.recover_index(name, key)?
+    };
     let segments = rec.segment_paths.len();
     let records = rec.wal_records.len();
     engine.restore_unit_from_storage(&rec.name, key, rec.segment_paths, rec.live_docs, |path| {
@@ -338,7 +359,20 @@ impl RealEngine {
         if !alloc.in_sync.contains(me) || alloc.converting.contains(me) {
             return false;
         }
-        if !self.persistence.has_local_copy(name, key).unwrap_or(false) {
+        if state.placement_version >= quorix_common::HISTORY_PLACEMENT_VERSION
+            && alloc.history_id > 0
+            && alloc.empty_primary
+        {
+            let local_history = self.persistence.local_history_id(name, key);
+            if !matches!(local_history, Ok(Some(h)) if h == alloc.history_id) {
+                return false;
+            }
+        }
+        if is_sole_stale_primary(state, alloc, me) {
+            if !matches!(self.persistence.probe_local_shard(name, key), Ok((true, _))) {
+                return false;
+            }
+        } else if !self.persistence.has_local_copy(name, key).unwrap_or(false) {
             return false;
         }
         // Never open an unconverted whole `<uuid>/0` as unit `0` of a split index.
@@ -361,17 +395,84 @@ impl RealEngine {
             if !self.opens_from_files(state, &me, key, &name) {
                 continue;
             }
-            let complete_holes = state
+            let (complete_holes, require_existing) = state
                 .index_by_uuid(&key.uuid)
                 .and_then(|meta| meta.unit_allocation(key.shard))
-                .is_some_and(|alloc| without_other_copies(alloc, &me));
-            if let Err(err) =
-                restore_local_index(&self.engine, &self.persistence, &name, key, complete_holes)
-            {
+                .map_or((false, false), |alloc| {
+                    (
+                        without_other_copies(alloc, &me),
+                        is_sole_stale_primary(state, alloc, &me),
+                    )
+                });
+            if let Err(err) = restore_local_index_checked(
+                &self.engine,
+                &self.persistence,
+                &name,
+                key,
+                complete_holes,
+                require_existing,
+            ) {
+                first_error.get_or_insert(err);
+                continue;
+            }
+            if let Err(err) = stamp_stale_primary_history(
+                &*self.persistence,
+                &self.engine,
+                state,
+                &me,
+                &name,
+                key,
+            ) {
                 first_error.get_or_insert(err);
             }
         }
         first_error.map_or(Ok(()), Err)
+    }
+}
+
+/// `true` when `me` is the sole target of `allocate_stale_primary` (`empty_primary == false`,
+/// `history_id > 0`), so opening must fail if its local files vanished or lack openable data.
+fn is_sole_stale_primary(state: &ClusterState, alloc: &IndexAllocation, me: &NodeId) -> bool {
+    state.placement_version >= quorix_common::HISTORY_PLACEMENT_VERSION
+        && alloc.history_id > 0
+        && !alloc.empty_primary
+        && alloc.primary.as_ref() == Some(me)
+        && alloc.in_sync.len() == 1
+        && alloc.in_sync.contains(me)
+}
+
+/// Stamps the new lineage id onto a sole `allocate_stale_primary` target after opening its local
+/// files, failing closed if the existing `HISTORY_ID` marker cannot be read.
+fn stamp_stale_primary_history(
+    persistence: &dyn NodePersistence,
+    engine: &SingleNodeEngine,
+    state: &ClusterState,
+    me: &NodeId,
+    name: &str,
+    key: ShardKey,
+) -> QuorixResult<()> {
+    let Some(alloc) = state
+        .index_by_uuid(&key.uuid)
+        .and_then(|meta| meta.unit_allocation(key.shard))
+    else {
+        return Ok(());
+    };
+    if state.placement_version < quorix_common::HISTORY_PLACEMENT_VERSION
+        || alloc.history_id == 0
+        || alloc.primary.as_ref() != Some(me)
+        || alloc.in_sync.len() != 1
+        || !alloc.in_sync.contains(me)
+        || alloc.empty_primary
+    {
+        return Ok(());
+    }
+    match persistence.local_history_id(name, key)? {
+        Some(h) if h == alloc.history_id => Ok(()),
+        Some(_) | None => {
+            persistence.set_local_history_id(name, key, alloc.history_id)?;
+            engine.note_local_history_id(key, alloc.history_id);
+            Ok(())
+        }
     }
 }
 
@@ -392,6 +493,10 @@ impl EnginePort for RealEngine {
                 && !self.opens_from_files(&state, &me, *key, name)
         });
         pending
+    }
+
+    fn has_deferred_history_ops(&self) -> bool {
+        self.engine.has_deferred_history_ops()
     }
 }
 
@@ -435,5 +540,332 @@ mod tests {
         engine
             .shard_delete_doc_here(key, "port2", &id, &opts)
             .expect("delete unit 1");
+    }
+
+    #[test]
+    fn stamp_stale_primary_history_fails_closed_on_corrupt_marker() {
+        use quorix_common::{
+            ClusterNode, ClusterStateDelta, IndexSettings, LocalWalMetadataStore, MetadataStore,
+            QuorixError, SegmentUlid,
+        };
+        use quorix_http::WalOp;
+        use std::sync::Mutex;
+
+        struct CorruptHistoryPersistence {
+            written: Mutex<Vec<(ShardKey, u64)>>,
+        }
+
+        impl NodePersistence for CorruptHistoryPersistence {
+            fn on_index_created(&self, _index: &str, _key: ShardKey) -> QuorixResult<()> {
+                Ok(())
+            }
+            fn on_index_deleted(&self, _index: &str, _key: ShardKey) -> QuorixResult<()> {
+                Ok(())
+            }
+            fn on_wal_record(
+                &self,
+                _index: &str,
+                _key: ShardKey,
+                _op: &WalOp<'_>,
+            ) -> QuorixResult<()> {
+                Ok(())
+            }
+            fn on_segment_flushed(
+                &self,
+                _index: &str,
+                _key: ShardKey,
+                _ulid: SegmentUlid,
+                _doc_count: u32,
+                _qseg_bytes: &[u8],
+                _file_xxh3_128: u128,
+                _active_segments: &[(SegmentUlid, u32, u64, u128)],
+                _max_seq_no: u64,
+                _primary_term: u64,
+            ) -> QuorixResult<()> {
+                Ok(())
+            }
+            fn local_history_id(&self, _index: &str, _key: ShardKey) -> QuorixResult<Option<u64>> {
+                Err(QuorixError::StorageCorruption {
+                    reason: "corrupt HISTORY_ID".to_owned(),
+                    caused_by: None,
+                })
+            }
+            fn set_local_history_id(
+                &self,
+                _index: &str,
+                key: ShardKey,
+                history_id: u64,
+            ) -> QuorixResult<()> {
+                self.written.lock().unwrap().push((key, history_id));
+                Ok(())
+            }
+        }
+
+        let engine = SingleNodeEngine::new().expect("engine");
+        let store = LocalWalMetadataStore::in_memory(IndexUuid::from_bytes([0x01; 16]), "c");
+        let node_a = NodeId::new("a").expect("node");
+        let node_b = NodeId::new("b").expect("node");
+        let mk = |id: &NodeId, raft_id: u64| ClusterNode {
+            id: id.clone(),
+            raft_id,
+            name: id.to_string(),
+            control_addr: "127.0.0.1:9301".to_owned(),
+            data_addr: "127.0.0.1:9300".to_owned(),
+            http_addr: "127.0.0.1:9200".to_owned(),
+            roles: vec!["cluster_manager".to_owned(), "data".to_owned()],
+            version: "1.0.7".to_owned(),
+            attributes: Default::default(),
+            present: true,
+            placement_version: quorix_common::HISTORY_PLACEMENT_VERSION,
+            process_id: String::new(),
+        };
+        store
+            .apply_delta_sync(ClusterStateDelta::NodeJoined {
+                node: mk(&node_a, 1),
+            })
+            .expect("join a");
+        store
+            .apply_delta_sync(ClusterStateDelta::NodeJoined {
+                node: mk(&node_b, 2),
+            })
+            .expect("join b");
+        store
+            .apply_delta_sync(ClusterStateDelta::SetPlacementVersion {
+                version: 1,
+                nodes: vec![node_a.clone(), node_b.clone()],
+            })
+            .expect("v1");
+        store
+            .apply_delta_sync(ClusterStateDelta::NodeJoined {
+                node: mk(&node_a, 1),
+            })
+            .expect("rejoin a");
+        store
+            .apply_delta_sync(ClusterStateDelta::NodeJoined {
+                node: mk(&node_b, 2),
+            })
+            .expect("rejoin b");
+        store
+            .apply_delta_sync(ClusterStateDelta::SetPlacementVersion {
+                version: quorix_common::HISTORY_PLACEMENT_VERSION,
+                nodes: vec![node_a.clone(), node_b.clone()],
+            })
+            .expect("v4");
+        let uuid = IndexUuid::from_bytes([0x44; 16]);
+        store
+            .apply_delta_sync(ClusterStateDelta::CreateIndex {
+                uuid,
+                name: "logs".to_owned(),
+                settings: IndexSettings::new(1, 0),
+                mapping: Default::default(),
+                shards: Vec::new(),
+                primary_terms: Vec::new(),
+            })
+            .expect("create");
+        let primary = store
+            .current_state()
+            .index_by_uuid(&uuid)
+            .and_then(|m| m.unit_allocation(0))
+            .and_then(|a| a.primary.clone())
+            .expect("primary");
+        let target = if primary == node_a {
+            node_b.clone()
+        } else {
+            node_a.clone()
+        };
+        store
+            .apply_delta_sync(ClusterStateDelta::NodeLeft {
+                node_id: primary.clone(),
+            })
+            .expect("leave");
+        store
+            .apply_delta_sync(ClusterStateDelta::AllocatePrimary {
+                index_uuid: uuid,
+                shard: 0,
+                node_id: target.clone(),
+                empty: false,
+                accept_data_loss: true,
+                defer_replicas: false,
+            })
+            .expect("allocate stale primary");
+        let state = store.current_state();
+        let persistence = CorruptHistoryPersistence {
+            written: Mutex::new(Vec::new()),
+        };
+        let err = stamp_stale_primary_history(
+            &persistence,
+            &engine,
+            &state,
+            &target,
+            "logs",
+            ShardKey::whole(uuid),
+        )
+        .expect_err("corrupt marker must fail closed");
+        assert!(matches!(err, QuorixError::StorageCorruption { .. }));
+        assert!(
+            persistence.written.lock().unwrap().is_empty(),
+            "must not overwrite corrupt HISTORY_ID marker"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_primary_files_gone_after_probe_refuses_open_and_never_confirms_history() {
+        use quorix_common::{
+            ClusterNode, ClusterStateDelta, IndexSettings, LocalWalMetadataStore, MetadataStore,
+            QuorixError, ThreadPoolRegistry,
+        };
+        use quorix_http::SyncMetadataStore;
+        use quorix_http::cluster_service::StandaloneCluster;
+        use quorix_http::engine::{DEFAULT_INDEXING_BUFFER_BYTES, EngineMetadataStore};
+        use quorix_storage::{AlignedBufPool, NativeStorageIo, ReactorConfig};
+
+        let dir = std::env::temp_dir().join(format!(
+            "quorix-stale-gone-open-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let io = Arc::new(
+            NativeStorageIo::new_with_blocking_workers(ReactorConfig::default(), 2)
+                .expect("native io"),
+        );
+        let persistence = Arc::new(DiskNodePersistence::new(
+            io,
+            AlignedBufPool::new(),
+            tokio::runtime::Handle::current(),
+            vec![dir.clone()],
+            1024 * 1024,
+        ));
+        let store = Arc::new(LocalWalMetadataStore::in_memory(
+            IndexUuid::from_bytes([0x01; 16]),
+            "c",
+        ));
+        let node_a = NodeId::new("a").expect("node");
+        let node_b = NodeId::new("b").expect("node");
+        let mk = |id: &NodeId, raft_id: u64| ClusterNode {
+            id: id.clone(),
+            raft_id,
+            name: id.to_string(),
+            control_addr: "127.0.0.1:9301".to_owned(),
+            data_addr: "127.0.0.1:9300".to_owned(),
+            http_addr: "127.0.0.1:9200".to_owned(),
+            roles: vec!["cluster_manager".to_owned(), "data".to_owned()],
+            version: "1.0.7".to_owned(),
+            attributes: Default::default(),
+            present: true,
+            placement_version: quorix_common::HISTORY_PLACEMENT_VERSION,
+            process_id: String::new(),
+        };
+        store
+            .apply_delta_sync(ClusterStateDelta::NodeJoined {
+                node: mk(&node_a, 1),
+            })
+            .expect("join a");
+        store
+            .apply_delta_sync(ClusterStateDelta::NodeJoined {
+                node: mk(&node_b, 2),
+            })
+            .expect("join b");
+        store
+            .apply_delta_sync(ClusterStateDelta::SetPlacementVersion {
+                version: 1,
+                nodes: vec![node_a.clone(), node_b.clone()],
+            })
+            .expect("v1");
+        store
+            .apply_delta_sync(ClusterStateDelta::NodeJoined {
+                node: mk(&node_a, 1),
+            })
+            .expect("rejoin a");
+        store
+            .apply_delta_sync(ClusterStateDelta::NodeJoined {
+                node: mk(&node_b, 2),
+            })
+            .expect("rejoin b");
+        store
+            .apply_delta_sync(ClusterStateDelta::SetPlacementVersion {
+                version: quorix_common::HISTORY_PLACEMENT_VERSION,
+                nodes: vec![node_a.clone(), node_b.clone()],
+            })
+            .expect("v4");
+        let uuid = IndexUuid::from_bytes([0x99; 16]);
+        store
+            .apply_delta_sync(ClusterStateDelta::CreateIndex {
+                uuid,
+                name: "logs".to_owned(),
+                settings: IndexSettings::new(1, 0),
+                mapping: Default::default(),
+                shards: Vec::new(),
+                primary_terms: Vec::new(),
+            })
+            .expect("create");
+        let primary = store
+            .current_state()
+            .index_by_uuid(&uuid)
+            .and_then(|m| m.unit_allocation(0))
+            .and_then(|a| a.primary.clone())
+            .expect("primary");
+        let target = if primary == node_a {
+            node_b.clone()
+        } else {
+            node_a.clone()
+        };
+        store
+            .apply_delta_sync(ClusterStateDelta::NodeLeft {
+                node_id: primary.clone(),
+            })
+            .expect("leave");
+        store
+            .apply_delta_sync(ClusterStateDelta::AllocatePrimary {
+                index_uuid: uuid,
+                shard: 0,
+                node_id: target.clone(),
+                empty: false,
+                accept_data_loss: true,
+                defer_replicas: false,
+            })
+            .expect("allocate stale primary");
+
+        let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
+        let engine = SingleNodeEngine::with_engine_store_and_persistence(
+            EngineMetadataStore::from_sync(Arc::clone(&store) as Arc<dyn SyncMetadataStore>),
+            pools,
+            DEFAULT_INDEXING_BUFFER_BYTES,
+            Some(Arc::clone(&persistence) as Arc<dyn NodePersistence>),
+        )
+        .expect("engine");
+        engine.set_cluster(Arc::new(StandaloneCluster::new(target.clone())));
+        let key = ShardKey::whole(uuid);
+
+        // Files exist at probe time, then vanish before opening.
+        persistence.on_index_created("logs", key).expect("create");
+        assert!(persistence.probe_local_shard("logs", key).unwrap().0);
+        persistence
+            .discard_stale_disk_copy("logs", key)
+            .expect("remove files");
+        let live = persistence.shard_dir_for("logs", key);
+        assert!(!live.exists());
+
+        let state = store.current_state();
+        let err = restore_local_index_checked(&engine, &persistence, "logs", key, true, true)
+            .expect_err("vanished stale primary must fail opening");
+        assert!(matches!(err, QuorixError::StorageCorruption { .. }));
+        assert!(!live.exists(), "must not recreate empty shard directory");
+        assert!(!engine.has_local_shard(key));
+        let info = engine
+            .local_shard_history_info(uuid, "logs", 0)
+            .expect("probe");
+        assert!(!info.has_data);
+        assert!(!info.is_open);
+        assert_eq!(info.history_id, None);
+        let real = RealEngine::new(Arc::clone(&engine), Arc::clone(&persistence));
+        real.open_listed_copies(&state).expect("no-op when absent");
+        assert!(!engine.has_local_shard(key));
+        assert!(!live.exists());
+
+        persistence.shutdown_all_wals().expect("shutdown");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

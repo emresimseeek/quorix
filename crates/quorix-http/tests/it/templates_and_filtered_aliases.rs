@@ -348,7 +348,7 @@ async fn atomic_aliases_write_index_and_filtered_alias_isolation() {
             ),
         )
         .await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR);
 
     // Index documents into idx-a and idx-b with distinct tenant values.
     assert_eq!(

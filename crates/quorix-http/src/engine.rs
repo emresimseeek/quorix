@@ -113,6 +113,10 @@ pub(crate) const TOO_MANY_BUCKETS_MARKER: &str = quorix_agg::TOO_MANY_BUCKETS_MA
 /// Maximum retries when a write hits a concurrent data stream rollover (`StaleWriteIndex`).
 const MAX_STALE_WRITE_INDEX_RETRIES: usize = 16;
 
+/// Default maximum retries when an optimistic semantic `_update` encounters a concurrent change
+/// and the caller did not specify `retry_on_conflict`.
+const MAX_SEMANTIC_UPDATE_RETRIES: u32 = 16;
+
 /// Canonical OpenSearch error message for non-create writes targeting a data stream.
 const DATA_STREAM_CREATE_ONLY_ERR: &str =
     "only write ops with an op_type of create are allowed in data streams";
@@ -273,7 +277,7 @@ fn template_pipelines(settings_json: &str) -> (Option<String>, Option<String>) {
     (find("default_pipeline"), find("final_pipeline"))
 }
 
-pub use reroute::RoutedPipelineOutput;
+pub use reroute::{RoutedPipelineJob, RoutedPipelineOutput};
 
 /// What a write request collects while it runs: the WAL records of a `_bulk` whose group
 /// commit comes at the end, the operations to replicate, and the permits to write as primary.
@@ -587,6 +591,53 @@ pub trait NodePersistence: Send + Sync {
         })
     }
 
+    /// Starts the replacement of a shard copy belonging to `history_id` (`0` for the initial
+    /// lineage). Implementations skip reusing files from a different lineage and stamp
+    /// `history_id` before sealing the recovered copy.
+    fn begin_recovery_with_history(
+        &self,
+        index: &str,
+        key: ShardKey,
+        _history_id: u64,
+    ) -> QuorixResult<Box<dyn RecoveryStore>> {
+        self.begin_recovery(index, key)
+    }
+
+    /// Returns the lineage id recorded on disk for `key`: `None` if no shard directory exists,
+    /// `Some(0)` if a legacy directory exists without a history marker, or `Some(id)`.
+    fn local_history_id(&self, _index: &str, _key: ShardKey) -> QuorixResult<Option<u64>> {
+        Ok(None)
+    }
+
+    /// Durably records `history_id` on the existing shard directory of `key`.
+    fn set_local_history_id(
+        &self,
+        _index: &str,
+        _key: ShardKey,
+        _history_id: u64,
+    ) -> QuorixResult<()> {
+        Ok(())
+    }
+
+    /// Reports `(has_data, history_id)` for `key` on disk without creating or modifying files
+    /// (other than completing an interrupted directory swap). Fails closed on corrupt markers.
+    fn probe_local_shard(&self, _index: &str, _key: ShardKey) -> QuorixResult<(bool, Option<u64>)> {
+        Ok((false, None))
+    }
+
+    /// Discards any existing files or open handle for `key` (including `.recovering`/`.replaced`
+    /// directories), creates a fresh empty shard directory, and stamps `history_id`.
+    fn reset_empty_shard(&self, index: &str, key: ShardKey, history_id: u64) -> QuorixResult<()> {
+        self.on_index_deleted(index, key)?;
+        self.on_index_created(index, key)?;
+        self.set_local_history_id(index, key, history_id)
+    }
+
+    /// Deletes any stale local copy of `key` on disk even when no WAL handle is currently open.
+    fn discard_stale_disk_copy(&self, index: &str, key: ShardKey) -> QuorixResult<()> {
+        self.on_index_deleted(index, key)
+    }
+
     /// Replaces the live directory of a shard by the sealed new one (a crash at any moment
     /// leaves one of the two, and a restart finishes a swap that was started), forgets the
     /// open log of the old copy and opens the new one. Safe to repeat.
@@ -825,6 +876,8 @@ pub struct UpdateRequest {
     pub detect_noop: bool,
     /// Accepted for API compatibility (writes are serialized per shard).
     pub retry_on_conflict: u32,
+    /// `true` when the caller explicitly supplied `retry_on_conflict` (including `0`).
+    pub retry_on_conflict_given: bool,
     /// The update is an item of a `_bulk` request.
     pub via_bulk: bool,
 }
@@ -839,6 +892,7 @@ impl Default for UpdateRequest {
             doc_as_upsert: false,
             detect_noop: true,
             retry_on_conflict: 0,
+            retry_on_conflict_given: false,
             via_bulk: false,
         }
     }
@@ -1217,6 +1271,7 @@ struct MergeSnapshot {
     retired_ulids: Vec<SegmentUlid>,
     retired_bytes: u64,
     knn_configs: BTreeMap<String, (usize, String)>,
+    nested_knn_parents: BTreeMap<String, (String, String)>,
     index_sort: Option<Arc<quorix_index::IndexSortPlan>>,
     file_store: Option<Arc<dyn SegmentFileStore>>,
     /// Lower bound of the sequence numbers of the deletes that reach the sources after the
@@ -4130,13 +4185,25 @@ impl SingleNodeEngine {
         (initial, final_eff)
     }
 
-    /// Fails when `query` needs embeddings and the node has no provider for them. A search checks
-    /// this before its shards run, because OpenSearch reports it as an error of the request.
-    pub(crate) fn require_embedding_provider(&self, query: &Query) -> QuorixResult<()> {
-        if quorix_query::neural::contains_neural(query)
-            && self.embedding_provider().is_none()
-            && self.neural_provider().is_none()
+    /// Fails when `query` needs dense embeddings for `scope` and the node has no provider for them.
+    /// Sparse semantic `neural` queries use the sparse provider path and pass without a dense
+    /// `EmbeddingProvider`.
+    pub(crate) fn require_embedding_provider_for_scope(
+        &self,
+        scope: &SearchScope,
+        query: &Query,
+    ) -> QuorixResult<()> {
+        if !quorix_query::neural::contains_neural(query)
+            || self.embedding_provider().is_some()
+            || self.neural_provider().is_some()
         {
+            return Ok(());
+        }
+        let needs_dense = scope.snapshot.shards.iter().any(|shard| {
+            let mapping = shard.mapping_snapshot.load();
+            crate::semantic::query_needs_dense_embedding_for_mapping(query, &mapping)
+        });
+        if needs_dense || scope.snapshot.shards.is_empty() {
             return Err(no_embedding_provider());
         }
         Ok(())
@@ -4147,10 +4214,44 @@ impl SingleNodeEngine {
         query: &Query,
         record_stats: bool,
     ) -> QuorixResult<Query> {
+        self.rewrite_neural_for_search_with_mapping(query, None, record_stats)
+    }
+
+    pub(crate) fn rewrite_neural_for_search_with_mapping(
+        &self,
+        query: &Query,
+        mapping: Option<&IndexMapping>,
+        record_stats: bool,
+    ) -> QuorixResult<Query> {
         if record_stats {
             self.neural_stats.record_query_presence(query);
         }
         let mut current = query.clone();
+        if let Some(mapping) = mapping
+            && quorix_query::neural::contains_neural(&current)
+            && quorix_index::mapping_has_semantic_fields(mapping)
+        {
+            let dense = crate::semantic::as_embedding_provider(
+                self.embedding_provider(),
+                self.neural_provider(),
+            );
+            let sparse = self.effective_neural_provider();
+            let mut cache = crate::semantic::SemanticQueryCache::default();
+            let (rewritten, text_embeddings) =
+                crate::semantic::rewrite_semantic_neural_for_mapping(
+                    &current,
+                    mapping,
+                    dense.as_deref(),
+                    sparse.as_ref(),
+                    &mut cache,
+                )?;
+            if record_stats && text_embeddings > 0 {
+                self.neural_stats
+                    .text_embedding_requests
+                    .fetch_add(text_embeddings as u64, Ordering::Relaxed);
+            }
+            current = rewritten;
+        }
         if quorix_query::neural::contains_neural(&current) {
             let explicit = self.embedding_provider();
             let (rewritten, stats) = if let Some(ref provider) = explicit {
@@ -4647,7 +4748,7 @@ impl SingleNodeEngine {
                 {
                     return Err(QuorixError::MapperParsing {
                         reason: format!(
-                            "analyzer [{analyzer}] has not been configured in mappings"
+                            "Failed to parse mapping [_doc]: analyzer [{analyzer}] has not been configured in mappings"
                         ),
                         index: Some(index_name.to_owned()),
                         caused_by: Some(Box::new(quorix_common::CausedBy::new(
@@ -4661,7 +4762,7 @@ impl SingleNodeEngine {
                 {
                     return Err(QuorixError::MapperParsing {
                         reason: format!(
-                            "analyzer [{analyzer}] has not been configured in mappings"
+                            "Failed to parse mapping [_doc]: analyzer [{analyzer}] has not been configured in mappings"
                         ),
                         index: Some(index_name.to_owned()),
                         caused_by: Some(Box::new(quorix_common::CausedBy::new(
@@ -4777,14 +4878,20 @@ impl SingleNodeEngine {
             Some(tpl) => merge_create_index_body(tpl, body)?,
             None => body.to_vec(),
         };
+        let transformed_body = if strict {
+            crate::semantic::transform_semantic_mapping(name, &merged_body, self.ml_state(), true)?
+        } else {
+            None
+        };
+        let mapping_body = transformed_body.as_deref().unwrap_or(&merged_body);
         let (mut mapping, mut settings) = if strict && resolved.is_none() {
             (
-                parse_create_index_mapping(name, &merged_body)?,
+                parse_create_index_mapping(name, mapping_body)?,
                 parse_create_settings(&merged_body, self.default_replicas())?,
             )
         } else if strict {
             (
-                parse_create_index_mapping_from_template(name, &merged_body)?,
+                parse_create_index_mapping_from_template(name, mapping_body)?,
                 parse_create_settings_lenient(&merged_body, self.default_replicas())?,
             )
         } else {
@@ -5724,18 +5831,19 @@ impl SingleNodeEngine {
         let mut expected_split_units = None;
         if self.cluster().is_clustered() {
             let state = self.store.current_state();
-            if let Some(meta) = state.index_by_name(index_name).filter(|m| m.is_split()) {
+            if let Some(meta) = state.index_by_name(index_name) {
                 let me = self.cluster().local_node_id();
                 let all_primaries_local = meta
                     .unit_allocations()
                     .all(|(_, alloc)| alloc.primary.as_ref() == Some(&me));
                 if !all_primaries_local {
+                    let expected_shards = if meta.is_split() {
+                        meta.unit_count()
+                    } else {
+                        meta.settings.number_of_shards
+                    };
                     let (docs, size_bytes, max_primary_shard_size_bytes) =
-                        crate::job_access::primary_shard_stats(
-                            self,
-                            index_name,
-                            meta.unit_count(),
-                        )?;
+                        crate::job_access::primary_shard_stats(self, index_name, expected_shards)?;
                     return Ok(RolloverIndexStats {
                         age_ms,
                         docs,
@@ -5743,7 +5851,7 @@ impl SingleNodeEngine {
                         max_primary_shard_size_bytes,
                     });
                 }
-                expected_split_units = Some(meta.unit_count());
+                expected_split_units = meta.is_split().then_some(meta.unit_count());
             }
         }
         let units = self.shard_units(index_name)?;
@@ -5937,8 +6045,16 @@ impl SingleNodeEngine {
             .extra
             .get("index.knn")
             .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-        let mut delta =
-            parse_put_mapping_delta_with_knn(name, meta.uuid, &meta.mapping, body, index_knn)?;
+        let transformed_body =
+            crate::semantic::transform_semantic_mapping(name, body, self.ml_state(), false)?;
+        let effective_body = transformed_body.as_deref().unwrap_or(body);
+        let mut delta = parse_put_mapping_delta_with_knn(
+            name,
+            meta.uuid,
+            &meta.mapping,
+            effective_body,
+            index_knn,
+        )?;
         for group in &delta.groups {
             Self::validate_mapping_normalizers(name, &group.fields, &meta.settings.extra)?;
             crate::mapping_limits::check_update(&group.fields, &meta.settings)?;
@@ -7128,6 +7244,7 @@ impl SingleNodeEngine {
             retired_ulids,
             retired_bytes,
             knn_configs: state.sink.knn_configs(),
+            nested_knn_parents: state.sink.nested_knn_parents(),
             index_sort: state.sink.index_sort(),
             file_store: state.sink.file_store(),
             // A delete that reaches a source later is either pending now, still running, or
@@ -7164,6 +7281,7 @@ impl SingleNodeEngine {
             retired_ulids: ulids.to_vec(),
             retired_bytes,
             knn_configs: state.sink.knn_configs(),
+            nested_knn_parents: state.sink.nested_knn_parents(),
             index_sort: state.sink.index_sort(),
             file_store: state.sink.file_store(),
             // Their deletes are pending tombstones that the swap remaps; none reaches a live
@@ -7277,6 +7395,7 @@ impl SingleNodeEngine {
             retired_ulids,
             retired_bytes,
             knn_configs,
+            nested_knn_parents,
             index_sort,
             file_store,
             carry_del_floor,
@@ -7367,6 +7486,7 @@ impl SingleNodeEngine {
                         &inputs,
                         &remap,
                         &knn_configs,
+                        &nested_knn_parents,
                     )?;
                 }
                 let built = match Self::build_merged_segment(
@@ -8853,12 +8973,14 @@ impl SingleNodeEngine {
                     )
                 };
 
+                let target_has_semantic = !opts.pipeline_done
+                    && crate::semantic::index_has_semantic_fields(&state_snapshot, name);
                 let (eff_index, eff_id, eff_bytes, patched_opts): (
                     String,
                     Option<String>,
                     Vec<u8>,
                     Option<WriteOptions>,
-                ) = if initial.is_some() || final_p.is_some() {
+                ) = if initial.is_some() || final_p.is_some() || target_has_semantic {
                     let mut ingest_doc = crate::ingest::IngestDoc::from_json_source(
                         name.clone(),
                         id.map(str::to_owned),
@@ -8867,13 +8989,17 @@ impl SingleNodeEngine {
                     )?;
                     ingest_doc.seed_write_options(opts);
                     let neural = self.effective_neural_provider();
-                    let dropped = crate::ingest::PipelineExecutor::execute_chain_with_neural(
-                        &state_snapshot,
-                        initial,
-                        final_p,
-                        &mut ingest_doc,
-                        Some(neural.as_ref()),
-                    )?;
+                    let dropped = if initial.is_some() || final_p.is_some() {
+                        crate::ingest::PipelineExecutor::execute_chain_with_neural(
+                            &state_snapshot,
+                            initial,
+                            final_p,
+                            &mut ingest_doc,
+                            Some(neural.as_ref()),
+                        )?
+                    } else {
+                        false
+                    };
                     if dropped {
                         return Ok(WriteOutcome {
                             index: ingest_doc.index,
@@ -8886,6 +9012,29 @@ impl SingleNodeEngine {
                             forced_refresh: false,
                             shards: ShardAck::single(),
                         });
+                    }
+                    if !opts.pipeline_done
+                        && let Some(resolved_target) =
+                            crate::semantic::resolve_semantic_target_index(
+                                &state_snapshot,
+                                &ingest_doc.index,
+                            )
+                        && let Some(meta) = state_snapshot.index_by_name(resolved_target)
+                        && quorix_index::mapping_has_semantic_fields(&meta.mapping)
+                    {
+                        let mut docs = [ingest_doc];
+                        let mut errs = [None];
+                        crate::semantic::apply_semantic_fields_batch(
+                            &meta.mapping,
+                            self.ml_state(),
+                            &mut docs,
+                            &mut errs,
+                            neural.as_ref(),
+                        );
+                        if let Some(err) = errs[0].take() {
+                            return Err(err);
+                        }
+                        ingest_doc = docs.into_iter().next().expect("single semantic doc");
                     }
                     let new_bytes = ingest_doc.source_to_json_bytes();
                     let patched = ingest_doc.write_options(opts);
@@ -9046,8 +9195,10 @@ impl SingleNodeEngine {
                         final_pipeline.as_deref().filter(|p| *p != "_none"),
                     )
                 };
+                let target_has_semantic = !opts.pipeline_done
+                    && crate::semantic::index_has_semantic_fields(&current_state, backing_index);
                 let (eff_id, eff_bytes): (Option<String>, Vec<u8>) =
-                    if initial.is_some() || final_p.is_some() {
+                    if initial.is_some() || final_p.is_some() || target_has_semantic {
                         let mut ingest_doc = crate::ingest::IngestDoc::from_json_source(
                             backing_index.clone(),
                             id.map(str::to_owned),
@@ -9055,13 +9206,17 @@ impl SingleNodeEngine {
                             canonical,
                         )?;
                         let neural = self.effective_neural_provider();
-                        let dropped = crate::ingest::PipelineExecutor::execute_chain_with_neural(
-                            &current_state,
-                            initial,
-                            final_p,
-                            &mut ingest_doc,
-                            Some(neural.as_ref()),
-                        )?;
+                        let dropped = if initial.is_some() || final_p.is_some() {
+                            crate::ingest::PipelineExecutor::execute_chain_with_neural(
+                                &current_state,
+                                initial,
+                                final_p,
+                                &mut ingest_doc,
+                                Some(neural.as_ref()),
+                            )?
+                        } else {
+                            false
+                        };
                         if dropped {
                             return Ok(WriteOutcome {
                                 index: backing_index.clone(),
@@ -9074,6 +9229,24 @@ impl SingleNodeEngine {
                                 forced_refresh: false,
                                 shards: ShardAck::single(),
                             });
+                        }
+                        if target_has_semantic
+                            && let Some(meta) = current_state.index_by_name(backing_index)
+                            && quorix_index::mapping_has_semantic_fields(&meta.mapping)
+                        {
+                            let mut docs = [ingest_doc];
+                            let mut errs = [None];
+                            crate::semantic::apply_semantic_fields_batch(
+                                &meta.mapping,
+                                self.ml_state(),
+                                &mut docs,
+                                &mut errs,
+                                neural.as_ref(),
+                            );
+                            if let Some(err) = errs[0].take() {
+                                return Err(err);
+                            }
+                            ingest_doc = docs.into_iter().next().expect("single semantic doc");
                         }
                         let new_bytes = ingest_doc.source_to_json_bytes();
                         (ingest_doc.id, new_bytes)
@@ -9936,8 +10109,22 @@ impl SingleNodeEngine {
             opts.routing.as_deref(),
         )?;
         let user_concurrency = opts.concurrency()?;
-        self.begin_primary_write(batch, &shard, opts)?;
         let pipes = self.update_pipelines(&shard.name, opts.pipeline.as_deref());
+        let pre_has_semantic =
+            crate::semantic::index_has_semantic_fields(&self.store.current_state(), &shard.name);
+        if pre_has_semantic {
+            return self.update_doc_semantic(
+                &shard,
+                id,
+                request,
+                opts,
+                user_concurrency,
+                &pipes,
+                batch,
+            );
+        }
+        let had_permit = batch.permits.contains_key(&shard.key);
+        self.begin_primary_write(batch, &shard, opts)?;
         let mut guard = Self::lock(&shard);
         if let Some(latest) = self.store.current_state().index_by_uuid(&shard.uuid)
             && !Arc::ptr_eq(&guard.metadata, latest)
@@ -9947,6 +10134,21 @@ impl SingleNodeEngine {
         self.check_write_allowed(&guard.metadata)?;
         crate::routing_ops::check_read(&guard.metadata, id, opts.routing.as_deref())?;
         crate::doc_checks::check_append_only(&guard.metadata, "UPDATE", Some(id))?;
+        if quorix_index::mapping_has_semantic_fields(&guard.metadata.mapping) {
+            drop(guard);
+            if !had_permit {
+                batch.permits.remove(&shard.key);
+            }
+            return self.update_doc_semantic(
+                &shard,
+                id,
+                request,
+                opts,
+                user_concurrency,
+                &pipes,
+                batch,
+            );
+        }
         let initial_meta = Arc::clone(&guard.metadata);
         let state = &mut *guard;
 
@@ -10328,6 +10530,533 @@ impl SingleNodeEngine {
             },
             Some(snapshot),
         ))
+    }
+
+    /// Optimistic read -> release -> pipeline/semantic generation -> CAS write loop for indices
+    /// with `semantic` fields so remote model calls never hold the exclusive shard mutex.
+    #[allow(clippy::too_many_arguments)]
+    fn update_doc_semantic(
+        &self,
+        shard: &Arc<IndexShard>,
+        id: &str,
+        request: &UpdateRequest,
+        opts: &WriteOptions,
+        user_concurrency: ConcurrencyCheck,
+        pipes: &Option<crate::ingest_update::UpdatePipelines>,
+        batch: &mut WriteBatch,
+    ) -> QuorixResult<(WriteOutcome, Option<DocSnapshot>)> {
+        let max_retries = if user_concurrency.has_precondition() {
+            0
+        } else if request.retry_on_conflict_given {
+            request.retry_on_conflict
+        } else {
+            MAX_SEMANTIC_UPDATE_RETRIES
+        };
+        let unrestricted = SecurityContext::unrestricted();
+        let mut retries: u32 = 0;
+
+        loop {
+            // Phase A: read snapshot under the shard mutex and release immediately.
+            let (meta, existing, update_routing) = {
+                let mut guard = Self::lock(shard);
+                if let Some(latest) = self.store.current_state().index_by_uuid(&shard.uuid)
+                    && !Arc::ptr_eq(&guard.metadata, latest)
+                {
+                    self.sync_metadata(shard, &mut guard)?;
+                }
+                self.check_write_allowed(&guard.metadata)?;
+                crate::routing_ops::check_read(&guard.metadata, id, opts.routing.as_deref())?;
+                crate::doc_checks::check_append_only(&guard.metadata, "UPDATE", Some(id))?;
+                let split = self.unit_count_for(&guard.metadata) > 1;
+                let existing = Self::read_locked(shard, &mut guard, id, true, &unrestricted)?
+                    .filter(|doc| {
+                        split
+                            || !crate::doc_checks::misrouted(
+                                &guard.metadata,
+                                id,
+                                doc.routing.as_deref(),
+                                opts.routing.as_deref(),
+                            )
+                    });
+                let update_routing = opts
+                    .routing
+                    .clone()
+                    .or_else(|| existing.as_ref().and_then(|d| d.routing.clone()));
+                (Arc::clone(&guard.metadata), existing, update_routing)
+            };
+
+            // Phase B: merge/script, run user pipelines, and generate embeddings without holding
+            // the shard mutex.
+            let mut arena = DocArenaPool::new();
+            let neural = self.effective_neural_provider();
+            let (is_create, expected, candidate_bytes, prev_source, run_user_pipes) = match existing
+            {
+                None => {
+                    let (seed, run_after) = if request.scripted_upsert
+                        && let Some(ref script_spec) = request.script
+                    {
+                        let raw_seed = match &request.upsert {
+                            Some(upsert) => canonical_source(&mut arena, upsert)?,
+                            None => b"{}".to_vec(),
+                        };
+                        let raw_seed = match (pipes, request.via_bulk, &request.upsert) {
+                            (Some(p), true, Some(_)) => {
+                                match self.run_update_pipelines(
+                                    p,
+                                    &shard.name,
+                                    id,
+                                    update_routing.clone(),
+                                    &raw_seed,
+                                )? {
+                                    Some(piped) => piped,
+                                    None => {
+                                        if self.semantic_drop_matches(shard, id, None) {
+                                            return Ok((
+                                                dropped_update_outcome(&shard.name, id),
+                                                None,
+                                            ));
+                                        }
+                                        if !user_concurrency.has_precondition()
+                                            && retries < max_retries
+                                        {
+                                            retries += 1;
+                                            continue;
+                                        }
+                                        return Err(self.semantic_conflict_err(shard, id));
+                                    }
+                                }
+                            }
+                            _ => raw_seed,
+                        };
+                        let mut mutator =
+                            quorix_query::CompiledSourceMutator::compile_update(script_spec)?;
+                        let now_millis = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_millis().min(i64::MAX as u128) as i64);
+                        let mutation = mutator.apply(&quorix_query::SourceMutationInput {
+                            source_json: &raw_seed,
+                            id,
+                            index: &shard.name,
+                            now_millis,
+                        })?;
+                        match mutation.op {
+                            quorix_query::CtxOp::Noop | quorix_query::CtxOp::Delete => {
+                                let noop_out = WriteOutcome {
+                                    index: shard.name.clone(),
+                                    shard: shard.key.shard,
+                                    id: id.to_owned(),
+                                    version: 0,
+                                    result: WriteResult::Noop,
+                                    seq_no: -1,
+                                    primary_term: shard.repl.term(),
+                                    forced_refresh: false,
+                                    shards: ShardAck::single(),
+                                };
+                                return Ok((noop_out, None));
+                            }
+                            quorix_query::CtxOp::Index => (
+                                mutation.updated_source.unwrap_or(raw_seed),
+                                !request.via_bulk,
+                            ),
+                        }
+                    } else if let Some(upsert) = &request.upsert {
+                        (canonical_source(&mut arena, upsert)?, true)
+                    } else if request.doc_as_upsert {
+                        let Some(doc) = &request.doc else {
+                            return Err(QuorixError::ActionRequestValidation {
+                                reason: "Validation Failed: 1: script or doc is missing;"
+                                    .to_owned(),
+                            });
+                        };
+                        (canonical_source(&mut arena, doc)?, true)
+                    } else {
+                        return Err(QuorixError::DocumentMissing {
+                            index: shard.name.clone(),
+                            index_uuid: Some(shard.uuid.to_hyphenated_string()),
+                            shard: Some(ShardId::new(shard.key.shard)),
+                            doc_id: id.to_owned(),
+                        });
+                    };
+                    (true, None, seed, None, run_after && pipes.is_some())
+                }
+                Some(current) => {
+                    if let ConcurrencyCheck::IfSeqNoAndTerm {
+                        if_seq_no,
+                        if_primary_term,
+                    } = user_concurrency
+                        && (if_seq_no != current.seq_no || if_primary_term != current.primary_term)
+                    {
+                        return Err(QuorixError::VersionConflict {
+                            index: shard.name.clone(),
+                            index_uuid: Some(shard.uuid.to_hyphenated_string()),
+                            shard: Some(ShardId::new(shard.key.shard)),
+                            reason: format!(
+                                "[{id}]: version conflict, required seqNo [{if_seq_no}], primary term [{if_primary_term}]. current document has seqNo [{}] and primary term [{}]",
+                                current.seq_no, current.primary_term
+                            ),
+                        });
+                    }
+                    let guard_check = ConcurrencyCheck::IfSeqNoAndTerm {
+                        if_seq_no: current.seq_no,
+                        if_primary_term: current.primary_term,
+                    };
+                    if let Some(ref script_spec) = request.script {
+                        let mut mutator =
+                            quorix_query::CompiledSourceMutator::compile_update(script_spec)?;
+                        let now_millis = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_millis().min(i64::MAX as u128) as i64);
+                        let mutation = mutator.apply(&quorix_query::SourceMutationInput {
+                            source_json: &current.source,
+                            id,
+                            index: &shard.name,
+                            now_millis,
+                        })?;
+                        match mutation.op {
+                            quorix_query::CtxOp::Noop => {
+                                shard.stats.noop_update.fetch_add(1, Ordering::Relaxed);
+                                let outcome = WriteOutcome {
+                                    index: shard.name.clone(),
+                                    shard: shard.key.shard,
+                                    id: id.to_owned(),
+                                    version: current.version,
+                                    result: WriteResult::Noop,
+                                    seq_no: current.seq_no,
+                                    primary_term: current.primary_term,
+                                    forced_refresh: false,
+                                    shards: ShardAck::single(),
+                                };
+                                return Ok((
+                                    outcome,
+                                    Some(DocSnapshot {
+                                        index: shard.name.clone(),
+                                        id: id.to_owned(),
+                                        version: current.version,
+                                        seq_no: current.seq_no,
+                                        primary_term: current.primary_term,
+                                        source: current.source,
+                                        routing: update_routing,
+                                    }),
+                                ));
+                            }
+                            quorix_query::CtxOp::Delete => {
+                                let had_permit = batch.permits.contains_key(&shard.key);
+                                self.begin_primary_write(batch, shard, opts)?;
+                                let mut guard = Self::lock(shard);
+                                if let Some(latest) =
+                                    self.store.current_state().index_by_uuid(&shard.uuid)
+                                    && !Arc::ptr_eq(&guard.metadata, latest)
+                                {
+                                    self.sync_metadata(shard, &mut guard)?;
+                                }
+                                self.check_write_allowed(&guard.metadata)?;
+                                crate::routing_ops::check_read(
+                                    &guard.metadata,
+                                    id,
+                                    opts.routing.as_deref(),
+                                )?;
+                                crate::doc_checks::check_append_only(
+                                    &guard.metadata,
+                                    "UPDATE",
+                                    Some(id),
+                                )?;
+                                let initial_meta = Arc::clone(&guard.metadata);
+                                let (out, sequenced) =
+                                    match self.delete_locked(shard, &mut guard, id, guard_check) {
+                                        Ok(done) => done,
+                                        Err(QuorixError::VersionConflict { .. })
+                                            if !user_concurrency.has_precondition()
+                                                && retries < max_retries =>
+                                        {
+                                            drop(guard);
+                                            if !had_permit {
+                                                batch.permits.remove(&shard.key);
+                                            }
+                                            retries += 1;
+                                            continue;
+                                        }
+                                        Err(err) => return Err(err),
+                                    };
+                                if sequenced {
+                                    self.record_delete_op(batch, shard, &out, false);
+                                }
+                                let refreshed =
+                                    self.finish_write(shard, &mut guard, opts.refresh)?;
+                                let mapping_changed = self.unit_count_for(&guard.metadata) > 1
+                                    && !Arc::ptr_eq(&initial_meta, &guard.metadata);
+                                drop(guard);
+                                if mapping_changed {
+                                    self.apply_cluster_state()?;
+                                }
+                                let snapshot = DocSnapshot {
+                                    index: shard.name.clone(),
+                                    id: id.to_owned(),
+                                    version: out.version,
+                                    seq_no: out.seq_no,
+                                    primary_term: out.primary_term,
+                                    source: current.source,
+                                    routing: update_routing,
+                                };
+                                return Ok((
+                                    WriteOutcome {
+                                        forced_refresh: refreshed,
+                                        ..out
+                                    },
+                                    Some(snapshot),
+                                ));
+                            }
+                            quorix_query::CtxOp::Index => {
+                                if !mutation.mutated && request.detect_noop {
+                                    shard.stats.noop_update.fetch_add(1, Ordering::Relaxed);
+                                    let outcome = WriteOutcome {
+                                        index: shard.name.clone(),
+                                        shard: shard.key.shard,
+                                        id: id.to_owned(),
+                                        version: current.version,
+                                        result: WriteResult::Noop,
+                                        seq_no: current.seq_no,
+                                        primary_term: current.primary_term,
+                                        forced_refresh: false,
+                                        shards: ShardAck::single(),
+                                    };
+                                    return Ok((
+                                        outcome,
+                                        Some(DocSnapshot {
+                                            index: shard.name.clone(),
+                                            id: id.to_owned(),
+                                            version: current.version,
+                                            seq_no: current.seq_no,
+                                            primary_term: current.primary_term,
+                                            source: current.source,
+                                            routing: update_routing,
+                                        }),
+                                    ));
+                                }
+                                let updated = mutation
+                                    .updated_source
+                                    .unwrap_or_else(|| current.source.to_vec());
+                                (
+                                    false,
+                                    Some((current.seq_no, current.primary_term)),
+                                    updated,
+                                    Some(current.source),
+                                    pipes.is_some() && !request.via_bulk,
+                                )
+                            }
+                        }
+                    } else {
+                        let Some(patch) = &request.doc else {
+                            return Err(QuorixError::ActionRequestValidation {
+                                reason: "Validation Failed: 1: script or doc is missing;"
+                                    .to_owned(),
+                            });
+                        };
+                        let mut patch_pool = DocArenaPool::new();
+                        let patch_doc = parse_document_dedup(patch, &mut patch_pool)?;
+                        let mut base_pool = DocArenaPool::new();
+                        let base_doc = parse_document_dedup(&current.source, &mut base_pool)?;
+                        let mut merged = Vec::with_capacity(current.source.len() + patch.len());
+                        merge_objects(&mut merged, &base_doc.root, &patch_doc.root);
+                        let mut base_canonical = Vec::with_capacity(current.source.len());
+                        crate::json_out::write_dedup_object(&mut base_canonical, &base_doc.root);
+                        drop(patch_doc);
+                        drop(base_doc);
+                        if request.detect_noop && merged == base_canonical {
+                            shard.stats.noop_update.fetch_add(1, Ordering::Relaxed);
+                            let outcome = WriteOutcome {
+                                index: shard.name.clone(),
+                                shard: shard.key.shard,
+                                id: id.to_owned(),
+                                version: current.version,
+                                result: WriteResult::Noop,
+                                seq_no: current.seq_no,
+                                primary_term: current.primary_term,
+                                forced_refresh: false,
+                                shards: ShardAck::single(),
+                            };
+                            return Ok((
+                                outcome,
+                                Some(DocSnapshot {
+                                    index: shard.name.clone(),
+                                    id: id.to_owned(),
+                                    version: current.version,
+                                    seq_no: current.seq_no,
+                                    primary_term: current.primary_term,
+                                    source: Bytes::from(merged),
+                                    routing: update_routing,
+                                }),
+                            ));
+                        }
+                        (
+                            false,
+                            Some((current.seq_no, current.primary_term)),
+                            merged,
+                            Some(current.source),
+                            pipes.is_some() && !request.via_bulk,
+                        )
+                    }
+                }
+            };
+
+            let mut candidate_doc = crate::ingest::IngestDoc::from_json_source(
+                shard.name.clone(),
+                Some(id.to_owned()),
+                update_routing.clone(),
+                &candidate_bytes,
+            )?;
+            let mut ran_user_pipeline = false;
+            if run_user_pipes && let Some(p) = pipes {
+                ran_user_pipeline = true;
+                let state_snap = self.store.current_state();
+                let dropped = crate::ingest::PipelineExecutor::execute_chain_with_neural(
+                    &state_snap,
+                    p.0.as_deref(),
+                    p.1.as_deref(),
+                    &mut candidate_doc,
+                    Some(neural.as_ref()),
+                )?;
+                if dropped {
+                    if self.semantic_drop_matches(shard, id, expected) {
+                        return Ok((dropped_update_outcome(&shard.name, id), None));
+                    }
+                    if !user_concurrency.has_precondition() && retries < max_retries {
+                        retries += 1;
+                        continue;
+                    }
+                    return Err(self.semantic_conflict_err(shard, id));
+                }
+            }
+            let prev_doc = match &prev_source {
+                Some(src) => Some(crate::ingest::IngestDoc::from_json_source(
+                    shard.name.clone(),
+                    Some(id.to_owned()),
+                    update_routing.clone(),
+                    src,
+                )?),
+                None => None,
+            };
+            let mut before_model = || -> QuorixResult<()> {
+                if !batch.permits.is_empty() {
+                    self.flush_partial_batch(batch)?;
+                }
+                Ok(())
+            };
+            let sem_modified = crate::semantic::apply_semantic_fields_update(
+                &meta.mapping,
+                self.ml_state(),
+                &mut candidate_doc,
+                prev_doc.as_ref().map(|d| &d.source),
+                neural.as_ref(),
+                Some(&mut before_model),
+            )?;
+            let final_source = if ran_user_pipeline || sem_modified {
+                candidate_doc.source_to_json_bytes()
+            } else {
+                candidate_bytes
+            };
+
+            // Phase C: re-lock and commit with optimistic concurrency check.
+            let had_permit = batch.permits.contains_key(&shard.key);
+            self.begin_primary_write(batch, shard, opts)?;
+            let mut guard = Self::lock(shard);
+            if let Some(latest) = self.store.current_state().index_by_uuid(&shard.uuid)
+                && !Arc::ptr_eq(&guard.metadata, latest)
+            {
+                self.sync_metadata(shard, &mut guard)?;
+            }
+            self.check_write_allowed(&guard.metadata)?;
+            crate::routing_ops::check_read(&guard.metadata, id, opts.routing.as_deref())?;
+            crate::doc_checks::check_append_only(&guard.metadata, "UPDATE", Some(id))?;
+            let initial_meta = Arc::clone(&guard.metadata);
+            let write_concurrency = match expected {
+                Some((if_seq_no, if_primary_term)) => ConcurrencyCheck::IfSeqNoAndTerm {
+                    if_seq_no,
+                    if_primary_term,
+                },
+                None => ConcurrencyCheck::None,
+            };
+            let outcome = match self.write_locked(
+                shard,
+                &mut guard,
+                Some(id),
+                &final_source,
+                update_routing.as_deref(),
+                is_create,
+                write_concurrency,
+            ) {
+                Ok(out) => out,
+                Err(QuorixError::VersionConflict { .. })
+                    if !user_concurrency.has_precondition() && retries < max_retries =>
+                {
+                    drop(guard);
+                    if !had_permit {
+                        batch.permits.remove(&shard.key);
+                    }
+                    retries += 1;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            if matches!(outcome.result, WriteResult::Created | WriteResult::Updated) {
+                batch.touched.insert((shard.name.clone(), shard.key.shard));
+                self.record_index_op(
+                    batch,
+                    shard,
+                    &outcome,
+                    &final_source,
+                    update_routing.as_deref(),
+                    false,
+                );
+            }
+            let refreshed = self.finish_write(shard, &mut guard, opts.refresh)?;
+            let mapping_changed = self.unit_count_for(&guard.metadata) > 1
+                && !Arc::ptr_eq(&initial_meta, &guard.metadata);
+            drop(guard);
+            if mapping_changed {
+                self.apply_cluster_state()?;
+            }
+            let snapshot = DocSnapshot {
+                index: shard.name.clone(),
+                id: id.to_owned(),
+                version: outcome.version,
+                seq_no: outcome.seq_no,
+                primary_term: outcome.primary_term,
+                source: Bytes::from(final_source),
+                routing: update_routing,
+            };
+            return Ok((
+                WriteOutcome {
+                    forced_refresh: refreshed,
+                    ..outcome
+                },
+                Some(snapshot),
+            ));
+        }
+    }
+
+    fn semantic_drop_matches(
+        &self,
+        shard: &IndexShard,
+        id: &str,
+        expected: Option<(i64, u64)>,
+    ) -> bool {
+        let _guard = Self::lock(shard);
+        let vmap = shard.pool.live_version_map();
+        match expected {
+            Some((seq, term)) => vmap.get(id).is_some_and(|e| {
+                !e.deleted && e.seq_no.as_i64() == seq && e.primary_term.as_u64() == term
+            }),
+            None => vmap.get(id).is_none_or(|e| e.deleted),
+        }
+    }
+
+    fn semantic_conflict_err(&self, shard: &IndexShard, id: &str) -> QuorixError {
+        QuorixError::VersionConflict {
+            index: shard.name.clone(),
+            index_uuid: Some(shard.uuid.to_hyphenated_string()),
+            shard: Some(ShardId::new(shard.key.shard)),
+            reason: format!("[{id}]: version conflict, document changed while updating"),
+        }
     }
 
     // ----- reads ----------------------------------------------------------------------------
@@ -11510,10 +12239,23 @@ impl SingleNodeEngine {
                 } else {
                     let mut req =
                         self.request_for_target(scope, target, request, &analyzers, sec)?;
-                    req.query = self.rewrite_neural_for_search(&req.query, target == 0)?;
+                    let target_mapping = scope
+                        .snapshot
+                        .shards
+                        .get(target)
+                        .map(|s| s.mapping_snapshot.load());
+                    req.query = self.rewrite_neural_for_search_with_mapping(
+                        &req.query,
+                        target_mapping.as_deref().map(|v| &**v),
+                        target == 0,
+                    )?;
                     req.counted_segments = quorix_search::CountedSegments(scope.counted.clone());
                     for clause in &mut req.rescore {
-                        clause.query = self.rewrite_neural_for_search(&clause.query, false)?;
+                        clause.query = self.rewrite_neural_for_search_with_mapping(
+                            &clause.query,
+                            target_mapping.as_deref().map(|v| &**v),
+                            false,
+                        )?;
                     }
                     if cache_templates {
                         per_target_req[target] = Some(req.clone());
@@ -11587,7 +12329,16 @@ impl SingleNodeEngine {
         }
         let analyzers = self.analyzers_for_targets(&scope.indices);
         let mut req = self.request_for_target(scope, 0, request, &analyzers, sec)?;
-        req.query = self.rewrite_neural_for_search(&req.query, true)?;
+        let target_mapping = scope
+            .snapshot
+            .shards
+            .first()
+            .map(|s| s.mapping_snapshot.load());
+        req.query = self.rewrite_neural_for_search_with_mapping(
+            &req.query,
+            target_mapping.as_deref().map(|v| &**v),
+            true,
+        )?;
         let seg_refs: Vec<&dyn SegmentReader> =
             scope.snapshot.segments.iter().map(AsRef::as_ref).collect();
         let plan = quorix_query::PreparedShardPlan::prepare_unfolded(
@@ -11708,7 +12459,16 @@ impl SingleNodeEngine {
         let mut terms = std::collections::BTreeSet::new();
         for position in 0..scope.indices.len().max(1) {
             let mut req = self.request_for_target(&scope, position, &request, &analyzers, sec)?;
-            req.query = self.rewrite_neural_for_search(&req.query, false)?;
+            let target_mapping = scope
+                .snapshot
+                .shards
+                .get(position)
+                .map(|s| s.mapping_snapshot.load());
+            req.query = self.rewrite_neural_for_search_with_mapping(
+                &req.query,
+                target_mapping.as_deref().map(|v| &**v),
+                false,
+            )?;
             let range = scope.segment_range(position);
             let (group_fields, group_terms) = self.coordinator.collect_dfs_needs(
                 &scope.snapshot.segments[range],
@@ -11816,7 +12576,16 @@ impl SingleNodeEngine {
                     } else {
                         let mut req =
                             self.request_for_target(&scope, target, &request, &analyzers, sec)?;
-                        req.query = self.rewrite_neural_for_search(&req.query, target == 0)?;
+                        let target_mapping = scope
+                            .snapshot
+                            .shards
+                            .get(target)
+                            .map(|s| s.mapping_snapshot.load());
+                        req.query = self.rewrite_neural_for_search_with_mapping(
+                            &req.query,
+                            target_mapping.as_deref().map(|v| &**v),
+                            target == 0,
+                        )?;
                         if cache_templates {
                             per_target_req[target] = Some(req.clone());
                         }
@@ -12281,8 +13050,10 @@ impl SingleNodeEngine {
                     if scope.segment_range(idx_pos).is_empty() {
                         check_values_against_mapping(&q, &mapping, sec)?;
                     }
+                    q = self.rewrite_neural_for_search_with_mapping(&q, Some(&mapping), false)?;
+                } else {
+                    q = self.rewrite_neural_for_search(&q, false)?;
                 }
-                q = self.rewrite_neural_for_search(&q, false)?;
                 if !matches!(&q, Query::MatchAll(m) if !needs_scores || m.boost.to_bits() == 1.0_f32.to_bits())
                 {
                     all_match_all = false;
@@ -12519,8 +13290,10 @@ impl SingleNodeEngine {
                 q = self.resolve_terms_lookups(&q, sec)?;
                 q = rewrite_query_for_index(&q, &mapping)?;
                 self.rewrite_index_field(scope, idx_pos, &mut q, sec)?;
+                q = self.rewrite_neural_for_search_with_mapping(&q, Some(&mapping), false)?;
+            } else {
+                q = self.rewrite_neural_for_search(&q, false)?;
             }
-            q = self.rewrite_neural_for_search(&q, false)?;
             per_target_queries.push(q);
         }
         let analyzers = self.analyzers_for_targets(&resolved.indices);
@@ -12594,8 +13367,10 @@ impl SingleNodeEngine {
                 q = self.resolve_terms_lookups(&q, sec)?;
                 q = rewrite_query_for_index(&q, &mapping)?;
                 self.rewrite_index_field(scope, idx_pos, &mut q, sec)?;
+                q = self.rewrite_neural_for_search_with_mapping(&q, Some(&mapping), false)?;
+            } else {
+                q = self.rewrite_neural_for_search(&q, false)?;
             }
-            q = self.rewrite_neural_for_search(&q, false)?;
             per_target_queries.push(q);
         }
         let analyzers = self.analyzers_for_targets(&resolved.indices);
@@ -12721,7 +13496,8 @@ impl SingleNodeEngine {
                 let query = self.resolve_terms_lookups(query, sec)?;
                 let mut query = rewrite_query_for_index(&query, &mapping)?;
                 self.rewrite_index_field(scope, target, &mut query, sec)?;
-                let query = self.rewrite_neural_for_search(&query, false)?;
+                let query =
+                    self.rewrite_neural_for_search_with_mapping(&query, Some(&mapping), false)?;
                 let scores = self.coordinator.score_docs(
                     &scope.snapshot.segments[range.clone()],
                     &query,
@@ -13501,7 +14277,10 @@ impl SingleNodeEngine {
                             });
                         }
                         Some(
-                            FieldType::Text | FieldType::MatchOnlyText | FieldType::SearchAsYouType,
+                            FieldType::Text
+                            | FieldType::MatchOnlyText
+                            | FieldType::SearchAsYouType
+                            | FieldType::Semantic,
                         ) if !fielddata => {
                             return Err(QuorixError::IllegalArgument {
                                 reason: crate::field_query_checks::no_text_fielddata(name),
@@ -14032,7 +14811,7 @@ impl SingleNodeEngine {
             count: 0,
             timed_out: false,
         };
-        self.require_embedding_provider(&request.query)?;
+        self.require_embedding_provider_for_scope(scope, &request.query)?;
         let mut failures = Vec::new();
         let allow_expensive = self.allow_expensive_queries();
         for (position, shard) in scope.snapshot.shards.iter().enumerate() {
@@ -14064,7 +14843,11 @@ impl SingleNodeEngine {
                 if scope.segment_range(position).is_empty() {
                     check_values_against_mapping(&req.query, &mapping, sec)?;
                 }
-                req.query = self.rewrite_neural_for_search(&req.query, position == 0)?;
+                req.query = self.rewrite_neural_for_search_with_mapping(
+                    &req.query,
+                    Some(&mapping),
+                    position == 0,
+                )?;
                 self.coordinator.count(
                     &scope.snapshot.segments[scope.segment_range(position)],
                     &req,

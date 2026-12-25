@@ -23,6 +23,8 @@ pub const METHOD_DELTA: &str = "cluster.delta";
 pub const METHOD_HTTP: &str = "cluster.http";
 /// Asks a node to verify a snapshot repository against a seed file.
 pub const METHOD_REPO_VERIFY: &str = "cluster.repo_verify";
+/// Asks a node whether it holds data for a shard, whether it is open, and its history id.
+pub const METHOD_SHARD_HISTORY: &str = "cluster.shard_history";
 
 /// Largest answer of a small control call.
 pub const MAX_CONTROL_ANSWER: usize = 4 * 1024 * 1024;
@@ -96,6 +98,28 @@ pub struct RepoVerifyRequest {
     /// Optional repository definition JSON when verifying an unsaved `PUT /_snapshot/{repo}`.
     #[serde(default)]
     pub settings_json: Option<String>,
+}
+
+/// Request of [`METHOD_SHARD_HISTORY`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShardHistoryRequest {
+    /// Target index uuid.
+    pub index_uuid: quorix_common::IndexUuid,
+    /// Target index name.
+    pub index_name: String,
+    /// Shard unit (`0` for an unsplit index).
+    pub shard: u32,
+}
+
+/// Reply of [`METHOD_SHARD_HISTORY`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShardHistoryReply {
+    /// `true` when the node has local shard files (outside an active recovery) or an open copy.
+    pub has_data: bool,
+    /// `true` when the shard unit is open in memory.
+    pub is_open: bool,
+    /// Local lineage id (`None` if no shard copy exists, `Some(0)` if unmarked, or `Some(id)`).
+    pub history_id: Option<u64>,
 }
 
 /// Head of a [`METHOD_HTTP`] call.

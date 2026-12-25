@@ -7179,7 +7179,7 @@ impl<'de> QueryParser<'de> {
                                 self.parser.read.eat(1);
                                 self.parse_literal_after_first(b"null")?;
                                 return Err(QuorixError::IllegalArgument {
-                                    reason: format!("field [{other}] cannot be null"),
+                                    reason: "fieldName must not be null or empty".to_owned(),
                                 });
                             }
                             _ => self.parse_geo_point_at(depth + 1, EffectivePoint::BottomLeft)?,

@@ -406,6 +406,45 @@ impl DiskNodePersistence {
         Ok(())
     }
 
+    /// Closes `key`'s WAL writer strictly before any directory removal, returning a retryable
+    /// error without mutating `shards`, `deleted`, or `async_wal` while another clone holds the
+    /// WAL handle.
+    fn close_handle_for_removal(&self, index: &str, key: ShardKey) -> QuorixResult<()> {
+        let wal = {
+            let mut shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(handle) = shards.get(&key)
+                && Arc::strong_count(&handle.wal) > 1
+            {
+                return Err(QuorixError::ServiceUnavailable {
+                    reason: format!(
+                        "cannot reset or remove shard [{index}][{}] while its WAL handle is still in use; retry shortly",
+                        key.shard
+                    ),
+                });
+            }
+            let removed = shards.remove(&key).map(|h| h.wal);
+            self.deleted
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(key);
+            removed
+        };
+        self.async_wal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|batch| batch.key != key);
+        if let Some(wal) = wal {
+            let wal = Arc::try_unwrap(wal).map_err(|_| QuorixError::ServiceUnavailable {
+                reason: format!(
+                    "cannot reset or remove shard [{index}][{}] while its WAL handle remained in use; retry shortly",
+                    key.shard
+                ),
+            })?;
+            self.block_on(wal.shutdown())?;
+        }
+        Ok(())
+    }
+
     /// Returns `true` when this node has files of the shard (after a swap of directories that a
     /// crash interrupted is completed). A shard of the cluster without them has its copies on
     /// other nodes. `false` while a recovery of the copy runs: its files are not to be opened.
@@ -426,9 +465,42 @@ impl DiskNodePersistence {
         index_name: &str,
         key: ShardKey,
     ) -> QuorixResult<RecoveredIndexData> {
+        self.recover_index_inner(index_name, key, false)
+    }
+
+    /// Like [`Self::recover_index`], but refuses missing, bare, or unreadable directories without
+    /// creating a new empty shard (used when opening a sole `allocate_stale_primary` target).
+    pub fn recover_existing_index(
+        &self,
+        index_name: &str,
+        key: ShardKey,
+    ) -> QuorixResult<RecoveredIndexData> {
+        self.recover_index_inner(index_name, key, true)
+    }
+
+    fn recover_index_inner(
+        &self,
+        index_name: &str,
+        key: ShardKey,
+        require_existing: bool,
+    ) -> QuorixResult<RecoveredIndexData> {
         let shard_dir = self.shard_dir_for(index_name, key);
         // A swap of directories that a crash interrupted is completed first.
         complete_swap(&shard_dir)?;
+        let shard_uuid = *key.uuid.as_bytes();
+        if require_existing {
+            let (has_data, _) =
+                crate::recovery_files::probe_shard_openable(&shard_dir, shard_uuid)?;
+            if !has_data {
+                return Err(QuorixError::StorageCorruption {
+                    reason: format!(
+                        "stale primary shard [{index_name}][{}] has no openable commit or WAL data",
+                        key.shard
+                    ),
+                    caused_by: None,
+                });
+            }
+        }
         // Never silently recreate a missing directory for a split index unit; report it as a
         // lost copy so it cannot reopen as an empty or unsplit shard without `SPLIT_UNIT`.
         if self.split_shard_count(key.uuid).is_some() {
@@ -468,9 +540,10 @@ impl DiskNodePersistence {
             }
         }
         let wal_dir = shard_dir.join("wal");
-        std::fs::create_dir_all(&shard_dir)?;
+        if !require_existing {
+            std::fs::create_dir_all(&shard_dir)?;
+        }
         std::fs::create_dir_all(&wal_dir)?;
-        let shard_uuid = *key.uuid.as_bytes();
 
         let io = Arc::clone(&self.io);
         let buf_pool = Arc::clone(&self.buf_pool);
@@ -490,6 +563,19 @@ impl DiskNodePersistence {
             )
             .await
             .map_err(QuorixError::from)?;
+
+            if require_existing
+                && state.commit_meta.is_none()
+                && !state.wal_replay.segments.iter().any(|s| s.valid_frames > 0)
+            {
+                return Err(QuorixError::StorageCorruption {
+                    reason: format!(
+                        "stale primary shard [{index_name}][{}] has no openable commit or WAL frames",
+                        key.shard
+                    ),
+                    caused_by: None,
+                });
+            }
 
             let mut segment_paths = Vec::new();
             let mut live_docs = BTreeMap::new();
@@ -984,6 +1070,22 @@ impl DiskNodePersistence {
         self.commit_manifest(key, active_segments, max_seq_no, primary_term)
     }
 
+    /// Writes an empty `commit_0000000000000001.qmeta` for a freshly created shard so a
+    /// legitimately opened 0-document shard passes [`Self::probe_local_shard`].
+    fn ensure_initial_commit(&self, key: ShardKey) -> QuorixResult<()> {
+        let (shard_dir, next_commit_gen, term) = {
+            let shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(h) = shards.get(&key) else {
+                return Ok(());
+            };
+            (h.shard_dir.clone(), h.next_commit_gen, h.primary_term)
+        };
+        if next_commit_gen == 1 && !crate::recovery_files::has_commit_file(&shard_dir)? {
+            self.commit_manifest(key, &[], None, term)?;
+        }
+        Ok(())
+    }
+
     fn block_on<F: std::future::Future>(&self, fut: F) -> F::Output {
         tokio::task::block_in_place(|| self.runtime.block_on(fut))
     }
@@ -995,7 +1097,10 @@ impl NodePersistence for DiskNodePersistence {
     }
 
     fn on_index_created(&self, index: &str, key: ShardKey) -> QuorixResult<()> {
-        self.ensure_shard(index, key).map(|_| ())
+        if self.ensure_shard(index, key)? {
+            self.ensure_initial_commit(key)?;
+        }
+        Ok(())
     }
 
     fn on_index_deleted(&self, _index: &str, key: ShardKey) -> QuorixResult<()> {
@@ -1482,12 +1587,22 @@ impl NodePersistence for DiskNodePersistence {
     }
 
     fn begin_recovery(&self, index: &str, key: ShardKey) -> QuorixResult<Box<dyn RecoveryStore>> {
+        self.begin_recovery_with_history(index, key, 0)
+    }
+
+    fn begin_recovery_with_history(
+        &self,
+        index: &str,
+        key: ShardKey,
+        history_id: u64,
+    ) -> QuorixResult<Box<dyn RecoveryStore>> {
         let live = self.shard_dir_for(index, key);
         let store = DiskRecoveryStore::begin(
             live,
             key,
             &self.recoveries,
             self.split_shard_count(key.uuid),
+            history_id,
         )?;
         // A copy that was removed here before (it was placed elsewhere) comes back.
         self.deleted
@@ -1495,6 +1610,74 @@ impl NodePersistence for DiskNodePersistence {
             .unwrap_or_else(|p| p.into_inner())
             .remove(&key);
         Ok(Box::new(store))
+    }
+
+    fn local_history_id(&self, index: &str, key: ShardKey) -> QuorixResult<Option<u64>> {
+        crate::recovery_files::read_history_id(&self.shard_dir_for(index, key))
+    }
+
+    fn set_local_history_id(
+        &self,
+        index: &str,
+        key: ShardKey,
+        history_id: u64,
+    ) -> QuorixResult<()> {
+        let live = self.shard_dir_for(index, key);
+        if !live.is_dir() {
+            return Err(QuorixError::NoLocalCopy {
+                index: format!("{index}[{}]", key.shard),
+            });
+        }
+        crate::recovery_files::write_history_id(&live, history_id)
+    }
+
+    fn probe_local_shard(&self, index: &str, key: ShardKey) -> QuorixResult<(bool, Option<u64>)> {
+        if self.recoveries.contains(&key) {
+            return Ok((false, None));
+        }
+        let live = self.shard_dir_for(index, key);
+        complete_swap(&live)?;
+        crate::recovery_files::probe_shard_openable(&live, *key.uuid.as_bytes())
+    }
+
+    fn reset_empty_shard(&self, index: &str, key: ShardKey, history_id: u64) -> QuorixResult<()> {
+        let Some(_hold) = self.recoveries.try_hold(key) else {
+            return Err(QuorixError::ServiceUnavailable {
+                reason: format!(
+                    "cannot reset shard [{index}][{}] while recovery is running; retry shortly",
+                    key.shard
+                ),
+            });
+        };
+        self.close_handle_for_removal(index, key)?;
+        let live = self.shard_dir_for(index, key);
+        crate::recovery_files::remove_shard_dirs(&live)?;
+        self.deleted
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&key);
+        if !self.ensure_shard(index, key)? {
+            return Err(QuorixError::IllegalState {
+                reason: format!(
+                    "shard [{index}][{}] could not be recreated empty",
+                    key.shard
+                ),
+            });
+        }
+        if history_id > 0 {
+            crate::recovery_files::write_history_id(&live, history_id)?;
+        }
+        self.ensure_initial_commit(key)?;
+        Ok(())
+    }
+
+    fn discard_stale_disk_copy(&self, index: &str, key: ShardKey) -> QuorixResult<()> {
+        let Some(_hold) = self.recoveries.try_hold(key) else {
+            return Ok(());
+        };
+        self.close_handle_for_removal(index, key)?;
+        let live = self.shard_dir_for(index, key);
+        crate::recovery_files::remove_shard_dirs(&live)
     }
 
     fn install_recovered(&self, index: &str, key: ShardKey) -> QuorixResult<RecoveredIndexData> {
@@ -3342,6 +3525,175 @@ mod tests {
             vec![(1, "s2-1"), (3, "s2-3")]
         );
         p2.shutdown_all_wals().expect("shutdown p2");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn discard_and_reset_refuse_while_recovery_holds_shard() {
+        let dir = std::env::temp_dir().join(format!(
+            "quorix-recovery-hold-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let io = Arc::new(
+            NativeStorageIo::new_with_blocking_workers(quorix_storage::ReactorConfig::default(), 2)
+                .expect("native io"),
+        );
+        let persistence = DiskNodePersistence::new(
+            io,
+            AlignedBufPool::new(),
+            tokio::runtime::Handle::current(),
+            vec![dir.clone()],
+            1024 * 1024,
+        );
+        let key = ShardKey::new(IndexUuid::from_bytes([0x77; 16]), 0);
+        persistence.ensure_shard("logs", key).expect("ensure");
+        let live = persistence.shard_dir_for("logs", key);
+        assert!(live.is_dir());
+
+        let hold = persistence.recoveries.try_hold(key).expect("hold");
+        persistence
+            .discard_stale_disk_copy("logs", key)
+            .expect("skips while held");
+        assert!(
+            live.is_dir(),
+            "must not delete shard dir while recovery holds it"
+        );
+        assert!(
+            persistence.reset_empty_shard("logs", key, 2).is_err(),
+            "reset_empty_shard must refuse while recovery holds shard"
+        );
+        drop(hold);
+
+        persistence
+            .discard_stale_disk_copy("logs", key)
+            .expect("discards once released");
+        assert!(!live.exists(), "shard dir removed after hold dropped");
+        persistence.shutdown_all_wals().expect("shutdown");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reset_empty_shard_refuses_and_keeps_files_while_wal_handle_is_in_use() {
+        let dir = std::env::temp_dir().join(format!(
+            "quorix-reset-wal-busy-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let io = Arc::new(
+            NativeStorageIo::new_with_blocking_workers(quorix_storage::ReactorConfig::default(), 2)
+                .expect("native io"),
+        );
+        let persistence = DiskNodePersistence::new(
+            io,
+            AlignedBufPool::new(),
+            tokio::runtime::Handle::current(),
+            vec![dir.clone()],
+            1024 * 1024,
+        );
+        let key = ShardKey::new(IndexUuid::from_bytes([0x88; 16]), 0);
+        persistence.ensure_shard("logs", key).expect("ensure");
+        let live = persistence.shard_dir_for("logs", key);
+        let sentinel = live.join("keep.marker");
+        std::fs::write(&sentinel, b"old").expect("sentinel");
+
+        let held_wal = {
+            let shards = persistence.shards.lock().unwrap();
+            Arc::clone(&shards.get(&key).expect("handle").wal)
+        };
+        let err = persistence
+            .reset_empty_shard("logs", key, 5)
+            .expect_err("must refuse while WAL handle is cloned");
+        assert_eq!(err.status_code(), 503, "{err}");
+        assert!(sentinel.exists(), "files must stay untouched");
+        assert!(!persistence.is_deleted(key), "must not mark shard deleted");
+        assert!(
+            persistence.shards.lock().unwrap().contains_key(&key),
+            "handle must stay registered"
+        );
+        let err2 = persistence
+            .discard_stale_disk_copy("logs", key)
+            .expect_err("discard must refuse while WAL handle is cloned");
+        assert_eq!(err2.status_code(), 503, "{err2}");
+        assert!(sentinel.exists(), "discard must keep files untouched");
+        drop(held_wal);
+
+        persistence
+            .reset_empty_shard("logs", key, 5)
+            .expect("reset succeeds once WAL handle is released");
+        assert!(!sentinel.exists(), "old files removed after WAL shutdown");
+        assert_eq!(persistence.local_history_id("logs", key).unwrap(), Some(5));
+        assert_eq!(
+            persistence.probe_local_shard("logs", key).unwrap(),
+            (true, Some(5))
+        );
+        persistence.shutdown_all_wals().expect("shutdown");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zero_doc_shard_is_openable_and_stale_primary_refuses_vanished_or_bare_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "quorix-stale-open-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let io = Arc::new(
+            NativeStorageIo::new_with_blocking_workers(quorix_storage::ReactorConfig::default(), 2)
+                .expect("native io"),
+        );
+        let persistence = DiskNodePersistence::new(
+            io,
+            AlignedBufPool::new(),
+            tokio::runtime::Handle::current(),
+            vec![dir.clone()],
+            1024 * 1024,
+        );
+
+        // Legitimately created shard with zero documents passes probe_local_shard.
+        let zero_key = ShardKey::new(IndexUuid::from_bytes([0x91; 16]), 0);
+        persistence
+            .on_index_created("empty-ok", zero_key)
+            .expect("create zero-doc shard");
+        assert_eq!(
+            persistence.probe_local_shard("empty-ok", zero_key).unwrap(),
+            (true, Some(0))
+        );
+
+        // Bare directory left by an aborted creation fails both probe and recover_existing_index.
+        let bare_key = ShardKey::new(IndexUuid::from_bytes([0x92; 16]), 0);
+        let bare_dir = persistence.shard_dir_for("bare", bare_key);
+        std::fs::create_dir_all(bare_dir.join("wal")).expect("bare dir");
+        assert_eq!(
+            persistence.probe_local_shard("bare", bare_key).unwrap(),
+            (false, Some(0))
+        );
+        assert!(matches!(
+            persistence.recover_existing_index("bare", bare_key),
+            Err(QuorixError::StorageCorruption { .. })
+        ));
+
+        // Files gone between probe and opening: recover_existing_index fails without recreating dir.
+        let gone_key = ShardKey::new(IndexUuid::from_bytes([0x93; 16]), 0);
+        let gone_dir = persistence.shard_dir_for("gone", gone_key);
+        assert!(matches!(
+            persistence.recover_existing_index("gone", gone_key),
+            Err(QuorixError::StorageCorruption { .. })
+        ));
+        assert!(
+            !gone_dir.exists(),
+            "recover_existing_index must never create a new empty shard directory"
+        );
+        persistence.shutdown_all_wals().expect("shutdown");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

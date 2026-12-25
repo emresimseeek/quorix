@@ -856,9 +856,17 @@ pub(crate) fn creation_millis(view: &ClusterView, index: &IndexView) -> u64 {
         .unwrap_or(0)
 }
 
-/// Identifier of one copy, stable while the copy stays on its node.
+/// Identifier of one copy, stable while the copy stays on its node within the same history.
 pub(crate) fn allocation_id(index: &IndexView, shard: u32, node: &NodeId) -> String {
-    format!("{}-{shard}-{node}", index.uuid.to_hyphenated_string())
+    let history = index.unit_allocation(shard).history_id;
+    if history > 0 {
+        format!(
+            "{}-{shard}-{node}-{history}",
+            index.uuid.to_hyphenated_string()
+        )
+    } else {
+        format!("{}-{shard}-{node}", index.uuid.to_hyphenated_string())
+    }
 }
 
 fn write_routing_entry(out: &mut Vec<u8>, index: &IndexView, routing: &ShardRouting) {
@@ -881,7 +889,17 @@ fn write_routing_entry(out: &mut Vec<u8>, index: &IndexView, routing: &ShardRout
     out.extend_from_slice(b",\"index\":");
     write_json_str(out, &index.name);
     if routing.state == ShardState::Initializing {
-        out.extend_from_slice(b",\"recovery_source\":{\"type\":\"PEER\"}");
+        let alloc = index.unit_allocation(routing.shard_id.as_u32());
+        let src = if routing.primary && alloc.empty_primary {
+            "EMPTY_STORE"
+        } else if routing.primary && alloc.history_id > 0 {
+            "EXISTING_STORE"
+        } else {
+            "PEER"
+        };
+        out.extend_from_slice(b",\"recovery_source\":{\"type\":");
+        write_json_str(out, src);
+        out.push(b'}');
     }
     match &routing.node_id {
         Some(node) => {

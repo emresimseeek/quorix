@@ -581,7 +581,7 @@ fn field_type_name(ft: &FieldType) -> &'static str {
 
 fn field_capabilities_for_type(ft: &FieldType) -> (bool, bool) {
     match ft {
-        FieldType::Text | FieldType::SearchAsYouType => (true, false),
+        FieldType::Text | FieldType::SearchAsYouType | FieldType::Semantic => (true, false),
         FieldType::Binary | FieldType::Object | FieldType::Nested | FieldType::KnnVector => {
             (false, false)
         }

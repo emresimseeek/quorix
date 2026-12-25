@@ -990,7 +990,7 @@ mod tests {
             assert!(sm.get("after").await.is_none());
         }
 
-        // A 1.0.6 node (max placement version 2) must refuse version-3 term deltas and snapshots.
+        // A node limited to placement version 2 (older than 1.0.6) must refuse version-3 term deltas and snapshots.
         for delta in [
             ClusterStateDelta::CreateIndex {
                 uuid,
@@ -1031,7 +1031,7 @@ mod tests {
                 Ok(delta_entry(2, &delta)),
                 Ok(put_entry(3, "after")),
             ]));
-            let err = sm.apply(entries).await.expect_err("must stop 1.0.6 node");
+            let err = sm.apply(entries).await.expect_err("must stop v2 node");
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
             assert_eq!(
                 err.to_string(),
@@ -1061,7 +1061,153 @@ mod tests {
         .expect("encode v3 envelope");
         let err =
             check_snapshot_placement_version(&encoded, quorix_common::SHARD_PLACEMENT_VERSION)
-                .expect_err("1.0.6 node must refuse v3 snapshot");
+                .expect_err("v2 node must refuse v3 snapshot");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn v2_state_machine_refuses_allocate_reroute_deltas() {
+        let uuid = IndexUuid::from_bytes([0x55; 16]);
+        let node = quorix_common::NodeId::new("a").expect("node");
+        for (idx, delta) in [
+            (
+                1u8,
+                ClusterStateDelta::AllocateReplica {
+                    index_uuid: uuid,
+                    shard: 0,
+                    node_id: node.clone(),
+                },
+            ),
+            (
+                2u8,
+                ClusterStateDelta::AllocatePrimary {
+                    index_uuid: uuid,
+                    shard: 0,
+                    node_id: node.clone(),
+                    empty: true,
+                    accept_data_loss: true,
+                    defer_replicas: false,
+                },
+            ),
+            (
+                3u8,
+                ClusterStateDelta::RerouteBatch {
+                    commands: vec![ClusterStateDelta::AllocateReplica {
+                        index_uuid: uuid,
+                        shard: 0,
+                        node_id: node,
+                    }],
+                },
+            ),
+        ] {
+            let storage = Arc::new(SimStorageIo::new());
+            let dir = PathBuf::from(format!("/sm-alloc-v2-{idx}"));
+            storage.create_dir_all(&dir).expect("dir");
+            let mut sm = QuorixRaftStateMachine::open_with_max_placement_version(
+                storage,
+                dir,
+                IndexUuid::from_bytes([0x01; 16]),
+                "test-cluster",
+                quorix_common::SHARD_PLACEMENT_VERSION,
+            )
+            .await
+            .expect("open v2 sm");
+            let entries = VecStream(VecDeque::from([
+                Ok(put_entry(1, "before")),
+                Ok(delta_entry(2, &delta)),
+                Ok(put_entry(3, "after")),
+            ]));
+            let err = sm.apply(entries).await.expect_err("v2 must refuse delta");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(sm.applied_index().await, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn v3_state_machine_refuses_allocate_reroute_deltas_and_v4_snapshot() {
+        let uuid = IndexUuid::from_bytes([0x66; 16]);
+        let node = quorix_common::NodeId::new("a").expect("node");
+        for (idx, delta) in [
+            (
+                1u8,
+                ClusterStateDelta::AllocateReplica {
+                    index_uuid: uuid,
+                    shard: 0,
+                    node_id: node.clone(),
+                },
+            ),
+            (
+                2u8,
+                ClusterStateDelta::AllocatePrimary {
+                    index_uuid: uuid,
+                    shard: 0,
+                    node_id: node.clone(),
+                    empty: true,
+                    accept_data_loss: true,
+                    defer_replicas: false,
+                },
+            ),
+            (
+                3u8,
+                ClusterStateDelta::RerouteBatch {
+                    commands: vec![ClusterStateDelta::AllocateReplica {
+                        index_uuid: uuid,
+                        shard: 0,
+                        node_id: node,
+                    }],
+                },
+            ),
+        ] {
+            let storage = Arc::new(SimStorageIo::new());
+            let dir = PathBuf::from(format!("/sm-alloc-v3-{idx}"));
+            storage.create_dir_all(&dir).expect("dir");
+            let mut sm = QuorixRaftStateMachine::open_with_max_placement_version(
+                storage,
+                dir,
+                IndexUuid::from_bytes([0x01; 16]),
+                "test-cluster",
+                quorix_common::PRIMARY_TERM_PLACEMENT_VERSION,
+            )
+            .await
+            .expect("open v3 sm");
+            let entries = VecStream(VecDeque::from([
+                Ok(put_entry(1, "before")),
+                Ok(delta_entry(2, &delta)),
+                Ok(put_entry(3, "after")),
+            ]));
+            let err = sm.apply(entries).await.expect_err("v3 must refuse delta");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(
+                err.to_string(),
+                placement_version_refusal(
+                    quorix_common::HISTORY_PLACEMENT_VERSION,
+                    quorix_common::PRIMARY_TERM_PLACEMENT_VERSION
+                )
+                .to_string()
+            );
+            assert_eq!(sm.applied_index().await, 1);
+        }
+
+        let mut v4_state = ClusterState::empty(IndexUuid::from_bytes([0x01; 16]), "test-cluster");
+        v4_state.placement_version = quorix_common::HISTORY_PLACEMENT_VERSION;
+        let payload = SnapshotPayload {
+            snapshot_id: "s-v4".to_owned(),
+            last_applied_log: None,
+            last_membership: QMembership::default(),
+            data: BTreeMap::new(),
+            version: 1,
+            cluster_state: Some(SerializableClusterState::from_state(&v4_state)),
+        };
+        let encoded = crate::codec::encode_envelope(
+            &SNAPSHOT_MAGIC,
+            &serde_json::to_vec(&payload).expect("encode v4 payload"),
+        )
+        .expect("encode v4 envelope");
+        let err = check_snapshot_placement_version(
+            &encoded,
+            quorix_common::PRIMARY_TERM_PLACEMENT_VERSION,
+        )
+        .expect_err("1.0.6 node must refuse v4 snapshot");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

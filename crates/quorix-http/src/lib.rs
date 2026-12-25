@@ -22,6 +22,7 @@ mod reindex_remote;
 pub mod remote_clusters;
 pub mod remote_search;
 pub mod request_phases;
+pub mod semantic;
 pub use reindex_remote::set_reindex_remote_allowlist;
 pub use remote_clusters::RemoteClusterCredentials;
 

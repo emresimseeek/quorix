@@ -540,3 +540,679 @@ async fn bulk_64_doc_text_embedding_uses_one_batched_call() {
 
     node.shutdown().await;
 }
+
+/// Stub model provider that records model IDs used and fails only when input contains `FAIL_NOW`.
+struct SelectiveSemanticProvider {
+    dense_models: Arc<std::sync::Mutex<Vec<String>>>,
+    sparse_models: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl NeuralInferenceProvider for SelectiveSemanticProvider {
+    fn embed_dense(&self, model_id: &str, texts: &[String]) -> QuorixResult<Vec<Vec<f32>>> {
+        self.dense_models.lock().unwrap().push(model_id.to_owned());
+        if texts.iter().any(|t| t.contains("FAIL_NOW")) {
+            return Err(quorix_common::QuorixError::IllegalArgument {
+                reason: "simulated model error".to_owned(),
+            });
+        }
+        Ok(texts
+            .iter()
+            .map(|t| TestSemanticProvider::semantic_vec(t))
+            .collect())
+    }
+
+    fn embed_text_image(
+        &self,
+        _model_id: &str,
+        _text: Option<&str>,
+        _image_b64: Option<&str>,
+    ) -> QuorixResult<Vec<f32>> {
+        Ok(vec![1.0, 0.0, 0.0, 0.0])
+    }
+
+    fn encode_sparse(
+        &self,
+        model_id: &str,
+        texts: &[String],
+    ) -> QuorixResult<Vec<HashMap<String, f32>>> {
+        self.sparse_models.lock().unwrap().push(model_id.to_owned());
+        if texts.iter().any(|t| t.contains("FAIL_NOW")) {
+            return Err(quorix_common::QuorixError::IllegalArgument {
+                reason: "simulated sparse model error".to_owned(),
+            });
+        }
+        Ok(texts
+            .iter()
+            .map(|t| {
+                let mut m = HashMap::new();
+                for tok in t.split_whitespace() {
+                    *m.entry(tok.to_lowercase()).or_insert(0.0) += 1.5;
+                }
+                m
+            })
+            .collect())
+    }
+
+    fn rerank(
+        &self,
+        _model_id: &str,
+        _query: &str,
+        documents: &[String],
+    ) -> QuorixResult<Vec<f32>> {
+        Ok(vec![1.0; documents.len()])
+    }
+
+    fn generate_rag(
+        &self,
+        _model_id: &str,
+        _prompt: &str,
+        _context_docs: &[String],
+    ) -> QuorixResult<String> {
+        Ok(String::new())
+    }
+}
+
+async fn register_test_model(node: &Node, body: Value) -> String {
+    let (st, resp) = node
+        .send(
+            Method::POST,
+            "/_plugins/_ml/models/_register",
+            Some(&body.to_string()),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "register failed: {resp}");
+    resp["model_id"].as_str().expect("model_id").to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn semantic_field_dense_sparse_chunking_errors_and_fls() {
+    let node = Node::start().await;
+    let dense_models = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sparse_models = Arc::new(std::sync::Mutex::new(Vec::new()));
+    node.engine
+        .set_neural_provider(Arc::new(SelectiveSemanticProvider {
+            dense_models: Arc::clone(&dense_models),
+            sparse_models: Arc::clone(&sparse_models),
+        }));
+
+    let dense_id = register_test_model(
+        &node,
+        json!({
+            "name": "dense-v1",
+            "function_name": "TEXT_EMBEDDING",
+            "model_config": {
+                "embedding_dimension": 4,
+                "additional_config": { "space_type": "cosinesimil" }
+            }
+        }),
+    )
+    .await;
+    let dense_search_id = register_test_model(
+        &node,
+        json!({
+            "name": "dense-search-v1",
+            "function_name": "REMOTE",
+            "model_config": {
+                "model_type": "TEXT_EMBEDDING",
+                "embedding_dimension": 4,
+                "additional_config": { "space_type": "cosinesimil" }
+            }
+        }),
+    )
+    .await;
+    let dense_dim8_id = register_test_model(
+        &node,
+        json!({
+            "name": "dense-8",
+            "function_name": "TEXT_EMBEDDING",
+            "model_config": {
+                "embedding_dimension": 8,
+                "additional_config": { "space_type": "l2" }
+            }
+        }),
+    )
+    .await;
+    let sparse_id = register_test_model(
+        &node,
+        json!({
+            "name": "sparse-v1",
+            "function_name": "SPARSE_ENCODING",
+            "model_config": {}
+        }),
+    )
+    .await;
+    let bad_algo_id = register_test_model(
+        &node,
+        json!({
+            "name": "qa-model",
+            "function_name": "QUESTION_ANSWERING",
+            "model_config": {}
+        }),
+    )
+    .await;
+
+    // Unknown, missing, and incompatible model errors.
+    let (st, missing_err) = node
+        .send(
+            Method::PUT,
+            "/bad_missing",
+            Some(r#"{"mappings":{"properties":{"a":{"type":"semantic"}}}}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        missing_err["error"]["reason"],
+        "model_id is required for the semantic field at a"
+    );
+
+    let (st, unknown_err) = node
+        .send(
+            Method::PUT,
+            "/bad_unknown",
+            Some(r#"{"mappings":{"properties":{"a":{"type":"semantic","model_id":"no-such-model"}}}}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(unknown_err["error"]["type"], "runtime_exception");
+    assert_eq!(
+        unknown_err["error"]["reason"],
+        "Failed to fetch model [no-such-model]: Fail to find model"
+    );
+
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/bad_algo",
+            Some(
+                &json!({
+                    "mappings": { "properties": { "a": { "type": "semantic", "model_id": bad_algo_id } } }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/bad_dense_on_sparse",
+            Some(
+                &json!({
+                    "mappings": { "properties": { "a": { "type": "semantic", "model_id": sparse_id, "dense_embedding_config": { "method": { "name": "hnsw" } } } } }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/bad_sparse_on_dense",
+            Some(
+                &json!({
+                    "settings": { "index.knn": true },
+                    "mappings": { "properties": { "a": { "type": "semantic", "model_id": dense_id, "sparse_encoding_config": { "prune_type": "top_k", "prune_ratio": 3 } } } }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 1. Dense non-chunked index with search_model_id.
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/sem_dense",
+            Some(
+                &json!({
+                    "settings": { "index.knn": true },
+                    "mappings": {
+                        "properties": {
+                            "title": { "type": "text" },
+                            "passage": {
+                                "type": "semantic",
+                                "model_id": dense_id,
+                                "search_model_id": dense_search_id
+                            }
+                        }
+                    }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, map_resp) = node.send(Method::GET, "/sem_dense/_mapping", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let props = &map_resp["sem_dense"]["mappings"]["properties"];
+    assert_eq!(props["passage"]["type"], "semantic");
+    assert_eq!(props["passage"]["raw_field_type"], "text");
+    assert_eq!(
+        props["passage_semantic_info"]["properties"]["embedding"]["type"],
+        "knn_vector"
+    );
+    assert_eq!(
+        props["passage_semantic_info"]["properties"]["embedding"]["dimension"],
+        4
+    );
+    assert_eq!(
+        props["passage_semantic_info"]["properties"]["embedding"]["method"]["name"],
+        "hnsw"
+    );
+    assert_eq!(
+        props["passage_semantic_info"]["properties"]["embedding"]["method"]["space_type"],
+        "cosinesimil"
+    );
+    assert_eq!(
+        props["passage_semantic_info"]["properties"]["model"]["properties"]["id"]["index"],
+        false
+    );
+
+    // Updating model_id to a different dimension must fail.
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/sem_dense/_mapping",
+            Some(
+                &json!({
+                    "properties": { "passage": { "type": "semantic", "model_id": dense_dim8_id } }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // _doc (with ?pipeline=_none) still embeds; raw text stays searchable.
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/sem_dense/_doc/1?pipeline=_none&refresh=true",
+            Some(r#"{"title":"Rust","passage":"rust systems memory safe"}"#),
+        )
+        .await;
+    assert!(st == StatusCode::OK || st == StatusCode::CREATED);
+    let (st, doc1) = node.send(Method::GET, "/sem_dense/_doc/1", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        doc1["_source"]["passage_semantic_info"]["embedding"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    assert_eq!(
+        doc1["_source"]["passage_semantic_info"]["model"]["id"],
+        dense_id
+    );
+    assert_eq!(
+        doc1["_source"]["passage_semantic_info"]["model"]["type"],
+        "TEXT_EMBEDDING"
+    );
+
+    // Non-string semantic value fails with 400.
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/sem_dense/_doc/bad",
+            Some(r#"{"passage":123}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // _bulk isolates model failure to the failing document only.
+    let bulk = [
+        r#"{"index":{"_id":"2"}}"#,
+        r#"{"title":"Pasta","passage":"italian pasta recipe garlic"}"#,
+        r#"{"index":{"_id":"3"}}"#,
+        r#"{"title":"Bad","passage":"FAIL_NOW trigger error"}"#,
+        "",
+    ]
+    .join("\n");
+    let (st, bresp) = node
+        .send(Method::POST, "/sem_dense/_bulk?refresh=true", Some(&bulk))
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(bresp["errors"], true);
+    let items = bresp["items"].as_array().unwrap();
+    assert_eq!(items[0]["index"]["status"], 201);
+    assert!(items[1]["index"]["status"].as_u64().unwrap() >= 400);
+
+    // _update re-embeds the updated semantic field.
+    let (st, _) = node
+        .send(
+            Method::POST,
+            "/sem_dense/_update/2?refresh=true",
+            Some(r#"{"doc":{"passage":"cat image photo"}}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, doc2) = node.send(Method::GET, "/sem_dense/_doc/2", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        doc2["_source"]["passage_semantic_info"]["embedding"][3]
+            .as_f64()
+            .unwrap()
+            > 0.5
+    );
+
+    // Raw text match query works.
+    let (st, match_resp) = node
+        .send(
+            Method::POST,
+            "/sem_dense/_search",
+            Some(r#"{"query":{"match":{"passage":"systems"}}}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(match_resp["hits"]["hits"][0]["_id"], "1");
+
+    // `neural` query without `model_id` uses `search_model_id`.
+    dense_models.lock().unwrap().clear();
+    let (st, nresp) = node
+        .send(
+            Method::POST,
+            "/sem_dense/_search",
+            Some(r#"{"query":{"neural":{"passage":{"query_text":"rust memory","k":2}}}}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(nresp["hits"]["hits"][0]["_id"], "1");
+    assert_eq!(
+        dense_models.lock().unwrap().as_slice(),
+        std::slice::from_ref(&dense_search_id)
+    );
+
+    // FLS hiding `passage` hides `passage_semantic_info` in field_caps and field_mappings.
+    let hidden_sec = quorix_common::SecurityContext::unrestricted().with_fls(
+        quorix_common::FlsPolicy::Exclude(vec!["passage".to_owned()]),
+    );
+    let (_, caps) = node
+        .engine
+        .field_caps(&["sem_dense".to_owned()], &[], &hidden_sec)
+        .expect("field_caps fls");
+    assert!(caps.contains_key("title"));
+    assert!(!caps.contains_key("passage"));
+    assert!(!caps.contains_key("passage_semantic_info"));
+    assert!(!caps.contains_key("passage_semantic_info.embedding"));
+    let fm_fls = node
+        .engine
+        .field_mappings(
+            &["sem_dense".to_owned()],
+            &[
+                "title".to_owned(),
+                "passage".to_owned(),
+                "passage_semantic_info.embedding".to_owned(),
+            ],
+            &hidden_sec,
+        )
+        .expect("field_mappings fls");
+    assert!(fm_fls["sem_dense"].contains_key("title"));
+    assert!(!fm_fls["sem_dense"].contains_key("passage"));
+    assert!(!fm_fls["sem_dense"].contains_key("passage_semantic_info.embedding"));
+
+    // 2. Dense chunked index.
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/sem_dense_chunk",
+            Some(
+                &json!({
+                    "settings": { "index.knn": true },
+                    "mappings": {
+                        "properties": {
+                            "passage": {
+                                "type": "semantic",
+                                "model_id": dense_id,
+                                "chunking": [{
+                                    "algorithm": "fixed_token_length",
+                                    "parameters": { "token_limit": 3, "overlap_rate": 0.0 }
+                                }]
+                            }
+                        }
+                    }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/sem_dense_chunk/_doc/c1?refresh=true",
+            Some(r#"{"passage":"italian pasta recipe rust systems memory"}"#),
+        )
+        .await;
+    assert!(st == StatusCode::OK || st == StatusCode::CREATED);
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/sem_dense_chunk/_doc/c2?refresh=true",
+            Some(r#"{"passage":"italian pasta recipe garlic tomato sauce"}"#),
+        )
+        .await;
+    assert!(st == StatusCode::OK || st == StatusCode::CREATED);
+    let (st, cdoc) = node
+        .send(Method::GET, "/sem_dense_chunk/_doc/c1", None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        cdoc["_source"]["passage_semantic_info"]["chunks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let (st, cnresp) = node
+        .send(
+            Method::POST,
+            "/sem_dense_chunk/_search",
+            Some(r#"{"query":{"neural":{"passage":{"query_text":"rust systems","k":2}}}}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cnresp["hits"]["hits"][0]["_id"], "c1");
+
+    // 3. Sparse non-chunked index with custom semantic_info_field_name + pruning.
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/sem_sparse",
+            Some(
+                &json!({
+                    "mappings": {
+                        "properties": {
+                            "body": {
+                                "type": "semantic",
+                                "model_id": sparse_id,
+                                "semantic_info_field_name": "body_sem",
+                                "sparse_encoding_config": { "prune_type": "top_k", "prune_ratio": 2 }
+                            }
+                        }
+                    }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, smap) = node.send(Method::GET, "/sem_sparse/_mapping", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        smap["sem_sparse"]["mappings"]["properties"]["body_sem"]["properties"]["embedding"]["type"],
+        "rank_features"
+    );
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/sem_sparse/_doc/s1?refresh=true",
+            Some(r#"{"body":"alpha beta gamma delta"}"#),
+        )
+        .await;
+    assert!(st == StatusCode::OK || st == StatusCode::CREATED);
+    let (st, sdoc) = node.send(Method::GET, "/sem_sparse/_doc/s1", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let pruned_emb = sdoc["_source"]["body_sem"]["embedding"]
+        .as_object()
+        .unwrap();
+    assert_eq!(pruned_emb.len(), 2, "{sdoc}");
+    assert!(
+        pruned_emb.contains_key("alpha") && pruned_emb.contains_key("beta"),
+        "{sdoc}"
+    );
+    let (st, snresp) = node
+        .send(
+            Method::POST,
+            "/sem_sparse/_search",
+            Some(r#"{"query":{"neural":{"body":{"query_text":"alpha beta"}}}}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(snresp["hits"]["hits"][0]["_id"], "s1");
+
+    // 4. Sparse chunked index + _reindex into sparse index.
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/sem_sparse_chunk",
+            Some(
+                &json!({
+                    "mappings": {
+                        "properties": {
+                            "body": {
+                                "type": "semantic",
+                                "model_id": sparse_id,
+                                "chunking": true
+                            }
+                        }
+                    }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = node
+        .send(
+            Method::POST,
+            "/_reindex?refresh=true",
+            Some(r#"{"source":{"index":"sem_sparse"},"dest":{"index":"sem_sparse_chunk"}}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, scnresp) = node
+        .send(
+            Method::POST,
+            "/sem_sparse_chunk/_search",
+            Some(r#"{"query":{"neural":{"body":{"query_text":"alpha"}}}}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(scnresp["hits"]["hits"][0]["_id"], "s1");
+
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn semantic_field_bulk_pipeline_through_write_alias() {
+    let node = Node::start().await;
+    node.engine
+        .set_neural_provider(Arc::new(SelectiveSemanticProvider {
+            dense_models: Arc::new(std::sync::Mutex::new(Vec::new())),
+            sparse_models: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }));
+    let dense_id = register_test_model(
+        &node,
+        json!({
+            "name": "dense-alias",
+            "function_name": "TEXT_EMBEDDING",
+            "model_config": {
+                "embedding_dimension": 4,
+                "additional_config": { "space_type": "cosinesimil" }
+            }
+        }),
+    )
+    .await;
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/sem_backing",
+            Some(
+                &json!({
+                    "settings": { "index": { "knn": true, "number_of_shards": 1, "number_of_replicas": 0 } },
+                    "mappings": {
+                        "properties": {
+                            "passage": { "type": "semantic", "model_id": dense_id }
+                        }
+                    }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = node
+        .send(
+            Method::POST,
+            "/_aliases",
+            Some(
+                &json!({
+                    "actions": [
+                        { "add": { "index": "sem_backing", "alias": "sem_write", "is_write_index": true } }
+                    ]
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/_ingest/pipeline/sem_reroute_alias",
+            Some(r#"{"processors":[{"set":{"field":"_index","value":"sem_write"}}]}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/_ingest/pipeline/sem_tag",
+            Some(r#"{"processors":[{"set":{"field":"tag","value":"ok"}}]}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let bulk = concat!(
+        "{\"index\":{\"_index\":\"sem_write\",\"_id\":\"a1\",\"pipeline\":\"sem_tag\"}}\n",
+        "{\"passage\":\"alpha beta\"}\n",
+        "{\"index\":{\"_index\":\"raw_in\",\"_id\":\"a2\",\"pipeline\":\"sem_reroute_alias\"}}\n",
+        "{\"passage\":\"gamma delta\"}\n",
+    );
+    let (st, resp) = node
+        .send(Method::POST, "/_bulk?refresh=true", Some(bulk))
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(resp["errors"], false, "{resp}");
+
+    for id in ["a1", "a2"] {
+        let (st, doc) = node
+            .send(Method::GET, &format!("/sem_backing/_doc/{id}"), None)
+            .await;
+        assert_eq!(st, StatusCode::OK, "id={id}: {doc}");
+        assert!(
+            doc["_source"]["passage_semantic_info"]["embedding"]
+                .as_array()
+                .is_some_and(|v| v.len() == 4),
+            "id={id}: {doc}"
+        );
+    }
+
+    node.shutdown().await;
+}

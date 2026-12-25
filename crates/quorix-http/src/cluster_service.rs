@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hyper::body::Bytes;
-use quorix_common::{BoxFuture, ClusterNode, NodeId, QuorixError, QuorixResult};
+use quorix_common::{BoxFuture, ClusterNode, IndexUuid, NodeId, QuorixError, QuorixResult};
 
 /// An HTTP request that another node runs with its own handler.
 #[derive(Debug, Clone)]
@@ -83,6 +83,20 @@ pub const PIPELINE_DONE_HEADER: &str = "x-quorix-pipeline-done";
 /// Internal header allowing cluster resize copy writes into a target marked in progress.
 pub const RESIZE_COPY_HEADER: &str = "x-quorix-resize-copy";
 
+/// Local shard data and lineage status reported by a node for `allocate_stale_primary` probes
+/// and stale-copy cleanup confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShardHistoryInfo {
+    /// `true` when the node has local shard files on disk (outside an active recovery) or an
+    /// open in-memory copy.
+    pub has_data: bool,
+    /// `true` when the shard unit is currently open in the node's engine.
+    pub is_open: bool,
+    /// Lineage id recorded locally (`None` if no shard copy exists, `Some(0)` if unmarked, or
+    /// `Some(id)`).
+    pub history_id: Option<u64>,
+}
+
 /// Progress callback invoked during in-place shard conversion: `(stage, done_units, total_units)`.
 pub type ConvertProgress = Arc<dyn Fn(&str, u32, u32) + Send + Sync>;
 
@@ -156,6 +170,37 @@ pub trait ClusterService: Send + Sync {
         Box::pin(std::future::ready(Err(QuorixError::IllegalArgument {
             reason,
         })))
+    }
+
+    /// Queries `node` for whether it holds local shard data, whether the unit is open, and its
+    /// recorded lineage id.
+    fn shard_history(
+        &self,
+        node: &NodeId,
+        _index_uuid: IndexUuid,
+        _index_name: &str,
+        _shard: u32,
+        _timeout: Duration,
+    ) -> BoxFuture<'_, QuorixResult<ShardHistoryInfo>> {
+        let reason = format!("node [{node}] does not support shard history probes");
+        Box::pin(std::future::ready(Err(QuorixError::IllegalState {
+            reason,
+        })))
+    }
+
+    /// Blocking wrapper around [`Self::shard_history`] for follower threads that run outside
+    /// async handlers.
+    fn shard_history_blocking(
+        &self,
+        node: &NodeId,
+        _index_uuid: IndexUuid,
+        _index_name: &str,
+        _shard: u32,
+        _timeout: Duration,
+    ) -> QuorixResult<ShardHistoryInfo> {
+        Err(QuorixError::IllegalState {
+            reason: format!("node [{node}] does not support shard history probes"),
+        })
     }
 
     /// Runs a request of a background job and waits for the answer, at most `request.timeout`.

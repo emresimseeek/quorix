@@ -443,24 +443,30 @@ pub(crate) fn write_settings_map(
     // Build a lightweight nested trie without allocating any JSON DOM.
     enum Node<'a> {
         Leaf(&'a str),
-        Map(BTreeMap<&'a str, Node<'a>>),
+        Map(BTreeMap<String, Node<'a>>),
     }
 
-    fn insert<'a>(map: &mut BTreeMap<&'a str, Node<'a>>, path: &'a str, val: &'a str) {
+    fn insert<'a>(map: &mut BTreeMap<String, Node<'a>>, prefix: &str, path: &str, val: &'a str) {
         if let Some((head, tail)) = path.split_once('.') {
-            let entry = map
-                .entry(head)
-                .or_insert_with(|| Node::Map(BTreeMap::new()));
-            if let Node::Map(sub) = entry {
-                insert(sub, tail, val);
+            let key = format!("{prefix}{head}");
+            // Matches OpenSearch `Settings.processSetting`: if a scalar leaf already exists at
+            // `head` (e.g. `index.codec` beside `index.codec.compression_level`), keep the scalar
+            // and store the child under a dotted sibling key.
+            if matches!(map.get(&key), Some(Node::Leaf(_))) {
+                let next_prefix = format!("{key}.");
+                insert(map, &next_prefix, tail, val);
+                return;
             }
-            // Keep an existing scalar leaf (e.g. `index.codec` beside `index.codec.compression_level`).
+            let entry = map.entry(key).or_insert_with(|| Node::Map(BTreeMap::new()));
+            if let Node::Map(sub) = entry {
+                insert(sub, "", tail, val);
+            }
         } else {
-            map.insert(path, Node::Leaf(val));
+            map.insert(format!("{prefix}{path}"), Node::Leaf(val));
         }
     }
 
-    fn write_node(out: &mut Vec<u8>, map: &BTreeMap<&str, Node<'_>>) {
+    fn write_node(out: &mut Vec<u8>, map: &BTreeMap<String, Node<'_>>) {
         out.push(b'{');
         for (i, (k, node)) in map.iter().enumerate() {
             if i > 0 {
@@ -477,7 +483,7 @@ pub(crate) fn write_settings_map(
 
     let mut root = BTreeMap::new();
     for (k, v) in entries {
-        insert(&mut root, k.as_str(), v.as_str());
+        insert(&mut root, "", k.as_str(), v.as_str());
     }
     write_node(out, &root);
 }
@@ -572,7 +578,9 @@ pub(crate) fn index_settings_to_dotted(meta: &IndexMetadata) -> BTreeMap<String,
         }
     }
     if s.extra.get("index.knn").is_some_and(|v| v == "true") {
-        // OpenSearch k-NN overrides these merge policy defaults on k-NN indices.
+        // OpenSearch k-NN enables derived source and overrides merge policy defaults on k-NN indices.
+        map.entry("index.knn.derived_source.enabled".to_owned())
+            .or_insert_with(|| quote("true"));
         map.entry("index.merge.policy.floor_segment".to_owned())
             .or_insert_with(|| quote("2mb"));
         map.entry("index.merge.policy.max_merge_at_once".to_owned())
@@ -727,11 +735,18 @@ fn parse_index_settings_update(body: &[u8]) -> QuorixResult<IndexSettingsUpdate>
         if !crate::index_settings::is_known(short) || short.starts_with("index.") {
             return Err(crate::index_settings::unknown_setting(&key));
         }
-        if crate::index_settings::is_private(short) {
-            return Err(QuorixError::IllegalArgument {
-                reason: format!(
-                    "can not update private setting [index.{short}]; this setting is managed by OpenSearch"
-                ),
+        // Non-dynamic private settings like `index.creation_date` fall through so
+        // `update_settings` reports `Can't update non dynamic settings [...]`.
+        if crate::index_settings::is_private(short) && matches!(short, "uuid" | "version.created") {
+            let raw_val = value
+                .as_deref()
+                .map(unquote_json_scalar)
+                .unwrap_or_default();
+            return Err(QuorixError::Typed {
+                status: 400,
+                error_type: "settings_exception".to_owned(),
+                reason: format!("Failed to parse value [{raw_val}] for setting [index.{short}]"),
+                caused_by: None,
             });
         }
         match (short, value) {
@@ -787,12 +802,16 @@ fn parse_index_settings_update(body: &[u8]) -> QuorixResult<IndexSettingsUpdate>
                 } else {
                     format!("index.{other}")
                 };
-                crate::setting_values::validate_value_with_context(
-                    &full,
-                    &s,
-                    codec.as_deref(),
-                    false,
-                )?;
+                // OpenSearch validates `index.store.type` when creating shards, not in settings update,
+                // so open-index updates report it as non-dynamic instead of invalid value.
+                if other != "store.type" {
+                    crate::setting_values::validate_value_with_context(
+                        &full,
+                        &s,
+                        codec.as_deref(),
+                        false,
+                    )?;
+                }
                 crate::knn_handler::validate_knn_index_setting(other, &s)?;
                 let canonical = canonical_extra_setting_key(other);
                 let value = if crate::index_settings::is_stored(other) {
@@ -1426,8 +1445,7 @@ impl<F> AdminHttpHandler<F> {
                 &engine.metadata_store().current_state(),
                 Some(&expr),
                 &opts,
-            )
-            .map_err(crate::doc_checks::missing_index_expression)?;
+            )?;
             for name in targets {
                 engine.update_mapping(&name, &body)?;
             }
@@ -3649,7 +3667,7 @@ mod tests {
         write_settings_map(&mut nested, &map, false);
         assert_eq!(
             std::str::from_utf8(&nested).expect("utf8"),
-            r#"{"index":{"codec":"zstd_no_dict"}}"#
+            r#"{"index":{"codec":"zstd_no_dict","codec.compression_level":"3"}}"#
         );
 
         let mut settings = IndexSettings::new(1, 0);
@@ -3679,6 +3697,12 @@ mod tests {
             Some("null")
         );
         assert!(!dotted.keys().any(|k| k.starts_with("index.analysis")));
+        assert_eq!(
+            dotted
+                .get("index.knn.derived_source.enabled")
+                .map(String::as_str),
+            Some("\"true\"")
+        );
         assert_eq!(
             dotted
                 .get("index.merge.policy.floor_segment")

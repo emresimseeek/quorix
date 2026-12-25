@@ -368,7 +368,7 @@ impl SingleNodeEngine {
 
     /// Flushes and replicates everything currently held in `batch`, releasing its permits while
     /// keeping `touched`, `deadline`, `flushes`, and request-wide settings intact.
-    fn flush_partial_batch(&self, batch: &mut WriteBatch) -> QuorixResult<()> {
+    pub(super) fn flush_partial_batch(&self, batch: &mut WriteBatch) -> QuorixResult<()> {
         let part = WriteBatch {
             wal: std::mem::take(&mut batch.wal),
             ops: std::mem::take(&mut batch.ops),

@@ -656,7 +656,10 @@ impl ForwardingHandler {
                     .unwrap_or(&effective_target);
                 let (init, fin) =
                     resolve_index_pipelines(&state, pipeline_target, override_pipeline.as_deref());
-                (is_alias, init.is_some() || fin.is_some())
+                let has_semantic = state
+                    .index_by_name(pipeline_target)
+                    .is_some_and(|meta| quorix_index::mapping_has_semantic_fields(&meta.mapping));
+                (is_alias, init.is_some() || fin.is_some() || has_semantic)
             };
             if require_alias
                 && !is_alias
@@ -1985,7 +1988,10 @@ impl ForwardingHandler {
                     .unwrap_or(target);
                 let (init, fin) =
                     resolve_index_pipelines(&state, pipeline_target, override_pipeline.as_deref());
-                if init.is_some() || fin.is_some() {
+                let has_semantic = state
+                    .index_by_name(pipeline_target)
+                    .is_some_and(|meta| quorix_index::mapping_has_semantic_fields(&meta.mapping));
+                if init.is_some() || fin.is_some() || has_semantic {
                     pipeline_jobs.push((
                         p,
                         target.to_owned(),
@@ -2003,23 +2009,28 @@ impl ForwardingHandler {
             let engine = Arc::clone(&self.engine);
             let pipeline_body = raw_body.clone();
             let work = tokio::task::spawn_blocking(move || {
-                pipeline_jobs
-                    .into_iter()
-                    .map(|(p, idx, id, routing, range, ov)| {
-                        let raw_slice = pipeline_body.get(range).unwrap_or(&[]);
+                let jobs: Vec<quorix_http::engine::RoutedPipelineJob<'_>> = pipeline_jobs
+                    .iter()
+                    .map(|(_, idx, id, routing, range, ov)| {
+                        let raw_slice = pipeline_body.get(range.clone()).unwrap_or(&[]);
                         let mut end = raw_slice.len();
                         while end > 0 && matches!(raw_slice[end - 1], b'\r' | b'\n') {
                             end -= 1;
                         }
-                        let res = engine.shard_run_ingest_pipeline(
-                            &idx,
-                            id.as_deref(),
-                            routing.as_deref(),
-                            &raw_slice[..end],
-                            ov.as_deref(),
-                        );
-                        (p, idx, res)
+                        quorix_http::engine::RoutedPipelineJob {
+                            index: idx.as_str(),
+                            id: id.as_deref(),
+                            routing: routing.as_deref(),
+                            source: &raw_slice[..end],
+                            override_pipeline: ov.as_deref(),
+                        }
                     })
+                    .collect();
+                let batch_results = engine.run_ingest_pipeline_batch(&jobs);
+                pipeline_jobs
+                    .into_iter()
+                    .zip(batch_results)
+                    .map(|((p, idx, ..), res)| (p, idx, res))
                     .collect::<Vec<_>>()
             });
             let ran = match tokio::time::timeout_at(deadline, work).await {

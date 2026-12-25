@@ -350,6 +350,13 @@ impl AutoCreatePolicy {
         Self::parse(value)
     }
 
+    /// Matches OpenSearch `AutoCreateIndex#needToCheck`: `false` only when auto-creation is
+    /// globally disabled (`action.auto_create_index: false`).
+    #[must_use]
+    pub const fn need_to_check(&self) -> bool {
+        !matches!(self.parsed, AutoCreate::Enabled(false))
+    }
+
     /// `AutoCreateIndex#shouldAutoCreate` for an index that does not exist.
     pub fn check(&self, index: &str) -> QuorixResult<()> {
         let refuse = |why: String| QuorixError::ResourceNotFound {

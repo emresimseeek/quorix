@@ -246,7 +246,7 @@ pub fn populate_ltr_logs(
                 let fq = engine.resolve_terms_lookups(fq, sec)?;
                 let mut fq = crate::engine::rewrite_query_for_index(&fq, &mapping)?;
                 engine.rewrite_index_field(scope, target, &mut fq, sec)?;
-                engine.rewrite_neural_for_search(&fq, false)
+                engine.rewrite_neural_for_search_with_mapping(&fq, Some(&mapping), false)
             })?;
             let matrix = quorix_query::exec::PreparedShardPlan::eval_sltr_features(
                 &rewritten, &seg_refs, &docs, sec, &analyzers, &cancel,

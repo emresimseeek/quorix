@@ -372,9 +372,11 @@ fn plan_for(name: &str, field: &FieldMapping, format: Option<&str>) -> QuorixRes
             no_format(format, name, ty, true)?;
             Plan::Identity
         }
-        FieldType::Object | FieldType::Nested | FieldType::Alias | FieldType::Derived => {
-            Plan::Identity
-        }
+        FieldType::Object
+        | FieldType::Nested
+        | FieldType::Alias
+        | FieldType::Derived
+        | FieldType::Semantic => Plan::Identity,
     })
 }
 
