@@ -7,12 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.6] - 2026-12-25
+
+New multi-shard indices are split into one engine per shard; during a rolling upgrade, nothing is split until every node runs 1.0.6 and the cluster switches to placement version 2. **After that switch, there is no way back to 1.0.5 or older** except restoring a snapshot taken before the upgrade, so take a snapshot first. A standalone node splits new multi-shard indices immediately, and 1.0.5 refuses to start on that data directory afterwards.
+
 ### Added
 
+- Multi-shard indices (`number_of_shards > 1`) are now split into one engine per shard and spread across data nodes once every node supports placement version 2; older unsplit indices stay whole until `POST /{index}/_convert_shards` is run in a cluster.
 - SQL and PPL queries now run over indices whose shards or tables live on different nodes, streaming per-unit Arrow IPC pages over point-in-time scan contexts with DLS/FLS enforcement, circuit breaker limits, cancellation cleanup, copy failover before a unit's first page, cursor support, and remote scan reporting in `_explain`.
 
 ### Fixed
 
+- A document that was written twice before its segment was flushed could come back as a second, outdated hit after a crash
+  or on a new replica. The older copy is now removed before the segment is stored.
+- A write that waited while its primary moved to another node could be missing on a replica. The new primary now waits for
+  such writes first.
+- A forwarded request whose caller has gone is no longer run afterwards, so a retried write is not overwritten by its
+  first attempt.
+- When a node restarts, requests that already run on a connection to it are no longer cut off.
+- `_stats?level=shards` shows on a replica that it is one, with its own counters.
 - SQL and PPL table names (quoted with backticks or double quotes, joins, subqueries, `UNION`, `DESCRIBE`, `source=`,
   `index=`, `join`, `lookup`, `append`) now resolve through the search index expression resolver: aliases with
   OR-combined filters, data streams, wildcards, comma lists, exclusions, and date math. Multi-index tables merge
@@ -24,6 +37,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   route parameterized SQL statements when one node holds all units, and pin only referenced indices
   ([#99](https://github.com/emresimseeek/quorix/issues/99)).
 - PPL aggregations now type-check at plan time (rejecting unknown functions and invalid `SUM`/`AVG` types with `400`, supporting typed `MIN`/`MAX` on text, boolean, and timestamp and `AVG` on timestamp), omit unused structural-conflict columns when output is limited or explicitly excluded, and format dates cast to text in mixed columns as UTC `yyyy-MM-dd HH:mm:ss[.fraction]`.
+- `_cluster/stats`, `_stats`, `_segments`, `_recovery`, and `_cat/{shards,indices,recovery}` now report per-shard counts and placement for split indices, and maintenance operations target each shard's primary and copies.
+- `_split`, `_shrink`, `_clone`, and data stream rollover now work across nodes for split indices in a cluster, including splitting a one-shard index into a split target.
+
+## [1.0.5] - 2026-12-25
+
+This version only repairs. A node can go back to 1.0.4, which does not know the mapping parameters that are new here
+(`_source.includes`, `_source.excludes`, `_meta`, `_field_names`) and drops them.
+
+### Fixed
+
+- Index settings creation, update, and readback match OpenSearch 3.10.1: `write.wait_for_active_shards` applies to `shards_acknowledged`, `index.codec` stays a string when `codec.compression_level` is set, `blocks.read_only`, `mapping.ignore_malformed`, and `refresh_interval: null` are returned by `_settings`, empty/unknown `index.analysis` entries are omitted, `knn: true` reports `index.merge.policy.floor_segment: "2mb"` and `max_merge_at_once: "10"`, non-dynamic settings are rejected before value validation on open indices, and `similarity` float / `sort.field` text errors include `caused_by` ([#103](https://github.com/emresimseeek/quorix/issues/103)).
+- Mapping parsing, storage, update, and readback match OpenSearch 3.10.1: `_field_names`, `_meta`, `_source.includes`/`_source.excludes` (also applied to stored `_source` while keeping full indexing and WAL replay), explicit empty `dynamic_templates: []`, template `analyzer` placeholders, `dynamic_templates` replacement on `_mapping` updates, empty multi-field names, `locale`/`print_format`/`skip_list`/`enable_position_increments` persistence and ISO locale validation, `knn_vector` flat validation/readback (`BYTE`/`BINARY`, `doc_values`, omitted default `space_type` and `index`), `version` `index: true`, `completion`/`geo_point`/`rank_feature*`/`wildcard`/`*_range` defaults, `analyzer: "default"` when `search_analyzer` or `search_quote_analyzer` is set, coerced `null_value` types (including `geo_point` strings, objects, and geohashes), negative `ignore_above`, `geo_point` `boost: 1.0` in `include_defaults`, omission of scriptless `derived` fields, trailing-dot field names stripped like Java `String.split("\\.")` across create index, `_mapping`, templates, and dynamic document mapping (while leading/middle empty segments and dot-only names are rejected, and existing indices storing trailing dots keep opening and staying searchable), rejection of `derived` inside `properties` (while existing indices keep opening), `sparse_vector` accepting, validating, and echoing `method` (requiring `method` on new mappings, refusing unknown parameters such as `term_vector`/`null_value`, and keeping existing indices without `method` open and searchable), acceptance of `und`/3-letter `locale` tags, `null_value` on `token_count`/`xy_point`, and aligned error types including `index_expression` on missing `_mapping` targets ([#103](https://github.com/emresimseeek/quorix/issues/103)).
+- The `thai` tokenizer now follows Lucene/OpenJDK `BreakIteratorRules_th` for non-Thai tokens (keeping hyphenated and dotted words like `Quick-Brown` or `e-mail` as single tokens) and checks `isLetterOrDigit` on the first code point; indices analyzed before stay searchable ([#104](https://github.com/emresimseeek/quorix/issues/104)).
+- Reject unrecognized query parameters on `/_cat/{aliases,count,fielddata,health,recovery,tasks}`, `/_cluster/settings`, `/_cluster/stats`, `/{index}/_source/{id}`, `/{index}/_delete_by_query`, `/{index}/_update_by_query`, `/_component_template/{name}`, and `/{index}/_open` (`task_execution_timeout` when `wait_for_completion` is not `false`), and refuse `q`- and `suggest_field`-dependent parameters when their parent parameter is absent; forwarded inter-node requests stay exempt ([#104](https://github.com/emresimseeek/quorix/issues/104)).
+- Return OpenSearch-matching error types and `caused_by` details for ingest processors (`bytes`, `convert`, `date`, `date_index_name`, `dissect`, `gsub`, `fail`, `json`), check `remove` `field`/`exclude_field` before unknown parameters, and return `pattern_syntax_exception` for invalid regexes in pattern tokenizers ([#104](https://github.com/emresimseeek/quorix/issues/104)).
+- Order `geohash_grid` precision-12 tie-breaks using signed `longEncode` order, return `x_content_parse_exception` for invalid `geo_distance` aggregation `origin` values, align error types and `error.line` for invalid geo queries and `_geo_distance` sorts (including rejecting `mode: "sum"` at parse time), and report `No distance unit match [...]` for unknown geo units ([#104](https://github.com/emresimseeek/quorix/issues/104)).
+- `sltr` with a non-default `boost` no longer multiplies `script_feature` scores before running the model (matching OpenSearch `LtrScript.createWeight`), and `ext.ltr_log` emits shortest `f32` decimal values instead of widened `f64` digits ([#105](https://github.com/emresimseeek/quorix/issues/105)).
+- `_explain` and `_validate/query?explain=true` match OpenSearch 3.10.1 for `query_string: "*"`, `function_score` filter `_name` labels, `query_string` expansion over `wildcard` and `boolean` fields, `intervals` `regexp` formatting, boosted `has_child`/`has_parent` join descriptions, and segment-proven `FieldExistsQuery` / `*:*` rewrites ([#105](https://github.com/emresimseeek/quorix/issues/105)).
+- `_refresh`, `_flush`, `_forcemerge`, and `_cache/clear` in a cluster no longer fail with `503 no_shard_available_action_exception` while a replica is recovering: unstarted copies are skipped, `_shards` counts all configured copies in `total`, executed copies in `successful`, and real failures in `failed`/`failures` (without one missing index hiding other indices), status stays `200` unless an index is missing, closed, or a real shard failure occurs, and finalizing recoveries refresh before committing `CopyStarted` so acknowledged writes stay visible on newly in-sync copies ([#106](https://github.com/emresimseeek/quorix/issues/106)).
+- Merge `dynamic_templates` by name in OpenSearch 3.10.1 order across component templates, composable index templates, and create-index requests (including auto-create, data streams, rollover, and `_index_template/_simulate` / `_simulate_index`), merge legacy `_template` definitions with `mergeDefaults`, preserve raw dynamic template `mapping` bodies (such as `type: "object"` and boolean `dynamic`), reject object values matching non-object dynamic templates without staging the field (matching `Can't get text on a START_OBJECT at 1:1`), and follow `TextParams.Analyzers` when omitting redundant `analyzer`, `search_analyzer`, and `search_quote_analyzer` readback ([#107](https://github.com/emresimseeek/quorix/issues/107)).
+- Match OpenSearch 3.10.1 for queries on `_id`, `_index`, and `_routing` (`match`, `match_phrase`, `multi_match`, `query_string`, `simple_query_string`, `term` with `case_insensitive`, and rejections for unsupported `prefix`/`wildcard`/`regexp`/`fuzzy`/`match_phrase_prefix` queries), apply `normalizer` to `keyword` multi-field sub-fields at index time (and use raw source text when parent and sub-field have different normalizers), normalize `wildcard` and `prefix` values on `keyword` fields with a normalizer (leaving `text` wildcards unnormalized), restrict `wildcard`/`prefix`/`term` `case_insensitive` folding to ASCII while following Lucene 10.6.0 `CaseExpansion` for `regexp`, match OpenJDK `BreakIterator.getWordInstance` word splits in the `unified` highlighter (splitting at curly apostrophes such as U+2019), and apply OpenSearch's `copy_to` `sourcePaths` rule when highlighting fields ([#108](https://github.com/emresimseeek/quorix/issues/108)).
+- Enforce `action.auto_create_index` (persistent, transient, and node setting; booleans and `+`/`-` pattern lists) on `_bulk` (including cluster forwarding), data stream auto-creation, and `require_alias` skips, reading the policy lazily from the current cluster state per request ([#109](https://github.com/emresimseeek/quorix/issues/109)).
+- Report closed and write-blocked indices per `_bulk` item (`200` with `errors: true`, keeping the request alias in the item's `_index` and the concrete index in `error.index` for closed indices) so other items in the same request are still written ([#109](https://github.com/emresimseeek/quorix/issues/109)).
+- Preserve only the error reason in replicated Raft delta replies so HTTP responses no longer double the error type and status prefix (for example on a second alias write index) ([#109](https://github.com/emresimseeek/quorix/issues/109)).
+- Return `404 status_exception` for missing ISM policies (GET and DELETE), SM policies, notification configs, and anomaly detectors to match OpenSearch 3.10.1 ([#109](https://github.com/emresimseeek/quorix/issues/109)).
+- Several writers that fill the index buffer at the same time no longer write more small segments than needed.
 
 ## [1.0.4] - 2026-12-25
 
@@ -55,6 +94,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Growing a standalone node into a cluster now initializes Raft with only the founder and holds peer joins until its
+  standalone metadata is taken over, refuses takeover if another data node would receive an index primary, and rejects
+  unadoptable data streams before founding ([#110](https://github.com/emresimseeek/quorix/issues/110)).
 - `_update_by_query` with `ctx.op = "delete"` now sends `if_seq_no` and `if_primary_term` on single-node deletes so a
   document modified between read and delete fails with a version conflict instead of being lost.
 - `_reindex` now resolves a destination multi-index write alias or data stream to its active write index before
@@ -454,8 +496,12 @@ First release of Quorix, a Rust server compatible with the OpenSearch 3.10.1 RES
 
 Answers were compared with OpenSearch 3.10.1; what still differs is listed in the open issues. The main points:
 
-- An index is not split over nodes, so one node must hold all of it, and merged searches over indices on
-  different nodes support the common options only ([#1](https://github.com/emresimseeek/quorix/issues/1)).
+- Indices created before 1.0.6 stay unsplit until `POST /{index}/_convert_shards` is run in a cluster at placement version 2, and merged searches over indices on different nodes support the common options only ([#1](https://github.com/emresimseeek/quorix/issues/1)).
+- In a cluster, an index restored from a snapshot refuses writes and builds no replicas when the original index had
+  changed its primary, for example after a node restart. Restart the node that holds the restored copy, once for each
+  change ([#116](https://github.com/emresimseeek/quorix/issues/116)).
+- `POST /_cluster/reroute` supports `move` and `cancel`, not `allocate_replica`, `allocate_stale_primary`, or `allocate_empty_primary` yet ([#115](https://github.com/emresimseeek/quorix/issues/115)).
+- If `_split`, `_shrink`, or `_clone` is interrupted before it finishes, the target index stays blocked for reads and writes; delete it and run the operation again.
 - `date_histogram` and `histogram` ignore an `order` by a sub-aggregation
   ([#39](https://github.com/emresimseeek/quorix/issues/39)), and a sort with `numeric_type` compares the values before
   the conversion ([#40](https://github.com/emresimseeek/quorix/issues/40)).
@@ -468,7 +514,8 @@ Answers were compared with OpenSearch 3.10.1; what still differs is listed in th
   ([#47](https://github.com/emresimseeek/quorix/issues/47)).
 - Side cases of finished features are collected in [#38](https://github.com/emresimseeek/quorix/issues/38).
 
-[Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.0.4...HEAD
+[Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.0.5...HEAD
+[1.0.5]: https://github.com/emresimseeek/quorix/compare/v1.0.4...v1.0.5
 [1.0.4]: https://github.com/emresimseeek/quorix/compare/v1.0.3...v1.0.4
 [1.0.3]: https://github.com/emresimseeek/quorix/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/emresimseeek/quorix/compare/v1.0.1...v1.0.2

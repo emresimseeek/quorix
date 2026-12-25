@@ -35,6 +35,7 @@ use tokio::time::Instant;
 use super::apply_frames::{ApplyHead, send_frames, split_frames};
 use super::core::ClusterCore;
 use super::engine_port::ShardEngineOps;
+use super::recovery_source::wait_for_no_writes;
 use super::repl_calls::{CopyCallError, call_checkpoints, call_ops};
 use super::repl_wire::{
     CheckpointsReply, CheckpointsRequest, OpsRequest, index_ref_for_placement, ops_from_wire,
@@ -256,6 +257,20 @@ impl Promoter {
             return Err(QuorixError::IllegalState {
                 reason: format!(
                     "cannot promote [{}][{}] while this node is converting its shard files",
+                    tracker.name(),
+                    key.shard
+                ),
+            });
+        }
+        // Drain writes admitted under the previous term before raising the shard term, closing
+        // gaps, or resending operations; otherwise a lingering write can land in the local WAL
+        // after `resend` reads `retained` and fail replication with `active_targets() == None`,
+        // leaving a permanent sequence-number hole on the replicas.
+        let drain_deadline = Instant::now() + self.settings.copy_call_timeout;
+        if !wait_for_no_writes(tracker, drain_deadline).await {
+            return Err(QuorixError::Timeout {
+                reason: format!(
+                    "in-flight writes on [{}][{}] did not drain before promotion to term [{term}]",
                     tracker.name(),
                     key.shard
                 ),
@@ -756,5 +771,32 @@ mod tests {
             ..alloc
         };
         assert!(!has_unchecked_copy(&converting, &me, &reached, &[]));
+    }
+
+    #[tokio::test]
+    async fn wait_for_no_writes_blocks_until_in_flight_write_finishes() {
+        let tracker = ShardTracker::new(
+            quorix_common::IndexUuid::from_bytes([1; 16]),
+            "logs",
+            node("a"),
+        );
+        let alloc = IndexAllocation {
+            primary_term: 1,
+            primary: Some(node("a")),
+            in_sync: vec![node("a")],
+            ..IndexAllocation::default()
+        };
+        tracker.apply_state(&alloc, 1);
+        tracker.activate(1, &alloc, 1, -1, -1).expect("activate");
+        let guard = tracker.begin_write(Duration::ZERO).expect("begin write");
+
+        let waiter_tracker = Arc::clone(&tracker);
+        let waiter = tokio::spawn(async move {
+            wait_for_no_writes(&waiter_tracker, Instant::now() + Duration::from_secs(5)).await
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished(), "must wait while WriteGuard is held");
+        drop(guard);
+        assert!(waiter.await.expect("join"));
     }
 }

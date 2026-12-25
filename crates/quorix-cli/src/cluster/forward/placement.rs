@@ -752,7 +752,172 @@ pub fn read_node_for_unit(
     )
 }
 
+/// Plan for a broadcast shard maintenance action (`_refresh`, `_flush`, `_forcemerge`,
+/// `_cache/clear`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BroadcastPlan {
+    /// Present nodes that hold a started (or relocating) copy to execute.
+    pub holders: BTreeSet<NodeId>,
+    /// Started `(index, shard)` copies assigned to each node in `holders`, used to record
+    /// shard failures if a node call fails without a `_shards` payload.
+    pub expected_by_node: BTreeMap<NodeId, Vec<(String, u32)>>,
+    /// Total configured copies across all resolved target indices (including unassigned and
+    /// recovering copies).
+    pub configured_total: u64,
+}
+
+/// Builds a [`BroadcastPlan`] from `state` for `expr`, skipping recovering and unassigned copies
+/// and matching OpenSearch's broadcast actions (`primary_only` selects only started primaries).
+#[must_use]
+pub fn broadcast_plan_for_state(
+    state: &ClusterState,
+    expr: Option<&str>,
+    all_nodes: &[NodeId],
+    primary_only: bool,
+    usable: impl Fn(&NodeId) -> bool,
+) -> BroadcastPlan {
+    let opts = TargetOptions {
+        ignore_unavailable: true,
+        allow_no_indices: true,
+    };
+    let Ok(resolved) = resolve_targets(state, expr, opts) else {
+        return BroadcastPlan::default();
+    };
+    let mut plan = BroadcastPlan::default();
+    for name in &resolved.indices {
+        let Some(meta) = state.index_by_name(name) else {
+            continue;
+        };
+        let copies_per_shard = if primary_only {
+            1
+        } else {
+            1 + u64::from(meta.settings.number_of_replicas)
+        };
+        let is_split = meta.is_split();
+        let whole_shards = meta.settings.number_of_shards;
+        for (unit, alloc) in meta.unit_allocations() {
+            let shard_count = if is_split { 1 } else { u64::from(whole_shards) };
+            plan.configured_total = plan
+                .configured_total
+                .saturating_add(shard_count * copies_per_shard);
+            if alloc.primary.is_none() && alloc.in_sync.is_empty() && alloc.recovering.is_empty() {
+                plan.holders
+                    .extend(all_nodes.iter().filter(|n| usable(n)).cloned());
+                continue;
+            }
+            // Without an active primary, `in_sync` only names copies on absent nodes.
+            let Some(primary) = &alloc.primary else {
+                continue;
+            };
+            let is_successor = |node: &NodeId| alloc.moves.iter().any(|m| m.to == *node);
+            let mut record = |node: &NodeId| {
+                if alloc.converting.contains(node) || is_successor(node) || !usable(node) {
+                    return;
+                }
+                plan.holders.insert(node.clone());
+                let entry = plan.expected_by_node.entry(node.clone()).or_default();
+                if is_split {
+                    if !entry.iter().any(|(i, s)| i == name && *s == unit) {
+                        entry.push((name.clone(), unit));
+                    }
+                } else {
+                    for shard in 0..whole_shards {
+                        if !entry.iter().any(|(i, s)| i == name && *s == shard) {
+                            entry.push((name.clone(), shard));
+                        }
+                    }
+                }
+            };
+            record(primary);
+            if !primary_only {
+                for node in &alloc.in_sync {
+                    if node != primary {
+                        record(node);
+                    }
+                }
+            }
+        }
+    }
+    plan
+}
+
+/// Present nodes that hold a started (or relocating) copy of any unit of the indices that `expr`
+/// resolves to. Recovering and unassigned copies are not asked.
+#[must_use]
+pub fn started_copy_holders_for_state(
+    state: &ClusterState,
+    expr: Option<&str>,
+    all_nodes: &[NodeId],
+    usable: impl Fn(&NodeId) -> bool,
+) -> BTreeSet<NodeId> {
+    broadcast_plan_for_state(state, expr, all_nodes, false, usable).holders
+}
+
+/// Builds a [`BroadcastPlan`] including recovering copies for per-shard report fan-outs
+/// (`_stats`, `_segments`, `_recovery`, `_upgrade`).
+#[must_use]
+pub fn report_plan_for_state(
+    state: &ClusterState,
+    expr: Option<&str>,
+    all_nodes: &[NodeId],
+    usable: impl Fn(&NodeId) -> bool,
+) -> BroadcastPlan {
+    let opts = TargetOptions {
+        ignore_unavailable: true,
+        allow_no_indices: true,
+    };
+    let Ok(resolved) = resolve_targets(state, expr, opts) else {
+        return BroadcastPlan::default();
+    };
+    let mut plan = BroadcastPlan::default();
+    for name in &resolved.indices {
+        let Some(meta) = state.index_by_name(name) else {
+            continue;
+        };
+        let is_split = meta.is_split();
+        let whole_shards = meta.settings.number_of_shards;
+        let copies_per_shard = 1 + u64::from(meta.settings.number_of_replicas);
+        for (unit, alloc) in meta.unit_allocations() {
+            let shard_count = if is_split { 1 } else { u64::from(whole_shards) };
+            plan.configured_total = plan
+                .configured_total
+                .saturating_add(shard_count * copies_per_shard);
+            if alloc.primary.is_none() && alloc.in_sync.is_empty() && alloc.recovering.is_empty() {
+                plan.holders
+                    .extend(all_nodes.iter().filter(|n| usable(n)).cloned());
+                continue;
+            }
+            let mut record = |node: &NodeId| {
+                if !usable(node) {
+                    return;
+                }
+                plan.holders.insert(node.clone());
+                let entry = plan.expected_by_node.entry(node.clone()).or_default();
+                if is_split {
+                    if !entry.iter().any(|(i, s)| i == name && *s == unit) {
+                        entry.push((name.clone(), unit));
+                    }
+                } else {
+                    for shard in 0..whole_shards {
+                        if !entry.iter().any(|(i, s)| i == name && *s == shard) {
+                            entry.push((name.clone(), shard));
+                        }
+                    }
+                }
+            };
+            if let Some(primary) = &alloc.primary {
+                record(primary);
+            }
+            for node in alloc.in_sync.iter().chain(&alloc.recovering) {
+                record(node);
+            }
+        }
+    }
+    plan
+}
+
 /// Present nodes that hold any copy of any unit of the indices that `expr` resolves to.
+#[cfg(test)]
 #[must_use]
 pub fn copy_holders_for_state(
     state: &ClusterState,
@@ -1349,5 +1514,291 @@ mod tests {
         let (second, _) =
             assign_unit_parts(&targets, &n("n3"), &order, 2, &custom, |_| true, match_fn);
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn broadcast_plan_skips_recovering_counts_unassigned_and_handles_split_indices() {
+        use quorix_common::{
+            ClusterStateDelta, CopyMove, IndexAllocation, IndexMapping, IndexSettings,
+        };
+        use std::sync::Arc;
+
+        let whole_uuid = IndexUuid::from_bytes([20; 16]);
+        let split_uuid = IndexUuid::from_bytes([21; 16]);
+        let unassigned_uuid = IndexUuid::from_bytes([22; 16]);
+        let mut state = ClusterState::empty(IndexUuid::from_bytes([1; 16]), "test");
+        for (name, uuid, shards, replicas) in [
+            ("whole", whole_uuid, 1, 2),
+            ("split", split_uuid, 2, 1),
+            ("unassigned", unassigned_uuid, 1, 1),
+        ] {
+            state = state
+                .apply_delta_pure(ClusterStateDelta::CreateIndex {
+                    name: name.to_owned(),
+                    uuid,
+                    settings: IndexSettings::new(shards, replicas),
+                    mapping: IndexMapping::default(),
+                    shards: Vec::new(),
+                })
+                .unwrap()
+                .next_state;
+        }
+        let all = vec![n("n1"), n("n2"), n("n3")];
+
+        // Whole: primary n1 (started), replica n2 (recovering), slot 3 unassigned -> 3 configured.
+        let mut whole_meta = (**state.index_by_uuid(&whole_uuid).unwrap()).clone();
+        whole_meta.allocation = IndexAllocation {
+            primary_term: 1,
+            primary: Some(n("n1")),
+            in_sync: vec![n("n1")],
+            recovering: vec![n("n2")],
+            ..IndexAllocation::default()
+        };
+        Arc::make_mut(&mut state.indices).insert(whole_uuid, Arc::new(whole_meta));
+
+        // Split: shard 0 primary n1 (relocating to n3) + replica n2 (started);
+        // shard 1 primary n2 (converting) + replica n3 (recovering).
+        let mut split_meta = (**state.index_by_uuid(&split_uuid).unwrap()).clone();
+        split_meta.allocation = IndexAllocation {
+            primary_term: 1,
+            primary: Some(n("n1")),
+            in_sync: vec![n("n1"), n("n2"), n("n3")],
+            recovering: Vec::new(),
+            moves: vec![CopyMove {
+                from: n("n1"),
+                to: n("n3"),
+            }],
+            ..IndexAllocation::default()
+        };
+        split_meta.shard_allocations = vec![IndexAllocation {
+            primary_term: 1,
+            primary: Some(n("n2")),
+            in_sync: vec![n("n2")],
+            recovering: vec![n("n3")],
+            converting: vec![n("n2")],
+            ..IndexAllocation::default()
+        }];
+        Arc::make_mut(&mut state.indices).insert(split_uuid, Arc::new(split_meta));
+
+        // Unassigned: primary absent (down node still listed in in_sync).
+        let mut un_meta = (**state.index_by_uuid(&unassigned_uuid).unwrap()).clone();
+        un_meta.allocation = IndexAllocation {
+            primary_term: 1,
+            primary: None,
+            in_sync: vec![n("n3")],
+            recovering: Vec::new(),
+            ..IndexAllocation::default()
+        };
+        Arc::make_mut(&mut state.indices).insert(unassigned_uuid, Arc::new(un_meta));
+
+        let whole_plan = broadcast_plan_for_state(&state, Some("whole"), &all, false, |_| true);
+        assert_eq!(whole_plan.holders, [n("n1")].into_iter().collect());
+        assert_eq!(whole_plan.configured_total, 3);
+        assert_eq!(
+            whole_plan.expected_by_node.get(&n("n1")),
+            Some(&vec![("whole".to_owned(), 0)])
+        );
+        assert!(!whole_plan.expected_by_node.contains_key(&n("n2")));
+
+        let split_plan = broadcast_plan_for_state(&state, Some("split"), &all, false, |_| true);
+        assert_eq!(split_plan.holders, [n("n1"), n("n2")].into_iter().collect());
+        assert_eq!(split_plan.configured_total, 4);
+        assert_eq!(
+            split_plan.expected_by_node.get(&n("n1")),
+            Some(&vec![("split".to_owned(), 0)])
+        );
+        assert_eq!(
+            split_plan.expected_by_node.get(&n("n2")),
+            Some(&vec![("split".to_owned(), 0)])
+        );
+        assert!(!split_plan.expected_by_node.contains_key(&n("n3")));
+
+        let primary_only = broadcast_plan_for_state(&state, Some("split"), &all, true, |_| true);
+        assert_eq!(primary_only.holders, [n("n1")].into_iter().collect());
+        assert_eq!(primary_only.configured_total, 2);
+
+        let unassigned_plan =
+            broadcast_plan_for_state(&state, Some("unassigned"), &all, false, |_| true);
+        assert!(unassigned_plan.holders.is_empty());
+        assert_eq!(unassigned_plan.configured_total, 2);
+        assert!(
+            started_copy_holders_for_state(&state, Some("unassigned"), &all, |_| true).is_empty()
+        );
+    }
+
+    #[test]
+    fn broadcast_plan_unplaced_index_falls_back_to_usable_nodes() {
+        use quorix_common::{ClusterStateDelta, IndexMapping, IndexSettings};
+
+        let uuid = IndexUuid::from_bytes([30; 16]);
+        let mut state = ClusterState::empty(IndexUuid::from_bytes([1; 16]), "test");
+        state = state
+            .apply_delta_pure(ClusterStateDelta::CreateIndex {
+                name: "legacy".to_owned(),
+                uuid,
+                settings: IndexSettings::new(1, 1),
+                mapping: IndexMapping::default(),
+                shards: Vec::new(),
+            })
+            .unwrap()
+            .next_state;
+        let all = vec![n("n1"), n("n2"), n("n3")];
+        let plan =
+            broadcast_plan_for_state(&state, Some("legacy"), &all, false, |id| *id != n("n3"));
+        assert_eq!(plan.holders, [n("n1"), n("n2")].into_iter().collect());
+        assert_eq!(plan.configured_total, 2);
+        assert!(plan.expected_by_node.is_empty());
+    }
+
+    #[test]
+    fn broadcast_plan_skips_recovering_counts_unassigned_and_handles_multi_shard() {
+        use quorix_common::{
+            ClusterStateDelta, CopyMove, IndexAllocation, IndexMapping, IndexSettings, IndexUuid,
+        };
+        use std::sync::Arc;
+
+        let whole_uuid = IndexUuid::from_bytes([20; 16]);
+        let multi_uuid = IndexUuid::from_bytes([21; 16]);
+        let unassigned_uuid = IndexUuid::from_bytes([22; 16]);
+        let mut state = ClusterState::empty(IndexUuid::from_bytes([1; 16]), "test");
+        for (name, uuid, shards, replicas) in [
+            ("whole", whole_uuid, 1, 2),
+            ("multi", multi_uuid, 2, 1),
+            ("unassigned", unassigned_uuid, 1, 1),
+        ] {
+            state = state
+                .apply_delta_pure(ClusterStateDelta::CreateIndex {
+                    name: name.to_owned(),
+                    uuid,
+                    settings: IndexSettings::new(shards, replicas),
+                    mapping: IndexMapping::default(),
+                    shards: Vec::new(),
+                })
+                .unwrap()
+                .next_state;
+        }
+        let all = vec![n("n1"), n("n2"), n("n3")];
+
+        // Whole: primary n1 (started), replica n2 (recovering), slot 3 unassigned -> 3 configured.
+        let mut whole_meta = (**state.index_by_uuid(&whole_uuid).unwrap()).clone();
+        whole_meta.allocation = IndexAllocation {
+            primary_term: 1,
+            primary: Some(n("n1")),
+            in_sync: vec![n("n1")],
+            recovering: vec![n("n2")],
+            ..IndexAllocation::default()
+        };
+        Arc::make_mut(&mut state.indices).insert(whole_uuid, Arc::new(whole_meta));
+
+        // Multi: 2 shards, primary n1 (relocating to n3) + replica n2 (started); n3 is successor.
+        let mut multi_meta = (**state.index_by_uuid(&multi_uuid).unwrap()).clone();
+        multi_meta.allocation = IndexAllocation {
+            primary_term: 1,
+            primary: Some(n("n1")),
+            in_sync: vec![n("n1"), n("n2"), n("n3")],
+            recovering: Vec::new(),
+            moves: vec![CopyMove {
+                from: n("n1"),
+                to: n("n3"),
+            }],
+            ..IndexAllocation::default()
+        };
+        Arc::make_mut(&mut state.indices).insert(multi_uuid, Arc::new(multi_meta));
+
+        // Unassigned: primary absent (down node still listed in in_sync).
+        let mut un_meta = (**state.index_by_uuid(&unassigned_uuid).unwrap()).clone();
+        un_meta.allocation = IndexAllocation {
+            primary_term: 1,
+            primary: None,
+            in_sync: vec![n("n3")],
+            recovering: Vec::new(),
+            ..IndexAllocation::default()
+        };
+        Arc::make_mut(&mut state.indices).insert(unassigned_uuid, Arc::new(un_meta));
+
+        let whole_plan = broadcast_plan_for_state(&state, Some("whole"), &all, false, |_| true);
+        assert_eq!(whole_plan.holders, [n("n1")].into_iter().collect());
+        assert_eq!(whole_plan.configured_total, 3);
+        assert_eq!(
+            whole_plan.expected_by_node.get(&n("n1")),
+            Some(&vec![("whole".to_owned(), 0)])
+        );
+        assert!(!whole_plan.expected_by_node.contains_key(&n("n2")));
+
+        let multi_plan = broadcast_plan_for_state(&state, Some("multi"), &all, false, |_| true);
+        assert_eq!(multi_plan.holders, [n("n1"), n("n2")].into_iter().collect());
+        assert_eq!(multi_plan.configured_total, 4);
+        assert_eq!(
+            multi_plan.expected_by_node.get(&n("n1")),
+            Some(&vec![("multi".to_owned(), 0), ("multi".to_owned(), 1)])
+        );
+        assert_eq!(
+            multi_plan.expected_by_node.get(&n("n2")),
+            Some(&vec![("multi".to_owned(), 0), ("multi".to_owned(), 1)])
+        );
+        assert!(!multi_plan.expected_by_node.contains_key(&n("n3")));
+
+        let primary_only = broadcast_plan_for_state(&state, Some("multi"), &all, true, |_| true);
+        assert_eq!(primary_only.holders, [n("n1")].into_iter().collect());
+        assert_eq!(primary_only.configured_total, 2);
+
+        let unassigned_plan =
+            broadcast_plan_for_state(&state, Some("unassigned"), &all, false, |_| true);
+        assert!(unassigned_plan.holders.is_empty());
+        assert_eq!(unassigned_plan.configured_total, 2);
+        assert!(
+            started_copy_holders_for_state(&state, Some("unassigned"), &all, |_| true).is_empty()
+        );
+    }
+
+    #[test]
+    fn report_plan_includes_recovering_copies_and_split_units() {
+        use quorix_common::{
+            ClusterStateDelta, IndexAllocation, IndexMapping, IndexSettings, IndexUuid,
+        };
+        use std::sync::Arc;
+
+        let uuid = IndexUuid::from_bytes([30; 16]);
+        let mut state = ClusterState::empty(IndexUuid::from_bytes([1; 16]), "test")
+            .apply_delta_pure(ClusterStateDelta::CreateIndex {
+                name: "r".to_owned(),
+                uuid,
+                settings: IndexSettings::new(2, 1),
+                mapping: IndexMapping::default(),
+                shards: Vec::new(),
+            })
+            .unwrap()
+            .next_state;
+        let mut meta = (**state.index_by_uuid(&uuid).unwrap()).clone();
+        meta.allocation = IndexAllocation {
+            primary_term: 1,
+            primary: Some(n("n1")),
+            in_sync: vec![n("n1")],
+            recovering: vec![n("n2")],
+            ..IndexAllocation::default()
+        };
+        meta.shard_allocations = vec![IndexAllocation {
+            primary_term: 1,
+            primary: Some(n("n2")),
+            in_sync: vec![n("n2")],
+            recovering: vec![n("n3")],
+            ..IndexAllocation::default()
+        }];
+        Arc::make_mut(&mut state.indices).insert(uuid, Arc::new(meta));
+        let all = vec![n("n1"), n("n2"), n("n3")];
+        let plan = report_plan_for_state(&state, Some("r"), &all, |_| true);
+        assert_eq!(plan.configured_total, 4);
+        assert_eq!(
+            plan.holders,
+            [n("n1"), n("n2"), n("n3")].into_iter().collect()
+        );
+        assert_eq!(
+            plan.expected_by_node.get(&n("n2")),
+            Some(&vec![("r".to_owned(), 0), ("r".to_owned(), 1)])
+        );
+        assert_eq!(
+            plan.expected_by_node.get(&n("n3")),
+            Some(&vec![("r".to_owned(), 1)])
+        );
     }
 }

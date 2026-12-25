@@ -18,6 +18,46 @@ type Lowerer<'a> = &'a dyn Fn(&Query) -> Option<Query>;
 /// Looks up the document an item of a `more_like_this` query refers to.
 type Fetcher<'a> = &'a dyn Fn(&MltDocRef) -> MoreLikeThisLike;
 
+/// OpenSearch `query_string` drops unsupported pattern/fuzzy clauses on `_id` and `_index`
+/// leniently instead of failing the query; do so before `lowered` escapes `QueryString`.
+fn sanitize_qs_metadata(query: Query) -> Query {
+    match query {
+        Query::Prefix(ref q) if q.field == "_id" => Query::MatchNone(MatchNoneQuery),
+        Query::Wildcard(ref q) if q.field == "_id" => Query::MatchNone(MatchNoneQuery),
+        Query::Regexp(ref q) if matches!(q.field.as_str(), "_id" | "_index") => {
+            Query::MatchNone(MatchNoneQuery)
+        }
+        Query::Fuzzy(ref q) if matches!(q.field.as_str(), "_id" | "_index") => {
+            Query::MatchNone(MatchNoneQuery)
+        }
+        Query::Bool(mut b) => {
+            b.must = b.must.into_iter().map(sanitize_qs_metadata).collect();
+            b.filter = b.filter.into_iter().map(sanitize_qs_metadata).collect();
+            b.should = b.should.into_iter().map(sanitize_qs_metadata).collect();
+            b.must_not = b.must_not.into_iter().map(sanitize_qs_metadata).collect();
+            Query::Bool(b)
+        }
+        Query::DisMax(mut d) => {
+            d.queries = d.queries.into_iter().map(sanitize_qs_metadata).collect();
+            Query::DisMax(d)
+        }
+        Query::ConstantScore(mut c) => {
+            *c.filter = sanitize_qs_metadata(*c.filter);
+            Query::ConstantScore(c)
+        }
+        Query::Boosting(mut b) => {
+            *b.positive = sanitize_qs_metadata(*b.positive);
+            *b.negative = sanitize_qs_metadata(*b.negative);
+            Query::Boosting(b)
+        }
+        Query::Nested(mut n) => {
+            *n.query = sanitize_qs_metadata(*n.query);
+            Query::Nested(n)
+        }
+        other => other,
+    }
+}
+
 fn constant(hit: bool, boost: f32) -> Query {
     if hit {
         Query::MatchAll(MatchAllQuery { boost })
@@ -98,6 +138,7 @@ impl Rewriter<'_> {
                 self.lowered(query)?
             }
             Query::SimpleQueryString(q) if names_field(&q.fields) => self.lowered(query)?,
+            Query::MultiMatch(q) if names_field(&q.fields) => self.lowered(query)?,
             Query::MoreLikeThis(q) => self.more_like_this(q),
             Query::Bool(q) => {
                 let must = self.many(&q.must)?;
@@ -405,10 +446,17 @@ impl SingleNodeEngine {
             .collect();
         let lower = |q: &Query| match q {
             Query::QueryString(qs) => {
-                quorix_query::parse_query_string(qs, &segments, sec, &analyzers).ok()
+                quorix_query::parse_query_string(qs, &segments, sec, &analyzers)
+                    .ok()
+                    .map(sanitize_qs_metadata)
             }
             Query::SimpleQueryString(qs) => {
                 quorix_query::parse_simple_query_string(qs, &segments, sec, &analyzers).ok()
+            }
+            Query::MultiMatch(mm) => {
+                quorix_query::multi_field::rewrite_multi_match(mm, &segments, sec)
+                    .ok()
+                    .flatten()
             }
             _ => None,
         };

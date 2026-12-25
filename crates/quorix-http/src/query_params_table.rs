@@ -19,7 +19,7 @@ pub(crate) const COMMON_PARAMS: &[&str] = &[
     "source_content_type",
 ];
 
-/// Deduplicated, sorted per-route query parameter sets (96 sets).
+/// Deduplicated, sorted per-route query parameter sets (98 sets).
 pub(crate) const PARAM_SETS: &[&[&str]] = &[
     &[],
     &[
@@ -73,14 +73,13 @@ pub(crate) const PARAM_SETS: &[&[&str]] = &[
         "alias",
         "allow_no_indices",
         "bytes",
-        "cluster_manager_timeout",
         "expand_wildcards",
         "h",
         "help",
         "ignore_throttled",
         "ignore_unavailable",
+        "limit",
         "local",
-        "master_timeout",
         "pri",
         "s",
         "size",
@@ -121,37 +120,11 @@ pub(crate) const PARAM_SETS: &[&[&str]] = &[
         "v",
     ],
     &[
-        "bytes",
-        "cluster_manager_timeout",
-        "h",
-        "help",
-        "index",
-        "local",
-        "master_timeout",
-        "pri",
-        "q",
-        "s",
-        "size",
-        "time",
-        "timeout",
-        "ts",
+        "bytes", "h", "help", "index", "limit", "pri", "q", "s", "size", "time", "timeout", "ts",
         "v",
     ],
     &[
-        "bytes",
-        "cluster_manager_timeout",
-        "fields",
-        "h",
-        "help",
-        "local",
-        "master_timeout",
-        "pri",
-        "s",
-        "size",
-        "time",
-        "timeout",
-        "ts",
-        "v",
+        "bytes", "fields", "h", "help", "limit", "pri", "s", "size", "time", "timeout", "ts", "v",
     ],
     &[
         "allow_no_indices",
@@ -196,7 +169,6 @@ pub(crate) const PARAM_SETS: &[&[&str]] = &[
         "active_only",
         "allow_no_indices",
         "bytes",
-        "cluster_manager_timeout",
         "detailed",
         "expand_wildcards",
         "h",
@@ -204,8 +176,7 @@ pub(crate) const PARAM_SETS: &[&[&str]] = &[
         "ignore_throttled",
         "ignore_unavailable",
         "index",
-        "local",
-        "master_timeout",
+        "limit",
         "pri",
         "s",
         "size",
@@ -250,12 +221,10 @@ pub(crate) const PARAM_SETS: &[&[&str]] = &[
     &[
         "actions",
         "bytes",
-        "cluster_manager_timeout",
         "detailed",
         "h",
         "help",
-        "local",
-        "master_timeout",
+        "limit",
         "nodes",
         "parent_task_id",
         "pri",
@@ -354,7 +323,6 @@ pub(crate) const PARAM_SETS: &[&[&str]] = &[
         "include_defaults",
         "local",
         "master_timeout",
-        "timeout",
     ],
     &[
         "cluster_manager_timeout",
@@ -401,7 +369,6 @@ pub(crate) const PARAM_SETS: &[&[&str]] = &[
         "cluster_manager_timeout",
         "create",
         "master_timeout",
-        "timeout",
     ],
     &[
         "allow_no_indices",
@@ -920,7 +887,6 @@ pub(crate) const PARAM_SETS: &[&[&str]] = &[
         "timeout",
         "track_scores",
         "track_total_hits",
-        "typed_keys",
         "verbose_pipeline",
         "version",
         "wait_for_active_shards",
@@ -1091,8 +1057,6 @@ pub(crate) const PARAM_SETS: &[&[&str]] = &[
         "realtime",
         "refresh",
         "routing",
-        "version",
-        "version_type",
     ],
     &[
         "allow_no_indices",
@@ -1209,7 +1173,6 @@ pub(crate) const PARAM_SETS: &[&[&str]] = &[
         "timeout",
         "track_scores",
         "track_total_hits",
-        "typed_keys",
         "verbose_pipeline",
         "version",
         "wait_for_active_shards",
@@ -1242,17 +1205,23 @@ pub(crate) const PARAM_SETS: &[&[&str]] = &[
         "version_type",
         "wait_for_active_shards",
     ],
+    // 96: GET /_cat/health (no cluster_manager_timeout, local, or master_timeout).
+    &[
+        "bytes", "h", "help", "limit", "pri", "s", "size", "time", "timeout", "ts", "v",
+    ],
+    // 97: GET /_cluster/stats (no flat_settings).
+    &["index_metric", "metric", "timeout"],
 ];
 
 /// Index into `PARAM_SETS` (or `UNCHECKED`) for each `RouteDef::id` (815 routes).
 pub(crate) const ROUTE_PARAM_SET: [u16; 815] = [
     0, 0, 1, UNCHECKED, 2, UNCHECKED, UNCHECKED, UNCHECKED, 3, UNCHECKED, UNCHECKED, UNCHECKED, 4,
     5, UNCHECKED, UNCHECKED, UNCHECKED, 6, UNCHECKED, 7, UNCHECKED, 8, UNCHECKED, 9, 10, UNCHECKED,
-    11, UNCHECKED, 9, 12, UNCHECKED, 9, 9, 13, 9, UNCHECKED, UNCHECKED, 9, 14, UNCHECKED, 9,
+    11, UNCHECKED, 96, 12, UNCHECKED, 9, 9, 13, 9, UNCHECKED, UNCHECKED, 9, 14, UNCHECKED, 9,
     UNCHECKED, UNCHECKED, 15, UNCHECKED, 16, UNCHECKED, UNCHECKED, UNCHECKED, 17, 18, UNCHECKED,
     19, UNCHECKED, UNCHECKED, UNCHECKED, UNCHECKED, UNCHECKED, UNCHECKED, 20, 21, UNCHECKED,
     UNCHECKED, UNCHECKED, UNCHECKED, 22, 23, UNCHECKED, UNCHECKED, UNCHECKED, 24, 25, 26, 27, 27,
-    28, 28, UNCHECKED, UNCHECKED, 29, UNCHECKED, 30, UNCHECKED, UNCHECKED, 31, UNCHECKED,
+    97, 28, UNCHECKED, UNCHECKED, 29, UNCHECKED, 30, UNCHECKED, UNCHECKED, 31, UNCHECKED,
     UNCHECKED, 32, 32, UNCHECKED, UNCHECKED, UNCHECKED, 33, UNCHECKED, UNCHECKED, UNCHECKED,
     UNCHECKED, UNCHECKED, UNCHECKED, 34, 34, UNCHECKED, 35, 36, 30, UNCHECKED, UNCHECKED,
     UNCHECKED, UNCHECKED, UNCHECKED, 37, UNCHECKED, UNCHECKED, 38, UNCHECKED, UNCHECKED, UNCHECKED,

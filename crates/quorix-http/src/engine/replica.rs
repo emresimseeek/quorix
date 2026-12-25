@@ -256,6 +256,15 @@ impl SingleNodeEngine {
         shard: &IndexShard,
         opts: &WriteOptions,
     ) -> QuorixResult<()> {
+        let detached_err = |name: &str| QuorixError::Replication {
+            fault: ReplicationFault::NotPrimary,
+            reason: format!(
+                "this node is no longer holding [{name}] as opened (layout changed); retry"
+            ),
+        };
+        if shard.is_detached() {
+            return Err(detached_err(&shard.name));
+        }
         let Some(hook) = self.replication_hook.get() else {
             return self.check_local_active_copies(batch, shard, opts);
         };
@@ -272,6 +281,11 @@ impl SingleNodeEngine {
                 .or(batch.wait_for_active_shards.as_deref()),
             batch.timeout,
         )?;
+        // A layout conversion may detach unit 0 while this writer waited for its permit;
+        // drop the permit before writing so nothing lands in a detached shard instance.
+        if shard.is_detached() {
+            return Err(detached_err(&shard.name));
+        }
         // A copy that was asked by a newer primary has a higher term: this node is deposed and
         // nothing was executed yet.
         if shard.repl.term() > permit.term {

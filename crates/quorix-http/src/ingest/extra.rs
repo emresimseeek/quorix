@@ -292,21 +292,35 @@ pub fn proc_date(p: &Params, doc: &mut IngestDoc) -> QuorixResult<()> {
     };
     let formats = str_list(p.get("formats"));
     let mut parsed = None;
-    let mut last_error = None;
+    let mut last_error: Option<quorix_common::CausedBy> = None;
     for format in &formats {
         match parse_ingest_date(&value, format, &tz) {
             Ok(ms) => {
                 parsed = Some(ms);
             }
-            Err(e) => last_error = Some(e),
+            Err(_) => {
+                let shown = if format == "ISO8601" {
+                    "iso8601"
+                } else {
+                    format.as_str()
+                };
+                last_error = Some(quorix_common::CausedBy::new(
+                    "illegal_argument_exception",
+                    format!("failed to parse date field [{value}] with format [{shown}]"),
+                ));
+            }
         }
         if parsed.is_some() {
             break;
         }
     }
     let Some(ms) = parsed else {
-        let _ = last_error;
-        return Err(illegal(format!("unable to parse date [{value}]")));
+        return Err(QuorixError::Typed {
+            status: 400,
+            error_type: "illegal_argument_exception".to_owned(),
+            reason: format!("unable to parse date [{value}]"),
+            caused_by: last_error.map(Box::new),
+        });
     };
     let text = format_ingest_date(ms, &tz, output)?;
     doc.set_field(target, IngestValue::Str(text))
@@ -332,16 +346,32 @@ pub fn proc_date_index_name(p: &Params, doc: &mut IngestDoc) -> QuorixResult<()>
         Some(v) => Some(v.to_string_value()),
     };
     let mut parsed = None;
+    let mut last_error: Option<quorix_common::CausedBy> = None;
     for format in &formats {
-        if let Some(v) = value.as_deref()
-            && let Ok(ms) = parse_ingest_date(v, format, &tz)
-        {
-            parsed = Some(ms);
+        if let Some(v) = value.as_deref() {
+            if let Ok(ms) = parse_ingest_date(v, format, &tz) {
+                parsed = Some(ms);
+            } else {
+                let shown_fmt = if format == "ISO8601" {
+                    "iso8601"
+                } else {
+                    format.as_str()
+                };
+                last_error = Some(quorix_common::CausedBy::new(
+                    "illegal_argument_exception",
+                    format!("failed to parse date field [{v}] with format [{shown_fmt}]"),
+                ));
+            }
         }
     }
     let Some(ms) = parsed else {
         let shown = value.unwrap_or_else(|| "null".to_owned());
-        return Err(illegal(format!("unable to parse date [{shown}]")));
+        return Err(QuorixError::Typed {
+            status: 400,
+            error_type: "illegal_argument_exception".to_owned(),
+            reason: format!("unable to parse date [{shown}]"),
+            caused_by: last_error.map(Box::new),
+        });
     };
     let prefix = doc.render_template(opt_str(p, "index_name_prefix").unwrap_or(""));
     let name_format = doc.render_template(opt_str(p, "index_name_format").unwrap_or("yyyy-MM-dd"));
@@ -531,9 +561,15 @@ pub fn parse_byte_size(text: &str) -> QuorixResult<i64> {
                 Ok(n) => n
                     .checked_mul(1024_i64.pow(power))
                     .ok_or_else(|| fail("size overflows")),
-                Err(_) if num.parse::<f64>().is_ok() => Err(illegal(format!(
-                    "Failed to parse bytes value [{text}]. Fractional bytes values have been deprecated since Legacy 6.2. Use non-fractional bytes values instead: found for setting [Ingest Field]"
-                ))),
+                Err(_) if num.parse::<f64>().is_ok() => Err(QuorixError::ParseException {
+                    reason: format!(
+                        "Failed to parse bytes value [{text}]. Fractional bytes values have been deprecated since Legacy 6.2. Use non-fractional bytes values instead: found for setting [Ingest Field]"
+                    ),
+                    caused_by: Some(Box::new(quorix_common::CausedBy::new(
+                        "number_format_exception",
+                        format!("For input string: \"{num}\""),
+                    ))),
+                }),
                 Err(_) => Err(fail("unit is missing or unrecognized")),
             };
         }
@@ -1347,12 +1383,17 @@ pub fn proc_dissect(p: &Params, doc: &mut IngestDoc) -> QuorixResult<()> {
         }
     };
     let dissect = Dissect::compile(pattern).map_err(illegal)?;
-    let fields = dissect.matches(&input, append_separator).ok_or_else(|| {
-        illegal(format!(
-            "Unable to find match for dissect pattern: {} against source: {input}",
-            dissect.source
-        ))
-    })?;
+    let fields = dissect
+        .matches(&input, append_separator)
+        .ok_or_else(|| QuorixError::Typed {
+            status: 400,
+            error_type: "find_match".to_owned(),
+            reason: format!(
+                "Unable to find match for dissect pattern: {} against source: {input}",
+                dissect.source
+            ),
+            caused_by: None,
+        })?;
     for (name, value) in fields {
         doc.set_field(&name, IngestValue::Str(value))?;
     }
@@ -1672,6 +1713,56 @@ mod tests {
         assert_eq!(
             format_ingest_date(ms, &tz, "yyyy-MM-dd'T'HH:mm:ss.SSSXXX").unwrap(),
             "2024-02-03T04:05:06.000+03:00"
+        );
+
+        let bytes_env = parse_byte_size("1.5kb").unwrap_err().to_envelope();
+        assert_eq!(
+            bytes_env
+                .error
+                .caused_by
+                .as_deref()
+                .map(|c| c.error_type.as_str()),
+            Some("number_format_exception")
+        );
+
+        let mut d_doc =
+            IngestDoc::from_json_source("i", Some("1".to_owned()), None, br#"{"d":"ABC"}"#)
+                .unwrap();
+        let mut dp = Params::new();
+        dp.insert("field".to_owned(), IngestValue::Str("d".to_owned()));
+        dp.insert(
+            "formats".to_owned(),
+            IngestValue::Array(vec![IngestValue::Str("ISO8601".to_owned())]),
+        );
+        let date_env = proc_date(&dp, &mut d_doc).unwrap_err().to_envelope();
+        assert_eq!(
+            date_env
+                .error
+                .caused_by
+                .as_deref()
+                .map(|c| (c.error_type.as_str(), c.reason.as_str())),
+            Some((
+                "illegal_argument_exception",
+                "failed to parse date field [ABC] with format [iso8601]",
+            ))
+        );
+
+        let mut dis_doc =
+            IngestDoc::from_json_source("i", Some("1".to_owned()), None, br#"{"log":"no_comma"}"#)
+                .unwrap();
+        let mut disp = Params::new();
+        disp.insert("field".to_owned(), IngestValue::Str("log".to_owned()));
+        disp.insert(
+            "pattern".to_owned(),
+            IngestValue::Str("%{a},%{b}".to_owned()),
+        );
+        assert_eq!(
+            proc_dissect(&disp, &mut dis_doc)
+                .unwrap_err()
+                .to_envelope()
+                .error
+                .error_type,
+            "find_match"
         );
     }
 }

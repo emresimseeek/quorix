@@ -892,6 +892,60 @@ fn with_template(state: &ClusterState, tpl: &IndexTemplate) -> Arc<ClusterState>
     Arc::new(next)
 }
 
+/// Reports whether `default_search` and `default_search_quote` analyzers exist in `settings.extra`.
+pub(crate) fn default_search_analyzer_flags(extra: &BTreeMap<String, String>) -> (bool, bool) {
+    let Some(raw) = extra.get("__quorix_analysis") else {
+        return (false, false);
+    };
+    let Ok(analysis) = serde_json::from_str::<Value>(raw) else {
+        return (false, false);
+    };
+    let analyzers = analysis.get("analyzer").and_then(Value::as_object);
+    (
+        analyzers.is_some_and(|a| a.contains_key("default_search")),
+        analyzers.is_some_and(|a| a.contains_key("default_search_quote")),
+    )
+}
+
+fn default_search_flags_in_settings(raw: &str) -> (bool, bool) {
+    let Ok(Value::Object(settings)) = serde_json::from_str::<Value>(raw) else {
+        return (false, false);
+    };
+    let analyzers = settings
+        .get("index")
+        .and_then(|v| v.get("analysis"))
+        .or_else(|| settings.get("analysis"))
+        .and_then(|v| v.get("analyzer"))
+        .and_then(Value::as_object);
+    (
+        analyzers.is_some_and(|a| a.contains_key("default_search")),
+        analyzers.is_some_and(|a| a.contains_key("default_search_quote")),
+    )
+}
+
+/// Normalizes a composed template mapping through the same parser and renderer as index creation.
+fn normalize_simulated_template(mut resolved: ResolvedTemplate) -> QuorixResult<ResolvedTemplate> {
+    let Some(raw_mappings) = resolved.mappings_json.as_deref() else {
+        return Ok(resolved);
+    };
+    let trimmed = raw_mappings.trim();
+    if trimmed.is_empty() || trimmed == "{}" {
+        return Ok(resolved);
+    }
+    let body = format!(r#"{{"mappings":{trimmed}}}"#);
+    let mapping =
+        quorix_index::parse_create_index_mapping_from_template("_simulate", body.as_bytes())?;
+    let (has_ds, has_dsq) = resolved
+        .settings_json
+        .as_deref()
+        .map(default_search_flags_in_settings)
+        .unwrap_or((false, false));
+    resolved.mappings_json = Some(quorix_index::render_mapping_json_with_analyzers(
+        &mapping, has_ds, has_dsq,
+    )?);
+    Ok(resolved)
+}
+
 async fn op_simulate_template(
     engine: &Arc<SingleNodeEngine>,
     ctx: &HttpRequestContext,
@@ -915,7 +969,7 @@ async fn op_simulate_template(
             (state, tpl)
         }
     };
-    let resolved = quorix_index::resolve_composable(&state, &tpl);
+    let resolved = normalize_simulated_template(quorix_index::resolve_composable(&state, &tpl))?;
     ok_json_value(
         StatusCode::OK,
         &json!({
@@ -949,7 +1003,7 @@ async fn op_simulate_index_template(
     let Some(winner) = winner else {
         return ok_json_value(StatusCode::OK, &json!({}));
     };
-    let resolved = quorix_index::resolve_composable(&state, &winner);
+    let resolved = normalize_simulated_template(quorix_index::resolve_composable(&state, &winner))?;
     ok_json_value(
         StatusCode::OK,
         &json!({

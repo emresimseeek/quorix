@@ -210,27 +210,27 @@ async fn a_snapshot_with_marker_two_is_refused_by_a_binary_that_knows_one() {
     storage.create_dir_all(&dir).expect("create_dir_all");
     write_sim_file(storage.as_ref(), &dir.join(SNAPSHOT_FILENAME), &bytes).await;
 
-    // Default open has the split-indices switch off (limit 1), so it refuses marker 2.
-    let refused_open = QuorixRaftStateMachine::open(Arc::clone(&storage), dir.clone())
-        .await
-        .err()
-        .expect("switch-off binary must refuse marker 2");
+    // A binary limited to placement version 1 refuses marker 2.
+    let refused_open = QuorixRaftStateMachine::open_with_max_placement_version(
+        Arc::clone(&storage),
+        dir.clone(),
+        uuid_from_u64(9),
+        "shards",
+        quorix_common::PLACEMENT_VERSION,
+    )
+    .await
+    .err()
+    .expect("limit-1 binary must refuse marker 2");
     assert!(
         refused_open.to_string().contains("placement version [2]"),
         "{refused_open}"
     );
 
-    // An explicit limit of 2 opens marker 2 and preserves shard_allocations.
-    let opened = QuorixRaftStateMachine::open_with_max_placement_version(
-        Arc::clone(&storage),
-        dir.clone(),
-        uuid_from_u64(9),
-        "shards",
-        quorix_common::SHARD_PLACEMENT_VERSION,
-    )
-    .await
-    .expect("limit 2 opens marker 2")
-    .current_state();
+    // Default open supports placement version 2, so it opens marker 2 and preserves shard_allocations.
+    let opened = QuorixRaftStateMachine::open(Arc::clone(&storage), dir.clone())
+        .await
+        .expect("default binary opens marker 2")
+        .current_state();
     assert_eq!(
         opened.placement_version,
         quorix_common::SHARD_PLACEMENT_VERSION

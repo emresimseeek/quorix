@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use quorix_common::{QuorixError, QuorixResult};
+use quorix_common::{ClusterState, QuorixError, QuorixResult};
 
 use crate::async_search::parse_time_value;
 use crate::cat_list::glob_match;
@@ -292,6 +292,95 @@ type AutoCreateRule = (String, bool);
 pub(crate) enum AutoCreate {
     Enabled(bool),
     Patterns(Vec<AutoCreateRule>),
+}
+
+/// Validates a raw `action.auto_create_index` setting value (`true`, `false`, or pattern list).
+pub fn parse_auto_create_value(value: &str) -> QuorixResult<()> {
+    parse_auto_create(value).map(|_| ())
+}
+
+/// Parsed `action.auto_create_index` policy from the current cluster state and node default.
+pub struct AutoCreatePolicy {
+    raw: String,
+    parsed: AutoCreate,
+}
+
+#[derive(serde::Deserialize)]
+struct AutoCreateField {
+    #[serde(rename = "action.auto_create_index")]
+    value: Option<String>,
+}
+
+fn auto_create_in_custom(state: &ClusterState, id: &str) -> QuorixResult<Option<String>> {
+    let Some(raw) = state.custom_value(crate::durable_state::KIND_CLUSTER_SETTINGS, id) else {
+        return Ok(None);
+    };
+    let field: AutoCreateField =
+        serde_json::from_str(raw).map_err(|err| QuorixError::StorageCorruption {
+            reason: format!("replicated cluster settings [{id}] is corrupt: {err}"),
+            caused_by: None,
+        })?;
+    Ok(field.value.map(|v| given(&v).joined()))
+}
+
+impl AutoCreatePolicy {
+    /// Parses a single `action.auto_create_index` value.
+    pub fn parse(value: impl Into<String>) -> QuorixResult<Self> {
+        let raw = value.into();
+        let parsed = parse_auto_create(&raw)?;
+        Ok(Self { raw, parsed })
+    }
+
+    /// Reads `action.auto_create_index` directly from `state` (`transient` > `persistent` >
+    /// `node_default` > `"true"`), touching no other setting.
+    pub fn from_state(state: &ClusterState, node_default: Option<&str>) -> QuorixResult<Self> {
+        let value = match auto_create_in_custom(
+            state,
+            crate::durable_state::CLUSTER_SETTINGS_TRANSIENT_ID,
+        )? {
+            Some(v) => v,
+            None => match auto_create_in_custom(
+                state,
+                crate::durable_state::CLUSTER_SETTINGS_PERSISTENT_ID,
+            )? {
+                Some(v) => v,
+                None => node_default.unwrap_or("true").to_owned(),
+            },
+        };
+        Self::parse(value)
+    }
+
+    /// `AutoCreateIndex#shouldAutoCreate` for an index that does not exist.
+    pub fn check(&self, index: &str) -> QuorixResult<()> {
+        let refuse = |why: String| QuorixError::ResourceNotFound {
+            resource_type: "index_or_alias".to_owned(),
+            resource_id: index.to_owned(),
+            reason: format!("no such index [{index}] and {why}"),
+        };
+        match &self.parsed {
+            AutoCreate::Enabled(true) => Ok(()),
+            AutoCreate::Enabled(false) => Err(refuse(format!("[{AUTO_CREATE_INDEX}] is [false]"))),
+            AutoCreate::Patterns(rules) if rules.is_empty() => Ok(()),
+            AutoCreate::Patterns(rules) => {
+                for (pattern, allow) in rules {
+                    if !glob_match(pattern, index) {
+                        continue;
+                    }
+                    if *allow {
+                        return Ok(());
+                    }
+                    return Err(refuse(format!(
+                        "[{AUTO_CREATE_INDEX}] contains [-{pattern}] which forbids automatic \
+                         creation of the index"
+                    )));
+                }
+                Err(refuse(format!(
+                    "[{AUTO_CREATE_INDEX}] ([{}]) doesn't match",
+                    self.raw
+                )))
+            }
+        }
+    }
 }
 
 /// `AutoCreateIndex.AutoCreate`.
@@ -588,6 +677,7 @@ pub(crate) fn defaults(
     settings: &ClusterSettings,
     cluster_name: &str,
     node_attributes: &BTreeMap<String, String>,
+    node_auto_create: Option<&str>,
 ) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for (name, value) in node_attributes {
@@ -603,7 +693,12 @@ pub(crate) fn defaults(
         if settings.persistent.contains_key(spec.key) || settings.transient.contains_key(spec.key) {
             continue;
         }
-        let Some(default) = spec.default else {
+        let default = if spec.key == AUTO_CREATE_INDEX {
+            node_auto_create.or(spec.default)
+        } else {
+            spec.default
+        };
+        let Some(default) = default else {
             continue;
         };
         let value = match spec.kind {
@@ -910,38 +1005,29 @@ impl SingleNodeEngine {
         Ok(())
     }
 
-    /// `AutoCreateIndex#shouldAutoCreate` for an index that does not exist.
+    /// `AutoCreateIndex#shouldAutoCreate` for an index that does not exist, read from the
+    /// latest committed cluster state.
     pub(crate) fn check_auto_create(&self, index: &str) -> QuorixResult<()> {
-        let value = self
-            .cluster_setting(AUTO_CREATE_INDEX)
-            .unwrap_or_else(|| "true".to_owned());
-        let refuse = |why: String| QuorixError::ResourceNotFound {
-            resource_type: "index_or_alias".to_owned(),
-            resource_id: index.to_owned(),
-            reason: format!("no such index [{index}] and {why}"),
-        };
-        match parse_auto_create(&value)? {
-            AutoCreate::Enabled(true) => Ok(()),
-            AutoCreate::Enabled(false) => Err(refuse(format!("[{AUTO_CREATE_INDEX}] is [false]"))),
-            AutoCreate::Patterns(rules) if rules.is_empty() => Ok(()),
-            AutoCreate::Patterns(rules) => {
-                for (pattern, allow) in rules {
-                    if !glob_match(&pattern, index) {
-                        continue;
-                    }
-                    if allow {
-                        return Ok(());
-                    }
-                    return Err(refuse(format!(
-                        "[{AUTO_CREATE_INDEX}] contains [-{pattern}] which forbids automatic \
-                         creation of the index"
-                    )));
-                }
-                Err(refuse(format!(
-                    "[{AUTO_CREATE_INDEX}] ([{value}]) doesn't match"
-                )))
-            }
-        }
+        self.check_auto_create_in_state(&self.store.current_state(), index)
+    }
+
+    /// Reads the effective `action.auto_create_index` policy from `state` and this node's default.
+    pub fn auto_create_policy(&self, state: &ClusterState) -> QuorixResult<AutoCreatePolicy> {
+        let node_default = self
+            .node_auto_create_index
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        AutoCreatePolicy::from_state(state, node_default.as_deref())
+    }
+
+    /// `AutoCreateIndex#shouldAutoCreate` evaluated against `state` and this node's default.
+    pub fn check_auto_create_in_state(
+        &self,
+        state: &ClusterState,
+        index: &str,
+    ) -> QuorixResult<()> {
+        self.auto_create_policy(state)?.check(index)
     }
 
     /// Replicas of a new index that names no number: `cluster.default_number_of_replicas`.

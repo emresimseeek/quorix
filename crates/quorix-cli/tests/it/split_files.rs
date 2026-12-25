@@ -755,6 +755,66 @@ fn split_refuses_when_preconditions_fail() {
         )
         .is_err()
     );
+
+    // Recycled stale prior-generation frame (LSN <= committed LSN with trailer checksum mismatch)
+    // at EOF is accepted; a higher-LSN frame with a trailer mismatch is still rejected.
+    let make_wal_with_stale_tail = |tag: &str, stale_lsn: u64| {
+        let tmp = TempDir::new(tag);
+        let _ = make_rich_source(&tmp.0, uuid);
+        let wal_dir = tmp.0.join("0/wal");
+        let valid_rec = WalRecord::index(
+            SeqNo::new(1).expect("seq"),
+            PrimaryTerm::new(1),
+            1,
+            None,
+            "flushed-rec",
+            b"{}".to_vec(),
+        );
+        let mut cursor = WalWriteCursor::new(*uuid.as_bytes(), 2, 2, (WAL_BLOCK_SIZE * 4) as u64)
+            .expect("valid cursor");
+        let frames = cursor
+            .encode_records(1, &[valid_rec])
+            .expect("encode valid");
+        let mut data = vec![0u8; WAL_BLOCK_SIZE * 4];
+        let mut end = 0usize;
+        for frame in frames {
+            let off = frame.plan.ctx.frame_offset as usize;
+            data[off..off + frame.bytes.len()].copy_from_slice(&frame.bytes);
+            end = end.max(off + frame.bytes.len());
+        }
+        let stale_rec = WalRecord::index(
+            SeqNo::new(0).expect("seq"),
+            PrimaryTerm::new(1),
+            1,
+            None,
+            "stale-rec",
+            b"{}".to_vec(),
+        );
+        let mut stale_cursor =
+            WalWriteCursor::new(*uuid.as_bytes(), 1, stale_lsn, (WAL_BLOCK_SIZE * 4) as u64)
+                .expect("stale cursor");
+        let stale_frames = stale_cursor
+            .encode_records(1, &[stale_rec])
+            .expect("encode stale");
+        let stale_frame = &stale_frames[0];
+        let stale_len = stale_frame.bytes.len();
+        data[end..end + stale_len].copy_from_slice(&stale_frame.bytes);
+        // Flip a byte inside the trailer checksum so decode hits TrailerChecksumMismatch.
+        data[end + stale_len - 1] ^= 0xFF;
+        fs::write(wal_dir.join(wal_segment_filename(2)), data).expect("write wal with tail");
+        tmp
+    };
+
+    let tmp_ok = make_wal_with_stale_tail("precond-recycled-eof", 1);
+    assert!(
+        split_shard_files(&tmp_ok.0.join("0"), opts).is_ok(),
+        "recycled stale trailer mismatch at EOF with lsn <= prev must be accepted"
+    );
+    let tmp_bad = make_wal_with_stale_tail("precond-corrupt-tail", 99);
+    assert!(
+        split_shard_files(&tmp_bad.0.join("0"), opts).is_err(),
+        "corrupt frame with lsn > prev must still be rejected"
+    );
 }
 
 #[test]

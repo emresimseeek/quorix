@@ -80,26 +80,31 @@ fn sltr_explain_records_active_zero_boost_unmatched_derived_and_inactive_feature
                 name: "matched".to_owned(),
                 query: Some(Query::MatchAll(MatchAllQuery { boost: 1.5 })),
                 derived: None,
+                is_script: false,
             },
             SltrFeature {
                 name: "zero_match".to_owned(),
                 query: Some(Query::MatchAll(MatchAllQuery { boost: 0.0 })),
                 derived: None,
+                is_script: false,
             },
             SltrFeature {
                 name: "missing".to_owned(),
                 query: Some(Query::MatchNone(MatchNoneQuery)),
                 derived: None,
+                is_script: false,
             },
             SltrFeature {
                 name: "doubled".to_owned(),
                 query: None,
                 derived: Some(Arc::new(DoubleFirst)),
+                is_script: false,
             },
             SltrFeature {
                 name: "off".to_owned(),
                 query: None,
                 derived: None,
+                is_script: false,
             },
         ],
         ranker: Arc::clone(&ranker) as Arc<dyn Ranker>,
@@ -174,6 +179,7 @@ fn sltr_explain_suppresses_hidden_feature_and_leaves_slot_nan() {
                 boost: 1.0,
             })),
             derived: None,
+            is_script: false,
         }],
         ranker: Arc::clone(&ranker) as Arc<dyn Ranker>,
     });
@@ -222,6 +228,7 @@ fn sltr_explain_zero_boost_keeps_ranker_intercept() {
             name: "matched".to_owned(),
             query: Some(Query::MatchAll(MatchAllQuery { boost: 3.0 })),
             derived: None,
+            is_script: false,
         }],
         ranker: Arc::clone(&ranker) as Arc<dyn Ranker>,
     });
@@ -246,4 +253,82 @@ fn sltr_explain_zero_boost_keeps_ranker_intercept() {
     assert_eq!(exp.details.len(), 1);
     let seen = ranker.seen.lock().expect("lock").clone().expect("seen");
     assert_eq!(seen[0], 0.0);
+}
+
+#[test]
+fn sltr_script_feature_ignores_boost_during_eval_and_explain() {
+    let seg = empty_segment(1);
+    let sec = SecurityContext::unrestricted();
+    let analyzers = AnalyzerRegistry::with_builtins();
+    let ranker = Arc::new(RecordingRanker::new(0.0));
+    let model = Arc::new(SltrModel {
+        features: vec![
+            SltrFeature {
+                name: "query_feat".to_owned(),
+                query: Some(Query::MatchAll(MatchAllQuery { boost: 1.5 })),
+                derived: None,
+                is_script: false,
+            },
+            SltrFeature {
+                name: "script_feat".to_owned(),
+                query: Some(Query::MatchAll(MatchAllQuery { boost: 3.0 })),
+                derived: None,
+                is_script: true,
+            },
+        ],
+        ranker: Arc::clone(&ranker) as Arc<dyn Ranker>,
+    });
+    let query = Query::Sltr(SltrQuery {
+        request: SltrRequest {
+            model: Some("m_script".to_owned()),
+            featureset: Some("fs".to_owned()),
+            ..SltrRequest::default()
+        },
+        model,
+        boost: 2.0,
+        name: None,
+    });
+
+    let plan = prepare(&query, seg.as_ref(), &sec, &analyzers);
+    let mut got = None;
+    plan.eval_segment_window_range_public(
+        seg.as_ref(),
+        0,
+        0,
+        1,
+        &sec,
+        &analyzers,
+        &quorix_common::CancellationToken::new(),
+        true,
+        |_, mask, scores| {
+            if mask.is_set(0) {
+                got = Some(scores.0[0]);
+            }
+            Ok(())
+        },
+    )
+    .expect("eval");
+    // Query feature scales by boost (1.5 * 2.0 = 3.0); script feature stays 3.0; sum is 6.0.
+    assert_eq!(got, Some(6.0));
+    let seen = ranker.seen.lock().expect("lock").clone().expect("seen");
+    assert_eq!(seen, vec![3.0, 3.0]);
+
+    let logged = PreparedShardPlan::eval_sltr_features(
+        match &query {
+            Query::Sltr(q) => q,
+            _ => unreachable!(),
+        },
+        &[seg.as_ref()],
+        &[(0, 0)],
+        &sec,
+        &analyzers,
+        &quorix_common::CancellationToken::new(),
+    )
+    .expect("eval_sltr_features");
+    assert_eq!(logged, vec![vec![3.0, 3.0]]);
+
+    let exp = explain_hit(&plan, seg.as_ref(), 0, 6.0, &sec, &analyzers);
+    assert_eq!(exp.value, 6.0);
+    let seen = ranker.seen.lock().expect("lock").clone().expect("seen");
+    assert_eq!(seen, vec![3.0, 3.0]);
 }

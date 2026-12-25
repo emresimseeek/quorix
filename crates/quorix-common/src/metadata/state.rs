@@ -1332,6 +1332,10 @@ pub struct DynamicTemplate {
     /// runtime substitution when `mapping.field_type` cannot represent a placeholder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mapping_type_template: Option<String>,
+    /// Canonical JSON of the raw `mapping` object as provided, so readback preserves
+    /// `type: object`, boolean `dynamic`, string `copy_to`, and placeholder keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_mapping_json: Option<String>,
 }
 
 /// Core per-index settings stored in [`IndexMetadata`].
@@ -1517,9 +1521,24 @@ pub struct IndexMapping {
     /// Ordered dynamic templates evaluated on newly discovered fields (first match wins).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dynamic_templates: Vec<DynamicTemplate>,
+    /// Whether `dynamic_templates` was explicitly set (so `[]` is rendered back).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dynamic_templates_explicit: bool,
     /// Whether `_source` is kept (`_source.enabled`); `false` hides it from reads.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub source_enabled: bool,
+    /// Field patterns kept in stored `_source` (`_source.includes`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_includes: Vec<String>,
+    /// Field patterns removed from stored `_source` (`_source.excludes`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_excludes: Vec<String>,
+    /// Whether `_field_names` is enabled (`_field_names.enabled`).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub field_names_enabled: bool,
+    /// Optional canonical JSON of root `_meta`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta_json: Option<String>,
     /// Whether every write and read must name a routing (`_routing.required`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub routing_required: bool,
@@ -1542,7 +1561,12 @@ impl IndexMapping {
             dynamic_date_formats: None,
             numeric_detection: false,
             dynamic_templates: Vec::new(),
+            dynamic_templates_explicit: false,
             source_enabled: true,
+            source_includes: Vec::new(),
+            source_excludes: Vec::new(),
+            field_names_enabled: true,
+            meta_json: None,
             routing_required: false,
             disable_objects: false,
             fields: BTreeMap::new(),
@@ -1622,6 +1646,11 @@ impl IndexMapping {
             }
             return None;
         }
+        if dotted_path.ends_with('.')
+            && let Some(exact) = self.fields.get(dotted_path)
+        {
+            return Some(exact);
+        }
         let mut segments = dotted_path.split('.');
         let first = segments.next()?;
         if first.is_empty() {
@@ -1632,6 +1661,11 @@ impl IndexMapping {
         for seg in segments {
             if seg.is_empty() {
                 return None;
+            }
+            if rest.ends_with('.')
+                && let Some(exact) = current.sub_fields.get(rest)
+            {
+                return Some(exact);
             }
             if current.disable_objects == Some(true) {
                 if let Some(flat) = current.sub_fields.get(rest) {
@@ -2083,6 +2117,21 @@ pub struct MappingRootUpdate {
     /// The complete `dynamic_templates` list after the update.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dynamic_templates: Option<Vec<DynamicTemplate>>,
+    /// Whether `dynamic_templates` was explicitly set by this update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynamic_templates_explicit: Option<bool>,
+    /// New `_source.includes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_includes: Option<Vec<String>>,
+    /// New `_source.excludes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_excludes: Option<Vec<String>>,
+    /// New `_field_names.enabled`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field_names_enabled: Option<bool>,
+    /// New canonical JSON of root `_meta`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta_json: Option<String>,
     /// New `_routing.required`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing_required: Option<bool>,
@@ -2107,6 +2156,24 @@ impl MappingRootUpdate {
                 .dynamic_templates
                 .as_ref()
                 .is_some_and(|v| *v != mapping.dynamic_templates)
+            || self
+                .dynamic_templates_explicit
+                .is_some_and(|v| v != mapping.dynamic_templates_explicit)
+            || self
+                .source_includes
+                .as_ref()
+                .is_some_and(|v| *v != mapping.source_includes)
+            || self
+                .source_excludes
+                .as_ref()
+                .is_some_and(|v| *v != mapping.source_excludes)
+            || self
+                .field_names_enabled
+                .is_some_and(|v| v != mapping.field_names_enabled)
+            || self
+                .meta_json
+                .as_ref()
+                .is_some_and(|v| mapping.meta_json.as_ref() != Some(v))
             || self
                 .routing_required
                 .is_some_and(|v| v != mapping.routing_required)
@@ -2957,7 +3024,7 @@ impl ClusterState {
         }
 
         for (key, field) in &mapping.fields {
-            validate_mapping_entry(key, field, key).map_err(|reason| {
+            validate_mapping_entry(key, field, key, false).map_err(|reason| {
                 QuorixError::MapperParsing {
                     reason: reason.to_string(),
                     index: Some(name.clone()),
@@ -3235,7 +3302,22 @@ impl ClusterState {
                 dynamic_templates: root
                     .and_then(|r| r.dynamic_templates.clone())
                     .unwrap_or_else(|| existing_meta.mapping.dynamic_templates.clone()),
+                dynamic_templates_explicit: root
+                    .and_then(|r| r.dynamic_templates_explicit)
+                    .unwrap_or(existing_meta.mapping.dynamic_templates_explicit),
                 source_enabled: existing_meta.mapping.source_enabled,
+                source_includes: root
+                    .and_then(|r| r.source_includes.clone())
+                    .unwrap_or_else(|| existing_meta.mapping.source_includes.clone()),
+                source_excludes: root
+                    .and_then(|r| r.source_excludes.clone())
+                    .unwrap_or_else(|| existing_meta.mapping.source_excludes.clone()),
+                field_names_enabled: root
+                    .and_then(|r| r.field_names_enabled)
+                    .unwrap_or(existing_meta.mapping.field_names_enabled),
+                meta_json: root
+                    .and_then(|r| r.meta_json.clone())
+                    .or_else(|| existing_meta.mapping.meta_json.clone()),
                 routing_required: root
                     .and_then(|r| r.routing_required)
                     .unwrap_or(existing_meta.mapping.routing_required),
@@ -4082,7 +4164,7 @@ impl ClusterState {
             });
         }
         for (key, field) in &mapping.fields {
-            validate_mapping_entry(key, field, key).map_err(|reason| {
+            validate_mapping_entry(key, field, key, false).map_err(|reason| {
                 QuorixError::MapperParsing {
                     reason: reason.to_string(),
                     index: Some(backing_name.clone()),
@@ -4710,8 +4792,9 @@ fn validate_mapping_entry(
     key: &str,
     field: &FieldMapping,
     path: &str,
+    allow_empty: bool,
 ) -> Result<(), MappingRejectionReason> {
-    if key.is_empty() || field.name.is_empty() {
+    if !allow_empty && (key.is_empty() || field.name.is_empty()) {
         return Err(MappingRejectionReason::InvalidFieldName {
             field: path.to_owned(),
             detail: "field name must not be empty".to_owned(),
@@ -4726,9 +4809,10 @@ fn validate_mapping_entry(
             ),
         });
     }
+    let child_allow_empty = !matches!(field.field_type, FieldType::Object | FieldType::Nested);
     for (sub_key, sub_field) in &field.sub_fields {
         let sub_path = format!("{path}.{sub_key}");
-        validate_mapping_entry(sub_key, sub_field, &sub_path)?;
+        validate_mapping_entry(sub_key, sub_field, &sub_path, child_allow_empty)?;
     }
     Ok(())
 }
@@ -4747,7 +4831,7 @@ pub fn stage_mapping_group(
     let mut group_mutated = false;
 
     for incoming in &group.fields {
-        validate_mapping_entry(&incoming.name, incoming, &incoming.name)?;
+        validate_mapping_entry(&incoming.name, incoming, &incoming.name, false)?;
 
         let baseline = staged
             .get(&incoming.name)

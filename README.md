@@ -14,7 +14,7 @@
   <img alt="Rust 1.100.1" src="https://img.shields.io/badge/rust-1.100.1-orange">
 </p>
 
-> **Latest release: [1.0.4](CHANGELOG.md).** Quorix runs alone or as a [cluster](deploy/README.md) of several nodes. Read the
+> **Latest release: [1.0.6](CHANGELOG.md).** Quorix runs alone or as a [cluster](deploy/README.md) of several nodes. Read the
 > [known differences](CHANGELOG.md#known-differences) from OpenSearch before you move an application to it.
 
 Quorix is a from-scratch Rust implementation of the OpenSearch 3.10.1 REST API. It runs as one native binary
@@ -32,7 +32,7 @@ without a JVM, stores data in its own segment format, and aims to work with exis
 ## Quickstart
 
 ```bash
-docker run -d --name quorix -p 127.0.0.1:9200:9200 -v quorix-data:/var/lib/quorix/data ghcr.io/emresimseeek/quorix:1.0.4
+docker run -d --name quorix -p 127.0.0.1:9200:9200 -v quorix-data:/var/lib/quorix/data ghcr.io/emresimseeek/quorix:1.0.6
 
 curl -s localhost:9200/
 curl -s -XPOST 'localhost:9200/books/_doc/1?refresh=true' -H 'Content-Type: application/json' -d '{"title":"Rust search"}'
@@ -40,7 +40,7 @@ curl -s localhost:9200/books/_search -H 'Content-Type: application/json' -d '{"q
 ```
 
 The image is for x86_64 and arm64. Each [release](https://github.com/emresimseeek/quorix/releases) also has Linux
-binaries with checksums. To build the image yourself: `docker build -f docker/Dockerfile -t quorix:1.0.4 .`
+binaries with checksums. To build the image yourself: `docker build -f docker/Dockerfile -t quorix:1.0.6 .`
 
 Security is off by default: publish on `127.0.0.1` only. To require login add `-e plugins.security.disabled=false
 -e QUORIX_INITIAL_ADMIN_PASSWORD=<password>` plus TLS (`http.tls.cert`, `http.tls.key`); the first user is `admin`.
@@ -69,9 +69,8 @@ variables such as `-e node.name=a` do not. A node without security refuses to li
 
 Answers are compared with a real OpenSearch 3.10.1 node; most requests match, some still differ. Known gaps:
 
-- an index is not split over nodes: each copy is complete, so one node must hold the whole index
-- the same `_id` written with two routings is one document, where OpenSearch keeps two when the routings lead to different shards
-- a `slice` on a field other than `_id` splits the whole index, not each shard, and `_cat/shards` shows the index document count on every shard
+- indices created before 1.0.6 are not split over nodes until `POST /{index}/_convert_shards` is run in a cluster; on those unsplit indices, each copy is complete, the same `_id` written with two routings is one document, and `_cat/shards` shows the index document count on every shard
+- `POST /_cluster/reroute` supports `move` and `cancel`, not `allocate_*` commands yet ([#115](https://github.com/emresimseeek/quorix/issues/115))
 - index files are Quorix segments, and JVM plugins do not load
 - `histogram` aggregations cannot be sorted by a sub-aggregation
 - Painless leaves out Java classes that scripts rarely need: `Bidi`, `BreakIterator`, `Collator`, `Normalizer`, `AttributedString`,

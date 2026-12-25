@@ -34,6 +34,7 @@ pub(crate) struct CopySize {
 #[derive(Debug, Default)]
 pub(crate) struct CopySizes {
     sizes: BTreeMap<(String, NodeId), CopySize>,
+    unit_sizes: BTreeMap<(String, u32, NodeId), CopySize>,
     /// Nodes that did not answer, with the reason.
     pub failures: Vec<(NodeId, String)>,
 }
@@ -43,8 +44,15 @@ impl CopySizes {
         self.sizes.get(&(index.to_owned(), node.clone())).copied()
     }
 
+    pub(crate) fn get_shard(&self, index: &str, shard: u32, node: &NodeId) -> Option<CopySize> {
+        self.unit_sizes
+            .get(&(index.to_owned(), shard, node.clone()))
+            .copied()
+            .or_else(|| self.get(index, node))
+    }
+
     /// Size of the primary copies of `index` (each shard shows the same numbers for a whole index;
-    /// for a split index sums unique primary nodes until per-shard sizes are reported by the engine).
+    /// for a split index sums each shard's primary copy).
     pub(crate) fn primary(&self, index: &IndexView) -> CopySize {
         if !index.is_split() {
             return index
@@ -54,14 +62,11 @@ impl CopySizes {
                 .and_then(|node| self.get(&index.name, node))
                 .unwrap_or_default();
         }
-        let mut seen = Vec::new();
         let mut sum = CopySize::default();
-        for (_, alloc) in index.unit_allocations() {
+        for (unit, alloc) in index.unit_allocations() {
             if let Some(node) = &alloc.primary
-                && !seen.contains(&node)
-                && let Some(size) = self.get(&index.name, node)
+                && let Some(size) = self.get_shard(&index.name, unit, node)
             {
-                seen.push(node);
                 sum.docs += size.docs;
                 sum.deleted += size.deleted;
                 sum.store += size.store;
@@ -80,16 +85,31 @@ impl CopySizes {
                 sum.store += size.store;
             }
         }
+        for ((name, _, _), size) in &self.unit_sizes {
+            if name == index {
+                sum.docs += size.docs;
+                sum.deleted += size.deleted;
+                sum.store += size.store;
+            }
+        }
         sum
     }
 
     /// Bytes stored on one node over all indices that were asked for.
     pub(crate) fn store_on(&self, node: &NodeId) -> u64 {
-        self.sizes
+        let whole: u64 = self
+            .sizes
             .iter()
             .filter(|((_, n), _)| n == node)
             .map(|(_, size)| size.store)
-            .sum()
+            .sum();
+        let split: u64 = self
+            .unit_sizes
+            .iter()
+            .filter(|((_, _, n), _)| n == node)
+            .map(|(_, size)| size.store)
+            .sum();
+        whole.saturating_add(split)
     }
 }
 
@@ -180,6 +200,31 @@ pub(crate) fn local_sizes(engine: &SingleNodeEngine, names: &[String]) -> Vec<(S
         .collect()
 }
 
+/// Sizes of the shard units of split indices held by this node.
+pub(crate) fn local_unit_sizes(
+    engine: &SingleNodeEngine,
+    names: &[String],
+) -> Vec<(String, u32, CopySize)> {
+    let mut out = Vec::new();
+    for name in names {
+        let Ok(units) = engine.unit_copy_sizes(name) else {
+            continue;
+        };
+        for (unit, docs, deleted, store) in units {
+            out.push((
+                name.clone(),
+                unit,
+                CopySize {
+                    docs,
+                    deleted,
+                    store,
+                },
+            ));
+        }
+    }
+    out
+}
+
 /// Reads the sizes of the copies of `indices` from the nodes that hold them. This node reads its
 /// own values directly; a lone node asks nobody.
 pub(crate) async fn gather_copy_sizes(
@@ -194,23 +239,46 @@ pub(crate) async fn gather_copy_sizes(
     }
     let cluster = engine.cluster();
     let local = view.local.id.clone();
-    let mut remote: Vec<Arc<ClusterNode>> = Vec::new();
-    let mut local_names: Vec<String> = Vec::new();
+    let mut remote_whole: Vec<Arc<ClusterNode>> = Vec::new();
+    let mut remote_split: Vec<Arc<ClusterNode>> = Vec::new();
+    let mut local_whole: Vec<String> = Vec::new();
+    let mut local_split: Vec<String> = Vec::new();
+    let mut whole_names: Vec<String> = Vec::new();
+    let mut split_names: Vec<String> = Vec::new();
     for index in indices {
+        let is_split = index.is_split();
+        if is_split {
+            split_names.push(percent_encode(&index.name));
+        } else {
+            whole_names.push(percent_encode(&index.name));
+        }
         for node in index.copy_nodes() {
             if node == local {
-                local_names.push(index.name.clone());
+                let target = if is_split {
+                    &mut local_split
+                } else {
+                    &mut local_whole
+                };
+                if !target.iter().any(|n| n == &index.name) {
+                    target.push(index.name.clone());
+                }
             } else if cluster.is_clustered()
                 && let Some(n) = view.node(&node)
-                && !remote.iter().any(|r| r.id == node)
             {
-                remote.push(Arc::clone(n));
+                let target = if is_split {
+                    &mut remote_split
+                } else {
+                    &mut remote_whole
+                };
+                if !target.iter().any(|r| r.id == node) {
+                    target.push(Arc::clone(n));
+                }
             }
         }
     }
-    if !local_names.is_empty() {
+    if !local_whole.is_empty() {
         let engine = Arc::clone(engine);
-        let names = local_names;
+        let names = local_whole;
         let found = tokio::task::spawn_blocking(move || local_sizes(&engine, &names))
             .await
             .unwrap_or_default();
@@ -218,37 +286,132 @@ pub(crate) async fn gather_copy_sizes(
             result.sizes.insert((name, local.clone()), size);
         }
     }
-    if remote.is_empty() {
-        return result;
+    if !local_split.is_empty() {
+        let engine = Arc::clone(engine);
+        let names = local_split;
+        let found = tokio::task::spawn_blocking(move || local_unit_sizes(&engine, &names))
+            .await
+            .unwrap_or_default();
+        for (name, unit, size) in found {
+            result.unit_sizes.insert((name, unit, local.clone()), size);
+        }
     }
-    let names: Vec<String> = indices.iter().map(|i| percent_encode(&i.name)).collect();
-    let path = format!(
-        "/_cat/indices/{}?format=json&bytes=b&h=index,docs.count,docs.deleted,store.size",
-        names.join(",")
-    );
-    for reply in get_from_nodes(&cluster, &remote, &path, headers, FANOUT_TIMEOUT).await {
-        let rows: Result<Vec<SizeRow>, String> = reply
-            .body
-            .and_then(|body| serde_json::from_slice(&body).map_err(|err| err.to_string()));
-        match rows {
-            Ok(rows) => {
-                let number =
-                    |text: Option<String>| text.and_then(|t| t.parse::<u64>().ok()).unwrap_or(0);
-                for row in rows {
-                    let size = CopySize {
-                        docs: number(row.docs),
-                        deleted: number(row.deleted),
-                        store: number(row.store),
-                    };
-                    result
-                        .sizes
-                        .insert((row.index, reply.node.id.clone()), size);
+    if !remote_whole.is_empty() && !whole_names.is_empty() {
+        for chunk in name_chunks(&whole_names, MAX_URL_NAMES_BYTES) {
+            let path = format!(
+                "/_cat/indices/{chunk}?format=json&bytes=b&h=index,docs.count,docs.deleted,store.size"
+            );
+            for reply in
+                get_from_nodes(&cluster, &remote_whole, &path, headers, FANOUT_TIMEOUT).await
+            {
+                let rows: Result<Vec<SizeRow>, String> = reply
+                    .body
+                    .and_then(|body| serde_json::from_slice(&body).map_err(|err| err.to_string()));
+                match rows {
+                    Ok(rows) => {
+                        let number = |text: Option<String>| {
+                            text.and_then(|t| t.parse::<u64>().ok()).unwrap_or(0)
+                        };
+                        for row in rows {
+                            let size = CopySize {
+                                docs: number(row.docs),
+                                deleted: number(row.deleted),
+                                store: number(row.store),
+                            };
+                            result
+                                .sizes
+                                .insert((row.index, reply.node.id.clone()), size);
+                        }
+                    }
+                    Err(reason) => result.failures.push((reply.node.id.clone(), reason)),
                 }
             }
-            Err(reason) => result.failures.push((reply.node.id.clone(), reason)),
+        }
+    }
+    if !remote_split.is_empty() && !split_names.is_empty() {
+        for chunk in name_chunks(&split_names, MAX_URL_NAMES_BYTES) {
+            let path = format!("/{chunk}/_stats/docs,store?level=shards&ignore_unavailable=true");
+            for reply in
+                get_from_nodes(&cluster, &remote_split, &path, headers, FANOUT_TIMEOUT).await
+            {
+                let parsed: Result<serde_json::Value, String> = reply
+                    .body
+                    .and_then(|body| serde_json::from_slice(&body).map_err(|err| err.to_string()));
+                match parsed {
+                    Ok(value) => {
+                        if let Some(indices_obj) = value.get("indices").and_then(|v| v.as_object())
+                        {
+                            for (index_name, entry) in indices_obj {
+                                let Some(shards_obj) =
+                                    entry.get("shards").and_then(|v| v.as_object())
+                                else {
+                                    continue;
+                                };
+                                for (shard_key, copies) in shards_obj {
+                                    let Ok(unit) = shard_key.parse::<u32>() else {
+                                        continue;
+                                    };
+                                    let Some(copies) = copies.as_array() else {
+                                        continue;
+                                    };
+                                    for copy in copies {
+                                        let node_id = copy
+                                            .pointer("/routing/node")
+                                            .and_then(|v| v.as_str())
+                                            .and_then(|s| NodeId::new(s).ok())
+                                            .unwrap_or_else(|| reply.node.id.clone());
+                                        if node_id != reply.node.id {
+                                            continue;
+                                        }
+                                        let size = CopySize {
+                                            docs: copy
+                                                .pointer("/docs/count")
+                                                .and_then(|v| v.as_u64())
+                                                .unwrap_or(0),
+                                            deleted: copy
+                                                .pointer("/docs/deleted")
+                                                .and_then(|v| v.as_u64())
+                                                .unwrap_or(0),
+                                            store: copy
+                                                .pointer("/store/size_in_bytes")
+                                                .and_then(|v| v.as_u64())
+                                                .unwrap_or(0),
+                                        };
+                                        result
+                                            .unit_sizes
+                                            .insert((index_name.clone(), unit, node_id), size);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(reason) => result.failures.push((reply.node.id.clone(), reason)),
+                }
+            }
         }
     }
     result
+}
+
+const MAX_URL_NAMES_BYTES: usize = 2048;
+
+/// Groups encoded index names into comma-separated path segments within `max_bytes`.
+fn name_chunks(names: &[String], max_bytes: usize) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    for name in names {
+        if !current.is_empty() && current.len() + 1 + name.len() > max_bytes {
+            chunks.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push(',');
+        }
+        current.push_str(name);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
 }
 
 // ----- _cat rows ----------------------------------------------------------------------------
@@ -340,7 +503,7 @@ pub(crate) fn shard_rows(
             let node = routing.node_id.as_ref().and_then(|id| view.node(id));
             let size = match (&routing.node_id, routing.state) {
                 (Some(id), ShardState::Started | ShardState::Relocating) => {
-                    sizes.get(&index.name, id)
+                    sizes.get_shard(&index.name, routing.shard_id.as_u32(), id)
                 }
                 _ => None,
             };
@@ -637,7 +800,9 @@ pub(crate) fn recovery_rows(
             let bytes = unit(if empty {
                 0
             } else {
-                sizes.get(&index.name, &target.id).map_or(0, |s| s.store)
+                sizes
+                    .get_shard(&index.name, routing.shard_id.as_u32(), &target.id)
+                    .map_or(0, |s| s.store)
             });
             let percent = if done && !empty { "100.0%" } else { "0.0%" };
             let started = creation_millis(view, index);
@@ -1155,5 +1320,21 @@ mod tests {
         let nodes = node_rows(&view, view.nodes(), false, |b| b.to_string());
         assert_eq!(nodes[0][manager], "*");
         assert_eq!(nodes[1][manager], "-");
+    }
+
+    #[test]
+    fn name_chunks_splits_index_lists_within_byte_limit() {
+        let names = vec![
+            "idx-0001".to_owned(),
+            "idx-0002".to_owned(),
+            "idx-0003".to_owned(),
+            "idx-0004".to_owned(),
+        ];
+        assert_eq!(
+            name_chunks(&names, 17),
+            vec!["idx-0001,idx-0002", "idx-0003,idx-0004"]
+        );
+        assert_eq!(name_chunks(&names, 4), names);
+        assert!(name_chunks(&[], 16).is_empty());
     }
 }

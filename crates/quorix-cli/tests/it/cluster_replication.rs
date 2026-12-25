@@ -545,3 +545,123 @@ async fn health_follows_the_loss_and_the_return_of_a_node() {
     );
     cluster.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_shard_one_replica_under_writer_survives_hard_stop_and_rejoin() {
+    let mut cluster = Cluster::start("split-failover").await;
+    let body = r#"{"settings":{"number_of_shards":3,"number_of_replicas":1}}"#;
+    let created = cluster.http("a", "PUT", "/orders", body).await;
+    assert_eq!(created.status, 200, "{}", created.body);
+    wait_for("three split shards with two copies each", || async {
+        NAMES.iter().all(|name| {
+            cluster
+                .node(name)
+                .cluster_core()
+                .expect("core")
+                .state()
+                .index_by_name("orders")
+                .is_some_and(|meta| {
+                    meta.is_split()
+                        && meta.unit_count() == 3
+                        && meta
+                            .unit_allocations()
+                            .all(|(_, a)| a.primary.is_some() && a.in_sync.len() == 2)
+                })
+        })
+    })
+    .await;
+
+    let victim = {
+        let state = cluster.node("a").cluster_core().expect("core").state();
+        let meta = state.index_by_name("orders").expect("orders");
+        let p0 = meta.allocation.primary.clone().expect("shard 0 primary");
+        *NAMES.iter().find(|n| cluster.id(n) == p0).expect("victim")
+    };
+    let survivors = others(&cluster, victim);
+    let writers: Vec<Writer> = survivors
+        .iter()
+        .map(|name| Writer::start(cluster.node(name).local_addr(), name))
+        .collect();
+    let refs: Vec<&Writer> = writers.iter().collect();
+    wait_acked(&refs, 30).await;
+
+    cluster.stop(victim).await;
+    let victim_id = cluster.id(victim);
+    wait_for("all three shards promoted onto survivors", || async {
+        survivors.iter().all(|name| {
+            cluster
+                .node(name)
+                .cluster_core()
+                .expect("core")
+                .state()
+                .index_by_name("orders")
+                .is_some_and(|meta| {
+                    meta.unit_allocations().all(|(_, a)| {
+                        a.primary.as_ref().is_some_and(|p| *p != victim_id)
+                            && a.in_sync.iter().any(|n| *n != victim_id)
+                    })
+                })
+        })
+    })
+    .await;
+
+    let after_failover = refs.iter().map(|w| w.acked()).sum::<usize>();
+    wait_acked(&refs, after_failover + 30).await;
+
+    let mut acked = Vec::new();
+    for writer in writers {
+        acked.extend(writer.finish().await);
+    }
+
+    let check_once = |label: &str, body: &str| {
+        let json: serde_json::Value = serde_json::from_str(body).expect("search json");
+        let total = json["hits"]["total"]["value"].as_u64().expect("total");
+        assert_eq!(total as usize, acked.len(), "{label}: {json}");
+        let mut seen = std::collections::BTreeSet::new();
+        for hit in json["hits"]["hits"].as_array().expect("hits") {
+            let id = hit["_id"].as_str().expect("_id").to_owned();
+            assert!(seen.insert(id), "{label}: duplicate document in {json}");
+        }
+        for id in &acked {
+            assert!(seen.contains(id), "{label}: missing acknowledged doc {id}");
+        }
+    };
+
+    cluster
+        .http(survivors[0], "POST", "/orders/_refresh", "")
+        .await;
+    let q = serde_json::json!({"query":{"match_all":{}},"size": acked.len() + 100}).to_string();
+    let res = cluster
+        .http(survivors[0], "POST", "/orders/_search", &q)
+        .await;
+    assert_eq!(res.status, 200, "{}", res.body);
+    check_once("after failover", &res.body);
+
+    cluster.restart(victim).await;
+    cluster.wait_formed().await;
+    wait_for(
+        "all shards settled with two in-sync copies after rejoin",
+        || async {
+            NAMES.iter().all(|name| {
+                cluster
+                    .node(name)
+                    .cluster_core()
+                    .expect("core")
+                    .state()
+                    .index_by_name("orders")
+                    .is_some_and(|meta| {
+                        meta.unit_allocations().all(|(_, a)| {
+                            a.primary.is_some() && a.in_sync.len() == 2 && a.recovering.is_empty()
+                        })
+                    })
+            })
+        },
+    )
+    .await;
+    cluster.http("a", "POST", "/orders/_refresh", "").await;
+    let res_after = cluster.http(victim, "POST", "/orders/_search", &q).await;
+    assert_eq!(res_after.status, 200, "{}", res_after.body);
+    check_once("after rejoin", &res_after.body);
+
+    cluster.shutdown().await;
+}

@@ -91,7 +91,7 @@ pub(crate) fn start(
 
 /// Starts an async task with live [`TaskStatus`](quorix_search::TaskStatus) progress reporting
 /// and returns its task id. The result of `work` is kept for `GET _tasks/<id>`.
-pub(crate) fn start_async_with_progress<F, Fut>(
+pub fn start_async_with_progress<F, Fut>(
     sec: &SecurityContext,
     action: &str,
     description: String,
@@ -190,6 +190,6 @@ pub(crate) fn register_progress_guard(
 }
 
 /// The answer of a request that started a task.
-pub(crate) fn started(id: &str) -> Value {
+pub fn started(id: &str) -> Value {
     json!({ "task": id })
 }

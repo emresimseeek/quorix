@@ -15,7 +15,7 @@ use quorix_transport::config::test_support::{
 };
 use quorix_transport::{
     AdaptiveTransport, BulkWalBatch, CALL_CHUNK_BYTES, CallClass, CallPeer, EchoServerHandler,
-    NodeCallContext, NodeCallError, NodeCallRequest, NodeCallResponse, QuicConfig,
+    NodeCallContext, NodeCallError, NodeCallRequest, NodeCallResponse, Plane, QuicConfig,
     QuicServerHandler, QuicTlsConfig, QuicTransport, QuorixNetwork, SearchHitBlock,
     SegmentChunkBlock, SegmentFetchRequest, TcpTransport, TransportDnAllowlist, TransportFrame,
     TransportMode, TransportSearchRequest, body_channel,
@@ -780,4 +780,57 @@ async fn a_node_id_stays_with_the_certificate_that_first_used_it() {
         .await
         .expect("the first node keeps its id");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drop_data_connections_unless_keeps_matching_live_peer_and_drops_mismatch() {
+    let ca = make_ca();
+    let a = start(
+        Kind::Quic,
+        config("node-a", "test", ""),
+        mtls_tls(&ca, "node-a"),
+    )
+    .await;
+    let b = start(
+        Kind::Quic,
+        config("node-b", "test", ""),
+        mtls_tls(&ca, "node-b"),
+    )
+    .await;
+    a.know(&b);
+    let Transport::Quic(qt) = &a.transport else {
+        panic!("expected quic transport");
+    };
+    let echoed = finish(a.call(&b, request(CallClass::Bulk, "echo", b"keep")), 16)
+        .await
+        .expect("prime bulk connection");
+    assert_eq!(echoed, b"keep");
+    let before = b.handler.invoked.load(Ordering::Relaxed);
+    qt.drop_data_connections_unless(&b.id, "echo", Duration::from_secs(5), |bytes| {
+        bytes.is_empty()
+    })
+    .await;
+    assert_eq!(b.handler.invoked.load(Ordering::Relaxed), before + 1);
+    let echoed = finish(
+        a.call(&b, request(CallClass::Bulk, "echo", b"still-open")),
+        16,
+    )
+    .await
+    .expect("bulk call after keep");
+    assert_eq!(echoed, b"still-open");
+
+    let active_before = qt.plane_stats(Plane::Bulk).active_connections;
+    qt.drop_data_connections_unless(&b.id, "echo", Duration::from_secs(5), |_| false)
+        .await;
+    assert!(
+        qt.plane_stats(Plane::Bulk).active_connections < active_before,
+        "mismatching probe must close the pooled bulk connection"
+    );
+    let echoed = finish(
+        a.call(&b, request(CallClass::Bulk, "echo", b"reconnected")),
+        16,
+    )
+    .await
+    .expect("bulk call reconnects after drop");
+    assert_eq!(echoed, b"reconnected");
 }

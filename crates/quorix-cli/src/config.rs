@@ -526,6 +526,8 @@ pub struct NodeConfig {
     /// `plugins.security.ssl.http.enabled=false` / `http.tls.enabled=false` was set explicitly,
     /// which allows enforced security over plaintext HTTP.
     pub http_tls_opt_out: bool,
+    /// Node-level default for `action.auto_create_index`.
+    pub auto_create_index: Option<String>,
     /// Disk allocation watermarks.
     pub disk_watermarks: DiskWatermarks,
     /// Structured warnings for ignored JVM/legacy OpenSearch flags.
@@ -581,6 +583,7 @@ impl Default for NodeConfig {
             masking_salt: None,
             allow_insecure_remote: false,
             http_tls_opt_out: false,
+            auto_create_index: None,
             disk_watermarks: DiskWatermarks::default(),
             warnings: Vec::new(),
         }
@@ -1451,6 +1454,11 @@ fn apply_setting(cfg: &mut NodeConfig, key: &str, value: YamlValue) -> QuorixRes
         "transport.control_port" | "network.control_port" => {
             let s = value.as_str().unwrap_or_default();
             cfg.transport_control_port = parse_u16(key, s)?;
+        }
+        "action.auto_create_index" => {
+            let s = value.as_str().unwrap_or_default().trim();
+            quorix_http::cluster_settings::parse_auto_create_value(s)?;
+            cfg.auto_create_index = Some(s.to_owned());
         }
         "discovery.type" => {
             cfg.discovery_type = value
@@ -2598,5 +2606,16 @@ cluster.remote.east.password: s3cr3t
         assert!(!rendered.contains("reader"), "{rendered}");
         assert!(rendered.contains("cluster.remote.east.password"));
         assert!(rendered.contains("<redacted>"));
+    }
+
+    #[test]
+    fn auto_create_index_node_setting_is_validated() {
+        let cfg = NodeConfig::from_yaml_str("action.auto_create_index: false", &[])
+            .expect("parse boolean");
+        assert_eq!(cfg.auto_create_index.as_deref(), Some("false"));
+        let cfg = NodeConfig::from_yaml_str("action.auto_create_index: \"+logs-*,-*\"", &[])
+            .expect("parse pattern list");
+        assert_eq!(cfg.auto_create_index.as_deref(), Some("+logs-*,-*"));
+        assert!(NodeConfig::from_yaml_str("action.auto_create_index: \"logs-*,-\"", &[]).is_err());
     }
 }

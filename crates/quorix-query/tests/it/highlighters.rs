@@ -647,3 +647,37 @@ fn quoted_query_string_phrases_mark_only_phrase_matches() {
         ["<em>Quick</em> <em>FOX</em> <em>quick</em> <em>fox</em> QUICK"]
     );
 }
+
+#[test]
+fn unified_word_scanner_matches_jdk_apostrophe_breaks() {
+    let mut registry = AnalyzerRegistry::with_builtins();
+    let analyzer =
+        quorix_analysis::Analyzer::builder(quorix_analysis::StandardTokenizer::default())
+            .char_filter(
+                quorix_analysis::PatternReplaceCharFilter::new("['\u{2018}\u{2019}\u{02bc}-]", " ")
+                    .expect("pattern_replace"),
+            )
+            .token_filter(quorix_analysis::LowercaseTokenFilter)
+            .build();
+    registry.register_analyzer("apos_split", std::sync::Arc::new(analyzer));
+    let sec = SecurityContext::unrestricted();
+    let lookup = |field: &str| (field == "headline").then(|| ("apos_split".to_owned(), None));
+    let mut ctx = HighlightContext::without_segment(&registry, &sec);
+    ctx.field_analyzer = Some(&lookup);
+    let query = parse_query_dsl(r#"{"match":{"headline":{"query":"kai'ren","operator":"and"}}}"#)
+        .expect("query");
+    let request = parse_highlight_request(
+        r#"{"fields":{"headline":{"type":"unified","pre_tags":["<mark>"],"post_tags":["</mark>"]}},"boundary_scanner":"word","boundary_max_scan":20}"#,
+    )
+    .expect("highlight");
+
+    let right_quote =
+        highlight_field("headline", "Kai\u{2019}ren note", &query, &request, &ctx).unwrap();
+    assert_eq!(right_quote, ["<mark>Kai</mark>", "<mark>ren</mark>"]);
+
+    let ascii_apos = highlight_field("headline", "Kai'ren note", &query, &request, &ctx).unwrap();
+    assert_eq!(ascii_apos, ["<mark>Kai</mark>'<mark>ren</mark>"]);
+
+    let hyphen = highlight_field("headline", "Kai-ren note", &query, &request, &ctx).unwrap();
+    assert_eq!(hyphen, ["<mark>Kai</mark>-<mark>ren</mark>"]);
+}

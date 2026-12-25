@@ -80,6 +80,9 @@ pub const GENERATED_IDS_HEADER: &str = "x-quorix-generated-ids";
 /// Internal header marking a write whose ingest pipelines already ran before routing.
 pub const PIPELINE_DONE_HEADER: &str = "x-quorix-pipeline-done";
 
+/// Internal header allowing cluster resize copy writes into a target marked in progress.
+pub const RESIZE_COPY_HEADER: &str = "x-quorix-resize-copy";
+
 /// Progress callback invoked during in-place shard conversion: `(stage, done_units, total_units)`.
 pub type ConvertProgress = Arc<dyn Fn(&str, u32, u32) + Send + Sync>;
 

@@ -3,8 +3,9 @@
 # Every pod of the StatefulSet runs one node that is cluster manager, data and ingest node at once.
 # replicaCount is 1 (a single node, the default) or at least 3 (a cluster). Two nodes are refused:
 # a cluster of two has no majority when one of them is down. A cluster needs persistent volumes.
-# An index is not split over nodes: every copy of an index is complete, so each node needs the
-# memory and disk for every index it holds a copy of (see deploy/README.md).
+# New indices with number_of_shards > 1 are split into one engine per shard and spread over nodes
+# once every pod runs 1.0.6. Unsplit indices from before 1.0.6 stay complete per node until
+# POST /{index}/_convert_shards is run (see deploy/README.md).
 
 replicaCount: 1
 
@@ -14,7 +15,7 @@ fullnameOverride: ""
 image:
   # The released image, for x86_64 and arm64. Set your own repository here to use another one.
   repository: ghcr.io/emresimseeek/quorix
-  tag: "1.0.4"
+  tag: "1.0.6"
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
@@ -102,7 +103,7 @@ cluster:
   # soft: prefer different nodes. none: no rule.
   podAntiAffinity: hard
   topologyKey: kubernetes.io/hostname
-  # One node may be down at a time: with one replica per index two copies hold its data.
+  # One node may be down at a time: with one replica per shard or unsplit index two copies hold its data.
   podDisruptionBudget:
     enabled: true
   # StatefulSet partition for staged upgrades (see deploy/README.md); 0 updates every pod.

@@ -881,16 +881,17 @@ mod tests {
         let mut sm = QuorixRaftStateMachine::open(storage, dir)
             .await
             .expect("open");
+        let max_known = reported_placement_version(SPLIT_INDICES_ENABLED);
         let entries = VecStream(VecDeque::from([
             Ok(put_entry(1, "before")),
-            Ok(placement_entry(2, PLACEMENT_VERSION + 1)),
+            Ok(placement_entry(2, max_known + 1)),
             Ok(put_entry(3, "after")),
         ]));
         let err = sm.apply(entries).await.expect_err("must fail closed");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert_eq!(
             err.to_string(),
-            placement_version_refusal(PLACEMENT_VERSION + 1, PLACEMENT_VERSION).to_string()
+            placement_version_refusal(max_known + 1, max_known).to_string()
         );
         assert_eq!(sm.applied_index().await, 1);
         assert!(sm.get("before").await.is_some());
@@ -898,7 +899,7 @@ mod tests {
 
         // An upgraded binary replaying from index 2 applies the version and later entries cleanly.
         let retry = VecStream(VecDeque::from([
-            Ok(placement_entry(2, PLACEMENT_VERSION)),
+            Ok(placement_entry(2, max_known)),
             Ok(put_entry(3, "after")),
         ]));
         sm.apply(retry).await.expect("replays after upgrade");

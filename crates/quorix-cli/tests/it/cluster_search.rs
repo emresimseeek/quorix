@@ -601,3 +601,161 @@ async fn scroll_and_pit_shard_doc_visit_every_doc_once_across_three_nodes() {
     cluster.shutdown().await;
     stop(solo).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_shards_on_three_nodes_match_one_node_hits_scores_and_aggs() {
+    let dir = TempDir::new("split-parity-solo");
+    let mut alone = config("s", &dir, Vec::new(), Ports::default());
+    alone.initial_cluster_manager_nodes = vec!["s".to_owned()];
+    let solo = QuorixNode::start(alone).await.expect("start solo");
+    let cluster = Cluster::start("split-parity").await;
+    wait_for("solo ready", || async {
+        send(&solo, None, "GET", "/_cluster/health", "", &[])
+            .await
+            .0
+            == 200
+    })
+    .await;
+
+    let settings = json!({
+        "settings": { "number_of_shards": 3, "number_of_replicas": 0 },
+        "mappings": {
+            "properties": {
+                "t": { "type": "text" },
+                "k": { "type": "keyword" },
+                "n": { "type": "long" }
+            }
+        }
+    })
+    .to_string();
+    let one_shard_settings = json!({
+        "settings": { "number_of_shards": 1, "number_of_replicas": 0 },
+        "mappings": {
+            "properties": {
+                "t": { "type": "text" },
+                "k": { "type": "keyword" },
+                "n": { "type": "long" }
+            }
+        }
+    })
+    .to_string();
+    let mut bulk = String::new();
+    let texts = [
+        "red fox jumps",
+        "blue wolf runs",
+        "red wolf sleeps",
+        "green fox red",
+        "amber hawk flies",
+        "red hawk jumps",
+    ];
+    let keys = ["alpha", "beta", "gamma", "delta"];
+    for i in 0..48_u64 {
+        bulk.push_str(&format!("{{\"index\":{{\"_id\":\"d-{i}\"}}}}\n"));
+        bulk.push_str(
+            &json!({
+                "t": texts[(i as usize) % texts.len()],
+                "k": keys[(i as usize) % keys.len()],
+                "n": (i * 7) % 29,
+            })
+            .to_string(),
+        );
+        bulk.push('\n');
+    }
+
+    ok(&solo, None, "PUT", "/items", &settings).await;
+    ok(&solo, None, "PUT", "/items1", &one_shard_settings).await;
+    ok(&solo, None, "POST", "/items/_bulk?refresh=true", &bulk).await;
+    ok(&solo, None, "POST", "/items1/_bulk?refresh=true", &bulk).await;
+
+    ok(cluster.node("a"), None, "PUT", "/items", &settings).await;
+    wait_for("three split shards placed across three nodes", || async {
+        let state = cluster.node("a").cluster_core().expect("core").state();
+        let Some(meta) = state.index_by_name("items") else {
+            return false;
+        };
+        let nodes: std::collections::BTreeSet<_> = meta
+            .unit_allocations()
+            .filter_map(|(_, a)| a.primary.clone())
+            .collect();
+        meta.is_split()
+            && meta.unit_count() == 3
+            && meta
+                .unit_allocations()
+                .all(|(_, a)| a.primary.is_some() && a.in_sync.len() == 1)
+            && nodes.len() == 3
+    })
+    .await;
+    ok(
+        cluster.node("a"),
+        None,
+        "POST",
+        "/items/_bulk?refresh=true",
+        &bulk,
+    )
+    .await;
+
+    let query = json!({
+        "query": { "match": { "t": "red fox" } },
+        "size": 50,
+        "aggs": {
+            "by_k": { "terms": { "field": "k", "size": 10 } },
+            "n_stats": { "stats": { "field": "n" } },
+            "u_k": { "cardinality": { "field": "k" } },
+            "p_n": { "percentiles": { "field": "n", "percents": [50, 95] } }
+        }
+    })
+    .to_string();
+
+    let solo_ans = ok(&solo, None, "POST", "/items/_search", &query).await;
+    let dist_ans = ok(cluster.node("a"), None, "POST", "/items/_search", &query).await;
+    assert_eq!(dist_ans["_shards"]["total"], 3, "{dist_ans}");
+    assert_eq!(dist_ans["_shards"]["successful"], 3, "{dist_ans}");
+    assert_eq!(dist_ans["_shards"]["failed"], 0, "{dist_ans}");
+    assert_eq!(dist_ans["hits"]["total"], solo_ans["hits"]["total"]);
+    assert_eq!(dist_ans["hits"]["hits"], solo_ans["hits"]["hits"]);
+    assert_eq!(dist_ans["aggregations"], solo_ans["aggregations"]);
+
+    // With global statistics (`dfs_query_then_fetch`), three shards across three nodes also match
+    // the hits and scores of a single-shard index.
+    let dfs_solo1 = ok(
+        &solo,
+        None,
+        "POST",
+        "/items1/_search?search_type=dfs_query_then_fetch",
+        &query,
+    )
+    .await;
+    let dfs_dist = ok(
+        cluster.node("a"),
+        None,
+        "POST",
+        "/items/_search?search_type=dfs_query_then_fetch",
+        &query,
+    )
+    .await;
+    assert_eq!(dfs_dist["hits"]["total"], dfs_solo1["hits"]["total"]);
+    let hit_scores = |v: &Value| -> Vec<(String, f64)> {
+        v["hits"]["hits"]
+            .as_array()
+            .expect("hits")
+            .iter()
+            .map(|h| {
+                (
+                    h["_id"].as_str().expect("_id").to_owned(),
+                    h["_score"].as_f64().expect("_score"),
+                )
+            })
+            .collect()
+    };
+    let s1: std::collections::BTreeMap<String, f64> = hit_scores(&dfs_solo1).into_iter().collect();
+    let sd: std::collections::BTreeMap<String, f64> = hit_scores(&dfs_dist).into_iter().collect();
+    let s1_ids: BTreeSet<&String> = s1.keys().collect();
+    let sd_ids: BTreeSet<&String> = sd.keys().collect();
+    assert_eq!(s1_ids, sd_ids, "hit set diverged: {s1:?} vs {sd:?}");
+    for (id, sc1) in &s1 {
+        let scd = sd[id];
+        assert!((sc1 - scd).abs() < 1e-5, "{id}: {sc1} vs {scd}");
+    }
+    cluster.shutdown().await;
+    stop(solo).await;
+}

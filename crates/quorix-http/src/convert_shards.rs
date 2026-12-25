@@ -6,8 +6,8 @@
 //!
 //! - **Authorization:** `indices:admin/resize` on `{index}` (same role permission as `_split`,
 //!   `_shrink`, and `_clone`), plus the index rule checks applied to resize operations.
-//! - **Feature gate:** returns `400 illegal_argument_exception` while
-//!   `quorix_common::SPLIT_INDICES_ENABLED` is `false`.
+//! - **Feature gate:** enabled when `quorix_common::SPLIT_INDICES_ENABLED` is `true` (default).
+//!   Returns `400 illegal_argument_exception` if compiled with it disabled.
 //! - **Query parameters:**
 //!   - `wait_for_completion` (boolean, default `true`): when `false`, returns
 //!     `{"task":"<node>:<id>"}` immediately and runs the conversion in the background.
@@ -19,9 +19,8 @@
 //!   `shards_acknowledged` is `true` when every original in-sync copy converted cleanly, and
 //!   `false` if a copy had to be failed out to finish.
 //! - **Errors:** standard OpenSearch error envelope:
-//!   - `400` when `SPLIT_INDICES_ENABLED` is `false`, placement version 2 is not committed, the
-//!     index is closed, has `number_of_shards == 1`, is already split, or has a moving, recovering,
-//!     or converting copy.
+//!   - `400` when placement version 2 is not committed, the index is closed, has
+//!     `number_of_shards == 1`, is already split, or has a moving, recovering, or converting copy.
 //!   - `404` when the index does not exist.
 //!   - `409` when the unit-0 primary term changed during preparation.
 //!   - `503` when draining writes, flushing copies, or waiting for conversions times out.
@@ -71,7 +70,7 @@ impl SingleNodeEngine {
                 ),
             });
         }
-        units[0].stop_merges();
+        units[0].detach();
         indices.remove(&name);
         drop(indices);
         self.index_analyzers

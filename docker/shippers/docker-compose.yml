@@ -24,7 +24,7 @@ services:
       - certs:/certs
 
   quorix:
-    image: ${QUORIX_IMAGE:-quorix:1.0.4}
+    image: ${QUORIX_IMAGE:-quorix:1.0.6}
     hostname: quorix
     depends_on:
       certs:

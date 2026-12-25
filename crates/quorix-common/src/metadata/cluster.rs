@@ -75,8 +75,8 @@ pub const PLACEMENT_VERSION: u32 = 1;
 /// Nodes report it only when [`SPLIT_INDICES_ENABLED`] is on.
 pub const SHARD_PLACEMENT_VERSION: u32 = 2;
 
-/// Switch enabling split-index placement version reporting. Off for now.
-pub const SPLIT_INDICES_ENABLED: bool = false;
+/// Switch enabling split-index placement version reporting and per-shard engines for new indices.
+pub const SPLIT_INDICES_ENABLED: bool = true;
 
 /// Placement version a node reports for the given split-indices switch.
 #[must_use]

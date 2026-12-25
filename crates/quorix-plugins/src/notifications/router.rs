@@ -282,8 +282,8 @@ impl NotificationsPluginRouter {
             }
             None => error_response(
                 404,
-                "resource_not_found_exception",
-                &format!("notification config [{config_id}] not found"),
+                "status_exception",
+                &format!("NotificationConfig {config_id} not found"),
             ),
         }
     }

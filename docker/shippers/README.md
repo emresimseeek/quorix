@@ -14,7 +14,7 @@ log shippers and visualization tools against a TLS + Security-enabled Quorix
 ## Running with Docker Compose
 
 ```bash
-export QUORIX_IMAGE=quorix:1.0.4   # built with: docker build -f docker/Dockerfile -t quorix:1.0.4 .
+export QUORIX_IMAGE=quorix:1.0.6   # built with: docker build -f docker/Dockerfile -t quorix:1.0.6 .
 export QUORIX_ADMIN_PASSWORD='choose-a-password'   # becomes the password of the first admin (user: admin)
 docker compose -f docker/shippers/docker-compose.yml up --abort-on-container-exit
 ```

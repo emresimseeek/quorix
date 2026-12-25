@@ -655,6 +655,13 @@ impl<'de> QueryParser<'de> {
                 })?;
                 let val = value
                     .ok_or_else(|| this.error_at_prev("[term] query requires [value] parameter"))?;
+                if field == "_id" {
+                    // OpenSearch matches `_id` verbatim even when `case_insensitive` is set.
+                    return Ok(Query::Ids(IdsQuery {
+                        values: vec![val.as_term_string().into_owned()],
+                        boost,
+                    }));
+                }
                 if case_insensitive {
                     let s = val.as_term_string();
                     return Ok(Query::Wildcard(WildcardQuery {
@@ -663,12 +670,6 @@ impl<'de> QueryParser<'de> {
                         case_insensitive: true,
                         rewrite: RewriteMode::ConstantScore,
                         max_determinized_states: DEFAULT_MAX_DETERMINIZED_STATES,
-                        boost,
-                    }));
-                }
-                if field == "_id" {
-                    return Ok(Query::Ids(IdsQuery {
-                        values: vec![val.as_term_string().into_owned()],
                         boost,
                     }));
                 }
@@ -3591,7 +3592,11 @@ impl<'de> QueryParser<'de> {
         let mut func = ScoreFunction::default();
         self.for_each_object_field(|this, key| match key {
             "filter" => {
+                let _ = this.peek_ws();
+                let start = this.parser.offset();
                 func.filter = Some(this.parse_query_object(depth)?);
+                let end = this.parser.offset();
+                func.filter_name = extract_filter_query_name(&this.input[start..end]);
                 Ok(())
             }
             "weight" => {
@@ -6433,6 +6438,164 @@ fn sonic_err_at(input: &[u8], err: &sonic_rs::Error) -> QuorixError {
     }
 }
 
+/// Extracts the `_name` of a top-level query object slice without allocating a JSON DOM.
+///
+/// Only checks the query's own object (depth 2) and, for single-field wrappers like `term` or
+/// `range`, the field options object (depth 3), so a nested sub-query's `_name` is ignored.
+fn extract_filter_query_name(slice: &[u8]) -> Option<String> {
+    fn skip_ws(bytes: &[u8], i: &mut usize) {
+        while *i < bytes.len() && matches!(bytes[*i], b' ' | b'\t' | b'\r' | b'\n') {
+            *i += 1;
+        }
+    }
+    fn read_json_string(bytes: &[u8], i: &mut usize) -> Option<String> {
+        skip_ws(bytes, i);
+        if bytes.get(*i) != Some(&b'"') {
+            return None;
+        }
+        let start = *i;
+        *i += 1;
+        while *i < bytes.len() {
+            match bytes[*i] {
+                b'\\' => *i += 2,
+                b'"' => {
+                    *i += 1;
+                    return sonic_rs::from_slice(&bytes[start..*i]).ok();
+                }
+                _ => *i += 1,
+            }
+        }
+        None
+    }
+    fn skip_value(bytes: &[u8], i: &mut usize) -> Option<()> {
+        skip_ws(bytes, i);
+        match *bytes.get(*i)? {
+            b'"' => {
+                *i += 1;
+                while *i < bytes.len() {
+                    match bytes[*i] {
+                        b'\\' => *i += 2,
+                        b'"' => {
+                            *i += 1;
+                            return Some(());
+                        }
+                        _ => *i += 1,
+                    }
+                }
+                None
+            }
+            b'{' | b'[' => {
+                let mut depth = 0usize;
+                let mut in_str = false;
+                while *i < bytes.len() {
+                    let b = bytes[*i];
+                    *i += 1;
+                    if in_str {
+                        if b == b'\\' {
+                            *i += 1;
+                        } else if b == b'"' {
+                            in_str = false;
+                        }
+                        continue;
+                    }
+                    match b {
+                        b'"' => in_str = true,
+                        b'{' | b'[' => depth += 1,
+                        b'}' | b']' => {
+                            depth = depth.checked_sub(1)?;
+                            if depth == 0 {
+                                return Some(());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                None
+            }
+            _ => {
+                while *i < bytes.len()
+                    && !matches!(bytes[*i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+                {
+                    *i += 1;
+                }
+                Some(())
+            }
+        }
+    }
+    fn scan_object_for_name(bytes: &[u8], i: &mut usize, check_child_obj: bool) -> Option<String> {
+        skip_ws(bytes, i);
+        if bytes.get(*i) != Some(&b'{') {
+            return None;
+        }
+        *i += 1;
+        let mut found = None;
+        loop {
+            skip_ws(bytes, i);
+            match bytes.get(*i) {
+                Some(b'}') => {
+                    *i += 1;
+                    return found;
+                }
+                Some(b',') => {
+                    *i += 1;
+                    continue;
+                }
+                Some(b'"') => {}
+                _ => return found,
+            }
+            let key = read_json_string(bytes, i)?;
+            skip_ws(bytes, i);
+            if bytes.get(*i) != Some(&b':') {
+                return found;
+            }
+            *i += 1;
+            skip_ws(bytes, i);
+            if key == "_name" && found.is_none() {
+                found = read_json_string(bytes, i);
+            } else if check_child_obj && bytes.get(*i) == Some(&b'{') && found.is_none() {
+                found = scan_object_for_name(bytes, i, false);
+            } else {
+                skip_value(bytes, i)?;
+            }
+        }
+    }
+    let mut i = 0;
+    skip_ws(slice, &mut i);
+    if slice.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    let query_name = read_json_string(slice, &mut i)?;
+    skip_ws(slice, &mut i);
+    if slice.get(i) != Some(&b':') {
+        return None;
+    }
+    i += 1;
+    let single_field = matches!(
+        query_name.as_str(),
+        "term"
+            | "terms"
+            | "range"
+            | "match"
+            | "match_phrase"
+            | "match_phrase_prefix"
+            | "match_bool_prefix"
+            | "prefix"
+            | "wildcard"
+            | "regexp"
+            | "fuzzy"
+            | "geo_bounding_box"
+            | "geo_distance"
+            | "geo_polygon"
+            | "geo_shape"
+            | "shape"
+            | "xy_shape"
+            | "span_term"
+            | "terms_set"
+    );
+    scan_object_for_name(slice, &mut i, single_field)
+}
+
 #[inline]
 fn line_col_at(input: &[u8], offset: usize) -> (u32, u32) {
     let end = offset.min(input.len());
@@ -7012,6 +7175,13 @@ impl<'de> QueryParser<'de> {
                                         })?;
                                 crate::geo::GeoPoint::new(lat, lon)
                             }
+                            Some(b'n') => {
+                                self.parser.read.eat(1);
+                                self.parse_literal_after_first(b"null")?;
+                                return Err(QuorixError::IllegalArgument {
+                                    reason: format!("field [{other}] cannot be null"),
+                                });
+                            }
                             _ => self.parse_geo_point_at(depth + 1, EffectivePoint::BottomLeft)?,
                         });
                     }
@@ -7019,7 +7189,9 @@ impl<'de> QueryParser<'de> {
             }
         }
 
-        let field = field.ok_or_else(|| self.error("geo_distance requires a field"))?;
+        let field = field.ok_or_else(|| QuorixError::IllegalArgument {
+            reason: "fieldName must not be null or empty".to_owned(),
+        })?;
         let mut point = match (point, dot_lat, dot_lon) {
             (Some(p), _, _) => p,
             (None, Some(lat), Some(lon)) => crate::geo::GeoPoint::new(lat, lon),

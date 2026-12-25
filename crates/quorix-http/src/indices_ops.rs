@@ -11,15 +11,16 @@ use std::sync::Arc;
 
 use quorix_common::{
     ClusterStateDelta, FieldMapping, FieldType, IndexMetadata, IndexSettings, IndexSettingsUpdate,
-    QuorixError, QuorixResult, SHARD_PLACEMENT_VERSION, SecurityContext, SegmentUlid, ShardKey,
-    wildcard_match,
+    QuorixError, QuorixResult, SecurityContext, SegmentUlid, ShardKey, wildcard_match,
 };
-use quorix_index::{SegmentReader, render_mapping_json};
+use quorix_index::{SegmentReader, render_mapping_json_with_analyzers};
 use quorix_query::{Query, parse_query_dsl};
 use quorix_search::ScoreExplanation;
 
-use crate::engine::{RefreshPolicy, SingleNodeEngine, WriteOptions, validate_index_name};
-use crate::json_out::{write_i64, write_key, write_u64};
+use crate::engine::{
+    IndexShard, RefreshPolicy, SingleNodeEngine, WriteOptions, validate_index_name,
+};
+use crate::json_out::{write_i64, write_json_str, write_key, write_u64};
 
 /// Sentinel prefix used on `QuorixError::IllegalArgument` when rejecting ops on a closed index
 /// so [`crate::admin_handler::UnifiedHttpHandler`] can emit the exact OpenSearch
@@ -30,6 +31,8 @@ pub const INDEX_CLOSED_PREFIX: &str = "index_closed_exception: ";
 pub const INDEX_STATE_KEY: &str = "index.state";
 /// Setting value indicating a closed index.
 pub const INDEX_STATE_CLOSED: &str = "close";
+/// Private setting marking a resize target until all documents are copied.
+pub const RESIZE_IN_PROGRESS_KEY: &str = "__quorix_resize_in_progress";
 
 /// Canonical list of supported `PUT /{index}/_block/{block}` block names.
 pub const VALID_INDEX_BLOCKS: &[&str] = &[
@@ -114,8 +117,21 @@ fn check_read_block_only(meta: &IndexMetadata) -> QuorixResult<()> {
     Ok(())
 }
 
-/// Rejects if `meta` is closed or has any write-blocking flag.
-pub(crate) fn check_write_allowed(meta: &IndexMetadata) -> QuorixResult<()> {
+/// Returns `true` when `meta` is a resize target whose copy has not finished.
+#[must_use]
+pub(crate) fn has_resize_in_progress(meta: &IndexMetadata) -> bool {
+    meta.settings
+        .extra
+        .get(RESIZE_IN_PROGRESS_KEY)
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+}
+
+/// Rejects if `meta` is closed or has any write-blocking flag (allowing internal resize copy
+/// writes only while [`RESIZE_IN_PROGRESS_KEY`] is set).
+pub(crate) fn check_write_allowed_with_resize(
+    meta: &IndexMetadata,
+    allow_resize_copy: bool,
+) -> QuorixResult<()> {
     check_not_closed(meta)?;
     if has_index_block(meta, "read_only") {
         return Err(block_error(&meta.name, "5/index read-only"));
@@ -123,10 +139,15 @@ pub(crate) fn check_write_allowed(meta: &IndexMetadata) -> QuorixResult<()> {
     if has_index_block(meta, "read_only_allow_delete") {
         return Err(flood_stage_block_error(&meta.name));
     }
-    if has_index_block(meta, "write") {
+    if has_index_block(meta, "write") && !(allow_resize_copy && has_resize_in_progress(meta)) {
         return Err(block_error(&meta.name, "8/index write"));
     }
     Ok(())
+}
+
+/// Rejects if `meta` is closed or has any write-blocking flag.
+pub(crate) fn check_write_allowed(meta: &IndexMetadata) -> QuorixResult<()> {
+    check_write_allowed_with_resize(meta, false)
 }
 
 /// Rejects if `meta` has a block that refuses changes of its metadata.
@@ -161,6 +182,203 @@ pub(crate) fn check_delete_index_allowed(meta: &IndexMetadata) -> QuorixResult<(
 pub struct ForceMergeOutcome {
     pub shards_total: u64,
     pub shards_successful: u64,
+}
+
+/// One shard failure returned inside `_shards.failures` for broadcast maintenance operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ShardOpFailure {
+    pub(crate) index: String,
+    pub(crate) shard: u32,
+    pub(crate) node: String,
+    pub(crate) status: u16,
+    pub(crate) error_type: String,
+    pub(crate) reason: String,
+}
+
+/// Outcome of a broadcast shard maintenance operation (`_refresh`, `_flush`, `_forcemerge`,
+/// `_cache/clear`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct BroadcastShardsResult {
+    pub(crate) total: u64,
+    pub(crate) successful: u64,
+    pub(crate) failures: Vec<ShardOpFailure>,
+}
+
+impl BroadcastShardsResult {
+    /// Returns HTTP 200 unless at least one real shard failure occurred.
+    pub(crate) fn status_code(&self) -> hyper::StatusCode {
+        self.failures
+            .first()
+            .and_then(|f| hyper::StatusCode::from_u16(f.status).ok())
+            .unwrap_or(hyper::StatusCode::OK)
+    }
+
+    /// Writes `{"_shards":{"total":...,"successful":...,"failed":...[,"failures":[...]]}}`.
+    pub(crate) fn write_json(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(b"{\"_shards\":{\"total\":");
+        write_u64(out, self.total);
+        out.extend_from_slice(b",\"successful\":");
+        write_u64(out, self.successful);
+        out.extend_from_slice(b",\"failed\":");
+        write_u64(out, self.failures.len() as u64);
+        if !self.failures.is_empty() {
+            out.extend_from_slice(b",\"failures\":[");
+            for (i, failure) in self.failures.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                out.extend_from_slice(b"{\"shard\":");
+                write_u64(out, u64::from(failure.shard));
+                out.extend_from_slice(b",\"index\":");
+                write_json_str(out, &failure.index);
+                out.extend_from_slice(b",\"node\":");
+                write_json_str(out, &failure.node);
+                out.extend_from_slice(b",\"reason\":{\"type\":");
+                write_json_str(out, &failure.error_type);
+                out.extend_from_slice(b",\"reason\":");
+                write_json_str(out, &failure.reason);
+                out.extend_from_slice(b"}}");
+            }
+            out.push(b']');
+        }
+        out.extend_from_slice(b"}}");
+    }
+
+    /// Converts the result to a JSON value for asynchronous task results.
+    pub(crate) fn to_json(&self) -> serde_json::Value {
+        let mut out = Vec::with_capacity(96);
+        self.write_json(&mut out);
+        serde_json::from_slice(&out).unwrap_or_else(|_| {
+            serde_json::json!({
+                "_shards": {
+                    "total": self.total,
+                    "successful": self.successful,
+                    "failed": self.failures.len(),
+                }
+            })
+        })
+    }
+}
+
+/// Errors that match OpenSearch `TransportActions.isShardNotAvailableException`: the copy is not
+/// started here or disappeared, so it is skipped rather than reported as a shard failure.
+fn is_shard_not_available(err: &QuorixError) -> bool {
+    matches!(
+        err,
+        QuorixError::NoLocalCopy { .. }
+            | QuorixError::IndexNotFound { .. }
+            | QuorixError::NoShardAvailable { .. }
+    )
+}
+
+/// Runs `op` on every started (or relocating) local shard copy of `targets`. Missing or unstarted
+/// copies are skipped so one missing index never hides the results of the other indices on this
+/// node; real per-shard errors are recorded in `_shards.failures`.
+pub(crate) fn run_broadcast_shards<F>(
+    engine: &SingleNodeEngine,
+    targets: &[String],
+    primary_only: bool,
+    reject_closed: bool,
+    mut op: F,
+) -> QuorixResult<BroadcastShardsResult>
+where
+    F: FnMut(&Arc<IndexShard>) -> QuorixResult<()>,
+{
+    let view = crate::cluster_view::ClusterView::of(engine);
+    if reject_closed {
+        for name in targets {
+            if let Some(meta) = view.state.index_by_name(name) {
+                check_not_closed(meta)?;
+            }
+        }
+    }
+    let mut result = BroadcastShardsResult {
+        total: view.local_primary_total_copies(targets, primary_only),
+        successful: 0,
+        failures: Vec::new(),
+    };
+    let node_id = view.local.id.as_str().to_owned();
+    for name in targets {
+        let is_split = view
+            .state
+            .index_by_name(name)
+            .is_some_and(|meta| meta.is_split());
+        let wanted = view.started_shards_on_local(name, primary_only);
+        if matches!(wanted.as_deref(), Some([])) {
+            continue;
+        }
+        let whole_shard_ids = (!is_split).then(|| match &wanted {
+            Some(ids) => ids.clone(),
+            None => {
+                let count = view
+                    .index(name)
+                    .map_or(1, |index| index.number_of_shards.max(1));
+                (0..count).collect()
+            }
+        });
+        let units = match engine.shard_units(name) {
+            Ok(units) => units,
+            Err(err) if is_shard_not_available(&err) => continue,
+            Err(err) => {
+                let shard_ids = whole_shard_ids.unwrap_or_else(|| vec![0]);
+                for shard_id in shard_ids {
+                    result.failures.push(ShardOpFailure {
+                        index: name.clone(),
+                        shard: shard_id,
+                        node: node_id.clone(),
+                        status: err.status_code(),
+                        error_type: err.error_type().to_owned(),
+                        reason: err.formatted_reason().into_owned(),
+                    });
+                }
+                continue;
+            }
+        };
+        if let Some(shard_ids) = whole_shard_ids {
+            let Some(shard) = units.first() else {
+                continue;
+            };
+            match op(shard) {
+                Ok(()) => result.successful += shard_ids.len() as u64,
+                Err(err) if is_shard_not_available(&err) => {}
+                Err(err) => {
+                    for shard_id in shard_ids {
+                        result.failures.push(ShardOpFailure {
+                            index: name.clone(),
+                            shard: shard_id,
+                            node: node_id.clone(),
+                            status: err.status_code(),
+                            error_type: err.error_type().to_owned(),
+                            reason: err.formatted_reason().into_owned(),
+                        });
+                    }
+                }
+            }
+        } else {
+            for shard in units {
+                if let Some(allowed) = &wanted
+                    && !allowed.contains(&shard.key.shard)
+                {
+                    continue;
+                }
+                match op(&shard) {
+                    Ok(()) => result.successful += 1,
+                    Err(err) if is_shard_not_available(&err) => {}
+                    Err(err) => {
+                        result.failures.push(ShardOpFailure {
+                            index: name.clone(),
+                            shard: shard.key.shard,
+                            node: node_id.clone(),
+                            status: err.status_code(),
+                            error_type: err.error_type().to_owned(),
+                            reason: err.formatted_reason().into_owned(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(result)
 }
 
 /// Result of `indices.resolve_index`.
@@ -209,12 +427,20 @@ pub struct SegmentInfoEntry {
     pub compound: bool,
 }
 
+/// Per-shard segment summary for `GET /_segments`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShardSegmentsInfo {
+    pub shard: u32,
+    pub segments: Vec<SegmentInfoEntry>,
+}
+
 /// Per-index segment summary for `GET /_segments`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexSegmentsInfo {
     pub index: String,
     pub num_docs: u64,
     pub segments: Vec<SegmentInfoEntry>,
+    pub by_unit: Vec<ShardSegmentsInfo>,
 }
 
 /// Per-index recovery snapshot for `GET /_recovery`.
@@ -223,6 +449,7 @@ pub struct IndexRecoveryInfo {
     pub index: String,
     pub num_docs: u64,
     pub size_in_bytes: u64,
+    pub unit_bytes: BTreeMap<u32, u64>,
     pub closed: bool,
 }
 
@@ -593,6 +820,10 @@ pub(crate) fn snapshot_create_body(meta: &IndexMetadata) -> QuorixResult<ResizeB
 /// Create body of a resize target and the blocks to apply once the documents are copied.
 pub(crate) type ResizeBody = (Vec<u8>, Vec<(String, String)>);
 
+/// Prepared target index and deferred block settings returned by
+/// [`SingleNodeEngine::prepare_resize_index`].
+pub type PreparedResize = (Arc<IndexMetadata>, Vec<(String, String)>);
+
 /// The create body of the target of a resize: the mapping and settings of the source, changed by
 /// the request. The blocks of the final settings come back separately, because they are applied
 /// once the documents are copied.
@@ -674,9 +905,15 @@ fn build_resize_create_body(
     }
     let mut body = Map::new();
     body.insert("settings".into(), Value::Object(settings));
+    let (has_ds, has_dsq) = crate::templates_handler::default_search_analyzer_flags(&src.extra);
     body.insert(
         "mappings".into(),
-        serde_json::from_str(&render_mapping_json(&source_meta.mapping)?).unwrap_or(Value::Null),
+        serde_json::from_str(&render_mapping_json_with_analyzers(
+            &source_meta.mapping,
+            has_ds,
+            has_dsq,
+        )?)
+        .unwrap_or(Value::Null),
     );
     if let Some(aliases) = &request.aliases {
         body.insert("aliases".into(), aliases.clone());
@@ -979,6 +1216,7 @@ impl SingleNodeEngine {
             let opts = WriteOptions {
                 refresh: RefreshPolicy::None,
                 routing,
+                allow_resize_copy: true,
                 ..WriteOptions::default()
             };
             self.index_doc_canonical_by_name(target, Some(&id), &src, &opts)?;
@@ -987,13 +1225,16 @@ impl SingleNodeEngine {
         Ok(count)
     }
 
-    fn validate_and_transform_index(
+    /// Validates a `_shrink`, `_split`, or `_clone` request and creates the target index
+    /// without applying its copied write/read-only blocks yet so a cluster caller can populate
+    /// target shards across nodes before calling [`Self::finish_resize_blocks`].
+    pub fn prepare_resize_index(
         &self,
         source: &str,
         target: &str,
         body: &[u8],
         mode: TransformMode,
-    ) -> QuorixResult<Arc<IndexMetadata>> {
+    ) -> QuorixResult<PreparedResize> {
         validate_index_name(target)?;
         let src_meta = self.get_index_metadata(source)?;
         let request = ResizeRequest::parse(body, target)?;
@@ -1100,16 +1341,52 @@ impl SingleNodeEngine {
         }
 
         let (create_body, blocks) = build_resize_create_body(&src_meta, target_shards, &request)?;
+        let create_body = mark_resize_in_progress(create_body)?;
         let routing = (!(mode == TransformMode::Split && src_shards == 1)).then_some(src_routing);
         let clustered = self.cluster().is_clustered();
         let split_target = target_shards > 1
-            && src_meta.is_split()
-            && (!clustered || state.placement_version >= SHARD_PLACEMENT_VERSION);
+            && (mode == TransformMode::Split || src_meta.is_split())
+            && quorix_common::should_split_new_index(
+                target_shards,
+                clustered,
+                state.placement_version,
+            );
         let target_meta = if split_target {
             self.create_split_index_routed_lenient(target, &create_body, routing)?
         } else {
             self.create_index_routed_lenient(target, &create_body, routing)?
         };
+        Ok((target_meta, blocks))
+    }
+
+    /// Lifts the temporary resize marker/blocks and applies the copied write/read-only blocks
+    /// to a resized target index after its documents have been populated.
+    pub fn finish_resize_blocks(
+        &self,
+        target: &str,
+        blocks: Vec<(String, String)>,
+    ) -> QuorixResult<()> {
+        let mut update = IndexSettingsUpdate::default()
+            .remove_extra(RESIZE_IN_PROGRESS_KEY)
+            .remove_extra("index.blocks.read")
+            .remove_extra("index.blocks.write");
+        for (key, value) in blocks {
+            update = update.set_extra(key, value);
+        }
+        self.update_settings(target, update)?;
+        Ok(())
+    }
+
+    fn validate_and_transform_index(
+        &self,
+        source: &str,
+        target: &str,
+        body: &[u8],
+        mode: TransformMode,
+    ) -> QuorixResult<Arc<IndexMetadata>> {
+        let src_meta = self.get_index_metadata(source)?;
+        let (target_meta, blocks) = self.prepare_resize_index(source, target, body, mode)?;
+        let clustered = self.cluster().is_clustered();
         let cloned_directly = mode == TransformMode::Clone
             && !clustered
             && self.persistence.is_some()
@@ -1124,13 +1401,7 @@ impl SingleNodeEngine {
             let _ = self.delete_index(target);
             return Err(err);
         }
-        if !blocks.is_empty() {
-            let mut update = IndexSettingsUpdate::default();
-            for (key, value) in blocks {
-                update = update.set_extra(key, value);
-            }
-            self.update_settings(target, update)?;
-        }
+        self.finish_resize_blocks(target, blocks)?;
         Ok(target_meta)
     }
 
@@ -1955,12 +2226,14 @@ impl SingleNodeEngine {
             let index_name = units[0].name.clone();
             let mut total_docs = 0u64;
             let mut segments = Vec::new();
+            let mut by_unit = Vec::with_capacity(units.len());
             for shard in units {
                 let state = Self::lock(&shard);
+                let mut unit_segments = Vec::with_capacity(state.segments.len());
                 for seg in &state.segments {
                     let num_docs = u64::from(seg.doc_count);
                     total_docs += num_docs;
-                    segments.push(SegmentInfoEntry {
+                    let entry = SegmentInfoEntry {
                         name: format!("_{}", seg.ulid),
                         num_docs,
                         deleted_docs: 0,
@@ -1970,13 +2243,20 @@ impl SingleNodeEngine {
                         search: true,
                         version: "10.6.0".to_owned(),
                         compound: true,
-                    });
+                    };
+                    segments.push(entry.clone());
+                    unit_segments.push(entry);
                 }
+                by_unit.push(ShardSegmentsInfo {
+                    shard: shard.key.shard,
+                    segments: unit_segments,
+                });
             }
             out.push(IndexSegmentsInfo {
                 index: index_name,
                 num_docs: total_docs,
                 segments,
+                by_unit,
             });
         }
         Ok(out)
@@ -1990,6 +2270,7 @@ impl SingleNodeEngine {
             let index_name = units[0].name.clone();
             let mut num_docs = 0u64;
             let mut size_in_bytes = 0u64;
+            let mut unit_bytes = BTreeMap::new();
             let mut closed = false;
             for shard in units {
                 let state = Self::lock(&shard);
@@ -1999,12 +2280,14 @@ impl SingleNodeEngine {
                     .map(|s| u64::from(s.doc_count))
                     .sum::<u64>();
                 size_in_bytes = size_in_bytes.saturating_add(state.store_size_bytes);
+                unit_bytes.insert(shard.key.shard, state.store_size_bytes);
                 closed |= is_index_closed(&state.metadata);
             }
             out.push(IndexRecoveryInfo {
                 index: index_name,
                 num_docs,
                 size_in_bytes,
+                unit_bytes,
                 closed,
             });
         }
@@ -2089,7 +2372,7 @@ impl SingleNodeEngine {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TransformMode {
+pub enum TransformMode {
     Shrink,
     Split,
     Clone,
@@ -2115,9 +2398,73 @@ fn futures_lite_block_on_stored_sources(
     }
 }
 
+fn mark_resize_in_progress(create_body: Vec<u8>) -> QuorixResult<Vec<u8>> {
+    use serde_json::Value;
+    let mut value: Value =
+        serde_json::from_slice(&create_body).map_err(|err| QuorixError::Internal {
+            reason: format!("failed to mark resize target: {err}"),
+            caused_by: None,
+        })?;
+    let settings = value
+        .as_object_mut()
+        .and_then(|obj| obj.get_mut("settings"))
+        .and_then(Value::as_object_mut)
+        .unwrap_or_else(|| unreachable!("build_resize_create_body always emits settings object"));
+    settings.insert("index.blocks.read".to_owned(), Value::Bool(true));
+    settings.insert("index.blocks.write".to_owned(), Value::Bool(true));
+    settings.insert(
+        RESIZE_IN_PROGRESS_KEY.to_owned(),
+        Value::String("true".to_owned()),
+    );
+    serde_json::to_vec(&value).map_err(|err| QuorixError::Internal {
+        reason: format!("failed to encode resize target: {err}"),
+        caused_by: None,
+    })
+}
+
 // Keep unused imports silent if not referenced directly in all builds.
 const _: fn(&mut Vec<u8>, i64) = write_i64;
 const _: fn(&mut Vec<u8>, &str) = write_key;
 const _: fn(&mut Vec<u8>, u64) = write_u64;
 const _: fn(&IndexSettings) -> QuorixResult<()> = IndexSettings::validate;
 const _: fn(&ClusterStateDelta) -> bool = |_| true;
+
+#[cfg(test)]
+mod resize_guard_tests {
+    use super::*;
+    use quorix_common::IndexUuid;
+
+    #[test]
+    fn interrupted_resize_target_is_blocked_for_clients_and_deletable() {
+        let raw = br#"{"settings":{"index.number_of_shards":2},"mappings":{}}"#.to_vec();
+        let marked = mark_resize_in_progress(raw).expect("mark");
+        let parsed: serde_json::Value = serde_json::from_slice(&marked).expect("json");
+        assert_eq!(parsed["settings"]["index.blocks.read"], true);
+        assert_eq!(parsed["settings"]["index.blocks.write"], true);
+        assert_eq!(parsed["settings"][RESIZE_IN_PROGRESS_KEY], "true");
+
+        let mut settings = IndexSettings::new(2, 0);
+        settings
+            .extra
+            .insert("index.blocks.read".to_owned(), "true".to_owned());
+        settings
+            .extra
+            .insert("index.blocks.write".to_owned(), "true".to_owned());
+        settings
+            .extra
+            .insert(RESIZE_IN_PROGRESS_KEY.to_owned(), "true".to_owned());
+        let meta = IndexMetadata {
+            uuid: IndexUuid::from_bytes([0x61; 16]),
+            name: "dst".to_owned(),
+            settings,
+            mapping: Default::default(),
+            shards: Arc::from([]),
+            allocation: Default::default(),
+            shard_allocations: Vec::new(),
+        };
+        assert!(check_read_allowed(&meta).is_err());
+        assert!(check_write_allowed(&meta).is_err());
+        assert!(check_write_allowed_with_resize(&meta, true).is_ok());
+        assert!(check_delete_index_allowed(&meta).is_ok());
+    }
+}

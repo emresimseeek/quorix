@@ -246,6 +246,9 @@ impl QuorixNode {
         quorix_http::set_reindex_remote_allowlist(config.reindex_remote_allowlist.clone());
         engine.set_remote_cluster_allowlist(config.remote_cluster_allowlist.clone());
         engine.set_remote_cluster_credentials(config.remote_cluster_credentials.clone());
+        if let Some(ref value) = config.auto_create_index {
+            engine.set_node_auto_create_index(value.clone())?;
+        }
         for remote in config.remote_clusters.values() {
             engine.register_static_remote_cluster(remote.clone())?;
         }
@@ -1238,14 +1241,18 @@ mod bind_tests {
         engine.set_cluster(Arc::new(
             quorix_http::cluster_service::StandaloneCluster::new(node_id.clone()),
         ));
-        engine
-            .create_index(
-                "conv",
-                br#"{"settings":{"number_of_shards":2,"number_of_replicas":0}}"#,
-            )
-            .expect("create");
+        let uuid = quorix_common::IndexUuid::from_bytes([0xC1; 16]);
+        store
+            .apply_delta_sync(ClusterStateDelta::CreateIndex {
+                uuid,
+                name: "conv".to_owned(),
+                settings: quorix_common::IndexSettings::new(2, 0),
+                mapping: quorix_common::IndexMapping::default(),
+                shards: Vec::new(),
+            })
+            .expect("create legacy whole index");
+        engine.apply_cluster_state().expect("apply");
         let whole_meta = engine.get_index_metadata("conv").expect("meta");
-        let uuid = whole_meta.uuid;
         let math = ShardMath {
             routing_num_shards: whole_meta.settings.routing_num_shards,
             routing_factor: whole_meta.settings.routing_factor,

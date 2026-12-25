@@ -177,3 +177,75 @@ fn a_delete_that_settles_late_keeps_the_source_of_a_newer_write() {
         .expect("the newer document");
     assert_eq!(doc.seq_no, 1);
 }
+
+struct DetachOnBegin {
+    engine: Arc<SingleNodeEngine>,
+    uuid: IndexUuid,
+}
+
+impl crate::replication::ReplicationHook for DetachOnBegin {
+    fn begin_write(
+        &self,
+        _uuid: &IndexUuid,
+        _index: &str,
+        _wait_for_active_shards: Option<&str>,
+    ) -> QuorixResult<crate::replication::WritePermit> {
+        self.engine
+            .detach_unit_zero(self.uuid)
+            .expect("detach unit zero");
+        Ok(crate::replication::WritePermit {
+            term: 2,
+            guard: Box::new(()),
+        })
+    }
+
+    fn replicate(&self, _batch: OpBatch) -> QuorixResult<crate::replication::ShardAck> {
+        panic!("detached shard must never replicate");
+    }
+}
+
+#[test]
+fn a_detached_shard_refuses_a_write_that_waited_for_a_permit() {
+    let engine = SingleNodeEngine::new().expect("engine");
+    let uuid = engine
+        .create_index(
+            "idx",
+            br#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#,
+        )
+        .expect("index")
+        .uuid;
+    let shard = engine.shard_by_key(ShardKey::whole(uuid)).expect("shard");
+    engine
+        .set_replication_hook(Arc::new(DetachOnBegin {
+            engine: Arc::clone(&engine),
+            uuid,
+        }))
+        .expect("set hook");
+
+    let mut batch = WriteBatch::default();
+    let err = engine
+        .begin_primary_write(&mut batch, &shard, &WriteOptions::default())
+        .expect_err("detached shard must refuse writes");
+    assert!(matches!(
+        err,
+        QuorixError::Replication {
+            fault: ReplicationFault::NotPrimary,
+            ..
+        }
+    ));
+    assert!(shard.is_detached());
+    assert!(batch.permits.is_empty());
+    assert_eq!(shard.pool.live_version_map().max_seq_no().as_i64(), -1);
+
+    // Calling again after detach also refuses without calling the hook.
+    let err2 = engine
+        .begin_primary_write(&mut batch, &shard, &WriteOptions::default())
+        .expect_err("still detached");
+    assert!(matches!(
+        err2,
+        QuorixError::Replication {
+            fault: ReplicationFault::NotPrimary,
+            ..
+        }
+    ));
+}

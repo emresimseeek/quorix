@@ -1,8 +1,11 @@
 //! Builds the Lucene query tree of a parsed query from the types of its fields.
 
-use quorix_common::{FieldMapping, IndexMapping, SecurityContext};
-use quorix_index::SegmentReader;
+use quorix_common::{EffectiveLiveDocs, FieldMapping, IndexMapping, SecurityContext};
 use quorix_index::lucene_shape::Part;
+use quorix_index::{
+    BkdKeyKind, BkdNdKeyKind, SegmentReader, dequantize_lat, dequantize_lon,
+    encode_date_millis_key, encode_f64_key, encode_i64_key, encode_u64_key,
+};
 use quorix_query::dsl::{IntervalRule, IntervalsQuery, SpanQuery};
 use quorix_query::explain_parts::{
     cross_fields_terms, id_term, lower_dates, prefix_expansions, sortable_float,
@@ -25,6 +28,12 @@ const NO_PREFIX: &str =
     "No terms supplied for org.opensearch.common.lucene.search.MultiPhrasePrefixQuery";
 /// Name of the hidden field that only the documents of the request have, not nested ones.
 const ROOT_FIELD: &str = "_quorix_root";
+
+#[derive(Clone, Copy)]
+enum BkdRewrite {
+    MatchAll,
+    FieldExists,
+}
 
 /// What the tree has to know about the fields of an index: from its mapping, from a segment, or
 /// from both.
@@ -528,7 +537,24 @@ impl<'a> Fields<'a> {
                 boosted(node, q.boost)
             }
             Query::Nested(q) => {
-                let inner = Box::new(self.build(&q.query));
+                let inner = match &*q.query {
+                    Query::Range(r) if self.segment.is_some() => self
+                        .kind(&r.field)
+                        .filter(|kind| is_numeric(kind) && !kind.starts_with("date"))
+                        .and_then(|kind| self.bkd_1d_rewrite(&r.field, r, &kind, false))
+                        .map(|rw| {
+                            self.rewrite_node(
+                                rw,
+                                &r.field,
+                                unboosted(Query::Range(r.clone())),
+                                false,
+                            )
+                        })
+                        .map(|node| self.boosted(node, r.boost))
+                        .unwrap_or_else(|| self.build(&q.query)),
+                    _ => self.build(&q.query),
+                };
+                let inner = Box::new(inner);
                 boosted(
                     Node::Nested {
                         query: q.clone(),
@@ -600,6 +626,7 @@ impl<'a> Fields<'a> {
             ),
             Query::QueryString(q) => {
                 match quorix_query::parse_query_string(q, self.segments, self.sec, self.analyzers) {
+                    Ok(Query::MatchAll(m)) => boosted(Node::All(false), m.boost),
                     Ok(parsed) => self.build(&parsed),
                     Err(_) if !self.sec.is_unrestricted() => Node::Hidden,
                     Err(_) => self.other(query, format!("query_string({})", q.query)),
@@ -876,19 +903,31 @@ impl<'a> Fields<'a> {
                 let bounds = network(&text).or_else(|| parse_ip(&text).map(|ip| (ip, ip)));
                 match bounds {
                     Some((lo, hi)) => {
+                        if let Some(rw) = self.bkd_nd_ip_rewrite(&q.field, lo, hi) {
+                            return self.rewrite_node(rw, &q.field, query, false);
+                        }
                         let (index, doc_values) = ip_range(&q.field, lo, hi);
                         self.two_ways(query, &q.field, index, doc_values, false)
                     }
                     None => plain_leaf(query, format!("{}:{text}", q.field)),
                 }
             }
-            "boolean" => Node::Term {
-                field: q.field.clone(),
-                shown: Some(if text == "true" { "T" } else { "F" }.to_owned()),
-                term: text,
-                doc_freq: q.doc_freq,
-                nested: false,
-            },
+            "boolean" => {
+                if matches!(text.as_str(), "true" | "false") {
+                    Node::Term {
+                        field: q.field.clone(),
+                        shown: Some(if text == "true" { "T" } else { "F" }.to_owned()),
+                        term: text,
+                        doc_freq: q.doc_freq,
+                        nested: false,
+                    }
+                } else {
+                    Node::Nothing(format!(
+                        "failed [{}] query, caused by illegal_argument_exception:[Can't parse boolean value [{text}], expected [true] or [false]]",
+                        q.field
+                    ))
+                }
+            }
             "text" | "search_as_you_type" | "annotated_text" => Node::Term {
                 field: q.field.clone(),
                 term: text,
@@ -921,6 +960,11 @@ impl<'a> Fields<'a> {
             relation: quorix_query::RangeRelation::Intersects,
             boost: 1.0,
         };
+        if !matches!(kind, "date" | "date_nanos")
+            && let Some(rw) = self.bkd_1d_rewrite(field, &range, kind, false)
+        {
+            return self.rewrite_node(rw, field, query, false);
+        }
         match point_texts(&range, kind) {
             Some((index, doc_values)) => self.two_ways(query, field, index, doc_values, false),
             None => plain_leaf(query, format!("{field}:[]")),
@@ -960,6 +1004,11 @@ impl<'a> Fields<'a> {
     /// A range of numbers or of dates that are numbers already.
     fn points(&self, q: &RangeQuery, kind: &str) -> Node {
         let query = unboosted(Query::Range(q.clone()));
+        if matches!(kind, "date" | "date_nanos")
+            && let Some(rw) = self.bkd_1d_rewrite(&q.field, q, kind, true)
+        {
+            return self.rewrite_node(rw, &q.field, query, true);
+        }
         match point_texts(q, kind) {
             Some((index, doc_values)) => {
                 // Numbers without points have no approximation.
@@ -1002,6 +1051,9 @@ impl<'a> Fields<'a> {
                 };
                 match (bound(&q.lower, false), bound(&q.upper, true)) {
                     (Some(lo), Some(hi)) => {
+                        if let Some(rw) = self.bkd_nd_ip_rewrite(&q.field, lo, hi) {
+                            return self.rewrite_node(rw, &q.field, query, false);
+                        }
                         let (index, doc_values) = ip_range(&q.field, lo, hi);
                         self.two_ways(query, &q.field, index, doc_values, false)
                     }
@@ -1119,13 +1171,221 @@ impl<'a> Fields<'a> {
     }
 
     fn exists(&self, field: &str, query: Query) -> Node {
-        if field == "_id" {
+        if field == "_id" || (self.segment.is_some() && self.all_docs_have_field(field)) {
             return constant(Node::All(false));
         }
         if self.kind(field).is_none() && !field.starts_with('_') && !self.below_flat_object(field) {
             return Node::Nothing(NO_FIELD.to_owned());
         }
         constant(leaf(query, format!("FieldExistsQuery [field={field}]")))
+    }
+
+    fn rewrite_node(
+        &self,
+        rewrite: BkdRewrite,
+        field: &str,
+        query: Query,
+        as_constant: bool,
+    ) -> Node {
+        let node = match rewrite {
+            BkdRewrite::MatchAll => Node::All(false),
+            BkdRewrite::FieldExists => leaf(query, format!("FieldExistsQuery [field={field}]")),
+        };
+        if as_constant { constant(node) } else { node }
+    }
+
+    fn all_docs_have_field(&self, field: &str) -> bool {
+        if self.sec.has_dls() {
+            return false;
+        }
+        let Some(seg) = self.segment else {
+            return false;
+        };
+        let live = seg.effective_live_docs(self.sec);
+        if !matches!(live, EffectiveLiveDocs::AllLive { .. }) {
+            return false;
+        }
+        let max_doc = live.max_doc();
+        let Some(fid) = seg.field_id_by_name(field, self.sec) else {
+            return false;
+        };
+        seg.field_bm25_stats(fid, self.sec)
+            .is_some_and(|stats| stats.doc_count == u64::from(max_doc))
+            || seg
+                .bkd_tree(fid, self.sec)
+                .and_then(|bkd| bkd.doc_count_shortcut())
+                == Some(max_doc)
+            || seg
+                .bkd_nd(fid, self.sec)
+                .and_then(|bkd| bkd.doc_count_shortcut())
+                == Some(max_doc)
+    }
+
+    fn bkd_1d_bounds(
+        range: &RangeQuery,
+        kind: &str,
+        bkd_kind: BkdKeyKind,
+    ) -> Option<([u8; 8], [u8; 8])> {
+        match bkd_kind {
+            BkdKeyKind::I64 | BkdKeyKind::DateMillis => {
+                let (min, max) = limits(kind);
+                let lo = i64::try_from(whole(&range.lower, min, false)?).ok()?;
+                let hi = i64::try_from(whole(&range.upper, max, true)?).ok()?;
+                if lo > hi {
+                    return None;
+                }
+                let encode = if bkd_kind == BkdKeyKind::DateMillis {
+                    encode_date_millis_key
+                } else {
+                    encode_i64_key
+                };
+                Some((encode(lo), encode(hi)))
+            }
+            BkdKeyKind::U64 => {
+                let (min, max) = limits(kind);
+                let lo = u64::try_from(whole(&range.lower, min, false)?).ok()?;
+                let hi = u64::try_from(whole(&range.upper, max, true)?).ok()?;
+                if lo > hi {
+                    return None;
+                }
+                Some((encode_u64_key(lo), encode_u64_key(hi)))
+            }
+            BkdKeyKind::F64 => {
+                let lo = encode_f64_key(decimal(&range.lower, kind, false)?)?;
+                let hi = encode_f64_key(decimal(&range.upper, kind, true)?)?;
+                if lo > hi {
+                    return None;
+                }
+                Some((lo, hi))
+            }
+        }
+    }
+
+    fn bkd_1d_rewrite(
+        &self,
+        field: &str,
+        range: &RangeQuery,
+        kind: &str,
+        all_segments: bool,
+    ) -> Option<BkdRewrite> {
+        if self.sec.has_dls() {
+            return None;
+        }
+        let segs: &[&dyn SegmentReader] = if let Some(ref seg) = self.segment {
+            std::slice::from_ref(seg)
+        } else if all_segments {
+            self.segments
+        } else {
+            return None;
+        };
+        if segs.is_empty() {
+            return None;
+        }
+        let mut saw_points = false;
+        let mut all_docs = true;
+        for &seg in segs {
+            let Some(fid) = seg.field_id_by_name(field, self.sec) else {
+                all_docs = false;
+                continue;
+            };
+            let Some(bkd) = seg.bkd_tree(fid, self.sec) else {
+                all_docs = false;
+                continue;
+            };
+            let (Some(min_p), Some(max_p)) = (bkd.min_packed(), bkd.max_packed()) else {
+                return None;
+            };
+            let (lo, hi) = Self::bkd_1d_bounds(range, kind, bkd.key_kind())?;
+            if min_p < lo || max_p > hi {
+                return None;
+            }
+            saw_points = true;
+            let live = seg.effective_live_docs(self.sec);
+            if bkd.doc_count_shortcut() != Some(live.max_doc()) {
+                all_docs = false;
+            }
+        }
+        if !saw_points {
+            return None;
+        }
+        if all_docs {
+            Some(BkdRewrite::MatchAll)
+        } else if self.storage(field).1 {
+            Some(BkdRewrite::FieldExists)
+        } else {
+            None
+        }
+    }
+
+    fn bkd_nd_ip_rewrite(&self, field: &str, lo: Ip, hi: Ip) -> Option<BkdRewrite> {
+        if self.sec.has_dls() {
+            return None;
+        }
+        let seg = self.segment?;
+        let fid = seg.field_id_by_name(field, self.sec)?;
+        let bkd = seg.bkd_nd(fid, self.sec)?;
+        if bkd.key_kind() != BkdNdKeyKind::Ip {
+            return None;
+        }
+        let (min_p, max_p) = (bkd.root_min_packed()?, bkd.root_max_packed()?);
+        if min_p.len() != 16 || max_p.len() != 16 || min_p < lo.as_slice() || max_p > hi.as_slice()
+        {
+            return None;
+        }
+        let live = seg.effective_live_docs(self.sec);
+        if bkd.doc_count_shortcut() == Some(live.max_doc()) {
+            Some(BkdRewrite::MatchAll)
+        } else if self.storage(field).1 {
+            Some(BkdRewrite::FieldExists)
+        } else {
+            None
+        }
+    }
+
+    fn bkd_nd_geo_box_rewrite(
+        &self,
+        field: &str,
+        min_lat: f64,
+        max_lat: f64,
+        min_lon: f64,
+        max_lon: f64,
+    ) -> Option<BkdRewrite> {
+        if self.sec.has_dls() || min_lon > max_lon {
+            return None;
+        }
+        let seg = self.segment?;
+        let fid = seg.field_id_by_name(field, self.sec)?;
+        let bkd = seg.bkd_nd(fid, self.sec)?;
+        if bkd.key_kind() != BkdNdKeyKind::GeoPoint {
+            return None;
+        }
+        let (min_p, max_p) = (bkd.root_min_packed()?, bkd.root_max_packed()?);
+        if min_p.len() != 8 || max_p.len() != 8 {
+            return None;
+        }
+        let seg_min_lat =
+            dequantize_lat(u32::from_be_bytes([min_p[0], min_p[1], min_p[2], min_p[3]]));
+        let seg_min_lon =
+            dequantize_lon(u32::from_be_bytes([min_p[4], min_p[5], min_p[6], min_p[7]]));
+        let seg_max_lat =
+            dequantize_lat(u32::from_be_bytes([max_p[0], max_p[1], max_p[2], max_p[3]]));
+        let seg_max_lon =
+            dequantize_lon(u32::from_be_bytes([max_p[4], max_p[5], max_p[6], max_p[7]]));
+        if seg_min_lat < min_lat
+            || seg_max_lat > max_lat
+            || seg_min_lon < min_lon
+            || seg_max_lon > max_lon
+        {
+            return None;
+        }
+        let live = seg.effective_live_docs(self.sec);
+        if bkd.doc_count_shortcut() == Some(live.max_doc()) {
+            Some(BkdRewrite::MatchAll)
+        } else if self.storage(field).1 {
+            Some(BkdRewrite::FieldExists)
+        } else {
+            None
+        }
     }
 
     /// The query of the terms at one position.
@@ -1601,6 +1861,9 @@ impl<'a> Fields<'a> {
             geo_step(q.top_left.lon, 360.0, true),
             geo_step(q.bottom_right.lon, 360.0, false),
         );
+        if let Some(rw) = self.bkd_nd_geo_box_rewrite(&q.field, lat.0, lat.1, lon.0, lon.1) {
+            return self.rewrite_node(rw, &q.field, query, false);
+        }
         let index = format!(
             "{}:[{} TO {}],[{} TO {}]",
             q.field,

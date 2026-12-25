@@ -384,23 +384,50 @@ pub fn optimize_query(query: Query, stats: &dyn QueryCostStats) -> Query {
         Query::Terms(q) if q.values.is_empty() => Query::match_none(),
         Query::TermsSet(q) if q.terms.is_empty() => Query::match_none(),
         Query::Ids(q) if q.values.is_empty() => Query::match_none(),
-        Query::Match(q) if q.query.trim().is_empty() => match q.zero_terms_query {
-            crate::dsl::ZeroTermsQuery::All => Query::MatchAll(MatchAllQuery { boost: q.boost }),
-            crate::dsl::ZeroTermsQuery::None => Query::match_none(),
-        },
-        Query::MatchPhrase(q) if q.query.trim().is_empty() => match q.zero_terms_query {
-            crate::dsl::ZeroTermsQuery::All => Query::MatchAll(MatchAllQuery { boost: q.boost }),
-            crate::dsl::ZeroTermsQuery::None => Query::match_none(),
-        },
-        Query::MatchPhrasePrefix(q) if q.query.trim().is_empty() => match q.zero_terms_query {
-            crate::dsl::ZeroTermsQuery::All => Query::MatchAll(MatchAllQuery { boost: q.boost }),
-            crate::dsl::ZeroTermsQuery::None => Query::match_none(),
-        },
+        Query::Match(q) if q.field != "_id" && q.query.trim().is_empty() => {
+            match q.zero_terms_query {
+                crate::dsl::ZeroTermsQuery::All => {
+                    Query::MatchAll(MatchAllQuery { boost: q.boost })
+                }
+                crate::dsl::ZeroTermsQuery::None => Query::match_none(),
+            }
+        }
+        Query::MatchPhrase(q) if q.field != "_id" && q.query.trim().is_empty() => {
+            match q.zero_terms_query {
+                crate::dsl::ZeroTermsQuery::All => {
+                    Query::MatchAll(MatchAllQuery { boost: q.boost })
+                }
+                crate::dsl::ZeroTermsQuery::None => Query::match_none(),
+            }
+        }
+        Query::MatchPhrasePrefix(q)
+            if !matches!(
+                q.field.as_str(),
+                "_id" | "_index" | "_routing" | "_quorix_routing"
+            ) && q.query.trim().is_empty() =>
+        {
+            match q.zero_terms_query {
+                crate::dsl::ZeroTermsQuery::All => {
+                    Query::MatchAll(MatchAllQuery { boost: q.boost })
+                }
+                crate::dsl::ZeroTermsQuery::None => Query::match_none(),
+            }
+        }
         Query::MatchBoolPrefix(q) if q.query.trim().is_empty() => Query::match_none(),
-        Query::MultiMatch(q) if q.query.trim().is_empty() => match q.zero_terms_query {
-            crate::dsl::ZeroTermsQuery::All => Query::MatchAll(MatchAllQuery { boost: q.boost }),
-            crate::dsl::ZeroTermsQuery::None => Query::match_none(),
-        },
+        Query::MultiMatch(q)
+            if q.query.trim().is_empty()
+                && !q.fields.iter().any(|f| {
+                    let name = f.split_once('^').map_or(f.as_str(), |(n, _)| n);
+                    matches!(name, "_id" | "_index" | "_routing" | "_quorix_routing")
+                }) =>
+        {
+            match q.zero_terms_query {
+                crate::dsl::ZeroTermsQuery::All => {
+                    Query::MatchAll(MatchAllQuery { boost: q.boost })
+                }
+                crate::dsl::ZeroTermsQuery::None => Query::match_none(),
+            }
+        }
         Query::CombinedFields(q) if q.query.trim().is_empty() => match q.zero_terms_query {
             crate::dsl::ZeroTermsQuery::All => Query::MatchAll(MatchAllQuery { boost: q.boost }),
             crate::dsl::ZeroTermsQuery::None => Query::match_none(),
@@ -570,6 +597,7 @@ fn optimize_function_score(raw: FunctionScoreQuery, stats: &dyn QueryCostStats) 
         }
         functions.push(ScoreFunction {
             filter: func.filter,
+            filter_name: func.filter_name,
             weight: func.weight,
             kind: func.kind,
         });

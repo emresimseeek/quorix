@@ -9,6 +9,11 @@ use quorix_common::{ClusterNode, NodeId};
 use quorix_transport::AdaptiveTransport;
 
 use super::settings::resolve_host;
+use super::wire::{METHOD_PING, PingReply, decode};
+
+/// Maximum wait when probing whether an existing bulk connection already reaches a peer's new
+/// process before dropping it after a restart.
+const PEER_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Addresses are resolved again after this time, so a node that moved to a new IP is found.
 const RESOLVE_AGAIN_AFTER: Duration = Duration::from_secs(10);
@@ -107,7 +112,19 @@ impl PeerBook {
             return;
         }
         if self.restarted(node, state_version) {
-            self.transport.drop_data_connections(&node.id).await;
+            let expected = node.process_id.clone();
+            self.transport
+                .drop_data_connections_unless(
+                    &node.id,
+                    METHOD_PING,
+                    PEER_PROBE_TIMEOUT,
+                    move |bytes| {
+                        decode::<PingReply>(bytes).is_ok_and(|reply| {
+                            !expected.is_empty() && reply.node.process_id == expected
+                        })
+                    },
+                )
+                .await;
         }
         let known = self
             .inner
@@ -217,13 +234,10 @@ fn record_process(
     node: &ClusterNode,
     state_version: Option<u64>,
 ) -> bool {
-    if node.process_id.is_empty() {
-        return false;
-    }
     match processes.get_mut(&node.id) {
         Some((current, seen_ver)) => match state_version {
             Some(ver) if ver < *seen_ver => false,
-            Some(ver) if *current == node.process_id => {
+            Some(ver) if *current == node.process_id || node.process_id.is_empty() => {
                 *seen_ver = (*seen_ver).max(ver);
                 false
             }
@@ -233,7 +247,7 @@ fn record_process(
                 true
             }
             None if *seen_ver > 0 => false,
-            None if *current == node.process_id => false,
+            None if *current == node.process_id || node.process_id.is_empty() => false,
             None => {
                 current.clone_from(&node.process_id);
                 true
@@ -306,6 +320,17 @@ mod tests {
         assert_eq!(
             processes.get(&NodeId::new("b").expect("id")),
             Some(&("p3".to_owned(), 11))
+        );
+
+        // An older node reporting an empty process id transitions cleanly when upgraded.
+        let mut upgraded = HashMap::new();
+        assert!(!record_process(&mut upgraded, &make(""), Some(1)));
+        assert!(!record_process(&mut upgraded, &make(""), Some(2)));
+        assert!(record_process(&mut upgraded, &make("p1"), Some(5)));
+        assert!(!record_process(&mut upgraded, &make(""), Some(6)));
+        assert_eq!(
+            upgraded.get(&NodeId::new("b").expect("id")),
+            Some(&("p1".to_owned(), 6))
         );
     }
 }

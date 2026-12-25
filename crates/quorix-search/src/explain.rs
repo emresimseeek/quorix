@@ -404,12 +404,26 @@ impl Explainer<'_> {
             Node::HasChild { query, .. } => {
                 let mut query = query.clone();
                 query.boost = boost;
-                self.explain_join(Query::HasChild(query), &node.join_parent(), true)
+                let scored = query.score_mode != NestedScoreMode::None;
+                self.explain_join(
+                    Query::HasChild(query),
+                    &node.join_parent(),
+                    true,
+                    scored,
+                    boost,
+                )
             }
             Node::HasParent { query, .. } => {
                 let mut query = query.clone();
                 query.boost = boost;
-                self.explain_join(Query::HasParent(query), &node.join_parent(), false)
+                let scored = query.score;
+                self.explain_join(
+                    Query::HasParent(query),
+                    &node.join_parent(),
+                    false,
+                    scored,
+                    boost,
+                )
             }
             Node::Other { query, text, inner } => match self.run(query.clone()) {
                 Some(score) => {
@@ -1093,11 +1107,21 @@ impl Explainer<'_> {
                 matched_count += 1;
                 parts.push(match filter {
                     None => part,
-                    Some(filter) => ScoreExplanation::new(
-                        part.value,
-                        PRODUCT,
-                        vec![leaf(1.0, format!("match filter: {}", filter.text())), part],
-                    ),
+                    Some(filter) => {
+                        let name = function
+                            .filter_name
+                            .as_deref()
+                            .filter(|n| !n.is_empty())
+                            .map_or_else(String::new, |n| format!("(_name: {n})"));
+                        ScoreExplanation::new(
+                            part.value,
+                            PRODUCT,
+                            vec![
+                                leaf(1.0, format!("match filter{name}: {}", filter.text())),
+                                part,
+                            ],
+                        )
+                    }
                 });
             }
             let single = query.functions.len() == 1 && filters.iter().all(Option::is_none);
@@ -1156,6 +1180,7 @@ impl Explainer<'_> {
             min_score: None,
             functions: vec![ScoreFunction {
                 filter: None,
+                filter_name: None,
                 weight: None,
                 kind: Some(kind.clone()),
             }],
@@ -1355,8 +1380,9 @@ impl Explainer<'_> {
                     continue;
                 }
                 let sub = self.explain(node, 1.0);
+                let factor = if feature.is_script { 1.0 } else { boost };
                 if sub.matched {
-                    feature_values[at] = sub.explanation.value * boost;
+                    feature_values[at] = sub.explanation.value * factor;
                 }
                 details.push(ScoreExplanation::new(
                     sub.explanation.value,
@@ -1450,7 +1476,14 @@ impl Explainer<'_> {
     }
 
     /// `GlobalOrdinalsWithScoreQuery`: the document names the parent, or is the parent.
-    fn explain_join(&self, query: Query, parent: &str, parents_match: bool) -> Found {
+    fn explain_join(
+        &self,
+        query: Query,
+        parent: &str,
+        parents_match: bool,
+        scored: bool,
+        boost: f32,
+    ) -> Found {
         let parts = join_parts(self.segment, self.sec, self.doc, "").unwrap_or_default();
         let value = if parts.relation.as_deref() == Some(parent) {
             self.segment
@@ -1461,10 +1494,17 @@ impl Explainer<'_> {
         } else {
             None
         };
+        let boost_suffix = if scored && boost != 1.0 {
+            format!("^{}", float(boost))
+        } else {
+            String::new()
+        };
         match (self.run(query), value) {
-            (Some(score), Some(value)) => {
-                matched(score, format!("A match, join value {value}"), Vec::new())
-            }
+            (Some(score), Some(value)) => matched(
+                score,
+                format!("A match, join value {value}{boost_suffix}"),
+                Vec::new(),
+            ),
             (Some(score), None) => matched(score, "A match", Vec::new()),
             (None, Some(value)) => no_match(format!("Not a match, join value {value}"), Vec::new()),
             (None, None) => no_match("Not a match", Vec::new()),

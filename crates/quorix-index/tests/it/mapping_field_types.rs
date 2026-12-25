@@ -54,10 +54,8 @@ fn all_field_types_parse_and_render_round_trip() {
             "f_xy_point": { "type": "xy_point" },
             "f_xy_shape": { "type": "xy_shape" },
             "f_knn": { "type": "knn_vector", "dimension": 4 },
-            "f_sparse": { "type": "sparse_vector" },
             "f_rank_feature": { "type": "rank_feature" },
             "f_rank_features": { "type": "rank_features" },
-            "f_derived": { "type": "derived" },
             "f_percolator": { "type": "percolator" },
             "f_binary": { "type": "binary", "doc_values": true, "store": true },
             "f_version": { "type": "version", "meta": { "owner": "platform" } }

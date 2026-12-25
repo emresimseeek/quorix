@@ -23,6 +23,8 @@ pub struct Action {
     pub id: ActionId,
     /// `true` when running the action twice does the same as running it once.
     pub repeats: bool,
+    /// Per-item `require_alias` flag when present on the action line.
+    pub require_alias: Option<bool>,
 }
 
 /// What an action line says of the document id.
@@ -117,6 +119,37 @@ fn first_key(line: &str) -> Option<&str> {
     rest.get(..end)
 }
 
+fn action_bool(line: &str, key: &str) -> Option<bool> {
+    let needle = format!("\"{key}\"");
+    let (_, rest) = line.split_once(&needle)?;
+    let value = rest.trim_start().strip_prefix(':')?.trim_start();
+    if let Some(after) = value.strip_prefix("true") {
+        let end = after.as_bytes().first().copied();
+        if end.is_none_or(|b| matches!(b, b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n')) {
+            return Some(true);
+        }
+    }
+    if let Some(after) = value.strip_prefix("false") {
+        let end = after.as_bytes().first().copied();
+        if end.is_none_or(|b| matches!(b, b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n')) {
+            return Some(false);
+        }
+    }
+    if let Some(after) = value.strip_prefix("\"true\"") {
+        let end = after.as_bytes().first().copied();
+        if end.is_none_or(|b| matches!(b, b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n')) {
+            return Some(true);
+        }
+    }
+    if let Some(after) = value.strip_prefix("\"false\"") {
+        let end = after.as_bytes().first().copied();
+        if end.is_none_or(|b| matches!(b, b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n')) {
+            return Some(false);
+        }
+    }
+    None
+}
+
 /// Splits `body` into actions. `None` when the body is not a well-formed bulk body; the engine
 /// then reports the problem.
 #[must_use]
@@ -150,6 +183,7 @@ pub fn parse_actions(body: &str, path_index: Option<&str>) -> Option<Vec<Action>
             line: start..line_end,
             id: action_id(line),
             repeats,
+            require_alias: action_bool(line, "require_alias"),
             range: start..pos,
             op,
             index: index.or_else(|| path_index.map(str::to_owned)),
@@ -702,6 +736,22 @@ mod tests {
     fn a_missing_source_line_is_not_a_bulk_body() {
         assert_eq!(parse_actions("{\"index\":{}}\n", None), None);
         assert_eq!(parse_actions("{\"nope\":{}}\n{}\n", None), None);
+    }
+
+    #[test]
+    fn parse_actions_reads_require_alias() {
+        let body = concat!(
+            r#"{"index":{"_index":"a","require_alias":true}}"#,
+            "\n{}\n",
+            r#"{"index":{"_index":"b","require_alias":"false"}}"#,
+            "\n{}\n",
+            r#"{"index":{"_index":"c"}}"#,
+            "\n{}\n",
+        );
+        let actions = parse_actions(body, None).expect("parsed");
+        assert_eq!(actions[0].require_alias, Some(true));
+        assert_eq!(actions[1].require_alias, Some(false));
+        assert_eq!(actions[2].require_alias, None);
     }
 
     #[test]

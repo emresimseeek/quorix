@@ -209,6 +209,76 @@ async fn closed_and_blocked_indices_say_why() {
 }
 
 #[tokio::test]
+async fn bulk_reports_closed_and_write_blocked_indices_per_item() {
+    let node = Client::start().await;
+    for (path, body) in [
+        ("/open", json!({})),
+        (
+            "/closed-real",
+            json!({"aliases": {"closed-alias": {"is_write_index": true}}}),
+        ),
+        ("/wblock", json!({"settings": {"index.blocks.write": true}})),
+        (
+            "/roblock",
+            json!({"settings": {"index.blocks.read_only": true}}),
+        ),
+        (
+            "/roadblock",
+            json!({"settings": {"index.blocks.read_only_allow_delete": true}}),
+        ),
+    ] {
+        let (st, resp) = node.send(Method::PUT, path, body).await;
+        assert_eq!(st, StatusCode::OK, "{path}: {resp}");
+    }
+    let (st, resp) = node
+        .send(Method::POST, "/closed-real/_close", Value::Null)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+
+    let payload = [
+        r#"{"index":{"_index":"open","_id":"1"}}"#,
+        r#"{"a":1}"#,
+        r#"{"index":{"_index":"closed-alias","_id":"2"}}"#,
+        r#"{"a":2}"#,
+        r#"{"index":{"_index":"wblock","_id":"3"}}"#,
+        r#"{"a":3}"#,
+        r#"{"index":{"_index":"roblock","_id":"4"}}"#,
+        r#"{"a":4}"#,
+        r#"{"index":{"_index":"roadblock","_id":"5"}}"#,
+        r#"{"a":5}"#,
+    ]
+    .join("\n")
+        + "\n";
+    let (status, body) = node.0.call("POST", "/_bulk", &payload).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["errors"], json!(true), "{body}");
+    assert_eq!(body["items"][0]["index"]["status"], json!(201));
+    let closed = &body["items"][1]["index"];
+    assert_eq!(closed["_index"], json!("closed-alias"));
+    assert_eq!(closed["status"], json!(400));
+    assert_eq!(closed["error"]["type"], json!("index_closed_exception"));
+    assert_eq!(closed["error"]["index"], json!("closed-real"));
+    assert_eq!(body["items"][2]["index"]["status"], json!(403));
+    assert_eq!(
+        body["items"][2]["index"]["error"]["type"],
+        json!("cluster_block_exception")
+    );
+    assert_eq!(body["items"][3]["index"]["status"], json!(403));
+    assert_eq!(
+        body["items"][3]["index"]["error"]["type"],
+        json!("cluster_block_exception")
+    );
+    assert_eq!(body["items"][4]["index"]["status"], json!(429));
+    assert_eq!(
+        body["items"][4]["index"]["error"]["type"],
+        json!("cluster_block_exception")
+    );
+    let (get_st, get_body) = node.send(Method::GET, "/open/_doc/1", Value::Null).await;
+    assert_eq!(get_st, StatusCode::OK, "{get_body}");
+    node.0.shutdown().await;
+}
+
+#[tokio::test]
 async fn contradicting_requests_are_refused() {
     let node = Client::start().await;
     node.send(

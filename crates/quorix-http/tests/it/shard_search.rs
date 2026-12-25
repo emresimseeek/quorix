@@ -387,13 +387,14 @@ async fn single_unit_and_five_units_match_totals_sorts_aggs_and_pages() {
 async fn per_unit_bm25_scores_match_hand_computed_values_and_dfs_matches_single_unit() {
     let node = start_node().await;
     node.engine.enable_multi_shard_for_test("scored_split");
-    let create = r#"{"settings":{"number_of_shards":3,"number_of_replicas":0},"mappings":{"properties":{"body":{"type":"text"}}}}"#;
+    let create_split = r#"{"settings":{"number_of_shards":3,"number_of_replicas":0},"mappings":{"properties":{"body":{"type":"text"}}}}"#;
+    let create_whole = r#"{"settings":{"number_of_shards":1,"number_of_replicas":0},"mappings":{"properties":{"body":{"type":"text"}}}}"#;
     assert_eq!(
-        node.send("PUT", "/scored_split", create).await.0,
+        node.send("PUT", "/scored_split", create_split).await.0,
         StatusCode::OK
     );
     assert_eq!(
-        node.send("PUT", "/scored_whole", create).await.0,
+        node.send("PUT", "/scored_whole", create_whole).await.0,
         StatusCode::OK
     );
 

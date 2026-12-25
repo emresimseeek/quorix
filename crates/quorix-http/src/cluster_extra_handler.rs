@@ -506,7 +506,10 @@ fn op_cluster_state(
             let sec = &ctx.security_context;
             if engine.may_search(sec, name) {
                 let mapping = engine.visible_mapping(sec, meta);
-                let mapping_json = quorix_index::render_mapping_json(&mapping)?;
+                let (has_ds, has_dsq) =
+                    crate::templates_handler::default_search_analyzer_flags(&meta.settings.extra);
+                let mapping_json =
+                    quorix_index::render_mapping_json_with_analyzers(&mapping, has_ds, has_dsq)?;
                 // OpenSearch keeps the mapping below its type name `_doc`.
                 if mapping_json == "{}" {
                     out.extend_from_slice(b"{}");

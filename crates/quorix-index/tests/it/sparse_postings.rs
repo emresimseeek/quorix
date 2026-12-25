@@ -183,16 +183,18 @@ fn sparse_weight_qseg_round_trip_byte1_and_byte2_and_backward_compat() {
 
 #[test]
 fn mapping_and_dwpt_validate_rank_features_and_sparse_vector() {
-    let mapping = parse_mapping_body(
+    let mapping = quorix_index::parse_create_index_mapping_lenient(
         "idx",
         br#"{
-            "properties": {
-                "features": { "type": "rank_features" },
-                "embedding": { "type": "sparse_vector" }
+            "mappings": {
+                "properties": {
+                    "features": { "type": "rank_features" },
+                    "embedding": { "type": "sparse_vector" }
+                }
             }
         }"#,
     )
-    .expect("parse mapping");
+    .expect("parse legacy sparse_vector mapping");
     let engine = MappingEngine::new();
 
     // Valid sparse objects succeed.

@@ -86,6 +86,9 @@ fn defaults_of(field_type: &str) -> Option<Value> {
             "null_value": null,
             "meta": {},
         }),
+        "geo_point" => json!({
+            "boost": 1.0,
+        }),
         _ => return None,
     })
 }

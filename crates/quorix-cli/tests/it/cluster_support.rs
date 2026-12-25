@@ -554,11 +554,13 @@ impl Cluster {
     /// raises terms, which must not happen in the middle of a test.
     pub async fn wait_formed(&self) {
         let count = self.alive().len();
+        let wanted_placement =
+            quorix_common::reported_placement_version(quorix_common::SPLIT_INDICES_ENABLED);
         wait_for("all running nodes present in every state", || async {
             self.alive().iter().all(|via| {
                 let state = self.node(via).cluster_core().expect("core").state();
                 formed(self.node(via), count)
-                    && state.placement_version > 0
+                    && state.placement_version >= wanted_placement
                     && self.alive().iter().all(|name| {
                         let own = self.node(name).cluster_core().expect("core").describe();
                         state

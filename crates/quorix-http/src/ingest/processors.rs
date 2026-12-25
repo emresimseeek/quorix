@@ -342,6 +342,24 @@ fn parse_single_processor_entry(
             "processors list cannot be empty",
         ));
     }
+    // OpenSearch's RemoveProcessor validates `field`/`exclude_field` without rejecting unknown
+    // parameters first, so check that requirement before `config::check_params`.
+    if kind_name == "remove" {
+        let field = params
+            .get("field")
+            .filter(|v| !matches!(v, IngestValue::Null));
+        let exclude = params
+            .get("exclude_field")
+            .filter(|v| !matches!(v, IngestValue::Null));
+        if field.is_some() == exclude.is_some() {
+            return Err(ConfigError::property(
+                kind_name,
+                tag.as_deref(),
+                "field",
+                "either field or exclude_field must be set",
+            ));
+        }
+    }
     config::check_params(kind_name, tag.as_deref(), params)?;
     validate_processor_params(kind_name, tag.as_deref(), params)?;
 
@@ -1285,7 +1303,12 @@ fn execute_single_processor(
         }
         "fail" => {
             let msg = doc.render_template(require_str(p, "message", "fail")?);
-            Err(QuorixError::Generic { reason: msg })
+            Err(QuorixError::Typed {
+                status: 400,
+                error_type: "fail_processor_exception".to_owned(),
+                reason: msg,
+                caused_by: None,
+            })
         }
         "foreach" => proc_foreach(p, doc, lookup, depth),
         "pipeline" => Ok(()),
@@ -2134,12 +2157,19 @@ fn convert_value(val: IngestValue, ty: &str) -> QuorixResult<IngestValue> {
         };
         let n = parsed.map(|n| if neg { -n } else { n });
         let fits = n.filter(|n| long || i32::try_from(*n).is_ok());
-        fits.map(IngestValue::Int).ok_or_else(|| {
-            illegal(format!(
-                "unable to convert [{text}] to {}",
-                if long { "long" } else { "integer" }
-            ))
-        })
+        fits.map(IngestValue::Int)
+            .ok_or_else(|| QuorixError::Typed {
+                status: 400,
+                error_type: "illegal_argument_exception".to_owned(),
+                reason: format!(
+                    "unable to convert [{text}] to {}",
+                    if long { "long" } else { "integer" }
+                ),
+                caused_by: Some(Box::new(quorix_common::CausedBy::new(
+                    "number_format_exception",
+                    format!("For input string: \"{text}\""),
+                ))),
+            })
     };
     match ty {
         "integer" => whole(false),
@@ -2148,12 +2178,28 @@ fn convert_value(val: IngestValue, ty: &str) -> QuorixResult<IngestValue> {
             .trim()
             .parse::<f32>()
             .map(|f| IngestValue::Float(f64::from(f)))
-            .map_err(|_| illegal(format!("unable to convert [{text}] to float"))),
+            .map_err(|_| QuorixError::Typed {
+                status: 400,
+                error_type: "illegal_argument_exception".to_owned(),
+                reason: format!("unable to convert [{text}] to float"),
+                caused_by: Some(Box::new(quorix_common::CausedBy::new(
+                    "number_format_exception",
+                    format!("For input string: \"{text}\""),
+                ))),
+            }),
         "double" => text
             .trim()
             .parse::<f64>()
             .map(IngestValue::Float)
-            .map_err(|_| illegal(format!("unable to convert [{text}] to double"))),
+            .map_err(|_| QuorixError::Typed {
+                status: 400,
+                error_type: "illegal_argument_exception".to_owned(),
+                reason: format!("unable to convert [{text}] to double"),
+                caused_by: Some(Box::new(quorix_common::CausedBy::new(
+                    "number_format_exception",
+                    format!("For input string: \"{text}\""),
+                ))),
+            }),
         "string" => Ok(IngestValue::Str(text)),
         "boolean" => match text.to_ascii_lowercase().as_str() {
             "true" => Ok(IngestValue::Bool(true)),
@@ -2326,7 +2372,12 @@ fn append_java_replacement(
                     }
                 }
                 if g >= group_count {
-                    return Err(illegal(format!("No group {g}")));
+                    return Err(QuorixError::Typed {
+                        status: 400,
+                        error_type: "index_out_of_bounds_exception".to_owned(),
+                        reason: format!("No group {g}"),
+                        caused_by: None,
+                    });
                 }
                 if let Some(m) = caps.get(g) {
                     out.push_str(m.as_str());
@@ -2543,7 +2594,8 @@ fn proc_json(p: &BTreeMap<String, IngestValue>, doc: &mut IngestDoc) -> QuorixRe
         Some(IngestValue::Null) => "null".to_owned(),
         Some(v) => v.to_string_value(),
     };
-    let parsed = parse_ingest_value(raw.as_bytes(), true)?;
+    let parsed = parse_ingest_value(raw.as_bytes(), true)
+        .map_err(|e| illegal(e.formatted_reason().into_owned()))?;
     if add_to_root {
         let IngestValue::Object(map) = parsed else {
             return Err(illegal("cannot add non-map fields to root of document"));
@@ -2971,5 +3023,95 @@ mod tests {
         );
         assert_eq!(cond_ptr, cond_ptr_after);
         assert_eq!(script_ptr, script_ptr_after);
+    }
+
+    #[test]
+    fn ingest_error_types_causes_and_remove_check_order() {
+        let mut doc = IngestDoc::from_json_source(
+            "i",
+            Some("1".to_owned()),
+            None,
+            br#"{"s":"abc","u":"ABC","f":1.5}"#,
+        )
+        .unwrap();
+
+        let mut cp = BTreeMap::new();
+        cp.insert("field".to_owned(), IngestValue::Str("f".to_owned()));
+        cp.insert("type".to_owned(), IngestValue::Str("integer".to_owned()));
+        let conv_env = proc_convert(&cp, &mut doc).unwrap_err().to_envelope();
+        assert_eq!(
+            conv_env
+                .error
+                .caused_by
+                .as_deref()
+                .map(|c| c.error_type.as_str()),
+            Some("number_format_exception")
+        );
+
+        let mut gp = BTreeMap::new();
+        gp.insert("field".to_owned(), IngestValue::Str("s".to_owned()));
+        gp.insert("pattern".to_owned(), IngestValue::Str("b".to_owned()));
+        gp.insert("replacement".to_owned(), IngestValue::Str("$1".to_owned()));
+        assert_eq!(
+            proc_gsub(&gp, &mut doc)
+                .unwrap_err()
+                .to_envelope()
+                .error
+                .error_type,
+            "index_out_of_bounds_exception"
+        );
+
+        let mut jp = BTreeMap::new();
+        jp.insert("field".to_owned(), IngestValue::Str("u".to_owned()));
+        assert_eq!(
+            proc_json(&jp, &mut doc)
+                .unwrap_err()
+                .to_envelope()
+                .error
+                .error_type,
+            "illegal_argument_exception"
+        );
+
+        let mut fp = BTreeMap::new();
+        fp.insert("message".to_owned(), IngestValue::Str("boom".to_owned()));
+        let fail_cfg = parse_processor_config(&IngestValue::Object(BTreeMap::from([(
+            "fail".to_owned(),
+            IngestValue::Object(fp),
+        )])))
+        .unwrap();
+        let (_, fail_res) = execute_pipeline_traced(
+            &PipelineDef {
+                id: "p".to_owned(),
+                description: None,
+                version: None,
+                processors: vec![fail_cfg],
+                on_failure: vec![],
+            },
+            &mut doc,
+            &|_| None,
+            None,
+            false,
+            0,
+        );
+        assert_eq!(
+            fail_res.unwrap_err().to_envelope().error.error_type,
+            "fail_processor_exception"
+        );
+
+        let mut rp = BTreeMap::new();
+        rp.insert(
+            "field_pattern".to_owned(),
+            IngestValue::Array(vec![IngestValue::Str("a*".to_owned())]),
+        );
+        let err = parse_processor_config(&IngestValue::Object(BTreeMap::from([(
+            "remove".to_owned(),
+            IngestValue::Object(rp),
+        )])))
+        .unwrap_err();
+        assert_eq!(err.property.as_deref(), Some("field"));
+        assert_eq!(
+            err.reason,
+            "[field] either field or exclude_field must be set"
+        );
     }
 }

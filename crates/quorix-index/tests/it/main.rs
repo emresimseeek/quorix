@@ -11,6 +11,7 @@ mod doc_values_sorted_keyword;
 mod dwpt_indexing;
 mod dynamic_mapping;
 mod dynamic_mapping_rules;
+mod faults_mapping;
 mod float_precision_codecs;
 mod geo_point_corners;
 mod id_primary_index;

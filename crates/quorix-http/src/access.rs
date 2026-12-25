@@ -512,6 +512,7 @@ fn authorize_body(
             let index = ctx.matched.param("index").unwrap_or_default();
             engine.check_no_index_rules(sec, index, "Resize")?;
             let target = ctx.matched.param("target").unwrap_or_default();
+            engine.check_no_index_rules(sec, target, "Resize")?;
             sec.check_index(CREATE_INDEX, &[target])
         }
         "indices.convert_shards" => {
@@ -927,5 +928,80 @@ impl SingleNodeEngine {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod resize_access_tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use quorix_common::{AccessPolicy, DlsFilter, FlsPolicy, IndexRules};
+
+    #[derive(Debug)]
+    struct TestPolicy {
+        target_fls: bool,
+    }
+
+    impl AccessPolicy for TestPolicy {
+        fn allows_cluster(&self, _action: &str) -> bool {
+            false
+        }
+
+        fn allows_index(&self, action: &str, names: &[&str]) -> bool {
+            (action == "indices:admin/resize" && names.contains(&"src"))
+                || (action == CREATE_INDEX && names.contains(&"dst"))
+        }
+
+        fn index_rules(&self, names: &[&str]) -> IndexRules {
+            if self.target_fls && names.contains(&"dst") {
+                IndexRules {
+                    dls: DlsFilter::Unrestricted,
+                    fls: FlsPolicy::Include(vec!["title".to_owned()]),
+                    masking: Vec::new(),
+                }
+            } else {
+                IndexRules::default()
+            }
+        }
+
+        fn has_rules(&self) -> bool {
+            self.target_fls
+        }
+    }
+
+    fn split_ctx(target_fls: bool) -> HttpRequestContext {
+        let matched = crate::server::MatchedRoute::from_route_match(
+            crate::router::PriorityDfaRouter::new()
+                .match_route(crate::router::HttpMethod::Post, "/src/_split/dst")
+                .expect("split route"),
+        );
+        let mut ctx =
+            crate::server::test_request_context(hyper::Method::POST, "/src/_split/dst", matched);
+        ctx.security_context =
+            SecurityContext::unrestricted().with_access(Arc::new(TestPolicy { target_fls }));
+        ctx
+    }
+
+    #[test]
+    fn resize_refuses_target_with_dls_fls_and_allows_without_bulk() {
+        let engine = SingleNodeEngine::new().expect("engine");
+        engine
+            .create_index(
+                "src",
+                br#"{"settings":{"number_of_shards":1,"number_of_replicas":0}}"#,
+            )
+            .expect("src");
+
+        let mut allowed = split_ctx(false);
+        authorize(&engine, &mut allowed).expect("resize without bulk right should be authorized");
+
+        let mut target_fls = split_ctx(true);
+        let err = authorize(&engine, &mut target_fls).expect_err("target FLS must be refused");
+        assert!(
+            err.to_string()
+                .contains("Resize is not supported when FLS or DLS or Fieldmasking is activated"),
+            "{err}"
+        );
     }
 }

@@ -106,7 +106,7 @@ async fn create_update_and_template_validate_setting_values() {
         ),
         (
             json!({"settings": {"version.created": 5}}),
-            "validation_exception",
+            "illegal_argument_exception",
             "private index setting [index.version.created] can not be set explicitly",
         ),
         (
@@ -176,6 +176,55 @@ async fn create_update_and_template_validate_setting_values() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{resp}");
+    assert_eq!(
+        resp["error"]["type"].as_str(),
+        Some("illegal_argument_exception"),
+        "{resp}"
+    );
+    assert!(
+        resp["error"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("must be >= 1"),
+        "{resp}"
+    );
+
+    // Valid value on a static setting fails as non-dynamic on an open index.
+    let (status, resp) = send(
+        &n,
+        Method::PUT,
+        "/sv_upd/_settings",
+        json!({"number_of_shards": 2}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{resp}");
+    assert_eq!(
+        resp["error"]["type"].as_str(),
+        Some("illegal_argument_exception"),
+        "{resp}"
+    );
+    assert!(
+        resp["error"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Can't update non dynamic settings"),
+        "{resp}"
+    );
+
+    // Another static setting with a bad value also fails value validation first.
+    let (status, resp) = send(
+        &n,
+        Method::PUT,
+        "/sv_upd/_settings",
+        json!({"number_of_routing_shards": 0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{resp}");
+    assert_eq!(
+        resp["error"]["type"].as_str(),
+        Some("illegal_argument_exception"),
+        "{resp}"
+    );
     assert!(
         resp["error"]["reason"]
             .as_str()

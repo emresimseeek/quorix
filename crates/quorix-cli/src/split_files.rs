@@ -913,10 +913,15 @@ fn verify_source_wal_flushed(source_dir: &Path, commit: &CommitMeta) -> QuorixRe
         reader.replay_segment_reader(wal_gen, &mut file)?;
     }
     let replay = reader.finish();
-    if !replay.is_clean() {
-        return Err(corruption(
-            "source WAL is truncated or has an incomplete continuation chain".to_owned(),
-        ));
+    if !replay.is_clean_or_recycled_eof() {
+        let detail = replay
+            .truncation
+            .as_ref()
+            .map(|t| format!(" (gen {} offset {}: {})", t.wal_gen, t.offset, t.reason))
+            .unwrap_or_default();
+        return Err(corruption(format!(
+            "source WAL is truncated or has an incomplete continuation chain{detail}"
+        )));
     }
     for rec in replay.records() {
         if rec.op_type != WalOpType::Mapping && rec.seq_no.as_i64() > commit.max_seq_no.as_i64() {
@@ -1217,10 +1222,11 @@ pub fn reconcile_disk_layout(
                 .all(|(_, alloc)| alloc.in_sync.contains(me) && alloc.converting.contains(me));
             if all_converting {
                 LayoutAction::ConvertLocal
-            } else if !meta.allocation.in_sync.contains(me)
-                && meta.allocation.primary.as_ref() != Some(me)
+            } else if meta
+                .unit_allocations()
+                .all(|(_, alloc)| !alloc.in_sync.contains(me) && alloc.primary.as_ref() != Some(me))
             {
-                // Deleting requires proof that this node holds no authoritative copy of unit 0.
+                // Deleting requires proof that this node holds no authoritative copy of any unit.
                 LayoutAction::DiscardAndRecover
             } else {
                 LayoutAction::RefuseMissingSplitMarker
@@ -1492,5 +1498,40 @@ mod tests {
             split_shard_files(&index_dir.join("0"), opts),
             Err(QuorixError::StorageCorruption { .. })
         ));
+    }
+
+    #[test]
+    fn reconcile_keeps_whole_copy_when_node_holds_only_non_zero_split_unit() {
+        let uuid = IndexUuid::from_bytes([0x51; 16]);
+        let a = quorix_common::NodeId::new("a").expect("id");
+        let b = quorix_common::NodeId::new("b").expect("id");
+        let meta = quorix_common::IndexMetadata {
+            uuid,
+            name: "s".to_owned(),
+            settings: quorix_common::IndexSettings::new(2, 0),
+            mapping: Default::default(),
+            shards: std::sync::Arc::from([]),
+            allocation: quorix_common::IndexAllocation {
+                primary_term: 1,
+                primary: Some(a.clone()),
+                in_sync: vec![a.clone()],
+                ..Default::default()
+            },
+            shard_allocations: vec![quorix_common::IndexAllocation {
+                primary_term: 1,
+                primary: Some(b.clone()),
+                in_sync: vec![b.clone()],
+                ..Default::default()
+            }],
+        };
+        assert_eq!(
+            reconcile_disk_layout(DiskShardLayout::Whole, &meta, &b),
+            LayoutAction::RefuseMissingSplitMarker
+        );
+        let c = quorix_common::NodeId::new("c").expect("id");
+        assert_eq!(
+            reconcile_disk_layout(DiskShardLayout::Whole, &meta, &c),
+            LayoutAction::DiscardAndRecover
+        );
     }
 }

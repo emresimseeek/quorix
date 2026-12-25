@@ -448,8 +448,8 @@ fn null_value_accepts_numbers_strings_and_booleans_and_keeps_the_sent_json_type(
     assert!(props["qty"]["null_value"].is_i64());
     assert_eq!(props["flag"]["null_value"], serde_json::json!(true));
     assert_eq!(props["tag"]["null_value"], serde_json::json!("NONE"));
-    // Sent as a string, returned as a string even though the field is numeric.
-    assert_eq!(props["ratio"]["null_value"], serde_json::json!("2.5"));
+    // Numeric fields coerce string null_value to the field's numeric type.
+    assert_eq!(props["ratio"]["null_value"], serde_json::json!(2.5));
     // A float sent as `1.0` stays a float; an integer sent as `1` stays an integer.
     assert!(props["whole"]["null_value"].is_f64());
     assert_eq!(props["whole"]["null_value"].to_string(), "1.0");
@@ -481,4 +481,152 @@ fn null_value_accepts_numbers_strings_and_booleans_and_keeps_the_sent_json_type(
     assert_eq!(value_of("qty"), Some(MappedValue::Long(7)));
     assert_eq!(value_of("flag"), Some(MappedValue::Boolean(true)));
     assert_eq!(value_of("ratio"), Some(MappedValue::Double(2.5)));
+}
+
+#[test]
+fn dynamic_template_raw_mapping_and_object_rejection() {
+    let mapping = parse_mapping_body(
+        "items",
+        br#"{
+            "dynamic_templates": [
+                {"copy_text": {"path_match": "extra.*", "mapping": {"type": "keyword", "copy_to": "all_text"}}},
+                {"objects": {"path_match": "extra.*", "match_mapping_type": "object", "mapping": {"type": "object", "dynamic": true, "properties": {"*": {"type": "keyword", "ignore_above": 256}}}}}
+            ],
+            "properties": {
+                "all_text": {"type": "text"},
+                "extra": {"type": "object", "dynamic": true}
+            }
+        }"#,
+    )
+    .expect("parse mapping");
+    let rendered: serde_json::Value =
+        serde_json::from_str(&render_mapping_json(&mapping).expect("render")).unwrap();
+    assert_eq!(
+        rendered["dynamic_templates"][0]["copy_text"]["mapping"],
+        serde_json::json!({"copy_to": "all_text", "type": "keyword"})
+    );
+    assert_eq!(
+        rendered["dynamic_templates"][1]["objects"]["mapping"],
+        serde_json::json!({
+            "dynamic": true,
+            "properties": {"*": {"ignore_above": 256, "type": "keyword"}},
+            "type": "object"
+        })
+    );
+
+    // An object value matching the leading keyword template fails without staging the field.
+    let engine = MappingEngine::new();
+    let err = engine
+        .prepare_document(
+            "items",
+            &mapping,
+            0,
+            br#"{"extra":{"address":{"city":"Rome","floor":3}}}"#,
+        )
+        .unwrap_err();
+    match err {
+        QuorixError::MapperParsing {
+            reason, caused_by, ..
+        } => {
+            assert_eq!(
+                reason,
+                "failed to parse field [extra.address] of type [keyword]. Preview of field's value: '{city=Rome, floor=3}'"
+            );
+            let cause = caused_by.expect("caused_by");
+            assert_eq!(cause.error_type, "illegal_state_exception");
+            assert_eq!(cause.reason, "Can't get text on a START_OBJECT at 1:1");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert!(mapping.get_field_path("extra.address").is_none());
+
+    // Pre-existing serialized DynamicTemplate without raw_mapping_json still renders.
+    let mut legacy = mapping.clone();
+    legacy.dynamic_templates[1].raw_mapping_json = None;
+    let legacy_rendered: serde_json::Value =
+        serde_json::from_str(&render_mapping_json(&legacy).expect("legacy render")).unwrap();
+    assert_eq!(
+        legacy_rendered["dynamic_templates"][1]["objects"]["mapping"]["dynamic"],
+        "true"
+    );
+}
+
+#[test]
+fn analyzer_search_analyzer_and_quote_readback_rules() {
+    let mapping = parse_mapping_body(
+        "idx",
+        br#"{"properties":{
+            "f_eq": {"type": "text", "analyzer": "a1", "search_analyzer": "a1"},
+            "f_eq_all": {"type": "text", "analyzer": "a1", "search_analyzer": "a1", "search_quote_analyzer": "a1"},
+            "f_sq_diff": {"type": "text", "analyzer": "a1", "search_analyzer": "a1", "search_quote_analyzer": "a2"},
+            "f_sa_sq_eq": {"type": "text", "analyzer": "a1", "search_analyzer": "a2", "search_quote_analyzer": "a2"},
+            "f_sa_diff_sq_a": {"type": "text", "analyzer": "a1", "search_analyzer": "a2", "search_quote_analyzer": "a1"},
+            "f_def_eq": {"type": "text", "analyzer": "default", "search_analyzer": "default"},
+            "f_def_sa": {"type": "text", "search_analyzer": "default"},
+            "f_def_sq": {"type": "text", "search_quote_analyzer": "default"},
+            "f_no_a_sq": {"type": "text", "search_quote_analyzer": "a1"},
+            "f_no_a_sa_sq_eq": {"type": "text", "search_analyzer": "a1", "search_quote_analyzer": "a1"},
+            "g_none": {"type": "text"},
+            "g_a_a1_sa_a1": {"type": "text", "analyzer": "a1", "search_analyzer": "a1"},
+            "g_a_a1_sa_defs": {"type": "text", "analyzer": "a1", "search_analyzer": "default_search"},
+            "g_sa_def": {"type": "text", "search_analyzer": "default"}
+        }}"#,
+    )
+    .expect("parse mapping");
+    let v: serde_json::Value =
+        serde_json::from_str(&render_mapping_json(&mapping).unwrap()).unwrap();
+    let p = &v["properties"];
+    assert_eq!(
+        p["f_eq"],
+        serde_json::json!({"type": "text", "analyzer": "a1"})
+    );
+    assert_eq!(
+        p["f_eq_all"],
+        serde_json::json!({"type": "text", "analyzer": "a1"})
+    );
+    assert_eq!(
+        p["f_sq_diff"],
+        serde_json::json!({"type": "text", "analyzer": "a1", "search_analyzer": "a1", "search_quote_analyzer": "a2"})
+    );
+    assert_eq!(
+        p["f_sa_sq_eq"],
+        serde_json::json!({"type": "text", "analyzer": "a1", "search_analyzer": "a2"})
+    );
+    assert_eq!(
+        p["f_sa_diff_sq_a"],
+        serde_json::json!({"type": "text", "analyzer": "a1", "search_analyzer": "a2", "search_quote_analyzer": "a1"})
+    );
+    assert_eq!(p["f_def_eq"], serde_json::json!({"type": "text"}));
+    assert_eq!(p["f_def_sa"], serde_json::json!({"type": "text"}));
+    assert_eq!(p["f_def_sq"], serde_json::json!({"type": "text"}));
+    assert_eq!(
+        p["f_no_a_sq"],
+        serde_json::json!({"type": "text", "analyzer": "default", "search_analyzer": "default", "search_quote_analyzer": "a1"})
+    );
+    assert_eq!(
+        p["f_no_a_sa_sq_eq"],
+        serde_json::json!({"type": "text", "analyzer": "default", "search_analyzer": "a1"})
+    );
+
+    let v_ds: serde_json::Value = serde_json::from_str(
+        &quorix_index::render_mapping_json_with_analyzers(&mapping, true, false).unwrap(),
+    )
+    .unwrap();
+    let pd = &v_ds["properties"];
+    assert_eq!(
+        pd["g_none"],
+        serde_json::json!({"type": "text", "analyzer": "default"})
+    );
+    assert_eq!(
+        pd["g_a_a1_sa_a1"],
+        serde_json::json!({"type": "text", "analyzer": "a1", "search_analyzer": "a1"})
+    );
+    assert_eq!(
+        pd["g_a_a1_sa_defs"],
+        serde_json::json!({"type": "text", "analyzer": "a1"})
+    );
+    assert_eq!(
+        pd["g_sa_def"],
+        serde_json::json!({"type": "text", "search_analyzer": "default"})
+    );
 }

@@ -257,7 +257,10 @@ pub fn populate_ltr_logs(
                     let mut pair = Vec::with_capacity(2);
                     pair.push(("name".to_owned(), FieldValue::Keyword(feat.name.clone())));
                     if !val.is_nan() {
-                        pair.push(("value".to_owned(), FieldValue::F64(f64::from(val))));
+                        pair.push((
+                            "value".to_owned(),
+                            FieldValue::F64(crate::fetch_fields::shortest_f32(f64::from(val))),
+                        ));
                     } else if *missing_as_zero {
                         pair.push(("value".to_owned(), FieldValue::F64(0.0)));
                     }
@@ -488,6 +491,7 @@ mod imp {
                         name: feat.name.clone(),
                         query: None,
                         derived: None,
+                        is_script: false,
                     });
                     continue;
                 }
@@ -519,6 +523,7 @@ mod imp {
                             name: feat.name.clone(),
                             query: Some(query),
                             derived: None,
+                            is_script: false,
                         });
                     }
                     TemplateLanguage::DerivedExpression => {
@@ -544,6 +549,7 @@ mod imp {
                             name: feat.name.clone(),
                             query: None,
                             derived: Some(Arc::new(DerivedAdapter(compiled))),
+                            is_script: false,
                         });
                     }
                     TemplateLanguage::Script => {
@@ -560,6 +566,7 @@ mod imp {
                             name: feat.name.clone(),
                             query: Some(query),
                             derived: None,
+                            is_script: true,
                         });
                     }
                 }

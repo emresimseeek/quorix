@@ -275,8 +275,8 @@ impl AdPluginRouter {
             Some(detector) => json_response(200, &detector.to_envelope_json()),
             None => error_response(
                 404,
-                "resource_not_found_exception",
-                &format!("Can't find detector with id: {detector_id}"),
+                "status_exception",
+                &format!("Can't find config with id: {detector_id}"),
             ),
         }
     }

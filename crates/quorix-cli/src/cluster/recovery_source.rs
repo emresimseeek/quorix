@@ -24,9 +24,9 @@ use tokio::time::{Instant, timeout_at};
 use super::core::ClusterCore;
 use super::engine_port::ShardEngineOps;
 use super::recovery::SOURCE_IDLE_EXPIRY;
-use super::repl_calls::call_checkpoints;
+use super::repl_calls::{call_apply, call_checkpoints};
 use super::repl_wire::{
-    CheckpointsRequest, FileRef, IndexRef, MAX_READ_BYTES, RecoveryFinalizeReply,
+    ApplyRequest, CheckpointsRequest, FileRef, IndexRef, MAX_READ_BYTES, RecoveryFinalizeReply,
     RecoveryFinalizeRequest, RecoveryReadReply, RecoveryReadRequest, RecoveryReleaseReply,
     RecoveryReleaseRequest, RecoveryStartReply, RecoveryStartRequest, index_ref_for_placement,
     require_shard_for_placement,
@@ -675,6 +675,13 @@ impl RecoveryService {
                 fault: None,
             });
         }
+        // Refresh the copy while writes are blocked and none is in flight so every acknowledged
+        // operation is searchable on it before `CopyStarted` makes it visible to searches and
+        // concurrent refreshes that skipped it while it was recovering.
+        if let Err(err) = self.refresh_copy(&live, limit).await {
+            drop(block);
+            return Err(err);
+        }
         let delta = ClusterStateDelta::CopyStarted {
             index_uuid: live.key.uuid,
             shard: live.key.shard,
@@ -727,6 +734,45 @@ impl RecoveryService {
             .await
             .ok()
             .map(|reply| reply.local_checkpoint)
+    }
+
+    /// Sends an empty `replica.apply` with `refresh = true` to the recovering copy so every
+    /// operation already applied there is visible before `CopyStarted` commits.
+    async fn refresh_copy(
+        &self,
+        live: &Live<Arc<RecoverySource>>,
+        deadline: Instant,
+    ) -> QuorixResult<()> {
+        let index = index_ref_for_placement(
+            live.key,
+            live.tracker.name(),
+            self.core.state().placement_version,
+        )?;
+        let request = ApplyRequest {
+            index: Some(index),
+            primary_term: live.term,
+            state_version: 0,
+            global_checkpoint: -1,
+            refresh: true,
+            ops: Vec::new(),
+            sender: self.core.node_id.to_string(),
+        };
+        let timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1));
+        let reply = call_apply(&self.core.network, &live.target, &request, timeout)
+            .await
+            .map_err(super::repl_calls::CopyCallError::into_error)?;
+        if reply.buffered {
+            return Err(QuorixError::IllegalState {
+                reason: format!(
+                    "the copy of [{}] on [{}] is still buffering recovery operations",
+                    live.tracker.name(),
+                    live.target
+                ),
+            });
+        }
+        Ok(())
     }
 
     /// `recovery.release`.

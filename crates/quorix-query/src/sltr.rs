@@ -32,6 +32,9 @@ pub struct SltrFeature {
     pub query: Option<Query>,
     /// Expression over earlier features (`derived_expression`); `None` when inactive or a query.
     pub derived: Option<Arc<dyn DerivedExpr>>,
+    /// Whether this feature came from `script_feature`, which OpenSearch's `LtrScript` evaluates
+    /// without applying the enclosing `sltr` boost.
+    pub is_script: bool,
 }
 
 /// A feature set and the model that ranks by it.
@@ -63,6 +66,7 @@ impl SltrModel {
                 name: feat.name.clone(),
                 query,
                 derived: feat.derived.clone(),
+                is_script: feat.is_script,
             });
         }
         Ok(Self {

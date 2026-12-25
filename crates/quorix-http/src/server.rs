@@ -829,7 +829,6 @@ fn err_to_http_envelope_inner(err: &QuorixError) -> OpenSearchErrorEnvelope {
         if reason.starts_with("unknown setting [")
             || reason.starts_with("Failed to parse float setting [")
             || reason.starts_with("final index setting [")
-            || reason.starts_with("can not update private setting [")
             || ((reason.starts_with("transient setting [")
                 || reason.starts_with("persistent setting ["))
                 && (reason.ends_with("], not recognized")
@@ -2068,7 +2067,8 @@ async fn handle_request<H: HttpHandler + ?Sized>(
         return maybe_close_http1(finalize_response(error_response(&err), &meta), version);
     }
 
-    if !params.extra.is_empty()
+    if !node_identity
+        && !params.extra.is_empty()
         && let Err(err) = crate::query_params::validate(
             matched.route.id,
             &path,
@@ -2224,6 +2224,7 @@ async fn handle_request<H: HttpHandler + ?Sized>(
             headers.remove(crate::cluster_service::GENERATED_ID_HEADER);
             headers.remove(crate::cluster_service::GENERATED_IDS_HEADER);
             headers.remove(crate::cluster_service::PIPELINE_DONE_HEADER);
+            headers.remove(crate::cluster_service::RESIZE_COPY_HEADER);
             headers.remove(crate::sql_remote::SQL_STEP_HEADER);
         }
         if security_mode == crate::security_gate::HttpSecurityMode::Enforced {

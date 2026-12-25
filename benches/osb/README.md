@@ -11,7 +11,7 @@ and **Quorix** on matched NVMe hardware, then compare KPI gates:
 
 ## Quick Start
 
-1. Build the image (`docker build -f docker/Dockerfile -t quorix:1.0.4 .`), then start OpenSearch 3.10.1 and
+1. Build the image (`docker build -f docker/Dockerfile -t quorix:1.0.6 .`), then start OpenSearch 3.10.1 and
    Quorix with the same memory limit (`OSB_MEM_LIMIT`, default `8g`):
 
 ```bash

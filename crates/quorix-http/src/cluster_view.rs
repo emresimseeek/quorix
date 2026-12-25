@@ -209,6 +209,62 @@ impl ClusterView {
             })
     }
 
+    /// Shard numbers of `index` whose copy on this node is started (or relocating). Returns
+    /// `None` on a lone data node so every local unit runs.
+    pub(crate) fn started_shards_on_local(
+        &self,
+        index: &str,
+        primary_only: bool,
+    ) -> Option<Vec<u32>> {
+        if self.data_node_count() < 2 {
+            return None;
+        }
+        let Some(known) = self.index(index) else {
+            return Some(Vec::new());
+        };
+        let mut shards: Vec<u32> = known
+            .routing
+            .iter()
+            .filter(|r| {
+                r.node_id.as_ref() == Some(&self.local.id)
+                    && matches!(r.state, ShardState::Started | ShardState::Relocating)
+                    && (!primary_only || r.primary)
+            })
+            .map(|r| r.shard_id.as_u32())
+            .collect();
+        shards.sort_unstable();
+        shards.dedup();
+        Some(shards)
+    }
+
+    /// Total configured copies contributed by this node for broadcast maintenance actions: on a
+    /// lone data node every configured copy of `names` counts; in a cluster each shard's
+    /// configured copies are counted once by the node holding its primary.
+    pub(crate) fn local_primary_total_copies(&self, names: &[String], primary_only: bool) -> u64 {
+        let mut total = 0u64;
+        let single = self.data_node_count() < 2;
+        for name in names {
+            let Some(index) = self.index(name) else {
+                continue;
+            };
+            let per_shard = if primary_only {
+                1
+            } else {
+                1 + u64::from(index.number_of_replicas)
+            };
+            if single {
+                total = total.saturating_add(u64::from(index.number_of_shards) * per_shard);
+                continue;
+            }
+            for shard in 0..index.number_of_shards {
+                if index.unit_allocation(shard).primary.as_ref() == Some(&self.local.id) {
+                    total = total.saturating_add(per_shard);
+                }
+            }
+        }
+        total
+    }
+
     /// Drops the indices this node holds no copy of, for a report or a maintenance request
     /// that every holder of a copy gets: the others answer for those.
     pub(crate) fn retain_held(&self, indices: &mut Vec<String>) {

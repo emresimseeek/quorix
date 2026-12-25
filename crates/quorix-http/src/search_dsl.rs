@@ -519,10 +519,16 @@ fn parse_sort_value(
                                         "Only geohashes of type string supported for field [{other}]"
                                     )));
                                 }
+                                _ if matches!(opt.value, ArenaValue::Null) => {}
                                 _ => {
-                                    return Err(parse_err(format!(
-                                        "[_geo_distance] does not support [{other}]"
-                                    )));
+                                    return Err(QuorixError::Parsing {
+                                        reason: format!(
+                                            "[_geo_distance] does not support [{other}]"
+                                        ),
+                                        line: Some(1),
+                                        col: None,
+                                        caused_by: None,
+                                    });
                                 }
                             },
                         }
@@ -591,7 +597,11 @@ fn parse_sort_value(
                         match mode.to_ascii_lowercase().as_str() {
                             "min" => geo_spec = geo_spec.with_mode(SortMode::Min),
                             "max" => geo_spec = geo_spec.with_mode(SortMode::Max),
-                            "sum" => geo_spec = geo_spec.with_mode(SortMode::Sum),
+                            "sum" => {
+                                return Err(illegal(
+                                    "sort_mode [sum] isn't supported for sorting by geo distance",
+                                ));
+                            }
                             "avg" => geo_spec = geo_spec.with_mode(SortMode::Avg),
                             "median" => geo_spec = geo_spec.with_mode(SortMode::Median),
                             _ => {}
@@ -3721,5 +3731,29 @@ mod tests {
         for pair in positions.windows(2) {
             assert!(pair[0] < pair[1], "out of order in {text}");
         }
+    }
+
+    #[test]
+    fn geo_distance_sort_ignores_null_options() {
+        for body in [
+            r#"{"sort":[{"_geo_distance":{"g":[0,0],"unit":null}}]}"#,
+            r#"{"sort":[{"_geo_distance":{"g":[0,0],"order":null,"mode":null,"bogus":null}}]}"#,
+        ] {
+            assert!(
+                parse_search_request(body.as_bytes(), &no_params()).is_ok(),
+                "expected null options to be accepted: {body}"
+            );
+        }
+        assert!(
+            parse_search_request(
+                br#"{"sort":[{"_geo_distance":{"g":[0,0],"bogus":1}}]}"#,
+                &no_params()
+            )
+            .is_err()
+        );
+        assert!(
+            parse_search_request(br#"{"sort":[{"_geo_distance":{"g":null}}]}"#, &no_params())
+                .is_err()
+        );
     }
 }

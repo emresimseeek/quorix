@@ -706,7 +706,7 @@ fn object_to_double(value: &Value) -> Result<f64, String> {
     }
 }
 
-fn shortest_f32(value: f64) -> f64 {
+pub(crate) fn shortest_f32(value: f64) -> f64 {
     format!("{}", value as f32).parse().unwrap_or(value)
 }
 
