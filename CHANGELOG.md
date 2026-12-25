@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.3] - 2026-12-25
+
+### Security
+
+- SQL cursors now use 128-bit random IDs and are bound to the creator's user, tenant, and security epoch; foreign fetch
+  and close requests return the same response as an unknown cursor without advancing or extending it.
+
 ### Added
 
 - Helm chart: `snapshot.existingClaim` mounts a shared volume in every pod and sets `path.repo`
@@ -358,7 +365,8 @@ Answers were compared with OpenSearch 3.10.1; what still differs is listed in th
   ([#47](https://github.com/emresimseeek/quorix/issues/47)).
 - Side cases of finished features are collected in [#38](https://github.com/emresimseeek/quorix/issues/38).
 
-[Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.0.2...HEAD
+[Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.0.3...HEAD
+[1.0.3]: https://github.com/emresimseeek/quorix/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/emresimseeek/quorix/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/emresimseeek/quorix/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/emresimseeek/quorix/releases/tag/v1.0.0

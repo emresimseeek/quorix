@@ -25,7 +25,7 @@ services:
       - certs:/certs
 
   quorix-node-1:
-    image: ${QUORIX_IMAGE:-quorix:1.0.2}
+    image: ${QUORIX_IMAGE:-quorix:1.0.3}
     container_name: quorix-dashboards-node-1
     depends_on:
       certs:

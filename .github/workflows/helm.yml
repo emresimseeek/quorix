@@ -41,4 +41,15 @@ jobs:
           chmod +x bin/kind
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: Install the chart on Kubernetes
-        run: bash deploy/helm/test-k8s.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A version that is being released has no image yet; the chart is then tried with the last release.
+          repository=ghcr.io/emresimseeek/quorix
+          image="$repository:$(awk '/^appVersion:/{gsub(/"/,"",$2); print $2}' deploy/helm/quorix/Chart.yaml)"
+          if ! docker pull -q "$image"; then
+            tag=$(gh release view -R "$GITHUB_REPOSITORY" --json tagName -q .tagName)
+            echo "::notice::$image is not published, using the image of $tag"
+            image="$repository:${tag#v}"
+          fi
+          bash deploy/helm/test-k8s.sh --image "$image"

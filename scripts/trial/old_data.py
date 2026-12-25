@@ -363,7 +363,8 @@ def main() -> int:
             check_req("shx-2 from legacy template", "PUT", "/shx-2/_doc/1?refresh=true", 201, body={"t": "a x"})
             check_req("shx-2 search", "GET", "/shx-2/_search?size=0", 200, expected_hits=1)
             check_req("shy-2 missing analyzer refused", "PUT", "/shy-2/_doc/1?refresh=true", 400, body={"t": "a x"})
-            check_req("ali-2 invalid alias refused", "PUT", "/ali-2/_doc/1?refresh=true", 400, body={"t": "a x"})
+            # The older release created indices from this template, so an upgrade must not stop the writes.
+            check_req("ali-2 from template", "PUT", "/ali-2/_doc/1?refresh=true", 201, body={"t": "a x"})
             check_req("log-2 from template", "PUT", "/log-2/_doc/1?refresh=true", 201, body={"n": 1, "k": "A"})
             check_req("log-2 search", "GET", "/log-2/_search?size=0", 200, expected_hits=1)
             check_req("old-2 from legacy template", "PUT", "/old-2/_doc/1?refresh=true", 201, body={"n": 1})
