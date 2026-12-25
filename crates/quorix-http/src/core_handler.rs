@@ -232,6 +232,9 @@ fn write_options(
         wait_for_active_shards: params.get("wait_for_active_shards").cloned(),
         timeout: request_timeout(params)?,
         require_alias: false,
+        generated_id: false,
+        pipeline_done: false,
+        allow_resize_copy: false,
     })
 }
 
@@ -267,7 +270,13 @@ fn copies_of(state: &quorix_common::ClusterState, index: &str) -> u64 {
 
 /// Writes the `_shards` object of a write answer from the copies that took part. `copies` is
 /// the configured number: copies that are not assigned count in the total.
-fn write_shards(out: &mut Vec<u8>, index: &str, ack: &crate::replication::ShardAck, copies: u64) {
+fn write_shards(
+    out: &mut Vec<u8>,
+    index: &str,
+    shard: u32,
+    ack: &crate::replication::ShardAck,
+    copies: u64,
+) {
     out.extend_from_slice(b"\"_shards\":{\"total\":");
     write_u64(out, u64::from(ack.total).max(copies));
     out.extend_from_slice(b",\"successful\":");
@@ -283,7 +292,9 @@ fn write_shards(out: &mut Vec<u8>, index: &str, ack: &crate::replication::ShardA
             out.push(b'{');
             write_key(out, "_index");
             write_json_str(out, index);
-            out.extend_from_slice(b",\"_shard\":0,");
+            out.extend_from_slice(b",\"_shard\":");
+            write_u64(out, u64::from(shard));
+            out.push(b',');
             write_key(out, "_node");
             write_json_str(out, &failure.node);
             out.extend_from_slice(b",\"reason\":");
@@ -314,7 +325,13 @@ fn write_write_outcome(out: &mut Vec<u8>, outcome: &WriteOutcome, total_copies: 
     if outcome.result == WriteResult::Noop {
         out.extend_from_slice(b"\"_shards\":{\"total\":0,\"successful\":0,\"failed\":0}");
     } else {
-        write_shards(out, &outcome.index, &outcome.shards, total_copies);
+        write_shards(
+            out,
+            &outcome.index,
+            outcome.shard,
+            &outcome.shards,
+            total_copies,
+        );
     }
     if outcome.forced_refresh {
         out.extend_from_slice(b",\"forced_refresh\":true");
@@ -386,16 +403,25 @@ impl<F> CoreHttpHandler<F> {
         let index = required_param(ctx, "index")?;
         crate::remote_clusters::refuse_remote_write(&index)?;
         let id = ctx.matched.param("id").map(str::to_owned);
+        let pipeline_done = ctx
+            .headers
+            .contains_key(crate::cluster_service::PIPELINE_DONE_HEADER);
+        let generated_id = ctx
+            .headers
+            .contains_key(crate::cluster_service::GENERATED_ID_HEADER);
         let mut opts = WriteOptions {
             user: Some(ctx.security_context.clone()),
+            generated_id,
+            pipeline_done,
             ..write_options(&ctx.query.extra, force_create)?
         };
         // A pipeline can change the index: the engine checks the alias for the final index.
-        if ctx
-            .query
-            .extra
-            .get("pipeline")
-            .is_some_and(|name| name != "_none")
+        if !pipeline_done
+            && ctx
+                .query
+                .extra
+                .get("pipeline")
+                .is_some_and(|name| name != "_none")
         {
             opts.require_alias = param_bool(&ctx.query.extra, "require_alias", false)?;
         } else {
@@ -460,7 +486,14 @@ impl<F> CoreHttpHandler<F> {
         let snap = blocking(move || {
             let mut reads = reads;
             reads.prepare(&engine, &i2, &d2)?;
-            match engine.get_doc_with_security(&i2, &d2, realtime, refresh, &sec)? {
+            match engine.get_doc_with_routing(
+                &i2,
+                &d2,
+                reads.routing.as_deref(),
+                realtime,
+                refresh,
+                &sec,
+            )? {
                 Some(snap) => reads.visible(&engine, snap),
                 None => Ok(None),
             }
@@ -516,7 +549,14 @@ impl<F> CoreHttpHandler<F> {
         let snap = blocking(move || {
             let mut reads = reads;
             reads.prepare(&engine, &i2, &d2)?;
-            match engine.get_doc_with_security(&i2, &d2, realtime, refresh, &sec)? {
+            match engine.get_doc_with_routing(
+                &i2,
+                &d2,
+                reads.routing.as_deref(),
+                realtime,
+                refresh,
+                &sec,
+            )? {
                 Some(snap) => reads.visible(&engine, snap),
                 None => Ok(None),
             }
@@ -642,6 +682,22 @@ impl<F> CoreHttpHandler<F> {
         let sec = ctx.security_context.clone();
         let default_source = source_filter_from_params(&ctx.query.extra, SourceFilter::None);
         let error_trace = ctx.query.error_trace;
+        let pipeline_done = ctx
+            .headers
+            .contains_key(crate::cluster_service::PIPELINE_DONE_HEADER);
+        let allow_resize_copy = ctx
+            .headers
+            .contains_key(crate::cluster_service::RESIZE_COPY_HEADER);
+        let generated_ids: BTreeSet<usize> = ctx
+            .headers
+            .get(crate::cluster_service::GENERATED_IDS_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(|raw| {
+                raw.split(',')
+                    .filter_map(|s| s.trim().parse::<usize>().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
         let body = blocking(move || {
             execute_bulk(
                 &engine,
@@ -656,6 +712,9 @@ impl<F> CoreHttpHandler<F> {
                 &sec,
                 &default_source,
                 error_trace,
+                pipeline_done,
+                allow_resize_copy,
+                &generated_ids,
             )
         })
         .await?;
@@ -1813,25 +1872,31 @@ pub(crate) fn allow_partial_results(
 /// Checks the request against every index alone, the way every shard checks it before it runs:
 /// fields, sorts, limits. Returns the positions of the indices that pass; the others are
 /// returned as failures. Fails when every index fails or when a failure is not allowed.
-pub(crate) fn check_indices(
+fn check_indices_with_scope(
     engine: &SingleNodeEngine,
     indices: &[String],
+    scope: Option<&SearchScope>,
     parsed: &ParsedSearch,
     request: &SearchRequest,
     scroll: bool,
     allow_partial: bool,
 ) -> QuorixResult<(Vec<usize>, Vec<quorix_common::ShardSearchFailure>)> {
-    let (kept, failures) = probe_indices(engine, indices, parsed, request, scroll)?;
+    let (kept, failures) =
+        probe_indices_with_scope(engine, indices, scope, parsed, request, scroll)?;
     if !failures.is_empty() && (kept.is_empty() || !allow_partial) {
-        return Err(crate::engine::failed_phase(indices.len(), failures));
+        let total = scope
+            .filter(|s| s.has_unit_groups())
+            .map_or(indices.len(), |s| s.snapshot.units.len());
+        return Err(crate::engine::failed_phase(total, failures));
     }
     Ok((kept, failures))
 }
 
-/// [`check_indices`] without the rule that decides whether the failures end the search.
-fn probe_indices(
+/// [`check_indices_with_scope`] without the rule that decides whether the failures end the search.
+fn probe_indices_with_scope(
     engine: &SingleNodeEngine,
     indices: &[String],
+    scope: Option<&SearchScope>,
     parsed: &ParsedSearch,
     request: &SearchRequest,
     scroll: bool,
@@ -1852,7 +1917,19 @@ fn probe_indices(
             Err(err @ (QuorixError::Unauthorized { .. } | QuorixError::Forbidden { .. })) => {
                 return Err(err);
             }
-            Err(err) => failures.push(engine.shard_failure(index, err)),
+            Err(err) => {
+                if let Some(scope) = scope.filter(|s| s.has_unit_groups()) {
+                    for unit in scope.snapshot.units.iter().filter(|u| u.target == position) {
+                        failures.push(engine.unit_failure(
+                            index,
+                            unit.shard.key.shard,
+                            err.clone(),
+                        ));
+                    }
+                } else {
+                    failures.push(engine.shard_failure(index, err));
+                }
+            }
         }
     }
     Ok((kept, failures))
@@ -2161,9 +2238,9 @@ impl SearchRun<'_> {
         );
         if hit_count > 0 {
             let took = fetch_started.elapsed();
-            for shard in &scope.snapshot.shards {
+            scope.for_each_shard(|shard| {
                 shard.stats.on_fetch(took, &scope.stats_groups);
-            }
+            });
         }
         Ok(())
     }
@@ -2563,18 +2640,30 @@ impl SearchRun<'_> {
         Ok(())
     }
 
-    /// Limits a result to the first `limit` matching documents.
+    /// Limits a result to the first `limit` matching documents per shard unit.
     fn terminate_after(
         &self,
         request: &SearchRequest,
         limit: u64,
         result: &mut crate::engine::EngineSearchResult,
     ) -> QuorixResult<()> {
+        let cap = usize::try_from(limit).unwrap_or(usize::MAX);
+        if self.scope.has_unit_groups() {
+            let Some(mut limited) = self
+                .engine
+                .terminate_after_units(self.scope, request, cap, self.sec)?
+            else {
+                return Ok(());
+            };
+            limited.aggregations_json = result.aggregations_json.take();
+            limited.terminated_early = true;
+            *result = limited;
+            return Ok(());
+        }
         let exceeded_total = result.response.total_hits.value > limit;
         if !exceeded_total && result.response.hits.len() as u64 <= limit {
             return Ok(());
         }
-        let cap = usize::try_from(limit).unwrap_or(usize::MAX);
         if !request.sort.is_empty() {
             let first_ids =
                 self.engine
@@ -2636,9 +2725,9 @@ impl Drop for ScrollState {
             return;
         }
         let lifetime = self.created.elapsed();
-        for shard in &self.scope.snapshot.shards {
+        self.scope.for_each_shard(|shard| {
             shard.stats.on_scroll_freed(lifetime);
-        }
+        });
     }
 }
 
@@ -2972,7 +3061,21 @@ fn run_search_as(
             if let Some(ka) = &pit.keep_alive {
                 crate::keep_alive_limit::check_pit_keep_alive(engine, ka)?;
             }
-            engine.open_pit_scope(pit, sec)?
+            let pinned = engine.open_pit_scope(pit, sec)?;
+            if let Some(step) = step
+                && (step.shard_bases().is_some() || step.slice_shards().is_some())
+            {
+                let mut cloned = (*pinned).clone();
+                if let Some(bases) = step.shard_bases() {
+                    cloned.shard_bases = bases.clone();
+                }
+                if let Some(slices) = step.slice_shards() {
+                    cloned.slice_shards = slices.clone();
+                }
+                Arc::new(cloned)
+            } else {
+                pinned
+            }
         }
         None => {
             refuse_remote_indices(expr)?;
@@ -3002,8 +3105,30 @@ fn run_search_as(
                 resolved
                     .indices
                     .retain(|name| step.indices().contains(name));
+                resolved
+                    .index_filters
+                    .retain(|name, _| resolved.indices.contains(name));
+                let step_units = step.units();
+                if !step_units.is_empty() {
+                    engine.check_local_in_sync_units(&resolved.indices, step_units)?;
+                    for name in &resolved.indices {
+                        if let Some(list) = step_units.get(name) {
+                            resolved
+                                .index_shards
+                                .insert(name.clone(), list.iter().copied().collect());
+                        }
+                    }
+                }
             }
             let mut opened = engine.open_search_scope(resolved)?;
+            if let Some(step) = step {
+                if let Some(bases) = step.shard_bases() {
+                    opened.shard_bases = bases.clone();
+                }
+                if let Some(slices) = step.slice_shards() {
+                    opened.slice_shards = slices.clone();
+                }
+            }
             opened.stats_groups = crate::stats_counters::search_stats_groups(effective_body);
             Arc::new(opened)
         }
@@ -3014,12 +3139,30 @@ fn run_search_as(
     let total_indices = scope.indices.len();
     let total_shards = engine.shard_total_of(&scope.resolved);
     if let Some(err) = options_error {
-        let failures = scope
-            .indices
-            .iter()
-            .map(|index| engine.shard_failure(index, err.clone()))
-            .collect();
-        return Err(crate::engine::failed_phase(total_indices, failures));
+        let failures = if scope.has_unit_groups() {
+            scope
+                .snapshot
+                .units
+                .iter()
+                .map(|unit| {
+                    engine.unit_failure(
+                        &scope.indices[unit.target],
+                        unit.shard.key.shard,
+                        err.clone(),
+                    )
+                })
+                .collect()
+        } else {
+            scope
+                .indices
+                .iter()
+                .map(|index| engine.shard_failure(index, err.clone()))
+                .collect()
+        };
+        return Err(crate::engine::failed_phase(
+            total_shards.max(1) as usize,
+            failures,
+        ));
     }
     if !engine.allow_expensive_queries() {
         let mut refused = Vec::new();
@@ -3040,11 +3183,19 @@ fn run_search_as(
     // Every index checks the request alone; the ones that fail are left out.
     // A step with no index left still answers: the other nodes may have some.
     let (kept, mut failures) = if step.is_some() && allow_partial {
-        probe_indices(engine, &scope.indices, &parsed, &request, scroll.is_some())?
-    } else {
-        check_indices(
+        probe_indices_with_scope(
             engine,
             &scope.indices,
+            Some(&scope),
+            &parsed,
+            &request,
+            scroll.is_some(),
+        )?
+    } else {
+        check_indices_with_scope(
+            engine,
+            &scope.indices,
+            Some(&scope),
             &parsed,
             &request,
             scroll.is_some(),
@@ -3080,6 +3231,9 @@ fn run_search_as(
             sec,
             allow_partial,
             total_shards,
+            pre_filter_shard_size: params
+                .get("pre_filter_shard_size")
+                .and_then(|v| v.parse::<u32>().ok()),
         };
         return match step {
             steps::Asked::Query { message, peer } => {
@@ -3241,7 +3395,12 @@ fn run_search_as(
             )
         },
     );
-    let (open_scope, exec_scope) = if can_match.kept.len() == scope.indices.len() {
+    let (open_scope, exec_scope) = if let Some(kept_units) = &can_match.kept_units {
+        (
+            Arc::new(open_scope.restrict_units(kept_units)),
+            Arc::new(scope.restrict_units(kept_units)),
+        )
+    } else if can_match.kept.len() == scope.indices.len() {
         (open_scope, Arc::clone(&scope))
     } else {
         (
@@ -3309,11 +3468,10 @@ fn run_search_as(
         let suggest_started = std::time::Instant::now();
         let (suggest_json, suggest_failures) =
             engine.suggest_json(&scope, suggest, typed_keys, &request.source_filter, sec)?;
-        for shard in &scope.snapshot.shards {
-            shard
-                .stats
-                .on_suggest(suggest_started.elapsed(), &scope.stats_groups);
-        }
+        let suggest_took = suggest_started.elapsed();
+        scope.for_each_shard(|shard| {
+            shard.stats.on_suggest(suggest_took, &scope.stats_groups);
+        });
         result.suggest_json = Some(suggest_json);
         result.failures.extend(suggest_failures);
     }
@@ -3838,48 +3996,75 @@ struct ItemMark {
     /// Offset after the last byte of the item.
     end: usize,
     index: String,
+    key: Option<quorix_common::ShardKey>,
+    /// Index into the list of flush outcomes (partial flushes followed by the final one).
+    flush_gen: usize,
+    wrote_wal: bool,
     action: &'static str,
     id: String,
     /// Answer of the write itself (a node without copies answers `1/1/0`).
     ack: crate::replication::ShardAck,
 }
 
-/// Fills the `_shards` of the written items. An index whose replication failed turns its items
-/// into errors: the documents stay on this node, but the write is not confirmed. Returns the
-/// answer and whether any item failed that way.
+/// Fills the `_shards` of the written items. Each item reads only its own flush generation's WAL
+/// error or replication ack so one failing unit or later flush never alters sibling items' answers.
 fn with_shard_answers(
     results: Vec<u8>,
     marks: &[ItemMark],
-    acks: &crate::engine::BatchAcks,
+    flushes: &[crate::engine::FlushOutcome],
     state: &quorix_common::ClusterState,
 ) -> (Vec<u8>, bool) {
     let mut out = Vec::with_capacity(results.len() + marks.len() * 48);
     let mut cursor = 0usize;
     let mut failed = false;
+    let write_err = |out: &mut Vec<u8>, mark: &ItemMark, err: &QuorixError| {
+        out.push(b'{');
+        write_key(out, mark.action);
+        out.push(b'{');
+        write_key(out, "_index");
+        write_json_str(out, &mark.index);
+        out.push(b',');
+        write_key(out, "_id");
+        write_json_str(out, &mark.id);
+        out.extend_from_slice(b",\"status\":");
+        let mut err_json = Vec::new();
+        let status = write_quorix_error(&mut err_json, err);
+        write_u64(out, u64::from(status));
+        out.extend_from_slice(b",\"error\":");
+        out.extend_from_slice(&err_json);
+        out.extend_from_slice(b"}}");
+    };
     for mark in marks {
-        match acks.get(&mark.index) {
+        let flushed = flushes.get(mark.flush_gen);
+        if mark.wrote_wal
+            && let Some(key) = mark.key
+            && let Some(flushed) = flushed
+            && let Some(err) = flushed.wal_errors.get(&key)
+        {
+            failed = true;
+            out.extend_from_slice(&results[cursor..mark.start]);
+            write_err(&mut out, mark, err);
+            cursor = mark.end;
+            continue;
+        }
+        let unit_ack = mark
+            .key
+            .and_then(|key| flushed.and_then(|f| f.acks.get(&key)));
+        match unit_ack {
             Some(Err(err)) => {
                 failed = true;
                 out.extend_from_slice(&results[cursor..mark.start]);
-                out.push(b'{');
-                write_key(&mut out, mark.action);
-                out.push(b'{');
-                write_key(&mut out, "_index");
-                write_json_str(&mut out, &mark.index);
-                out.push(b',');
-                write_key(&mut out, "_id");
-                write_json_str(&mut out, &mark.id);
-                out.extend_from_slice(b",\"status\":");
-                let mut err_json = Vec::new();
-                let status = write_quorix_error(&mut err_json, err);
-                write_u64(&mut out, u64::from(status));
-                out.extend_from_slice(b",\"error\":");
-                out.extend_from_slice(&err_json);
-                out.extend_from_slice(b"}}");
+                write_err(&mut out, mark, err);
             }
             Some(Ok(ack)) => {
                 out.extend_from_slice(&results[cursor..mark.shards_at]);
-                write_shards(&mut out, &mark.index, ack, copies_of(state, &mark.index));
+                write_shards(
+                    &mut out,
+                    &mark.index,
+                    mark.key.map_or(0, |k| k.shard),
+                    ack,
+                    copies_of(state, &mark.index),
+                );
                 out.extend_from_slice(&results[mark.shards_at..mark.end]);
             }
             None => {
@@ -3887,6 +4072,7 @@ fn with_shard_answers(
                 write_shards(
                     &mut out,
                     &mark.index,
+                    mark.key.map_or(0, |k| k.shard),
                     &mark.ack,
                     copies_of(state, &mark.index),
                 );
@@ -3935,6 +4121,9 @@ fn execute_bulk(
     sec: &SecurityContext,
     default_source: &SourceFilter,
     error_trace: bool,
+    pipeline_done: bool,
+    allow_resize_copy: bool,
+    generated_ids: &BTreeSet<usize>,
 ) -> QuorixResult<Vec<u8>> {
     let started = Instant::now();
     // Pass 1: zero-DOM NDJSON framing + last-key-wins dedup. Malformed framing fails the whole
@@ -4080,25 +4269,27 @@ fn execute_bulk(
         type PipelineCache<'a> =
             hashbrown::HashMap<(&'a str, Option<&'a str>), (Option<String>, Option<String>)>;
         let mut pipeline_cache: PipelineCache<'_> = hashbrown::HashMap::new();
-        for (i, item) in items.iter().enumerate() {
-            if item.parse_error.is_some()
-                || preprocessed[i].is_some()
-                || !matches!(item.op, BulkOp::Index | BulkOp::Create)
-            {
-                continue;
-            }
-            let Some(index) = item.index.as_deref().or(default_index) else {
-                continue;
-            };
-            let override_p = item.pipeline.as_deref().or(default_pipeline);
-            let (initial, final_p) = pipeline_cache
-                .entry((index, override_p))
-                .or_insert_with(|| engine.resolve_ingest_pipelines(index, override_p));
-            if initial.is_some() || final_p.is_some() {
-                groups
-                    .entry((initial.clone(), final_p.clone()))
-                    .or_default()
-                    .push(i);
+        if !pipeline_done {
+            for (i, item) in items.iter().enumerate() {
+                if item.parse_error.is_some()
+                    || preprocessed[i].is_some()
+                    || !matches!(item.op, BulkOp::Index | BulkOp::Create)
+                {
+                    continue;
+                }
+                let Some(index) = item.index.as_deref().or(default_index) else {
+                    continue;
+                };
+                let override_p = item.pipeline.as_deref().or(default_pipeline);
+                let (initial, final_p) = pipeline_cache
+                    .entry((index, override_p))
+                    .or_insert_with(|| engine.resolve_ingest_pipelines(index, override_p));
+                if initial.is_some() || final_p.is_some() {
+                    groups
+                        .entry((initial.clone(), final_p.clone()))
+                        .or_default()
+                        .push(i);
+                }
             }
         }
         if !groups.is_empty() {
@@ -4168,17 +4359,27 @@ fn execute_bulk(
     // the remaining items fall back to the sequential write path.
     let mut results: Vec<u8> = Vec::with_capacity(items.len() * 160);
     let mut errors = false;
-    let mut touched: BTreeSet<String> = BTreeSet::new();
     let mut wal_batch = crate::engine::WriteBatch {
         wait_for_active_shards,
         timeout,
+        deadline: Some(
+            std::time::Instant::now()
+                + timeout.unwrap_or(crate::active_shards::DEFAULT_WRITE_TIMEOUT),
+        ),
+        refresh: refresh.refreshes(),
         ..Default::default()
     };
-    let mut precomputed: Vec<Option<QuorixResult<WriteOutcome>>> =
-        (0..items.len()).map(|_| None).collect();
+    type PrecomputedItem = (
+        QuorixResult<WriteOutcome>,
+        Option<quorix_common::ShardKey>,
+        usize,
+    );
+    let mut precomputed: Vec<Option<PrecomputedItem>> = (0..items.len()).map(|_| None).collect();
     {
-        let mut raw_targets: hashbrown::HashMap<&str, Option<Arc<crate::engine::BulkIndexTarget>>> =
-            hashbrown::HashMap::new();
+        let mut raw_targets: hashbrown::HashMap<
+            &str,
+            Option<Vec<Arc<crate::engine::BulkIndexTarget>>>,
+        > = hashbrown::HashMap::new();
         let mut candidate = vec![false; items.len()];
         let mut sequential_ids: hashbrown::HashSet<&str> = hashbrown::HashSet::new();
         // Pass A: identify fast-path candidates and collect `_id`s touched by sequential ops so
@@ -4203,7 +4404,7 @@ fn execute_bulk(
                 let index = item_index.expect("eligible index present");
                 let target_opt = raw_targets
                     .entry(index)
-                    .or_insert_with(|| engine.prepare_bulk_target(index).ok().flatten());
+                    .or_insert_with(|| engine.prepare_bulk_targets(index).ok().flatten());
                 if target_opt.is_some() && bulk_item_concurrency(item).is_ok() {
                     candidate[idx] = true;
                     continue;
@@ -4213,9 +4414,12 @@ fn execute_bulk(
                 sequential_ids.insert(id);
             }
         }
-        // Pass B: group candidates by resolved shard, skipping ids shared with sequential items.
-        let mut fast_groups: BTreeMap<String, (Arc<crate::engine::BulkIndexTarget>, Vec<usize>)> =
-            BTreeMap::new();
+        // Pass B: group candidates by resolved shard unit, generating auto ids before routing.
+        let mut auto_ids: Vec<Option<quorix_index::id_index::FlakeId>> = vec![None; items.len()];
+        let mut fast_groups: BTreeMap<
+            quorix_common::ShardKey,
+            (Arc<crate::engine::BulkIndexTarget>, Vec<usize>),
+        > = BTreeMap::new();
         for (idx, item) in items.iter().enumerate() {
             if !candidate[idx] {
                 continue;
@@ -4230,12 +4434,43 @@ fn execute_bulk(
                 .as_deref()
                 .or(default_index)
                 .expect("candidate index present");
-            let Some(Some(target)) = raw_targets.get(index) else {
+            let Some(Some(targets)) = raw_targets.get(index) else {
                 continue;
             };
+            let target = if targets[0].unit_count <= 1 {
+                match targets.iter().find(|t| t.shard.key.shard == 0).cloned() {
+                    Some(t) => t,
+                    None => {
+                        precomputed[idx] = Some((
+                            Err(QuorixError::NoLocalCopy {
+                                index: format!("{index}[0]"),
+                            }),
+                            None,
+                            0,
+                        ));
+                        continue;
+                    }
+                }
+            } else {
+                let picked = if let Some(id) = item.id.as_deref() {
+                    crate::engine::SingleNodeEngine::pick_bulk_target(targets, id, None)
+                } else {
+                    let flake = targets[0].shard.pool.next_auto_id();
+                    auto_ids[idx] = Some(flake);
+                    let id_str = flake.to_base64_url_string();
+                    crate::engine::SingleNodeEngine::pick_bulk_target(targets, &id_str, None)
+                };
+                match picked {
+                    Ok(t) => t,
+                    Err(err) => {
+                        precomputed[idx] = Some((Err(err), None, 0));
+                        continue;
+                    }
+                }
+            };
             fast_groups
-                .entry(target.shard.name.clone())
-                .or_insert_with(|| (Arc::clone(target), Vec::new()))
+                .entry(target.shard.key)
+                .or_insert_with(|| (target, Vec::new()))
                 .1
                 .push(idx);
         }
@@ -4263,6 +4498,8 @@ fn execute_bulk(
                 inputs.push(crate::engine::BulkIndexInput {
                     source: item.source_loc.slice(payload, &extra_sources),
                     id: item.id.as_deref().map(std::borrow::Cow::Borrowed),
+                    auto_id: auto_ids[idx],
+                    generated_id: generated_ids.contains(&idx),
                     create_only: item.op == BulkOp::Create,
                     if_seq_no: item.if_seq_no,
                     if_primary_term: item.if_primary_term,
@@ -4275,7 +4512,7 @@ fn execute_bulk(
                 continue;
             }
             let outcomes = engine.bulk_index_documents(&target, &inputs, Some(&mut wal_batch));
-            for (&idx, outcome) in group_indices.iter().zip(outcomes) {
+            for (&idx, (outcome, flush_gen)) in group_indices.iter().zip(outcomes) {
                 let result = match outcome {
                     crate::engine::BulkIndexOutcome::Indexed { outcome, .. }
                     | crate::engine::BulkIndexOutcome::Done(outcome) => Ok(outcome),
@@ -4287,7 +4524,7 @@ fn execute_bulk(
                         })
                     }
                 };
-                precomputed[idx] = Some(result);
+                precomputed[idx] = Some((result, Some(target.shard.key), flush_gen));
             }
         }
     }
@@ -4313,6 +4550,9 @@ fn execute_bulk(
         results.push(b'{');
         write_key(&mut results, action);
         let mut update_get: Option<Vec<u8>> = None;
+        let mut item_key: Option<quorix_common::ShardKey> = None;
+        let mut item_wrote_wal = false;
+        let item_flush_gen;
         let outcome: QuorixResult<WriteOutcome> = if let Some(ref parse_reason) = item.parse_error {
             errors = true;
             let err_index = index.unwrap_or("");
@@ -4367,10 +4607,15 @@ fn execute_bulk(
             results.extend_from_slice(b"}}");
             results.push(b'}');
             continue;
-        } else if let Some(result) = precomputed[i].take() {
+        } else if let Some((result, key, flush_gen)) = precomputed[i].take() {
+            item_key = key;
+            item_wrote_wal = result.is_ok();
+            item_flush_gen = flush_gen;
             result
         } else {
-            match index {
+            wal_batch.last_key = None;
+            wal_batch.last_wal_key = None;
+            let seq_result = match index {
                 None => Err(QuorixError::ActionRequestValidation {
                     reason: "Validation Failed: 1: index is missing;".to_owned(),
                 }),
@@ -4380,6 +4625,7 @@ fn execute_bulk(
                             Err(e) => Err(e),
                             Ok((eff_index, eff_id, _, _, true)) => Ok(WriteOutcome {
                                 index: eff_index,
+                                shard: 0,
                                 id: eff_id.unwrap_or_default(),
                                 version: 0,
                                 result: WriteResult::Noop,
@@ -4398,6 +4644,9 @@ fn execute_bulk(
                                     refresh: RefreshPolicy::None,
                                     routing: eff_routing,
                                     pipeline: Some("_none".to_owned()),
+                                    pipeline_done: true,
+                                    allow_resize_copy,
+                                    generated_id: generated_ids.contains(&i),
                                     user: None,
                                     wait_for_active_shards: None,
                                     timeout: None,
@@ -4456,6 +4705,9 @@ fn execute_bulk(
                                     .pipeline
                                     .clone()
                                     .or_else(|| default_pipeline.map(str::to_owned)),
+                                pipeline_done,
+                                allow_resize_copy,
+                                generated_id: generated_ids.contains(&i),
                                 user: sec.access.is_some().then(|| sec.clone()),
                                 wait_for_active_shards: None,
                                 timeout: None,
@@ -4532,13 +4784,12 @@ fn execute_bulk(
                         }
                     }
                 }
-            }
+            };
+            item_flush_gen = wal_batch.flushes.len();
+            seq_result
         };
         match outcome {
             Ok(o) => {
-                if !touched.contains(&o.index) {
-                    touched.insert(o.index.clone());
-                }
                 results.push(b'{');
                 write_key(&mut results, "_index");
                 write_json_str(&mut results, &o.index);
@@ -4581,6 +4832,9 @@ fn execute_bulk(
                         shards_at,
                         end: results.len() + 1,
                         index: o.index.clone(),
+                        key: item_key.or_else(|| wal_batch.last_key.take()),
+                        flush_gen: item_flush_gen,
+                        wrote_wal: item_wrote_wal || wal_batch.last_wal_key.take().is_some(),
                         action,
                         id: o.id.clone(),
                         ack: o.shards.clone(),
@@ -4646,20 +4900,35 @@ fn execute_bulk(
         results.push(b'}');
     }
 
-    // Group-commit all buffered WAL entries (one fsync per touched index) before refreshing/responding.
+    // Group-commit all remaining buffered WAL entries (one fsync per touched shard unit)
+    // before refreshing/responding, keeping outcomes of any earlier partial flushes.
+    let mut flushes = std::mem::take(&mut wal_batch.flushes);
+    let touched_units = std::mem::take(&mut wal_batch.touched);
     wal_batch.refresh = refresh.refreshes();
-    let acks = engine.flush_wal_batch(wal_batch)?;
+    flushes.push(engine.flush_wal_batch(wal_batch)?);
     let (results, replication_failed) = with_shard_answers(
         results,
         &marks,
-        &acks,
+        &flushes,
         &engine.metadata_store().current_state(),
     );
     errors |= replication_failed;
 
     if refresh.refreshes() {
-        for index in &touched {
-            match engine.refresh_index(index) {
+        for (index, unit) in &touched_units {
+            if flushes.iter().any(|flushed| {
+                flushed.wal_errors.keys().any(|k| {
+                    engine
+                        .metadata_store()
+                        .current_state()
+                        .index_by_uuid(&k.uuid)
+                        .is_some_and(|m| m.name == *index)
+                        && k.shard == *unit
+                })
+            }) {
+                continue;
+            }
+            match engine.refresh_unit_number(index, *unit) {
                 Ok(()) | Err(QuorixError::IndexNotFound { .. }) => {}
                 Err(err) => return Err(err),
             }
@@ -4691,8 +4960,16 @@ fn execute_bulk(
 // ---------------------------------------------------------------------------------------------
 
 impl<F: HttpHandler> HttpHandler for CoreHttpHandler<F> {
-    fn handle(&self, ctx: HttpRequestContext) -> BoxFuture<'_, Resp> {
+    fn handle(&self, mut ctx: HttpRequestContext) -> BoxFuture<'_, Resp> {
         Box::pin(async move {
+            if !self.engine.search_steps_enabled() {
+                ctx.headers
+                    .remove(crate::cluster_service::GENERATED_ID_HEADER);
+                ctx.headers
+                    .remove(crate::cluster_service::GENERATED_IDS_HEADER);
+                ctx.headers
+                    .remove(crate::cluster_service::PIPELINE_DONE_HEADER);
+            }
             let route = ctx.matched.route;
             if route.namespace != "core" {
                 return self.fallback.handle(ctx).await;
@@ -4732,5 +5009,468 @@ impl<F: HttpHandler> HttpHandler for CoreHttpHandler<F> {
                 None => self.fallback.handle(ctx).await,
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod shard_answer_tests {
+    use super::*;
+
+    #[test]
+    fn write_shards_reports_actual_shard_unit_on_failure() {
+        let ack = crate::replication::ShardAck {
+            total: 2,
+            successful: 1,
+            failed: vec![crate::replication::CopyFailure {
+                node: "node-b".to_owned(),
+                error: QuorixError::Timeout {
+                    reason: "replica timed out".to_owned(),
+                },
+                primary: false,
+            }],
+        };
+        let mut out = Vec::new();
+        write_shards(&mut out, "logs", 2, &ack, 2);
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("\"_shard\":2,"));
+        assert!(text.contains("\"_node\":\"node-b\""));
+    }
+
+    #[test]
+    fn write_write_outcome_reports_actual_shard_unit_on_failure() {
+        let outcome = WriteOutcome {
+            index: "logs".to_owned(),
+            shard: 3,
+            id: "doc-1".to_owned(),
+            version: 1,
+            result: WriteResult::Created,
+            seq_no: 0,
+            primary_term: 1,
+            forced_refresh: false,
+            shards: crate::replication::ShardAck {
+                total: 2,
+                successful: 1,
+                failed: vec![crate::replication::CopyFailure {
+                    node: "node-c".to_owned(),
+                    error: QuorixError::Timeout {
+                        reason: "replica timed out".to_owned(),
+                    },
+                    primary: false,
+                }],
+            },
+        };
+        let mut out = Vec::new();
+        write_write_outcome(&mut out, &outcome, 2);
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("\"_shard\":3,"));
+        assert!(text.contains("\"_node\":\"node-c\""));
+    }
+
+    #[test]
+    fn bulk_wal_failure_on_unit_one_errors_only_its_items_and_still_replicates_both_units() {
+        use std::sync::Mutex;
+
+        use quorix_common::{
+            IndexUuid, LocalWalMetadataStore, SegmentUlid, ShardKey, ShardMath, ThreadPoolRegistry,
+        };
+
+        struct FailUnitOneWal;
+        impl crate::engine::NodePersistence for FailUnitOneWal {
+            fn on_index_created(&self, _index: &str, _key: ShardKey) -> QuorixResult<()> {
+                Ok(())
+            }
+
+            fn on_index_deleted(&self, _index: &str, _key: ShardKey) -> QuorixResult<()> {
+                Ok(())
+            }
+
+            fn on_wal_record(
+                &self,
+                _index: &str,
+                key: ShardKey,
+                _op: &crate::engine::WalOp<'_>,
+            ) -> QuorixResult<()> {
+                if key.shard == 1 {
+                    return Err(QuorixError::Io {
+                        reason: "wal append failed for unit 1".to_owned(),
+                        caused_by: None,
+                    });
+                }
+                Ok(())
+            }
+
+            fn on_wal_records_batch(
+                &self,
+                _index: &str,
+                key: ShardKey,
+                _primary_term: u64,
+                _records: Vec<crate::engine::WalBatchEntry>,
+            ) -> QuorixResult<()> {
+                if key.shard == 1 {
+                    return Err(QuorixError::Io {
+                        reason: "wal append failed for unit 1".to_owned(),
+                        caused_by: None,
+                    });
+                }
+                Ok(())
+            }
+
+            fn on_segment_flushed(
+                &self,
+                _index: &str,
+                _key: ShardKey,
+                _ulid: SegmentUlid,
+                _doc_count: u32,
+                _qseg_bytes: &[u8],
+                _file_xxh3_128: u128,
+                _active_segments: &[(SegmentUlid, u32, u64, u128)],
+                _max_seq_no: u64,
+                _primary_term: u64,
+            ) -> QuorixResult<()> {
+                Ok(())
+            }
+        }
+
+        #[derive(Default)]
+        struct RecordingHook(Mutex<Vec<(ShardKey, Vec<String>)>>);
+        impl crate::replication::ReplicationHook for RecordingHook {
+            fn begin_write(
+                &self,
+                _uuid: &IndexUuid,
+                _index: &str,
+                _wait_for_active_shards: Option<&str>,
+            ) -> QuorixResult<crate::replication::WritePermit> {
+                Ok(crate::replication::WritePermit {
+                    term: 1,
+                    guard: Box::new(()),
+                })
+            }
+
+            fn replicate(
+                &self,
+                batch: crate::replication::OpBatch,
+            ) -> QuorixResult<crate::replication::ShardAck> {
+                let ids = batch.ops.iter().map(|op| op.id.clone()).collect();
+                self.0
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push((batch.key, ids));
+                Ok(crate::replication::ShardAck::single())
+            }
+        }
+
+        let store = Arc::new(LocalWalMetadataStore::in_memory(
+            crate::engine::fresh_uuid(),
+            "wal-repl-test",
+        ));
+        let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
+        let engine = SingleNodeEngine::with_store_and_persistence(
+            store,
+            pools,
+            8 * 1024 * 1024,
+            Some(Arc::new(FailUnitOneWal)),
+        )
+        .expect("engine");
+        let hook = Arc::new(RecordingHook::default());
+        engine
+            .set_replication_hook(Arc::clone(&hook) as Arc<dyn crate::replication::ReplicationHook>)
+            .expect("hook");
+        engine.enable_multi_shard_for_test("split_wal");
+        engine
+            .create_index(
+                "split_wal",
+                br#"{"settings":{"number_of_shards":2,"number_of_replicas":0}}"#,
+            )
+            .expect("create");
+        let meta = engine.get_index_metadata("split_wal").expect("meta");
+        let math = ShardMath {
+            routing_num_shards: meta.settings.routing_num_shards,
+            routing_factor: meta.settings.routing_factor,
+            partition_size: 1,
+        };
+        let id0 = (0..10_000)
+            .map(|i| format!("u0-{i}"))
+            .find(|s| math.doc_shard(s, None) == 0)
+            .expect("id for unit 0");
+        let id1 = (0..10_000)
+            .map(|i| format!("u1-{i}"))
+            .find(|s| math.doc_shard(s, None) == 1)
+            .expect("id for unit 1");
+        let body = format!(
+            "{{\"index\":{{\"_id\":\"{id0}\"}}}}\n{{\"v\":0}}\n{{\"index\":{{\"_id\":\"{id1}\"}}}}\n{{\"v\":1}}\n"
+        );
+        let raw = execute_bulk(
+            &engine,
+            &Bytes::from(body),
+            Some("split_wal"),
+            None,
+            None,
+            RefreshPolicy::None,
+            false,
+            None,
+            None,
+            &SecurityContext::unrestricted(),
+            &SourceFilter::None,
+            false,
+            false,
+            false,
+            &BTreeSet::new(),
+        )
+        .expect("bulk answer");
+        let json: serde_json::Value = serde_json::from_slice(&raw).expect("parse answer");
+        assert_eq!(json["errors"], true);
+        let items = json["items"].as_array().expect("items");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["index"]["status"], 201);
+        assert!(items[0]["index"]["error"].is_null());
+        assert_eq!(items[1]["index"]["status"], 500);
+        assert!(!items[1]["index"]["error"].is_null());
+
+        let seen = hook.0.lock().unwrap_or_else(|p| p.into_inner());
+        let key0 = ShardKey::new(meta.uuid, 0);
+        let key1 = ShardKey::new(meta.uuid, 1);
+        assert!(
+            seen.iter()
+                .any(|(k, ids)| *k == key0 && ids.iter().any(|id| id == &id0))
+        );
+        assert!(
+            seen.iter()
+                .any(|(k, ids)| *k == key1 && ids.iter().any(|id| id == &id1))
+        );
+        drop(seen);
+        let retained1 = engine.ops_above_of(key1, -1).expect("retained unit 1");
+        assert!(retained1.iter().any(|op| op.id == id1));
+    }
+
+    #[test]
+    fn bulk_over_two_shards_flushes_first_waits_for_second_and_keeps_per_flush_answers() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use quorix_common::{IndexUuid, ShardKey, ShardMath};
+
+        type ReplicatedCall = (ShardKey, Vec<(String, u64)>, bool);
+
+        struct State {
+            events: Vec<String>,
+            replicated: Vec<ReplicatedCall>,
+            unit0_replicates: usize,
+            unit1_blocked_once: bool,
+        }
+
+        struct Guard(Arc<AtomicUsize>, Arc<AtomicBool>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+                self.1.store(true, Ordering::Release);
+            }
+        }
+
+        struct TwoShardHook {
+            unit0: ShardKey,
+            unit1: ShardKey,
+            live_permits: Arc<AtomicUsize>,
+            unit0_first_dropped: Arc<AtomicBool>,
+            state: Mutex<State>,
+        }
+
+        impl crate::replication::ReplicationHook for TwoShardHook {
+            fn begin_write(
+                &self,
+                _uuid: &IndexUuid,
+                _index: &str,
+                _wait_for_active_shards: Option<&str>,
+            ) -> QuorixResult<crate::replication::WritePermit> {
+                Ok(crate::replication::WritePermit {
+                    term: 1,
+                    guard: Box::new(()),
+                })
+            }
+
+            fn begin_write_shard(
+                &self,
+                key: ShardKey,
+                index: &str,
+                _wait_for_active_shards: Option<&str>,
+                timeout: Option<std::time::Duration>,
+            ) -> QuorixResult<crate::replication::WritePermit> {
+                let held = self.live_permits.load(Ordering::Acquire);
+                let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                let label = if key == self.unit0 { "u0" } else { "u1" };
+                st.events
+                    .push(format!("begin:{label}:{timeout:?}:held={held}"));
+                if key == self.unit1
+                    && timeout == Some(std::time::Duration::ZERO)
+                    && !st.unit1_blocked_once
+                {
+                    st.unit1_blocked_once = true;
+                    return Err(QuorixError::UnavailableShards {
+                        index: index.to_owned(),
+                        index_uuid: Some(key.uuid.to_string()),
+                        shard: Some(quorix_common::ShardId::new(key.shard)),
+                        reason: "primary shard is not active (state: Promoting); timeout while waiting for it".to_owned(),
+                    });
+                }
+                if key == self.unit1 && timeout.is_some_and(|d| !d.is_zero()) {
+                    // Simulate a promotion drain on unit 0: it completes only when unit 0's
+                    // first permit has already been released.
+                    assert_eq!(
+                        held, 0,
+                        "must release unit 0 permit before waiting on unit 1"
+                    );
+                    assert!(
+                        self.unit0_first_dropped.load(Ordering::Acquire),
+                        "unit 0 permit must be dropped before waiting on unit 1"
+                    );
+                }
+                self.live_permits.fetch_add(1, Ordering::AcqRel);
+                let dropped_flag = if key == self.unit0 {
+                    Arc::clone(&self.unit0_first_dropped)
+                } else {
+                    Arc::new(AtomicBool::new(false))
+                };
+                Ok(crate::replication::WritePermit {
+                    term: 1,
+                    guard: Box::new(Guard(Arc::clone(&self.live_permits), dropped_flag)),
+                })
+            }
+
+            fn replicate(
+                &self,
+                batch: crate::replication::OpBatch,
+            ) -> QuorixResult<crate::replication::ShardAck> {
+                let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                let label = if batch.key == self.unit0 { "u0" } else { "u1" };
+                let ops: Vec<(String, u64)> = batch
+                    .ops
+                    .iter()
+                    .map(|op| (op.id.clone(), op.seq_no))
+                    .collect();
+                st.events
+                    .push(format!("replicate:{label}:refresh={}", batch.refresh));
+                st.replicated.push((batch.key, ops, batch.refresh));
+                if batch.key == self.unit0 {
+                    st.unit0_replicates += 1;
+                    if st.unit0_replicates == 1 {
+                        return Ok(crate::replication::ShardAck {
+                            total: 2,
+                            successful: 2,
+                            failed: Vec::new(),
+                        });
+                    }
+                    // Second flush of the same shard fails: must NOT overwrite the first item.
+                    return Err(QuorixError::ServiceUnavailable {
+                        reason: "second flush lost primary".to_owned(),
+                    });
+                }
+                Ok(crate::replication::ShardAck::single())
+            }
+        }
+
+        let engine = SingleNodeEngine::new().expect("engine");
+        engine.enable_multi_shard_for_test("split_wait");
+        engine
+            .create_index(
+                "split_wait",
+                br#"{"settings":{"number_of_shards":2,"number_of_replicas":0}}"#,
+            )
+            .expect("create");
+        let meta = engine.get_index_metadata("split_wait").expect("meta");
+        let math = ShardMath {
+            routing_num_shards: meta.settings.routing_num_shards,
+            routing_factor: meta.settings.routing_factor,
+            partition_size: 1,
+        };
+        let u0_ids: Vec<String> = (0..10_000)
+            .map(|i| format!("a-{i}"))
+            .filter(|s| math.doc_shard(s, None) == 0)
+            .take(2)
+            .collect();
+        let u1_id = (0..10_000)
+            .map(|i| format!("b-{i}"))
+            .find(|s| math.doc_shard(s, None) == 1)
+            .expect("u1 id");
+        let unit0 = ShardKey::new(meta.uuid, 0);
+        let unit1 = ShardKey::new(meta.uuid, 1);
+        let hook = Arc::new(TwoShardHook {
+            unit0,
+            unit1,
+            live_permits: Arc::new(AtomicUsize::new(0)),
+            unit0_first_dropped: Arc::new(AtomicBool::new(false)),
+            state: Mutex::new(State {
+                events: Vec::new(),
+                replicated: Vec::new(),
+                unit0_replicates: 0,
+                unit1_blocked_once: false,
+            }),
+        });
+        engine
+            .set_replication_hook(Arc::clone(&hook) as Arc<dyn crate::replication::ReplicationHook>)
+            .expect("hook");
+
+        // Item 0 (unit 0) and item 1 (unit 1) take the fast path in shard order, so unit 0 runs
+        // first, then unit 1 hits the closed check, flushes unit 0, waits, and writes unit 1.
+        // Item 2 (unit 0, routed update) runs in pass 2, flushing unit 0 a second time.
+        let body = format!(
+            "{{\"index\":{{\"_id\":\"{}\"}}}}\n{{\"v\":1}}\n\
+             {{\"index\":{{\"_id\":\"{u1_id}\"}}}}\n{{\"v\":2}}\n\
+             {{\"update\":{{\"_id\":\"{}\",\"routing\":\"{}\"}}}}\n{{\"doc\":{{\"v\":3}},\"doc_as_upsert\":true}}\n",
+            u0_ids[0], u0_ids[1], u0_ids[1]
+        );
+        let raw = execute_bulk(
+            &engine,
+            &Bytes::from(body),
+            Some("split_wait"),
+            None,
+            None,
+            RefreshPolicy::Immediate,
+            false,
+            None,
+            Some(std::time::Duration::from_secs(30)),
+            &SecurityContext::unrestricted(),
+            &SourceFilter::None,
+            false,
+            false,
+            false,
+            &BTreeSet::new(),
+        )
+        .expect("bulk");
+        let json: serde_json::Value = serde_json::from_slice(&raw).expect("json");
+        assert_eq!(json["errors"], true);
+        let items = json["items"].as_array().expect("items");
+        assert_eq!(items.len(), 3);
+        // Item 0 keeps the ack from partial flush 0 (2/2) despite unit 0 failing in flush 1.
+        assert_eq!(items[0]["index"]["status"], 201);
+        assert_eq!(items[0]["index"]["_shards"]["successful"], 2);
+        // Item 1 succeeds after unit 1 opens.
+        assert_eq!(items[1]["index"]["status"], 201);
+        // Item 2 gets the error from flush 1.
+        assert_eq!(items[2]["update"]["status"], 503);
+        assert!(
+            items[2]["update"]["error"]["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("second flush lost primary"))
+        );
+
+        let st = hook.state.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(st.unit0_replicates, 2);
+        assert_eq!(st.replicated.len(), 3);
+        assert!(st.events[0].starts_with("begin:u0:Some(") && st.events[0].ends_with(":held=0"));
+        assert_eq!(st.events[1], "begin:u1:Some(0ns):held=1");
+        assert_eq!(st.events[2], "replicate:u0:refresh=true");
+        assert!(st.events[3].starts_with("begin:u1:Some(") && st.events[3].ends_with(":held=0"));
+        // Per-shard order: u0 item 0 replicated in flush 0 before u0 item 2 in flush 1.
+        assert_eq!(st.replicated[0].0, unit0);
+        assert_eq!(st.replicated[0].1[0].0, u0_ids[0]);
+        assert!(st.replicated[0].2);
+        let u0_second = st
+            .replicated
+            .iter()
+            .skip(1)
+            .find(|(k, _, _)| *k == unit0)
+            .expect("second u0 replicate");
+        assert_eq!(u0_second.1[0].0, u0_ids[1]);
+        assert!(u0_second.1[0].1 > st.replicated[0].1[0].1);
+        assert_eq!(hook.live_permits.load(Ordering::Acquire), 0);
     }
 }

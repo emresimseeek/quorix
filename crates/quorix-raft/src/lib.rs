@@ -73,7 +73,10 @@ pub use snapshot_stream::{
 pub use state_codec::{
     CLUSTER_STATE_DELTA_OP, RaftDeltaReply, SET_CLUSTER_VERSION_OP, SerializableClusterState,
 };
-pub use state_machine::{QuorixRaftSnapshotBuilder, QuorixRaftStateMachine, SNAPSHOT_FILENAME};
+pub use state_machine::{
+    QuorixRaftSnapshotBuilder, QuorixRaftStateMachine, SNAPSHOT_FILENAME,
+    check_snapshot_placement_version,
+};
 pub use timing::RaftTimingConfig;
 pub use types::{
     QuorixRaftNode, QuorixRaftTypeConfig, RaftCommand, RaftCommandProto, RaftCommandResponse,

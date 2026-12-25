@@ -5,17 +5,20 @@
 //! limit, execution fails cleanly with [`quorix_common::QuorixError::CircuitBreaking`]
 //! (HTTP `429`) wrapped in [`DataFusionError::External`].
 
-use std::collections::{HashMap, VecDeque};
+use std::cmp::Ordering;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::common::{DataFusionError, Result as DfResult};
 use datafusion::execution::TaskContext;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
 };
-use quorix_common::{BreakerKind, CircuitBreakerRegistry, MemoryReservation, QuorixError};
+use quorix_common::{
+    BreakerKind, CircuitBreakerRegistry, MemoryReservation, QuorixError, QuorixResult,
+};
 
 use crate::ppl::ast::{LookupOutputMode, PplJoinType};
 use crate::ppl::ir::{PplIrAggExpr, PplIrExpr, PplIrGroupExpr};
@@ -67,81 +70,373 @@ fn group_key_name(grp: &PplIrGroupExpr) -> String {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AggKind {
+pub(crate) enum PplAggKind {
     Count,
+    DistinctCount,
     Sum,
     Avg,
     Min,
     Max,
 }
 
-fn parse_agg_spec(agg: &PplIrAggExpr) -> (AggKind, Option<PplIrExpr>) {
-    match &agg.expr {
-        PplIrExpr::Call { name, args, .. } => {
-            let kind = match name.to_ascii_lowercase().as_str() {
-                "sum" => AggKind::Sum,
-                "avg" | "mean" => AggKind::Avg,
-                "min" => AggKind::Min,
-                "max" => AggKind::Max,
-                _ => AggKind::Count,
-            };
-            (kind, args.first().cloned())
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PplAggOrder {
+    Numeric,
+    Bool,
+    Text,
+}
+
+pub(crate) fn parse_ppl_agg_spec(
+    agg: &PplIrAggExpr,
+) -> QuorixResult<(PplAggKind, String, Option<PplIrExpr>)> {
+    let PplIrExpr::Call { name, args, .. } = &agg.expr else {
+        return Err(QuorixError::IllegalArgument {
+            reason: "Aggregation expression must be a function call".to_owned(),
+        });
+    };
+    let kind = match name.to_ascii_lowercase().as_str() {
+        "count" => PplAggKind::Count,
+        "dc" | "distinct_count" | "cardinality" | "dc_exact" => PplAggKind::DistinctCount,
+        "sum" => PplAggKind::Sum,
+        "avg" | "mean" => PplAggKind::Avg,
+        "min" => PplAggKind::Min,
+        "max" => PplAggKind::Max,
+        _ => {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("Unknown aggregation function [{name}]"),
+            });
         }
-        _ => (AggKind::Count, None),
+    };
+    Ok((kind, name.clone(), args.first().cloned()))
+}
+
+pub(crate) fn is_ppl_integral_type(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+    )
+}
+
+pub(crate) fn is_ppl_numeric_type(dt: &DataType) -> bool {
+    is_ppl_integral_type(dt) || matches!(dt, DataType::Float32 | DataType::Float64)
+}
+
+pub(crate) fn is_ppl_temporal_type(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _)
+    )
+}
+
+pub(crate) fn is_ppl_text_type(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Dictionary(_, _)
+    )
+}
+
+fn normalize_ppl_agg_type(dt: DataType) -> DataType {
+    match dt {
+        DataType::Date32 | DataType::Date64 => DataType::Timestamp(TimeUnit::Millisecond, None),
+        DataType::Timestamp(_, tz) => DataType::Timestamp(TimeUnit::Millisecond, tz),
+        other => other,
+    }
+}
+
+pub(crate) fn ppl_mapped_field_type(field: &Field) -> DataType {
+    if let Some(ft) = field.metadata().get("quorix.field_type") {
+        match ft.as_str() {
+            "byte" => return DataType::Int8,
+            "short" => return DataType::Int16,
+            "integer" | "int" => return DataType::Int32,
+            "long" | "i64" => return DataType::Int64,
+            "unsigned_long" => return DataType::UInt64,
+            "float" | "half_float" => return DataType::Float32,
+            "double" | "f64" | "scaled_float" => return DataType::Float64,
+            "boolean" | "bool" => return DataType::Boolean,
+            "date" | "date_nanos" | "timestamp" => {
+                return DataType::Timestamp(TimeUnit::Millisecond, None);
+            }
+            _ => {}
+        }
+    }
+    field.data_type().clone()
+}
+
+pub(crate) fn ppl_expr_data_type(expr: &PplIrExpr, schema: &Schema) -> Option<(DataType, String)> {
+    match expr {
+        PplIrExpr::Field { name, .. } => {
+            let field = schema.field_with_name(name).ok()?;
+            let dt = ppl_mapped_field_type(field);
+            let label = field
+                .metadata()
+                .get("quorix.field_type")
+                .cloned()
+                .unwrap_or_else(|| arrow_type_label(&dt).to_owned());
+            Some((dt, label))
+        }
+        PplIrExpr::Literal(lit) => {
+            use crate::ppl::ast::PplLiteral;
+            let (dt, label) = match lit {
+                PplLiteral::Int(_) | PplLiteral::Duration(_, _) => (DataType::Int64, "long"),
+                PplLiteral::Float(_) => (DataType::Float64, "double"),
+                PplLiteral::Bool(_) => (DataType::Boolean, "boolean"),
+                PplLiteral::String(_) => (DataType::Utf8, "string"),
+                PplLiteral::Null => return None,
+            };
+            Some((dt, label.to_owned()))
+        }
+        _ => None,
+    }
+}
+
+fn arrow_type_label(dt: &DataType) -> &'static str {
+    match dt {
+        DataType::Int8 => "byte",
+        DataType::Int16 => "short",
+        DataType::Int32 => "integer",
+        DataType::Int64 => "long",
+        DataType::UInt64 => "unsigned_long",
+        DataType::Float32 => "float",
+        DataType::Float64 => "double",
+        DataType::Boolean => "boolean",
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Dictionary(_, _) => "string",
+        DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) => "timestamp",
+        DataType::List(_) => "array",
+        DataType::Struct(_) => "object",
+        DataType::Null => "null",
+        _ => "unsupported",
+    }
+}
+
+pub(crate) fn ppl_agg_order(dt: Option<&DataType>) -> PplAggOrder {
+    match dt {
+        Some(d) if is_ppl_text_type(d) => PplAggOrder::Text,
+        Some(DataType::Boolean) => PplAggOrder::Bool,
+        _ => PplAggOrder::Numeric,
+    }
+}
+
+pub(crate) fn ppl_agg_output_type(
+    kind: PplAggKind,
+    arg: Option<&PplIrExpr>,
+    schema: &Schema,
+    preserve_integral_sum: bool,
+) -> DataType {
+    let arg_dt = arg.and_then(|e| ppl_expr_data_type(e, schema).map(|(dt, _)| dt));
+    match kind {
+        PplAggKind::Count | PplAggKind::DistinctCount => DataType::Int64,
+        PplAggKind::Sum => {
+            if preserve_integral_sum && arg_dt.as_ref().is_some_and(is_ppl_integral_type) {
+                DataType::Int64
+            } else {
+                DataType::Float64
+            }
+        }
+        PplAggKind::Avg => match arg_dt {
+            Some(dt) if is_ppl_temporal_type(&dt) => normalize_ppl_agg_type(dt),
+            _ => DataType::Float64,
+        },
+        PplAggKind::Min | PplAggKind::Max => {
+            arg_dt.map_or(DataType::Float64, normalize_ppl_agg_type)
+        }
+    }
+}
+
+/// Validates aggregation function names and argument types against `schema` at plan time.
+pub(crate) fn validate_ppl_aggs(aggs: &[PplIrAggExpr], schema: &Schema) -> QuorixResult<()> {
+    for agg in aggs {
+        let (kind, fn_name, arg) = parse_ppl_agg_spec(agg)?;
+        let Some(ref expr) = arg else {
+            continue;
+        };
+        let Some((dt, label)) = ppl_expr_data_type(expr, schema) else {
+            continue;
+        };
+        let arg_name = match expr {
+            PplIrExpr::Field { name, .. } => name.as_str(),
+            _ => "expression",
+        };
+        match kind {
+            PplAggKind::Count | PplAggKind::DistinctCount => {}
+            PplAggKind::Sum => {
+                if !is_ppl_numeric_type(&dt) {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!(
+                            "Aggregation [{fn_name}] requires a numeric field, got [{arg_name}] of type [{label}]"
+                        ),
+                    });
+                }
+            }
+            PplAggKind::Avg => {
+                if !is_ppl_numeric_type(&dt) && !is_ppl_temporal_type(&dt) {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!(
+                            "Aggregation [{fn_name}] requires a numeric or timestamp field, got [{arg_name}] of type [{label}]"
+                        ),
+                    });
+                }
+            }
+            PplAggKind::Min | PplAggKind::Max => {
+                if !is_ppl_numeric_type(&dt)
+                    && !is_ppl_temporal_type(&dt)
+                    && !is_ppl_text_type(&dt)
+                    && !matches!(dt, DataType::Boolean)
+                {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!(
+                            "Aggregation [{fn_name}] does not support field [{arg_name}] of type [{label}]"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn compare_agg_values(a: &CellValue, b: &CellValue, order: PplAggOrder) -> Ordering {
+    match order {
+        PplAggOrder::Text => a.to_display_string().cmp(&b.to_display_string()),
+        PplAggOrder::Bool => a.as_bool().cmp(&b.as_bool()),
+        PplAggOrder::Numeric => match (a, b) {
+            (CellValue::Int(ia), CellValue::Int(ib)) => ia.cmp(ib),
+            _ => a
+                .as_f64()
+                .zip(b.as_f64())
+                .and_then(|(fa, fb)| fa.partial_cmp(&fb))
+                .unwrap_or(Ordering::Equal),
+        },
+    }
+}
+
+fn coerce_agg_value(val: Option<CellValue>, out_type: &DataType) -> CellValue {
+    match val {
+        None => CellValue::Null,
+        Some(CellValue::Float(f)) if is_ppl_integral_type(out_type) => CellValue::Int(f as i64),
+        Some(CellValue::Int(i)) if matches!(out_type, DataType::Float32 | DataType::Float64) => {
+            CellValue::Float(i as f64)
+        }
+        Some(other) => other,
     }
 }
 
 #[derive(Debug, Clone, Default)]
-struct RunningAgg {
+pub(crate) struct RunningAgg {
     count: u64,
     non_null_count: u64,
     sum: f64,
-    min: Option<f64>,
-    max: Option<f64>,
+    min: Option<CellValue>,
+    max: Option<CellValue>,
+    distinct: BTreeSet<String>,
 }
 
 impl RunningAgg {
-    fn push(&mut self, kind: AggKind, val: &CellValue) {
+    pub(crate) fn push(&mut self, kind: PplAggKind, val: &CellValue, order: PplAggOrder) {
         self.count += 1;
-        if kind == AggKind::Count {
-            if !val.is_null() {
-                self.non_null_count += 1;
+        match kind {
+            PplAggKind::Count => {
+                if !val.is_null() {
+                    self.non_null_count += 1;
+                }
             }
-            return;
-        }
-        if let Some(v) = val.as_f64() {
-            self.non_null_count += 1;
-            self.sum += v;
-            self.min = Some(self.min.map_or(v, |m| m.min(v)));
-            self.max = Some(self.max.map_or(v, |m| m.max(v)));
+            PplAggKind::DistinctCount => {
+                if !val.is_null() {
+                    self.distinct.insert(val.key_string());
+                }
+            }
+            PplAggKind::Sum | PplAggKind::Avg => {
+                if let Some(v) = val.as_f64() {
+                    self.non_null_count += 1;
+                    self.sum += v;
+                }
+            }
+            PplAggKind::Min | PplAggKind::Max => {
+                if val.is_null() {
+                    return;
+                }
+                let candidate = match order {
+                    PplAggOrder::Text => CellValue::Str(val.to_display_string()),
+                    PplAggOrder::Bool => match val {
+                        CellValue::Bool(b) => CellValue::Bool(*b),
+                        _ => return,
+                    },
+                    PplAggOrder::Numeric => match val {
+                        CellValue::Int(i) => CellValue::Int(*i),
+                        CellValue::Float(f) if !f.is_nan() => CellValue::Float(*f),
+                        _ => match val.as_f64() {
+                            Some(f) if !f.is_nan() => CellValue::Float(f),
+                            _ => return,
+                        },
+                    },
+                };
+                if self
+                    .min
+                    .as_ref()
+                    .is_none_or(|cur| compare_agg_values(&candidate, cur, order) == Ordering::Less)
+                {
+                    self.min = Some(candidate.clone());
+                }
+                if self.max.as_ref().is_none_or(|cur| {
+                    compare_agg_values(&candidate, cur, order) == Ordering::Greater
+                }) {
+                    self.max = Some(candidate);
+                }
+            }
         }
     }
 
-    fn finalize(&self, kind: AggKind, has_arg: bool) -> CellValue {
+    pub(crate) fn finalize(
+        &self,
+        kind: PplAggKind,
+        has_arg: bool,
+        out_type: &DataType,
+        zero_when_empty_sum: bool,
+    ) -> CellValue {
         match kind {
-            AggKind::Count => {
+            PplAggKind::Count => {
                 if has_arg {
                     CellValue::Int(self.non_null_count as i64)
                 } else {
                     CellValue::Int(self.count as i64)
                 }
             }
-            AggKind::Sum => {
+            PplAggKind::DistinctCount => CellValue::Int(self.distinct.len() as i64),
+            PplAggKind::Sum => {
                 if self.non_null_count == 0 {
-                    CellValue::Null
+                    if zero_when_empty_sum {
+                        if is_ppl_integral_type(out_type) {
+                            CellValue::Int(0)
+                        } else {
+                            CellValue::Float(0.0)
+                        }
+                    } else {
+                        CellValue::Null
+                    }
+                } else if is_ppl_integral_type(out_type) {
+                    CellValue::Int(self.sum as i64)
                 } else {
                     CellValue::Float(self.sum)
                 }
             }
-            AggKind::Avg => {
+            PplAggKind::Avg => {
                 if self.non_null_count == 0 {
                     CellValue::Null
+                } else if is_ppl_temporal_type(out_type) {
+                    CellValue::Int((self.sum / self.non_null_count as f64) as i64)
                 } else {
                     CellValue::Float(self.sum / self.non_null_count as f64)
                 }
             }
-            AggKind::Min => self.min.map_or(CellValue::Null, CellValue::Float),
-            AggKind::Max => self.max.map_or(CellValue::Null, CellValue::Float),
+            PplAggKind::Min => coerce_agg_value(self.min.clone(), out_type),
+            PplAggKind::Max => coerce_agg_value(self.max.clone(), out_type),
         }
     }
 }
@@ -356,18 +651,13 @@ impl EventStatsExec {
         by: Vec<PplIrGroupExpr>,
         breaker: Arc<CircuitBreakerRegistry>,
     ) -> Self {
-        let mut fields: Vec<Field> = input
-            .schema()
-            .fields()
-            .iter()
-            .map(|f| (**f).clone())
-            .collect();
+        let in_schema = input.schema();
+        let mut fields: Vec<Field> = in_schema.fields().iter().map(|f| (**f).clone()).collect();
         for agg in &aggs {
             let name = agg_output_name(agg);
-            let (kind, _) = parse_agg_spec(agg);
-            let dt = match kind {
-                AggKind::Count => DataType::Int64,
-                _ => DataType::Float64,
+            let dt = match parse_ppl_agg_spec(agg) {
+                Ok((kind, _, arg)) => ppl_agg_output_type(kind, arg.as_ref(), &in_schema, false),
+                Err(_) => DataType::Float64,
             };
             if !fields.iter().any(|f| f.name() == &name) {
                 fields.push(Field::new(name, dt, true));
@@ -443,15 +733,20 @@ impl ExecutionPlan for EventStatsExec {
         Ok(futures_stream_from_async(
             output_schema.clone(),
             async move {
+                let plan_schema = input.schema();
+                let mut specs = Vec::with_capacity(aggs.len());
+                for a in &aggs {
+                    let (k, _, arg) = parse_ppl_agg_spec(a).map_err(wrap_quorix_err)?;
+                    let arg_dt = arg
+                        .as_ref()
+                        .and_then(|e| ppl_expr_data_type(e, &plan_schema).map(|(dt, _)| dt));
+                    let order = ppl_agg_order(arg_dt.as_ref());
+                    let out_type = ppl_agg_output_type(k, arg.as_ref(), &plan_schema, false);
+                    specs.push((k, arg, agg_output_name(a), order, out_type));
+                }
+
                 let (in_schema, mut rows) = collect_rows(&input, context).await?;
                 let col_map = build_col_map(&in_schema);
-                let specs: Vec<(AggKind, Option<PplIrExpr>, String)> = aggs
-                    .iter()
-                    .map(|a| {
-                        let (k, arg) = parse_agg_spec(a);
-                        (k, arg, agg_output_name(a))
-                    })
-                    .collect();
 
                 let mut guard = breaker
                     .reserve(BreakerKind::Request, 0)
@@ -477,11 +772,11 @@ impl ExecutionPlan for EventStatsExec {
                         group_states.insert(key.clone(), vec![RunningAgg::default(); specs.len()]);
                     }
                     let states = group_states.get_mut(&key).expect("group inserted");
-                    for (i, (kind, arg, _)) in specs.iter().enumerate() {
+                    for (i, (kind, arg, _, order, _)) in specs.iter().enumerate() {
                         let val = arg
                             .as_ref()
                             .map_or(CellValue::Int(1), |e| eval_ppl_expr(e, &col_map, row));
-                        states[i].push(*kind, &val);
+                        states[i].push(*kind, &val, *order);
                     }
                     row_keys.push(key);
                 }
@@ -491,9 +786,9 @@ impl ExecutionPlan for EventStatsExec {
                 for (row, key) in rows.iter_mut().zip(row_keys.iter()) {
                     row.resize(output_schema.fields().len(), CellValue::Null);
                     let states = &group_states[key];
-                    for (i, (kind, arg, name)) in specs.iter().enumerate() {
+                    for (i, (kind, arg, name, _, out_type)) in specs.iter().enumerate() {
                         let idx = out_col_map.get(name).copied().unwrap_or(base_len + i);
-                        row[idx] = states[i].finalize(*kind, arg.is_some());
+                        row[idx] = states[i].finalize(*kind, arg.is_some(), out_type, false);
                     }
                 }
 
@@ -531,18 +826,13 @@ impl StreamStatsExec {
         by: Vec<PplIrGroupExpr>,
         breaker: Arc<CircuitBreakerRegistry>,
     ) -> Self {
-        let mut fields: Vec<Field> = input
-            .schema()
-            .fields()
-            .iter()
-            .map(|f| (**f).clone())
-            .collect();
+        let in_schema = input.schema();
+        let mut fields: Vec<Field> = in_schema.fields().iter().map(|f| (**f).clone()).collect();
         for agg in &aggs {
             let name = agg_output_name(agg);
-            let (kind, _) = parse_agg_spec(agg);
-            let dt = match kind {
-                AggKind::Count => DataType::Int64,
-                _ => DataType::Float64,
+            let dt = match parse_ppl_agg_spec(agg) {
+                Ok((kind, _, arg)) => ppl_agg_output_type(kind, arg.as_ref(), &in_schema, false),
+                Err(_) => DataType::Float64,
             };
             if !fields.iter().any(|f| f.name() == &name) {
                 fields.push(Field::new(name, dt, true));
@@ -631,17 +921,22 @@ impl ExecutionPlan for StreamStatsExec {
         Ok(futures_stream_from_async(
             output_schema.clone(),
             async move {
+                let plan_schema = input.schema();
+                let mut specs = Vec::with_capacity(aggs.len());
+                for a in &aggs {
+                    let (k, _, arg) = parse_ppl_agg_spec(a).map_err(wrap_quorix_err)?;
+                    let arg_dt = arg
+                        .as_ref()
+                        .and_then(|e| ppl_expr_data_type(e, &plan_schema).map(|(dt, _)| dt));
+                    let order = ppl_agg_order(arg_dt.as_ref());
+                    let out_type = ppl_agg_output_type(k, arg.as_ref(), &plan_schema, false);
+                    specs.push((k, arg, agg_output_name(a), order, out_type));
+                }
+
                 let (in_schema, mut rows) = collect_rows(&input, context).await?;
                 let col_map = build_col_map(&in_schema);
                 let out_col_map = build_col_map(&output_schema);
                 let base_len = in_schema.fields().len();
-                let specs: Vec<(AggKind, Option<PplIrExpr>, String)> = aggs
-                    .iter()
-                    .map(|a| {
-                        let (k, arg) = parse_agg_spec(a);
-                        (k, arg, agg_output_name(a))
-                    })
-                    .collect();
 
                 let mut guard = breaker
                     .reserve(BreakerKind::Request, 0)
@@ -664,7 +959,7 @@ impl ExecutionPlan for StreamStatsExec {
 
                     let agg_vals: Vec<CellValue> = specs
                         .iter()
-                        .map(|(_, arg, _)| {
+                        .map(|(_, arg, _, _, _)| {
                             arg.as_ref()
                                 .map_or(CellValue::Int(1), |e| eval_ppl_expr(e, &col_map, row))
                         })
@@ -692,24 +987,24 @@ impl ExecutionPlan for StreamStatsExec {
                             specs
                                 .iter()
                                 .enumerate()
-                                .map(|(i, (kind, arg, _))| {
+                                .map(|(i, (kind, arg, _, order, out_type))| {
                                     let mut acc = RunningAgg::default();
                                     for item in deque.iter() {
-                                        acc.push(*kind, &item[i]);
+                                        acc.push(*kind, &item[i], *order);
                                     }
-                                    acc.finalize(*kind, arg.is_some())
+                                    acc.finalize(*kind, arg.is_some(), out_type, false)
                                 })
                                 .collect()
                         } else {
                             let out_vals: Vec<CellValue> = specs
                                 .iter()
                                 .enumerate()
-                                .map(|(i, (kind, arg, _))| {
+                                .map(|(i, (kind, arg, _, order, out_type))| {
                                     let mut acc = RunningAgg::default();
                                     for item in deque.iter() {
-                                        acc.push(*kind, &item[i]);
+                                        acc.push(*kind, &item[i], *order);
                                     }
-                                    acc.finalize(*kind, arg.is_some())
+                                    acc.finalize(*kind, arg.is_some(), out_type, false)
                                 })
                                 .collect();
                             let entry_bytes = row_approx_bytes(&agg_vals);
@@ -736,25 +1031,27 @@ impl ExecutionPlan for StreamStatsExec {
                         };
 
                         if current {
-                            for (i, (kind, _, _)) in specs.iter().enumerate() {
-                                states[i].push(*kind, &agg_vals[i]);
+                            for (i, (kind, _, _, order, _)) in specs.iter().enumerate() {
+                                states[i].push(*kind, &agg_vals[i], *order);
                             }
                         }
                         let out_vals: Vec<CellValue> = specs
                             .iter()
                             .enumerate()
-                            .map(|(i, (kind, arg, _))| states[i].finalize(*kind, arg.is_some()))
+                            .map(|(i, (kind, arg, _, _, out_type))| {
+                                states[i].finalize(*kind, arg.is_some(), out_type, false)
+                            })
                             .collect();
                         if !current {
-                            for (i, (kind, _, _)) in specs.iter().enumerate() {
-                                states[i].push(*kind, &agg_vals[i]);
+                            for (i, (kind, _, _, order, _)) in specs.iter().enumerate() {
+                                states[i].push(*kind, &agg_vals[i], *order);
                             }
                         }
                         out_vals
                     };
 
                     row.resize(output_schema.fields().len(), CellValue::Null);
-                    for (i, (_, _, name)) in specs.iter().enumerate() {
+                    for (i, (_, _, name, _, _)) in specs.iter().enumerate() {
                         let idx = out_col_map.get(name).copied().unwrap_or(base_len + i);
                         row[idx] = computed[i].clone();
                     }

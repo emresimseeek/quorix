@@ -169,6 +169,7 @@ fn target_expansion_and_wal_restart_recovery() {
                 settings: IndexSettings::new(1, 0),
                 mapping: IndexMapping::new(),
                 shards: Vec::new(),
+                primary_terms: Vec::new(),
             })
             .expect("create ds");
 
@@ -182,6 +183,7 @@ fn target_expansion_and_wal_restart_recovery() {
                 settings: IndexSettings::new(1, 0),
                 mapping: IndexMapping::new(),
                 shards: Vec::new(),
+                primary_terms: Vec::new(),
             })
             .expect_err("stale gen");
         assert!(stale.is_retryable());
@@ -206,6 +208,7 @@ fn target_expansion_and_wal_restart_recovery() {
                 settings: IndexSettings::new(1, 0),
                 mapping: IndexMapping::new(),
                 shards: Vec::new(),
+                primary_terms: Vec::new(),
             })
             .expect("rollover ds");
     }

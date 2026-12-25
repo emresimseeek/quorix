@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use quorix_common::{
-    IndexUuid, LocalWalMetadataStore, QuorixError, QuorixResult, SegmentUlid, ThreadPoolRegistry,
+    IndexUuid, LocalWalMetadataStore, QuorixError, QuorixResult, SegmentUlid, ShardKey,
+    ThreadPoolRegistry,
 };
 use quorix_http::{
     NodePersistence, SegmentFileStore, SingleNodeEngine, WalBatchEntry, WalOp, WriteOptions,
@@ -76,9 +77,12 @@ impl FileStorePersistence {
         }
     }
 
-    fn shard_dir(&self, index: &str, uuid: IndexUuid) -> PathBuf {
-        self.root
-            .join(format!("{index}_{}", uuid.to_hyphenated_string()))
+    fn shard_dir(&self, index: &str, key: ShardKey) -> PathBuf {
+        self.root.join(format!(
+            "{index}_{}_{}",
+            key.uuid.to_hyphenated_string(),
+            key.shard
+        ))
     }
 
     fn files_with_suffix(&self, suffix: &str) -> Vec<PathBuf> {
@@ -107,24 +111,24 @@ impl Drop for FileStorePersistence {
 }
 
 impl NodePersistence for FileStorePersistence {
-    fn on_index_created(&self, index: &str, uuid: IndexUuid) -> QuorixResult<()> {
-        std::fs::create_dir_all(self.shard_dir(index, uuid))?;
+    fn on_index_created(&self, index: &str, key: ShardKey) -> QuorixResult<()> {
+        std::fs::create_dir_all(self.shard_dir(index, key))?;
         Ok(())
     }
 
-    fn on_index_deleted(&self, index: &str, uuid: IndexUuid) -> QuorixResult<()> {
-        let _ = std::fs::remove_dir_all(self.shard_dir(index, uuid));
+    fn on_index_deleted(&self, index: &str, key: ShardKey) -> QuorixResult<()> {
+        let _ = std::fs::remove_dir_all(self.shard_dir(index, key));
         Ok(())
     }
 
-    fn on_wal_record(&self, _index: &str, _uuid: IndexUuid, _op: &WalOp<'_>) -> QuorixResult<()> {
+    fn on_wal_record(&self, _index: &str, _key: ShardKey, _op: &WalOp<'_>) -> QuorixResult<()> {
         Ok(())
     }
 
     fn on_segment_flushed(
         &self,
         _index: &str,
-        _uuid: IndexUuid,
+        _key: ShardKey,
         _ulid: SegmentUlid,
         _doc_count: u32,
         _qseg_bytes: &[u8],
@@ -143,9 +147,9 @@ impl NodePersistence for FileStorePersistence {
     fn segment_file_store(
         &self,
         index: &str,
-        uuid: IndexUuid,
+        key: ShardKey,
     ) -> QuorixResult<Option<Arc<dyn SegmentFileStore>>> {
-        let dir = self.shard_dir(index, uuid);
+        let dir = self.shard_dir(index, key);
         std::fs::create_dir_all(&dir)?;
         Ok(Some(Arc::new(TempRenameStore { dir })))
     }
@@ -153,7 +157,7 @@ impl NodePersistence for FileStorePersistence {
     fn on_segments_replaced(
         &self,
         _index: &str,
-        _uuid: IndexUuid,
+        _key: ShardKey,
         active_segments: &[(SegmentUlid, u32, u64, u128)],
         _max_seq_no: u64,
         _primary_term: u64,
@@ -168,10 +172,10 @@ impl NodePersistence for FileStorePersistence {
     fn on_segments_retired(
         &self,
         index: &str,
-        uuid: IndexUuid,
+        key: ShardKey,
         ulids: &[SegmentUlid],
     ) -> QuorixResult<()> {
-        let dir = self.shard_dir(index, uuid);
+        let dir = self.shard_dir(index, key);
         for ulid in ulids {
             match std::fs::remove_file(dir.join(format!("seg_{ulid}.qseg"))) {
                 Ok(()) => {}
@@ -185,7 +189,7 @@ impl NodePersistence for FileStorePersistence {
     fn on_wal_records_batch(
         &self,
         _index: &str,
-        _uuid: IndexUuid,
+        _key: ShardKey,
         _primary_term: u64,
         _records: Vec<WalBatchEntry>,
     ) -> QuorixResult<()> {

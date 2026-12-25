@@ -3,11 +3,48 @@
 //! The first try may have been executed. A document without an id would then be stored twice, so
 //! the node that forwards it gives it an id first. A script is never run a second time.
 
-use quorix_common::ClusterState;
+use quorix_common::{ClusterState, IndexMetadata, QuorixError, QuorixResult};
 use quorix_transport::NodeCallError;
 
 use super::http_parts::{percent_encode, query_value};
 use super::placement::write_index;
+
+pub use quorix_http::cluster_service::{
+    GENERATED_ID_HEADER, GENERATED_IDS_HEADER, PIPELINE_DONE_HEADER,
+};
+
+/// Checks mapping routing rules for a write to a split index, matching `routing_ops::check_write`.
+pub fn check_split_write_routing(
+    meta: &IndexMetadata,
+    id: &str,
+    routing: Option<&str>,
+) -> QuorixResult<()> {
+    if !meta.mapping.routing_required && meta.routing_partition_size() > 1 {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!(
+                "mapping type [_doc] must have routing required for partitioned index [{}]",
+                meta.name
+            ),
+        });
+    }
+    check_split_read_routing(meta, id, routing)
+}
+
+/// Checks mapping routing rules for a read, update, or delete on a split index, matching
+/// `routing_ops::check_read`.
+pub fn check_split_read_routing(
+    meta: &IndexMetadata,
+    id: &str,
+    routing: Option<&str>,
+) -> QuorixResult<()> {
+    if meta.mapping.routing_required && routing.is_none() {
+        return Err(QuorixError::RoutingMissing {
+            index: meta.name.clone(),
+            doc_id: id.to_owned(),
+        });
+    }
+    Ok(())
+}
 
 /// Query parameters that the primary has to judge itself for a document without an id.
 const NEEDS_THE_PRIMARY: [&str; 5] = [
@@ -52,6 +89,16 @@ pub fn takes_ids(state: &ClusterState, name: &str) -> bool {
 pub fn query_takes_id(query: Option<&str>) -> bool {
     NEEDS_THE_PRIMARY
         .iter()
+        .all(|key| query_value(query, key).is_none())
+        && query_value(query, "op_type").is_none_or(|op| op == "create")
+}
+
+/// Like [`query_takes_id`], but allows `pipeline` because ingest pipelines already ran.
+#[must_use]
+pub fn query_takes_id_after_pipeline(query: Option<&str>) -> bool {
+    NEEDS_THE_PRIMARY
+        .iter()
+        .filter(|key| **key != "pipeline")
         .all(|key| query_value(query, key).is_none())
         && query_value(query, "op_type").is_none_or(|op| op == "create")
 }
@@ -146,6 +193,19 @@ mod tests {
         for query in ["op_type=index", "version=3", "if_seq_no=1", "pipeline=p"] {
             assert!(!query_takes_id(Some(query)), "{query}");
         }
+        assert!(query_takes_id_after_pipeline(Some("pipeline=p")));
+        assert!(query_takes_id_after_pipeline(Some(
+            "pipeline=p&op_type=create"
+        )));
+        for query in [
+            "pipeline=p&op_type=index",
+            "pipeline=p&version=3",
+            "pipeline=p&version_type=external",
+            "pipeline=p&if_seq_no=1",
+            "pipeline=p&if_primary_term=2",
+        ] {
+            assert!(!query_takes_id_after_pipeline(Some(query)), "{query}");
+        }
     }
 
     #[test]
@@ -163,5 +223,50 @@ mod tests {
             as_created(r#"{"_id":"x","_version":2,"result":"updated","status":200}"#),
             r#"{"_id":"x","_version":2,"result":"created","status":201}"#
         );
+    }
+
+    #[test]
+    fn split_routing_checks_match_mapping_and_partition_rules() {
+        use quorix_common::{IndexAllocation, IndexMapping, IndexSettings, IndexUuid};
+        use std::sync::Arc;
+
+        let mut meta = IndexMetadata {
+            uuid: IndexUuid::from_bytes([4; 16]),
+            name: "s".to_owned(),
+            settings: IndexSettings::new(2, 0),
+            mapping: IndexMapping {
+                routing_required: true,
+                ..IndexMapping::default()
+            },
+            shards: Arc::from([]),
+            allocation: IndexAllocation::default(),
+            shard_allocations: vec![IndexAllocation::default()],
+        };
+        assert!(matches!(
+            check_split_write_routing(&meta, "doc1", None),
+            Err(QuorixError::RoutingMissing { .. })
+        ));
+        assert!(matches!(
+            check_split_read_routing(&meta, "doc1", None),
+            Err(QuorixError::RoutingMissing { .. })
+        ));
+        assert!(check_split_write_routing(&meta, "doc1", Some("tenant")).is_ok());
+
+        meta.mapping.routing_required = false;
+        meta.settings
+            .extra
+            .insert("index.routing_partition_size".to_owned(), "2".to_owned());
+        assert!(matches!(
+            check_split_write_routing(&meta, "doc1", None),
+            Err(QuorixError::IllegalArgument { .. })
+        ));
+        meta.settings.extra.clear();
+        meta.settings
+            .extra
+            .insert("routing_partition_size".to_owned(), "2".to_owned());
+        assert!(matches!(
+            check_split_write_routing(&meta, "doc1", None),
+            Err(QuorixError::IllegalArgument { .. })
+        ));
     }
 }

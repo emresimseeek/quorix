@@ -48,7 +48,12 @@ impl SingleNodeEngine {
     /// Refreshes and commits the copy of `uuid` and pins the files of that commit against merge
     /// and deletion until the returned value is dropped.
     pub fn open_recovery_source(&self, uuid: &IndexUuid) -> QuorixResult<RecoverySource> {
-        let shard = self.shard_by_uuid(uuid)?;
+        self.open_recovery_source_of(ShardKey::whole(*uuid))
+    }
+
+    /// Refreshes and commits shard unit `key` and pins its files against merge and deletion.
+    pub fn open_recovery_source_of(&self, key: ShardKey) -> QuorixResult<RecoverySource> {
+        let shard = self.shard_by_key(key)?;
         let persistence = self
             .persistence
             .as_ref()
@@ -62,7 +67,7 @@ impl SingleNodeEngine {
             Self::refresh_locked_with(&shard, &mut state, self.persistence.as_deref(), true)?;
         }
         shard.flush_total.fetch_add(1, Ordering::Relaxed);
-        let pin = persistence.pin_commit(&shard.name, shard.uuid)?;
+        let pin = persistence.pin_commit(&shard.name, shard.key)?;
         let vmap = shard.pool.live_version_map();
         Ok(RecoverySource::new(
             pin,
@@ -72,13 +77,19 @@ impl SingleNodeEngine {
         ))
     }
 
-    /// Whether the copy of `uuid` is being recovered here: operations for it are only kept.
+    /// Whether the copy of `uuid` (unit 0) is being recovered here: operations for it are only kept.
     #[must_use]
     pub fn is_recovering(&self, uuid: &IndexUuid) -> bool {
+        self.is_recovering_shard(ShardKey::whole(*uuid))
+    }
+
+    /// Whether shard unit `key` is being recovered here.
+    #[must_use]
+    pub fn is_recovering_shard(&self, key: ShardKey) -> bool {
         self.recoveries
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .contains_key(uuid)
+            .contains_key(&key)
     }
 
     /// The circuit breakers of the node, for callers that hold memory on behalf of requests
@@ -96,29 +107,49 @@ impl SingleNodeEngine {
         self: &Arc<Self>,
         metadata: &IndexMetadata,
     ) -> QuorixResult<RecoveryTarget> {
+        self.recovery_target_of(metadata, 0)
+    }
+
+    /// Starts the recovery of shard unit `shard` of `metadata`. Only that unit is removed while
+    /// files are received; sibling units on this node remain live.
+    pub fn recovery_target_of(
+        self: &Arc<Self>,
+        metadata: &IndexMetadata,
+        shard: u32,
+    ) -> QuorixResult<RecoveryTarget> {
         let persistence = self
             .persistence
             .as_ref()
             .ok_or_else(|| unsupported("recovering a copy"))?;
+        let key = ShardKey::new(metadata.uuid, shard);
         let mut recoveries = self.recoveries.lock().unwrap_or_else(|p| p.into_inner());
-        if recoveries.contains_key(&metadata.uuid) {
+        if recoveries.contains_key(&key) {
             return Err(QuorixError::IllegalState {
-                reason: format!("index [{}] is being recovered already", metadata.name),
+                reason: format!(
+                    "shard [{shard}] of index [{}] is being recovered already",
+                    metadata.name
+                ),
             });
         }
-        let store = persistence.begin_recovery(&metadata.name, metadata.uuid)?;
+        let store = persistence.begin_recovery(&metadata.name, key)?;
         let stale = {
             let mut indices = self.indices.write().unwrap_or_else(|p| p.into_inner());
-            match indices.get(&metadata.name) {
-                Some(shard) if shard.uuid == metadata.uuid => indices.remove(&metadata.name),
-                _ => None,
+            let mut removed = None;
+            if let Some(units) = indices.get_mut(&metadata.name)
+                && let Some(pos) = units.iter().position(|s| s.key == key)
+            {
+                removed = Some(units.remove(pos));
+                if units.is_empty() {
+                    indices.remove(&metadata.name);
+                }
             }
+            removed
         };
         if let Some(stale) = &stale {
             quiesce(stale);
         }
         recoveries.insert(
-            metadata.uuid,
+            key,
             RecoveryEntry {
                 stale,
                 batches: Vec::new(),
@@ -130,36 +161,36 @@ impl SingleNodeEngine {
         Ok(RecoveryTarget::new(
             Arc::clone(self),
             metadata.name.clone(),
-            metadata.uuid,
+            key,
             store,
         ))
     }
 
-    /// Keeps operations of a copy in recovery. `Err(ops)` hands them back when `uuid` is not
+    /// Keeps operations of a copy in recovery. `Err(ops)` hands them back when `key` is not
     /// in recovery.
     pub(super) fn buffer_if_recovering(
         &self,
-        uuid: &IndexUuid,
+        key: ShardKey,
         term: u64,
         ops: Vec<ReplicatedOp>,
     ) -> Result<QuorixResult<ReplicaCheckpoints>, Vec<ReplicatedOp>> {
         let mut recoveries = self.recoveries.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(entry) = recoveries.get_mut(uuid) else {
+        let Some(entry) = recoveries.get_mut(&key) else {
             return Err(ops);
         };
-        Ok(entry.push(term, ops, || self.recovery_index_name(uuid)))
+        Ok(entry.push(term, ops, || self.recovery_index_name(&key.uuid)))
     }
 
     pub(crate) fn buffer_recovery_ops(
         &self,
-        uuid: &IndexUuid,
+        key: ShardKey,
         term: u64,
         ops: Vec<ReplicatedOp>,
     ) -> QuorixResult<()> {
-        match self.buffer_if_recovering(uuid, term, ops) {
+        match self.buffer_if_recovering(key, term, ops) {
             Ok(answer) => answer.map(|_| ()),
             Err(_) => Err(QuorixError::IllegalState {
-                reason: "no recovery of this index is running".to_owned(),
+                reason: "no recovery of this shard is running".to_owned(),
             }),
         }
     }
@@ -172,22 +203,22 @@ impl SingleNodeEngine {
     }
 
     /// Fails when the buffer of the recovery overflowed.
-    pub(crate) fn check_recovery_buffer(&self, uuid: &IndexUuid) -> QuorixResult<()> {
+    pub(crate) fn check_recovery_buffer(&self, key: ShardKey) -> QuorixResult<()> {
         let recoveries = self.recoveries.lock().unwrap_or_else(|p| p.into_inner());
-        match recoveries.get(uuid) {
+        match recoveries.get(&key) {
             Some(entry) if entry.overflow => {
-                Err(buffer_full_error(&self.recovery_index_name(uuid)))
+                Err(buffer_full_error(&self.recovery_index_name(&key.uuid)))
             }
             Some(_) => Ok(()),
             None => Err(QuorixError::IllegalState {
-                reason: "no recovery of this index is running".to_owned(),
+                reason: "no recovery of this shard is running".to_owned(),
             }),
         }
     }
 
-    /// Makes the received directory the live one, opens the index from it and replaces the
-    /// shard of the engine. Safe to repeat.
-    pub(crate) fn install_recovered_copy(&self, name: &str, uuid: &IndexUuid) -> QuorixResult<()> {
+    /// Makes the received directory the live one, opens the shard unit from it and replaces it
+    /// in the engine. Safe to repeat.
+    pub(crate) fn install_recovered_copy(&self, name: &str, key: ShardKey) -> QuorixResult<()> {
         let persistence = self
             .persistence
             .as_ref()
@@ -196,19 +227,18 @@ impl SingleNodeEngine {
         let stale = {
             let mut recoveries = self.recoveries.lock().unwrap_or_else(|p| p.into_inner());
             recoveries
-                .get_mut(uuid)
+                .get_mut(&key)
                 .and_then(|entry| entry.stale.take())
         };
         if let Some(stale) = stale {
             quiesce(&stale);
         }
-        let rec = persistence.install_recovered(name, *uuid)?;
+        let rec = persistence.install_recovered(name, key)?;
         let ulids: HashMap<PathBuf, SegmentUlid> = rec
             .segment_paths
             .iter()
             .map(|(ulid, path, _, _)| (path.clone(), *ulid))
             .collect();
-        let uuid_copy = *uuid;
         let open = |path: &std::path::Path| {
             let ulid = ulids.get(path).copied().ok_or_else(|| {
                 internal(format!(
@@ -217,21 +247,16 @@ impl SingleNodeEngine {
                 ))
             })?;
             persistence
-                .open_segment_mmap(name, uuid_copy, ulid)?
+                .open_segment_mmap(name, key, ulid)?
                 .ok_or_else(|| QuorixError::StorageCorruption {
                     reason: format!("segment file [{}] is missing", path.display()),
                     caused_by: None,
                 })
         };
-        self.restore_index_from_storage(
+        self.restore_unit_from_storage(&rec.name, key, rec.segment_paths, rec.live_docs, open)?;
+        self.finish_unit_recovery(
             &rec.name,
-            rec.uuid,
-            rec.segment_paths,
-            rec.live_docs,
-            open,
-        )?;
-        self.finish_recovery(
-            &rec.name,
+            key.shard,
             rec.committed_max_seq_no,
             rec.primary_term,
             rec.global_checkpoint,
@@ -246,18 +271,18 @@ impl SingleNodeEngine {
     ///
     /// The copy is refreshed at the end whether a write asked for it or not: searches may reach
     /// it from now on, and the primary may have shown these operations already.
-    pub(crate) fn drain_recovery_buffer(&self, name: &str, uuid: &IndexUuid) -> QuorixResult<()> {
+    pub(crate) fn drain_recovery_buffer(&self, name: &str, key: ShardKey) -> QuorixResult<()> {
         loop {
             let batches = {
                 let mut recoveries = self.recoveries.lock().unwrap_or_else(|p| p.into_inner());
-                let Some(entry) = recoveries.get_mut(uuid) else {
+                let Some(entry) = recoveries.get_mut(&key) else {
                     break;
                 };
                 if entry.overflow {
                     return Err(buffer_full_error(name));
                 }
                 if entry.batches.is_empty() {
-                    recoveries.remove(uuid);
+                    recoveries.remove(&key);
                     break;
                 }
                 entry.bytes = 0;
@@ -266,7 +291,7 @@ impl SingleNodeEngine {
             let mut pending = batches.into_iter();
             while let Some(batch) = pending.next() {
                 let BufferedBatch { term, ops } = batch;
-                match self.apply_replicated_now(uuid, term, ops.clone(), false) {
+                match self.apply_replicated_now_of(key, term, ops.clone(), false) {
                     Ok(_) => {}
                     Err(QuorixError::Replication {
                         fault: ReplicationFault::StalePrimaryTerm { .. },
@@ -278,7 +303,7 @@ impl SingleNodeEngine {
                         rest.extend(pending);
                         let mut recoveries =
                             self.recoveries.lock().unwrap_or_else(|p| p.into_inner());
-                        if let Some(entry) = recoveries.get_mut(uuid) {
+                        if let Some(entry) = recoveries.get_mut(&key) {
                             entry.bytes += rest
                                 .iter()
                                 .flat_map(|b| b.ops.iter())
@@ -293,19 +318,19 @@ impl SingleNodeEngine {
             }
         }
         // Not `refresh_index`: that refuses a closed index, whose copies are recovered too.
-        let shard = self.shard_by_uuid(uuid)?;
+        let shard = self.shard_by_key(key)?;
         let mut state = Self::lock(&shard);
         Self::refresh_locked(&shard, &mut state, self.persistence.as_deref())
     }
 
     /// Ends a recovery that did not finish. With `restore_stale` the copy that was replaced
     /// comes back to the engine.
-    pub(crate) fn abandon_recovery(&self, uuid: &IndexUuid, restore_stale: bool) {
+    pub(crate) fn abandon_recovery(&self, key: ShardKey, restore_stale: bool) {
         let entry = self
             .recoveries
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .remove(uuid);
+            .remove(&key);
         let Some(RecoveryEntry {
             stale: Some(stale), ..
         }) = entry
@@ -313,20 +338,35 @@ impl SingleNodeEngine {
             return;
         };
         if restore_stale {
+            stale.detached.store(false, Ordering::Release);
             stale.merges_stopped.store(false, Ordering::Release);
             let mut indices = self.indices.write().unwrap_or_else(|p| p.into_inner());
-            indices.entry(stale.name.clone()).or_insert(stale);
+            let units = indices.entry(stale.name.clone()).or_default();
+            if units.iter().all(|s| s.key.shard != stale.key.shard) {
+                units.push(stale);
+                units.sort_by_key(|s| s.key.shard);
+            }
         }
     }
 }
 
-/// Stops the merges of a copy that leaves the engine and waits for the one that runs.
-fn quiesce(shard: &Arc<IndexShard>) {
-    shard.stop_merges();
+/// Detaches a copy that leaves the engine, stops its merges, and waits for the lock holder.
+pub(super) fn quiesce(shard: &Arc<IndexShard>) {
+    shard.detach();
     drop(SingleNodeEngine::lock(shard));
 }
 
 impl RecoveryEntry {
+    #[cfg(test)]
+    pub(super) fn for_test(stale: Arc<IndexShard>) -> Self {
+        Self {
+            stale: Some(stale),
+            batches: Vec::new(),
+            bytes: 0,
+            overflow: false,
+        }
+    }
+
     fn push(
         &mut self,
         term: u64,

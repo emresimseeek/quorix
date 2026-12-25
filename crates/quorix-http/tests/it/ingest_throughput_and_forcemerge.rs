@@ -18,7 +18,7 @@ use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use quorix_common::{
     BreakerLimits, CircuitBreakerRegistry, IndexUuid, LocalWalMetadataStore, QuorixError,
-    QuorixResult, SegmentUlid, ThreadPoolRegistry,
+    QuorixResult, SegmentUlid, ShardKey, ThreadPoolRegistry,
 };
 use quorix_http::{
     DEFAULT_INDEXING_BUFFER_BYTES, FullBytesBody, HttpServerConfig, NodePersistence,
@@ -64,9 +64,12 @@ impl TestPersistence {
         }
     }
 
-    fn shard_dir(&self, index: &str, uuid: IndexUuid) -> PathBuf {
-        self.root
-            .join(format!("{index}_{}", uuid.to_hyphenated_string()))
+    fn shard_dir(&self, index: &str, key: ShardKey) -> PathBuf {
+        self.root.join(format!(
+            "{index}_{}_{}",
+            key.uuid.to_hyphenated_string(),
+            key.shard
+        ))
     }
 
     fn qseg_files(&self) -> Vec<PathBuf> {
@@ -92,24 +95,24 @@ impl TestPersistence {
 }
 
 impl NodePersistence for TestPersistence {
-    fn on_index_created(&self, index: &str, uuid: IndexUuid) -> QuorixResult<()> {
-        std::fs::create_dir_all(self.shard_dir(index, uuid))?;
+    fn on_index_created(&self, index: &str, key: ShardKey) -> QuorixResult<()> {
+        std::fs::create_dir_all(self.shard_dir(index, key))?;
         Ok(())
     }
 
-    fn on_index_deleted(&self, index: &str, uuid: IndexUuid) -> QuorixResult<()> {
-        let _ = std::fs::remove_dir_all(self.shard_dir(index, uuid));
+    fn on_index_deleted(&self, index: &str, key: ShardKey) -> QuorixResult<()> {
+        let _ = std::fs::remove_dir_all(self.shard_dir(index, key));
         Ok(())
     }
 
-    fn on_wal_record(&self, _index: &str, _uuid: IndexUuid, _op: &WalOp<'_>) -> QuorixResult<()> {
+    fn on_wal_record(&self, _index: &str, _key: ShardKey, _op: &WalOp<'_>) -> QuorixResult<()> {
         Ok(())
     }
 
     fn on_wal_records_batch(
         &self,
         _index: &str,
-        _uuid: IndexUuid,
+        _key: ShardKey,
         _primary_term: u64,
         records: Vec<WalBatchEntry>,
     ) -> QuorixResult<()> {
@@ -122,7 +125,7 @@ impl NodePersistence for TestPersistence {
     fn on_segment_flushed(
         &self,
         index: &str,
-        uuid: IndexUuid,
+        key: ShardKey,
         ulid: SegmentUlid,
         _doc_count: u32,
         qseg_bytes: &[u8],
@@ -131,7 +134,7 @@ impl NodePersistence for TestPersistence {
         _max_seq_no: u64,
         _primary_term: u64,
     ) -> QuorixResult<()> {
-        let dir = self.shard_dir(index, uuid);
+        let dir = self.shard_dir(index, key);
         std::fs::create_dir_all(&dir)?;
         std::fs::write(dir.join(format!("seg_{ulid}.qseg")), qseg_bytes)?;
         self.last_active
@@ -149,7 +152,7 @@ impl NodePersistence for TestPersistence {
     fn on_segments_replaced(
         &self,
         _index: &str,
-        _uuid: IndexUuid,
+        _key: ShardKey,
         active_segments: &[(SegmentUlid, u32, u64, u128)],
         _max_seq_no: u64,
         _primary_term: u64,
@@ -163,10 +166,10 @@ impl NodePersistence for TestPersistence {
     fn on_segments_retired(
         &self,
         index: &str,
-        uuid: IndexUuid,
+        key: ShardKey,
         ulids: &[SegmentUlid],
     ) -> QuorixResult<()> {
-        let dir = self.shard_dir(index, uuid);
+        let dir = self.shard_dir(index, key);
         for ulid in ulids {
             let path = dir.join(format!("seg_{ulid}.qseg"));
             match std::fs::remove_file(&path) {

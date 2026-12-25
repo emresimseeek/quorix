@@ -430,6 +430,9 @@ pub fn compact_segments(
             })?;
     }
 
+    let deduped_inputs = dedup_live_docs_across_inputs(inputs, options)?;
+    let inputs = deduped_inputs.as_deref().unwrap_or(inputs);
+
     let mut total_live_u64: u64 = 0;
     let mut per_seg_remaps: Vec<Vec<u32>> = Vec::with_capacity(inputs.len());
     let mut merged_bj_levels: Vec<Vec<u32>> = if any_block_join {
@@ -625,6 +628,9 @@ pub fn compact_segments_sorted(
                 reason: "input_doc_count overflowed u64".to_owned(),
             })?;
     }
+
+    let deduped_inputs = dedup_live_docs_across_inputs(inputs, options)?;
+    let inputs = deduped_inputs.as_deref().unwrap_or(inputs);
 
     let mut streams: Vec<Vec<SortedMergeUnit>> = Vec::with_capacity(inputs.len());
     let mut bj_readers: Vec<Option<BlockJoinReader<'_>>> = Vec::with_capacity(inputs.len());
@@ -3636,6 +3642,121 @@ type IdHead<'a> = Option<(&'a str, IdEntry)>;
 
 fn id_head_bytes<'h>(heads: &'h [IdHead<'_>], source: usize) -> &'h [u8] {
     heads[source].map_or(&[][..], |(id, _)| id.as_bytes())
+}
+
+/// Drops older live copies of any `_id` that appears live in more than one input segment,
+/// using the exact winner ordering of [`merge_id_primary_index`], so a merge never leaves
+/// nameless orphan documents behind without an `ID_PRIMARY_INDEX` entry. Returns `None` when
+/// no duplicate exists.
+fn dedup_live_docs_across_inputs(
+    inputs: &[MergeSegmentInput],
+    options: &CompactionOptions,
+) -> QuorixResult<Option<Vec<MergeSegmentInput>>> {
+    if inputs.len() <= 1 {
+        return Ok(None);
+    }
+    let with_ids = inputs
+        .iter()
+        .filter(|input| {
+            input
+                .qseg
+                .section_entry(SectionKind::IdPrimaryIndex)
+                .is_some()
+        })
+        .count();
+    if with_ids < 2 {
+        return Ok(None);
+    }
+
+    let mut readers: Vec<Option<IdPrimaryIndexReader<'_>>> = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        if input
+            .qseg
+            .section_entry(SectionKind::IdPrimaryIndex)
+            .is_none()
+        {
+            readers.push(None);
+            continue;
+        }
+        let payload = input.qseg.verify_section(SectionKind::IdPrimaryIndex)?;
+        readers.push(Some(IdPrimaryIndexReader::open(payload)?));
+    }
+
+    let mut iters: Vec<Option<IdPrimaryIndexIter<'_>>> = readers
+        .iter()
+        .map(|r| r.as_ref().map(IdPrimaryIndexReader::iter))
+        .collect();
+    let mut heads: Vec<IdHead<'_>> = vec![None; iters.len()];
+    let mut heap = KWayHeap::with_capacity(iters.len());
+    for source in 0..iters.len() {
+        if let Some(iter) = iters[source].as_mut()
+            && let Some(item) = iter.next()
+        {
+            heads[source] = Some(item?);
+            heap.push(source, &|a, b| {
+                id_head_bytes(&heads, a).cmp(id_head_bytes(&heads, b))
+            });
+        }
+    }
+
+    let mut adjusted: Option<Vec<MergeSegmentInput>> = None;
+    let mut group: Vec<(usize, IdEntry)> = Vec::new();
+    let mut visited = 0usize;
+    while let Some(first) = heap.top() {
+        if visited.is_multiple_of(CANCEL_CHECK_TERMS) {
+            options.check_cancelled()?;
+        }
+        visited = visited.wrapping_add(1);
+        let Some((id, _)) = heads[first] else {
+            return Err(QuorixError::Internal {
+                reason: "ID_PRIMARY_INDEX dedup heap holds an exhausted input".to_owned(),
+                caused_by: None,
+            });
+        };
+        group.clear();
+        while let Some(source) = heap.top() {
+            let Some((head_id, entry)) = heads[source] else {
+                break;
+            };
+            if head_id != id {
+                break;
+            }
+            if inputs[source].live_docs.is_live(entry.doc_id) {
+                group.push((source, entry));
+            }
+            let next = iters[source].as_mut().and_then(Iterator::next);
+            match next {
+                Some(item) => {
+                    heads[source] = Some(item?);
+                    heap.top_changed(&|a, b| {
+                        id_head_bytes(&heads, a).cmp(id_head_bytes(&heads, b))
+                    });
+                }
+                None => {
+                    heads[source] = None;
+                    heap.pop_top(&|a, b| id_head_bytes(&heads, a).cmp(id_head_bytes(&heads, b)));
+                }
+            }
+        }
+        if group.len() <= 1 {
+            continue;
+        }
+        let Some(best_idx) = group
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, (source, e))| (e.seq_no, e.version, *source, e.doc_id))
+            .map(|(idx, _)| idx)
+        else {
+            continue;
+        };
+        let cloned = adjusted.get_or_insert_with(|| inputs.to_vec());
+        for (idx, &(source, entry)) in group.iter().enumerate() {
+            if idx != best_idx {
+                let _ = cloned[source].live_docs.delete(entry.doc_id)?;
+            }
+        }
+    }
+    Ok(adjusted)
 }
 
 fn merge_id_primary_index(

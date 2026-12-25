@@ -8,7 +8,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use quorix_common::{QuorixError, QuorixResult};
+use quorix_common::{QuorixError, QuorixResult, ShardKey};
 use quorix_http::{Bytes, CommitPin, RecoveryFile, RecoveryStore};
 use quorix_storage::{
     CommitMeta, SegmentPinSet, commit_meta_filename, decode_commit_meta, encode_commit_meta,
@@ -151,6 +151,14 @@ fn latest_commit(dir: &Path, shard_uuid: [u8; 16]) -> QuorixResult<Option<(Vec<u
     Ok(None)
 }
 
+/// Primary term of the newest valid commit in `dir`, or `0` when there is none.
+pub(crate) fn latest_commit_primary_term(dir: &Path, shard_uuid: [u8; 16]) -> u64 {
+    latest_commit(dir, shard_uuid)
+        .ok()
+        .flatten()
+        .map_or(0, |(_, meta)| meta.primary_term.as_u64())
+}
+
 /// A pinned commit of a live copy.
 pub(crate) struct DiskCommitPin {
     dir: PathBuf,
@@ -262,15 +270,15 @@ pub(crate) fn pin_latest_commit(
 /// The recoveries that run on this node. While one runs it owns the directories of its copy, so
 /// nobody else completes a swap or removes the directory it fills.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct RunningRecoveries(Arc<Mutex<BTreeSet<[u8; 16]>>>);
+pub(crate) struct RunningRecoveries(Arc<Mutex<BTreeSet<ShardKey>>>);
 
 impl RunningRecoveries {
-    fn set(&self) -> std::sync::MutexGuard<'_, BTreeSet<[u8; 16]>> {
+    fn set(&self) -> std::sync::MutexGuard<'_, BTreeSet<ShardKey>> {
         self.0.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    pub(crate) fn contains(&self, shard_uuid: &[u8; 16]) -> bool {
-        self.set().contains(shard_uuid)
+    pub(crate) fn contains(&self, key: &ShardKey) -> bool {
+        self.set().contains(key)
     }
 }
 
@@ -279,30 +287,60 @@ pub(crate) struct DiskRecoveryStore {
     running: RunningRecoveries,
     live: PathBuf,
     new: PathBuf,
+    key: ShardKey,
     shard_uuid: [u8; 16],
+    split_shard_count: Option<u32>,
 }
 
 impl DiskRecoveryStore {
     pub(crate) fn begin(
         live: PathBuf,
-        shard_uuid: [u8; 16],
+        key: ShardKey,
         running: &RunningRecoveries,
+        split_shard_count: Option<u32>,
     ) -> QuorixResult<Self> {
-        let store = Self {
-            running: running.clone(),
-            new: recovering_dir(&live),
-            live,
-            shard_uuid,
-        };
-        store.running.set().insert(shard_uuid);
-        let new = &store.new;
-        match std::fs::remove_dir_all(new) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err.into()),
+        if !running.set().insert(key) {
+            return Err(QuorixError::IllegalState {
+                reason: format!(
+                    "recovery of shard [{}:{}] is already running on this node",
+                    key.uuid, key.shard
+                ),
+            });
         }
-        std::fs::create_dir_all(new)?;
-        Ok(store)
+        let new = recovering_dir(&live);
+        let prepared = (|| -> QuorixResult<()> {
+            match std::fs::symlink_metadata(&new) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(corruption(format!(
+                        "recovery directory [{}] must not be a symbolic link",
+                        new.display()
+                    )));
+                }
+                Ok(meta) if !meta.file_type().is_dir() => {
+                    return Err(corruption(format!(
+                        "recovery path [{}] must be a directory",
+                        new.display()
+                    )));
+                }
+                Ok(_) => std::fs::remove_dir_all(&new)?,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+            std::fs::create_dir_all(&new)?;
+            Ok(())
+        })();
+        if let Err(err) = prepared {
+            running.set().remove(&key);
+            return Err(err);
+        }
+        Ok(Self {
+            running: running.clone(),
+            live,
+            new,
+            key,
+            shard_uuid: *key.uuid.as_bytes(),
+            split_shard_count,
+        })
     }
 }
 
@@ -451,6 +489,11 @@ impl DiskRecoveryStore {
         std::fs::rename(&tmp_path, &commit_path)?;
         std::fs::create_dir_all(self.new.join("wal"))?;
         sync_dir(&self.new.join("wal"))?;
+        // Write `SPLIT_UNIT` before `RECOVERY_SEALED` so the directory never becomes visible as
+        // a split shard without its marker, regardless of where a crash happens during the swap.
+        if let Some(number_of_shards) = self.split_shard_count {
+            crate::split_files::write_split_unit_marker(&self.new, number_of_shards)?;
+        }
         sync_dir(&self.new)?;
         let marker = self.new.join(SEALED_MARKER);
         std::fs::write(&marker, b"")?;
@@ -467,7 +510,39 @@ impl Drop for DiskRecoveryStore {
     fn drop(&mut self) {
         // Nothing is left after a swap; an abandoned recovery leaves nothing behind.
         let _ = std::fs::remove_dir_all(&self.new);
-        self.running.set().remove(&self.shard_uuid);
+        self.running.set().remove(&self.key);
+    }
+}
+
+fn real_dir_exists(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_dir() => Ok(true),
+        Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("path [{}] must not be a symbolic link", path.display()),
+        )),
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("path [{}] must be a directory", path.display()),
+        )),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+fn regular_file_exists(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => Ok(true),
+        Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("marker [{}] must not be a symbolic link", path.display()),
+        )),
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("marker [{}] must be a regular file", path.display()),
+        )),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
     }
 }
 
@@ -481,10 +556,10 @@ pub(crate) fn complete_swap(live: &Path) -> std::io::Result<bool> {
     let new = recovering_dir(live);
     let old = replaced_dir(live);
     let mut installed = false;
-    if new.exists() {
-        if new.join(SEALED_MARKER).exists() {
-            if live.exists() {
-                if old.exists() {
+    if real_dir_exists(&new)? {
+        if regular_file_exists(&new.join(SEALED_MARKER))? {
+            if real_dir_exists(live)? {
+                if real_dir_exists(&old)? {
                     std::fs::remove_dir_all(&old)?;
                 }
                 std::fs::rename(live, &old)?;
@@ -495,28 +570,35 @@ pub(crate) fn complete_swap(live: &Path) -> std::io::Result<bool> {
             std::fs::remove_dir_all(&new)?;
         }
     }
-    if !live.exists() && old.exists() {
+    if !real_dir_exists(live)? && real_dir_exists(&old)? {
         std::fs::rename(&old, live)?;
     }
     if let Some(parent) = live.parent()
-        && parent.exists()
+        && real_dir_exists(parent)?
     {
         sync_dir(parent)?;
     }
-    if live.exists() && old.exists() {
+    if real_dir_exists(live)? && real_dir_exists(&old)? {
         std::fs::remove_dir_all(&old)?;
     }
-    match std::fs::remove_file(live.join(SEALED_MARKER)) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err),
+    if regular_file_exists(&live.join(SEALED_MARKER))? {
+        match std::fs::remove_file(live.join(SEALED_MARKER)) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
     }
     Ok(installed)
 }
 
 /// Returns `true` when `dir` holds a sealed new copy that [`complete_swap`] would install.
 pub(crate) fn has_sealed_copy(live: &Path) -> bool {
-    recovering_dir(live).join(SEALED_MARKER).exists()
+    let new = recovering_dir(live);
+    match real_dir_exists(&new) {
+        Ok(true) => !matches!(regular_file_exists(&new.join(SEALED_MARKER)), Ok(false)),
+        Ok(false) => false,
+        Err(_) => true,
+    }
 }
 
 #[cfg(test)]
@@ -588,5 +670,147 @@ mod tests {
         let live = base("nothing");
         assert!(!complete_swap(&live).expect("swap"));
         assert!(!live.exists());
+    }
+
+    #[test]
+    fn split_unit_marker_is_durable_before_seal_and_survives_every_swap_crash_point() {
+        use crate::split_files::{DiskShardLayout, SPLIT_UNIT_MARKER, inspect_index_layout};
+
+        let make_live = |tag: &str| {
+            let root = std::env::temp_dir()
+                .join(format!("quorix-split-swap-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).expect("root");
+            root
+        };
+        let put_split_dir = |path: &Path, id: &str, sealed: bool| {
+            std::fs::create_dir_all(path).expect("dir");
+            std::fs::write(path.join("id"), id).expect("id");
+            std::fs::write(path.join(SPLIT_UNIT_MARKER), b"3\n").expect("split marker");
+            if sealed {
+                std::fs::write(path.join(SEALED_MARKER), b"").expect("sealed");
+            }
+        };
+
+        // 1. Crash after SPLIT_UNIT written in .recovering, before RECOVERY_SEALED: old stays.
+        let root = make_live("before-seal");
+        let live = root.join("0");
+        dir_with(&live, "old", false);
+        put_split_dir(&recovering_dir(&live), "new", false);
+        assert!(!complete_swap(&live).expect("swap"));
+        assert_eq!(content(&live).as_deref(), Some("old"));
+        assert!(!recovering_dir(&live).exists());
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 2. Crash after RECOVERY_SEALED, before moving live aside: new replaces live with marker.
+        let root = make_live("after-seal");
+        let live = root.join("0");
+        dir_with(&live, "old", false);
+        put_split_dir(&recovering_dir(&live), "new", true);
+        assert!(complete_swap(&live).expect("swap"));
+        assert_eq!(content(&live).as_deref(), Some("new"));
+        assert_eq!(
+            inspect_index_layout(&root).expect("layout"),
+            DiskShardLayout::Split {
+                recorded_shards: Some(3),
+                highest_shard: 0
+            }
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 3. Crash after moving live to .replaced, before moving .recovering to live.
+        let root = make_live("after-move-old");
+        let live = root.join("0");
+        dir_with(&replaced_dir(&live), "old", false);
+        put_split_dir(&recovering_dir(&live), "new", true);
+        assert!(complete_swap(&live).expect("swap"));
+        assert_eq!(content(&live).as_deref(), Some("new"));
+        assert_eq!(
+            inspect_index_layout(&root).expect("layout"),
+            DiskShardLayout::Split {
+                recorded_shards: Some(3),
+                highest_shard: 0
+            }
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 4. Crash after moving .recovering to live, before removing .replaced.
+        let root = make_live("after-move-new");
+        let live = root.join("0");
+        put_split_dir(&live, "new", true);
+        dir_with(&replaced_dir(&live), "old", false);
+        assert!(!complete_swap(&live).expect("swap"));
+        assert_eq!(content(&live).as_deref(), Some("new"));
+        assert!(!replaced_dir(&live).exists());
+        assert_eq!(
+            inspect_index_layout(&root).expect("layout"),
+            DiskShardLayout::Split {
+                recorded_shards: Some(3),
+                highest_shard: 0
+            }
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 5. Crash after removing .replaced, before removing RECOVERY_SEALED.
+        let root = make_live("before-unseal");
+        let live = root.join("0");
+        put_split_dir(&live, "new", true);
+        assert!(!complete_swap(&live).expect("swap"));
+        assert!(!live.join(SEALED_MARKER).exists());
+        assert_eq!(
+            inspect_index_layout(&root).expect("layout"),
+            DiskShardLayout::Split {
+                recorded_shards: Some(3),
+                highest_shard: 0
+            }
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn begin_rejects_concurrent_recovery_without_removing_staged_files() {
+        let live = base("concurrent-begin");
+        let root = live.parent().expect("parent").to_path_buf();
+        let running = RunningRecoveries::default();
+        let key = ShardKey::whole(quorix_common::IndexUuid::from_bytes([0x22; 16]));
+        let first = DiskRecoveryStore::begin(live.clone(), key, &running, None).expect("first");
+        let staged = recovering_dir(&live).join("seg_keep.qseg");
+        std::fs::write(&staged, b"data").expect("write staged");
+        assert!(matches!(
+            DiskRecoveryStore::begin(live.clone(), key, &running, None),
+            Err(QuorixError::IllegalState { .. })
+        ));
+        assert!(running.contains(&key));
+        assert!(staged.exists());
+        drop(first);
+        assert!(!running.contains(&key));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn begin_and_complete_swap_refuse_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let live = base("symlink-begin");
+        let root = live.parent().expect("parent").to_path_buf();
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).expect("outside");
+        symlink(&outside, recovering_dir(&live)).expect("symlink recovering");
+        let running = RunningRecoveries::default();
+        let key = ShardKey::whole(quorix_common::IndexUuid::from_bytes([0x33; 16]));
+        assert!(matches!(
+            DiskRecoveryStore::begin(live.clone(), key, &running, None),
+            Err(QuorixError::StorageCorruption { .. })
+        ));
+        assert!(!running.contains(&key));
+        assert!(outside.is_dir());
+        assert_eq!(
+            complete_swap(&live)
+                .expect_err("symlink swap refused")
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

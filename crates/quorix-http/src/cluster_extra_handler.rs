@@ -73,12 +73,42 @@ const DESCRIBE_SETTINGS_ROUTE: RouteDef = RouteDef {
     param_names: &[],
 };
 
+const CONVERT_SHARDS_ROUTE: RouteDef = RouteDef {
+    id: u16::MAX - 4,
+    method: HttpMethod::Post,
+    path_template: "/{index}/_convert_shards",
+    namespace: "indices",
+    operation_id: "indices.convert_shards.0",
+    operation_group: "indices.convert_shards",
+    tier: 4,
+    param_names: &["index"],
+};
+
 /// Routes the pinned OpenAPI table has no entry for and that its wildcard paths would swallow:
 /// they are tried before the table.
 #[must_use]
 pub fn match_priority_route(method: HttpMethod, path: &str) -> Option<MatchedRoute> {
     if let Some(m) = crate::script_context_api::match_script_context_route(method, path) {
         return Some(m);
+    }
+    if method == HttpMethod::Post
+        && let Some(raw_index) = path
+            .strip_prefix('/')
+            .and_then(|rest| rest.strip_suffix("/_convert_shards"))
+        && !raw_index.is_empty()
+        && !raw_index.contains('/')
+        && let Ok(index) = crate::router::percent::decode_segment(raw_index)
+    {
+        return Some(MatchedRoute {
+            route: &CONVERT_SHARDS_ROUTE,
+            params: vec![OwnedPathParam {
+                name: "index",
+                value: index.into_owned(),
+            }],
+            allowed_methods: MethodMask::POST,
+            is_cors_preflight: false,
+            is_implicit_head: false,
+        });
     }
     if method != HttpMethod::Get {
         return None;

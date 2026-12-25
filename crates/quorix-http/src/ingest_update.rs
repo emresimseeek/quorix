@@ -51,6 +51,7 @@ impl SingleNodeEngine {
 pub(crate) fn dropped_update_outcome(index: &str, id: &str) -> WriteOutcome {
     WriteOutcome {
         index: index.to_owned(),
+        shard: 0,
         id: id.to_owned(),
         version: 0,
         result: WriteResult::Noop,

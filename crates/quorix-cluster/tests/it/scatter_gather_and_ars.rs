@@ -355,6 +355,7 @@ fn build_cluster_state(
         mapping: IndexMapping::new(),
         shards: Arc::from(shards),
         allocation: Default::default(),
+        shard_allocations: Vec::new(),
     });
 
     let mut indices = CoarseMap::new();

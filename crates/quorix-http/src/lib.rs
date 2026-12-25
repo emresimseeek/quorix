@@ -9,7 +9,7 @@ pub use hyper::{Method, Response, StatusCode};
 mod access;
 mod active_shards;
 pub mod admin_handler;
-mod admin_task;
+pub mod admin_task;
 mod agg_formats;
 pub mod aggs_over_nodes;
 mod alerting_jobs;
@@ -32,6 +32,16 @@ pub fn authorize_request(
 ) -> quorix_common::QuorixResult<()> {
     access::authorize(engine, ctx)
 }
+
+/// Checks `SEARCH` permission on `expression` for `sec`, returning the narrowed expression when
+/// `do_not_fail_on_forbidden` skips forbidden indices.
+pub fn authorize_search_target(
+    engine: &SingleNodeEngine,
+    sec: &quorix_common::SecurityContext,
+    expression: Option<&str>,
+) -> quorix_common::QuorixResult<Option<String>> {
+    access::authorize_search_target(engine, sec, expression)
+}
 pub mod by_query;
 mod cat_cluster;
 mod cat_columns;
@@ -49,6 +59,7 @@ pub mod cluster_settings;
 mod cluster_stats;
 mod cluster_view;
 pub mod compression;
+pub mod convert_shards;
 pub mod core_extra_handler;
 pub mod core_handler;
 pub mod data_stream_handler;
@@ -80,6 +91,11 @@ mod highlight_hits;
 mod host_stats;
 mod hot_threads;
 mod index_date_math;
+
+/// Resolves index date math expressions such as `<logs-{now/d{yyyy.MM.dd|+01:00}}>`.
+pub fn resolve_index_date_math(text: &str) -> quorix_common::QuorixResult<String> {
+    index_date_math::resolve_text(text)
+}
 mod index_expr;
 mod index_settings;
 pub mod indices_ops;
@@ -128,7 +144,7 @@ mod query_param_errors;
 mod query_params;
 mod query_params_table;
 mod range_strict;
-mod rank_eval;
+pub mod rank_eval;
 pub mod recovery;
 mod reduce_phases;
 pub mod remote_store_handler;
@@ -155,7 +171,7 @@ pub mod search_dsl;
 mod search_limits;
 mod search_phase;
 pub mod search_pipeline_handler;
-mod search_template;
+pub mod search_template;
 pub mod security_api_handler;
 pub mod security_gate;
 mod security_token_handler;
@@ -169,6 +185,7 @@ pub mod snapshot_handler;
 mod snapshot_node;
 mod sort_unmapped;
 pub mod sql_ppl_handler;
+pub mod sql_remote;
 mod state_follow;
 mod stats_counters;
 mod stats_model;
@@ -211,8 +228,9 @@ pub use engine::{
     DEFAULT_INDEXING_BUFFER_BYTES, DEFAULT_MAX_BUCKETS, DataStreamStats, DocSnapshot,
     EngineCountResult, EngineMetadataStore, EngineSearchResult, IndexStats, IndexSummary,
     MAX_BUCKETS_SETTING, NO_SEQ_NO_COVERAGE, NodePersistence, NodeStats, RefreshPolicy,
-    RolloverOutcome, SingleNodeEngine, SyncMetadataStore, UpdateRequest, WalBatchEntry, WalOp,
-    WalOpKind, WriteActivity, WriteOptions, WriteOutcome, WriteResult, validate_index_name,
+    RolloverOutcome, ShardWalBatch, SingleNodeEngine, SyncMetadataStore, UpdateRequest,
+    WalBatchEntry, WalOp, WalOpKind, WriteActivity, WriteOptions, WriteOutcome, WriteResult,
+    validate_index_name,
 };
 pub use filter_path::{FilterPath, filter_json_response, format_json_pretty};
 pub use handshake::{

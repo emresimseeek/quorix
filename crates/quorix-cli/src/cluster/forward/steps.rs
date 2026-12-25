@@ -12,7 +12,7 @@ use quorix_http::cluster_service::{NodeHttpRequest, NodeHttpResponse};
 use quorix_http::core_handler::{Plan, Rendered, plan};
 use quorix_http::remote_search::{
     DfsNeeds, DfsReply, DfsStep, FetchReply, FetchStep, Merged, PEER_HEADER, QueryReply, QueryStep,
-    STEP_HEADER, merge,
+    STEP_HEADER, UNITS_HEADER, merge,
 };
 use quorix_http::request_phases::{Phase, PhaseMillis, Running};
 use quorix_search::quorix_query::GlobalDfsStats;
@@ -20,7 +20,10 @@ use serde_json::{Value, json};
 use tokio::time::Instant;
 
 use super::http_parts::percent_encode;
-use super::placement::IndexCopies;
+use super::placement::{
+    IndexCopies, SearchPreference, UnitTarget, any_split, assign_unit_parts,
+    node_matches_selectors, parse_preference, unit_targets_for,
+};
 use super::split::{Part, assign_parts, call_all, without_params};
 use super::{ForwardingHandler, READ_WAIT, is_present};
 
@@ -72,24 +75,55 @@ pub(super) struct Answered {
     pub(super) reply: QueryReply,
 }
 
-/// The indices of a part that did not answer.
+/// The indices/units of a part that did not answer.
 pub(super) struct Lost {
     pub(super) part: Part,
     pub(super) kind: String,
     pub(super) reason: String,
     /// Shards that the answer counts as failed for it.
     pub(super) shards: u64,
+    /// Specific split units the node refused with `NoLocalCopy`, if reported.
+    pub(super) no_local_units: Vec<(String, u32)>,
 }
 
 impl Lost {
     fn new(part: Part, kind: String, reason: String) -> Self {
-        let shards = part.indices.len() as u64;
+        let shards = part.unit_count();
         Self {
             part,
             kind,
             reason,
             shards,
+            no_local_units: Vec::new(),
         }
+    }
+
+    fn with_no_local(part: Part, kind: String, reason: String, units: Vec<(String, u32)>) -> Self {
+        let shards = part.unit_count();
+        Self {
+            part,
+            kind,
+            reason,
+            shards,
+            no_local_units: units,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.part.indices.is_empty()
+    }
+
+    fn remove_unit(&mut self, index: &str, shard: u32) {
+        if let Some(list) = self.part.units.get_mut(index) {
+            list.retain(|&s| s != shard);
+            if list.is_empty() {
+                self.part.units.remove(index);
+                self.part.indices.retain(|n| n != index);
+            }
+        } else {
+            self.part.indices.retain(|n| n != index);
+        }
+        self.shards = self.part.unit_count();
     }
 }
 
@@ -97,8 +131,8 @@ impl Lost {
 pub(super) struct Queried {
     pub(super) answered: Vec<Answered>,
     pub(super) lost: Vec<Lost>,
-    /// Indices that no usable node serves.
-    pub(super) missing: Vec<String>,
+    /// Units `(index, shard)` that no usable node serves (`shard == 0` for whole indices).
+    pub(super) missing: Vec<(String, u32)>,
 }
 
 pub(super) fn error_body(status: u16, kind: &str, reason: &str) -> Failed {
@@ -109,9 +143,151 @@ pub(super) fn error_body(status: u16, kind: &str, reason: &str) -> Failed {
     )
 }
 
-pub(super) fn failure_entry(index: &str, node: Option<&NodeId>, kind: &str, reason: &str) -> Value {
-    json!({"shard": 0, "index": index, "node": node.map(NodeId::as_str),
+pub(super) fn failure_entry(
+    index: &str,
+    shard: u32,
+    node: Option<&NodeId>,
+    kind: &str,
+    reason: &str,
+) -> Value {
+    json!({"shard": shard, "index": index, "node": node.map(NodeId::as_str),
         "reason": {"type": kind, "reason": reason}})
+}
+
+fn part_unit_pairs(part: &Part) -> Vec<(&str, u32)> {
+    let mut out = Vec::new();
+    for name in &part.indices {
+        match part.units.get(name) {
+            Some(shards) => {
+                for &shard in shards {
+                    out.push((name.as_str(), shard));
+                }
+            }
+            None => out.push((name.as_str(), 0)),
+        }
+    }
+    out
+}
+
+pub(super) fn merge_in_order(
+    spec: &quorix_http::remote_search::MergeSpec,
+    names: &[String],
+    answered: &[Answered],
+) -> Merged {
+    let replies: Vec<&QueryReply> = answered.iter().map(|a| &a.reply).collect();
+    merge(spec, names, &replies)
+}
+
+pub(super) fn sort_answered_deterministically(answered: &mut [Answered], names: &[String]) {
+    answered.sort_by_key(|a| {
+        let min_idx = a
+            .part
+            .indices
+            .iter()
+            .filter_map(|name| names.iter().position(|n| n == name))
+            .min()
+            .unwrap_or(usize::MAX);
+        let min_shard = a
+            .part
+            .units
+            .values()
+            .flat_map(|list| list.iter().copied())
+            .min()
+            .unwrap_or(0);
+        (min_idx, min_shard)
+    });
+}
+
+/// Computes base `_shard_doc` ordinals per index so `(index, unit, doc)` maps to one unique
+/// 64-bit value across nodes. Empty when not needed or when a single index starts at `0`.
+pub(super) fn compute_shard_bases(
+    state: &ClusterState,
+    names: &[String],
+    need_bases: bool,
+) -> BTreeMap<String, u32> {
+    if !need_bases || names.len() <= 1 {
+        return BTreeMap::new();
+    }
+    let mut out = BTreeMap::new();
+    let mut acc = 0u32;
+    for name in names {
+        out.insert(name.clone(), acc);
+        let units = state
+            .index_by_name(name)
+            .map_or(1, |meta| meta.unit_count());
+        acc = acc.saturating_add(units);
+    }
+    out
+}
+
+/// Computes the full searched shard list per split index when a request uses `slice`, so every
+/// node partitions documents across all searched units identically to OpenSearch.
+pub(super) fn compute_slice_shards(
+    state: &ClusterState,
+    names: &[String],
+    selected_shards: &BTreeMap<String, BTreeSet<u32>>,
+    has_slice: bool,
+) -> BTreeMap<String, Vec<u32>> {
+    if !has_slice {
+        return BTreeMap::new();
+    }
+    let mut out = BTreeMap::new();
+    for name in names {
+        let Some(meta) = state.index_by_name(name).filter(|m| m.is_split()) else {
+            continue;
+        };
+        let list: Vec<u32> = match selected_shards.get(name) {
+            Some(selected) => selected.iter().copied().collect(),
+            None => (0..meta.unit_count()).collect(),
+        };
+        out.insert(name.clone(), list);
+    }
+    out
+}
+
+/// Computes the shard count of `indices` (restricted by `units` when present), matching
+/// `SingleNodeEngine::shard_total_of`.
+pub(super) fn shard_count_of(
+    state: &ClusterState,
+    indices: &[String],
+    units: &BTreeMap<String, Vec<u32>>,
+) -> u32 {
+    let total: u64 = indices
+        .iter()
+        .map(|name| match units.get(name) {
+            Some(list) => list.len() as u64,
+            None => state.index_by_name(name).map_or(1, |meta| {
+                u64::from(if meta.is_split() {
+                    meta.unit_count()
+                } else {
+                    meta.settings.number_of_shards.max(1)
+                })
+            }),
+        })
+        .sum();
+    u32::try_from(total).unwrap_or(u32::MAX)
+}
+
+/// Computes the total shard count of the whole request across `names` and `selected_shards`.
+fn request_shard_total(
+    state: &ClusterState,
+    names: &[String],
+    selected_shards: &BTreeMap<String, BTreeSet<u32>>,
+) -> u32 {
+    let total: u64 = names
+        .iter()
+        .map(|name| match selected_shards.get(name) {
+            Some(selected) => selected.len() as u64,
+            None => state.index_by_name(name).map_or(1, |meta| {
+                u64::from(if meta.is_split() {
+                    meta.unit_count()
+                } else {
+                    meta.settings.number_of_shards.max(1)
+                })
+            }),
+        })
+        .sum();
+    u32::try_from(total).unwrap_or(u32::MAX)
 }
 
 /// Whether `node` runs this version, the only one that is asked for steps: the messages may
@@ -164,6 +340,7 @@ pub(super) fn step_request(
                 "accept-encoding",
                 STEP_HEADER,
                 PEER_HEADER,
+                UNITS_HEADER,
             ]
             .iter()
             .any(|dropped| name.eq_ignore_ascii_case(dropped))
@@ -197,7 +374,7 @@ impl ForwardingHandler {
             Some(value) => value != "false",
             None => default,
         };
-        let targets = self
+        let mut targets = self
             .engine
             .resolve_search_targets(
                 search.expr.as_deref(),
@@ -205,8 +382,20 @@ impl ForwardingHandler {
                 param("allow_no_indices", true),
             )
             .ok()?;
+        if let Err(err) = self.engine.restrict_search_routing(
+            &mut targets,
+            search.expr.as_deref(),
+            &search.params,
+        ) {
+            return Some(Err(error_body(
+                err.status_code(),
+                err.error_type(),
+                &err.to_string(),
+            )));
+        }
         let unassigned = u64::from(targets.unassigned_shards);
         let names = targets.indices;
+        let selected_shards = targets.index_shards;
         let plan = plan(
             &self.engine,
             search.expr.as_deref(),
@@ -225,8 +414,17 @@ impl ForwardingHandler {
             return None;
         }
         let running = self.engine.request_stats().begin(None);
-        let mut found =
-            Box::pin(self.run_steps(base, search, &plan, &names, &copies, unassigned, false)).await;
+        let mut found = Box::pin(self.run_steps(
+            base,
+            search,
+            &plan,
+            &names,
+            &copies,
+            &selected_shards,
+            unassigned,
+            false,
+        ))
+        .await;
         if let Some(Ok(found)) = &mut found {
             found.shards_total += unassigned;
             found.shards_unavailable = unassigned;
@@ -284,6 +482,7 @@ impl ForwardingHandler {
         plan: &Plan,
         names: &[String],
         copies: &[IndexCopies],
+        selected_shards: &BTreeMap<String, BTreeSet<u32>>,
         unassigned: u64,
         // A search for the hits of a group belongs to the expand phase of its search.
         nested: bool,
@@ -301,24 +500,81 @@ impl ForwardingHandler {
         let lease = Duration::from_millis(self.core.settings.raft_timing.election_timeout_max_ms);
         let local_fresh = self.core.is_caught_up()
             && crate::cluster::write_gate::check_lease(&self.core, lease).is_ok();
-        let (parts, missing) = {
+        let (_, preference) = parse_preference(search.params.get("preference").map(String::as_str));
+        let rotate = self
+            .rotate
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (parts, missing, split_mode) = {
             let state = self.core.state();
-            let (parts, missing) = assign_parts(copies, &me, &state.data_order, |n| {
-                if *n == me {
-                    local_fresh
+            let has_split = any_split(&state, copies);
+            let use_units = has_split || preference != SearchPreference::Default;
+            let (parts, missing) = if use_units {
+                let (unit_targets, _) = unit_targets_for(&state, names, selected_shards);
+                let (parts, missing) = assign_unit_parts(
+                    &unit_targets,
+                    &me,
+                    &state.data_order,
+                    rotate,
+                    &preference,
+                    |n| {
+                        if *n == me {
+                            local_fresh
+                        } else {
+                            is_present(&state, n)
+                        }
+                    },
+                    |n, sel| {
+                        state
+                            .node(n)
+                            .is_some_and(|node| node_matches_selectors(node, sel))
+                    },
+                );
+                let (parts, missing) = if !missing.is_empty() && is_present(&state, &me) {
+                    assign_unit_parts(
+                        &unit_targets,
+                        &me,
+                        &state.data_order,
+                        rotate,
+                        &preference,
+                        |n| is_present(&state, n),
+                        |n, sel| {
+                            state
+                                .node(n)
+                                .is_some_and(|node| node_matches_selectors(node, sel))
+                        },
+                    )
                 } else {
-                    is_present(&state, n)
-                }
-            });
-            let (parts, missing) = if !missing.is_empty() && is_present(&state, &me) {
-                assign_parts(copies, &me, &state.data_order, |n| is_present(&state, n))
+                    (parts, missing)
+                };
+                (
+                    parts.into_iter().map(Part::from_unit_part).collect(),
+                    missing,
+                )
             } else {
-                (parts, missing)
+                let (parts, missing) = assign_parts(copies, &me, &state.data_order, |n| {
+                    if *n == me {
+                        local_fresh
+                    } else {
+                        is_present(&state, n)
+                    }
+                });
+                let (parts, missing) = if !missing.is_empty() && is_present(&state, &me) {
+                    assign_parts(copies, &me, &state.data_order, |n| is_present(&state, n))
+                } else {
+                    (parts, missing)
+                };
+                (
+                    parts,
+                    missing
+                        .into_iter()
+                        .map(|name| (name, 0))
+                        .collect::<Vec<_>>(),
+                )
             };
             if parts.iter().any(|p| !speaks_steps(&state, &p.node)) {
                 return None;
             }
-            (parts, missing)
+            (parts, missing, use_units)
         };
         let raw_body = match &plan.step_body {
             Some(bytes) => bytes.as_slice(),
@@ -372,11 +628,31 @@ impl ForwardingHandler {
         };
         let body = String::from_utf8(resolved_body.unwrap_or_else(|| raw_body.to_vec())).ok()?;
 
+        let need_bases = search.params.contains_key("scroll") || body.contains("_shard_doc");
+        let has_slice = body.contains("\"slice\"");
+        let (shard_bases, slice_shards, request_total) = {
+            let state = self.core.state();
+            (
+                compute_shard_bases(&state, names, need_bases),
+                compute_slice_shards(&state, names, selected_shards, has_slice),
+                request_shard_total(&state, names, selected_shards),
+            )
+        };
         let querying = phase(Phase::Query);
         let (parts, dfs_lost, dfs_missing, global_stats) = if plan.dfs {
             match self
                 .dfs_steps(
-                    base, search, plan, &body, names, copies, parts, missing, None, deadline,
+                    base,
+                    search,
+                    plan,
+                    &body,
+                    names,
+                    copies,
+                    selected_shards,
+                    parts,
+                    missing,
+                    None,
+                    deadline,
                 )
                 .await
             {
@@ -395,38 +671,33 @@ impl ForwardingHandler {
                 names,
                 parts,
                 global_stats.as_ref(),
+                &shard_bases,
+                &slice_shards,
+                request_total,
                 deadline,
             )
             .await;
-        // Another copy in sync gets one try.
+        // Another copy in sync gets one try; on `NoLocalCopy`, only the refused unit moves off
+        // that node so sibling units stay there and no unit is ever answered twice.
         if !lost.is_empty() {
-            let failed: Vec<NodeId> = lost.iter().map(|l| l.part.node.clone()).collect();
-            let wanted: Vec<IndexCopies> = copies
-                .iter()
-                .filter(|c| lost.iter().any(|l| l.part.indices.contains(&c.name)))
-                .cloned()
-                .collect();
-            // The id of a scroll names one context of a node.
-            let taken: Vec<NodeId> = if search.params.contains_key("scroll") {
-                answered.iter().map(|a| a.part.node.clone()).collect()
-            } else {
-                Vec::new()
-            };
-            let (again, _) = {
+            let is_scroll = search.params.contains_key("scroll");
+            let again = {
                 let state = self.core.state();
-                assign_parts(&wanted, &me, &state.data_order, |n| {
-                    !failed.contains(n) && is_present(&state, n) && speaks_steps(&state, n)
-                })
+                plan_retry_parts(
+                    &state,
+                    &me,
+                    names,
+                    copies,
+                    selected_shards,
+                    &answered,
+                    &mut lost,
+                    rotate,
+                    &preference,
+                    is_scroll,
+                    split_mode,
+                    |n| is_present(&state, n) && speaks_steps(&state, n),
+                )
             };
-            let again: Vec<Part> = again
-                .into_iter()
-                .filter(|p| !taken.contains(&p.node))
-                .collect();
-            let retried: Vec<String> = again.iter().flat_map(|p| p.indices.clone()).collect();
-            for part in &mut lost {
-                part.part.indices.retain(|name| !retried.contains(name));
-            }
-            lost.retain(|l| !l.part.indices.is_empty());
             let (more, also_lost, also_refused) = self
                 .query_steps(
                     base,
@@ -436,6 +707,9 @@ impl ForwardingHandler {
                     names,
                     again,
                     global_stats.as_ref(),
+                    &shard_bases,
+                    &slice_shards,
+                    request_total,
                     deadline,
                 )
                 .await;
@@ -481,27 +755,40 @@ impl ForwardingHandler {
             lost,
             missing,
         } = queried;
+        // Sort before `scroll_id`, `replies`, and `fetch_steps` so every `Winner.part` index
+        // points at the node that returned that hit.
+        sort_answered_deterministically(&mut answered, names);
         if !nested && search.params.contains_key("scroll") {
             out.scroll_id = Some(super::cross_cursor::scroll_id(
-                search, plan, names, &answered, &lost, &missing, unassigned,
+                search,
+                plan,
+                names,
+                &answered,
+                &lost,
+                &missing,
+                unassigned,
+                &shard_bases,
+                &slice_shards,
             ));
         }
 
-        let replies: Vec<&QueryReply> = answered.iter().map(|a| &a.reply).collect();
         let (merged, scores) = match &plan.hybrid {
-            Some(spec) => match quorix_http::remote_search::merge_hybrid(spec, names, &replies) {
-                Ok(fused) => (fused.merged, Some(fused.scores)),
-                Err(err) => {
-                    self.release(base, search, &answered, deadline).await;
-                    self.close_scrolls(base, &answered).await;
-                    return Some(Err(error_body(
-                        err.status_code(),
-                        err.error_type(),
-                        &err.to_string(),
-                    )));
+            Some(spec) => {
+                let replies: Vec<&QueryReply> = answered.iter().map(|a| &a.reply).collect();
+                match quorix_http::remote_search::merge_hybrid(spec, names, &replies) {
+                    Ok(fused) => (fused.merged, Some(fused.scores)),
+                    Err(err) => {
+                        self.release(base, search, &answered, deadline).await;
+                        self.close_scrolls(base, &answered).await;
+                        return Some(Err(error_body(
+                            err.status_code(),
+                            err.error_type(),
+                            &err.to_string(),
+                        )));
+                    }
                 }
-            },
-            None => (merge(&plan.merge, names, &replies), None),
+            }
+            None => (merge_in_order(&plan.merge, names, &answered), None),
         };
         if let Err(error) = self
             .reduced(base, search, plan, names, &mut answered, &mut out, deadline)
@@ -591,13 +878,8 @@ impl ForwardingHandler {
         let Some(aggs) = &plan.aggs else {
             return Ok(());
         };
+        let kept = kept_agg_indices(names, answered, &out.failures);
         let replies = answered.iter_mut().filter_map(|a| a.reply.aggs.take());
-        // Indices that failed have no say, not even with the types of their fields.
-        let failed = |name: &String| {
-            let mut entries = out.failures.iter();
-            entries.any(|entry| entry["index"].as_str() == Some(name))
-        };
-        let kept: Vec<String> = names.iter().filter(|n| !failed(n)).cloned().collect();
         match self.reduce_aggs(aggs, &kept, replies.collect()).await {
             Ok(json) => {
                 let mut aggregations = Some(json);
@@ -646,20 +928,22 @@ impl ForwardingHandler {
             // Both numbers can come from the id that a client sent.
             out.shards_total = out.shards_total.saturating_add(lost.shards);
             out.shards_failed = out.shards_failed.saturating_add(lost.shards);
-            for index in &lost.part.indices {
+            for (index, shard) in part_unit_pairs(&lost.part) {
                 out.failures.push(failure_entry(
                     index,
+                    shard,
                     Some(&lost.part.node),
                     &lost.kind,
                     &lost.reason,
                 ));
             }
         }
-        for index in missing {
+        for (index, shard) in missing {
             out.shards_total = out.shards_total.saturating_add(1);
             out.shards_failed = out.shards_failed.saturating_add(1);
             out.failures.push(failure_entry(
                 index,
+                *shard,
                 None,
                 "no_shard_available_action_exception",
                 "no node holds an in-sync copy",
@@ -718,12 +1002,25 @@ impl ForwardingHandler {
         body: &str,
         names: &[String],
         copies: &[IndexCopies],
+        selected_shards: &BTreeMap<String, BTreeSet<u32>>,
         parts: Vec<Part>,
-        missing: Vec<String>,
+        missing: Vec<(String, u32)>,
         per_node_pit: Option<(&Value, &BTreeMap<String, String>)>,
         deadline: Instant,
-    ) -> Result<(Vec<Part>, Vec<Lost>, Vec<String>, Option<GlobalDfsStats>), Failed> {
+    ) -> Result<
+        (
+            Vec<Part>,
+            Vec<Lost>,
+            Vec<(String, u32)>,
+            Option<GlobalDfsStats>,
+        ),
+        Failed,
+    > {
         let me = self.me().clone();
+        let (_, preference) = parse_preference(search.params.get("preference").map(String::as_str));
+        let rotate = self
+            .rotate
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (mut answered, mut lost, refused) = self
             .gather_dfs(
                 base,
@@ -737,23 +1034,24 @@ impl ForwardingHandler {
             )
             .await;
         if !lost.is_empty() && per_node_pit.is_none() {
-            let failed: Vec<NodeId> = lost.iter().map(|l| l.part.node.clone()).collect();
-            let wanted: Vec<IndexCopies> = copies
-                .iter()
-                .filter(|c| lost.iter().any(|l| l.part.indices.contains(&c.name)))
-                .cloned()
-                .collect();
-            let (again, _) = {
+            let again = {
                 let state = self.core.state();
-                assign_parts(&wanted, &me, &state.data_order, |n| {
-                    !failed.contains(n) && is_present(&state, n) && speaks_steps(&state, n)
-                })
+                let split_mode =
+                    any_split(&state, copies) || preference != SearchPreference::Default;
+                plan_dfs_retry_parts(
+                    &state,
+                    &me,
+                    names,
+                    copies,
+                    selected_shards,
+                    &answered,
+                    &mut lost,
+                    rotate,
+                    &preference,
+                    split_mode,
+                    |n| is_present(&state, n) && speaks_steps(&state, n),
+                )
             };
-            let retried: Vec<String> = again.iter().flat_map(|p| p.indices.clone()).collect();
-            for part in &mut lost {
-                part.part.indices.retain(|name| !retried.contains(name));
-            }
-            lost.retain(|l| !l.part.indices.is_empty());
             let (more, also_lost, also_refused) = self
                 .gather_dfs(
                     base,
@@ -779,13 +1077,20 @@ impl ForwardingHandler {
         {
             let mut failures = Vec::new();
             for l in &lost {
-                for index in &l.part.indices {
-                    failures.push(failure_entry(index, Some(&l.part.node), &l.kind, &l.reason));
+                for (index, shard) in part_unit_pairs(&l.part) {
+                    failures.push(failure_entry(
+                        index,
+                        shard,
+                        Some(&l.part.node),
+                        &l.kind,
+                        &l.reason,
+                    ));
                 }
             }
-            for index in &missing {
+            for (index, shard) in &missing {
                 failures.push(failure_entry(
                     index,
+                    *shard,
                     None,
                     "no_shard_available_action_exception",
                     "no node holds an in-sync copy",
@@ -798,15 +1103,24 @@ impl ForwardingHandler {
             };
             return Err(all_failed(503, reason, &failures));
         }
-        // Order by the request's index order so similarity fallback matches a single node
-        // regardless of which node replied first.
+        // Order by `(index, shard)` so similarity fallback matches a single node regardless of
+        // which node replied first.
         answered.sort_by_key(|a| {
-            a.part
+            let min_idx = a
+                .part
                 .indices
                 .iter()
                 .filter_map(|name| names.iter().position(|n| n == name))
                 .min()
-                .unwrap_or(usize::MAX)
+                .unwrap_or(usize::MAX);
+            let min_shard = a
+                .part
+                .units
+                .values()
+                .flat_map(|list| list.iter().copied())
+                .min()
+                .unwrap_or(0);
+            (min_idx, min_shard)
         });
         let mut global = GlobalDfsStats::default();
         let mut all_fields = BTreeSet::new();
@@ -854,6 +1168,7 @@ impl ForwardingHandler {
                     fields: missing_fields,
                     terms: missing_terms,
                 }),
+                units: answer.part.units.clone(),
             };
             let request = step_request(
                 base,
@@ -874,12 +1189,12 @@ impl ForwardingHandler {
                         match serde_json::from_slice::<DfsReply>(&answer.body) {
                             Ok(reply) => global.merge_stats_only(&reply.stats),
                             Err(_) if !plan.allow_partial => {
-                                let failures: Vec<Value> = part
-                                    .indices
-                                    .iter()
-                                    .map(|index| {
+                                let failures: Vec<Value> = part_unit_pairs(&part)
+                                    .into_iter()
+                                    .map(|(index, shard)| {
                                         failure_entry(
                                             index,
+                                            shard,
                                             Some(&part.node),
                                             "illegal_state_exception",
                                             "the answer of the node could not be read",
@@ -897,10 +1212,11 @@ impl ForwardingHandler {
                     {
                         if !plan.allow_partial {
                             let (kind, reason) = error_of_answer(&answer);
-                            let failures: Vec<Value> = part
-                                .indices
-                                .iter()
-                                .map(|index| failure_entry(index, Some(&part.node), &kind, &reason))
+                            let failures: Vec<Value> = part_unit_pairs(&part)
+                                .into_iter()
+                                .map(|(index, shard)| {
+                                    failure_entry(index, shard, Some(&part.node), &kind, &reason)
+                                })
                                 .collect();
                             return Err(all_failed(503, "Partial shards failure", &failures));
                         }
@@ -913,11 +1229,16 @@ impl ForwardingHandler {
                         return Err((answer.status, value));
                     }
                     Err(err) if !plan.allow_partial => {
-                        let failures: Vec<Value> = part
-                            .indices
-                            .iter()
-                            .map(|index| {
-                                failure_entry(index, Some(&part.node), &err.error_type, &err.reason)
+                        let failures: Vec<Value> = part_unit_pairs(&part)
+                            .into_iter()
+                            .map(|(index, shard)| {
+                                failure_entry(
+                                    index,
+                                    shard,
+                                    Some(&part.node),
+                                    &err.error_type,
+                                    &err.reason,
+                                )
                             })
                             .collect();
                         return Err(all_failed(503, "Partial shards failure", &failures));
@@ -950,6 +1271,7 @@ impl ForwardingHandler {
                     indices: part.indices.clone(),
                     now,
                     fill: fill.clone(),
+                    units: part.units.clone(),
                 };
                 let request = step_request(
                     base,
@@ -983,7 +1305,8 @@ impl ForwardingHandler {
                         && !has_too_many_buckets(&answer) =>
                 {
                     let (kind, reason) = error_of_answer(&answer);
-                    lost.push(Lost::new(part, kind, reason));
+                    let rejected = parse_no_local_copy_units(&answer).unwrap_or_default();
+                    lost.push(Lost::with_no_local(part, kind, reason, rejected));
                 }
                 Ok(answer) => {
                     refused.get_or_insert_with(|| {
@@ -1012,11 +1335,22 @@ impl ForwardingHandler {
         names: &[String],
         parts: Vec<Part>,
         global_stats: Option<&GlobalDfsStats>,
+        shard_bases: &BTreeMap<String, u32>,
+        slice_shards: &BTreeMap<String, Vec<u32>>,
+        request_total: u32,
         deadline: Instant,
     ) -> (Vec<Answered>, Vec<Lost>, Option<Failed>) {
+        let own_totals: Vec<u32> = {
+            let state = self.core.state();
+            parts
+                .iter()
+                .map(|part| shard_count_of(&state, &part.indices, &part.units))
+                .collect()
+        };
         let requests: Vec<(NodeId, NodeHttpRequest)> = parts
             .iter()
-            .map(|part| {
+            .zip(own_totals)
+            .map(|(part, own_total)| {
                 let step = QueryStep {
                     body: body.to_owned(),
                     indices: part.indices.clone(),
@@ -1025,6 +1359,10 @@ impl ForwardingHandler {
                     now: plan.now,
                     global_stats: global_stats.cloned(),
                     hybrid_fetch_depth: plan.hybrid.as_ref().map(|h| h.fetch_depth),
+                    units: part.units.clone(),
+                    shard_bases: shard_bases.clone(),
+                    slice_shards: slice_shards.clone(),
+                    total_shards: (request_total != own_total).then_some(request_total),
                 };
                 let request = step_request(
                     base,
@@ -1067,7 +1405,8 @@ impl ForwardingHandler {
                         && !has_too_many_buckets(&answer) =>
                 {
                     let (kind, reason) = error_of_answer(&answer);
-                    lost.push(Lost::new(part, kind, reason));
+                    let rejected = parse_no_local_copy_units(&answer).unwrap_or_default();
+                    lost.push(Lost::with_no_local(part, kind, reason, rejected));
                 }
                 Ok(answer) => {
                     refused.get_or_insert_with(|| {
@@ -1203,10 +1542,15 @@ impl ForwardingHandler {
                 }
                 Err((kind, reason)) => {
                     let lost = &answered[part].part;
-                    for index in &lost.indices {
+                    for (index, shard) in part_unit_pairs(lost) {
                         out.shards_failed = out.shards_failed.saturating_add(1);
-                        out.failures
-                            .push(failure_entry(index, Some(&lost.node), &kind, &reason));
+                        out.failures.push(failure_entry(
+                            index,
+                            shard,
+                            Some(&lost.node),
+                            &kind,
+                            &reason,
+                        ));
                     }
                 }
             }
@@ -1271,9 +1615,27 @@ impl ForwardingHandler {
                 )
                 .ok_or_else(unsupported)?;
                 group.now = plan.now;
-                let found = Box::pin(self.run_steps(base, &search, &group, names, copies, 0, true))
-                    .await
-                    .ok_or_else(unsupported)??;
+                let mut inner_targets = quorix_index::ResolvedTarget {
+                    indices: names.to_vec(),
+                    ..quorix_index::ResolvedTarget::default()
+                };
+                let _ = self.engine.restrict_search_routing(
+                    &mut inner_targets,
+                    search.expr.as_deref(),
+                    &search.params,
+                );
+                let found = Box::pin(self.run_steps(
+                    base,
+                    &search,
+                    &group,
+                    names,
+                    copies,
+                    &inner_targets.index_shards,
+                    0,
+                    true,
+                ))
+                .await
+                .ok_or_else(unsupported)??;
                 members.push(format!(
                     "{}:{{\"hits\":{}}}",
                     json!(inner.name),
@@ -1284,6 +1646,315 @@ impl ForwardingHandler {
         }
         Ok(())
     }
+}
+
+fn kept_agg_indices(names: &[String], answered: &[Answered], failures: &[Value]) -> Vec<String> {
+    let mut failed_shards: BTreeMap<&str, BTreeSet<u32>> = BTreeMap::new();
+    for entry in failures {
+        let Some(index) = entry["index"].as_str() else {
+            continue;
+        };
+        let shard = entry["shard"]
+            .as_u64()
+            .and_then(|s| u32::try_from(s).ok())
+            .unwrap_or(0);
+        failed_shards.entry(index).or_default().insert(shard);
+    }
+    names
+        .iter()
+        .filter(|name| {
+            let Some(failed) = failed_shards.get(name.as_str()) else {
+                return true;
+            };
+            // A split index stays when at least one of its units in an answer with aggregation
+            // states is not among the failed shard numbers of that index; a whole index with a
+            // failure goes out.
+            answered.iter().any(|a| {
+                a.reply.aggs.is_some()
+                    && a.part
+                        .units
+                        .get(name.as_str())
+                        .is_some_and(|units| units.iter().any(|unit| !failed.contains(unit)))
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// Extracts `index[shard]` units refused with `NoLocalCopy` from a 503 response.
+pub(super) fn parse_no_local_copy_units(answer: &NodeHttpResponse) -> Option<Vec<(String, u32)>> {
+    let text = String::from_utf8_lossy(&answer.body);
+    let (kind, reason) = super::error_of(&text);
+    if kind != "no_shard_available_action_exception" {
+        return None;
+    }
+    let rest = reason.strip_prefix("this node holds no copy of index [")?;
+    let list = rest.strip_suffix(']')?;
+    let mut out = Vec::new();
+    for item in list.split(',') {
+        let (name, shard_part) = item.trim().rsplit_once('[')?;
+        let shard = shard_part.strip_suffix(']')?.parse::<u32>().ok()?;
+        out.push((name.to_owned(), shard));
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_retry_parts_inner(
+    state: &ClusterState,
+    me: &NodeId,
+    names: &[String],
+    copies: &[IndexCopies],
+    selected_shards: &BTreeMap<String, BTreeSet<u32>>,
+    answered_units: &BTreeSet<(String, u32)>,
+    taken_nodes: &[NodeId],
+    lost: &mut Vec<Lost>,
+    rotate: usize,
+    preference: &SearchPreference,
+    split_mode: bool,
+    usable: impl Fn(&NodeId) -> bool,
+) -> Vec<Part> {
+    if !split_mode {
+        let failed: Vec<NodeId> = lost.iter().map(|l| l.part.node.clone()).collect();
+        let wanted: Vec<IndexCopies> = copies
+            .iter()
+            .filter(|c| {
+                !answered_units.contains(&(c.name.clone(), 0))
+                    && lost.iter().any(|l| l.part.indices.contains(&c.name))
+            })
+            .cloned()
+            .collect();
+        let (again, _) = assign_parts(&wanted, me, &state.data_order, |n| {
+            !failed.contains(n) && usable(n)
+        });
+        let again: Vec<Part> = again
+            .into_iter()
+            .filter(|p| !taken_nodes.contains(&p.node))
+            .collect();
+        let retried: Vec<String> = again.iter().flat_map(|p| p.indices.clone()).collect();
+        for item in lost.iter_mut() {
+            item.part.indices.retain(|name| !retried.contains(name));
+            item.shards = item.part.unit_count();
+        }
+        lost.retain(|l| !l.is_empty());
+        return again;
+    }
+
+    let (all_targets, _) = unit_targets_for(state, names, selected_shards);
+    let mut excluded_by_unit: BTreeMap<(String, u32), Vec<NodeId>> = BTreeMap::new();
+    let mut lost_units: BTreeSet<(String, u32)> = BTreeSet::new();
+    for item in lost.iter() {
+        let item_units: Vec<(String, u32)> = item
+            .part
+            .indices
+            .iter()
+            .flat_map(|name| match item.part.units.get(name) {
+                Some(shards) => shards
+                    .iter()
+                    .map(|&s| (name.clone(), s))
+                    .collect::<Vec<_>>(),
+                None => vec![(name.clone(), 0)],
+            })
+            .collect();
+        if item.no_local_units.is_empty() {
+            for key in item_units {
+                if !answered_units.contains(&key) {
+                    excluded_by_unit
+                        .entry(key.clone())
+                        .or_default()
+                        .push(item.part.node.clone());
+                    lost_units.insert(key);
+                }
+            }
+        } else {
+            for key in item_units {
+                if !answered_units.contains(&key) {
+                    if item.no_local_units.contains(&key) {
+                        excluded_by_unit
+                            .entry(key.clone())
+                            .or_default()
+                            .push(item.part.node.clone());
+                    }
+                    lost_units.insert(key);
+                }
+            }
+        }
+    }
+    let mut retry_targets: Vec<UnitTarget> = Vec::new();
+    for mut target in all_targets {
+        let key = (target.index.clone(), target.shard);
+        if !lost_units.contains(&key) || answered_units.contains(&key) {
+            continue;
+        }
+        if let Some(excluded) = excluded_by_unit.get(&key) {
+            target.in_sync.retain(|n| !excluded.contains(n));
+            if target
+                .primary
+                .as_ref()
+                .is_some_and(|p| excluded.contains(p))
+            {
+                target.primary = None;
+            }
+        }
+        if !taken_nodes.is_empty() {
+            target.in_sync.retain(|n| !taken_nodes.contains(n));
+        }
+        retry_targets.push(target);
+    }
+    let mut by_node: BTreeMap<NodeId, Vec<&UnitTarget>> = BTreeMap::new();
+    // Run per-unit retry so each unit excludes only the nodes that failed that unit.
+    let mut chosen_parts: Vec<Part> = Vec::new();
+    let mut assigned_units: Vec<(String, u32)> = Vec::new();
+    for target in &retry_targets {
+        let (parts, _) = assign_unit_parts(
+            std::slice::from_ref(target),
+            me,
+            &state.data_order,
+            rotate,
+            preference,
+            &usable,
+            |n, sel| {
+                state
+                    .node(n)
+                    .is_some_and(|node| node_matches_selectors(node, sel))
+            },
+        );
+        if let Some(part) = parts.into_iter().next() {
+            assigned_units.push((target.index.clone(), target.shard));
+            by_node.entry(part.node).or_default().push(target);
+        }
+    }
+    for (node, targets) in by_node {
+        let mut indices = Vec::new();
+        let mut units: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+        for target in targets {
+            if !indices.contains(&target.index) {
+                indices.push(target.index.clone());
+            }
+            if target.split {
+                let list = units.entry(target.index.clone()).or_default();
+                if !list.contains(&target.shard) {
+                    list.push(target.shard);
+                }
+            }
+        }
+        for list in units.values_mut() {
+            list.sort_unstable();
+        }
+        chosen_parts.push(Part {
+            node,
+            indices,
+            units,
+        });
+    }
+    for (index, shard) in &assigned_units {
+        for item in lost.iter_mut() {
+            item.remove_unit(index, *shard);
+        }
+    }
+    lost.retain(|l| !l.is_empty());
+    chosen_parts
+}
+
+fn answered_unit_set(answered: &[Answered]) -> BTreeSet<(String, u32)> {
+    let mut out = BTreeSet::new();
+    for a in answered {
+        for name in &a.part.indices {
+            match a.part.units.get(name) {
+                Some(shards) => {
+                    for &s in shards {
+                        out.insert((name.clone(), s));
+                    }
+                }
+                None => {
+                    out.insert((name.clone(), 0));
+                }
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_retry_parts(
+    state: &ClusterState,
+    me: &NodeId,
+    names: &[String],
+    copies: &[IndexCopies],
+    selected_shards: &BTreeMap<String, BTreeSet<u32>>,
+    answered: &[Answered],
+    lost: &mut Vec<Lost>,
+    rotate: usize,
+    preference: &SearchPreference,
+    is_scroll: bool,
+    split_mode: bool,
+    usable: impl Fn(&NodeId) -> bool,
+) -> Vec<Part> {
+    let answered_units = answered_unit_set(answered);
+    let taken: Vec<NodeId> = if is_scroll {
+        answered.iter().map(|a| a.part.node.clone()).collect()
+    } else {
+        Vec::new()
+    };
+    plan_retry_parts_inner(
+        state,
+        me,
+        names,
+        copies,
+        selected_shards,
+        &answered_units,
+        &taken,
+        lost,
+        rotate,
+        preference,
+        split_mode,
+        usable,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_dfs_retry_parts(
+    state: &ClusterState,
+    me: &NodeId,
+    names: &[String],
+    copies: &[IndexCopies],
+    selected_shards: &BTreeMap<String, BTreeSet<u32>>,
+    answered: &[DfsAnswered],
+    lost: &mut Vec<Lost>,
+    rotate: usize,
+    preference: &SearchPreference,
+    split_mode: bool,
+    usable: impl Fn(&NodeId) -> bool,
+) -> Vec<Part> {
+    let mut answered_units = BTreeSet::new();
+    for a in answered {
+        for name in &a.part.indices {
+            match a.part.units.get(name) {
+                Some(shards) => {
+                    for &s in shards {
+                        answered_units.insert((name.clone(), s));
+                    }
+                }
+                None => {
+                    answered_units.insert((name.clone(), 0));
+                }
+            }
+        }
+    }
+    plan_retry_parts_inner(
+        state,
+        me,
+        names,
+        copies,
+        selected_shards,
+        &answered_units,
+        &[],
+        lost,
+        rotate,
+        preference,
+        split_mode,
+        usable,
+    )
 }
 
 fn body_with_pit(
@@ -1477,5 +2148,332 @@ mod tests {
         let parsed: Value = serde_json::from_str(&updated).expect("valid json");
         assert_eq!(parsed["pit"]["id"], "node-pit-1");
         assert_eq!(parsed["pit"]["keep_alive"], "1m");
+    }
+
+    #[test]
+    fn parse_no_local_copy_units_reads_single_and_multiple_units() {
+        let make = |reason: &str| NodeHttpResponse {
+            status: 503,
+            headers: Vec::new(),
+            body: json!({
+                "error": {
+                    "type": "no_shard_available_action_exception",
+                    "reason": reason
+                }
+            })
+            .to_string()
+            .into_bytes()
+            .into(),
+        };
+        assert_eq!(
+            parse_no_local_copy_units(&make("this node holds no copy of index [logs[2]]")),
+            Some(vec![("logs".to_owned(), 2)])
+        );
+        assert_eq!(
+            parse_no_local_copy_units(&make("this node holds no copy of index [logs[0],logs[2]]")),
+            Some(vec![("logs".to_owned(), 0), ("logs".to_owned(), 2)])
+        );
+        assert_eq!(
+            parse_no_local_copy_units(&make("this node holds no copy of index [logs]")),
+            None
+        );
+    }
+
+    #[test]
+    fn retry_moves_only_refused_unit_and_never_answers_twice() {
+        use quorix_common::{
+            ClusterStateDelta, IndexAllocation, IndexMapping, IndexSettings, IndexUuid,
+        };
+
+        let n1 = NodeId::new("n1").expect("n1");
+        let n2 = NodeId::new("n2").expect("n2");
+        let n3 = NodeId::new("n3").expect("n3");
+        let uuid = IndexUuid::from_bytes([9; 16]);
+        let mut state = ClusterState::empty(IndexUuid::from_bytes([1; 16]), "test");
+        state = state
+            .apply_delta_pure(ClusterStateDelta::CreateIndex {
+                name: "logs".to_owned(),
+                uuid,
+                settings: IndexSettings::new(3, 1),
+                mapping: IndexMapping::default(),
+                shards: Vec::new(),
+                primary_terms: Vec::new(),
+            })
+            .expect("create")
+            .next_state;
+        state.data_order = Arc::new(vec![n1.clone(), n2.clone(), n3.clone()]);
+        let alloc = |nodes: &[NodeId]| IndexAllocation {
+            primary_term: 1,
+            primary: nodes.first().cloned(),
+            in_sync: nodes.to_vec(),
+            recovering: Vec::new(),
+            ..IndexAllocation::default()
+        };
+        let mut meta = (**state.index_by_uuid(&uuid).expect("meta")).clone();
+        meta.allocation = alloc(&[n1.clone(), n2.clone()]);
+        meta.shard_allocations = vec![
+            alloc(std::slice::from_ref(&n2)),
+            alloc(&[n1.clone(), n3.clone()]),
+        ];
+        Arc::make_mut(&mut state.indices).insert(uuid, Arc::new(meta));
+
+        let reply_json = r#"{"context":null,"hits":[],"total":0,"total_is_lower":false,"max_score":null,"timed_out":false,"shards":{"total":1,"successful":1,"skipped":0,"failed":0}}"#;
+        let answered = vec![Answered {
+            part: Part {
+                node: n2.clone(),
+                indices: vec!["logs".to_owned()],
+                units: BTreeMap::from([("logs".to_owned(), vec![1])]),
+            },
+            reply: QueryReply::read(reply_json.as_bytes()).expect("reply"),
+        }];
+        let mut lost = vec![Lost::with_no_local(
+            Part {
+                node: n1.clone(),
+                indices: vec!["logs".to_owned()],
+                units: BTreeMap::from([("logs".to_owned(), vec![0, 2])]),
+            },
+            "no_shard_available_action_exception".to_owned(),
+            "this node holds no copy of index [logs[2]]".to_owned(),
+            vec![("logs".to_owned(), 2)],
+        )];
+        let names = vec!["logs".to_owned()];
+        let copies = vec![IndexCopies {
+            name: "logs".to_owned(),
+            primary: Some(n1.clone()),
+            in_sync: vec![n1.clone(), n2.clone()],
+            recovering: Vec::new(),
+        }];
+        let selected = BTreeMap::new();
+        let again = plan_retry_parts(
+            &state,
+            &n1,
+            &names,
+            &copies,
+            &selected,
+            &answered,
+            &mut lost,
+            0,
+            &SearchPreference::Default,
+            false,
+            true,
+            |_| true,
+        );
+        assert!(lost.is_empty());
+        assert_eq!(again.len(), 2);
+        let u0 = again
+            .iter()
+            .find(|p| p.units.get("logs") == Some(&vec![0]))
+            .expect("u0");
+        let u2 = again
+            .iter()
+            .find(|p| p.units.get("logs") == Some(&vec![2]))
+            .expect("u2");
+        assert_eq!(u0.node, n1);
+        assert_eq!(u2.node, n3);
+    }
+
+    #[test]
+    fn retry_for_scroll_skips_nodes_holding_a_context() {
+        use quorix_common::{
+            ClusterStateDelta, IndexAllocation, IndexMapping, IndexSettings, IndexUuid,
+        };
+
+        let n1 = NodeId::new("n1").expect("n1");
+        let n2 = NodeId::new("n2").expect("n2");
+        let n3 = NodeId::new("n3").expect("n3");
+        let uuid = IndexUuid::from_bytes([12; 16]);
+        let mut state = ClusterState::empty(IndexUuid::from_bytes([1; 16]), "test");
+        state = state
+            .apply_delta_pure(ClusterStateDelta::CreateIndex {
+                name: "logs".to_owned(),
+                uuid,
+                settings: IndexSettings::new(2, 1),
+                mapping: IndexMapping::default(),
+                shards: Vec::new(),
+                primary_terms: Vec::new(),
+            })
+            .expect("create")
+            .next_state;
+        state.data_order = Arc::new(vec![n1.clone(), n2.clone(), n3.clone()]);
+        let alloc = |nodes: &[NodeId]| IndexAllocation {
+            primary_term: 1,
+            primary: nodes.first().cloned(),
+            in_sync: nodes.to_vec(),
+            recovering: Vec::new(),
+            ..IndexAllocation::default()
+        };
+        let mut meta = (**state.index_by_uuid(&uuid).expect("meta")).clone();
+        meta.allocation = alloc(&[n1.clone(), n2.clone(), n3.clone()]);
+        meta.shard_allocations = vec![alloc(std::slice::from_ref(&n2))];
+        Arc::make_mut(&mut state.indices).insert(uuid, Arc::new(meta));
+
+        let reply_json = r#"{"context":null,"hits":[],"total":0,"total_is_lower":false,"max_score":null,"timed_out":false,"shards":{"total":1,"successful":1,"skipped":0,"failed":0}}"#;
+        let answered = vec![Answered {
+            part: Part {
+                node: n2.clone(),
+                indices: vec!["logs".to_owned()],
+                units: BTreeMap::from([("logs".to_owned(), vec![1])]),
+            },
+            reply: QueryReply::read(reply_json.as_bytes()).expect("reply"),
+        }];
+        let mut lost = vec![Lost::with_no_local(
+            Part {
+                node: n1.clone(),
+                indices: vec!["logs".to_owned()],
+                units: BTreeMap::from([("logs".to_owned(), vec![0])]),
+            },
+            "no_shard_available_action_exception".to_owned(),
+            "this node holds no copy of index [logs[0]]".to_owned(),
+            vec![("logs".to_owned(), 0)],
+        )];
+        let names = vec!["logs".to_owned()];
+        let copies = vec![IndexCopies {
+            name: "logs".to_owned(),
+            primary: Some(n1.clone()),
+            in_sync: vec![n1.clone(), n2.clone(), n3.clone()],
+            recovering: Vec::new(),
+        }];
+        let again = plan_retry_parts(
+            &state,
+            &n1,
+            &names,
+            &copies,
+            &BTreeMap::new(),
+            &answered,
+            &mut lost,
+            0,
+            &SearchPreference::Default,
+            true,
+            true,
+            |_| true,
+        );
+        assert!(lost.is_empty());
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].node, n3);
+    }
+
+    #[test]
+    fn sorted_answers_map_each_winner_back_to_its_reporting_node() {
+        let make_answer = |node: &str, index: &str, score: f32, tag: i64| Answered {
+            part: Part {
+                node: NodeId::new(node).expect("node"),
+                indices: vec![index.to_owned()],
+                units: BTreeMap::new(),
+            },
+            reply: QueryReply {
+                context: Some(format!("ctx-{node}")),
+                scroll: None,
+                hits: vec![quorix_http::remote_search::WireHit {
+                    index: index.to_owned(),
+                    shard: 0,
+                    score: score.to_bits(),
+                    sort: vec![quorix_http::remote_search::WireValue::I(tag)],
+                    group: None,
+                }],
+                total: 1,
+                total_is_lower: false,
+                max_score: Some(score.to_bits()),
+                timed_out: false,
+                terminated_early: false,
+                shards: serde_json::value::RawValue::from_string(
+                    r#"{"total":1,"successful":1,"skipped":0,"failed":0}"#.to_owned(),
+                )
+                .expect("raw"),
+                profile: None,
+                aggs: None,
+                suggest: None,
+                hybrid_subqueries: None,
+            },
+        };
+        let names = vec!["a".to_owned(), "b".to_owned()];
+        let mut answered = vec![
+            make_answer("n-b", "b", 1.0, 20),
+            make_answer("n-a", "a", 1.0, 10),
+        ];
+        sort_answered_deterministically(&mut answered, &names);
+        let spec = quorix_http::remote_search::MergeSpec {
+            from: 0,
+            size: 10,
+            sort: Vec::new(),
+            rescored: false,
+            track_total_hits: quorix_search::quorix_query::TrackTotalHits::Accurate,
+            terminate_after: None,
+        };
+        let merged = merge_in_order(&spec, &names, &answered);
+        let targets: Vec<(&str, &str)> = merged
+            .page
+            .iter()
+            .map(|w| {
+                let ans = &answered[w.part];
+                (
+                    ans.part.node.as_str(),
+                    ans.reply.hits[w.hit as usize].index.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(targets, vec![("n-a", "a"), ("n-b", "b")]);
+    }
+
+    fn agg_answer(node: &str, indices: &[&str], units: BTreeMap<String, Vec<u32>>) -> Answered {
+        Answered {
+            part: Part {
+                node: NodeId::new(node).expect("node"),
+                indices: indices.iter().map(|s| (*s).to_owned()).collect(),
+                units,
+            },
+            reply: QueryReply {
+                context: None,
+                scroll: None,
+                hits: Vec::new(),
+                total: 0,
+                total_is_lower: false,
+                max_score: None,
+                timed_out: false,
+                terminated_early: false,
+                shards: serde_json::value::RawValue::from_string(
+                    r#"{"total":1,"successful":1,"skipped":0,"failed":0}"#.to_owned(),
+                )
+                .expect("raw"),
+                profile: None,
+                aggs: Some(AggsReply::default()),
+                suggest: None,
+                hybrid_subqueries: None,
+            },
+        }
+    }
+
+    #[test]
+    fn kept_agg_indices_drops_failed_whole_index_in_answering_node() {
+        let names = vec!["a".to_owned(), "b".to_owned()];
+        let answered = vec![agg_answer("n1", &["a", "b"], BTreeMap::new())];
+        let failures = vec![json!({"index": "b", "shard": 0})];
+        assert_eq!(kept_agg_indices(&names, &answered, &failures), vec!["a"]);
+    }
+
+    #[test]
+    fn kept_agg_indices_keeps_split_index_when_one_unit_failed() {
+        let names = vec!["s".to_owned()];
+        let answered = vec![agg_answer(
+            "n1",
+            &["s"],
+            BTreeMap::from([("s".to_owned(), vec![0, 1])]),
+        )];
+        let failures = vec![json!({"index": "s", "shard": 1})];
+        assert_eq!(kept_agg_indices(&names, &answered, &failures), vec!["s"]);
+    }
+
+    #[test]
+    fn kept_agg_indices_drops_split_index_when_all_units_failed() {
+        let names = vec!["s".to_owned()];
+        let answered = vec![agg_answer(
+            "n1",
+            &["s"],
+            BTreeMap::from([("s".to_owned(), vec![0, 1])]),
+        )];
+        let failures = vec![
+            json!({"index": "s", "shard": 0}),
+            json!({"index": "s", "shard": 1}),
+        ];
+        assert!(kept_agg_indices(&names, &answered, &failures).is_empty());
     }
 }

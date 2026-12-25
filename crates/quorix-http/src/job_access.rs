@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use hyper::body::Bytes;
-use quorix_common::{NodeId, SecurityContext};
+use quorix_common::{NodeId, QuorixError, QuorixResult, SecurityContext};
 use serde_json::Value;
 
 use crate::cluster_service::{NODE_USER_HEADER, NodeHttpRequest};
@@ -55,11 +55,13 @@ pub(crate) fn is_local(engine: &SingleNodeEngine, expression: &str, access: Acce
         let Some(meta) = state.index_by_name(name) else {
             return true;
         };
-        let copies = &meta.allocation;
-        let unplaced =
-            copies.primary.is_none() && copies.in_sync.is_empty() && copies.recovering.is_empty();
-        let primary = copies.primary.as_ref() == Some(&me);
-        unplaced || primary || (access == Access::Read && copies.in_sync.contains(&me))
+        meta.unit_allocations().all(|(_, copies)| {
+            let unplaced = copies.primary.is_none()
+                && copies.in_sync.is_empty()
+                && copies.recovering.is_empty();
+            let primary = copies.primary.as_ref() == Some(&me);
+            unplaced || primary || (access == Access::Read && copies.in_sync.contains(&me))
+        })
     })
 }
 
@@ -299,7 +301,12 @@ pub(crate) fn data_stats(engine: &SingleNodeEngine, index: &str) -> Option<DataS
         });
     }
     let state = engine.metadata_store().current_state();
-    let primary = state.index_by_name(index)?.allocation.primary.clone()?;
+    let meta = state.index_by_name(index)?;
+    let primary = if meta.is_split() {
+        None
+    } else {
+        Some(meta.allocation.primary.clone()?)
+    };
     let path = format!(
         "/{}/_stats/docs,store,segments?level=indices",
         encode_expression(index)
@@ -308,7 +315,7 @@ pub(crate) fn data_stats(engine: &SingleNodeEngine, index: &str) -> Option<DataS
     let answer = send(
         engine,
         index,
-        Some(&primary),
+        primary.as_ref(),
         job_request("GET", path, Vec::new(), &unrestricted),
     )
     .ok()?;
@@ -325,6 +332,82 @@ pub(crate) fn data_stats(engine: &SingleNodeEngine, index: &str) -> Option<DataS
     })
 }
 
+/// Returns `(docs, total_primary_store_bytes, max_primary_shard_store_bytes)` summed across all
+/// `expected_shards` primary shards of `index` via the cluster forwarder. Fails closed if any
+/// shard failed or any primary shard is missing from the reply.
+pub(crate) fn primary_shard_stats(
+    engine: &SingleNodeEngine,
+    index: &str,
+    expected_shards: u32,
+) -> QuorixResult<(u64, u64, u64)> {
+    let path = format!(
+        "/{}/_stats/docs,store?level=shards",
+        encode_expression(index)
+    );
+    let unrestricted = SecurityContext::unrestricted();
+    let answer = send(
+        engine,
+        index,
+        None,
+        job_request("GET", path, Vec::new(), &unrestricted),
+    )
+    .map_err(|reason| QuorixError::ServiceUnavailable {
+        reason: format!("rollover stats for [{index}] failed: {reason}"),
+    })?;
+    parse_primary_shard_stats(&answer, index, expected_shards)
+}
+
+fn parse_primary_shard_stats(
+    answer: &Value,
+    index: &str,
+    expected_shards: u32,
+) -> QuorixResult<(u64, u64, u64)> {
+    let incomplete = |reason: String| QuorixError::ServiceUnavailable {
+        reason: format!("rollover stats for [{index}] are incomplete: {reason}"),
+    };
+    let failed = answer
+        .pointer("/_shards/failed")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let has_failures = answer
+        .pointer("/_shards/failures")
+        .and_then(Value::as_array)
+        .is_some_and(|list| !list.is_empty());
+    if failed > 0 || has_failures {
+        return Err(incomplete(format!("{failed} shard(s) failed")));
+    }
+    let shards = answer
+        .pointer(&format!("/indices/{index}/shards"))
+        .and_then(Value::as_object)
+        .ok_or_else(|| incomplete("missing shard-level stats".to_owned()))?;
+    let mut docs = 0u64;
+    let mut store = 0u64;
+    let mut max_shard = 0u64;
+    for shard in 0..expected_shards {
+        let key = shard.to_string();
+        let copies = shards
+            .get(&key)
+            .and_then(Value::as_array)
+            .ok_or_else(|| incomplete(format!("missing primary shard [{shard}]")))?;
+        let primary = copies
+            .iter()
+            .find(|copy| copy.pointer("/routing/primary").and_then(Value::as_bool) == Some(true))
+            .ok_or_else(|| incomplete(format!("missing primary shard [{shard}]")))?;
+        let d = primary
+            .pointer("/docs/count")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| incomplete(format!("missing docs count for primary shard [{shard}]")))?;
+        let s = primary
+            .pointer("/store/size_in_bytes")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| incomplete(format!("missing store size for primary shard [{shard}]")))?;
+        docs = docs.saturating_add(d);
+        store = store.saturating_add(s);
+        max_shard = max_shard.max(s);
+    }
+    Ok((docs, store, max_shard))
+}
+
 /// When `index` was created, in milliseconds since the epoch, from its settings.
 pub(crate) fn created_at_ms(engine: &SingleNodeEngine, index: &str) -> Option<u64> {
     let state = engine.metadata_store().current_state();
@@ -335,4 +418,67 @@ pub(crate) fn created_at_ms(engine: &SingleNodeEngine, index: &str) -> Option<u6
         .get("index.creation_date")?
         .parse()
         .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_primary_shard_stats_rejects_failures_and_missing_primaries() {
+        let complete = json!({
+            "_shards": {"total": 2, "successful": 2, "failed": 0},
+            "indices": {
+                "orders": {
+                    "shards": {
+                        "0": [
+                            {"routing": {"primary": false}, "docs": {"count": 10}, "store": {"size_in_bytes": 100}},
+                            {"routing": {"primary": true}, "docs": {"count": 10}, "store": {"size_in_bytes": 120}}
+                        ],
+                        "1": [
+                            {"routing": {"primary": true}, "docs": {"count": 5}, "store": {"size_in_bytes": 80}}
+                        ]
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            parse_primary_shard_stats(&complete, "orders", 2).expect("complete"),
+            (15, 200, 120)
+        );
+
+        let failed = json!({
+            "_shards": {"total": 2, "successful": 1, "failed": 1, "failures": [{"shard": 1}]},
+            "indices": {
+                "orders": {
+                    "shards": {
+                        "0": [{"routing": {"primary": true}, "docs": {"count": 10}, "store": {"size_in_bytes": 120}}]
+                    }
+                }
+            }
+        });
+        let err = parse_primary_shard_stats(&failed, "orders", 2).expect_err("failed shard");
+        assert!(err.to_string().contains("incomplete"), "{err}");
+
+        let missing = json!({
+            "_shards": {"total": 2, "successful": 2, "failed": 0},
+            "indices": {
+                "orders": {
+                    "shards": {
+                        "0": [{"routing": {"primary": true}, "docs": {"count": 10}, "store": {"size_in_bytes": 120}}],
+                        "1": [{"routing": {"primary": false}, "docs": {"count": 5}, "store": {"size_in_bytes": 80}}]
+                    }
+                }
+            }
+        });
+        let err = parse_primary_shard_stats(&missing, "orders", 2).expect_err("missing primary 1");
+        assert!(err.to_string().contains("primary shard [1]"), "{err}");
+
+        let fallback_only = json!({
+            "_shards": {"total": 2, "successful": 2, "failed": 0},
+            "indices": {"orders": {"primaries": {"docs": {"count": 15}, "store": {"size_in_bytes": 200}}}}
+        });
+        assert!(parse_primary_shard_stats(&fallback_only, "orders", 2).is_err());
+    }
 }

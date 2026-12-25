@@ -393,18 +393,43 @@ impl<'a> Lexer<'a> {
                 self.bump_char(ch);
                 return Ok(Token::new(TokenKind::LParen, start));
             }
-            c if is_index_pattern_start(c) => {}
+            c if is_index_pattern_start(c) || c == '<' => {}
             _ => return self.next_token(),
         }
 
         let start_offset = self.offset;
+        let mut angle_depth: usize = 0;
         while let Some(c) = self.peek_char() {
-            if is_index_pattern_char(c) {
+            if angle_depth > 0 {
+                if c == '\r' || c == '\n' {
+                    return Err(SqlError::syntax_at(
+                        "Unterminated date math index expression",
+                        start,
+                    ));
+                }
+                self.bump_char(c);
+                if c == '<' {
+                    angle_depth += 1;
+                } else if c == '>' {
+                    angle_depth -= 1;
+                }
+                continue;
+            }
+            if c == '<' {
+                angle_depth = 1;
+                self.bump_char(c);
+            } else if is_index_pattern_char(c) {
                 self.bump_char(c);
             } else if c == ',' {
-                // Keep tightly joined comma-separated patterns (`a-b,c-d`) as one pattern.
-                let after = self.remaining().chars().nth(1);
-                if after.is_some_and(is_index_pattern_start) {
+                // Keep tightly joined comma-separated patterns (`a-b,c-d`, `a,-b`,
+                // `<logs-{now/d}>,-<logs-{now-1d/d}>`) as one pattern.
+                let mut look = self.remaining().chars().skip(1);
+                let after = look.next();
+                let after2 = look.next();
+                let valid = after.is_some_and(|n| is_index_pattern_start(n) || n == '<')
+                    || (after == Some('-')
+                        && after2.is_some_and(|n| is_index_pattern_start(n) || n == '<'));
+                if valid {
                     self.bump_char(c);
                 } else {
                     break;
@@ -412,6 +437,12 @@ impl<'a> Lexer<'a> {
             } else {
                 break;
             }
+        }
+        if angle_depth > 0 {
+            return Err(SqlError::syntax_at(
+                "Unterminated date math index expression",
+                start,
+            ));
         }
 
         let text = self.input[start_offset..self.offset].to_owned();

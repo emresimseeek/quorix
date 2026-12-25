@@ -300,7 +300,27 @@ fn op_create_pit(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> Qu
             reason: "[pit] is not supported over remote clusters".to_owned(),
         });
     }
-    let resolved = engine.resolve_search_targets(index.as_deref(), false, false)?;
+    let mut resolved = engine.resolve_search_targets(index.as_deref(), false, false)?;
+    if let Some(raw_units) = ctx
+        .headers
+        .get(crate::remote_search::UNITS_HEADER)
+        .and_then(|v| v.to_str().ok())
+    {
+        let units: std::collections::BTreeMap<String, Vec<u32>> =
+            serde_json::from_str(raw_units).map_err(|err| QuorixError::IllegalArgument {
+                reason: format!("invalid unit header: {err}"),
+            })?;
+        if !units.is_empty() {
+            engine.check_local_in_sync_units(&resolved.indices, &units)?;
+            for name in &resolved.indices {
+                if let Some(list) = units.get(name) {
+                    resolved
+                        .index_shards
+                        .insert(name.clone(), list.iter().copied().collect());
+                }
+            }
+        }
+    }
     if resolved.indices.is_empty() {
         return Err(QuorixError::IndexNotFound {
             index: index.unwrap_or_else(|| "_all".to_owned()),
@@ -308,7 +328,7 @@ fn op_create_pit(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> Qu
         });
     }
     let sec = ctx.security_context.clone();
-    let total = resolved.indices.len() as u64;
+    let total = u64::from(engine.shard_total_of(&resolved));
     let out = engine.create_pit_snapshot(resolved, &keep_alive, &sec)?;
     json_ok(
         StatusCode::OK,

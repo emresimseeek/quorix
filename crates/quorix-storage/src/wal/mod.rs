@@ -26,7 +26,7 @@ pub use crc32c::{crc32c, crc32c_update};
 pub use group_commit::{
     DEFAULT_MAX_BATCH_OPS, DEFAULT_MAX_BATCH_PAYLOAD_BYTES, DEFAULT_MAX_FRAME_BYTES,
     DEFAULT_QUEUE_CAPACITY, GroupCommitConfig, GroupCommitStats, GroupCommitWal, WalCommitReceipt,
-    WalWriter,
+    WalCommitWaiter, WalWriter,
 };
 pub use reader::{
     ReplayedEntry, SegmentReplayReport, TruncationReason, WalReplayError, WalReplayOptions,

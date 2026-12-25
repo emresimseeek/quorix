@@ -10,11 +10,11 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
-use quorix_common::{BoxFuture, NodeId, QuorixError, QuorixResult};
+use quorix_common::{BoxFuture, NodeId, QuorixError, QuorixResult, SecurityContext};
 use quorix_http::by_query::{ClusterByQuery, ClusterPage, Kind, SourceDoc};
-use quorix_http::cluster_service::NodeHttpRequest;
-use quorix_http::remote_search::{PEER_HEADER, STEP_HEADER};
-use quorix_http::{FullBytesBody, HttpRequestContext, Response, error_response};
+use quorix_http::cluster_service::{NODE_USER_HEADER, NodeHttpRequest, RESIZE_COPY_HEADER};
+use quorix_http::remote_search::{PEER_HEADER, STEP_HEADER, UNITS_HEADER};
+use quorix_http::{Bytes, FullBytesBody, HttpRequestContext, Response, error_response};
 use quorix_index::FlakeIdGenerator;
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -23,7 +23,9 @@ use tokio::time::Instant;
 
 use super::cursor_ids::{prefix, split};
 use super::http_parts::{node_request, percent_encode, to_response};
-use super::placement::{copies_of, read_node, started_copy_holders_for_state};
+use super::placement::{
+    copies_for_all_units, copies_of, is_split_target, read_node, started_copy_holders_for_state,
+};
 use super::split::call_all;
 use super::steps::{Failed, Search};
 use super::{ForwardingHandler, READ_WAIT, WRITE_TIMEOUT, bulk, call_node_http, is_present};
@@ -41,6 +43,7 @@ fn clean_headers(base: &NodeHttpRequest, content_type: Option<&str>) -> Vec<(Str
                 "accept-encoding",
                 STEP_HEADER,
                 PEER_HEADER,
+                UNITS_HEADER,
             ]
             .iter()
             .any(|dropped| name.eq_ignore_ascii_case(dropped))
@@ -277,21 +280,44 @@ fn encode_query(params: &BTreeMap<String, String>) -> String {
 struct NodeByQuery {
     runner: ForwardingHandler,
     base: NodeHttpRequest,
+    sec: SecurityContext,
+    for_resize_copy: bool,
+}
+
+fn resize_internal_base(base: &NodeHttpRequest) -> NodeHttpRequest {
+    let headers = base
+        .headers
+        .iter()
+        .filter(|(name, _)| {
+            !name.eq_ignore_ascii_case("authorization")
+                && !name.eq_ignore_ascii_case(NODE_USER_HEADER)
+        })
+        .cloned()
+        .collect();
+    NodeHttpRequest {
+        method: base.method.clone(),
+        path: base.path.clone(),
+        headers,
+        body: base.body.clone(),
+        timeout: base.timeout,
+        node_identity: true,
+    }
 }
 
 fn choose_scroll_node(
     me: &NodeId,
+    state: &quorix_common::ClusterState,
     copies: &[super::placement::IndexCopies],
-    order: &[NodeId],
     local_fresh: bool,
     present: impl Fn(&NodeId) -> bool,
 ) -> Option<NodeId> {
+    let unit_copies = copies_for_all_units(state, copies);
     let excluded: &[NodeId] = if local_fresh {
         &[]
     } else {
         std::slice::from_ref(me)
     };
-    read_node(me, copies, order, 0, present, excluded)
+    read_node(me, &unit_copies, &state.data_order, 0, present, excluded)
 }
 
 impl ClusterByQuery for NodeByQuery {
@@ -317,7 +343,7 @@ impl ClusterByQuery for NodeByQuery {
             let (single, copies) = {
                 let state = self.runner.core.state();
                 let copies = copies_of(&state, Some(&expr));
-                let node = choose_scroll_node(&me, &copies, &state.data_order, local_fresh, |n| {
+                let node = choose_scroll_node(&me, &state, &copies, local_fresh, |n| {
                     is_present(&state, n)
                 });
                 (node, copies)
@@ -464,7 +490,8 @@ impl ClusterByQuery for NodeByQuery {
         ndjson: Vec<u8>,
     ) -> BoxFuture<'_, QuorixResult<String>> {
         Box::pin(async move {
-            let text = std::str::from_utf8(&ndjson).map_err(|_| QuorixError::Internal {
+            let raw_body = Bytes::from(ndjson);
+            let text = std::str::from_utf8(&raw_body).map_err(|_| QuorixError::Internal {
                 reason: "bulk batch was not valid UTF-8".to_owned(),
                 caused_by: None,
             })?;
@@ -476,10 +503,49 @@ impl ClusterByQuery for NodeByQuery {
                 return Ok(r#"{"took":0,"errors":false,"items":[]}"#.to_owned());
             }
             let deadline = Instant::now() + WRITE_TIMEOUT;
+            let (denied, any_split) = {
+                let state = self.runner.core.state();
+                let denied: Vec<Option<QuorixError>> = if self.sec.access.is_some() {
+                    actions
+                        .iter()
+                        .map(|a| {
+                            let name = a.index.as_deref()?;
+                            super::placement::check_bulk_item_rights(&state, &self.sec, name, a.op)
+                                .err()
+                        })
+                        .collect()
+                } else {
+                    vec![None; actions.len()]
+                };
+                let any_split = actions.iter().any(|a| {
+                    a.index
+                        .as_deref()
+                        .is_some_and(|name| is_split_target(&state, name))
+                });
+                (denied, any_split)
+            };
+            let any_denied = denied.iter().any(Option::is_some);
+            let query_require_alias =
+                params.get("require_alias").map(String::as_str) == Some("true");
+            let query_pipeline = params.get("pipeline").map(String::as_str);
             let mut creates: Vec<&str> = actions
                 .iter()
-                .filter(|a| matches!(a.op, "index" | "create"))
-                .filter_map(|a| a.index.as_deref())
+                .zip(&denied)
+                .filter(|(a, err)| {
+                    if err.is_some() || !matches!(a.op, "index" | "create") {
+                        return false;
+                    }
+                    let line = text.get(a.line.clone()).unwrap_or("");
+                    let req_alias = bulk::action_bool_value(line, a.op, "require_alias")
+                        .unwrap_or(query_require_alias);
+                    if req_alias {
+                        return false;
+                    }
+                    let line_pipeline = bulk::action_meta_value(line, a.op, "pipeline");
+                    let eff_pipeline = line_pipeline.as_deref().or(query_pipeline);
+                    eff_pipeline.is_none_or(|p| p == "_none")
+                })
+                .filter_map(|(a, _)| a.index.as_deref())
                 .collect();
             creates.sort_unstable();
             creates.dedup();
@@ -503,10 +569,24 @@ impl ClusterByQuery for NodeByQuery {
                 format!("/_bulk?{query}")
             };
             bulk_base.headers = clean_headers(&self.base, Some("application/x-ndjson"));
-            let answer = self
-                .runner
-                .bulk_split_with_base(&bulk_base, query_opt, text, &actions, deadline)
-                .await;
+            if self.for_resize_copy {
+                bulk_base
+                    .headers
+                    .push((RESIZE_COPY_HEADER.to_owned(), "1".to_owned()));
+            }
+            bulk_base.body = Default::default();
+            let answer = if any_split || any_denied {
+                self.runner
+                    .bulk_split_sharded_with_base(
+                        &bulk_base, query_opt, &self.sec, &raw_body, text, &actions, denied,
+                        deadline,
+                    )
+                    .await
+            } else {
+                self.runner
+                    .bulk_split_with_base(&bulk_base, query_opt, text, &actions, deadline)
+                    .await
+            };
             if !(200..300).contains(&answer.status) {
                 return Err(parse_error_bytes(answer.status, &answer.body));
             }
@@ -572,7 +652,12 @@ impl ForwardingHandler {
             rotate: AtomicUsize::new(0),
             ids: FlakeIdGenerator::system(),
         };
-        let ops: Arc<dyn ClusterByQuery> = Arc::new(NodeByQuery { runner, base });
+        let ops: Arc<dyn ClusterByQuery> = Arc::new(NodeByQuery {
+            runner,
+            base,
+            sec: ctx.security_context.clone(),
+            for_resize_copy: false,
+        });
         match quorix_http::by_query::handle_with_cluster(&self.engine, ctx, kind, ops).await {
             Ok((status, value)) => to_response(
                 quorix_http::cluster_service::NodeHttpResponse {
@@ -588,6 +673,134 @@ impl ForwardingHandler {
             Err(err) => error_response(&err),
         }
     }
+
+    /// Copies all live documents from `source` to `target` across the cluster using scroll reads
+    /// and sharded bulk writes, preserving `_id`, `_routing`, and raw `_source`.
+    pub(super) async fn copy_index_for_resize(
+        &self,
+        ctx: &HttpRequestContext,
+        source: &str,
+        target: &str,
+    ) -> QuorixResult<()> {
+        let base = resize_internal_base(&node_request(
+            ctx,
+            Self::call_timeout(Instant::now() + READ_WAIT),
+        ));
+        let runner = ForwardingHandler {
+            inner: Arc::clone(&self.inner),
+            core: Arc::clone(&self.core),
+            engine: Arc::clone(&self.engine),
+            rotate: AtomicUsize::new(0),
+            ids: FlakeIdGenerator::system(),
+        };
+        let ops = NodeByQuery {
+            runner,
+            base,
+            sec: SecurityContext::unrestricted(),
+            for_resize_copy: true,
+        };
+        ops.refresh(vec![source.to_owned()]).await?;
+        let mut params = BTreeMap::new();
+        params.insert("scroll".to_owned(), "5m".to_owned());
+        params.insert(
+            "allow_partial_search_results".to_owned(),
+            "false".to_owned(),
+        );
+        let body = serde_json::to_vec(&json!({
+            "size": 500,
+            "query": { "match_all": {} },
+            "_source": true,
+            "sort": ["_doc"],
+        }))
+        .unwrap_or_default();
+        let mut page = ops.scroll_first(source, params, body).await?;
+        let mut scroll_id = page.scroll_id.take();
+        let result: QuorixResult<()> = async {
+            loop {
+                if page.docs.is_empty() {
+                    break;
+                }
+                let ndjson = build_resize_bulk_ndjson(source, target, &page.docs)?;
+                if !ndjson.is_empty() {
+                    let bulk_reply = ops.bulk(BTreeMap::new(), ndjson).await?;
+                    let parsed: Value =
+                        serde_json::from_str(&bulk_reply).map_err(|err| QuorixError::Internal {
+                            reason: format!("resize bulk reply was not JSON: {err}"),
+                            caused_by: None,
+                        })?;
+                    if parsed.get("errors").and_then(Value::as_bool) == Some(true) {
+                        let reason = parsed
+                            .get("items")
+                            .and_then(Value::as_array)
+                            .and_then(|items| {
+                                items.iter().find_map(|item| {
+                                    let entry = item.get("index")?;
+                                    if entry.get("status").and_then(Value::as_u64).unwrap_or(200)
+                                        >= 300
+                                    {
+                                        entry
+                                            .pointer("/error/reason")
+                                            .and_then(Value::as_str)
+                                            .map(str::to_owned)
+                                    } else {
+                                        None
+                                    }
+                                })
+                            })
+                            .unwrap_or_else(|| "one or more documents failed to copy".to_owned());
+                        return Err(QuorixError::IllegalState {
+                            reason: format!(
+                                "failed to copy documents from [{source}] to [{target}]: {reason}"
+                            ),
+                        });
+                    }
+                }
+                let Some(ref sid) = scroll_id else {
+                    break;
+                };
+                page = ops.scroll_next(sid.clone(), "5m".to_owned()).await?;
+                if let Some(next_id) = page.scroll_id.take() {
+                    scroll_id = Some(next_id);
+                }
+            }
+            ops.refresh(vec![target.to_owned()]).await
+        }
+        .await;
+        if let Some(sid) = scroll_id {
+            ops.scroll_clear(sid).await;
+        }
+        result
+    }
+}
+
+fn build_resize_bulk_ndjson(
+    source: &str,
+    target: &str,
+    docs: &[SourceDoc],
+) -> QuorixResult<Vec<u8>> {
+    let mut ndjson = Vec::with_capacity(docs.len() * 128);
+    for doc in docs {
+        let Some(src) = doc.source.as_deref() else {
+            return Err(QuorixError::IllegalState {
+                reason: format!(
+                    "cannot resize [{source}] to [{target}]: document [{}] has no _source",
+                    doc.id
+                ),
+            });
+        };
+        let mut action = serde_json::Map::with_capacity(3);
+        action.insert("_index".to_owned(), Value::String(target.to_owned()));
+        action.insert("_id".to_owned(), Value::String(doc.id.clone()));
+        if let Some(routing) = &doc.routing {
+            action.insert("routing".to_owned(), Value::String(routing.clone()));
+        }
+        let line = json!({ "index": action });
+        ndjson.extend_from_slice(line.to_string().as_bytes());
+        ndjson.push(b'\n');
+        ndjson.extend_from_slice(src);
+        ndjson.push(b'\n');
+    }
+    Ok(ndjson)
 }
 
 #[cfg(test)]
@@ -676,22 +889,28 @@ mod tests {
 
     #[test]
     fn choose_scroll_node_skips_stale_local_coordinator() {
+        use quorix_common::{
+            ClusterState, ClusterStateDelta, IndexAllocation, IndexMapping, IndexSettings,
+            IndexUuid,
+        };
+
         let n1 = NodeId::new("n1").unwrap();
         let n2 = NodeId::new("n2").unwrap();
+        let mut state = ClusterState::empty(IndexUuid::from_bytes([1; 16]), "test");
+        state.data_order = Arc::new(vec![n1.clone(), n2.clone()]);
         let copies = [super::super::placement::IndexCopies {
             name: "idx-a".to_owned(),
             primary: Some(n2.clone()),
             in_sync: vec![n1.clone(), n2.clone()],
             recovering: Vec::new(),
         }];
-        let order = [n1.clone(), n2.clone()];
         assert_eq!(
-            choose_scroll_node(&n1, &copies, &order, true, |_| true),
+            choose_scroll_node(&n1, &state, &copies, true, |_| true),
             Some(n1.clone())
         );
         assert_eq!(
-            choose_scroll_node(&n1, &copies, &order, false, |_| true),
-            Some(n2)
+            choose_scroll_node(&n1, &state, &copies, false, |_| true),
+            Some(n2.clone())
         );
         let only_n1 = [super::super::placement::IndexCopies {
             name: "idx-a".to_owned(),
@@ -700,8 +919,80 @@ mod tests {
             recovering: Vec::new(),
         }];
         assert_eq!(
-            choose_scroll_node(&n1, &only_n1, &order, false, |_| true),
+            choose_scroll_node(&n1, &state, &only_n1, false, |_| true),
             None
+        );
+
+        let uuid = IndexUuid::from_bytes([7; 16]);
+        state = state
+            .apply_delta_pure(ClusterStateDelta::CreateIndex {
+                name: "events".to_owned(),
+                uuid,
+                settings: IndexSettings::new(2, 0),
+                mapping: IndexMapping::default(),
+                shards: Vec::new(),
+                primary_terms: Vec::new(),
+            })
+            .unwrap()
+            .next_state;
+        let mut meta = (**state.index_by_uuid(&uuid).unwrap()).clone();
+        meta.allocation = IndexAllocation {
+            primary_term: 1,
+            primary: Some(n2.clone()),
+            in_sync: vec![n1.clone(), n2.clone()],
+            recovering: Vec::new(),
+            ..IndexAllocation::default()
+        };
+        meta.shard_allocations = vec![IndexAllocation {
+            primary_term: 1,
+            primary: Some(n2.clone()),
+            in_sync: vec![n2.clone()],
+            recovering: Vec::new(),
+            ..IndexAllocation::default()
+        }];
+        Arc::make_mut(&mut state.indices).insert(uuid, Arc::new(meta));
+        let split_copies = copies_of(&state, Some("events"));
+        assert_eq!(
+            choose_scroll_node(&n1, &state, &split_copies, true, |_| true),
+            Some(n2)
+        );
+    }
+
+    #[test]
+    fn build_resize_bulk_ndjson_refuses_missing_source() {
+        let doc = SourceDoc {
+            index: "src".to_owned(),
+            id: "1".to_owned(),
+            source: None,
+            routing: None,
+            version: None,
+            seq_no: None,
+            primary_term: None,
+        };
+        let err = build_resize_bulk_ndjson("src", "dst", &[doc])
+            .expect_err("missing _source must fail instead of dropping document");
+        assert!(err.to_string().contains("no _source"), "{err}");
+    }
+
+    #[test]
+    fn resize_internal_base_uses_node_identity_without_user_headers() {
+        let base = NodeHttpRequest {
+            method: "POST".to_owned(),
+            path: "/src/_split/dst".to_owned(),
+            headers: vec![
+                ("Authorization".to_owned(), "Basic secret".to_owned()),
+                (NODE_USER_HEADER.to_owned(), "abc".to_owned()),
+                ("x-custom".to_owned(), "keep".to_owned()),
+            ],
+            body: Bytes::new(),
+            timeout: Duration::from_secs(5),
+            node_identity: false,
+        };
+        let internal = resize_internal_base(&base);
+        assert!(internal.node_identity);
+        assert_eq!(
+            internal.headers,
+            vec![("x-custom".to_owned(), "keep".to_owned())]
         );
     }
 }

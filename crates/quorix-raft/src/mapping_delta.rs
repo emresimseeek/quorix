@@ -552,6 +552,7 @@ pub(crate) fn apply_mapping_groups(
             },
             shards: Arc::clone(&existing_meta.shards),
             allocation: existing_meta.allocation.clone(),
+            shard_allocations: existing_meta.shard_allocations.clone(),
         });
         let next_state_version =
             state
@@ -575,4 +576,115 @@ pub(crate) fn apply_mapping_groups(
         },
         next_state,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quorix_common::{ClusterStateDelta, IndexAllocation, IndexSettings, IndexUuid};
+
+    fn split_state() -> ClusterState {
+        let uuid = IndexUuid::from_bytes([9; 16]);
+        let mut state = ClusterState::empty(IndexUuid::from_bytes([1; 16]), "test")
+            .apply_delta_pure(ClusterStateDelta::CreateIndex {
+                name: "split_logs".to_owned(),
+                uuid,
+                settings: IndexSettings::new(2, 0),
+                mapping: IndexMapping::default(),
+                shards: Vec::new(),
+                primary_terms: Vec::new(),
+            })
+            .unwrap()
+            .next_state;
+        let mut meta = (**state.index_by_uuid(&uuid).unwrap()).clone();
+        meta.shard_allocations = vec![IndexAllocation {
+            primary_term: 1,
+            ..IndexAllocation::default()
+        }];
+        Arc::make_mut(&mut state.indices).insert(uuid, Arc::new(meta));
+        state
+    }
+
+    fn delta_for(doc_id: &str, field_type: &str) -> CanonicalPutMappingDelta {
+        let group =
+            DocMappingGroup::new(doc_id, 0, vec![FieldMappingEntry::new("x", field_type)]).unwrap();
+        CanonicalPutMappingDelta::new("split_logs", vec![group]).unwrap()
+    }
+
+    #[test]
+    fn concurrent_units_with_conflicting_field_types_commit_one_mapping_in_either_order() {
+        for (first, second, winner) in [
+            ("long", "keyword", FieldType::Long),
+            ("keyword", "long", FieldType::Keyword),
+        ] {
+            let state0 = split_state();
+            let (r1, next1) = apply_mapping_groups(&state0, &delta_for("u0", first)).unwrap();
+            let state1 = next1.expect("first unit commits mapping");
+            assert!(matches!(
+                r1.outcomes.as_slice(),
+                [GroupApplyOutcome::Committed { .. }]
+            ));
+            let (r2, next2) = apply_mapping_groups(&state1, &delta_for("u1", second)).unwrap();
+            assert!(next2.is_none());
+            assert!(matches!(
+                r2.outcomes.as_slice(),
+                [GroupApplyOutcome::Rejected { .. }]
+            ));
+            let meta = state1.index_by_name("split_logs").unwrap();
+            assert_eq!(meta.mapping.fields.get("x").unwrap().field_type, winner);
+            assert!(meta.is_split());
+            assert_eq!(meta.shard_allocations.len(), 1);
+        }
+    }
+
+    #[test]
+    fn concurrent_units_keep_disjoint_fields_and_enforce_total_fields_limit() {
+        let state0 = split_state();
+        let d_a = CanonicalPutMappingDelta::new(
+            "split_logs",
+            vec![DocMappingGroup::new("u0", 0, vec![FieldMappingEntry::new("a", "long")]).unwrap()],
+        )
+        .unwrap();
+        let d_b = CanonicalPutMappingDelta::new(
+            "split_logs",
+            vec![
+                DocMappingGroup::new("u1", 0, vec![FieldMappingEntry::new("b", "keyword")])
+                    .unwrap(),
+            ],
+        )
+        .unwrap();
+        let (_, next1) = apply_mapping_groups(&state0, &d_a).unwrap();
+        let state1 = next1.expect("first field commits");
+        let (_, next2) = apply_mapping_groups(&state1, &d_b).unwrap();
+        let state2 = next2.expect("second disjoint field commits");
+        let meta = state2.index_by_name("split_logs").unwrap();
+        assert_eq!(
+            meta.mapping.fields.get("a").unwrap().field_type,
+            FieldType::Long
+        );
+        assert_eq!(
+            meta.mapping.fields.get("b").unwrap().field_type,
+            FieldType::Keyword
+        );
+        assert_eq!(meta.mapping.version, 3);
+        assert_eq!(meta.shard_allocations.len(), 1);
+
+        let mut limited = split_state();
+        let uuid = limited.index_by_name("split_logs").unwrap().uuid;
+        let mut limited_meta = (**limited.index_by_uuid(&uuid).unwrap()).clone();
+        limited_meta.settings.total_fields_limit = 1;
+        Arc::make_mut(&mut limited.indices).insert(uuid, Arc::new(limited_meta));
+        let (_, l1) = apply_mapping_groups(&limited, &d_a).unwrap();
+        let l1 = l1.expect("first field fits limit");
+        let (r2, l2) = apply_mapping_groups(&l1, &d_b).unwrap();
+        assert!(l2.is_none());
+        assert!(matches!(
+            r2.outcomes.as_slice(),
+            [GroupApplyOutcome::Rejected { .. }]
+        ));
+        let final_meta = l1.index_by_name("split_logs").unwrap();
+        assert!(final_meta.mapping.fields.contains_key("a"));
+        assert!(!final_meta.mapping.fields.contains_key("b"));
+        assert_eq!(final_meta.mapping.version, 2);
+    }
 }

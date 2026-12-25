@@ -236,3 +236,201 @@ async fn repository_verification_checks_every_node_and_cleans_up() {
 
     cluster.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restoring_a_promoted_index_keeps_its_term_and_syncs_replicas() {
+    let mut cluster = Cluster::start("restore-term").await;
+    std::fs::create_dir_all(cluster.dir.0.join("repos")).expect("repo root");
+
+    cluster.create("a", "books", 1).await;
+    cluster.wait_in_sync("books", 2).await;
+    let mut ids: Vec<String> = (0..10).map(|i| format!("b{i}")).collect();
+    for id in &ids {
+        assert!(cluster.put("a", "books", id, r#"{"v":1}"#).await, "{id}");
+    }
+    for id in &ids {
+        assert!(cluster.put("a", "books", id, r#"{"v":2}"#).await, "{id}");
+    }
+    let first_primary = cluster.wait_in_sync("books", 2).await;
+    let (_, before_stop) = cluster.allocation(first_primary, "books").expect("alloc");
+    assert_eq!(before_stop.primary_term, 1);
+
+    // Orderly stop of the primary promotes the replica to primary term 2.
+    cluster.stop(first_primary).await;
+    let promoted = cluster.wait_in_sync("books", 1).await;
+    let (_, after_stop) = cluster.allocation(promoted, "books").expect("alloc");
+    let books_term = after_stop.primary_term;
+    assert!(
+        books_term >= 2,
+        "expected promoted term >= 2, got {books_term}"
+    );
+    ids.push("b_term2".to_owned());
+    assert!(
+        cluster
+            .put(promoted, "books", "b_term2", r#"{"v":3}"#)
+            .await
+    );
+    let doc_term2 = cluster
+        .doc_on(promoted, "books", "b_term2")
+        .expect("doc written in promoted term");
+    assert_eq!(doc_term2.2, books_term);
+
+    cluster.restart(first_primary).await;
+    cluster.wait_formed().await;
+    cluster.wait_in_sync("books", 2).await;
+
+    expect(
+        &cluster,
+        "a",
+        "PUT",
+        "/_snapshot/r",
+        json!({"type": "fs", "settings": {"location": "r-term"}}),
+    )
+    .await;
+    for name in cluster.alive() {
+        wait_for("the repository on every node", || async {
+            cluster
+                .node(name)
+                .engine()
+                .is_some_and(|e| e.snapshot_engine().repositories().get("r").is_ok())
+        })
+        .await;
+    }
+
+    let snap = expect(
+        &cluster,
+        "a",
+        "PUT",
+        "/_snapshot/r/s1?wait_for_completion=true",
+        json!({"indices": "books"}),
+    )
+    .await;
+    assert_eq!(snap["snapshot"]["state"], "SUCCESS", "{snap}");
+
+    let restored = expect(
+        &cluster,
+        "a",
+        "POST",
+        "/_snapshot/r/s1/_restore?wait_for_completion=true",
+        json!({"rename_pattern": "books", "rename_replacement": "restored-books"}),
+    )
+    .await;
+    assert_eq!(restored["snapshot"]["shards"]["failed"], 0, "{restored}");
+
+    let restored_primary = cluster.wait_in_sync("restored-books", 2).await;
+    let (_, restored_alloc) = cluster
+        .allocation("a", "restored-books")
+        .expect("restored alloc");
+    assert!(
+        restored_alloc.primary_term > books_term,
+        "restored index term {} must exceed snapshot term {books_term}",
+        restored_alloc.primary_term
+    );
+    let holders: Vec<&str> = cluster
+        .alive()
+        .into_iter()
+        .filter(|n| restored_alloc.in_sync.contains(&cluster.id(n)))
+        .collect();
+    assert_eq!(holders.len(), 2);
+    cluster.assert_copies_equal(&holders, "restored-books", &ids);
+
+    // Conditional update with the restored document's seq_no and primary_term must succeed.
+    let cond_path = format!(
+        "/restored-books/_doc/b_term2?if_seq_no={}&if_primary_term={}",
+        doc_term2.1, doc_term2.2
+    );
+    let cond = cluster.http("a", "PUT", &cond_path, r#"{"v":4}"#).await;
+    assert!(
+        cond.status == 200 || cond.status == 201,
+        "conditional update failed: {} {}",
+        cond.status,
+        cond.body
+    );
+
+    ids.push("b_after".to_owned());
+    assert!(
+        cluster
+            .put("a", "restored-books", "b_after", r#"{"v":5}"#)
+            .await
+    );
+    cluster.assert_copies_equal(&holders, "restored-books", &ids);
+    let after_doc = cluster
+        .doc_on(restored_primary, "restored-books", "b_after")
+        .expect("after doc");
+    assert_eq!(after_doc.2, restored_alloc.primary_term);
+
+    // Stopping the restored primary promotes the replica and preserves every document.
+    cluster.stop(restored_primary).await;
+    let survivor = cluster.wait_in_sync("restored-books", 1).await;
+    for id in &ids {
+        assert!(
+            cluster.doc_on(survivor, "restored-books", id).is_some(),
+            "missing [{id}] after promotion to {survivor}"
+        );
+    }
+    assert!(
+        cluster
+            .put(survivor, "restored-books", "b_post_promo", r#"{"v":6}"#)
+            .await
+    );
+    cluster.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stuck_restored_index_heals_its_primary_term_in_cluster_state() {
+    let cluster = Cluster::start("heal-term").await;
+
+    cluster.create("a", "stuck", 0).await;
+    let primary = cluster.wait_in_sync("stuck", 1).await;
+    let ids: Vec<String> = (0..5).map(|i| format!("s{i}")).collect();
+    for id in &ids {
+        assert!(
+            cluster.put(primary, "stuck", id, r#"{"k":1}"#).await,
+            "{id}"
+        );
+    }
+    let (uuid, before) = cluster.allocation(primary, "stuck").expect("alloc");
+    assert_eq!(before.primary_term, 1);
+
+    // Simulate an index restored by an older version: on-disk commit and engine know term 4
+    // while cluster state is still stuck at term 1.
+    let engine = cluster.node(primary).engine().expect("engine");
+    engine
+        .set_primary_term(&uuid, 4)
+        .expect("raise engine term");
+    engine.flush_index("stuck").expect("flush term 4 commit");
+
+    // Adding a replica triggers state reconciliation on the primary, which raises cluster state
+    // to term 4 so primary writes and replica recovery both succeed.
+    expect(
+        &cluster,
+        "a",
+        "PUT",
+        "/stuck/_settings",
+        json!({"index": {"number_of_replicas": 1}}),
+    )
+    .await;
+    let healed_primary = cluster.wait_in_sync("stuck", 2).await;
+    let (_, healed) = cluster.allocation("a", "stuck").expect("healed alloc");
+    assert!(
+        healed.primary_term >= 4,
+        "expected healed term >= 4, got {}",
+        healed.primary_term
+    );
+    let holders: Vec<&str> = cluster
+        .alive()
+        .into_iter()
+        .filter(|n| healed.in_sync.contains(&cluster.id(n)))
+        .collect();
+    assert_eq!(holders.len(), 2);
+    cluster.assert_copies_equal(&holders, "stuck", &ids);
+    let mut all_ids = ids;
+    all_ids.push("s_after".to_owned());
+    assert!(
+        cluster
+            .put(healed_primary, "stuck", "s_after", r#"{"k":2}"#)
+            .await
+    );
+    cluster.assert_copies_equal(&holders, "stuck", &all_ids);
+    cluster.shutdown().await;
+}

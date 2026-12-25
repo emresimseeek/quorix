@@ -316,10 +316,14 @@ fn scalar_to_sort_value(
         ArenaValue::Str(s) => SortValue::Keyword((*s).to_owned()),
         ArenaValue::Number(n) => match spec.map(|s| &s.field) {
             Some(SortField::Score) => SortValue::Score(n.as_f64().unwrap_or(0.0) as f32),
-            Some(SortField::Doc) | Some(SortField::ShardDoc) => SortValue::Doc(
+            Some(SortField::Doc) => SortValue::Doc(
                 n.as_u64()
                     .and_then(|v| u32::try_from(v).ok())
                     .ok_or_else(|| illegal("search_after _doc value must be a u32"))?,
+            ),
+            Some(SortField::ShardDoc) => SortValue::ShardDoc(
+                n.as_i64()
+                    .ok_or_else(|| illegal("search_after _shard_doc value must be an i64"))?,
             ),
             _ => {
                 if n.is_float() {

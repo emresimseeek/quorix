@@ -17,19 +17,12 @@ use crate::index_settings::limit;
 
 /// How routing values map to shards in `meta`.
 pub(crate) fn math_of(meta: &IndexMetadata) -> ShardMath {
-    let slots = meta.settings.routing_num_shards.max(1);
-    ShardMath {
-        routing_num_shards: slots,
-        routing_factor: meta.settings.routing_factor.clamp(1, slots),
-        partition_size: partition_size(meta),
-    }
+    meta.shard_math()
 }
 
 /// `index.routing_partition_size` of the index.
 pub(crate) fn partition_size(meta: &IndexMetadata) -> u32 {
-    u32::try_from(limit(&meta.settings.extra, "routing_partition_size", 1))
-        .unwrap_or(1)
-        .max(1)
+    meta.routing_partition_size()
 }
 
 /// A partitioned index must require routing in its mapping. OpenSearch checks this when a
@@ -65,14 +58,15 @@ pub(crate) fn doc_shard(meta: &IndexMetadata, id: &str, routing: Option<&str>) -
 }
 
 /// Whether a read or write that names `request_routing` reaches another shard than the one of
-/// the document that was written with `stored_routing`.
+/// the document that was written with `stored_routing`. Disabled for split indices, where each
+/// shard is its own engine and documents physically live in their routed unit.
 pub(crate) fn misrouted(
     meta: &IndexMetadata,
     id: &str,
     stored_routing: Option<&str>,
     request_routing: Option<&str>,
 ) -> bool {
-    if meta.settings.number_of_shards <= 1 || stored_routing == request_routing {
+    if meta.is_split() || meta.settings.number_of_shards <= 1 || stored_routing == request_routing {
         return false;
     }
     doc_shard(meta, id, stored_routing) != doc_shard(meta, id, request_routing)
@@ -555,12 +549,17 @@ fn shard_filter(meta: &IndexMetadata, selected: &BTreeSet<u32>) -> Value {
 
 /// Limits `resolved` to the shards that the routing of the request, the search routing of the
 /// aliases and a `_shards:` preference select, and returns whether any index was limited.
-pub(crate) fn restrict(
+///
+/// Indices for which `is_split(meta)` is true (already using separate physical shard engines)
+/// only record `index_shards`; they do not add the whole-index `_quorix_shards` filter because
+/// unit selection already restricts the search.
+pub(crate) fn restrict_with(
     state: &ClusterState,
     expr: Option<&str>,
     routing: Option<&str>,
     preference: Option<&str>,
     resolved: &mut ResolvedTarget,
+    is_split: impl Fn(&IndexMetadata) -> bool,
 ) -> QuorixResult<bool> {
     let allowed = preference_shards(preference)?;
     if routing.is_none() && allowed.is_none() && !names_search_routing(state, expr) {
@@ -592,23 +591,25 @@ pub(crate) fn restrict(
             continue;
         }
         limited = true;
-        let clause = shard_filter(meta, &selected);
-        let existing = resolved.index_filters.remove(name).unwrap_or_default();
-        let filter = if existing.is_empty() {
-            clause
-        } else {
-            let alternatives: Vec<Value> = existing
-                .iter()
-                .filter_map(|raw| serde_json::from_str(raw).ok())
-                .collect();
-            json!({"bool": {"filter": [
-                {"bool": {"should": alternatives, "minimum_should_match": 1}},
-                clause,
-            ]}})
-        };
-        resolved
-            .index_filters
-            .insert(name.clone(), vec![filter.to_string()]);
+        if !is_split(meta) {
+            let clause = shard_filter(meta, &selected);
+            let existing = resolved.index_filters.remove(name).unwrap_or_default();
+            let filter = if existing.is_empty() {
+                clause
+            } else {
+                let alternatives: Vec<Value> = existing
+                    .iter()
+                    .filter_map(|raw| serde_json::from_str(raw).ok())
+                    .collect();
+                json!({"bool": {"filter": [
+                    {"bool": {"should": alternatives, "minimum_should_match": 1}},
+                    clause,
+                ]}})
+            };
+            resolved
+                .index_filters
+                .insert(name.clone(), vec![filter.to_string()]);
+        }
         resolved.index_shards.insert(name.clone(), selected);
     }
     Ok(limited)

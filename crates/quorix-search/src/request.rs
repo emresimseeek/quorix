@@ -451,6 +451,8 @@ pub struct SearchRequest {
     pub index_boosts: Vec<(String, f32)>,
     /// Search source fields and state of the `script` request processor.
     pub pipeline_source: crate::pipeline_script::PipelineSource,
+    /// Global shard ordinal packed into the upper 32 bits of `_shard_doc` sort values.
+    pub shard_ordinal: u32,
 }
 
 /// How a `rescore` clause combines the first and the second score.
@@ -549,6 +551,7 @@ impl SearchRequest {
             collapse: None,
             index_boosts: Vec::new(),
             pipeline_source: crate::pipeline_script::PipelineSource::default(),
+            shard_ordinal: 0,
         }
     }
 

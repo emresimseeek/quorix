@@ -6,11 +6,15 @@
 //! a restored index are written on the node that is its primary; both go through a call to that
 //! node (see [`crate::snapshot_node`]), which reads or writes the repository itself.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use hyper::body::Bytes;
-use quorix_common::{BoxFuture, IndexSettingsUpdate, NodeId, QuorixError};
+use quorix_common::{
+    BoxFuture, IndexSettingsUpdate, IndexUuid, NodeId, PRIMARY_TERM_PLACEMENT_VERSION, QuorixError,
+    SHARD_PLACEMENT_VERSION, ShardKey,
+};
 use quorix_plugins::{
     RestoreNote, RestoreSink, RestoredIndexData, ShardFile, SnapshotClusterBackend,
     SnapshotDataStream, SnapshotError, SnapshotFileRef, SnapshotIndexMeta, SnapshotRepository,
@@ -159,13 +163,93 @@ fn store_error(err: &QuorixError) -> SnapshotError {
 }
 
 /// Pins the committed state of the local copy of `uuid` and copies its files into `repo`.
+#[allow(dead_code)]
 pub(crate) async fn copy_local_index(
     engine: &Arc<SingleNodeEngine>,
     repo: &SnapshotRepository,
     uuid: &quorix_common::IndexUuid,
     name: &str,
 ) -> Result<UploadedIndex, SnapshotError> {
-    let source = match engine.open_recovery_source(uuid) {
+    copy_local_unit(engine, repo, ShardKey::whole(*uuid), name).await
+}
+
+fn active_snapshots() -> &'static Mutex<HashMap<IndexUuid, usize>> {
+    static ACTIVE: OnceLock<Mutex<HashMap<IndexUuid, usize>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Returns `true` while a local snapshot copy for `uuid` is running on this node.
+#[must_use]
+pub fn has_active_snapshot(uuid: IndexUuid) -> bool {
+    active_snapshots()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(&uuid)
+}
+
+struct SnapshotGuard(IndexUuid);
+
+impl SnapshotGuard {
+    fn enter(uuid: IndexUuid) -> Self {
+        let mut map = active_snapshots()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *map.entry(uuid).or_insert(0) += 1;
+        Self(uuid)
+    }
+}
+
+impl Drop for SnapshotGuard {
+    fn drop(&mut self) {
+        let mut map = active_snapshots()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(count) = map.get_mut(&self.0) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                map.remove(&self.0);
+            }
+        }
+    }
+}
+
+fn check_snapshot_layout(
+    engine: &SingleNodeEngine,
+    uuid: IndexUuid,
+    index: &SnapshotIndexMeta,
+) -> Result<(), SnapshotError> {
+    let state = engine.store.current_state();
+    let Some(meta) = state.index_by_uuid(&uuid) else {
+        return Err(SnapshotError::Store(format!(
+            "index [{}] disappeared during snapshot",
+            index.name
+        )));
+    };
+    let converting = meta
+        .unit_allocations()
+        .any(|(_, alloc)| alloc.is_converting());
+    let expected_units = u32::try_from(index.shard_count).unwrap_or(u32::MAX);
+    if converting
+        || meta.is_split() != index.split
+        || (index.split && meta.unit_count() != expected_units)
+    {
+        return Err(SnapshotError::Store(format!(
+            "index [{}] changed shard layout during snapshot",
+            index.name
+        )));
+    }
+    Ok(())
+}
+
+/// Pins the committed state of local shard unit `key` and copies its files into `repo`.
+pub(crate) async fn copy_local_unit(
+    engine: &Arc<SingleNodeEngine>,
+    repo: &SnapshotRepository,
+    key: ShardKey,
+    name: &str,
+) -> Result<UploadedIndex, SnapshotError> {
+    let _snapshot_guard = SnapshotGuard::enter(key.uuid);
+    let source = match engine.open_recovery_source_of(key) {
         Ok(source) => source,
         Err(QuorixError::NoLocalCopy { .. }) => {
             return Err(SnapshotError::NoPrimary(name.to_owned()));
@@ -177,6 +261,7 @@ pub(crate) async fn copy_local_index(
 }
 
 /// Writes the files of a snapshot into the (new, empty) local copy of the index `name`.
+#[allow(dead_code)]
 pub(crate) async fn restore_local_index(
     engine: &Arc<SingleNodeEngine>,
     repo: &SnapshotRepository,
@@ -184,12 +269,47 @@ pub(crate) async fn restore_local_index(
     commit: &[u8],
     files: &[SnapshotFileRef],
 ) -> Result<(), SnapshotError> {
+    restore_local_unit(engine, repo, name, 0, commit, files).await
+}
+
+/// Writes the files of a snapshot into the (new, empty) local copy of shard `unit` of `name`.
+pub(crate) async fn restore_local_unit(
+    engine: &Arc<SingleNodeEngine>,
+    repo: &SnapshotRepository,
+    name: &str,
+    unit: u32,
+    commit: &[u8],
+    files: &[SnapshotFileRef],
+) -> Result<(), SnapshotError> {
     let meta = engine
         .get_index_metadata(name)
         .map_err(|e| store_error(&e))?;
-    let target = engine.recovery_target(&meta).map_err(|e| store_error(&e))?;
+    let target = engine
+        .recovery_target_of(&meta, unit)
+        .map_err(|e| store_error(&e))?;
     let mut sink = TargetSink { target };
-    restore_files(repo, commit, files, &mut sink).await
+    restore_files(repo, commit, files, &mut sink).await?;
+    // A standalone node has no promoter, so align the shard term with the allocated state term.
+    if !engine.cluster().is_clustered() {
+        let state_term = meta
+            .unit_allocation(unit)
+            .unwrap_or(&meta.allocation)
+            .primary_term;
+        if state_term > 1 {
+            engine
+                .set_primary_term_of(ShardKey::new(meta.uuid, unit), state_term)
+                .map_err(|e| store_error(&e))?;
+        }
+    }
+    Ok(())
+}
+
+struct UnitRestore<'a> {
+    name: &'a str,
+    uuid: quorix_common::IndexUuid,
+    unit: u32,
+    commit: &'a [u8],
+    files: &'a [SnapshotFileRef],
 }
 
 impl EngineSnapshotBackend {
@@ -303,20 +423,28 @@ impl EngineSnapshotBackend {
             aliases.insert(alias, Value::Object(o));
         }
         stored.insert("aliases".to_owned(), Value::Object(aliases));
+        let unit_count = self.engine.unit_count_for(&meta);
+        let split = meta.is_split() || unit_count > 1;
+        let shard_count = if split {
+            usize::try_from(unit_count).unwrap_or(1).max(1)
+        } else {
+            usize::try_from(meta.settings.number_of_shards)
+                .unwrap_or(1)
+                .max(1)
+        };
         Some(SnapshotIndexMeta {
             name: name.to_owned(),
             uuid: meta.uuid.to_string(),
             mappings_json: mappings.to_string(),
             settings_json: Value::Object(stored).to_string(),
-            shard_count: usize::try_from(meta.settings.number_of_shards)
-                .unwrap_or(1)
-                .max(1),
+            shard_count,
+            split,
         })
     }
 
-    /// The nodes that can copy `name`, best first: this node when it holds a copy that is in
-    /// sync, then the primary, then the other copies that are in sync.
-    fn copy_nodes(&self, name: &str) -> Vec<NodeId> {
+    /// The nodes that can copy `unit` of `name`, best first: this node when it holds a copy that
+    /// is in sync, then the primary, then the other copies that are in sync.
+    fn copy_nodes(&self, name: &str, unit: u32) -> Vec<NodeId> {
         let cluster = self.engine.cluster();
         let local = cluster.local_node_id();
         if !cluster.is_clustered() {
@@ -326,7 +454,14 @@ impl EngineSnapshotBackend {
         let Some(meta) = state.index_by_name(name) else {
             return Vec::new();
         };
-        let alloc = &meta.allocation;
+        let alloc = if meta.is_split() {
+            let Some(alloc) = meta.unit_allocation(unit) else {
+                return Vec::new();
+            };
+            alloc
+        } else {
+            &meta.allocation
+        };
         let mut nodes: Vec<NodeId> = Vec::new();
         let holds = alloc.primary.as_ref() == Some(&local) || alloc.in_sync.contains(&local);
         let unplaced = alloc.primary.is_none() && alloc.in_sync.is_empty();
@@ -354,25 +489,33 @@ impl EngineSnapshotBackend {
         }
     }
 
-    async fn copy_index(
+    async fn copy_unit(
         &self,
         repo: &SnapshotRepository,
         index: &SnapshotIndexMeta,
+        unit: u32,
     ) -> Result<UploadedIndex, SnapshotError> {
         let local = self.engine.cluster().local_node_id();
         let uuid: quorix_common::IndexUuid = index
             .uuid
             .parse()
             .map_err(|e: QuorixError| store_error(&e))?;
+        let key = ShardKey::new(uuid, unit);
+        check_snapshot_layout(&self.engine, uuid, index)?;
         let mut last: Option<SnapshotError> = None;
-        for node in self.copy_nodes(&index.name) {
+        for node in self.copy_nodes(&index.name, unit) {
             let attempt = if node == local {
-                copy_local_index(&self.engine, repo, &uuid, &index.name).await
+                copy_local_unit(&self.engine, repo, key, &index.name).await
             } else {
+                let shard_q = if unit == 0 {
+                    String::new()
+                } else {
+                    format!("&shard={unit}")
+                };
                 let request = self.call(
                     "PUT",
                     format!(
-                        "/_snapshot/{}/_shard_copy?quorix_node_copy={}",
+                        "/_snapshot/{}/_shard_copy?quorix_node_copy={}{shard_q}",
                         crate::snapshot_node::encode_path(&repo.name),
                         index.uuid
                     ),
@@ -389,21 +532,26 @@ impl EngineSnapshotBackend {
                         node.as_ref(),
                     ))),
                     Err(err) => Err(SnapshotError::Store(format!(
-                        "node [{node}] cannot copy [{}]: {err}",
+                        "node [{node}] cannot copy [{}] shard [{unit}]: {err}",
                         index.name
                     ))),
                 }
             };
             match attempt {
-                Ok(up) => return Ok(up),
+                Ok(up) => {
+                    // Fail this index if a layout conversion started or committed mid-copy so a
+                    // snapshot never mixes whole and split units.
+                    check_snapshot_layout(&self.engine, uuid, index)?;
+                    return Ok(up);
+                }
                 Err(err) => last = Some(err),
             }
         }
         Err(last.unwrap_or_else(|| SnapshotError::NoPrimary(index.name.clone())))
     }
 
-    /// Waits until the cluster state names the node of the primary of `name`.
-    async fn primary_of(&self, name: &str) -> Result<NodeId, SnapshotError> {
+    /// Waits until the cluster state names the node of the primary of `unit` of `name`.
+    async fn primary_of(&self, name: &str, unit: u32) -> Result<NodeId, SnapshotError> {
         let mut waited = Duration::ZERO;
         loop {
             let primary = self
@@ -411,17 +559,85 @@ impl EngineSnapshotBackend {
                 .store
                 .current_state()
                 .index_by_name(name)
-                .and_then(|m| m.allocation.primary.clone());
+                .and_then(|m| {
+                    if m.is_split() {
+                        m.unit_allocation(unit).and_then(|a| a.primary.clone())
+                    } else {
+                        m.allocation.primary.clone()
+                    }
+                });
             if let Some(node) = primary {
                 return Ok(node);
             }
             if waited >= PRIMARY_WAIT {
                 return Err(SnapshotError::Store(format!(
-                    "no node was assigned the primary of [{name}]"
+                    "no node was assigned the primary of [{name}] shard [{unit}]"
                 )));
             }
             tokio::time::sleep(PRIMARY_POLL).await;
             waited += PRIMARY_POLL;
+        }
+    }
+
+    async fn restore_one_unit(
+        &self,
+        repo: &SnapshotRepository,
+        target: UnitRestore<'_>,
+        clustered: bool,
+    ) -> Result<(), SnapshotError> {
+        let UnitRestore {
+            name,
+            uuid,
+            unit,
+            commit,
+            files,
+        } = target;
+        let local = self.engine.cluster().local_node_id();
+        let primary = if clustered {
+            self.primary_of(name, unit).await?
+        } else {
+            local.clone()
+        };
+        if primary == local {
+            restore_local_unit(&self.engine, repo, name, unit, commit, files).await
+        } else {
+            let files: Vec<Value> = files.iter().map(SnapshotFileRef::to_value).collect();
+            let body = json!({
+                "index": name,
+                "shard": unit,
+                "commit": quorix_plugins::snapshot::data::to_hex(commit),
+                "files": files,
+            });
+            let shard_q = if unit == 0 {
+                String::new()
+            } else {
+                format!("&shard={unit}")
+            };
+            let request = self.call(
+                "POST",
+                format!(
+                    "/_snapshot/{}/_shard_restore?quorix_node_restore={uuid}{shard_q}",
+                    crate::snapshot_node::encode_path(&repo.name)
+                ),
+                body.to_string().into_bytes(),
+            );
+            let reply = self
+                .engine
+                .cluster()
+                .node_http(&primary, request)
+                .await
+                .map_err(|e| {
+                    SnapshotError::Store(format!(
+                        "node [{primary}] cannot restore [{name}] shard [{unit}]: {e}"
+                    ))
+                })?;
+            if reply.status != 200 {
+                return Err(SnapshotError::Store(error_reason(
+                    &reply.body,
+                    primary.as_ref(),
+                )));
+            }
+            Ok(())
         }
     }
 
@@ -433,21 +649,59 @@ impl EngineSnapshotBackend {
         let name = &data.target_name;
         let began = now_millis();
         let stream = data.data_stream.as_ref();
-        if self.engine.exists_index(name) {
-            let closed = self
+        let unit_count = if data.is_split {
+            data.shard_count.max(1)
+        } else {
+            1
+        };
+        let mut primary_terms: Vec<u64> = (0..unit_count)
+            .map(|u| data.primary_terms.get(u).copied().unwrap_or(1).max(1))
+            .collect();
+        let closed_existing = if self.engine.exists_index(name) {
+            let meta = self
                 .engine
                 .get_index_metadata(name)
-                .is_ok_and(|m| is_index_closed(&m));
-            if !closed || stream.is_some() {
+                .map_err(|e| store_error(&e))?;
+            if !is_index_closed(&meta) || stream.is_some() {
                 return Err(SnapshotError::Store(open_index_message(name)));
             }
-            self.engine
-                .delete_index(name)
-                .map_err(|e| store_error(&e))?;
+            for (unit, slot) in primary_terms.iter_mut().enumerate() {
+                let u = u32::try_from(unit).unwrap_or(0);
+                let closed_term = meta
+                    .unit_allocation(u)
+                    .unwrap_or(&meta.allocation)
+                    .primary_term;
+                *slot = (*slot).max(closed_term);
+            }
+            true
+        } else {
+            false
+        };
+        if primary_terms.iter().all(|&t| t <= 1) {
+            primary_terms.clear();
         }
         let stored: Value =
             serde_json::from_str(&data.settings_json).unwrap_or_else(|_| Value::Object(Map::new()));
         let clustered = self.engine.cluster().is_clustered();
+        if clustered {
+            let version = self.engine.store.current_state().placement_version;
+            if !primary_terms.is_empty() && version < PRIMARY_TERM_PLACEMENT_VERSION {
+                let max_term = primary_terms.iter().copied().max().unwrap_or(1);
+                return Err(SnapshotError::Store(format!(
+                    "cannot restore index [{name}] because its primary term [{max_term}] requires all cluster nodes to be upgraded first; upgrade all nodes to 1.0.7 or newer, then restore the index again"
+                )));
+            }
+            if data.is_split && version < SHARD_PLACEMENT_VERSION {
+                return Err(SnapshotError::Store(format!(
+                    "cannot restore split index [{name}] into a cluster running placement version [{version}]; requires version [{SHARD_PLACEMENT_VERSION}]"
+                )));
+            }
+        }
+        if closed_existing {
+            self.engine
+                .delete_index(name)
+                .map_err(|e| store_error(&e))?;
+        }
         let mut settings = stored
             .get("settings")
             .cloned()
@@ -491,7 +745,13 @@ impl EngineSnapshotBackend {
         });
         let meta = self
             .engine
-            .create_restored_index(name, body.as_bytes(), restored_stream.as_ref())
+            .create_restored_index(
+                name,
+                body.as_bytes(),
+                restored_stream.as_ref(),
+                data.is_split,
+                primary_terms,
+            )
             .map_err(|e| store_error(&e))?;
         if let Some(ds) = stream {
             self.created_streams
@@ -507,43 +767,34 @@ impl EngineSnapshotBackend {
             armed: true,
         };
 
-        let primary = if clustered {
-            self.primary_of(name).await?
-        } else {
-            self.engine.cluster().local_node_id()
-        };
-        if primary == self.engine.cluster().local_node_id() {
-            restore_local_index(&self.engine, repo, name, &data.commit, &data.files).await?;
-        } else {
-            let files: Vec<Value> = data.files.iter().map(SnapshotFileRef::to_value).collect();
-            let body = json!({
-                "index": name,
-                "commit": quorix_plugins::snapshot::data::to_hex(&data.commit),
-                "files": files,
-            });
-            let request = self.call(
-                "POST",
-                format!(
-                    "/_snapshot/{}/_shard_restore?quorix_node_restore={}",
-                    crate::snapshot_node::encode_path(&repo.name),
-                    meta.uuid
-                ),
-                body.to_string().into_bytes(),
-            );
-            let reply = self
-                .engine
-                .cluster()
-                .node_http(&primary, request)
-                .await
-                .map_err(|e| {
-                    SnapshotError::Store(format!("node [{primary}] cannot restore [{name}]: {e}"))
-                })?;
-            if reply.status != 200 {
-                return Err(SnapshotError::Store(error_reason(
-                    &reply.body,
-                    primary.as_ref(),
-                )));
+        if data.is_split {
+            for unit in &data.units {
+                self.restore_one_unit(
+                    repo,
+                    UnitRestore {
+                        name,
+                        uuid: meta.uuid,
+                        unit: unit.shard,
+                        commit: &unit.commit,
+                        files: &unit.files,
+                    },
+                    clustered,
+                )
+                .await?;
             }
+        } else {
+            self.restore_one_unit(
+                repo,
+                UnitRestore {
+                    name,
+                    uuid: meta.uuid,
+                    unit: 0,
+                    commit: &data.commit,
+                    files: &data.files,
+                },
+                clustered,
+            )
+            .await?;
         }
 
         let mut update = IndexSettingsUpdate::default().remove_extra("index.blocks.read");
@@ -562,14 +813,27 @@ impl EngineSnapshotBackend {
             self.engine.close_index(name).map_err(|e| store_error(&e))?;
         }
         discard.armed = false;
-        let bytes = data.files.iter().map(|f| f.len).sum::<u64>() + data.commit.len() as u64;
+        let (file_count, bytes) = if data.is_split {
+            let fc: usize = data.units.iter().map(|u| u.files.len() + 1).sum();
+            let b: u64 = data
+                .units
+                .iter()
+                .map(|u| u.files.iter().map(|f| f.len).sum::<u64>() + u.commit.len() as u64)
+                .sum();
+            (fc, b)
+        } else {
+            (
+                data.files.len() + 1,
+                data.files.iter().map(|f| f.len).sum::<u64>() + data.commit.len() as u64,
+            )
+        };
         self.engine.snapshot_engine().note_restored(
             &meta.uuid.to_string(),
             RestoreNote {
                 repository: data.repository.clone(),
                 snapshot: data.snapshot.clone(),
                 source_index: data.source_name.clone(),
-                files: data.files.len() + 1,
+                files: file_count,
                 bytes,
                 start_time_in_millis: began,
                 stop_time_in_millis: now_millis(),
@@ -626,7 +890,16 @@ impl SnapshotClusterBackend for EngineSnapshotBackend {
         repo: &'a SnapshotRepository,
         index: &'a SnapshotIndexMeta,
     ) -> BoxFuture<'a, Result<UploadedIndex, SnapshotError>> {
-        Box::pin(self.copy_index(repo, index))
+        Box::pin(self.copy_unit(repo, index, 0))
+    }
+
+    fn snapshot_unit<'a>(
+        &'a self,
+        repo: &'a SnapshotRepository,
+        index: &'a SnapshotIndexMeta,
+        unit: u32,
+    ) -> BoxFuture<'a, Result<UploadedIndex, SnapshotError>> {
+        Box::pin(self.copy_unit(repo, index, unit))
     }
 
     fn restore_index<'a>(
@@ -704,4 +977,23 @@ fn open_index_message(name: &str) -> String {
     format!(
         "cannot restore index [{name}] because an open index with same name already exists in the cluster. Either close or delete the existing index or restore the index under a different name by providing a rename pattern and replacement name"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_guard_tracks_nested_active_snapshots() {
+        let uuid = IndexUuid::from_bytes([0x77; 16]);
+        assert!(!has_active_snapshot(uuid));
+        let first = SnapshotGuard::enter(uuid);
+        assert!(has_active_snapshot(uuid));
+        let second = SnapshotGuard::enter(uuid);
+        assert!(has_active_snapshot(uuid));
+        drop(first);
+        assert!(has_active_snapshot(uuid));
+        drop(second);
+        assert!(!has_active_snapshot(uuid));
+    }
 }

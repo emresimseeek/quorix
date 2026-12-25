@@ -135,6 +135,17 @@ impl HttpSecurityState {
             .is_some_and(|value| constant_time_eq(value.as_bytes(), secret.as_bytes()))
     }
 
+    /// Whether `headers` carry the verified inter-node forwarding secret of this process.
+    pub(crate) fn node_call_verified(&self, headers: &HeaderMap) -> bool {
+        let Some(secret) = &self.node_identity_secret else {
+            return false;
+        };
+        headers
+            .get(crate::cluster_service::NODE_CALL_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| constant_time_eq(value.as_bytes(), secret.as_bytes()))
+    }
+
     /// The context of a request that carries the identity of a node: the roles of the user named
     /// in [`NODE_USER_HEADER`], or unrestricted when no user is named. An unreadable user is
     /// refused.

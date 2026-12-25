@@ -12,6 +12,7 @@ pub mod logging;
 pub mod migrate;
 pub mod node;
 mod recovery_files;
+pub mod split_files;
 pub mod storage_backend;
 
 pub use config::{

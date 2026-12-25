@@ -19,10 +19,39 @@ pub(crate) struct IndexView {
     pub number_of_replicas: u32,
     /// Every copy of every shard, primary first inside a shard.
     pub routing: Vec<ShardRouting>,
+    /// Allocation of unit 0 (or the whole index).
     pub allocation: IndexAllocation,
+    /// Allocations of units `1..n` for a split index; empty for a whole index.
+    pub shard_allocations: Vec<IndexAllocation>,
 }
 
 impl IndexView {
+    /// Returns `true` when each logical shard has its own allocation unit.
+    pub(crate) fn is_split(&self) -> bool {
+        !self.shard_allocations.is_empty()
+    }
+
+    /// Allocation of `unit` (always unit 0 for a whole index).
+    pub(crate) fn unit_allocation(&self, shard: u32) -> &IndexAllocation {
+        if !self.is_split() || shard == 0 {
+            &self.allocation
+        } else {
+            self.shard_allocations
+                .get(shard as usize - 1)
+                .unwrap_or(&self.allocation)
+        }
+    }
+
+    /// Iterates every `(unit, allocation)` in ascending unit order.
+    pub(crate) fn unit_allocations(&self) -> impl Iterator<Item = (u32, &IndexAllocation)> {
+        std::iter::once((0, &self.allocation)).chain(
+            self.shard_allocations
+                .iter()
+                .enumerate()
+                .map(|(i, alloc)| (i as u32 + 1, alloc)),
+        )
+    }
+
     /// Nodes that hold a started or initializing copy.
     pub(crate) fn copy_nodes(&self) -> Vec<NodeId> {
         let mut nodes: Vec<NodeId> = Vec::new();
@@ -96,7 +125,7 @@ impl ClusterView {
             let Some(meta) = state.index_by_uuid(uuid) else {
                 continue;
             };
-            let (routing, allocation) = if unregistered {
+            let (routing, allocation, shard_allocations) = if unregistered {
                 let allocation = IndexAllocation {
                     primary_term: 1,
                     primary: Some(local.id.clone()),
@@ -113,6 +142,7 @@ impl ClusterView {
                         &|shard| placement.is_none_or(|p| p.primary_active(meta.uuid, shard)),
                     ),
                     allocation,
+                    Vec::new(),
                 )
             } else {
                 let mut routing = meta.shards.to_vec();
@@ -125,7 +155,11 @@ impl ClusterView {
                         }
                     }
                 }
-                (routing, meta.allocation.clone())
+                (
+                    routing,
+                    meta.allocation.clone(),
+                    meta.shard_allocations.clone(),
+                )
             };
             indices.push(IndexView {
                 name: name.clone(),
@@ -134,6 +168,7 @@ impl ClusterView {
                 number_of_replicas: meta.settings.number_of_replicas,
                 routing,
                 allocation,
+                shard_allocations,
             });
         }
         indices.sort_by(|a, b| a.name.cmp(&b.name));
@@ -217,8 +252,14 @@ impl ClusterView {
             } else {
                 1 + u64::from(index.number_of_replicas)
             };
-            if single || index.allocation.primary.as_ref() == Some(&self.local.id) {
+            if single {
                 total = total.saturating_add(u64::from(index.number_of_shards) * per_shard);
+                continue;
+            }
+            for shard in 0..index.number_of_shards {
+                if index.unit_allocation(shard).primary.as_ref() == Some(&self.local.id) {
+                    total = total.saturating_add(per_shard);
+                }
             }
         }
         total
@@ -230,16 +271,46 @@ impl ClusterView {
         indices.retain(|index| self.holds_copy(index));
     }
 
-    /// Keeps the indices whose shard counts this node adds to an answer that several nodes give
-    /// parts of: the node of the primary counts an index, so no copy is counted twice.
-    pub(crate) fn retain_counted(&self, indices: &mut Vec<String>) {
+    /// Shard copy counts contributed by this node when fanning out `_shards` across nodes:
+    /// on a lone data node every shard of `names` counts; in a cluster each shard is counted
+    /// only by the node holding its primary copy so split indices are never double-counted or
+    /// omitted.
+    pub(crate) fn local_primary_counts(&self, names: &[String]) -> crate::cluster_health::Counts {
         if self.data_node_count() < 2 {
-            return;
+            return self.health(Some(names)).counts;
         }
-        indices.retain(|name| {
-            self.index(name)
-                .is_none_or(|i| i.allocation.primary.as_ref() == Some(&self.local.id))
-        });
+        let mut counts = crate::cluster_health::Counts::default();
+        for name in names {
+            let Some(index) = self.index(name) else {
+                continue;
+            };
+            for shard in 0..index.number_of_shards {
+                if index.unit_allocation(shard).primary.as_ref() != Some(&self.local.id) {
+                    continue;
+                }
+                for routing in index
+                    .routing
+                    .iter()
+                    .filter(|r| r.shard_id.as_u32() == shard)
+                {
+                    let active =
+                        matches!(routing.state, ShardState::Started | ShardState::Relocating);
+                    match routing.state {
+                        ShardState::Started => {}
+                        ShardState::Relocating => counts.relocating += 1,
+                        ShardState::Initializing => counts.initializing += 1,
+                        ShardState::Unassigned => counts.unassigned += 1,
+                    }
+                    if active {
+                        counts.active += 1;
+                    }
+                    if routing.primary && active {
+                        counts.active_primary += 1;
+                    }
+                }
+            }
+        }
+        counts
     }
 
     pub(crate) fn data_node_count(&self) -> usize {
@@ -496,6 +567,7 @@ pub(crate) mod tests {
             settings: IndexSettings::new(2, replicas),
             mapping: IndexMapping::default(),
             shards: Vec::new(),
+            primary_terms: Vec::new(),
         };
         Arc::new(state.apply_delta_pure(delta).unwrap().next_state)
     }

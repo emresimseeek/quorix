@@ -14,12 +14,12 @@
 //! was added, so the target gets it as a live operation. Either way nothing is missed, and an
 //! operation that arrives twice is harmless because applying is idempotent by sequence number.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
 use quorix_common::{
-    ClusterState, IndexAllocation, IndexUuid, NodeId, QuorixError, ReplicationFault,
+    ClusterState, IndexAllocation, IndexUuid, NodeId, QuorixError, ReplicationFault, ShardKey,
 };
 use tokio::sync::watch;
 
@@ -155,6 +155,9 @@ struct Inner {
     /// Copies whose `CopyStarted` was proposed, with the term of the proposal. Kept over a
     /// suspension: the proposal can still be committed while the term lasts.
     joining: BTreeMap<NodeId, u64>,
+    /// Nodes that have not finished splitting their local shard files after `ConvertLayout`.
+    /// While non-empty, writes stay blocked and converting nodes do not count as in sync.
+    converting: BTreeSet<NodeId>,
     /// A task is finishing a move of this index.
     finishing_move: bool,
     primary_local: i64,
@@ -179,6 +182,7 @@ impl Inner {
             lost: BTreeSet::new(),
             pending_failures: BTreeSet::new(),
             joining: BTreeMap::new(),
+            converting: BTreeSet::new(),
             finishing_move: false,
             primary_local: NO_CHECKPOINT,
             global: NO_CHECKPOINT,
@@ -206,8 +210,14 @@ impl Inner {
             .fold(self.primary_local, i64::min)
     }
 
-    /// Raises the global checkpoint to the computed one; returns the new value when it rose.
+    /// Raises the global checkpoint to the computed one while this node is actively serving as
+    /// primary; returns the new value when it rose. Outside `Phase::Active`, `in_sync` is empty
+    /// or stale, so computing the minimum would wrongly advance global to `primary_local` and
+    /// trim operations still needed by lagging copies.
     fn raise_global(&mut self) -> Option<i64> {
+        if self.phase != Phase::Active {
+            return None;
+        }
         let computed = self.computed_global();
         (computed > self.global).then(|| {
             self.global = computed;
@@ -221,6 +231,7 @@ impl Inner {
         self.failed.clear();
         self.lost.clear();
         self.pending_failures.clear();
+        self.converting.clear();
     }
 
     /// Takes the copies of `alloc` over, keeping what is known about the ones that stay.
@@ -240,9 +251,10 @@ impl Inner {
         }
         self.pending_failures
             .retain(|node| alloc.in_sync.contains(node));
+        self.converting = alloc.converting.iter().cloned().collect();
         let mut in_sync = BTreeMap::new();
         for node in &alloc.in_sync {
-            if node == me || self.failed.contains_key(node) {
+            if node == me || self.failed.contains_key(node) || self.converting.contains(node) {
                 continue;
             }
             let known = self
@@ -278,10 +290,10 @@ impl Inner {
     }
 }
 
-/// The tracker of one index on the node that is (or may become) its primary.
+/// The tracker of one shard unit on the node that is (or may become) its primary.
 #[derive(Debug)]
 pub struct ShardTracker {
-    uuid: IndexUuid,
+    key: ShardKey,
     name: String,
     me: NodeId,
     inner: Mutex<Inner>,
@@ -339,18 +351,24 @@ impl Drop for WriteBlock {
 }
 
 impl ShardTracker {
-    /// A tracker for the index `uuid` on the node `me`; the node is not a primary yet.
+    /// A tracker for shard unit `key` on the node `me`; the node is not a primary yet.
     #[must_use]
-    pub fn new(uuid: IndexUuid, name: &str, me: NodeId) -> Arc<Self> {
+    pub fn for_shard(key: ShardKey, name: &str, me: NodeId) -> Arc<Self> {
         let (revision, _) = watch::channel(0);
         Arc::new(Self {
-            uuid,
+            key,
             name: name.to_owned(),
             me,
             inner: Mutex::new(Inner::new()),
             changed: Condvar::new(),
             revision,
         })
+    }
+
+    /// A tracker for the whole index `uuid` (shard `0`) on the node `me`.
+    #[must_use]
+    pub fn new(uuid: IndexUuid, name: &str, me: NodeId) -> Arc<Self> {
+        Self::for_shard(ShardKey::whole(uuid), name, me)
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -364,10 +382,22 @@ impl ShardTracker {
         self.changed.notify_all();
     }
 
+    /// Shard identity.
+    #[must_use]
+    pub fn key(&self) -> ShardKey {
+        self.key
+    }
+
     /// Index identity.
     #[must_use]
     pub fn uuid(&self) -> IndexUuid {
-        self.uuid
+        self.key.uuid
+    }
+
+    /// Shard unit number (`0` for a whole index).
+    #[must_use]
+    pub fn shard(&self) -> u32 {
+        self.key.shard
     }
 
     /// Index name.
@@ -536,7 +566,7 @@ impl ShardTracker {
         loop {
             match inner.phase {
                 Phase::Idle => return Err(TrackerRefusal::NotPrimary),
-                Phase::Active if inner.blocked == 0 => break,
+                Phase::Active if inner.blocked == 0 && inner.converting.is_empty() => break,
                 Phase::Active | Phase::Promoting | Phase::Suspended => {}
             }
             let left = match deadline {
@@ -676,6 +706,19 @@ impl ShardTracker {
         self.lock().finishing_move = false;
     }
 
+    /// `true` while any copy is still converting its local shard files.
+    #[must_use]
+    pub fn is_converting(&self) -> bool {
+        !self.lock().converting.is_empty()
+    }
+
+    /// `true` when the shard is active and neither write-blocked nor converting.
+    #[must_use]
+    pub fn can_begin_write(&self) -> bool {
+        let inner = self.lock();
+        inner.phase == Phase::Active && inner.blocked == 0 && inner.converting.is_empty()
+    }
+
     /// `true` while this node is the active primary of `term`.
     #[must_use]
     pub fn serves_term(&self, term: u64) -> bool {
@@ -708,12 +751,24 @@ impl ShardTracker {
     }
 
     /// Notes the version of the state that holds the `CopyFailed` of `node`, committed after the
-    /// tracker found the copy lost.
-    pub fn failure_committed(&self, node: &NodeId, state_version: u64) {
+    /// tracker found the copy lost. Returns `false` when the tracker already applied a state at or
+    /// past `state_version` while `u64::MAX` still holds the copy out of `in_sync`; the caller
+    /// must re-check whether the copy is still listed in sync and commit `CopyFailed` again.
+    #[must_use]
+    pub fn failure_committed(&self, node: &NodeId, state_version: u64) -> bool {
         let mut inner = self.lock();
-        if let Some(until) = inner.failed.get_mut(node) {
-            *until = state_version;
+        let current_version = inner.state_version;
+        let Some(until) = inner.failed.get_mut(node) else {
+            return true;
+        };
+        if *until != u64::MAX {
+            return true;
         }
+        if current_version != 0 && state_version <= current_version {
+            return false;
+        }
+        *until = state_version;
+        true
     }
 
     /// Copies that the state lists in sync although they missed an operation: the caller commits
@@ -824,9 +879,13 @@ impl ShardTracker {
     /// Counts a copy as failed from now on: it gets no operations and does not hold the global
     /// checkpoint back. The state shows it once `CopyFailed` is committed. Returns the new
     /// global checkpoint when it rose. `state_version` is the version of the state that holds the
-    /// `CopyFailed` change.
+    /// `CopyFailed` change. A stale version already applied by the tracker is ignored so it
+    /// cannot evict a copy that recovered later or reset a newly started recovery.
     pub fn mark_failed(&self, node: &NodeId, state_version: u64) -> Option<i64> {
         let mut inner = self.lock();
+        if inner.state_version != 0 && state_version <= inner.state_version {
+            return None;
+        }
         inner.in_sync.remove(node);
         inner.failed.insert(node.clone(), state_version);
         inner.joining.remove(node);
@@ -861,11 +920,11 @@ impl ShardTracker {
     }
 }
 
-/// The trackers of all indices of this node.
+/// The trackers of all shard units of this node.
 #[derive(Debug)]
 pub struct Trackers {
     me: NodeId,
-    map: RwLock<HashMap<IndexUuid, Arc<ShardTracker>>>,
+    map: RwLock<HashMap<ShardKey, Arc<ShardTracker>>>,
 }
 
 impl Trackers {
@@ -884,56 +943,60 @@ impl Trackers {
         &self.me
     }
 
-    /// The tracker of an index, if there is one.
+    /// The tracker of a shard unit, if there is one.
     #[must_use]
-    pub fn get(&self, uuid: &IndexUuid) -> Option<Arc<ShardTracker>> {
+    pub fn get(&self, key: &ShardKey) -> Option<Arc<ShardTracker>> {
         self.map
             .read()
             .unwrap_or_else(|p| p.into_inner())
-            .get(uuid)
+            .get(key)
             .cloned()
     }
 
-    /// The tracker of an index; made when there is none.
+    /// The tracker of a shard unit; made when there is none.
     #[must_use]
-    pub fn get_or_create(&self, uuid: IndexUuid, name: &str) -> Arc<ShardTracker> {
-        if let Some(found) = self.get(&uuid) {
+    pub fn get_or_create(&self, key: ShardKey, name: &str) -> Arc<ShardTracker> {
+        if let Some(found) = self.get(&key) {
             return found;
         }
         let mut map = self.map.write().unwrap_or_else(|p| p.into_inner());
         Arc::clone(
-            map.entry(uuid)
-                .or_insert_with(|| ShardTracker::new(uuid, name, self.me.clone())),
+            map.entry(key)
+                .or_insert_with(|| ShardTracker::for_shard(key, name, self.me.clone())),
         )
     }
 
-    /// Feeds every tracker with its index in `state` and drops the trackers of indices that are
-    /// gone. Returns the effect for every index of the state in the order of the state.
+    /// Feeds every tracker with its unit in `state` and drops the trackers of units that are
+    /// gone. Returns the effect for every unit tracked on this node.
     pub fn apply_state(&self, state: &ClusterState) -> Vec<(Arc<ShardTracker>, StateEffect)> {
         let mut effects = Vec::new();
+        let mut live = HashSet::new();
         for meta in state.indices.values() {
-            let alloc = &meta.allocation;
-            let known = self.get(&meta.uuid);
-            // An index that this node has nothing to do with needs no tracker.
-            if known.is_none() && alloc.primary.as_ref() != Some(&self.me) {
-                continue;
+            for (unit, alloc) in meta.unit_allocations() {
+                let key = ShardKey::new(meta.uuid, unit);
+                live.insert(key);
+                let known = self.get(&key);
+                // A unit that this node has nothing to do with needs no tracker.
+                if known.is_none() && alloc.primary.as_ref() != Some(&self.me) {
+                    continue;
+                }
+                let tracker = known.unwrap_or_else(|| self.get_or_create(key, &meta.name));
+                let effect = tracker.apply_state(alloc, state.state_version);
+                effects.push((tracker, effect));
             }
-            let tracker = known.unwrap_or_else(|| self.get_or_create(meta.uuid, &meta.name));
-            let effect = tracker.apply_state(alloc, state.state_version);
-            effects.push((tracker, effect));
         }
         let mut gone = Vec::new();
         self.map
             .write()
             .unwrap_or_else(|p| p.into_inner())
-            .retain(|uuid, tracker| {
-                let kept = state.indices.contains_key(uuid);
+            .retain(|key, tracker| {
+                let kept = live.contains(key);
                 if !kept {
                     gone.push(Arc::clone(tracker));
                 }
                 kept
             });
-        // Whoever still holds a tracker of a deleted index (a waiting write, a source of a
+        // Whoever still holds a tracker of a deleted unit (a waiting write, a source of a
         // recovery) must see that the node is no primary of it any more.
         for tracker in gone {
             tracker.retire();
@@ -979,7 +1042,8 @@ mod tests {
     #[test]
     fn the_tracker_of_a_deleted_index_goes_idle_for_whoever_still_holds_it() {
         let trackers = Trackers::new(node("a"));
-        let held = trackers.get_or_create(uuid(), "logs");
+        let key = ShardKey::whole(uuid());
+        let held = trackers.get_or_create(key, "logs");
         held.apply_state(&alloc(2, "a", &["a", "b"], &["c"]), 5);
         held.activate(2, &alloc(2, "a", &["a", "b"], &["c"]), 5, 10, 10)
             .expect("activate");
@@ -987,7 +1051,7 @@ mod tests {
         assert_eq!(held.phase(), Phase::Active);
         let state = ClusterState::empty(IndexUuid::from_bytes([1; 16]), "c");
         assert!(trackers.apply_state(&state).is_empty());
-        assert!(trackers.get(&uuid()).is_none());
+        assert!(trackers.get(&key).is_none());
         assert_eq!(held.phase(), Phase::Idle);
         assert!(held.recovering_copies().is_empty());
         assert_eq!(
@@ -1341,17 +1405,265 @@ mod tests {
                 settings: quorix_common::IndexSettings::default(),
                 mapping: Default::default(),
                 shards: Vec::new(),
+                primary_terms: Vec::new(),
             })
             .expect("create")
             .next_state;
         // No node is registered, so nothing is primary here.
+        let key = ShardKey::whole(index);
         assert!(trackers.apply_state(&state).is_empty());
-        assert!(trackers.get(&index).is_none());
-        let tracker = trackers.get_or_create(index, "logs");
+        assert!(trackers.get(&key).is_none());
+        let tracker = trackers.get_or_create(key, "logs");
         assert_eq!(tracker.name(), "logs");
-        assert!(trackers.get(&index).is_some());
+        assert!(trackers.get(&key).is_some());
         let empty = ClusterState::empty(IndexUuid::from_bytes([1; 16]), "c");
         trackers.apply_state(&empty);
-        assert!(trackers.get(&index).is_none());
+        assert!(trackers.get(&key).is_none());
+    }
+
+    #[test]
+    fn shards_of_one_index_track_primaries_terms_and_checkpoints_independently() {
+        let index = uuid();
+        let s0 = ShardKey::new(index, 0);
+        let s1 = ShardKey::new(index, 1);
+        let mut state = ClusterState::empty(IndexUuid::from_bytes([1; 16]), "c");
+        let meta = std::sync::Arc::new(quorix_common::IndexMetadata {
+            uuid: index,
+            name: "split".to_owned(),
+            settings: quorix_common::IndexSettings::new(2, 1),
+            mapping: Default::default(),
+            shards: std::sync::Arc::from([]),
+            allocation: alloc(1, "a", &["a", "b"], &[]),
+            shard_allocations: vec![alloc(1, "b", &["b", "a"], &[])],
+        });
+        std::sync::Arc::make_mut(&mut state.indices).insert(index, meta);
+        std::sync::Arc::make_mut(&mut state.indices_by_name).insert("split".to_owned(), index);
+        state.state_version = 1;
+
+        let trackers_a = Trackers::new(node("a"));
+        let trackers_b = Trackers::new(node("b"));
+        let eff_a = trackers_a.apply_state(&state);
+        let eff_b = trackers_b.apply_state(&state);
+        assert_eq!(eff_a.len(), 1);
+        assert_eq!(eff_a[0].0.key(), s0);
+        assert_eq!(eff_a[0].1, StateEffect::NeedsPromotion { term: 1 });
+        assert_eq!(eff_b.len(), 1);
+        assert_eq!(eff_b[0].0.key(), s1);
+        assert_eq!(eff_b[0].1, StateEffect::NeedsPromotion { term: 1 });
+
+        let t0 = trackers_a.get(&s0).expect("s0");
+        t0.activate(1, &alloc(1, "a", &["a", "b"], &[]), 1, 5, 5)
+            .expect("activate s0");
+        let t1 = trackers_b.get(&s1).expect("s1");
+        t1.activate(1, &alloc(1, "b", &["b", "a"], &[]), 1, 20, 20)
+            .expect("activate s1");
+
+        // Blocking writes on shard 0 does not block writes on shard 1.
+        let block0 = t0.block_writes();
+        assert!(t0.begin_write(Duration::ZERO).is_err());
+        assert!(t1.begin_write(Duration::ZERO).is_ok());
+        drop(block0);
+
+        // Promoting shard 0 on node b raises only shard 0's term; shard 1 stays term 1.
+        let mut next = state.clone();
+        let meta = std::sync::Arc::make_mut(
+            std::sync::Arc::make_mut(&mut next.indices)
+                .get_mut(&index)
+                .expect("meta"),
+        );
+        meta.allocation = alloc(2, "b", &["b", "c"], &[]);
+        next.state_version = 2;
+
+        let eff_a = trackers_a.apply_state(&next);
+        assert_eq!(eff_a[0].0.key(), s0);
+        assert_eq!(eff_a[0].1, StateEffect::Deposed);
+        let eff_b = trackers_b.apply_state(&next);
+        let s0_eff = eff_b.iter().find(|(t, _)| t.key() == s0).expect("s0").1;
+        let s1_eff = eff_b.iter().find(|(t, _)| t.key() == s1).expect("s1").1;
+        assert_eq!(s0_eff, StateEffect::NeedsPromotion { term: 2 });
+        assert_eq!(
+            s1_eff,
+            StateEffect::Updated {
+                global_checkpoint: None
+            }
+        );
+        assert_eq!(t1.term(), 1);
+    }
+
+    #[test]
+    fn losing_a_node_removes_only_its_copies_per_shard() {
+        let index = uuid();
+        let mut state = ClusterState::empty(IndexUuid::from_bytes([1; 16]), "c");
+        let node_desc = |name: &str| quorix_common::ClusterNode {
+            id: node(name),
+            raft_id: quorix_common::ClusterNode::raft_id_for(&node(name)),
+            name: name.to_owned(),
+            control_addr: format!("{name}:9300"),
+            data_addr: format!("{name}:9301"),
+            http_addr: format!("{name}:9200"),
+            roles: vec!["data".to_owned(), "cluster_manager".to_owned()],
+            version: "3.10.1".to_owned(),
+            attributes: Default::default(),
+            present: true,
+            placement_version: quorix_common::SHARD_PLACEMENT_VERSION,
+            process_id: format!("{name}-1"),
+        };
+        for name in ["a", "b", "c"] {
+            state = state
+                .apply_delta_pure(quorix_common::ClusterStateDelta::NodeJoined {
+                    node: node_desc(name),
+                })
+                .expect("join")
+                .next_state;
+        }
+        state = state
+            .apply_delta_pure(quorix_common::ClusterStateDelta::SetPlacementVersion {
+                version: quorix_common::PLACEMENT_VERSION,
+                nodes: vec![node("a"), node("b"), node("c")],
+            })
+            .expect("v1")
+            .next_state;
+        for name in ["a", "b", "c"] {
+            state = state
+                .apply_delta_pure(quorix_common::ClusterStateDelta::NodeJoined {
+                    node: node_desc(name),
+                })
+                .expect("rejoin")
+                .next_state;
+        }
+        state = state
+            .apply_delta_pure(quorix_common::ClusterStateDelta::SetPlacementVersion {
+                version: quorix_common::SHARD_PLACEMENT_VERSION,
+                nodes: vec![node("a"), node("b"), node("c")],
+            })
+            .expect("v2")
+            .next_state;
+        let meta = std::sync::Arc::new(quorix_common::IndexMetadata {
+            uuid: index,
+            name: "split".to_owned(),
+            settings: quorix_common::IndexSettings::new(2, 1),
+            mapping: Default::default(),
+            shards: std::sync::Arc::from([]),
+            allocation: IndexAllocation {
+                wanted: vec![node("a"), node("b")],
+                ..alloc(1, "a", &["a", "b"], &[])
+            },
+            shard_allocations: vec![IndexAllocation {
+                wanted: vec![node("b"), node("c")],
+                ..alloc(1, "c", &["c", "b"], &[])
+            }],
+        });
+        std::sync::Arc::make_mut(&mut state.indices).insert(index, meta);
+        state.state_version += 1;
+
+        let after = state
+            .apply_delta_pure(quorix_common::ClusterStateDelta::NodeLeft { node_id: node("a") })
+            .expect("leave a")
+            .next_state;
+        let meta = after.index_by_uuid(&index).expect("meta");
+        assert_eq!(meta.allocation.primary, Some(node("b")));
+        assert_eq!(meta.allocation.primary_term, 2);
+        assert_eq!(meta.allocation.in_sync, vec![node("b")]);
+        // Shard 1 did not live on node a: untouched.
+        assert_eq!(meta.shard_allocations[0].primary, Some(node("c")));
+        assert_eq!(meta.shard_allocations[0].primary_term, 1);
+        assert_eq!(
+            meta.shard_allocations[0].in_sync,
+            vec![node("c"), node("b")]
+        );
+    }
+
+    #[test]
+    fn global_checkpoint_does_not_rise_while_not_active() {
+        let tracker = ShardTracker::new(IndexUuid::from_bytes([9; 16]), "ta", node("a"));
+        let term1 = alloc(1, "a", &["a", "b"], &[]);
+        tracker.apply_state(&term1, 1);
+        tracker.activate(1, &term1, 1, 10, 10).expect("activate 1");
+        tracker.record_checkpoint(&node("b"), 10);
+        assert_eq!(tracker.global_checkpoint(), 10);
+
+        // Entering Promoting clears `in_sync`; lingering writes or reports must not advance
+        // the global checkpoint past what copy `b` holds.
+        let term2 = alloc(2, "a", &["a", "b"], &[]);
+        assert_eq!(
+            tracker.apply_state(&term2, 2),
+            StateEffect::NeedsPromotion { term: 2 }
+        );
+        assert_eq!(tracker.phase(), Phase::Promoting);
+        assert_eq!(tracker.record_primary_checkpoint(15), None);
+        assert_eq!(tracker.record_checkpoint(&node("b"), 15), None);
+        assert_eq!(tracker.mark_failed(&node("b"), 2), None);
+        assert_eq!(tracker.global_checkpoint(), 10);
+
+        // Activating term 2 with `b` still at 10 keeps `b` in sync and global at 10.
+        tracker.activate(2, &term2, 2, 15, 10).expect("activate 2");
+        assert_eq!(tracker.record_checkpoint(&node("b"), 10), None);
+        assert_eq!(tracker.global_checkpoint(), 10);
+        assert_eq!(tracker.in_sync_copies(), vec![(node("b"), 10)]);
+
+        // Suspended and Idle must not raise global either.
+        tracker.suspend();
+        assert_eq!(tracker.phase(), Phase::Suspended);
+        assert_eq!(tracker.record_primary_checkpoint(20), None);
+        assert_eq!(tracker.record_checkpoint(&node("b"), 20), None);
+        assert_eq!(tracker.mark_failed(&node("b"), 3), None);
+        assert_eq!(tracker.global_checkpoint(), 10);
+
+        tracker.retire();
+        assert_eq!(tracker.phase(), Phase::Idle);
+        assert_eq!(tracker.record_primary_checkpoint(25), None);
+        assert_eq!(tracker.global_checkpoint(), 10);
+    }
+
+    #[test]
+    fn stale_mark_failed_does_not_evict_recovered_copy_or_reset_started_recovery() {
+        let tracker = active(&["a", "b"], &[]);
+        tracker.record_primary_checkpoint(20);
+        // CopyStarted already moved `b` back into `in_sync` at state_version 8.
+        tracker.apply_state(&alloc(2, "a", &["a", "b"], &[]), 8);
+        assert_eq!(tracker.mark_failed(&node("b"), 7), None);
+        assert_eq!(tracker.in_sync_copies(), vec![(node("b"), NO_CHECKPOINT)]);
+        assert_eq!(tracker.global_checkpoint(), 10);
+
+        // At equal state_version (7), a stale failure must not reset a Started/joining recovery.
+        let rec = active(&["a"], &["b"]);
+        rec.apply_state(&alloc(2, "a", &["a"], &["b"]), 7);
+        rec.add_recovering_target(&node("b")).expect("start");
+        rec.record_checkpoint(&node("b"), 14);
+        assert!(rec.begin_join(&node("b"), 2));
+        assert_eq!(rec.mark_failed(&node("b"), 7), None);
+        let recovering = rec.recovering_copies();
+        assert_eq!(recovering.len(), 1);
+        assert_eq!(recovering[0].0, node("b"));
+        assert_eq!(recovering[0].1.phase, RecoveryPhase::Started);
+        assert_eq!(recovering[0].1.local_checkpoint, 14);
+        assert_eq!(rec.targets().joining, vec![node("b")]);
+    }
+
+    #[test]
+    fn stale_failure_committed_preserves_version_and_requests_retry_when_behind() {
+        let tracker = active(&["a", "b"], &[]);
+        tracker.record_primary_checkpoint(20);
+        // Concrete failed version is never overwritten by a later/stale commit report.
+        assert_eq!(tracker.mark_failed(&node("b"), 9), Some(20));
+        assert!(tracker.failure_committed(&node("b"), 7));
+        assert!(!tracker.targets().in_sync.contains(&node("b")));
+        // State version 8 is still below the recorded concrete version 9.
+        tracker.apply_state(&alloc(2, "a", &["a", "b"], &[]), 8);
+        assert!(!tracker.targets().in_sync.contains(&node("b")));
+
+        // With `u64::MAX` held out of `in_sync`, a stale committed version returns false and
+        // leaves `u64::MAX` intact so the caller retries while `b` is still listed in sync.
+        let retry = active(&["a", "b"], &[]);
+        retry.record_primary_checkpoint(20);
+        assert_eq!(retry.mark_failed(&node("b"), u64::MAX), Some(20));
+        retry.apply_state(&alloc(2, "a", &["a", "b"], &[]), 8);
+        assert!(!retry.failure_committed(&node("b"), 7));
+        assert!(!retry.failure_committed(&node("b"), 8));
+        assert!(!retry.targets().in_sync.contains(&node("b")));
+        assert!(retry.failure_committed(&node("b"), 9));
+        // Version 9 clears the held failure once applied.
+        retry.apply_state(&alloc(2, "a", &["a", "b"], &[]), 9);
+        assert!(retry.targets().in_sync.contains(&node("b")));
     }
 }

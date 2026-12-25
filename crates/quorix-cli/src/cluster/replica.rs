@@ -19,16 +19,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use quorix_common::{
-    BreakerKind, IndexUuid, MemoryReservation, QuorixError, QuorixResult, ReplicationFault,
+    BreakerKind, MemoryReservation, QuorixError, QuorixResult, ReplicationFault, ShardKey,
 };
 use quorix_http::{ReplicatedOp, SingleNodeEngine};
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
 use super::core::ClusterCore;
+use super::engine_port::ShardEngineOps;
 use super::repl_wire::{
     ApplyReply, ApplyRequest, CheckpointsReply, CheckpointsRequest, IndexRef, OpsReply, OpsRequest,
-    ops_from_wire, ops_to_wire,
+    ops_from_wire, ops_to_wire, require_shard_for_placement,
 };
 use super::replica_apply::{ApplyJob, EngineApplier, apply_with_state, wait_for_version};
 
@@ -84,11 +85,13 @@ fn bad_request(reason: impl Into<String>) -> QuorixError {
     }
 }
 
-fn index_uuid(index: Option<&IndexRef>) -> QuorixResult<IndexUuid> {
-    index
-        .ok_or_else(|| bad_request("the message names no index"))?
-        .uuid()
-        .map_err(|err| bad_request(err.to_string()))
+fn index_key(index: Option<&IndexRef>, placement_version: u32) -> QuorixResult<ShardKey> {
+    let index = index.ok_or_else(|| bad_request("the message names no index"))?;
+    let key = index
+        .shard_key()
+        .map_err(|err| bad_request(err.to_string()))?;
+    require_shard_for_placement(key, &index.name, placement_version)?;
+    Ok(key)
 }
 
 impl ReplicaService {
@@ -144,8 +147,8 @@ impl ReplicaService {
     }
 
     /// Refuses operations of a term below the one the copy knows, before any waiting.
-    fn refuse_stale(&self, uuid: &IndexUuid, term: u64) -> QuorixResult<()> {
-        match self.engine.checkpoints(uuid) {
+    fn refuse_stale(&self, key: ShardKey, term: u64) -> QuorixResult<()> {
+        match self.engine.shard_checkpoints(key) {
             Ok(known) if known.primary_term > term => Err(QuorixError::Replication {
                 fault: ReplicationFault::StalePrimaryTerm {
                     known: known.primary_term,
@@ -166,19 +169,19 @@ impl ReplicaService {
         request: ApplyRequest,
         deadline: Instant,
     ) -> QuorixResult<ApplyReply> {
-        let uuid = index_uuid(request.index.as_ref())?;
+        let key = index_key(request.index.as_ref(), self.core.state().placement_version)?;
         let ops = ops_from_wire(request.ops).map_err(|err| bad_request(err.to_string()))?;
         let bytes: usize = ops.iter().map(ReplicatedOp::heap_bytes).sum();
         let _held = self.hold(bytes)?;
         wait_for_version(&self.core, request.state_version, deadline).await?;
-        self.refuse_stale(&uuid, request.primary_term)?;
+        self.refuse_stale(key, request.primary_term)?;
         let mut versions = self.core.raft.subscribe_state_version();
         let applied = apply_with_state(
             &self.applier,
             &mut versions,
             Some(&self.slots),
             ApplyJob {
-                uuid,
+                key,
                 term: request.primary_term,
                 ops,
                 refresh: request.refresh,
@@ -202,15 +205,15 @@ impl ReplicaService {
         request: CheckpointsRequest,
         deadline: Instant,
     ) -> QuorixResult<CheckpointsReply> {
-        let uuid = index_uuid(request.index.as_ref())?;
+        let key = index_key(request.index.as_ref(), self.core.state().placement_version)?;
         wait_for_version(&self.core, request.state_version, deadline).await?;
-        self.refuse_stale(&uuid, request.primary_term)?;
+        self.refuse_stale(key, request.primary_term)?;
         let engine = Arc::clone(&self.engine);
         let term = request.primary_term;
         // Raising the term waits for the applies that run; that must not block a worker.
         tokio::task::spawn_blocking(move || {
-            engine.set_primary_term(&uuid, term)?;
-            let now = engine.checkpoints(&uuid)?;
+            engine.shard_set_primary_term(key, term)?;
+            let now = engine.shard_checkpoints(key)?;
             Ok(CheckpointsReply {
                 local_checkpoint: now.local,
                 global_checkpoint: now.global,
@@ -228,15 +231,15 @@ impl ReplicaService {
 
     /// `replica.ops`.
     pub async fn ops(&self, request: OpsRequest, _deadline: Instant) -> QuorixResult<OpsReply> {
-        let uuid = index_uuid(request.index.as_ref())?;
-        self.refuse_stale(&uuid, request.primary_term)?;
+        let key = index_key(request.index.as_ref(), self.core.state().placement_version)?;
+        self.refuse_stale(key, request.primary_term)?;
         let engine = Arc::clone(&self.engine);
         let above = request.above_seq_no;
         let max_bytes = request.max_bytes;
         tokio::task::spawn_blocking(move || {
             let limit =
                 usize::try_from(max_bytes.clamp(1, MAX_OPS_PAGE_BYTES)).unwrap_or(usize::MAX);
-            let (page, more) = engine.ops_page_above(&uuid, above, limit)?;
+            let (page, more) = engine.shard_ops_page_above(key, above, limit)?;
             Ok(OpsReply {
                 ops: ops_to_wire(&page),
                 more,

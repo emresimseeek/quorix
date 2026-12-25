@@ -13,6 +13,8 @@ pub enum SortValue {
     Score(f32),
     /// Shard-global document ordinal (`_doc`).
     Doc(u32),
+    /// Cross-shard document ordinal (`_shard_doc`): `(shard_ordinal << 32) | doc`.
+    ShardDoc(i64),
     /// Signed 64-bit integer (also used for `date` epoch millis).
     I64(i64),
     /// Unsigned 64-bit integer.
@@ -49,6 +51,7 @@ impl Serialize for SortValue {
                 }
             }
             Self::Doc(v) => serializer.serialize_u32(*v),
+            Self::ShardDoc(v) => serializer.serialize_i64(*v),
             Self::I64(v) => serializer.serialize_i64(*v),
             Self::U64(v) => serializer.serialize_u64(*v),
             Self::F64(v) => {

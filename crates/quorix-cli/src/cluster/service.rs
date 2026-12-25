@@ -195,6 +195,19 @@ impl ClusterService for CoreClusterService {
         })
     }
 
+    fn convert_shards(
+        &self,
+        index: &str,
+        on_progress: quorix_http::cluster_service::ConvertProgress,
+    ) -> BoxFuture<'_, QuorixResult<bool>> {
+        let Some(hook) = self.core.convert_hook.get() else {
+            return Box::pin(std::future::ready(Err(QuorixError::ServiceUnavailable {
+                reason: "shard conversion coordinator is not ready yet".to_owned(),
+            })));
+        };
+        hook(index.to_owned(), on_progress)
+    }
+
     fn job_http(
         &self,
         node: Option<&NodeId>,

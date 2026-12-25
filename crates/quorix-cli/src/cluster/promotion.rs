@@ -24,8 +24,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use quorix_common::{
-    ClusterStateDelta, IndexAllocation, IndexUuid, MetadataStore, NodeId, QuorixError,
-    QuorixResult, ReplicationFault,
+    ClusterStateDelta, IndexAllocation, MetadataStore, NodeId, QuorixError, QuorixResult,
+    ReplicationFault, ShardKey,
 };
 use quorix_http::{ReplicatedOp, SingleNodeEngine};
 use tokio::runtime::Handle;
@@ -34,8 +34,12 @@ use tokio::time::Instant;
 
 use super::apply_frames::{ApplyHead, send_frames, split_frames};
 use super::core::ClusterCore;
+use super::engine_port::ShardEngineOps;
+use super::recovery_source::wait_for_no_writes;
 use super::repl_calls::{CopyCallError, call_checkpoints, call_ops};
-use super::repl_wire::{CheckpointsReply, CheckpointsRequest, IndexRef, OpsRequest, ops_from_wire};
+use super::repl_wire::{
+    CheckpointsReply, CheckpointsRequest, OpsRequest, index_ref_for_placement, ops_from_wire,
+};
 use super::replicator::{ReplicationSettings, Replicator};
 use super::resync::{next_page, promoted_checkpoint, start_checkpoint};
 use super::tracker::{Phase, ShardTracker, StateEffect, TrackerRefusal, Trackers};
@@ -93,8 +97,10 @@ pub struct Promoter {
     pub replicator: Arc<Replicator>,
     pub runtime: Handle,
     pub settings: ReplicationSettings,
-    /// The promotion that runs for an index: its term and the way to stop it.
-    running: Mutex<HashMap<IndexUuid, (u64, AbortHandle)>>,
+    /// The promotion that runs for a shard unit: its term and the way to stop it.
+    running: Mutex<HashMap<ShardKey, (u64, AbortHandle)>>,
+    /// Term-raise proposals that heal stuck indices whose commit term exceeds cluster state.
+    raising: Mutex<HashMap<ShardKey, (u64, AbortHandle)>>,
 }
 
 impl Promoter {
@@ -116,21 +122,31 @@ impl Promoter {
             runtime,
             settings,
             running: Mutex::new(HashMap::new()),
+            raising: Mutex::new(HashMap::new()),
         })
     }
 
     /// Reacts to what a new state meant for each tracker: starts a promotion task for every
-    /// [`StateEffect::NeedsPromotion`] (a task for an index runs once at a time; a newer term
-    /// replaces it), and ends the writes of an index with [`StateEffect::Deposed`]. Called by
+    /// [`StateEffect::NeedsPromotion`] (a task for a shard runs once at a time; a newer term
+    /// replaces it), and ends the writes of a shard with [`StateEffect::Deposed`]. Called by
     /// the follower of the cluster state after the engine applied the state.
     pub fn on_effects(self: &Arc<Self>, effects: Vec<(Arc<ShardTracker>, StateEffect)>) {
         for (tracker, effect) in effects {
             match effect {
                 StateEffect::NeedsPromotion { term } => self.start(&tracker, term),
-                StateEffect::Deposed => self.stop(&tracker.uuid()),
+                StateEffect::Deposed => self.stop(&tracker.key()),
                 StateEffect::Updated { global_checkpoint } => {
                     if let Some(global) = global_checkpoint {
-                        let _ = self.engine.set_global_checkpoint(&tracker.uuid(), global);
+                        let _ = self
+                            .engine
+                            .shard_set_global_checkpoint(tracker.key(), global);
+                    }
+                    if self.core.state().placement_version
+                        >= quorix_common::PRIMARY_TERM_PLACEMENT_VERSION
+                        && let Ok(own) = self.engine.shard_checkpoints(tracker.key())
+                        && own.primary_term > tracker.term()
+                    {
+                        self.start_term_raise(&tracker, own.primary_term);
                     }
                     self.replicator.spawn_stale_failures(&tracker);
                     self.replicator.spawn_checkpoint_sync(&tracker);
@@ -141,14 +157,14 @@ impl Promoter {
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<IndexUuid, (u64, AbortHandle)>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<ShardKey, (u64, AbortHandle)>> {
         self.running.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     fn start(self: &Arc<Self>, tracker: &Arc<ShardTracker>, term: u64) {
-        let uuid = tracker.uuid();
+        let key = tracker.key();
         let mut running = self.lock();
-        if let Some((running_term, handle)) = running.get(&uuid) {
+        if let Some((running_term, handle)) = running.get(&key) {
             if *running_term >= term && !handle.is_finished() {
                 return;
             }
@@ -159,19 +175,86 @@ impl Promoter {
         let task = self.runtime.spawn(async move {
             this.run(&tracker, term).await;
         });
-        running.insert(uuid, (term, task.abort_handle()));
+        running.insert(key, (term, task.abort_handle()));
     }
 
-    fn stop(&self, uuid: &IndexUuid) {
-        if let Some((_, handle)) = self.lock().remove(uuid) {
+    fn stop(&self, key: &ShardKey) {
+        if let Some((_, handle)) = self.lock().remove(key) {
+            handle.abort();
+        }
+        if let Some((_, handle)) = self
+            .raising
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(key)
+        {
             handle.abort();
         }
     }
 
-    fn forget(&self, uuid: &IndexUuid, term: u64) {
+    fn start_term_raise(self: &Arc<Self>, tracker: &Arc<ShardTracker>, target_term: u64) {
+        let key = tracker.key();
+        let mut raising = self.raising.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((running_term, handle)) = raising.get(&key) {
+            if *running_term >= target_term && !handle.is_finished() {
+                return;
+            }
+            handle.abort();
+        }
+        let this = Arc::clone(self);
+        let tracker = Arc::clone(tracker);
+        let task = self.runtime.spawn(async move {
+            let mut pause = RETRY_FIRST;
+            while tracker.phase() == Phase::Active
+                && tracker.term() < target_term
+                && !this.core.is_shutting_down()
+                && this.core.state().placement_version
+                    >= quorix_common::PRIMARY_TERM_PLACEMENT_VERSION
+            {
+                match this.propose_term_raise(key, target_term).await {
+                    Ok(()) => break,
+                    Err(err) => {
+                        this.core.logger.warn(
+                            "promotion",
+                            "raise_term_failed",
+                            &[
+                                ("index", tracker.name()),
+                                ("shard", &key.shard.to_string()),
+                                ("target_term", &target_term.to_string()),
+                                ("error", &err.to_string()),
+                            ],
+                        );
+                        tokio::time::sleep(pause).await;
+                        pause = (pause * 2).min(RETRY_LONGEST);
+                    }
+                }
+            }
+            let mut raising = this.raising.lock().unwrap_or_else(|p| p.into_inner());
+            if raising.get(&key).is_some_and(|(t, _)| *t == target_term) {
+                raising.remove(&key);
+            }
+        });
+        raising.insert(key, (target_term, task.abort_handle()));
+    }
+
+    async fn propose_term_raise(&self, key: ShardKey, target_term: u64) -> QuorixResult<()> {
+        let delta = ClusterStateDelta::RaisePrimaryTerm {
+            index_uuid: key.uuid,
+            shard: key.shard,
+            node_id: self.core.node_id.clone(),
+            primary_term: target_term,
+        };
+        self.core
+            .raft
+            .apply_delta_at_leader(delta, &self.core.forwarder, self.settings.copy_call_timeout)
+            .await
+            .map(|_| ())
+    }
+
+    fn forget(&self, key: &ShardKey, term: u64) {
         let mut running = self.lock();
-        if running.get(uuid).is_some_and(|(t, _)| *t == term) {
-            running.remove(uuid);
+        if running.get(key).is_some_and(|(t, _)| *t == term) {
+            running.remove(key);
         }
     }
 
@@ -216,7 +299,7 @@ impl Promoter {
                 }
             }
         }
-        self.forget(&tracker.uuid(), term);
+        self.forget(&tracker.key(), term);
     }
 
     fn joined(&self) -> bool {
@@ -231,7 +314,11 @@ impl Promoter {
         tracker.phase() == Phase::Promoting
             && tracker.wanted_term() == term
             && !self.core.is_shutting_down()
-            && self.core.state().index_by_uuid(&tracker.uuid()).is_some()
+            && self
+                .core
+                .state()
+                .index_by_uuid(&tracker.uuid())
+                .is_some_and(|meta| meta.unit_allocation(tracker.shard()).is_some())
     }
 
     /// Runs the promotion of `tracker` for `term` and activates the tracker at its end.
@@ -240,20 +327,65 @@ impl Promoter {
         tracker: &Arc<ShardTracker>,
         term: u64,
     ) -> QuorixResult<PromotionOutcome> {
-        let uuid = tracker.uuid();
-        let (alloc, version) = self.allocation(&uuid, term)?;
-        self.with_engine(move |engine| engine.set_primary_term(&uuid, term))
+        let key = tracker.key();
+        let (alloc, version) = self.allocation(key, term)?;
+        // Wait until this node finishes converting its local shard files before touching unit > 0.
+        if alloc.converting.contains(&self.core.node_id) {
+            return Err(QuorixError::IllegalState {
+                reason: format!(
+                    "cannot promote [{}][{}] while this node is converting its shard files",
+                    tracker.name(),
+                    key.shard
+                ),
+            });
+        }
+        // Drain writes admitted under the previous term before raising the shard term, closing
+        // gaps, or resending operations; otherwise a lingering write can land in the local WAL
+        // after `resend` reads `retained` and fail replication with `active_targets() == None`,
+        // leaving a permanent sequence-number hole on the replicas.
+        let drain_deadline = Instant::now() + self.settings.copy_call_timeout;
+        if !wait_for_no_writes(tracker, drain_deadline).await {
+            return Err(QuorixError::Timeout {
+                reason: format!(
+                    "in-flight writes on [{}][{}] did not drain before promotion to term [{term}]",
+                    tracker.name(),
+                    key.shard
+                ),
+            });
+        }
+        // A copy restored by an older version can carry a commit term above cluster state.
+        // Raise cluster state first so primary writes and replicas agree on the term.
+        if let Ok(own) = self
+            .with_engine(move |engine| engine.shard_checkpoints(key))
+            .await
+            && own.primary_term > term
+            && self.core.state().placement_version >= quorix_common::PRIMARY_TERM_PLACEMENT_VERSION
+        {
+            self.core.logger.info(
+                "promotion",
+                "raising_primary_term",
+                &[
+                    ("index", tracker.name()),
+                    ("shard", &key.shard.to_string()),
+                    ("state_term", &term.to_string()),
+                    ("copy_term", &own.primary_term.to_string()),
+                ],
+            );
+            self.propose_term_raise(key, own.primary_term).await?;
+            return Err(superseded(tracker.name()));
+        }
+        self.with_engine(move |engine| engine.shard_set_primary_term(key, term))
             .await?;
         let mut failed: Vec<(NodeId, QuorixError)> = Vec::new();
 
         // 2. The other in-sync copies: checkpoints first, which also raises their term.
         let own = self
-            .with_engine(move |engine| engine.checkpoints(&uuid))
+            .with_engine(move |engine| engine.shard_checkpoints(key))
             .await?;
         let others: Vec<NodeId> = alloc
             .in_sync
             .iter()
-            .filter(|node| **node != self.core.node_id)
+            .filter(|node| **node != self.core.node_id && !alloc.converting.contains(node))
             .cloned()
             .collect();
         let (mut survivors, unreachable) = self
@@ -284,10 +416,10 @@ impl Promoter {
         survivors.retain(|(node, _)| !broken.contains(node));
 
         // 3. Close the holes, then give every copy what it lacks.
-        self.with_engine(move |engine| engine.fill_gaps(&uuid, term))
+        self.with_engine(move |engine| engine.shard_fill_gaps(key, term))
             .await?;
         let mine = self
-            .with_engine(move |engine| engine.checkpoints(&uuid))
+            .with_engine(move |engine| engine.shard_checkpoints(key))
             .await?;
         let (reached, resent, lagging) = self
             .resend(tracker, &survivors, term, version, started_from)
@@ -298,7 +430,7 @@ impl Promoter {
         // that began before are refused from now on: this node may have forgotten that it
         // proposed their `CopyStarted` (a restart in the same term).
         self.renew_recoveries(tracker, term).await?;
-        let failed_nodes = self.commit_failures(&uuid, term, &failed).await?;
+        let failed_nodes = self.commit_failures(key, term, &failed).await?;
         let copy_locals: Vec<i64> = reached.iter().map(|copy| copy.local).collect();
         let global = promoted_checkpoint(started_from, mine.local, &copy_locals);
         self.activate(tracker, term, &failed_nodes, mine.local, global, &reached)
@@ -314,17 +446,24 @@ impl Promoter {
         })
     }
 
-    /// The allocation of the index in the applied state, when it still names this node primary
-    /// for `term`.
-    fn allocation(&self, uuid: &IndexUuid, term: u64) -> QuorixResult<(IndexAllocation, u64)> {
+    /// The allocation of the shard unit in the applied state, when it still names this node
+    /// primary for `term`.
+    fn allocation(&self, key: ShardKey, term: u64) -> QuorixResult<(IndexAllocation, u64)> {
         let state = self.core.state();
         let meta = state
-            .index_by_uuid(uuid)
+            .index_by_uuid(&key.uuid)
             .ok_or_else(|| QuorixError::IndexNotFound {
-                index: uuid.to_string(),
-                index_uuid: Some(uuid.to_string()),
+                index: key.uuid.to_string(),
+                index_uuid: Some(key.uuid.to_string()),
             })?;
-        let alloc = &meta.allocation;
+        let alloc =
+            meta.unit_allocation(key.shard)
+                .ok_or_else(|| QuorixError::IllegalArgument {
+                    reason: format!(
+                        "shard [{}] does not exist in index [{}]",
+                        key.shard, meta.name
+                    ),
+                })?;
         if alloc.primary.as_ref() != Some(&self.core.node_id) || alloc.primary_term != term {
             return Err(superseded(&meta.name));
         }
@@ -351,8 +490,13 @@ impl Promoter {
         term: u64,
         version: u64,
     ) -> QuorixResult<(Vec<(NodeId, CheckpointsReply)>, Vec<(NodeId, QuorixError)>)> {
+        let index = index_ref_for_placement(
+            tracker.key(),
+            tracker.name(),
+            self.core.state().placement_version,
+        )?;
         let request = Arc::new(CheckpointsRequest {
-            index: Some(IndexRef::new(&tracker.uuid(), tracker.name())),
+            index: Some(index),
             primary_term: term,
             state_version: version,
             sender: self.core.node_id.to_string(),
@@ -392,9 +536,15 @@ impl Promoter {
         above: i64,
     ) -> Result<(), Pull> {
         let mut cursor = above;
+        let index = index_ref_for_placement(
+            tracker.key(),
+            tracker.name(),
+            self.core.state().placement_version,
+        )
+        .map_err(Pull::Local)?;
         loop {
             let request = OpsRequest {
-                index: Some(IndexRef::new(&tracker.uuid(), tracker.name())),
+                index: Some(index.clone()),
                 primary_term: term,
                 above_seq_no: cursor,
                 max_bytes: OPS_PAGE_BYTES,
@@ -417,7 +567,7 @@ impl Promoter {
                 .map_err(|err| Pull::Copy(QuorixError::IllegalState { reason: err.reason }))?;
             let next = next_page(cursor, &ops, reply.more).map_err(Pull::Copy)?;
             if !ops.is_empty() {
-                self.apply_here(&tracker.uuid(), term, ops)
+                self.apply_here(tracker.key(), term, ops)
                     .await
                     .map_err(Pull::Local)?;
             }
@@ -432,16 +582,16 @@ impl Promoter {
     /// next state, up to the time of a call to a copy.
     async fn apply_here(
         &self,
-        uuid: &IndexUuid,
+        key: ShardKey,
         term: u64,
         ops: Vec<ReplicatedOp>,
     ) -> QuorixResult<()> {
         let mut versions = self.core.raft.subscribe();
         let deadline = Instant::now() + self.settings.copy_call_timeout;
         loop {
-            let (engine, uuid, batch) = (Arc::clone(&self.engine), *uuid, ops.clone());
+            let (engine, batch) = (Arc::clone(&self.engine), ops.clone());
             let applied = tokio::task::spawn_blocking(move || {
-                engine.apply_replicated_ops(&uuid, term, batch, false)
+                engine.shard_apply_replicated_ops(key, term, batch, false)
             })
             .await
             .map_err(join_error)?;
@@ -469,13 +619,17 @@ impl Promoter {
         version: u64,
         started_from: i64,
     ) -> QuorixResult<(Vec<Survivor>, usize, Vec<(NodeId, QuorixError)>)> {
-        let uuid = tracker.uuid();
+        let key = tracker.key();
         let mut failed = Vec::new();
         let mut reached = Vec::new();
         let mut set = JoinSet::new();
         let mut resent = 0usize;
         let head = Arc::new(ApplyHead {
-            index: IndexRef::new(&uuid, tracker.name()),
+            index: index_ref_for_placement(
+                key,
+                tracker.name(),
+                self.core.state().placement_version,
+            )?,
             primary_term: term,
             state_version: version,
             global_checkpoint: started_from,
@@ -485,7 +639,7 @@ impl Promoter {
         for (node, reply) in copies {
             let local = reply.local_checkpoint;
             let ops = self
-                .with_engine(move |engine| engine.ops_above(&uuid, local))
+                .with_engine(move |engine| engine.shard_ops_above(key, local))
                 .await;
             let ops = match ops {
                 Ok(ops) => ops,
@@ -535,16 +689,17 @@ impl Promoter {
         Ok((reached, resent, failed))
     }
 
-    /// Lists the recovering copies of the index anew and waits until this node sees it.
+    /// Lists the recovering copies of the shard anew and waits until this node sees it.
     async fn renew_recoveries(&self, tracker: &ShardTracker, term: u64) -> QuorixResult<()> {
-        let uuid = tracker.uuid();
+        let key = tracker.key();
         // Also when this state lists no recovering copy: it may lag behind, and the answer
         // brings it at least up to the change.
         if self.core.state().placement_version == 0 {
             return Ok(());
         }
         let delta = ClusterStateDelta::RenewRecoveries {
-            index_uuid: uuid,
+            index_uuid: key.uuid,
+            shard: key.shard,
             primary_term: term,
         };
         let outcome = self
@@ -564,7 +719,7 @@ impl Promoter {
     /// result. Returns the nodes.
     async fn commit_failures(
         &self,
-        uuid: &IndexUuid,
+        key: ShardKey,
         term: u64,
         failed: &[(NodeId, QuorixError)],
     ) -> QuorixResult<Vec<NodeId>> {
@@ -576,14 +731,15 @@ impl Promoter {
                 "promotion",
                 "copy_failed",
                 &[
-                    ("index", &uuid.to_string()),
+                    ("index", &key.uuid.to_string()),
+                    ("shard", &key.shard.to_string()),
                     ("node", node.as_str()),
                     ("error", &error.to_string()),
                 ],
             );
             let version = self
                 .replicator
-                .commit_copy_failed_at(*uuid, node, term, deadline)
+                .commit_copy_failed_at(key, node, term, deadline)
                 .await?;
             newest = newest.max(version);
             nodes.push(node.clone());
@@ -609,7 +765,7 @@ impl Promoter {
     ) -> QuorixResult<()> {
         let mut versions = self.core.raft.subscribe();
         for _ in 0..ACTIVATE_TRIES {
-            let (mut alloc, version) = self.allocation(&tracker.uuid(), term)?;
+            let (mut alloc, version) = self.allocation(tracker.key(), term)?;
             // A failure that the state does not show yet must not bring the copy back.
             alloc.in_sync.retain(|node| !failed.contains(node));
             // A copy that became in sync between step 1 and `renew_recoveries` was never checked
@@ -643,7 +799,10 @@ fn has_unchecked_copy(
     failed: &[NodeId],
 ) -> bool {
     alloc.in_sync.iter().any(|node| {
-        node != me && !failed.contains(node) && !reached.iter().any(|copy| copy.node == *node)
+        node != me
+            && !alloc.converting.contains(node)
+            && !failed.contains(node)
+            && !reached.iter().any(|copy| copy.node == *node)
     })
 }
 
@@ -704,5 +863,38 @@ mod tests {
             },
         ];
         assert!(!has_unchecked_copy(&alloc, &me, &both, &[]));
+
+        let converting = IndexAllocation {
+            converting: vec![node("c")],
+            ..alloc
+        };
+        assert!(!has_unchecked_copy(&converting, &me, &reached, &[]));
+    }
+
+    #[tokio::test]
+    async fn wait_for_no_writes_blocks_until_in_flight_write_finishes() {
+        let tracker = ShardTracker::new(
+            quorix_common::IndexUuid::from_bytes([1; 16]),
+            "logs",
+            node("a"),
+        );
+        let alloc = IndexAllocation {
+            primary_term: 1,
+            primary: Some(node("a")),
+            in_sync: vec![node("a")],
+            ..IndexAllocation::default()
+        };
+        tracker.apply_state(&alloc, 1);
+        tracker.activate(1, &alloc, 1, -1, -1).expect("activate");
+        let guard = tracker.begin_write(Duration::ZERO).expect("begin write");
+
+        let waiter_tracker = Arc::clone(&tracker);
+        let waiter = tokio::spawn(async move {
+            wait_for_no_writes(&waiter_tracker, Instant::now() + Duration::from_secs(5)).await
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished(), "must wait while WriteGuard is held");
+        drop(guard);
+        assert!(waiter.await.expect("join"));
     }
 }

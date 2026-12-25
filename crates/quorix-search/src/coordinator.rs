@@ -1099,6 +1099,8 @@ impl LocalSearchCoordinator {
                 ))
             });
 
+            let group_base_offset = offsets.first().copied().unwrap_or(0);
+            let shard_ordinal = request.shard_ordinal;
             let mut timed_out = false;
             let per_seg_results = if segments.len() <= 1 {
                 let mut out = Vec::with_capacity(segments.len());
@@ -1106,6 +1108,8 @@ impl LocalSearchCoordinator {
                     let result = eval_single_segment_sorted(
                         seg_idx,
                         offsets[seg_idx],
+                        group_base_offset,
+                        shard_ordinal,
                         seg.as_ref(),
                         &plan,
                         &sort_specs,
@@ -1139,6 +1143,8 @@ impl LocalSearchCoordinator {
                     eval_single_segment_sorted(
                         seg_idx,
                         offsets[seg_idx],
+                        group_base_offset,
+                        shard_ordinal,
                         segments[seg_idx].as_ref(),
                         &plan,
                         &sort_specs,
@@ -1183,6 +1189,8 @@ impl LocalSearchCoordinator {
                         eval_single_segment_sorted(
                             seg_idx,
                             seg_offset,
+                            group_base_offset,
+                            shard_ordinal,
                             seg_arc.as_ref(),
                             &plan_arc,
                             &sort_arc,
@@ -3181,6 +3189,8 @@ fn primitive_heap_result(
 fn eval_single_segment_sorted<'a>(
     seg_idx: usize,
     seg_doc_offset: u32,
+    group_base_offset: u32,
+    shard_ordinal: u32,
     segment: &'a dyn SegmentReader,
     plan: &PreparedShardPlan,
     sort_specs: &'a [SortSpec],
@@ -3294,6 +3304,8 @@ fn eval_single_segment_sorted<'a>(
             extract_window_sort_keys_deferring_ids(
                 segment,
                 seg_doc_offset,
+                group_base_offset,
+                shard_ordinal,
                 base_doc,
                 &effective_mask,
                 sort_specs,

@@ -6,7 +6,7 @@
 //! them and the merge. The calls between the nodes are made by the cluster side.
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,9 @@ use crate::aggs_over_nodes::AggsReply;
 pub const STEP_HEADER: &str = "x-quorix-search-step";
 /// Header with the id of the node that asks. The receiving node sets it from the connection.
 pub const PEER_HEADER: &str = "x-quorix-peer-node";
+/// Header carrying selected physical shard units per split index for non-step node calls
+/// (stripped from all external requests).
+pub const UNITS_HEADER: &str = "x-quorix-search-units";
 
 /// Contexts that a node holds at the same time. Each one keeps segments alive.
 pub const MAX_CONTEXTS: usize = 1024;
@@ -48,6 +51,19 @@ pub struct QueryStep {
     /// running any search pipeline).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hybrid_fetch_depth: Option<usize>,
+    /// Specific physical shard units to search per split index (omitted for whole indices).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub units: BTreeMap<String, Vec<u32>>,
+    /// Base `_shard_doc` ordinal per index (omitted when all bases are 0).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shard_bases: BTreeMap<String, u32>,
+    /// Full searched shard list per split index when a query contains `slice` (omitted otherwise).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub slice_shards: BTreeMap<String, Vec<u32>>,
+    /// Total shard count of the whole search request across all nodes (omitted when it equals
+    /// the receiving node's own shard count).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_shards: Option<u32>,
 }
 
 /// Fields and terms whose statistics must be aggregated across nodes for `dfs_query_then_fetch`.
@@ -73,6 +89,10 @@ pub struct DfsStep {
     /// Present only on a follow-up fill round to collect fields/terms discovered on other nodes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill: Option<DfsNeeds>,
+    /// Specific physical shard units to collect DFS stats from per split index (omitted for whole
+    /// indices).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub units: BTreeMap<String, Vec<u32>>,
 }
 
 /// What the DFS step of one node collected.
@@ -117,6 +137,8 @@ pub enum WireValue {
     S(u32),
     /// Document number.
     D(u32),
+    /// Cross-shard document ordinal (`_shard_doc`).
+    SD(i64),
     /// Signed integer.
     I(i64),
     /// Unsigned integer.
@@ -136,6 +158,7 @@ impl From<&SortValue> for WireValue {
         match value {
             SortValue::Score(v) => Self::S(v.to_bits()),
             SortValue::Doc(v) => Self::D(*v),
+            SortValue::ShardDoc(v) => Self::SD(*v),
             SortValue::I64(v) => Self::I(*v),
             SortValue::U64(v) => Self::U(*v),
             SortValue::F64(v) => Self::F(v.to_bits()),
@@ -151,6 +174,7 @@ impl From<WireValue> for SortValue {
         match value {
             WireValue::S(v) => Self::Score(f32::from_bits(v)),
             WireValue::D(v) => Self::Doc(v),
+            WireValue::SD(v) => Self::ShardDoc(v),
             WireValue::I(v) => Self::I64(v),
             WireValue::U(v) => Self::U64(v),
             WireValue::F(v) => Self::F64(f64::from_bits(v)),
@@ -161,11 +185,18 @@ impl From<WireValue> for SortValue {
     }
 }
 
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
 /// One hit of the query step.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct WireHit {
     /// Index of the hit.
     pub index: String,
+    /// Physical shard unit of the hit (omitted when `0` for whole indices).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub shard: u32,
     /// Score, as bits.
     pub score: u32,
     /// Sort values.
@@ -194,6 +225,9 @@ pub struct SuggestStepReply {
 pub struct HybridSubHit {
     /// Index name of the hit.
     pub index: String,
+    /// Physical shard unit of the hit (omitted when `0` for whole indices).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub shard: u32,
     /// Raw sub-query score, as `f64` bits.
     pub score: u64,
     /// Slot in the data node's held candidates list (deduplication key within the node).
@@ -408,6 +442,37 @@ impl<T> Contexts<T> {
         held.remove(&number).map(|h| h.value).ok_or_else(missing)
     }
 
+    /// Returns a clone of context `id` owned by `owner` and extends its expiry by `keep`.
+    pub fn get_checked(
+        &self,
+        id: &str,
+        owner: ContextOwner<'_>,
+        keep: Duration,
+        now: Instant,
+    ) -> QuorixResult<T>
+    where
+        T: Clone,
+    {
+        let missing = || QuorixError::ResourceNotFound {
+            resource_type: "search_context".to_owned(),
+            reason: format!("No search context found for id [{id}]"),
+            resource_id: id.to_owned(),
+        };
+        let number = u128::from_str_radix(id, 16).map_err(|_| missing())?;
+        let mut held = self.lock();
+        let entry = held.get_mut(&number).ok_or_else(missing)?;
+        if entry.user != owner.user
+            || entry.tenant != *owner.tenant
+            || entry.security_epoch != owner.security_epoch
+            || entry.node != owner.node
+            || entry.expires <= now
+        {
+            return Err(missing());
+        }
+        entry.expires = now + keep;
+        Ok(entry.value.clone())
+    }
+
     /// Frees the contexts whose time has passed.
     pub fn sweep(&self, now: Instant) {
         let expired = take_expired(&mut self.lock(), now);
@@ -500,6 +565,7 @@ pub fn merge(spec: &MergeSpec, order: &[String], replies: &[&QueryReply]) -> Mer
     struct Entry<'a> {
         winner: Winner,
         index: usize,
+        shard: u32,
         score: f32,
         sort: Vec<SortValue>,
         group: Option<&'a [u8]>,
@@ -516,14 +582,15 @@ pub fn merge(spec: &MergeSpec, order: &[String], replies: &[&QueryReply]) -> Mer
                     .get(hit.index.as_str())
                     .copied()
                     .unwrap_or(usize::MAX),
+                shard: hit.shard,
                 score: f32::from_bits(hit.score),
                 sort: hit.sort.iter().cloned().map(SortValue::from).collect(),
                 group: hit.group.as_deref(),
             });
         }
     }
-    // Stable: inside one index the order of its node stays.
-    entries.sort_by_key(|e| e.index);
+    // Stable: inside one `(index, shard)` the document order of its node stays.
+    entries.sort_by_key(|e| (e.index, e.shard));
     entries.sort_by(|a, b| {
         if by_score {
             return compare_scores_desc(a.score, b.score);
@@ -630,7 +697,28 @@ pub fn merge_hybrid(
         .enumerate()
         .map(|(at, name)| (name.as_str(), at))
         .collect();
-    let mut part_of_index: hashbrown::HashMap<usize, usize> = hashbrown::HashMap::new();
+    // Assign one unique slot per `(index_pos, shard)` ordered deterministically so two split
+    // units with the same local candidate ordinal never collide during fusion.
+    let mut unit_keys: std::collections::BTreeSet<(usize, u32)> = std::collections::BTreeSet::new();
+    for reply in replies {
+        if let Some(all) = reply.hybrid_subqueries.as_deref() {
+            for list in all {
+                for sub in list {
+                    let idx_pos = position
+                        .get(sub.index.as_str())
+                        .copied()
+                        .unwrap_or(usize::MAX);
+                    unit_keys.insert((idx_pos, sub.shard));
+                }
+            }
+        }
+    }
+    let unit_slot: hashbrown::HashMap<(usize, u32), usize> = unit_keys
+        .into_iter()
+        .enumerate()
+        .map(|(slot, key)| (key, slot))
+        .collect();
+    let mut part_of_slot: hashbrown::HashMap<usize, usize> = hashbrown::HashMap::new();
     let mut subquery_hits: Vec<Vec<quorix_query::HybridDocHit>> =
         Vec::with_capacity(spec.num_queries);
     let depth = spec.fetch_depth.max(1);
@@ -650,9 +738,13 @@ pub fn merge_hybrid(
                     .get(sub.index.as_str())
                     .copied()
                     .unwrap_or(usize::MAX);
-                part_of_index.entry(idx_pos).or_insert(part);
+                let slot = unit_slot
+                    .get(&(idx_pos, sub.shard))
+                    .copied()
+                    .unwrap_or(usize::MAX);
+                part_of_slot.entry(slot).or_insert(part);
                 hits.push(quorix_query::HybridDocHit {
-                    segment_index: idx_pos,
+                    segment_index: slot,
                     doc_id: sub.candidate,
                     score: f64::from_bits(sub.score),
                 });
@@ -708,7 +800,7 @@ pub fn merge_hybrid(
     let mut page = Vec::new();
     let mut scores = Vec::new();
     for hit in fused.into_iter().skip(spec.from).take(size) {
-        if let Some(&part) = part_of_index.get(&hit.segment_index) {
+        if let Some(&part) = part_of_slot.get(&hit.segment_index) {
             page.push(Winner {
                 part,
                 hit: hit.doc_id,

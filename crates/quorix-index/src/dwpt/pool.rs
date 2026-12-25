@@ -1605,9 +1605,9 @@ impl DwptPool {
         let flushed_docs = match &info.doc_remap {
             Some(remap) => flushed_docs
                 .into_iter()
-                .map(|(id, seq_no, doc_id)| {
+                .filter_map(|(id, seq_no, doc_id)| {
                     let doc_id = remap.get(doc_id as usize).copied().unwrap_or(doc_id);
-                    (id, seq_no, doc_id)
+                    (doc_id != crate::merge::DELETED_DOC_ID).then_some((id, seq_no, doc_id))
                 })
                 .collect(),
             None => flushed_docs,

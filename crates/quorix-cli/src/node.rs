@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use quorix_common::{
     CircuitBreakerRegistry, ClusterNode, ClusterStateDelta, IndexUuid, LocalWalMetadataStore,
-    MemoryBudget, NodeId, OsRng, QuorixError, QuorixResult, ThreadPoolRegistry,
+    MemoryBudget, NodeId, OsRng, QuorixError, QuorixResult, ShardKey, ThreadPoolRegistry,
     detect_memory_limit_bytes,
 };
 use quorix_http::cluster_service::{ClusterService, StandaloneCluster};
@@ -151,7 +151,10 @@ impl QuorixNode {
         let node_id = load_or_create_node_id(&state_dir)?;
         let cluster_uuid_path = state_dir.join("cluster_uuid");
         let cluster_uuid = load_or_create_cluster_uuid(&cluster_uuid_path)?;
-        let io = Arc::new(NativeStorageIo::new(ReactorConfig::default())?);
+        let io = Arc::new(NativeStorageIo::new_with_blocking_workers(
+            ReactorConfig::default(),
+            ReactorConfig::default_blocking_worker_count(),
+        )?);
         let (engine_store, cluster_core) = if config.is_clustered() {
             let parts = boot::open(
                 &config,
@@ -198,6 +201,16 @@ impl QuorixNode {
             config.path_data.clone(),
             DEFAULT_WAL_SEGMENT_BYTES,
         ));
+        {
+            let store_for_split = Arc::clone(&engine_store);
+            persistence.set_split_lookup(Arc::new(move |uuid| {
+                store_for_split
+                    .current_state()
+                    .index_by_uuid(&uuid)
+                    .filter(|meta| meta.is_split())
+                    .map(|meta| meta.settings.number_of_shards)
+            }));
+        }
         logger.info(
             "quorix-cli",
             "storage_initialized",
@@ -244,29 +257,167 @@ impl QuorixNode {
         }
         engine.restore_snapshot_repositories()?;
 
+        // Finish or undo interrupted splits in every index directory (including directories not
+        // listed in cluster state) before opening anything inside them.
+        let split_recovered = crate::split_files::recover_split_dirs(&config.path_data)?;
+        if split_recovered > 0 {
+            logger.info(
+                "quorix-cli",
+                "split_recovery_complete",
+                &[("directories", &split_recovered.to_string())],
+            );
+        }
+
         // Recover all persisted indices, flushed .qseg bundles, and trailing WAL records.
         let cluster_state = engine_store.current_state();
         let mut recovered_indices = 0usize;
         let mut recovered_segments = 0usize;
         let mut replayed_wal_records = 0usize;
-        let cluster_indices: Vec<(IndexUuid, String)> = cluster_state
+        let cluster_indices: Vec<(ShardKey, String)> = cluster_state
             .indices
             .iter()
-            .filter(|(_, meta)| holds_copy(&meta.allocation, &node_id))
-            .map(|(uuid, meta)| (*uuid, meta.name.clone()))
+            .flat_map(|(uuid, meta)| {
+                let name = meta.name.clone();
+                meta.unit_allocations()
+                    .filter(|(_, alloc)| holds_copy(alloc, &node_id))
+                    .map(move |(unit, _)| (ShardKey::new(*uuid, unit), name.clone()))
+            })
             .collect();
         let clustered = cluster_core.is_some();
-        for (uuid, index_name) in cluster_indices {
-            // In a cluster, an index whose copies are on other nodes has no files here. A node
-            // that runs alone opens every index of its state, also one whose directory is lost.
-            if clustered && !persistence.has_local_copy(&index_name, uuid)? {
+        // Compare each index's on-disk layout with the cluster state before opening any unit.
+        // A mismatch keeps the files intact and skips only that index so the node still starts.
+        let mut skip_uuids = std::collections::HashSet::new();
+        for (uuid, meta) in cluster_state.indices.iter() {
+            let index_dir = persistence.index_dir_for(&meta.name, *uuid);
+            let layout = match crate::split_files::inspect_index_layout(&index_dir) {
+                Ok(layout) => layout,
+                Err(err) => {
+                    logger.error(
+                        "quorix-cli",
+                        "index_layout_mismatch",
+                        &[
+                            ("index", &meta.name),
+                            ("uuid", &uuid.to_hyphenated_string()),
+                            ("error", &err.to_string()),
+                        ],
+                    );
+                    skip_uuids.insert(*uuid);
+                    continue;
+                }
+            };
+            match crate::split_files::reconcile_disk_layout(layout, meta, &node_id) {
+                crate::split_files::LayoutAction::Absent
+                | crate::split_files::LayoutAction::Open => {}
+                crate::split_files::LayoutAction::ConvertLocal => {
+                    if let Err(err) = flush_and_split_whole_copy(
+                        &engine,
+                        &persistence,
+                        meta,
+                        &node_id,
+                        &index_dir,
+                    ) {
+                        logger.error(
+                            "quorix-cli",
+                            "index_layout_mismatch",
+                            &[
+                                ("index", &meta.name),
+                                ("uuid", &uuid.to_hyphenated_string()),
+                                ("error", &err.to_string()),
+                            ],
+                        );
+                        skip_uuids.insert(*uuid);
+                    }
+                }
+                crate::split_files::LayoutAction::DiscardAndRecover if clustered => {
+                    if let Err(err) = crate::split_files::discard_whole_dir(&index_dir) {
+                        logger.error(
+                            "quorix-cli",
+                            "index_layout_mismatch",
+                            &[
+                                ("index", &meta.name),
+                                ("uuid", &uuid.to_hyphenated_string()),
+                                ("error", &err.to_string()),
+                            ],
+                        );
+                    }
+                    skip_uuids.insert(*uuid);
+                }
+                crate::split_files::LayoutAction::DiscardAndRecover
+                | crate::split_files::LayoutAction::RefuseMissingSplitMarker => {
+                    logger.error(
+                        "quorix-cli",
+                        "index_layout_mismatch",
+                        &[
+                            ("index", &meta.name),
+                            ("uuid", &uuid.to_hyphenated_string()),
+                            (
+                                "error",
+                                "index is split in cluster state but shard 0 has no SPLIT_UNIT marker; files kept intact and index left unassigned",
+                            ),
+                        ],
+                    );
+                    skip_uuids.insert(*uuid);
+                }
+                crate::split_files::LayoutAction::RefuseSplitOnWhole => {
+                    logger.error(
+                        "quorix-cli",
+                        "index_layout_mismatch",
+                        &[
+                            ("index", &meta.name),
+                            ("uuid", &uuid.to_hyphenated_string()),
+                            (
+                                "error",
+                                "index has split files on disk while cluster state is whole; files kept intact and index left unassigned",
+                            ),
+                        ],
+                    );
+                    skip_uuids.insert(*uuid);
+                }
+                crate::split_files::LayoutAction::RefuseCountMismatch {
+                    disk_shards,
+                    state_shards,
+                } => {
+                    let msg = format!(
+                        "index has [{disk_shards}] shards on disk but cluster state expects [{state_shards}]; files kept intact and index left unassigned"
+                    );
+                    logger.error(
+                        "quorix-cli",
+                        "index_layout_mismatch",
+                        &[
+                            ("index", &meta.name),
+                            ("uuid", &uuid.to_hyphenated_string()),
+                            ("error", &msg),
+                        ],
+                    );
+                    skip_uuids.insert(*uuid);
+                }
+            }
+        }
+        for (key, index_name) in cluster_indices {
+            if skip_uuids.contains(&key.uuid) {
+                continue;
+            }
+            // In a cluster, a shard whose copies are on other nodes has no files here. A node
+            // that runs alone opens every shard of its state, also one whose directory is lost.
+            if clustered && !persistence.has_local_copy(&index_name, key)? {
                 continue;
             }
             let complete_holes = cluster_state
-                .index_by_uuid(&uuid)
-                .is_none_or(|meta| without_other_copies(&meta.allocation, &node_id));
+                .index_by_uuid(&key.uuid)
+                .and_then(|meta| meta.unit_allocation(key.shard))
+                .is_none_or(|alloc| without_other_copies(alloc, &node_id));
             let (segments, records) =
-                restore_local_index(&engine, &persistence, &index_name, uuid, complete_holes)?;
+                restore_local_index(&engine, &persistence, &index_name, key, complete_holes)?;
+            // Standalone has no promoter; keep the reopened shard term at least at state term.
+            if !clustered
+                && let Some(state_term) = cluster_state
+                    .index_by_uuid(&key.uuid)
+                    .and_then(|meta| meta.unit_allocation(key.shard))
+                    .map(|alloc| alloc.primary_term)
+                && state_term > 1
+            {
+                engine.set_primary_term_of(key, state_term)?;
+            }
             recovered_segments += segments;
             replayed_wal_records += records;
             recovered_indices += 1;
@@ -394,9 +545,10 @@ impl QuorixNode {
                 .set(LocalHttp::new(internal.local_addr(), secret));
             internal_server = Some(internal.start(Arc::clone(&handler)));
             core.set_http_addr(local_addr);
-            let port: Arc<dyn EnginePort> = Arc::new(RealEngine::new(
+            let port: Arc<dyn EnginePort> = Arc::new(RealEngine::with_failed_indices(
                 Arc::clone(&engine),
                 Arc::clone(&persistence),
+                skip_uuids.clone(),
             ));
             let replication = Arc::new(Replication::build(
                 Arc::clone(core),
@@ -405,10 +557,21 @@ impl QuorixNode {
                 tokio::runtime::Handle::current(),
             ));
             replication.register_calls();
+            let conversion = crate::cluster::convert_shards::ConversionCoordinator::new(
+                Arc::clone(core),
+                Arc::clone(&engine),
+                Arc::clone(&persistence),
+                Arc::clone(&replication.trackers),
+                tokio::runtime::Handle::current(),
+            );
+            conversion.register();
             let mut runtime = ClusterRuntime::start_with(
                 Arc::clone(core),
                 port,
-                vec![Arc::clone(&replication) as Arc<dyn StateListener>],
+                vec![
+                    Arc::clone(&replication) as Arc<dyn StateListener>,
+                    Arc::clone(&conversion) as Arc<dyn StateListener>,
+                ],
             );
             runtime.adopt(replication.start(runtime.stop_signal())?);
             cluster = Some(runtime);
@@ -624,6 +787,47 @@ impl QuorixNode {
             .info("quorix-cli", "shutdown_complete", &[("exit_code", "0")]);
         Ok(())
     }
+}
+
+/// Opens unit `0`, replays any WAL records above the last commit, flushes a commit covering
+/// them, closes the unit and its WAL handle, and splits `<uuid>/0` in place.
+fn flush_and_split_whole_copy(
+    engine: &SingleNodeEngine,
+    persistence: &DiskNodePersistence,
+    meta: &quorix_common::IndexMetadata,
+    node_id: &NodeId,
+    index_dir: &std::path::Path,
+) -> QuorixResult<()> {
+    let whole = ShardKey::whole(meta.uuid);
+    let complete_holes = without_other_copies(&meta.allocation, node_id);
+    let _ = restore_local_index(engine, persistence, &meta.name, whole, complete_holes)?;
+    let flush_res = (|| -> QuorixResult<()> {
+        // `open_recovery_source_of` sets `commit_pending` and flushes even if the index is closed.
+        let source = engine.open_recovery_source_of(whole)?;
+        let local = source.local_checkpoint;
+        let max = source.max_seq_no;
+        drop(source);
+        if local != max {
+            return Err(QuorixError::IllegalState {
+                reason: format!(
+                    "source copy of [{}] has sequence gaps (local_checkpoint={local}, max_seq_no={max})",
+                    meta.name
+                ),
+            });
+        }
+        Ok(())
+    })();
+    let _ = engine.detach_unit_zero(meta.uuid);
+    persistence.close_shard_handle(whole)?;
+    flush_res?;
+    let opts = crate::split_files::SplitOptions {
+        number_of_shards: meta.settings.number_of_shards,
+        math: meta.shard_math(),
+        source_closed: true,
+        expected_uuid: Some(meta.uuid),
+    };
+    let _ = crate::split_files::split_shard_files(&index_dir.join("0"), opts)?;
+    Ok(())
 }
 
 pub(crate) fn with_configured_http_tls(
@@ -975,5 +1179,169 @@ mod bind_tests {
         assert_eq!(shown(None, "[fd00::7]:9200"), "[fd00::7]:9300");
         assert_eq!(shown(Some("db.local"), "10.0.0.7:9200"), "db.local:9300");
         assert_eq!(shown(Some("fd00::8"), "10.0.0.7:9200"), "[fd00::8]:9300");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn startup_convert_local_replays_and_flushes_wal_before_splitting() {
+        use super::*;
+        use quorix_common::{MetadataStore, SHARD_PLACEMENT_VERSION, ShardMath};
+        use quorix_http::{RefreshPolicy, WriteOptions};
+
+        let base = std::env::temp_dir().join(format!(
+            "quorix-convert-wal-replay-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("base dir");
+        let node_id = NodeId::new("a").expect("node id");
+        let store = Arc::new(LocalWalMetadataStore::in_memory(
+            IndexUuid::from_bytes([1; 16]),
+            "conv-wal",
+        ));
+        let make_node = || ClusterNode {
+            id: node_id.clone(),
+            raft_id: ClusterNode::raft_id_for(&node_id),
+            name: "a".to_owned(),
+            control_addr: "127.0.0.1:9301".to_owned(),
+            data_addr: "127.0.0.1:9300".to_owned(),
+            http_addr: "127.0.0.1:9200".to_owned(),
+            roles: vec!["data".to_owned()],
+            version: "1.0.0".to_owned(),
+            attributes: std::collections::BTreeMap::new(),
+            present: true,
+            placement_version: SHARD_PLACEMENT_VERSION,
+            process_id: "a-1".to_owned(),
+        };
+        store
+            .apply_delta_sync(ClusterStateDelta::NodeJoined { node: make_node() })
+            .expect("join");
+        store
+            .apply_delta_sync(ClusterStateDelta::SetPlacementVersion {
+                version: 1,
+                nodes: vec![node_id.clone()],
+            })
+            .expect("v1");
+        store
+            .apply_delta_sync(ClusterStateDelta::NodeJoined { node: make_node() })
+            .expect("rejoin");
+        store
+            .apply_delta_sync(ClusterStateDelta::SetPlacementVersion {
+                version: SHARD_PLACEMENT_VERSION,
+                nodes: vec![node_id.clone()],
+            })
+            .expect("v2");
+        let io = Arc::new(NativeStorageIo::default_new().expect("io"));
+        let buf_pool = AlignedBufPool::new();
+        let persistence = Arc::new(DiskNodePersistence::new(
+            io,
+            buf_pool,
+            tokio::runtime::Handle::current(),
+            vec![base.clone()],
+            1024 * 1024,
+        ));
+        let engine_store = EngineMetadataStore::from_local(Arc::clone(&store));
+        let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
+        let engine = SingleNodeEngine::with_engine_store_and_persistence(
+            engine_store,
+            pools,
+            8 * 1024 * 1024,
+            Some(Arc::clone(&persistence) as Arc<dyn NodePersistence>),
+        )
+        .expect("engine");
+        engine.set_cluster(Arc::new(
+            quorix_http::cluster_service::StandaloneCluster::new(node_id.clone()),
+        ));
+        let uuid = quorix_common::IndexUuid::from_bytes([0xC1; 16]);
+        store
+            .apply_delta_sync(ClusterStateDelta::CreateIndex {
+                uuid,
+                name: "conv".to_owned(),
+                settings: quorix_common::IndexSettings::new(2, 0),
+                mapping: quorix_common::IndexMapping::default(),
+                shards: Vec::new(),
+                primary_terms: Vec::new(),
+            })
+            .expect("create legacy whole index");
+        engine.apply_cluster_state().expect("apply");
+        let whole_meta = engine.get_index_metadata("conv").expect("meta");
+        let math = ShardMath {
+            routing_num_shards: whole_meta.settings.routing_num_shards,
+            routing_factor: whole_meta.settings.routing_factor,
+            partition_size: 1,
+        };
+        let id0 = (0..10_000)
+            .map(|i| format!("d0-{i}"))
+            .find(|s| math.doc_shard(s, None) == 0)
+            .expect("id0");
+        let id1 = (0..10_000)
+            .map(|i| format!("d1-{i}"))
+            .find(|s| math.doc_shard(s, None) == 1)
+            .expect("id1");
+        engine
+            .index_doc(
+                "conv",
+                Some(&id0),
+                br#"{"v":0}"#,
+                &WriteOptions {
+                    refresh: RefreshPolicy::Immediate,
+                    ..WriteOptions::default()
+                },
+            )
+            .expect("index flushed doc");
+        engine
+            .index_doc("conv", Some(&id1), br#"{"v":1}"#, &WriteOptions::default())
+            .expect("index wal-only doc");
+        let _ = engine.detach_unit_zero(uuid).expect("detach");
+        persistence
+            .close_shard_handle(ShardKey::whole(uuid))
+            .expect("close handle");
+        store
+            .apply_delta_sync(ClusterStateDelta::ConvertLayout {
+                index_uuid: uuid,
+                primary_term: whole_meta.allocation.primary_term,
+            })
+            .expect("convert layout");
+        let meta = store
+            .current_state()
+            .index_by_uuid(&uuid)
+            .cloned()
+            .expect("split meta");
+        let index_dir = persistence.index_dir_for(&meta.name, uuid);
+        flush_and_split_whole_copy(&engine, &persistence, &meta, &node_id, &index_dir)
+            .expect("replay, flush, and split");
+        assert!(matches!(
+            crate::split_files::inspect_index_layout(&index_dir).expect("layout"),
+            crate::split_files::DiskShardLayout::Split {
+                recorded_shards: Some(2),
+                highest_shard: 1
+            }
+        ));
+        for unit in 0..2 {
+            let _ = restore_local_index(
+                &engine,
+                &persistence,
+                &meta.name,
+                ShardKey::new(uuid, unit),
+                true,
+            )
+            .expect("reopen split unit");
+        }
+        assert!(
+            engine
+                .get_doc("conv", &id0, true, false)
+                .expect("get id0")
+                .is_some()
+        );
+        assert!(
+            engine
+                .get_doc("conv", &id1, true, false)
+                .expect("get id1")
+                .is_some()
+        );
+        persistence.shutdown_all_wals().expect("shutdown");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

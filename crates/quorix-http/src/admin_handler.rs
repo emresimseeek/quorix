@@ -358,11 +358,26 @@ fn matches_any_pattern(name: &str, filter: Option<&str>) -> bool {
 
 /// `_shards` of an index level answer: every copy of the indices counts, copies without a node
 /// are not successful (as in OpenSearch).
+fn local_split_unit_roles(
+    index: Option<&crate::cluster_view::IndexView>,
+    local_id: &quorix_common::NodeId,
+) -> Option<BTreeMap<u32, bool>> {
+    let iv = index?;
+    let mut roles = BTreeMap::new();
+    for routing in &iv.routing {
+        if routing.node_id.as_ref() == Some(local_id) {
+            roles
+                .entry(routing.shard_id.as_u32())
+                .and_modify(|primary| *primary |= routing.primary)
+                .or_insert(routing.primary);
+        }
+    }
+    Some(roles)
+}
+
 fn write_shards_header(out: &mut Vec<u8>, engine: &SingleNodeEngine, names: &[String]) {
     let view = crate::cluster_view::ClusterView::of(engine);
-    let mut counted = names.to_vec();
-    view.retain_counted(&mut counted);
-    let counts = view.health(Some(&counted)).counts;
+    let counts = view.local_primary_counts(names);
     out.extend_from_slice(b"\"_shards\":{\"total\":");
     write_u64(out, counts.active + counts.initializing + counts.unassigned);
     out.extend_from_slice(b",\"successful\":");
@@ -1605,6 +1620,7 @@ impl<F> AdminHttpHandler<F> {
             .extra
             .get("expand_wildcards")
             .map_or_else(|| "open".to_owned(), Clone::clone);
+        let local_only = crate::cat_cluster::is_local_only(&self.engine, ctx);
         let engine = Arc::clone(&self.engine);
         let items = blocking(move || {
             let targets = quorix_index::resolve_indices_with(
@@ -1620,8 +1636,13 @@ impl<F> AdminHttpHandler<F> {
                     }
                 }
             }
+            let view = crate::cluster_view::ClusterView::of(&engine);
+            let local_id = view.local.id.clone();
             let mut out = Vec::with_capacity(targets.len());
             for name in targets {
+                if local_only && !view.holds_copy(&name) {
+                    continue;
+                }
                 let meta = engine.get_index_metadata(&name)?;
                 let closed = crate::indices_ops::is_index_closed(&meta);
                 if closed
@@ -1630,31 +1651,74 @@ impl<F> AdminHttpHandler<F> {
                 {
                     continue;
                 }
-                let mut data = match engine.stats_data(&name, with_fields) {
-                    Ok(data) => data,
+                let is_split = meta.is_split();
+                let mut unit_rows = match engine.stats_data_units(&name, with_fields) {
+                    Ok(rows) => rows,
                     // A node that holds no copy of the index has no numbers of its own.
-                    Err(_) if engine.cluster().is_clustered() => StatsData {
-                        max_seq_no: -1,
-                        local_checkpoint: -1,
-                        ..StatsData::default()
-                    },
+                    Err(_) if engine.cluster().is_clustered() => Vec::new(),
                     Err(err) => return Err(err),
                 };
-                if closed && !include_unloaded {
-                    data.segments_count = 0;
-                    data.translog_ops = 0;
-                    data.translog_bytes = 0;
+                let iv = view.index(&name);
+                let local_units = (is_split && (local_only || view.data_node_count() >= 2))
+                    .then(|| local_split_unit_roles(iv, &local_id))
+                    .flatten();
+                if let Some(roles) = &local_units {
+                    unit_rows.retain(|(unit, _)| roles.contains_key(unit));
                 }
-                out.push((name, meta.uuid.to_hyphenated_string(), data));
+                if closed && !include_unloaded {
+                    for (_, data) in &mut unit_rows {
+                        data.segments_count = 0;
+                        data.translog_ops = 0;
+                        data.translog_bytes = 0;
+                    }
+                }
+                let mut primary_data = StatsData {
+                    max_seq_no: -1,
+                    local_checkpoint: -1,
+                    global_checkpoint: -1,
+                    ..StatsData::default()
+                };
+                let mut total_data = StatsData {
+                    max_seq_no: -1,
+                    local_checkpoint: -1,
+                    global_checkpoint: -1,
+                    ..StatsData::default()
+                };
+                for (unit, data) in &unit_rows {
+                    let is_primary = if !local_only && view.data_node_count() < 2 {
+                        true
+                    } else if let Some(roles) = &local_units {
+                        roles.get(unit).copied().unwrap_or(false)
+                    } else {
+                        iv.is_none_or(|i| i.allocation.primary.as_ref() == Some(&local_id))
+                    };
+                    if is_primary {
+                        primary_data.add(data);
+                    }
+                    total_data.add(data);
+                }
+                out.push((
+                    name,
+                    meta.uuid.to_hyphenated_string(),
+                    primary_data,
+                    total_data,
+                    unit_rows,
+                ));
             }
             Ok(out)
         })
         .await?;
+        let mut primaries: Vec<(String, String, StatsData)> = Vec::with_capacity(items.len());
+        let mut totals: Vec<(String, String, StatsData)> = Vec::with_capacity(items.len());
+        let mut unit_rows_by_index: Vec<Vec<(u32, StatsData)>> = Vec::with_capacity(items.len());
+        for (name, uuid, primary_data, total_data, unit_rows) in items {
+            primaries.push((name.clone(), uuid.clone(), primary_data));
+            totals.push((name, uuid, total_data));
+            unit_rows_by_index.push(unit_rows);
+        }
         // Primaries show the primary copy, totals add every copy; the sizes of copies on other
-        // nodes are asked from those nodes.
-        let mut primaries = items.clone();
-        let mut totals = items;
-        if self.engine.cluster().is_clustered() {
+        // nodes are asked from those nodes unless this node is answering only for its local units.
+        if !local_only && self.engine.cluster().is_clustered() {
             let view = crate::cluster_view::ClusterView::of(&self.engine);
             let names: Vec<String> = totals.iter().map(|(name, _, _)| name.clone()).collect();
             let indices = view.select(Some(&names));
@@ -1682,6 +1746,7 @@ impl<F> AdminHttpHandler<F> {
             let mut all = StatsData {
                 max_seq_no: -1,
                 local_checkpoint: -1,
+                global_checkpoint: -1,
                 ..StatsData::default()
             };
             for (_, _, d) in rows {
@@ -1720,7 +1785,12 @@ impl<F> AdminHttpHandler<F> {
                 if level == "shards" {
                     entry = entry.j(
                         "shards",
-                        self.shard_level_stats(name, &primaries[i].2, &opts),
+                        self.shard_level_stats(
+                            name,
+                            &primaries[i].2,
+                            &unit_rows_by_index[i],
+                            &opts,
+                        ),
                     );
                 }
                 indices.push((name.clone(), entry.done()));
@@ -1734,52 +1804,89 @@ impl<F> AdminHttpHandler<F> {
         Ok(ok_json(StatusCode::OK, out))
     }
 
-    /// The shard section of `level=shards`: the one local copy of the index.
+    /// The shard section of `level=shards`: each local shard unit copy of the index.
     fn shard_level_stats(
         &self,
         name: &str,
-        data: &crate::stats_model::StatsData,
+        fallback_data: &crate::stats_model::StatsData,
+        unit_rows: &[(u32, crate::stats_model::StatsData)],
         opts: &crate::stats_model::StatsOptions,
     ) -> crate::stats_model::Json {
         use crate::stats_model::{Json, Obj};
         let h = opts.human;
         let node_id = self.engine.local_node().id.to_string();
-        let max = data.max_seq_no.max(0);
-        let checkpoint = data.local_checkpoint.max(0);
-        let mut copy = vec![(
-            "routing".to_owned(),
-            Obj::new(h)
-                .s("state", "STARTED")
-                .b("primary", true)
-                .s("node", &node_id)
-                .j("relocating_node", Json::Null)
-                .done(),
-        )];
-        copy.extend(crate::stats_model::render_sections(data, opts));
-        copy.push((
-            "commit".to_owned(),
-            Obj::new(h)
-                .s("id", &commit_id_of(name))
-                .u("generation", data.flush_total + 1)
-                .j(
-                    "user_data",
-                    Obj::new(h)
-                        .s("local_checkpoint", &data.local_checkpoint.to_string())
-                        .s("max_seq_no", &data.max_seq_no.to_string())
-                        .done(),
-                )
-                .u("num_docs", data.docs_count)
-                .done(),
-        ));
-        copy.push((
-            "seq_no".to_owned(),
-            Obj::new(h)
-                .i("max_seq_no", max)
-                .i("local_checkpoint", checkpoint)
-                .i("global_checkpoint", checkpoint)
-                .done(),
-        ));
-        Json::Obj(vec![("0".to_owned(), Json::Arr(vec![Json::Obj(copy)]))])
+        let make_copy = |primary: bool, state: &str, data: &crate::stats_model::StatsData| {
+            let max = data.max_seq_no.max(0);
+            let local_cp = data.local_checkpoint.max(0);
+            let global_cp = data.global_checkpoint.max(0);
+            let mut copy = vec![(
+                "routing".to_owned(),
+                Obj::new(h)
+                    .s("state", state)
+                    .b("primary", primary)
+                    .s("node", &node_id)
+                    .j("relocating_node", Json::Null)
+                    .done(),
+            )];
+            copy.extend(crate::stats_model::render_sections(data, opts));
+            copy.push((
+                "commit".to_owned(),
+                Obj::new(h)
+                    .s("id", &commit_id_of(name))
+                    .u("generation", data.flush_total + 1)
+                    .j(
+                        "user_data",
+                        Obj::new(h)
+                            .s("local_checkpoint", &data.local_checkpoint.to_string())
+                            .s("max_seq_no", &data.max_seq_no.to_string())
+                            .done(),
+                    )
+                    .u("num_docs", data.docs_count)
+                    .done(),
+            ));
+            copy.push((
+                "seq_no".to_owned(),
+                Obj::new(h)
+                    .i("max_seq_no", max)
+                    .i("local_checkpoint", local_cp)
+                    .i("global_checkpoint", global_cp)
+                    .done(),
+            ));
+            Json::Obj(copy)
+        };
+        let view = crate::cluster_view::ClusterView::of(&self.engine);
+        if let Some(index) = view.index(name).filter(|i| i.is_split()) {
+            let by_unit: std::collections::BTreeMap<u32, &crate::stats_model::StatsData> =
+                unit_rows.iter().map(|(u, d)| (*u, d)).collect();
+            let mut entries = Vec::new();
+            for routing in index
+                .routing
+                .iter()
+                .filter(|r| r.node_id.as_ref() == Some(&view.local.id))
+            {
+                let unit_id = routing.shard_id.as_u32();
+                let data = by_unit.get(&unit_id).copied().unwrap_or(fallback_data);
+                entries.push((
+                    unit_id.to_string(),
+                    Json::Arr(vec![make_copy(
+                        routing.primary,
+                        routing.state.as_str(),
+                        data,
+                    )]),
+                ));
+            }
+            if !entries.is_empty() {
+                return Json::Obj(entries);
+            }
+        }
+        let data = unit_rows.first().map_or(fallback_data, |(_, d)| d);
+        let primary = view.index(name).is_none_or(|i| {
+            view.data_node_count() < 2 || i.allocation.primary.as_ref() == Some(&view.local.id)
+        });
+        Json::Obj(vec![(
+            "0".to_owned(),
+            Json::Arr(vec![make_copy(primary, "STARTED", data)]),
+        )])
     }
 
     async fn op_indices_analyze(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
@@ -2433,6 +2540,7 @@ impl<F> AdminHttpHandler<F> {
         let mut total = crate::stats_model::StatsData {
             max_seq_no: -1,
             local_checkpoint: -1,
+            global_checkpoint: -1,
             ..crate::stats_model::StatsData::default()
         };
         for (_, d) in &per_index {
@@ -3563,6 +3671,7 @@ mod tests {
             mapping: quorix_common::IndexMapping::new(),
             shards: Arc::from([]),
             allocation: Default::default(),
+            shard_allocations: Vec::new(),
         };
         let dotted = index_settings_to_dotted(&meta);
         assert_eq!(
@@ -3603,5 +3712,62 @@ mod tests {
                 .expect("valid static values parse so engine checks dynamic flag");
         assert!(update.extra.contains_key("number_of_shards"));
         assert!(update.extra.contains_key("codec.compression_level"));
+    }
+
+    #[test]
+    fn local_split_unit_roles_maps_units_to_primary_in_one_pass() {
+        use quorix_common::{
+            IndexAllocation, IndexUuid, NodeId, PrimaryTerm, ShardId, ShardRouting, ShardState,
+        };
+        let n1 = NodeId::new("n1").expect("n1");
+        let n2 = NodeId::new("n2").expect("n2");
+        let uuid = IndexUuid::from_bytes([0x42; 16]);
+        let iv = crate::cluster_view::IndexView {
+            name: "s".to_owned(),
+            uuid,
+            number_of_shards: 3,
+            number_of_replicas: 1,
+            routing: vec![
+                ShardRouting {
+                    index_uuid: uuid,
+                    shard_id: ShardId::new(0),
+                    node_id: Some(n1.clone()),
+                    primary: true,
+                    state: ShardState::Started,
+                    primary_term: PrimaryTerm::new(1),
+                },
+                ShardRouting {
+                    index_uuid: uuid,
+                    shard_id: ShardId::new(1),
+                    node_id: Some(n2.clone()),
+                    primary: true,
+                    state: ShardState::Started,
+                    primary_term: PrimaryTerm::new(1),
+                },
+                ShardRouting {
+                    index_uuid: uuid,
+                    shard_id: ShardId::new(1),
+                    node_id: Some(n1.clone()),
+                    primary: false,
+                    state: ShardState::Started,
+                    primary_term: PrimaryTerm::new(1),
+                },
+                ShardRouting {
+                    index_uuid: uuid,
+                    shard_id: ShardId::new(2),
+                    node_id: Some(n2),
+                    primary: true,
+                    state: ShardState::Started,
+                    primary_term: PrimaryTerm::new(1),
+                },
+            ],
+            allocation: IndexAllocation::default(),
+            shard_allocations: vec![IndexAllocation::default(), IndexAllocation::default()],
+        };
+        let roles = local_split_unit_roles(Some(&iv), &n1).expect("roles");
+        assert_eq!(roles.len(), 2);
+        assert_eq!(roles.get(&0), Some(&true));
+        assert_eq!(roles.get(&1), Some(&false));
+        assert_eq!(roles.get(&2), None);
     }
 }

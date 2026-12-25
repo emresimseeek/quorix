@@ -52,14 +52,21 @@ impl SingleNodeEngine {
                 declared: Some(declared_fields(shards, sec)),
             });
         }
+        let unit_grouping = scope
+            .has_unit_groups()
+            .then(|| scope.unit_owners_and_names());
+        let (agg_owners, agg_names): (&[usize], &[String]) = match &unit_grouping {
+            Some((unit_owners, unit_names)) => (unit_owners.as_slice(), unit_names.as_slice()),
+            None => (owners.as_slice(), resolved.indices.as_slice()),
+        };
         let (aggs, total) = if all && !resolved.has_any_filter() {
             let aggs = quorix_agg::execute_partial(
                 tree,
                 segments,
                 sec,
                 Some(&breakers),
-                owners,
-                &resolved.indices,
+                agg_owners,
+                agg_names,
                 None,
                 |_, _| 1.0,
             )?;
@@ -71,7 +78,8 @@ impl SingleNodeEngine {
             (aggs, segments.iter().map(live).sum())
         } else {
             let analyzers = self.analyzers_for_targets(&resolved.indices);
-            let (docs, scores) = self.evaluate_filter_docs_per_segment(
+            let (docs, scores) = self.eval_scope_filter_docs(
+                scope,
                 segments,
                 del_gens,
                 owners,
@@ -91,8 +99,8 @@ impl SingleNodeEngine {
                 segments,
                 sec,
                 Some(&breakers),
-                owners,
-                &resolved.indices,
+                agg_owners,
+                agg_names,
                 Some(&matches),
                 |segment, doc| {
                     scores

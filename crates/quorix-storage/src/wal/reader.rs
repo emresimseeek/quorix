@@ -407,6 +407,9 @@ pub struct WalReplayResult {
     pub last_term: Option<u64>,
     /// Top-level truncation event, if replay stopped on corruption or an incomplete chain.
     pub truncation: Option<WalTruncation>,
+    /// `true` when replay hit EOF cleanly after stopping at a recycled prior-generation frame
+    /// (same-segment `TrailerChecksumMismatch` with `lsn <= committed_lsn`) on the final segment.
+    pub recycled_stale_tail_at_eof: bool,
     /// Total continuation fragments atomically discarded due to truncation or missing `CONT_END`.
     pub discarded_continuation_frames: usize,
 }
@@ -439,6 +442,14 @@ impl WalReplayResult {
     #[must_use]
     pub fn is_clean(&self) -> bool {
         self.truncation.is_none() && self.discarded_continuation_frames == 0
+    }
+
+    /// Returns `true` when replay is clean or stopped only at a stale recycled-segment trailer
+    /// mismatch on the final segment with zero discarded continuation frames.
+    #[must_use]
+    pub fn is_clean_or_recycled_eof(&self) -> bool {
+        self.is_clean()
+            || (self.discarded_continuation_frames == 0 && self.recycled_stale_tail_at_eof)
     }
 }
 
@@ -481,6 +492,7 @@ pub struct WalReplayReader {
     segments: Vec<SegmentReplayReport>,
     truncation: Option<WalTruncation>,
     pending_recycled_tail: Option<WalTruncation>,
+    pending_recycled_is_trailer_mismatch: bool,
     discarded_continuation_frames: usize,
     halted: bool,
     pending: Option<PendingContinuation>,
@@ -506,6 +518,7 @@ impl WalReplayReader {
             segments: Vec::new(),
             truncation: None,
             pending_recycled_tail: None,
+            pending_recycled_is_trailer_mismatch: false,
             discarded_continuation_frames: 0,
             halted: false,
             pending: None,
@@ -810,7 +823,11 @@ impl WalReplayReader {
             self.truncation.get_or_insert(incomplete);
         }
 
+        let mut recycled_stale_tail_at_eof = false;
         if let Some(prev_trunc) = self.pending_recycled_tail.take() {
+            recycled_stale_tail_at_eof =
+                self.pending_recycled_is_trailer_mismatch && self.pending.is_none();
+            self.pending_recycled_is_trailer_mismatch = false;
             self.truncation.get_or_insert(prev_trunc);
         }
 
@@ -827,6 +844,7 @@ impl WalReplayReader {
             last_lsn: self.committed_lsn,
             last_term: self.committed_term,
             truncation: self.truncation,
+            recycled_stale_tail_at_eof,
             discarded_continuation_frames: self.discarded_continuation_frames,
         }
     }
@@ -918,6 +936,7 @@ impl WalReplayReader {
                         wal_gen,
                         offset,
                         TruncationReason::TrailerChecksumMismatch { expected, actual },
+                        true,
                     );
                     return false;
                 }
@@ -978,6 +997,7 @@ impl WalReplayReader {
                 return false;
             }
             self.pending_recycled_tail = None;
+            self.pending_recycled_is_trailer_mismatch = false;
         }
 
         let next_offset = offset + layout.frame_bytes as u64;
@@ -1203,6 +1223,7 @@ impl WalReplayReader {
         wal_gen: u64,
         offset: u64,
         reason: TruncationReason,
+        is_trailer_mismatch: bool,
     ) {
         let trunc = WalTruncation {
             wal_gen,
@@ -1213,6 +1234,7 @@ impl WalReplayReader {
             .truncation
             .get_or_insert_with(|| trunc.clone());
         self.pending_recycled_tail = Some(trunc);
+        self.pending_recycled_is_trailer_mismatch = is_trailer_mismatch;
     }
 
     fn record_error_or_recycled_tail(
@@ -1223,13 +1245,14 @@ impl WalReplayReader {
         reason: TruncationReason,
     ) {
         if self.pending_recycled_tail.is_none() && self.can_defer_recycled_tail() {
-            self.record_recycled_tail_stop(seg_idx, wal_gen, offset, reason);
+            self.record_recycled_tail_stop(seg_idx, wal_gen, offset, reason, false);
         } else {
             self.record_hard_truncation(seg_idx, wal_gen, offset, reason);
         }
     }
 
     fn promote_pending_recycled_tail(&mut self) {
+        self.pending_recycled_is_trailer_mismatch = false;
         if let Some(prev_trunc) = self.pending_recycled_tail.take() {
             self.truncation.get_or_insert(prev_trunc);
             self.halted = true;

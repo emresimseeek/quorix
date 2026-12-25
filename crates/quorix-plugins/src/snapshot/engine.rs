@@ -23,7 +23,7 @@ use crate::snapshot::data::{
 };
 use crate::snapshot::json::{SnapJson, escape_json, glob_match, parse_snap_json};
 use crate::snapshot::manifest::{
-    SnapshotDataStream, SnapshotFailure, SnapshotIndexRecord, SnapshotManifest,
+    SnapshotDataStream, SnapshotFailure, SnapshotIndexRecord, SnapshotManifest, SnapshotUnitRecord,
 };
 use crate::snapshot::repo::{
     RepositoryCleanupResult, RepositoryError, RepositoryRegistry, RepositoryVerifyResult,
@@ -382,27 +382,6 @@ fn adjust_restored_settings(stored: &str, req: &RestoreRequest) -> String {
     serde_json::Value::Object(def).to_string()
 }
 
-/// Number of primary shards in an index settings document (default 1).
-fn shard_count_of(settings_json: &str) -> usize {
-    fn find(v: &serde_json::Value) -> Option<usize> {
-        let serde_json::Value::Object(o) = v else {
-            return None;
-        };
-        if let Some(n) = o.get("number_of_shards") {
-            return match n {
-                serde_json::Value::String(t) => t.parse().ok(),
-                other => other.as_u64().and_then(|n| usize::try_from(n).ok()),
-            };
-        }
-        o.values().find_map(find)
-    }
-    serde_json::from_str::<serde_json::Value>(settings_json)
-        .ok()
-        .and_then(|v| find(&v))
-        .unwrap_or(1)
-        .max(1)
-}
-
 /// Errors returned by [`SnapshotEngine`] operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SnapshotError {
@@ -552,6 +531,19 @@ pub struct SnapshotIndexMeta {
     pub settings_json: String,
     /// Number of primary shards.
     pub shard_count: usize,
+    /// Whether the index uses separate physical shard units (`shard_count` units).
+    pub split: bool,
+}
+
+/// Files and commit of one restored physical shard unit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoredUnitData {
+    /// Physical shard unit number (`0..shard_count`).
+    pub shard: u32,
+    /// Content of the unit's commit file.
+    pub commit: Vec<u8>,
+    /// Files of the unit's commit; the backend reads them with [`restore_files`].
+    pub files: Vec<SnapshotFileRef>,
 }
 
 /// The data stream a restored index is a backing index of.
@@ -571,6 +563,15 @@ pub struct RestoredDataStream {
     pub created_at_ms: i64,
 }
 
+/// Reads the primary term recorded in a raw `commit_<gen>.qmeta` payload.
+/// Returns `1` when the commit is empty or cannot be decoded.
+fn commit_primary_term(commit: &[u8]) -> u64 {
+    if commit.is_empty() {
+        return 1;
+    }
+    quorix_storage::decode_commit_meta(commit).map_or(1, |meta| meta.primary_term.as_u64().max(1))
+}
+
 /// Everything a backend needs to restore one index.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoredIndexData {
@@ -586,10 +587,18 @@ pub struct RestoredIndexData {
     pub mappings_json: String,
     /// Restored definition JSON (settings, blocks, aliases) after the request options.
     pub settings_json: String,
-    /// Content of the commit file.
+    /// Number of primary shards recorded in the snapshot.
+    pub shard_count: usize,
+    /// Whether the snapshot stored separate physical shard units.
+    pub is_split: bool,
+    /// Content of the commit file for an unsplit index; empty for a split index.
     pub commit: Vec<u8>,
-    /// The files of the commit; the backend reads them with [`restore_files`].
+    /// Files of the commit for an unsplit index; empty for a split index.
     pub files: Vec<SnapshotFileRef>,
+    /// Per-unit commit and files for a split index (succeeded units only on partial restore).
+    pub units: Vec<RestoredUnitData>,
+    /// Primary term per allocation unit extracted from the snapshot commit files.
+    pub primary_terms: Vec<u64>,
     /// The stream the index belongs to; the first index of it creates the stream, the next
     /// ones (oldest first) are added to it.
     pub data_stream: Option<RestoredDataStream>,
@@ -613,6 +622,26 @@ pub trait SnapshotClusterBackend: Send + Sync {
         repo: &'a SnapshotRepository,
         index: &'a SnapshotIndexMeta,
     ) -> BoxFuture<'a, Result<UploadedIndex, SnapshotError>>;
+
+    /// Copies the files of the committed state of physical shard `unit` of `index` into `repo`.
+    /// Called only for split indices (`index.split == true`).
+    fn snapshot_unit<'a>(
+        &'a self,
+        repo: &'a SnapshotRepository,
+        index: &'a SnapshotIndexMeta,
+        unit: u32,
+    ) -> BoxFuture<'a, Result<UploadedIndex, SnapshotError>> {
+        if unit == 0 {
+            self.snapshot_index(repo, index)
+        } else {
+            Box::pin(async move {
+                Err(SnapshotError::Store(format!(
+                    "backend cannot snapshot unit [{unit}] of [{}]",
+                    index.name
+                )))
+            })
+        }
+    }
 
     /// Creates the index `data.target_name` from the files of a snapshot. A failure leaves no
     /// partly restored index behind.
@@ -671,15 +700,20 @@ fn invalid_target_name(name: &str) -> Option<String> {
     None
 }
 
+/// `(commit, files)` stored for one physical shard unit in [`InMemoryIndex`].
+pub type InMemoryUnitData = (Vec<u8>, BTreeMap<String, Vec<u8>>);
+
 /// An index of an [`InMemorySnapshotCluster`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InMemoryIndex {
     /// What a snapshot records of the index.
     pub meta: SnapshotIndexMeta,
-    /// Content of the commit file.
+    /// Content of the commit file for an unsplit index.
     pub commit: Vec<u8>,
-    /// Files of the commit by name.
+    /// Files of the commit by name for an unsplit index.
     pub files: BTreeMap<String, Vec<u8>>,
+    /// Per-unit `(commit, files)` for a split index (`meta.split == true`).
+    pub unit_data: Vec<InMemoryUnitData>,
 }
 
 struct MemorySource {
@@ -736,11 +770,40 @@ impl RestoreSink for MemorySink<'_> {
                 uuid: format!("restored-{}", self.data.target_name),
                 mappings_json: self.data.mappings_json.clone(),
                 settings_json: self.data.settings_json.clone(),
-                shard_count: shard_count_of(&self.data.settings_json),
+                shard_count: self.data.shard_count,
+                split: false,
             },
             commit: commit.to_vec(),
             files: std::mem::take(&mut self.files),
+            unit_data: Vec::new(),
         });
+        Ok(())
+    }
+}
+
+struct MemoryUnitSink {
+    files: BTreeMap<String, Vec<u8>>,
+    commit: Vec<u8>,
+}
+
+impl RestoreSink for MemoryUnitSink {
+    fn write(&mut self, name: &str, offset: u64, data: &[u8]) -> Result<(), String> {
+        let file = self.files.entry(name.to_owned()).or_default();
+        if file.len() as u64 != offset {
+            return Err(format!("[{name}] was written out of order"));
+        }
+        file.extend_from_slice(data);
+        Ok(())
+    }
+
+    fn finish(&mut self, commit: &[u8], files: &[ShardFile]) -> Result<(), String> {
+        for f in files {
+            let got = self.files.get(&f.name).map_or(0, Vec::len) as u64;
+            if got != f.len {
+                return Err(format!("[{}] has {got} of {} bytes", f.name, f.len));
+            }
+        }
+        self.commit = commit.to_vec();
         Ok(())
     }
 }
@@ -852,18 +915,94 @@ impl SnapshotClusterBackend for InMemorySnapshotCluster {
         })
     }
 
+    fn snapshot_unit<'a>(
+        &'a self,
+        repo: &'a SnapshotRepository,
+        index: &'a SnapshotIndexMeta,
+        unit: u32,
+    ) -> BoxFuture<'a, Result<UploadedIndex, SnapshotError>> {
+        Box::pin(async move {
+            let unit_key = format!("{}#{unit}", index.name);
+            {
+                let unreadable = self
+                    .unreadable
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if unreadable.contains(&index.name) || unreadable.contains(&unit_key) {
+                    return Err(SnapshotError::NoPrimary(unit_key));
+                }
+            }
+            let stored = self
+                .get_index(&index.name)
+                .ok_or_else(|| SnapshotError::NoPrimary(index.name.clone()))?;
+            let (commit, unit_files) = stored
+                .unit_data
+                .get(unit as usize)
+                .cloned()
+                .ok_or(SnapshotError::NoPrimary(unit_key))?;
+            let files = unit_files
+                .iter()
+                .map(|(name, bytes)| ShardFile {
+                    name: name.clone(),
+                    len: bytes.len() as u64,
+                    xxh3: xxh3_128_digest(bytes),
+                })
+                .collect();
+            let source = MemorySource {
+                commit,
+                files,
+                data: unit_files,
+            };
+            upload_shard(repo, &source).await
+        })
+    }
+
     fn restore_index<'a>(
         &'a self,
         repo: &'a SnapshotRepository,
         data: RestoredIndexData,
     ) -> BoxFuture<'a, Result<(), SnapshotError>> {
         Box::pin(async move {
-            let mut sink = MemorySink {
-                cluster: self,
-                data: &data,
+            if !data.is_split {
+                let mut sink = MemorySink {
+                    cluster: self,
+                    data: &data,
+                    files: BTreeMap::new(),
+                };
+                return restore_files(repo, &data.commit, &data.files, &mut sink).await;
+            }
+            let mut unit_data = vec![(Vec::new(), BTreeMap::new()); data.shard_count];
+            for unit in &data.units {
+                let idx = usize::try_from(unit.shard).map_err(|_| {
+                    SnapshotError::Invalid(format!("invalid shard unit [{}]", unit.shard))
+                })?;
+                if idx >= unit_data.len() {
+                    return Err(SnapshotError::Invalid(format!(
+                        "shard unit [{}] out of range for [{}] ({})",
+                        unit.shard, data.target_name, data.shard_count
+                    )));
+                }
+                let mut sink = MemoryUnitSink {
+                    files: BTreeMap::new(),
+                    commit: Vec::new(),
+                };
+                restore_files(repo, &unit.commit, &unit.files, &mut sink).await?;
+                unit_data[idx] = (sink.commit, sink.files);
+            }
+            self.put_index(InMemoryIndex {
+                meta: SnapshotIndexMeta {
+                    name: data.target_name.clone(),
+                    uuid: format!("restored-{}", data.target_name),
+                    mappings_json: data.mappings_json,
+                    settings_json: data.settings_json,
+                    shard_count: data.shard_count,
+                    split: true,
+                },
+                commit: Vec::new(),
                 files: BTreeMap::new(),
-            };
-            restore_files(repo, &data.commit, &data.files, &mut sink).await
+                unit_data,
+            });
+            Ok(())
         })
     }
 
@@ -1465,10 +1604,9 @@ impl SnapshotEngine {
         let mut records = Vec::with_capacity(metas.len());
         let mut failures = Vec::new();
         let mut without_primary = Vec::new();
+        let mut non_primary_failure = false;
         for meta in &metas {
             let began = self.clock.now_unix_ms();
-            let outcome = backend.snapshot_index(&repo, meta).await;
-            let took = self.clock.now_unix_ms().saturating_sub(began);
             let mut record = SnapshotIndexRecord {
                 name: meta.name.clone(),
                 uuid: meta.uuid.clone(),
@@ -1478,28 +1616,97 @@ impl SnapshotEngine {
                 commit: Vec::new(),
                 commit_new: true,
                 files: Vec::new(),
+                units: Vec::new(),
                 failure: None,
                 start_time_in_millis: began,
-                time_in_millis: took,
+                time_in_millis: 0,
             };
-            match outcome {
-                Ok(up) => {
-                    record.commit = up.commit;
-                    record.files = up.files;
+            if meta.split {
+                let mut units = Vec::with_capacity(meta.shard_count);
+                let mut unit_failures = 0usize;
+                let mut unit_no_primary = 0usize;
+                let mut first_unit_reason: Option<String> = None;
+                for unit in 0..meta.shard_count {
+                    let unit_u32 = u32::try_from(unit).map_err(|_| {
+                        SnapshotError::Invalid(format!("shard count overflow for [{}]", meta.name))
+                    })?;
+                    let unit_began = self.clock.now_unix_ms();
+                    let unit_outcome = backend.snapshot_unit(&repo, meta, unit_u32).await;
+                    let unit_took = self.clock.now_unix_ms().saturating_sub(unit_began);
+                    let mut urec = SnapshotUnitRecord {
+                        shard: unit_u32,
+                        commit: Vec::new(),
+                        commit_new: true,
+                        files: Vec::new(),
+                        failure: None,
+                        start_time_in_millis: unit_began,
+                        time_in_millis: unit_took,
+                    };
+                    match unit_outcome {
+                        Ok(up) => {
+                            urec.commit = up.commit;
+                            urec.files = up.files;
+                        }
+                        Err(err) => {
+                            if matches!(err, SnapshotError::NoPrimary(_)) {
+                                unit_no_primary += 1;
+                            } else {
+                                non_primary_failure = true;
+                            }
+                            let reason = err.to_string();
+                            unit_failures += 1;
+                            if first_unit_reason.is_none() {
+                                first_unit_reason = Some(reason.clone());
+                            }
+                            failures.push(SnapshotFailure {
+                                index: meta.name.clone(),
+                                index_uuid: meta.uuid.clone(),
+                                shard_id: unit,
+                                reason: reason.clone(),
+                                node_id: None,
+                            });
+                            urec.failure = Some(reason);
+                        }
+                    }
+                    units.push(urec);
                 }
-                Err(err) => {
-                    if matches!(err, SnapshotError::NoPrimary(_)) {
+                if unit_failures > 0 {
+                    if unit_no_primary == unit_failures {
                         without_primary.push(meta.name.clone());
                     }
-                    let reason = err.to_string();
-                    failures.push(SnapshotFailure {
-                        index: meta.name.clone(),
-                        index_uuid: meta.uuid.clone(),
-                        shard_id: 0,
-                        reason: reason.clone(),
-                        node_id: None,
-                    });
-                    record.failure = Some(reason);
+                    record.failure = Some(format!(
+                        "{unit_failures} of {} shards failed: {}",
+                        meta.shard_count,
+                        first_unit_reason.unwrap_or_default()
+                    ));
+                }
+                record.commit_new = false;
+                record.units = units;
+                record.time_in_millis = self.clock.now_unix_ms().saturating_sub(began);
+            } else {
+                let outcome = backend.snapshot_index(&repo, meta).await;
+                record.time_in_millis = self.clock.now_unix_ms().saturating_sub(began);
+                match outcome {
+                    Ok(up) => {
+                        record.commit = up.commit;
+                        record.files = up.files;
+                    }
+                    Err(err) => {
+                        if matches!(err, SnapshotError::NoPrimary(_)) {
+                            without_primary.push(meta.name.clone());
+                        } else {
+                            non_primary_failure = true;
+                        }
+                        let reason = err.to_string();
+                        failures.push(SnapshotFailure {
+                            index: meta.name.clone(),
+                            index_uuid: meta.uuid.clone(),
+                            shard_id: 0,
+                            reason: reason.clone(),
+                            node_id: None,
+                        });
+                        record.failure = Some(reason);
+                    }
                 }
             }
             records.push(record);
@@ -1507,14 +1714,21 @@ impl SnapshotEngine {
 
         let failed_shards: usize = records
             .iter()
-            .filter(|r| r.failure.is_some())
-            .map(|r| r.shard_count)
+            .map(|r| {
+                if r.is_split() {
+                    r.units.iter().filter(|u| u.failure.is_some()).count()
+                } else if r.failure.is_some() {
+                    r.shard_count
+                } else {
+                    0
+                }
+            })
             .sum();
         let (state, reason) = if failures.is_empty() {
             (SnapshotState::Success, None)
         } else if req.partial {
             (SnapshotState::Partial, None)
-        } else if without_primary.len() == failures.len() {
+        } else if !non_primary_failure {
             (
                 SnapshotState::Failed,
                 Some(format!(
@@ -1770,12 +1984,25 @@ impl SnapshotEngine {
             for file in &mut idx.files {
                 file.new_bytes = 0;
             }
+            for unit in &mut idx.units {
+                unit.commit_new = false;
+                for file in &mut unit.files {
+                    file.new_bytes = 0;
+                }
+            }
         }
         let now = self.clock.now_unix_ms();
         let failed: usize = indices
             .iter()
-            .filter(|i| i.failure.is_some())
-            .map(|i| i.shard_count)
+            .map(|i| {
+                if i.is_split() {
+                    i.units.iter().filter(|u| u.failure.is_some()).count()
+                } else if i.failure.is_some() {
+                    i.shard_count
+                } else {
+                    0
+                }
+            })
             .sum();
         let total: usize = indices.iter().map(|i| i.shard_count).sum();
         let cloned = SnapshotManifest {
@@ -1904,14 +2131,22 @@ impl SnapshotEngine {
             }
         }
         if !req.partial
-            && let Some(bad) = selected.iter().find(|i| i.failure.is_some())
+            && let Some(bad) = selected
+                .iter()
+                .find(|i| i.failure.is_some() || i.units.iter().any(|u| u.failure.is_some()))
         {
             return Err(SnapshotError::Restore(format!(
                 "[{repo_name}:{snap_name}] index [{}] wasn't fully snapshotted - cannot restore",
                 bad.name
             )));
         }
-        selected.retain(|i| i.failure.is_none());
+        selected.retain(|i| {
+            if i.is_split() {
+                i.units.iter().any(|u| u.failure.is_none())
+            } else {
+                i.failure.is_none()
+            }
+        });
 
         // The restore plan: the indices on their own first, then every stream with its backing
         // indices, oldest first.
@@ -1978,12 +2213,56 @@ impl SnapshotEngine {
 
         // Nothing is removed or created before every blob is known to be there.
         for (idx, _) in &plan {
-            verify_blobs_present(&repo, &idx.files).await?;
+            if idx.is_split() {
+                for unit in &idx.units {
+                    if unit.failure.is_none() {
+                        verify_blobs_present(&repo, &unit.files).await?;
+                    }
+                }
+            } else {
+                verify_blobs_present(&repo, &idx.files).await?;
+            }
         }
 
         let mut restored_names: Vec<String> = Vec::with_capacity(plan.len());
         let mut restored_shards = 0usize;
+        let mut failed_restore_shards = 0usize;
         for ((idx, stream), target_name) in plan.iter().zip(targets) {
+            let is_split = idx.is_split();
+            let units: Vec<RestoredUnitData> = if is_split {
+                idx.units
+                    .iter()
+                    .filter(|u| u.failure.is_none())
+                    .map(|u| RestoredUnitData {
+                        shard: u.shard,
+                        commit: u.commit.clone(),
+                        files: u.files.clone(),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let ok_units = if is_split {
+                units.len()
+            } else {
+                idx.shard_count
+            };
+            let bad_units = if is_split {
+                idx.shard_count.saturating_sub(ok_units)
+            } else {
+                0
+            };
+            let primary_terms: Vec<u64> = if is_split {
+                let mut terms = vec![1u64; idx.shard_count.max(1)];
+                for unit in &units {
+                    if let Some(slot) = terms.get_mut(unit.shard as usize) {
+                        *slot = commit_primary_term(&unit.commit);
+                    }
+                }
+                terms
+            } else {
+                vec![commit_primary_term(&idx.commit)]
+            };
             let data = RestoredIndexData {
                 repository: repo_name.to_owned(),
                 snapshot: snap_name.to_owned(),
@@ -1991,8 +2270,12 @@ impl SnapshotEngine {
                 source_name: idx.name.clone(),
                 mappings_json: idx.mappings_json.clone(),
                 settings_json: adjust_restored_settings(&idx.settings_json, req),
+                shard_count: idx.shard_count,
+                is_split,
                 commit: idx.commit.clone(),
                 files: idx.files.clone(),
+                units,
+                primary_terms,
                 data_stream: stream.map(|ds| RestoredDataStream {
                     name: req.apply_rename(&ds.name),
                     timestamp_field: ds.timestamp_field.clone(),
@@ -2018,16 +2301,17 @@ impl SnapshotEngine {
                 }
                 return Err(err);
             }
-            restored_shards += idx.shard_count;
+            restored_shards += ok_units;
+            failed_restore_shards += bad_units;
             restored_names.push(target_name);
         }
 
         Ok(RestoreResult {
             snapshot: manifest.snapshot,
             indices: restored_names,
-            total_shards: restored_shards,
+            total_shards: restored_shards + failed_restore_shards,
             successful_shards: restored_shards,
-            failed_shards: 0,
+            failed_shards: failed_restore_shards,
         })
     }
 
@@ -2101,15 +2385,6 @@ mod restore_option_tests {
         assert_eq!(out["settings"]["index.number_of_replicas"], 2);
         assert!(out["settings"].get("index.refresh_interval").is_none());
         assert!(out.get("aliases").is_none());
-    }
-
-    #[test]
-    fn shard_count_reads_nested_and_string_values() {
-        assert_eq!(
-            shard_count_of(r#"{"settings":{"index":{"number_of_shards":"3"}}}"#),
-            3
-        );
-        assert_eq!(shard_count_of("{}"), 1);
     }
 }
 

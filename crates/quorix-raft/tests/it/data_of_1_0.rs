@@ -40,7 +40,11 @@ async fn a_snapshot_of_1_0_opens_without_a_placement_version() {
     assert_eq!(state.placement_version, 0);
     assert_eq!(state.nodes.len(), 3);
     for name in ["alpha", "beta", "gamma"] {
-        assert!(state.index_by_name(name).is_some(), "{name}");
+        let meta = state.index_by_name(name).expect(name);
+        assert!(meta.shard_allocations.is_empty(), "{name}");
+        assert_eq!(meta.unit_count(), 1, "{name}");
+        let encoded = serde_json::to_string(&**meta).expect("encode");
+        assert!(!encoded.contains("\"shard_allocations\""), "{name}");
     }
 }
 

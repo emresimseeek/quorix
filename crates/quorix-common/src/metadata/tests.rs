@@ -52,6 +52,7 @@ fn create_index_delta(byte: u8, name: &str, settings: IndexSettings) -> ClusterS
         settings,
         mapping: IndexMapping::default(),
         shards: Vec::new(),
+        primary_terms: Vec::new(),
     }
 }
 
@@ -529,6 +530,7 @@ fn validation_lookup_helpers_and_settings_invariants() {
             settings: IndexSettings::new(2, 1),
             mapping: IndexMapping::default(),
             shards: explicit_shards,
+            primary_terms: Vec::new(),
         })
         .expect("create metrics");
 
@@ -1092,6 +1094,7 @@ fn metadata_merge_enforces_immutable_analyzer_and_enabled_and_preserves_index_fl
             settings: IndexSettings::new(1, 0),
             mapping: initial_mapping,
             shards: Vec::new(),
+            primary_terms: Vec::new(),
         })
         .expect("create articles");
 

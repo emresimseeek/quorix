@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use hyper::body::Bytes;
-use quorix_common::{IndexUuid, QuorixError, QuorixResult, ReplicationFault};
+use quorix_common::{IndexUuid, QuorixError, QuorixResult, ReplicationFault, ShardKey};
 
 use crate::operation_permits::OperationPermits;
 
@@ -71,13 +71,13 @@ impl ReplicatedOp {
     }
 }
 
-/// The operations of one request (or one bulk) for one index, in sequence order.
+/// The operations of one request (or one bulk) for one shard unit, in sequence order.
 #[derive(Debug, Clone)]
 pub struct OpBatch {
     /// Index name.
     pub index: String,
-    /// Index identity.
-    pub uuid: IndexUuid,
+    /// Shard identity (index UUID and unit number).
+    pub key: ShardKey,
     /// Highest primary term of the operations.
     pub primary_term: u64,
     /// The operations.
@@ -166,6 +166,17 @@ pub trait ReplicationHook: Send + Sync {
         _timeout: Option<std::time::Duration>,
     ) -> QuorixResult<WritePermit> {
         self.begin_write(uuid, index, wait_for_active_shards)
+    }
+
+    /// [`Self::begin_write_within`] for a specific physical shard unit.
+    fn begin_write_shard(
+        &self,
+        key: ShardKey,
+        index: &str,
+        wait_for_active_shards: Option<&str>,
+        timeout: Option<std::time::Duration>,
+    ) -> QuorixResult<WritePermit> {
+        self.begin_write_within(&key.uuid, index, wait_for_active_shards, timeout)
     }
 
     /// Sends the operations to the other copies and waits for them. Called outside all engine

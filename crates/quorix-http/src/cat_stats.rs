@@ -112,7 +112,8 @@ fn stat_cell(name: &str, d: &StatsData, u: CellUnits) -> Option<String> {
         "last_index_request_timestamp_string" if d.last_index_ms > 0 => iso_utc(d.last_index_ms),
         "docs.deleted" => n(d.docs_deleted),
         "seq_no.max" => d.max_seq_no.to_string(),
-        "seq_no.local_checkpoint" | "seq_no.global_checkpoint" => d.local_checkpoint.to_string(),
+        "seq_no.local_checkpoint" => d.local_checkpoint.to_string(),
+        "seq_no.global_checkpoint" => d.global_checkpoint.to_string(),
         _ => return None,
     })
 }
@@ -173,10 +174,14 @@ mod tests {
         let mut row = vec![String::new(); columns.len()];
         let total = StatsData {
             index_total: 5,
+            local_checkpoint: 9,
+            global_checkpoint: 4,
             ..StatsData::default()
         };
         let primary = StatsData {
             index_total: 2,
+            local_checkpoint: 9,
+            global_checkpoint: 4,
             ..StatsData::default()
         };
         let units = CellUnits {
@@ -192,5 +197,13 @@ mod tests {
         assert_eq!(cell("pri.indexing.index_total"), "2");
         assert_eq!(cell("pri.search.startree.query_total"), "0");
         assert_eq!(cell("last_index_request_timestamp"), "");
+        assert_eq!(
+            stat_cell("seq_no.global_checkpoint", &total, units).as_deref(),
+            Some("4")
+        );
+        assert_eq!(
+            stat_cell("seq_no.local_checkpoint", &total, units).as_deref(),
+            Some("9")
+        );
     }
 }

@@ -128,7 +128,9 @@ fn need(group: &str) -> Need {
         "indices.validate_query" => Indices(&["indices:admin/validate/query"]),
         "indices.analyze" => Indices(&["indices:admin/analyze"]),
         "indices.resolve_index" => Indices(&["indices:admin/resolve/index"]),
-        "indices.shrink" | "indices.split" | "indices.clone" => Indices(&["indices:admin/resize"]),
+        "indices.shrink" | "indices.split" | "indices.clone" | "indices.convert_shards" => {
+            Indices(&["indices:admin/resize"])
+        }
         "indices.rollover" => Indices(&["indices:admin/rollover"]),
         "indices.create_data_stream" => Indices(&["indices:admin/data_stream/create"]),
         "indices.delete_data_stream" => Indices(&["indices:admin/data_stream/delete"]),
@@ -510,7 +512,12 @@ fn authorize_body(
             let index = ctx.matched.param("index").unwrap_or_default();
             engine.check_no_index_rules(sec, index, "Resize")?;
             let target = ctx.matched.param("target").unwrap_or_default();
+            engine.check_no_index_rules(sec, target, "Resize")?;
             sec.check_index(CREATE_INDEX, &[target])
+        }
+        "indices.convert_shards" => {
+            let index = ctx.matched.param("index").unwrap_or_default();
+            engine.check_no_index_rules(sec, index, "Resize")
         }
         "indices.rollover" => {
             let alias = ctx.matched.param("alias").unwrap_or_default();
@@ -653,6 +660,39 @@ fn authorize_job(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> QuorixR
         check_expression(engine, sec, target, &[INDEX, BULK_SHARD])?;
     }
     Ok(())
+}
+
+/// Checks `SEARCH` permission for a single search target expression (such as one rendered item of
+/// `_msearch/template`), applying `do_not_fail_on_forbidden` narrowing when enabled.
+pub(crate) fn authorize_search_target(
+    engine: &SingleNodeEngine,
+    sec: &SecurityContext,
+    expression: Option<&str>,
+) -> QuorixResult<Option<String>> {
+    if sec.access.is_none() {
+        return Ok(expression.map(str::to_owned));
+    }
+    let targets = engine.access_targets(expression)?;
+    let allows = |names: &[String]| {
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        sec.allows_index(SEARCH, &refs)
+    };
+    if targets.iter().all(|names| allows(names)) {
+        return Ok(expression.map(str::to_owned));
+    }
+    let allowed: Vec<&str> = targets
+        .iter()
+        .filter(|names| allows(names))
+        .filter_map(|names| names.first().map(String::as_str))
+        .collect();
+    let denied = sec.missing_permission(SEARCH);
+    if allowed.is_empty()
+        || !engine.skips_forbidden_indices()
+        || engine.has_alias_filter(expression)?
+    {
+        return Err(denied);
+    }
+    Ok(Some(allowed.join(",")))
 }
 
 /// Fails with `403` unless the user has all `actions` on every index of `expression`.
@@ -888,5 +928,80 @@ impl SingleNodeEngine {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod resize_access_tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use quorix_common::{AccessPolicy, DlsFilter, FlsPolicy, IndexRules};
+
+    #[derive(Debug)]
+    struct TestPolicy {
+        target_fls: bool,
+    }
+
+    impl AccessPolicy for TestPolicy {
+        fn allows_cluster(&self, _action: &str) -> bool {
+            false
+        }
+
+        fn allows_index(&self, action: &str, names: &[&str]) -> bool {
+            (action == "indices:admin/resize" && names.contains(&"src"))
+                || (action == CREATE_INDEX && names.contains(&"dst"))
+        }
+
+        fn index_rules(&self, names: &[&str]) -> IndexRules {
+            if self.target_fls && names.contains(&"dst") {
+                IndexRules {
+                    dls: DlsFilter::Unrestricted,
+                    fls: FlsPolicy::Include(vec!["title".to_owned()]),
+                    masking: Vec::new(),
+                }
+            } else {
+                IndexRules::default()
+            }
+        }
+
+        fn has_rules(&self) -> bool {
+            self.target_fls
+        }
+    }
+
+    fn split_ctx(target_fls: bool) -> HttpRequestContext {
+        let matched = crate::server::MatchedRoute::from_route_match(
+            crate::router::PriorityDfaRouter::new()
+                .match_route(crate::router::HttpMethod::Post, "/src/_split/dst")
+                .expect("split route"),
+        );
+        let mut ctx =
+            crate::server::test_request_context(hyper::Method::POST, "/src/_split/dst", matched);
+        ctx.security_context =
+            SecurityContext::unrestricted().with_access(Arc::new(TestPolicy { target_fls }));
+        ctx
+    }
+
+    #[test]
+    fn resize_refuses_target_with_dls_fls_and_allows_without_bulk() {
+        let engine = SingleNodeEngine::new().expect("engine");
+        engine
+            .create_index(
+                "src",
+                br#"{"settings":{"number_of_shards":1,"number_of_replicas":0}}"#,
+            )
+            .expect("src");
+
+        let mut allowed = split_ctx(false);
+        authorize(&engine, &mut allowed).expect("resize without bulk right should be authorized");
+
+        let mut target_fls = split_ctx(true);
+        let err = authorize(&engine, &mut target_fls).expect_err("target FLS must be refused");
+        assert!(
+            err.to_string()
+                .contains("Resize is not supported when FLS or DLS or Fieldmasking is activated"),
+            "{err}"
+        );
     }
 }

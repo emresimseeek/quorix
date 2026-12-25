@@ -283,6 +283,7 @@ fn target_resolution_handles_wildcards_exclusions_meta_and_aliases() {
                 settings: IndexSettings::new(1, 0),
                 mapping: Default::default(),
                 shards: Vec::new(),
+                primary_terms: Vec::new(),
             })
             .unwrap();
     }
@@ -415,6 +416,7 @@ fn indices_store(names: &[&str], hidden: &[&str]) -> LocalWalMetadataStore {
                 settings,
                 mapping: Default::default(),
                 shards: Vec::new(),
+                primary_terms: Vec::new(),
             })
             .unwrap();
     }
@@ -575,6 +577,7 @@ fn a_template_used_by_a_data_stream_cannot_be_deleted() {
             settings: IndexSettings::new(1, 0),
             mapping: Default::default(),
             shards: Vec::new(),
+            primary_terms: Vec::new(),
         })
         .unwrap();
     let delete = ClusterStateDelta::DeleteIndexTemplate {

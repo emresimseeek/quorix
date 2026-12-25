@@ -343,8 +343,73 @@ impl RandomReadWrite for BlockingFile {
 // ============================================================================
 
 struct QueueState {
-    items: VecDeque<WorkItem>,
+    /// Non-Dsync operations (reads, batch reads, unsynced writes, `fsync`, `fsync_dir`).
+    other_items: VecDeque<WorkItem>,
+    /// Durable `write_at(..., SyncMode::Dsync)` operations, bounded below `worker_count` when
+    /// `worker_count >= 4` so at least one worker remains available for non-Dsync work.
+    dsync_items: VecDeque<WorkItem>,
+    active_dsyncs: usize,
+    max_dsyncs: usize,
     closed: bool,
+}
+
+impl QueueState {
+    fn new(capacity: usize, worker_count: usize) -> Self {
+        Self {
+            other_items: VecDeque::with_capacity(capacity.min(256)),
+            dsync_items: VecDeque::with_capacity(capacity),
+            active_dsyncs: 0,
+            max_dsyncs: max_concurrent_dsyncs(worker_count),
+            closed: false,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.other_items.is_empty() && self.dsync_items.is_empty()
+    }
+
+    fn push(&mut self, item: WorkItem) -> bool {
+        if is_dsync_write(&item) {
+            self.dsync_items.push_back(item);
+            self.active_dsyncs < self.max_dsyncs
+        } else {
+            self.other_items.push_back(item);
+            true
+        }
+    }
+
+    fn pop_next(&mut self) -> Option<(WorkItem, bool)> {
+        if let Some(item) = self.other_items.pop_front() {
+            return Some((item, false));
+        }
+        if self.active_dsyncs < self.max_dsyncs
+            && let Some(item) = self.dsync_items.pop_front()
+        {
+            self.active_dsyncs += 1;
+            return Some((item, true));
+        }
+        None
+    }
+}
+
+const fn max_concurrent_dsyncs(worker_count: usize) -> usize {
+    if worker_count >= 4 {
+        worker_count - 1
+    } else if worker_count == 0 {
+        1
+    } else {
+        worker_count
+    }
+}
+
+const fn is_dsync_write(item: &WorkItem) -> bool {
+    matches!(
+        item,
+        WorkItem::Write {
+            sync: SyncMode::Dsync,
+            ..
+        }
+    )
 }
 
 struct BatchState {
@@ -406,10 +471,10 @@ struct BlockingPoolInner {
 impl BlockingPoolInner {
     fn spawn(config: ReactorConfig) -> io::Result<Self> {
         let queue = Arc::new((
-            Mutex::new(QueueState {
-                items: VecDeque::with_capacity(config.max_inflight_per_reactor),
-                closed: false,
-            }),
+            Mutex::new(QueueState::new(
+                config.max_inflight_per_reactor,
+                config.worker_count,
+            )),
             Condvar::new(),
         ));
         let pending_commands = Arc::new(AtomicUsize::new(0));
@@ -468,8 +533,9 @@ impl BlockingPoolInner {
         self.stats.record_submission(1);
         self.inflight.fetch_add(1, Ordering::AcqRel);
         self.pending_commands.fetch_add(1, Ordering::SeqCst);
-        guard.items.push_back(item);
-        cv.notify_one();
+        if guard.push(item) {
+            cv.notify_one();
+        }
         Ok(())
     }
 
@@ -486,7 +552,7 @@ impl BlockingPoolInner {
         }
         self.inflight.fetch_add(count, Ordering::AcqRel);
         self.pending_commands.fetch_add(1, Ordering::SeqCst);
-        guard.items.extend(items);
+        guard.other_items.extend(items);
         cv.notify_all();
         Ok(())
     }
@@ -685,16 +751,29 @@ fn worker_loop(
     stats: Arc<ReactorStats>,
     inflight: Arc<AtomicUsize>,
 ) {
+    let mut prev_was_dsync = false;
     loop {
         let item = {
             let (lock, cv) = &*queue;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            while guard.items.is_empty() && !guard.closed {
-                guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+            if prev_was_dsync {
+                guard.active_dsyncs = guard.active_dsyncs.saturating_sub(1);
+                prev_was_dsync = false;
             }
-            match guard.items.pop_front() {
-                Some(item) => item,
-                None => break,
+            loop {
+                if let Some((item, is_dsync)) = guard.pop_next() {
+                    if prev_was_dsync && !is_dsync && !guard.dsync_items.is_empty() {
+                        cv.notify_one();
+                    }
+                    prev_was_dsync = is_dsync;
+                    break item;
+                }
+                if guard.closed && guard.is_empty() {
+                    // Wake peers that may still be waiting on the dsync concurrency cap.
+                    cv.notify_all();
+                    return;
+                }
+                guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
         };
 
@@ -1376,5 +1455,80 @@ mod tests {
         pool.clear();
         assert_eq!(pool.stats().checked_out, 0);
         assert_eq!(pool.stats().allocated, pool.stats().deallocated);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queue_state_bounds_dsync_and_reserves_worker_for_other_ops() {
+        let dir = TempDir::new("queue_dsync_cap");
+        let storage =
+            BlockingStorageIo::new(ReactorConfig::default().with_worker_count(1)).expect("pool");
+        let file = storage
+            .open_direct(&dir.child("dummy.bin"), OpenFlags::create_truncate())
+            .await
+            .expect("open_direct");
+        let fd = Arc::clone(&file.fd);
+        let pool = AlignedBufPool::with_capacity(8);
+
+        let make_dsync = || {
+            let (tx, _rx) = oneshot::channel();
+            let permit = Arc::clone(&storage.inner.sem)
+                .try_acquire_owned()
+                .expect("permit");
+            WorkItem::Write {
+                fd: Arc::clone(&fd),
+                offset: 0,
+                buf: pool.acquire(PAGE_SIZE),
+                sync: SyncMode::Dsync,
+                tx,
+                permit,
+            }
+        };
+        let make_sync_file = || {
+            let (tx, _rx) = oneshot::channel();
+            let permit = Arc::clone(&storage.inner.sem)
+                .try_acquire_owned()
+                .expect("permit");
+            WorkItem::SyncFile {
+                fd: Arc::clone(&fd),
+                tx,
+                permit,
+            }
+        };
+
+        assert_eq!(max_concurrent_dsyncs(1), 1);
+        assert_eq!(max_concurrent_dsyncs(2), 2);
+        assert_eq!(max_concurrent_dsyncs(4), 3);
+        assert_eq!(max_concurrent_dsyncs(8), 7);
+
+        let mut q = QueueState::new(16, 4);
+        assert!(q.push(make_dsync()));
+        assert!(q.push(make_dsync()));
+        assert!(q.push(make_dsync()));
+        assert!(q.push(make_dsync()));
+
+        // First 3 Dsync writes are dispatched concurrently; the 4th waits for a slot.
+        for expected_active in 1..=3 {
+            let (_, is_dsync) = q.pop_next().expect("dsync slot available");
+            assert!(is_dsync);
+            assert_eq!(q.active_dsyncs, expected_active);
+        }
+        assert!(q.pop_next().is_none());
+        assert!(!q.push(make_dsync()));
+
+        // A non-Dsync item still dispatches immediately on the reserved worker.
+        assert!(q.push(make_sync_file()));
+        let (_, is_dsync) = q
+            .pop_next()
+            .expect("non-dsync item runs on reserved worker");
+        assert!(!is_dsync);
+        assert_eq!(q.active_dsyncs, 3);
+
+        // Completing one Dsync frees a slot for the next queued Dsync write.
+        q.active_dsyncs -= 1;
+        let (_, is_dsync) = q.pop_next().expect("queued dsync resumes");
+        assert!(is_dsync);
+        assert_eq!(q.active_dsyncs, 3);
+
+        storage.shutdown();
     }
 }

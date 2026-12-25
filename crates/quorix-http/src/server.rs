@@ -660,7 +660,8 @@ pub(crate) fn strip_envelope_markers(envelope: &mut OpenSearchErrorEnvelope) {
     }
 }
 
-pub(crate) fn err_to_http_envelope(err: &QuorixError) -> OpenSearchErrorEnvelope {
+/// Converts a [`QuorixError`] into its OpenSearch JSON error envelope.
+pub fn err_to_http_envelope(err: &QuorixError) -> OpenSearchErrorEnvelope {
     let mut envelope = err_to_http_envelope_inner(err);
     strip_envelope_markers(&mut envelope);
     envelope
@@ -2217,6 +2218,14 @@ async fn handle_request<H: HttpHandler + ?Sized>(
             if let Some(user) = user_of_node {
                 headers.insert(crate::cluster_service::NODE_USER_HEADER, user);
             }
+        }
+        let node_call = security.node_call_verified(&headers);
+        if !node_identity && !node_call {
+            headers.remove(crate::cluster_service::GENERATED_ID_HEADER);
+            headers.remove(crate::cluster_service::GENERATED_IDS_HEADER);
+            headers.remove(crate::cluster_service::PIPELINE_DONE_HEADER);
+            headers.remove(crate::cluster_service::RESIZE_COPY_HEADER);
+            headers.remove(crate::sql_remote::SQL_STEP_HEADER);
         }
         if security_mode == crate::security_gate::HttpSecurityMode::Enforced {
             // Never trust client-supplied identity headers in enforced security mode.

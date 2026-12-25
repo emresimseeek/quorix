@@ -234,3 +234,65 @@ async fn cross_node_by_query_and_msearch_enforce_source_and_target_rights() {
     }
     s.cluster.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn msearch_template_authorizes_each_item_index_over_nodes() {
+    let s = setup_with("msearch-tpl-auth", true).await;
+    let names = ["tpl-a", "tpl-b", "tpl-c"];
+    let mut holders = Vec::new();
+    for (i, index) in names.iter().enumerate() {
+        s.ok(
+            s.manager,
+            "PUT",
+            &format!("/{index}"),
+            json!({"settings": {"number_of_shards": 1, "number_of_replicas": 0}}),
+        )
+        .await;
+        let holder = s.cluster.wait_in_sync(index, 1).await;
+        s.fill(index, &[json!({"n": i})]).await;
+        holders.push((index, holder));
+    }
+    let (index_a, holder_a) = holders[0];
+    let (index_b, _) = holders
+        .iter()
+        .copied()
+        .find(|(_, holder)| *holder != holder_a)
+        .expect("expected at least two data nodes to hold indices");
+    let only_a = create_user(
+        &s,
+        "only_a",
+        "OnlyA-pass-1!",
+        &["indices:data/read/msearch/template"],
+        json!([{
+            "index_patterns": [index_a],
+            "allowed_actions": ["indices:data/read/search"]
+        }]),
+    )
+    .await;
+    for node in s.cluster.alive() {
+        wait_for("only_a role on every node", || async {
+            s.call_as(
+                Some(&only_a),
+                node,
+                "GET",
+                &format!("/{index_a}/_search"),
+                &Value::Null,
+            )
+            .await
+            .0 == 200
+        })
+        .await;
+    }
+    let body = format!(
+        "{{\"index\":\"{index_a}\"}}\n{{\"source\":{{\"query\":{{\"match_all\":{{}}}}}}}}\n\
+         {{\"index\":\"{index_b}\"}}\n{{\"source\":{{\"query\":{{\"match_all\":{{}}}}}}}}\n"
+    );
+    let (status, answer) = send_msearch(&s, holder_a, &only_a, "/_msearch/template", &body).await;
+    assert_eq!(status, 200, "msearch/template response: {answer}");
+    let responses = answer["responses"].as_array().expect("responses array");
+    assert_eq!(responses.len(), 2);
+    assert_eq!(responses[0]["status"], 200, "item a: {}", responses[0]);
+    assert_eq!(responses[0]["hits"]["total"]["value"], 1);
+    assert_eq!(responses[1]["status"], 403, "item b: {}", responses[1]);
+    s.cluster.shutdown().await;
+}

@@ -70,6 +70,22 @@ pub const NODE_IDENTITY_HEADER: &str = "x-quorix-node-identity";
 /// request that carries [`NODE_IDENTITY_HEADER`].
 pub const NODE_USER_HEADER: &str = "x-quorix-node-user";
 
+/// Internal header marking a single-document write whose `_id` was generated before routing.
+pub const GENERATED_ID_HEADER: &str = "x-quorix-generated-id";
+
+/// Internal header listing comma-separated 0-based action indices inside a sub-bulk body whose
+/// `_id` values were generated before routing.
+pub const GENERATED_IDS_HEADER: &str = "x-quorix-generated-ids";
+
+/// Internal header marking a write whose ingest pipelines already ran before routing.
+pub const PIPELINE_DONE_HEADER: &str = "x-quorix-pipeline-done";
+
+/// Internal header allowing cluster resize copy writes into a target marked in progress.
+pub const RESIZE_COPY_HEADER: &str = "x-quorix-resize-copy";
+
+/// Progress callback invoked during in-place shard conversion: `(stage, done_units, total_units)`.
+pub type ConvertProgress = Arc<dyn Fn(&str, u32, u32) + Send + Sync>;
+
 /// Access to the cluster this node belongs to.
 ///
 /// Nodes and copies are read from the cluster state; this trait adds what the state does not
@@ -123,6 +139,23 @@ pub trait ClusterService: Send + Sync {
     /// within the lease. A manager that was cut off must not run jobs the new one runs as well.
     fn holds_manager_lease(&self) -> bool {
         true
+    }
+
+    /// Converts a whole index into one allocation unit per logical shard in place.
+    ///
+    /// Resolves to `true` when every original copy converted cleanly and `false` when one or
+    /// more copies had to be failed out to finish.
+    fn convert_shards(
+        &self,
+        _index: &str,
+        _on_progress: ConvertProgress,
+    ) -> BoxFuture<'_, QuorixResult<bool>> {
+        let reason =
+            "in-place shard conversion is only supported on clustered nodes with placement version 2"
+                .to_owned();
+        Box::pin(std::future::ready(Err(QuorixError::IllegalArgument {
+            reason,
+        })))
     }
 
     /// Runs a request of a background job and waits for the answer, at most `request.timeout`.

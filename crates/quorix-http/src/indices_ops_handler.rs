@@ -191,6 +191,9 @@ pub async fn dispatch_indices_extended(
         "indices.shrink" => Some(op_shrink(engine, ctx).await),
         "indices.split" => Some(op_split(engine, ctx).await),
         "indices.clone" => Some(op_clone(engine, ctx).await),
+        "indices.convert_shards" => {
+            Some(crate::convert_shards::op_convert_shards(engine, ctx).await)
+        }
         "indices.forcemerge" => Some(op_forcemerge(engine, ctx).await),
         "indices.clear_cache" => Some(op_clear_cache(engine, ctx).await),
         "indices.recovery" => Some(op_recovery(engine, ctx).await),
@@ -525,10 +528,15 @@ async fn op_recovery(
         };
         let mut first = true;
         let mut body = Vec::new();
+        let is_split = index.is_split();
+        let clustered = view.data_node_count() >= 2;
         for routing in &index.routing {
             let Some(target) = routing.node_id.as_ref().and_then(|id| view.node(id)) else {
                 continue;
             };
+            if is_split && clustered && target.id != view.local.id {
+                continue;
+            }
             let done = routing.state == quorix_common::ShardState::Started;
             if active_only && done {
                 continue;
@@ -620,6 +628,11 @@ async fn op_recovery(
             let size = match &restored {
                 Some(note) => note.bytes,
                 None if empty => 0,
+                None if index.is_split() => info
+                    .unit_bytes
+                    .get(&routing.shard_id.as_u32())
+                    .copied()
+                    .unwrap_or(0),
                 None => info.size_in_bytes,
             };
             let copied = peer || restored.is_some();
@@ -739,61 +752,83 @@ async fn op_segments(
     })
     .await?;
     let view = crate::cluster_view::ClusterView::of(engine);
-    let total = infos
-        .iter()
-        .filter_map(|info| view.index(&info.index))
-        .map(|index| u64::from(index.number_of_shards))
-        .sum();
+    let held_names: Vec<String> = infos.iter().map(|i| i.index.clone()).collect();
+    let counts = view.local_primary_counts(&held_names);
+    let total = counts.active + counts.initializing + counts.unassigned;
+    let successful = counts.active;
     let local_id = view.local.id.clone();
     let mut out = Vec::with_capacity(256);
     out.push(b'{');
-    write_shards_header(&mut out, total, total);
+    write_shards_header(&mut out, total, successful);
     out.extend_from_slice(b",\"indices\":{");
     for (i, idx) in infos.iter().enumerate() {
-        let is_primary = view
-            .index(&idx.index)
-            .is_none_or(|index| index.allocation.primary.as_ref() == Some(&local_id));
         if i > 0 {
             out.push(b',');
         }
         write_key(&mut out, &idx.index);
-        out.extend_from_slice(
-            b"{\"shards\":{\"0\":[{\"routing\":{\"state\":\"STARTED\",\"primary\":",
-        );
-        write_bool(&mut out, is_primary);
-        out.extend_from_slice(b",\"node\":");
-        write_json_str(&mut out, local_id.as_str());
-        out.extend_from_slice(b"},\"num_committed_segments\":");
-        write_u64(&mut out, idx.segments.len() as u64);
-        out.extend_from_slice(b",\"num_search_segments\":");
-        write_u64(&mut out, idx.segments.len() as u64);
-        out.extend_from_slice(b",\"segments\":{");
-        for (si, seg) in idx.segments.iter().enumerate() {
-            if si > 0 {
+        out.extend_from_slice(b"{\"shards\":{");
+        let index_view = view.index(&idx.index);
+        let held_shards: Vec<(u32, bool, &[crate::indices_ops::SegmentInfoEntry])> =
+            match index_view {
+                Some(index) if index.is_split() => index
+                    .routing
+                    .iter()
+                    .filter(|r| r.node_id.as_ref() == Some(&local_id))
+                    .filter_map(|r| {
+                        let shard_id = r.shard_id.as_u32();
+                        let unit = idx.by_unit.iter().find(|u| u.shard == shard_id)?;
+                        Some((shard_id, r.primary, unit.segments.as_slice()))
+                    })
+                    .collect(),
+                Some(index) => vec![(
+                    0,
+                    index.allocation.primary.as_ref() == Some(&local_id),
+                    idx.segments.as_slice(),
+                )],
+                None => vec![(0, true, idx.segments.as_slice())],
+            };
+        for (slot, (shard_id, is_primary, segments)) in held_shards.iter().enumerate() {
+            if slot > 0 {
                 out.push(b',');
             }
-            write_key(&mut out, &segment_name(si as u64));
-            out.extend_from_slice(b"{\"generation\":");
-            write_u64(&mut out, si as u64);
-            out.extend_from_slice(b",\"num_docs\":");
-            write_u64(&mut out, seg.num_docs);
-            out.extend_from_slice(b",\"deleted_docs\":");
-            write_u64(&mut out, seg.deleted_docs);
-            out.extend_from_slice(b",\"size_in_bytes\":");
-            write_u64(&mut out, seg.size_in_bytes);
-            out.extend_from_slice(b",\"memory_in_bytes\":");
-            write_u64(&mut out, seg.memory_in_bytes);
-            out.extend_from_slice(b",\"committed\":");
-            write_bool(&mut out, seg.committed);
-            out.extend_from_slice(b",\"search\":");
-            write_bool(&mut out, seg.search);
-            out.extend_from_slice(b",\"version\":");
-            write_json_str(&mut out, &seg.version);
-            out.extend_from_slice(b",\"compound\":");
-            write_bool(&mut out, seg.compound);
-            out.push(b'}');
+            write_key(&mut out, &shard_id.to_string());
+            out.extend_from_slice(b"[{\"routing\":{\"state\":\"STARTED\",\"primary\":");
+            write_bool(&mut out, *is_primary);
+            out.extend_from_slice(b",\"node\":");
+            write_json_str(&mut out, local_id.as_str());
+            out.extend_from_slice(b"},\"num_committed_segments\":");
+            write_u64(&mut out, segments.len() as u64);
+            out.extend_from_slice(b",\"num_search_segments\":");
+            write_u64(&mut out, segments.len() as u64);
+            out.extend_from_slice(b",\"segments\":{");
+            for (si, seg) in segments.iter().enumerate() {
+                if si > 0 {
+                    out.push(b',');
+                }
+                write_key(&mut out, &segment_name(si as u64));
+                out.extend_from_slice(b"{\"generation\":");
+                write_u64(&mut out, si as u64);
+                out.extend_from_slice(b",\"num_docs\":");
+                write_u64(&mut out, seg.num_docs);
+                out.extend_from_slice(b",\"deleted_docs\":");
+                write_u64(&mut out, seg.deleted_docs);
+                out.extend_from_slice(b",\"size_in_bytes\":");
+                write_u64(&mut out, seg.size_in_bytes);
+                out.extend_from_slice(b",\"memory_in_bytes\":");
+                write_u64(&mut out, seg.memory_in_bytes);
+                out.extend_from_slice(b",\"committed\":");
+                write_bool(&mut out, seg.committed);
+                out.extend_from_slice(b",\"search\":");
+                write_bool(&mut out, seg.search);
+                out.extend_from_slice(b",\"version\":");
+                write_json_str(&mut out, &seg.version);
+                out.extend_from_slice(b",\"compound\":");
+                write_bool(&mut out, seg.compound);
+                out.push(b'}');
+            }
+            out.extend_from_slice(b"}}]");
         }
-        out.extend_from_slice(b"}}]}}");
+        out.extend_from_slice(b"}}");
     }
     out.extend_from_slice(b"}}");
     Ok(ok_json(StatusCode::OK, out))
@@ -870,8 +905,9 @@ async fn op_shard_stores(
             }
             write_key(&mut out, &shard.to_string());
             out.extend_from_slice(b"{\"stores\":[");
+            let alloc = index.unit_allocation(shard);
             let mut first = true;
-            for node_id in &index.allocation.in_sync {
+            for node_id in &alloc.in_sync {
                 let Some(node) = view.node(node_id) else {
                     continue;
                 };
@@ -893,7 +929,7 @@ async fn op_shard_stores(
                     &crate::cluster_report::allocation_id(index, shard, node_id),
                 );
                 out.extend_from_slice(b",\"allocation\":");
-                let kind = if index.allocation.primary.as_ref() == Some(node_id) {
+                let kind = if alloc.primary.as_ref() == Some(node_id) {
                     "primary"
                 } else {
                     "replica"
@@ -1079,6 +1115,19 @@ async fn op_get_field_mapping(
     Ok(ok_json(StatusCode::OK, out))
 }
 
+fn requested_units_header(ctx: &HttpRequestContext) -> QuorixResult<BTreeMap<String, Vec<u32>>> {
+    match ctx
+        .headers
+        .get(crate::remote_search::UNITS_HEADER)
+        .and_then(|v| v.to_str().ok())
+    {
+        Some(raw) => serde_json::from_str(raw).map_err(|err| QuorixError::IllegalArgument {
+            reason: format!("invalid unit header: {err}"),
+        }),
+        None => Ok(BTreeMap::new()),
+    }
+}
+
 async fn op_field_caps(
     engine: &Arc<SingleNodeEngine>,
     ctx: &HttpRequestContext,
@@ -1096,6 +1145,7 @@ async fn op_field_caps(
         });
     }
     let include_unmapped = param_bool(&ctx.query.extra, "include_unmapped", false)?;
+    let requested_units = requested_units_header(ctx)?;
     if crate::remote_clusters::has_remote_target(expr.as_deref()) {
         let ignore = param_bool(&ctx.query.extra, "ignore_unavailable", false)?;
         let allow = param_bool(&ctx.query.extra, "allow_no_indices", true)?;
@@ -1122,6 +1172,7 @@ async fn op_field_caps(
                         &patterns,
                         &fwd_body,
                         include_unmapped,
+                        &std::collections::BTreeMap::new(),
                         &sec,
                     )
                 })
@@ -1141,6 +1192,7 @@ async fn op_field_caps(
             &patterns,
             &body_bytes,
             include_unmapped,
+            &requested_units,
             &sec,
         )
     })
@@ -1154,6 +1206,7 @@ fn compute_field_caps(
     patterns: &[String],
     body: &[u8],
     include_unmapped: bool,
+    requested_units: &std::collections::BTreeMap<String, Vec<u32>>,
     sec: &SecurityContext,
 ) -> QuorixResult<Vec<u8>> {
     let index_filter = index_filter_from_body(body)?;
@@ -1163,17 +1216,52 @@ fn compute_field_caps(
         eng.get_index_metadata(name)
             .is_ok_and(|meta| !crate::indices_ops::is_index_closed(&meta))
     });
+    if !requested_units.is_empty() {
+        eng.check_local_in_sync_units(&targets, requested_units)?;
+    }
     if let Some(query) = index_filter {
         // An index leaves when the filter can match nothing in it. A filter that merely finds
-        // no document keeps it.
+        // no document keeps it; for split unit requests, an index stays if any unit may match.
         let mut kept = Vec::with_capacity(targets.len());
         for target in targets {
-            let request = quorix_search::CountRequest::new(query.clone());
-            let hits = eng.count_with_security(std::slice::from_ref(&target), &request, sec)?;
-            if hits.response.count > 0
-                || !crate::can_match::matches_nothing(eng, &target, &query, sec)?
-            {
-                kept.push(target);
+            if let Some(units) = requested_units.get(&target) {
+                let mut keep = false;
+                for &unit in units {
+                    let mut resolved = quorix_index::ResolvedTarget {
+                        indices: vec![target.clone()],
+                        ..quorix_index::ResolvedTarget::default()
+                    };
+                    resolved
+                        .index_shards
+                        .insert(target.clone(), std::collections::BTreeSet::from([unit]));
+                    let (scope, scoped_sec) =
+                        eng.scope_for_user(Arc::new(eng.open_search_scope(resolved)?), sec)?;
+                    let request = quorix_search::CountRequest::new(query.clone());
+                    let hits = eng.count_scope(&scope, &request, &scoped_sec)?;
+                    if hits.response.count > 0
+                        || !crate::can_match::matches_nothing_in_scope(
+                            eng,
+                            &target,
+                            &scope,
+                            &query,
+                            &scoped_sec,
+                        )?
+                    {
+                        keep = true;
+                        break;
+                    }
+                }
+                if keep {
+                    kept.push(target);
+                }
+            } else {
+                let request = quorix_search::CountRequest::new(query.clone());
+                let hits = eng.count_with_security(std::slice::from_ref(&target), &request, sec)?;
+                if hits.response.count > 0
+                    || !crate::can_match::matches_nothing(eng, &target, &query, sec)?
+                {
+                    kept.push(target);
+                }
             }
         }
         targets = kept;
@@ -1328,13 +1416,25 @@ async fn op_validate_query(
     let explain = param_bool(&ctx.query.extra, "explain", false)?;
     let rewrite = param_bool(&ctx.query.extra, "rewrite", false)?;
     let all_shards = param_bool(&ctx.query.extra, "all_shards", false)?;
+    let requested_units = requested_units_header(ctx)?;
     crate::validate_query::require_query(ctx)?;
     let query_dsl = crate::validate_query::read_query(ctx);
     let eng = Arc::clone(engine);
     let sec = ctx.security_context.clone();
     let res = blocking(move || {
         let targets = eng.resolve_indices(expr.as_deref(), false, true)?;
-        Ok(eng.validate_query(&targets, &query_dsl, explain, rewrite, all_shards, &sec))
+        if !requested_units.is_empty() {
+            eng.check_local_in_sync_units(&targets, &requested_units)?;
+        }
+        Ok(eng.validate_query_units(
+            &targets,
+            &query_dsl,
+            explain,
+            rewrite,
+            all_shards,
+            &requested_units,
+            &sec,
+        ))
     })
     .await?;
     let mut out = Vec::with_capacity(256);
@@ -1478,8 +1578,7 @@ async fn op_upgrade(
         let view = crate::cluster_view::ClusterView::of(&eng);
         view.retain_held(&mut targets);
         let infos = eng.upgrade_info(&targets)?;
-        view.retain_counted(&mut targets);
-        let counts = view.health(Some(&targets)).counts;
+        let counts = view.local_primary_counts(&targets);
         Ok((infos, counts))
     })
     .await?;

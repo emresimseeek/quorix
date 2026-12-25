@@ -86,6 +86,31 @@ impl<'a> Asked<'a> {
             Self::Dfs { message } => &message.indices,
         }
     }
+
+    pub(super) fn units(&self) -> &BTreeMap<String, Vec<u32>> {
+        match self {
+            Self::Query { message, .. } => &message.units,
+            Self::Dfs { message } => &message.units,
+        }
+    }
+
+    pub(super) fn shard_bases(&self) -> Option<&BTreeMap<String, u32>> {
+        match self {
+            Self::Query { message, .. } if !message.shard_bases.is_empty() => {
+                Some(&message.shard_bases)
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn slice_shards(&self) -> Option<&BTreeMap<String, Vec<u32>>> {
+        match self {
+            Self::Query { message, .. } if !message.slice_shards.is_empty() => {
+                Some(&message.slice_shards)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// A search of this node, checked and ready for its query phase.
@@ -102,6 +127,7 @@ pub(super) struct Prepared<'a> {
     pub(super) sec: &'a SecurityContext,
     pub(super) allow_partial: bool,
     pub(super) total_shards: u32,
+    pub(super) pre_filter_shard_size: Option<u32>,
 }
 
 impl Step {
@@ -185,69 +211,17 @@ fn internal(reason: impl std::fmt::Display) -> QuorixError {
 /// The `_shards` object of `failures` out of `total` shards.
 fn shards_object(
     total: u32,
+    skipped: u32,
     failures: &[quorix_common::ShardSearchFailure],
 ) -> QuorixResult<Box<RawValue>> {
     let mut bytes = b"{".to_vec();
-    crate::search_dsl::write_shards(&mut bytes, total, 0, failures);
+    crate::search_dsl::write_shards(&mut bytes, total, skipped, failures);
     bytes.push(b'}');
     let mut object: BTreeMap<String, Box<RawValue>> =
         serde_json::from_slice(&bytes).map_err(internal)?;
     object
         .remove("_shards")
         .ok_or_else(|| internal("no shard counts"))
-}
-
-/// Constrains `query` to the matched `(index, ids)` subset while keeping `query` in `must`
-/// so BM25 scores and `_index` boundaries are preserved.
-fn wrap_terminate_after_filter(
-    query: &quorix_query::Query,
-    single_index: bool,
-    mut by_index: BTreeMap<String, Vec<String>>,
-) -> quorix_query::Query {
-    let filter = if single_index && by_index.len() == 1 {
-        let (_, values) = by_index.pop_first().expect("checked len == 1");
-        quorix_query::Query::Ids(quorix_query::IdsQuery { values, boost: 1.0 })
-    } else {
-        let per_index = by_index
-            .into_iter()
-            .map(|(index, values)| {
-                quorix_query::Query::Bool(quorix_query::BoolQuery {
-                    must: Vec::new(),
-                    filter: vec![
-                        quorix_query::Query::Term(quorix_query::TermQuery {
-                            field: "_index".to_owned(),
-                            value: quorix_query::TermValue::String(index),
-                            doc_freq: None,
-                            boost: 1.0,
-                        }),
-                        quorix_query::Query::Ids(quorix_query::IdsQuery { values, boost: 1.0 }),
-                    ],
-                    should: Vec::new(),
-                    must_not: Vec::new(),
-                    minimum_should_match: None,
-                    boost: 1.0,
-                })
-            })
-            .collect();
-        quorix_query::Query::Bool(quorix_query::BoolQuery {
-            must: Vec::new(),
-            filter: Vec::new(),
-            should: per_index,
-            must_not: Vec::new(),
-            minimum_should_match: Some(quorix_query::MinimumShouldMatch::Simple(
-                quorix_query::MsmSimple::Integer(1),
-            )),
-            boost: 1.0,
-        })
-    };
-    quorix_query::Query::Bool(quorix_query::BoolQuery {
-        must: vec![query.clone()],
-        filter: vec![filter],
-        should: Vec::new(),
-        must_not: Vec::new(),
-        minimum_should_match: None,
-        boost: 1.0,
-    })
 }
 
 fn skip_query_step(
@@ -279,7 +253,7 @@ pub(super) fn dfs(
     let mut reply = DfsReply {
         stats: quorix_query::GlobalDfsStats::default(),
         needs: DfsNeeds::default(),
-        shards: shards_object(total_shards, &failures)?,
+        shards: shards_object(total_shards, 0, &failures)?,
     };
     if !scope.indices.is_empty() {
         let run = engine.run_partial(scope, allow_partial, |scope| match &message.fill {
@@ -297,7 +271,7 @@ pub(super) fn dfs(
                 if let QuorixError::SearchPhase { failures: own, .. } = err {
                     failures.extend(own);
                 }
-                reply.shards = shards_object(total_shards, &failures)?;
+                reply.shards = shards_object(total_shards, 0, &failures)?;
                 return serde_json::to_writer(out, &reply).map_err(internal);
             }
             run => run?,
@@ -305,7 +279,7 @@ pub(super) fn dfs(
         failures.extend(more);
         reply.stats = stats;
         reply.needs = needs;
-        reply.shards = shards_object(total_shards, &failures)?;
+        reply.shards = shards_object(total_shards, 0, &failures)?;
     }
     serde_json::to_writer(out, &reply).map_err(internal)
 }
@@ -328,7 +302,39 @@ pub(super) fn query(
         sec,
         allow_partial,
         total_shards,
+        pre_filter_shard_size,
     } = prepared;
+    let can_match = crate::can_match::filter_scope(
+        engine,
+        scope,
+        &crate::can_match::CanMatchInput {
+            query: &request.query,
+            aggs: parsed.aggs.as_ref(),
+            has_suggest: parsed.suggest.is_some(),
+            pre_filter_shard_size,
+            total_shards: message.total_shards.unwrap_or(total_shards),
+            dfs: request.dfs_statistics,
+            sort: &request.sort,
+            search_after: request.search_after.as_deref(),
+            omit_total: parsed.omit_total,
+        },
+        sec,
+    );
+    let skipped = can_match.skipped;
+    let restricted_open;
+    let restricted_exec;
+    let (open_scope, scope): (&Arc<SearchScope>, &SearchScope) =
+        if let Some(kept_units) = &can_match.kept_units {
+            restricted_open = Arc::new(open_scope.restrict_units(kept_units));
+            restricted_exec = scope.restrict_units(kept_units);
+            (&restricted_open, &restricted_exec)
+        } else if can_match.kept.len() == scope.indices.len() {
+            (open_scope, scope)
+        } else {
+            restricted_open = Arc::new(open_scope.restrict(&can_match.kept));
+            restricted_exec = scope.restrict(&can_match.kept);
+            (&restricted_open, &restricted_exec)
+        };
     let named_queries = if body.windows(7).any(|w| w == b"\"_name\"") {
         extract_named_queries(body)
     } else {
@@ -345,7 +351,7 @@ pub(super) fn query(
         max_score: None,
         timed_out: false,
         terminated_early: false,
-        shards: shards_object(total_shards, &failures)?,
+        shards: shards_object(total_shards, skipped, &failures)?,
         profile: None,
         aggs: None,
         suggest: None,
@@ -366,31 +372,26 @@ pub(super) fn query(
                 ) {
                 None
             } else {
-                let mut limited_request;
-                let (terminated_early, query_req) = if message.hybrid_fetch_depth.is_none()
+                let capped_scope: SearchScope;
+                let (terminated_early, query_scope) = if message.hybrid_fetch_depth.is_none()
                     && !request.sort.is_empty()
                     && let Some(limit) = parsed.terminate_after.filter(|&limit| limit > 0)
                 {
                     let cap = usize::try_from(limit).unwrap_or(usize::MAX);
-                    let (exceeded, by_index) =
-                        engine.first_n_matching_ids_by_index(scope, &request.query, cap, sec)?;
-                    if exceeded {
-                        limited_request = request.clone();
-                        limited_request.query = wrap_terminate_after_filter(
-                            &request.query,
-                            scope.indices.len() == 1,
-                            by_index,
-                        );
-                        (true, &limited_request)
+                    if let Some(capped) =
+                        engine.cap_scope_to_first_n_per_unit(scope, &request.query, cap, sec)?
+                    {
+                        capped_scope = capped;
+                        (true, &capped_scope)
                     } else {
-                        (false, request)
+                        (false, scope)
                     }
                 } else {
-                    (false, request)
+                    (false, scope)
                 };
                 let query_out = engine.query_step(
-                    scope,
-                    query_req,
+                    query_scope,
+                    request,
                     parsed.post_filter.as_ref(),
                     sec,
                     message.several,
@@ -423,7 +424,7 @@ pub(super) fn query(
                 if let QuorixError::SearchPhase { failures: own, .. } = err {
                     failures.extend(own);
                 }
-                reply.shards = shards_object(total_shards, &failures)?;
+                reply.shards = shards_object(total_shards, skipped, &failures)?;
                 return reply.write(out).map_err(internal);
             }
             run => run?,
@@ -433,7 +434,7 @@ pub(super) fn query(
             failures.extend(suggest_failures);
             reply.suggest = Some(suggest);
         }
-        reply.shards = shards_object(total_shards, &failures)?;
+        reply.shards = shards_object(total_shards, skipped, &failures)?;
         let run = SearchRun {
             engine,
             scope: &kept,
@@ -604,7 +605,7 @@ fn scroll_page(
         max_score: state.max_score.map(f32::to_bits),
         timed_out: found.timed_out,
         terminated_early: false,
-        shards: shards_object(state.shards_total, &failures)?,
+        shards: shards_object(state.shards_total, 0, &failures)?,
         profile: None,
         suggest: None,
         hybrid_subqueries: None,
@@ -1598,27 +1599,5 @@ mod tests {
         let bytes = plan.inner_body(&inner, &json!("a"));
         let parsed: Value = serde_json::from_slice(&bytes).expect("json");
         assert_eq!(parsed.get("search_pipeline"), Some(&json!("_none")));
-    }
-
-    #[test]
-    fn wrap_terminate_after_filter_preserves_query_scoring_and_index_scope() {
-        let base = quorix_query::Query::MatchAll(quorix_query::MatchAllQuery::default());
-        let one = BTreeMap::from([("idx-a".to_owned(), vec!["1".to_owned()])]);
-        let wrapped_one = wrap_terminate_after_filter(&base, true, one.clone());
-        let quorix_query::Query::Bool(b) = wrapped_one else {
-            panic!("expected bool");
-        };
-        assert_eq!(b.must, vec![base.clone()]);
-        assert!(matches!(b.filter.as_slice(), [quorix_query::Query::Ids(_)]));
-
-        let wrapped_multi = wrap_terminate_after_filter(&base, false, one);
-        let quorix_query::Query::Bool(b) = wrapped_multi else {
-            panic!("expected bool");
-        };
-        assert_eq!(b.must, vec![base]);
-        let [quorix_query::Query::Bool(disj)] = b.filter.as_slice() else {
-            panic!("expected index-scoped disjunction");
-        };
-        assert_eq!(disj.should.len(), 1);
     }
 }

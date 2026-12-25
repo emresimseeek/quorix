@@ -12,9 +12,10 @@ use std::time::Duration;
 use quorix_common::{ClusterStateDelta, CopyMove, NodeId, QuorixError, QuorixResult};
 use tokio::time::Instant;
 
+use super::engine_port::ShardEngineOps;
 use super::recovery_source::wait_for_no_writes;
 use super::repl_calls::call_checkpoints;
-use super::repl_wire::{CheckpointsRequest, IndexRef};
+use super::repl_wire::{CheckpointsRequest, index_ref_for_placement};
 use super::replicator::Replicator;
 use super::tracker::ShardTracker;
 
@@ -54,10 +55,11 @@ impl Replicator {
         });
     }
 
-    /// A move of the index whose new copy this primary counts as in sync.
+    /// A move of the shard whose new copy this primary counts as in sync.
     fn ready_move(&self, tracker: &ShardTracker) -> Option<(u64, CopyMove)> {
         let state = self.core.state();
-        let alloc = &state.index_by_uuid(&tracker.uuid())?.allocation;
+        let key = tracker.key();
+        let alloc = state.index_by_uuid(&key.uuid)?.unit_allocation(key.shard)?;
         let me = &self.core.node_id;
         if alloc.primary.as_ref() != Some(me) || !tracker.serves_term(alloc.primary_term) {
             return None;
@@ -85,16 +87,20 @@ impl Replicator {
         let behind = |reason: &str| QuorixError::IllegalState {
             reason: format!("the move of [{}] cannot end: {reason}", tracker.name()),
         };
-        let uuid = tracker.uuid();
+        let key = tracker.key();
         let block = tracker.block_writes();
         let limit = Instant::now() + HOLD_LIMIT;
         if !wait_for_no_writes(tracker, limit).await {
             return Err(behind("writes are still in flight"));
         }
         if step.to != self.core.node_id {
-            let needed = self.engine.checkpoints(&uuid)?.local;
+            let needed = self.engine.shard_checkpoints(key)?.local;
             let request = CheckpointsRequest {
-                index: Some(IndexRef::new(&uuid, tracker.name())),
+                index: Some(index_ref_for_placement(
+                    key,
+                    tracker.name(),
+                    self.core.state().placement_version,
+                )?),
                 primary_term: term,
                 state_version: 0,
                 sender: self.core.node_id.to_string(),
@@ -108,7 +114,8 @@ impl Replicator {
             }
         }
         let delta = ClusterStateDelta::MoveFinished {
-            index_uuid: uuid,
+            index_uuid: key.uuid,
+            shard: key.shard,
             primary_term: term,
             source: step.from.clone(),
             target: step.to.clone(),

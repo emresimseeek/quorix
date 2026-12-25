@@ -14,7 +14,7 @@ mod http_parts;
 mod json_scan;
 mod merge;
 pub(crate) mod placement;
-mod repeat;
+pub(super) mod repeat;
 mod split;
 mod steps;
 mod table;
@@ -27,10 +27,11 @@ use std::time::Duration;
 
 use quorix_common::{
     BoxFuture, ClusterState, IndexUuid, MetadataStore, NO_LEADER_ERROR_TYPE,
-    NOT_PRIMARY_ERROR_TYPE, NodeId, OsRng, QuorixError, SystemClock,
+    NOT_PRIMARY_ERROR_TYPE, NodeId, OsRng, QuorixError, ShardKey, SystemClock,
 };
 use quorix_http::cluster_service::{NodeHttpRequest, NodeHttpResponse};
-use quorix_http::remote_search::{PEER_HEADER, STEP_HEADER};
+use quorix_http::remote_search::{PEER_HEADER, STEP_HEADER, UNITS_HEADER};
+use quorix_http::sql_remote::SQL_STEP_HEADER;
 use quorix_http::{FullBytesBody, HttpHandler, HttpRequestContext, Response, error_response};
 use quorix_index::{FlakeIdGenerator, resolve_template};
 use quorix_transport::NodeCallError;
@@ -43,11 +44,13 @@ use self::http_parts::{
     replace_path_id, to_response,
 };
 use self::placement::{
-    WriteTarget, broadcast_plan_for_state, copies_of, copy_holders, read_node, write_index,
-    write_target,
+    UnitWriteTarget, WriteTarget, broadcast_plan_for_state, copies_for_all_units, copies_of,
+    is_split_target, read_node, read_node_for_unit, report_plan_for_state, write_index,
+    write_index_ref, write_target, write_target_unit,
 };
 use self::table::{Plan, RequestView, answer_cursor, decide};
 use super::core::ClusterCore;
+use super::engine_port::{ShardEngineOps, resolve_index_pipelines};
 use super::loopback::FORWARD_HEADER;
 use super::service::call_node_http;
 use super::settings::WRITE_TIMEOUT;
@@ -60,6 +63,8 @@ const READ_WAIT: Duration = Duration::from_secs(30);
 const WAIT_SLICE: Duration = Duration::from_millis(500);
 /// Shortest time given to one call to another node.
 const MIN_CALL: Duration = Duration::from_secs(10);
+/// Maximum number of per-unit bulk groups sent at the same time for one bulk request.
+const MAX_BULK_SHARD_CONCURRENCY: usize = 8;
 /// What the choice of a node came to.
 enum Choice {
     Node(NodeId),
@@ -89,6 +94,17 @@ pub struct ForwardingHandler {
     /// Ids for documents that leave this node without one.
     ids: FlakeIdGenerator<SystemClock, OsRng>,
 }
+
+/// An `index` or `create` of a bulk request whose pipelines run before it is routed: position,
+/// target, `_id`, routing, range of the document in the body, and the pipeline of the action.
+type PipelineJob = (
+    usize,
+    String,
+    Option<String>,
+    Option<String>,
+    std::ops::Range<usize>,
+    Option<String>,
+);
 
 impl ForwardingHandler {
     /// Puts forwarding in front of `inner`.
@@ -131,12 +147,22 @@ impl ForwardingHandler {
         if self.is_forwarded(&ctx) {
             return self.inner.handle(ctx).await;
         }
-        // Only a node may ask for a step of a search.
+        // Only a node may ask for a step of a search or mark pre-routed writes.
         ctx.headers.remove(STEP_HEADER);
         ctx.headers.remove(PEER_HEADER);
+        ctx.headers.remove(UNITS_HEADER);
+        ctx.headers.remove(SQL_STEP_HEADER);
+        ctx.headers.remove(repeat::GENERATED_ID_HEADER);
+        ctx.headers.remove(repeat::GENERATED_IDS_HEADER);
+        ctx.headers.remove(repeat::PIPELINE_DONE_HEADER);
+        ctx.headers
+            .remove(quorix_http::cluster_service::RESIZE_COPY_HEADER);
         let group = ctx.matched.route.operation_group;
         if group == "info" {
             return self.info(ctx).await;
+        }
+        if matches!(group, "indices.split" | "indices.shrink" | "indices.clone") {
+            return self.resize_cluster(ctx, group).await;
         }
         if group == "tasks.list"
             || (group == "tasks.cancel" && ctx.matched.param("task_id").is_none())
@@ -168,6 +194,145 @@ impl ForwardingHandler {
             Plan::Read { indices, .. } => self.read(ctx, indices, answers).await,
             Plan::Cursor { kind } => self.cursor(ctx, kind).await,
             Plan::Task => self.task(ctx).await,
+        }
+    }
+
+    async fn resize_cluster(
+        &self,
+        mut ctx: HttpRequestContext,
+        group: &str,
+    ) -> Response<FullBytesBody> {
+        if let Err(denied) = quorix_http::authorize_request(&self.engine, &mut ctx) {
+            return error_response(&denied);
+        }
+        let query = ctx.uri.query().map(str::to_owned);
+        if query_value(query.as_deref(), "copy_settings") == Some("false") {
+            return error_response(&QuorixError::IllegalArgument {
+                reason: "[copySettings] can not be explicitly set to [false]".to_owned(),
+            });
+        }
+        let Some(source) = ctx.matched.param("index").map(str::to_owned) else {
+            return error_response(&QuorixError::IllegalArgument {
+                reason: "missing required path parameter [index]".to_owned(),
+            });
+        };
+        let Some(target) = ctx.matched.param("target").map(str::to_owned) else {
+            return error_response(&QuorixError::IllegalArgument {
+                reason: "missing required path parameter [target]".to_owned(),
+            });
+        };
+        let mode = match group {
+            "indices.shrink" => quorix_http::indices_ops::TransformMode::Shrink,
+            "indices.split" => quorix_http::indices_ops::TransformMode::Split,
+            _ => quorix_http::indices_ops::TransformMode::Clone,
+        };
+        let verb = match mode {
+            quorix_http::indices_ops::TransformMode::Shrink => "shrink",
+            quorix_http::indices_ops::TransformMode::Split => "split",
+            quorix_http::indices_ops::TransformMode::Clone => "clone",
+        };
+        let wait = match query_value(query.as_deref(), "wait_for_completion") {
+            None | Some("" | "true") => true,
+            Some("false") => false,
+            Some(other) => {
+                return error_response(&QuorixError::IllegalArgument {
+                    reason: format!(
+                        "Failed to parse value [{other}] as only [true] or [false] are allowed for parameter [wait_for_completion]"
+                    ),
+                });
+            }
+        };
+        let body = ctx.body.clone();
+        let runner = ForwardingHandler {
+            inner: Arc::clone(&self.inner),
+            core: Arc::clone(&self.core),
+            engine: Arc::clone(&self.engine),
+            rotate: AtomicUsize::new(0),
+            ids: FlakeIdGenerator::system(),
+        };
+        let run = move |ctx: HttpRequestContext| async move {
+            let eng = Arc::clone(&runner.engine);
+            let (s, t, b) = (source.clone(), target.clone(), body.clone());
+            let prepared =
+                tokio::task::spawn_blocking(move || eng.prepare_resize_index(&s, &t, &b, mode))
+                    .await
+                    .map_err(|err| QuorixError::Internal {
+                        reason: format!("resize prepare failed: {err}"),
+                        caused_by: None,
+                    })??;
+            let (target_meta, blocks) = prepared;
+            if let Err(err) = runner
+                .copy_index_for_resize(&ctx, &source, &target_meta.name)
+                .await
+            {
+                let eng = Arc::clone(&runner.engine);
+                let del = target_meta.name.clone();
+                let _ = tokio::task::spawn_blocking(move || eng.delete_index(&del)).await;
+                return Err(err);
+            }
+            let eng = Arc::clone(&runner.engine);
+            let tname = target_meta.name.clone();
+            tokio::task::spawn_blocking(move || eng.finish_resize_blocks(&tname, blocks))
+                .await
+                .map_err(|err| QuorixError::Internal {
+                    reason: format!("resize finish failed: {err}"),
+                    caused_by: None,
+                })??;
+            Ok::<String, QuorixError>(target_meta.name.clone())
+        };
+        if !wait {
+            let index = ctx.matched.param("index").unwrap_or_default().to_owned();
+            let target_name = ctx.matched.param("target").unwrap_or_default().to_owned();
+            let sec = ctx.security_context.clone();
+            let id = quorix_http::admin_task::start_async_with_progress(
+                &sec,
+                "indices:admin/resize",
+                format!("{verb} from [{index}] to [{target_name}]"),
+                vec![index, target_name],
+                move |_progress| async move {
+                    let name = run(ctx).await?;
+                    Ok(serde_json::json!({
+                        "acknowledged": true,
+                        "shards_acknowledged": true,
+                        "index": name,
+                    }))
+                },
+            );
+            let bytes =
+                serde_json::to_vec(&quorix_http::admin_task::started(&id)).unwrap_or_default();
+            return to_response(
+                NodeHttpResponse {
+                    status: 200,
+                    headers: vec![(
+                        "content-type".to_owned(),
+                        "application/json; charset=UTF-8".to_owned(),
+                    )],
+                    body: bytes.into(),
+                },
+                None,
+            );
+        }
+        match run(ctx).await {
+            Ok(name) => {
+                let bytes = serde_json::to_vec(&serde_json::json!({
+                    "acknowledged": true,
+                    "shards_acknowledged": true,
+                    "index": name,
+                }))
+                .unwrap_or_default();
+                to_response(
+                    NodeHttpResponse {
+                        status: 200,
+                        headers: vec![(
+                            "content-type".to_owned(),
+                            "application/json; charset=UTF-8".to_owned(),
+                        )],
+                        body: bytes.into(),
+                    },
+                    None,
+                )
+            }
+            Err(err) => error_response(&err),
         }
     }
 
@@ -336,26 +501,43 @@ impl ForwardingHandler {
         self.finish(ctx, outcome, None).await
     }
 
-    async fn to_primary(&self, ctx: HttpRequestContext, target: &str) -> Response<FullBytesBody> {
+    async fn to_primary(
+        &self,
+        mut ctx: HttpRequestContext,
+        target: &str,
+    ) -> Response<FullBytesBody> {
+        if let Err(denied) = quorix_http::authorize_request(&self.engine, &mut ctx) {
+            return error_response(&denied);
+        }
         let query = ctx.uri.query().map(str::to_owned);
         let deadline = Self::deadline(query.as_deref(), &["timeout"], WRITE_TIMEOUT);
+        let has_pipeline = query_value(query.as_deref(), "pipeline").is_some_and(|p| p != "_none");
         let require_alias =
             query_value(query.as_deref(), "require_alias").is_some_and(|v| v == "true");
         if matches!(ctx.matched.route.operation_group, "index" | "create")
+            && !has_pipeline
             && !require_alias
             && let Some(response) = self.ensure_index(&ctx, target, deadline).await
         {
             return response;
+        }
+        let is_split = is_split_target(&self.core.state(), target);
+        if is_split && ctx.matched.route.operation_group != "indices.convert_shards" {
+            return self
+                .to_primary_split(ctx, target, query.as_deref(), deadline)
+                .await;
         }
         let plain = node_request(&ctx, Self::call_timeout(deadline));
         let mut request = plain.clone();
         let has_id = ctx.matched.param("id").is_some();
         let mut repeats = match ctx.matched.route.operation_group {
             "update" => has_id && repeat::update_repeats(&ctx.body),
+            "indices.convert_shards" => false,
             _ => has_id,
         };
         let mut new_id: Option<String> = None;
-        if !has_id
+        if ctx.matched.route.operation_group != "indices.convert_shards"
+            && !has_id
             && repeat::query_takes_id(query.as_deref())
             && repeat::takes_ids(&self.core.state(), target)
         {
@@ -372,10 +554,12 @@ impl ForwardingHandler {
         let mut found = false;
         loop {
             let state = self.core.state();
-            let (node, index) = match write_target(&state, target, |n| is_present(&state, n)) {
+            let (node, key) = match write_target(&state, target, |n| is_present(&state, n)) {
                 WriteTarget::Primary { node, index } => {
-                    let uuid = state.index_by_name(&index).map(|meta| meta.uuid);
-                    (node, uuid)
+                    let key = state
+                        .index_by_name(&index)
+                        .map(|meta| ShardKey::whole(meta.uuid));
+                    (node, key)
                 }
                 WriteTarget::Unassigned { .. } => {
                     if !self.wait_change(deadline).await {
@@ -387,7 +571,7 @@ impl ForwardingHandler {
                 WriteTarget::Missing | WriteTarget::Ambiguous => (self.me().clone(), None),
             };
             if let Some(first) = &unclear
-                && first.index != index
+                && !first.same_target(key)
             {
                 // The name leads to another index now; the document may be in the old one.
                 return error_response(&call_error(&first.err));
@@ -429,7 +613,7 @@ impl ForwardingHandler {
                     return to_response(answer, None);
                 }
                 Err(err) if repeat::is_unclear(&err) && repeats => {
-                    let first = unclear.get_or_insert(Unclear { index, err });
+                    let first = unclear.get_or_insert(Unclear { target: key, err });
                     if !self.wait_change(deadline).await {
                         return write_time_up(target, Some(first));
                     }
@@ -437,6 +621,288 @@ impl ForwardingHandler {
                 Err(err) if !err.may_have_executed => {
                     if !self.wait_change(deadline).await {
                         return write_time_up(target, unclear.as_ref());
+                    }
+                }
+                Err(err) => return error_response(&call_error(&err)),
+            }
+        }
+    }
+
+    async fn to_primary_split(
+        &self,
+        ctx: HttpRequestContext,
+        target: &str,
+        query: Option<&str>,
+        deadline: Instant,
+    ) -> Response<FullBytesBody> {
+        let op = ctx.matched.route.operation_group;
+        let update_repeats = op != "update" || repeat::update_repeats(&ctx.body);
+        let mut plain = node_request(&ctx, Self::call_timeout(deadline));
+        let mut request = plain.clone();
+        let mut effective_target = target.to_owned();
+        let mut effective_id = ctx.matched.param("id").map(str::to_owned);
+        let mut effective_routing = query_value(query, "routing").map(str::to_owned);
+        let mut rewrote = false;
+        let mut pipeline_ran = false;
+
+        if matches!(op, "index" | "create") {
+            let override_pipeline = query_value(query, "pipeline").map(str::to_owned);
+            let require_alias = query_value(query, "require_alias") == Some("true");
+            let (is_alias, has_pipeline) = {
+                let state = self.core.state();
+                let is_alias = state.alias(&effective_target).is_some();
+                let pipeline_target = write_index_ref(&state, &effective_target)
+                    .and_then(Result::ok)
+                    .unwrap_or(&effective_target);
+                let (init, fin) =
+                    resolve_index_pipelines(&state, pipeline_target, override_pipeline.as_deref());
+                (is_alias, init.is_some() || fin.is_some())
+            };
+            if require_alias
+                && !is_alias
+                && override_pipeline.as_deref().is_none_or(|p| p == "_none")
+            {
+                return error_response(&QuorixError::IndexNotFound {
+                    index: effective_target,
+                    index_uuid: Some("_na_".to_owned()),
+                });
+            }
+            if has_pipeline {
+                let engine = Arc::clone(&self.engine);
+                let idx = effective_target.clone();
+                let doc_id = effective_id.clone();
+                let doc_routing = effective_routing.clone();
+                let src = ctx.body.clone();
+                let ov = override_pipeline.clone();
+                let work = tokio::task::spawn_blocking(move || {
+                    engine.shard_run_ingest_pipeline(
+                        &idx,
+                        doc_id.as_deref(),
+                        doc_routing.as_deref(),
+                        &src,
+                        ov.as_deref(),
+                    )
+                });
+                let ran = match tokio::time::timeout_at(deadline, work).await {
+                    Ok(joined) => joined,
+                    Err(_) => {
+                        return error_response(&QuorixError::Timeout {
+                            reason: "ingest pipeline did not finish before the request deadline"
+                                .to_owned(),
+                        });
+                    }
+                };
+                let out = match ran {
+                    Ok(Ok(Some(out))) => out,
+                    Ok(Ok(None)) => {
+                        return error_response(&QuorixError::Internal {
+                            reason: "expected ingest pipeline result".to_owned(),
+                            caused_by: None,
+                        });
+                    }
+                    Ok(Err(err)) => return error_response(&err),
+                    Err(err) => {
+                        return error_response(&QuorixError::Internal {
+                            reason: format!("ingest pipeline task failed: {err}"),
+                            caused_by: None,
+                        });
+                    }
+                };
+                if out.index != effective_target {
+                    let state = self.core.state();
+                    if let Err(denied) = placement::check_bulk_item_rights(
+                        &state,
+                        &ctx.security_context,
+                        &out.index,
+                        op,
+                    ) {
+                        return error_response(&denied);
+                    }
+                    drop(state);
+                }
+                if out.dropped {
+                    return dropped_write_response(&out.index, out.id.as_deref().unwrap_or(""));
+                }
+                if out.index != effective_target {
+                    if !require_alias
+                        && let Some(response) = self.ensure_index(&ctx, &out.index, deadline).await
+                    {
+                        return response;
+                    }
+                    effective_target = out.index;
+                }
+                effective_id = out.id;
+                effective_routing = out.routing;
+                request.body = out.source.into();
+                plain.body = Default::default();
+                request
+                    .headers
+                    .retain(|(k, _)| !k.eq_ignore_ascii_case("content-length"));
+                request
+                    .headers
+                    .push((repeat::PIPELINE_DONE_HEADER.to_owned(), "1".to_owned()));
+                if effective_id.is_some() && request.method.eq_ignore_ascii_case("POST") {
+                    request.method = "PUT".to_owned();
+                }
+                request.path = rewrite_doc_path(
+                    &request.path,
+                    &effective_target,
+                    effective_id.as_deref(),
+                    effective_routing.as_deref(),
+                    op == "create",
+                    true,
+                );
+                rewrote = true;
+                pipeline_ran = true;
+            }
+        }
+
+        let has_id = effective_id.is_some();
+        let mut repeats = match op {
+            "update" => has_id && update_repeats,
+            _ => has_id,
+        };
+        let mut new_id: Option<String> = None;
+        let can_gen_id = !has_id
+            && matches!(op, "index" | "create")
+            && if pipeline_ran {
+                repeat::query_takes_id_after_pipeline(query)
+            } else {
+                repeat::query_takes_id(query)
+            };
+        if can_gen_id {
+            let id = self.ids.next_id().to_string();
+            let base_path = if rewrote { &request.path } else { &plain.path };
+            if let Some(path) = repeat::path_with_id(base_path, &id, true, None) {
+                request.method = "PUT".to_owned();
+                request.path = path;
+                request
+                    .headers
+                    .push((repeat::GENERATED_ID_HEADER.to_owned(), "1".to_owned()));
+                effective_id = Some(id.clone());
+                new_id = Some(id);
+                repeats = true;
+                rewrote = true;
+            }
+        }
+
+        let id_for_routing = effective_id.as_deref().unwrap_or("");
+        let mut unclear: Option<Unclear> = None;
+        let mut found = false;
+        loop {
+            let state = self.core.state();
+            let meta_opt = write_index_ref(&state, &effective_target)
+                .and_then(Result::ok)
+                .and_then(|name| state.index_by_name(name));
+            let unit = if let Some(meta) = meta_opt {
+                let check = if matches!(op, "index" | "create") {
+                    repeat::check_split_write_routing(
+                        meta,
+                        id_for_routing,
+                        effective_routing.as_deref(),
+                    )
+                } else {
+                    repeat::check_split_read_routing(
+                        meta,
+                        id_for_routing,
+                        effective_routing.as_deref(),
+                    )
+                };
+                if let Err(err) = check {
+                    return error_response(&err);
+                }
+                meta.unit_of(id_for_routing, effective_routing.as_deref())
+            } else {
+                0
+            };
+            let (node, key) =
+                match write_target_unit(&state, &effective_target, unit, |n| is_present(&state, n))
+                {
+                    UnitWriteTarget::Primary {
+                        node, uuid, unit, ..
+                    } => (node, Some(ShardKey::new(uuid, unit))),
+                    UnitWriteTarget::Unassigned { unit, .. } => {
+                        if !self.wait_change(deadline).await {
+                            return write_time_up_shard(
+                                &effective_target,
+                                Some(unit),
+                                unclear.as_ref(),
+                            );
+                        }
+                        continue;
+                    }
+                    UnitWriteTarget::Missing | UnitWriteTarget::Ambiguous => {
+                        (self.me().clone(), None)
+                    }
+                };
+            if let Some(first) = &unclear
+                && !first.same_target(key)
+            {
+                // The name leads to another index or shard unit now; the document may be in the old one.
+                return error_response(&call_error(&first.err));
+            }
+            if node == *self.me() && unclear.is_none() && !rewrote {
+                self.core.wait_primaries_applied(deadline).await;
+                return self.run_local(ctx, None).await;
+            }
+            if node == *self.me() {
+                self.core.wait_primaries_applied(deadline).await;
+            }
+            let mut call = request.clone();
+            call.timeout = Self::call_timeout(deadline);
+            match call_node_http(&self.core, &node, call).await {
+                Ok(answer) if is_not_run(&answer) => {
+                    if !self.wait_change(deadline).await {
+                        return to_response(answer, None);
+                    }
+                }
+                Ok(mut answer) => {
+                    if unclear.is_some()
+                        && let Some(id) = &new_id
+                    {
+                        if answer.status == 409 && !found {
+                            found = true;
+                            let stream = stream_index(&state, &effective_target);
+                            let base_path = rewrite_doc_path(
+                                &plain.path,
+                                stream.as_deref().unwrap_or(&effective_target),
+                                None,
+                                effective_routing.as_deref(),
+                                false,
+                                pipeline_ran,
+                            );
+                            if let Some(path) =
+                                repeat::path_with_id(&base_path, id, false, stream.as_deref())
+                            {
+                                request.path = path;
+                                continue;
+                            }
+                        }
+                        if found && answer.status == 200 {
+                            answer.status = 201;
+                            let text = String::from_utf8_lossy(&answer.body);
+                            answer.body = repeat::as_created(&text).into_bytes().into();
+                        }
+                    }
+                    return to_response(answer, None);
+                }
+                Err(err) if repeat::is_unclear(&err) && repeats => {
+                    let first = unclear.get_or_insert(Unclear { target: key, err });
+                    if !self.wait_change(deadline).await {
+                        return write_time_up_shard(
+                            &effective_target,
+                            key.map(|k| k.shard),
+                            Some(first),
+                        );
+                    }
+                }
+                Err(err) if !err.may_have_executed => {
+                    if !self.wait_change(deadline).await {
+                        return write_time_up_shard(
+                            &effective_target,
+                            key.map(|k| k.shard),
+                            unclear.as_ref(),
+                        );
                     }
                 }
                 Err(err) => return error_response(&call_error(&err)),
@@ -469,7 +935,7 @@ impl ForwardingHandler {
         {
             return None;
         }
-        if name.contains(['*', ',', '/', ' ', '?', '#']) {
+        if name.contains(['*', ',', '/', ' ', '?', '#', ':']) {
             return None;
         }
         // Leave refused auto-creation to the local engine so it returns index_not_found_exception
@@ -585,49 +1051,66 @@ impl ForwardingHandler {
                 .flatten();
             let needs_cluster = {
                 let state = self.core.state();
-                let copies = copies_of(&state, source_expr.as_deref());
-                if copies.is_empty() {
-                    false
-                } else {
-                    let src_node = read_node(
-                        self.me(),
-                        &copies,
-                        &state.data_order,
-                        0,
-                        |n| is_present(&state, n),
-                        &[],
-                    );
-                    match (src_node, dest_name.as_deref()) {
-                        (None, _) => true,
-                        (Some(src), Some(dest)) => !matches!(
-                            write_target(&state, dest, |n| is_present(&state, n)),
-                            WriteTarget::Primary { node, .. } if node == src
-                        ),
-                        (Some(_), None) => false,
-                    }
-                }
+                by_query_needs_cluster(
+                    &state,
+                    self.me(),
+                    source_expr.as_deref(),
+                    dest_name.as_deref(),
+                    |n| is_present(&state, n),
+                )
             };
             if needs_cluster {
                 return self.by_query_across(&mut ctx, kind).await;
             }
         }
+        let mut read_indices = indices;
         if cursor.is_none()
-            && let Some(response) = self.read_split(&mut ctx, indices.as_deref()).await
+            && matches!(group, "search_template" | "msearch_template" | "rank_eval")
+            && self.core.has_cluster()
+        {
+            if let Err(denied) = quorix_http::authorize_request(&self.engine, &mut ctx) {
+                return error_response(&denied);
+            }
+            read_indices = ctx.matched.param("index").map(str::to_owned);
+        }
+        if cursor.is_none()
+            && let Some(response) = self.read_split(&mut ctx, read_indices.as_deref()).await
         {
             return response;
         }
+        let indices = read_indices;
         let expr = match indices {
             Some(expr) => Some(expr),
             None if group == "reindex" => match reindex_sources(&ctx.body) {
                 Some(expr) => Some(expr),
                 None => return self.run_local(ctx, cursor).await,
             },
+            None if matches!(group, "sql.query" | "ppl.query") => {
+                let state = self.core.state();
+                match sql_ppl_target_indices(&state, group, &ctx.body) {
+                    Some(expr) => Some(expr),
+                    None => return self.run_local(ctx, cursor).await,
+                }
+            }
             None if BODY_TARGETED.contains(&group) => match body_indices(group, &ctx.body) {
                 Some(expr) => Some(expr),
                 None => return self.run_local(ctx, cursor).await,
             },
             None => None,
         };
+        if is_doc_read_group(group)
+            && let Some(target) = expr.as_deref()
+        {
+            if let Err(denied) = quorix_http::authorize_request(&self.engine, &mut ctx) {
+                return error_response(&denied);
+            }
+            if let Some(response) = self.route_split_doc_read(&ctx, group, target).await {
+                return match response {
+                    Ok(outcome) => self.finish(ctx, outcome, cursor).await,
+                    Err(resp) => resp,
+                };
+            }
+        }
         let deadline = Instant::now() + READ_WAIT;
         let request = node_request(&ctx, Self::call_timeout(deadline));
         let me = self.me().clone();
@@ -640,6 +1123,11 @@ impl ForwardingHandler {
                 if copies.is_empty() {
                     return Choice::Node(me.clone());
                 }
+                let unit_copies = if placement::any_split(state, &copies) {
+                    copies_for_all_units(state, &copies)
+                } else {
+                    copies
+                };
                 // A node that has not caught up with the cluster yet, or that was cut off from
                 // it, may hold an old copy that its old state still calls in sync; others go
                 // first.
@@ -649,7 +1137,7 @@ impl ForwardingHandler {
                 }
                 let node = read_node(
                     &me,
-                    &copies,
+                    &unit_copies,
                     &state.data_order,
                     rotate,
                     |n| is_present(state, n),
@@ -662,6 +1150,58 @@ impl ForwardingHandler {
         self.finish(ctx, outcome, cursor).await
     }
 
+    async fn route_split_doc_read(
+        &self,
+        ctx: &HttpRequestContext,
+        group: &str,
+        target: &str,
+    ) -> Option<Result<Outcome, Response<FullBytesBody>>> {
+        let (index_name, unit) = {
+            let state = self.core.state();
+            let meta = state.index_by_name(target).or_else(|| {
+                write_index_ref(&state, target)
+                    .and_then(Result::ok)
+                    .and_then(|name| state.index_by_name(name))
+            })?;
+            if !meta.is_split() {
+                return None;
+            }
+            let (id, routing) = extract_doc_read_key(group, ctx);
+            if let Err(err) = repeat::check_split_read_routing(meta, &id, routing.as_deref()) {
+                return Some(Err(error_response(&err)));
+            }
+            (meta.name.clone(), meta.unit_of(&id, routing.as_deref()))
+        };
+        let deadline = Instant::now() + READ_WAIT;
+        let request = node_request(ctx, Self::call_timeout(deadline));
+        let me = self.me().clone();
+        let core = Arc::clone(&self.core);
+        let lease = Duration::from_millis(core.settings.raft_timing.election_timeout_max_ms);
+        let rotate = self.rotate.fetch_add(1, Ordering::Relaxed);
+        let outcome = self
+            .dispatch(&request, deadline, true, move |state, tried| {
+                let Some(meta) = state.index_by_name(&index_name) else {
+                    return Choice::Node(me.clone());
+                };
+                let mut skip = tried.to_vec();
+                if !core.is_caught_up() || check_lease(&core, lease).is_err() {
+                    skip.push(me.clone());
+                }
+                let node = read_node_for_unit(
+                    &me,
+                    state,
+                    meta,
+                    unit,
+                    rotate,
+                    |n| is_present(state, n),
+                    &skip,
+                );
+                Choice::Node(node.unwrap_or_else(|| me.clone()))
+            })
+            .await;
+        Some(Ok(outcome))
+    }
+
     async fn fan_out(
         &self,
         ctx: HttpRequestContext,
@@ -669,6 +1209,16 @@ impl ForwardingHandler {
     ) -> Response<FullBytesBody> {
         let group = ctx.matched.route.operation_group;
         let state = self.core.state();
+        if group == "indices.stats" {
+            let has_split = copies_of(&state, indices.as_deref()).iter().any(|c| {
+                state
+                    .index_by_name(&c.name)
+                    .is_some_and(|meta| meta.is_split())
+            });
+            if !has_split {
+                return self.run_local(ctx, None).await;
+            }
+        }
         let is_broadcast = matches!(
             group,
             "indices.refresh" | "indices.flush" | "indices.forcemerge" | "indices.clear_cache"
@@ -683,39 +1233,78 @@ impl ForwardingHandler {
                 });
             return self.fan_out_broadcast(ctx, plan).await;
         }
-        let copies = copies_of(&state, indices.as_deref());
-        let holders = copy_holders(&copies, &all, |n| is_present(&state, n));
+        let plan =
+            report_plan_for_state(&state, indices.as_deref(), &all, |n| is_present(&state, n));
+        let holders = &plan.holders;
         let me = self.me().clone();
         if holders.iter().all(|n| *n == me) {
             return self.run_local(ctx, None).await;
         }
         let request = node_request(&ctx, Self::call_timeout(Instant::now() + READ_WAIT));
         let mut calls = JoinSet::new();
-        for node in holders.iter().filter(|n| **n != me) {
+        let loopback_local = group == "indices.stats";
+        for node in holders.iter().filter(|n| loopback_local || **n != me) {
             let core = Arc::clone(&self.core);
             let node = node.clone();
             let request = request.clone();
-            calls.spawn(async move { call_node_http(&core, &node, request).await });
+            calls.spawn(async move { (node.clone(), call_node_http(&core, &node, request).await) });
         }
         let mut answers: Vec<NodeHttpResponse> = Vec::new();
+        let mut failed_nodes: Vec<(NodeId, String, String)> = Vec::new();
         let mut local_answer: Option<Response<FullBytesBody>> = None;
-        if holders.contains(&me) {
+        if !loopback_local && holders.contains(&me) {
             local_answer = Some(self.inner.handle(ctx).await);
         }
         let mut last_error: Option<NodeCallError> = None;
         while let Some(joined) = calls.join_next().await {
             match joined {
-                Ok(Ok(answer)) => answers.push(answer),
-                Ok(Err(err)) => last_error = Some(err),
-                Err(_) => {}
+                Ok((node, Ok(answer))) => {
+                    if matches!(answer.status, 400 | 403 | 404) && !has_shards_field(&answer.body) {
+                        return to_response(answer, None);
+                    }
+                    if answer.status >= 500 && !has_shards_field(&answer.body) {
+                        let text = String::from_utf8_lossy(&answer.body);
+                        let (error_type, reason) = error_of(&text);
+                        failed_nodes.push((node, error_type, reason));
+                        continue;
+                    }
+                    answers.push(answer);
+                }
+                Ok((node, Err(err))) => {
+                    let converted = call_error(&err);
+                    failed_nodes.push((
+                        node,
+                        converted.error_type().to_owned(),
+                        converted.formatted_reason().into_owned(),
+                    ));
+                    last_error = Some(err);
+                }
+                Err(err) => {
+                    failed_nodes.push((
+                        me.clone(),
+                        "internal_exception".to_owned(),
+                        format!("fan-out task failed: {err}"),
+                    ));
+                }
             }
         }
         let mut bodies: Vec<Vec<u8>> = Vec::new();
         let mut template: Option<Response<FullBytesBody>> = None;
         if let Some(local) = local_answer {
+            let status = local.status().as_u16();
             let (parts, body) = local.into_parts();
-            bodies.push(body.into_bytes().to_vec());
-            template = Some(Response::from_parts(parts, FullBytesBody::empty()));
+            let bytes = body.into_bytes().to_vec();
+            if matches!(status, 400 | 403 | 404) && !has_shards_field(&bytes) {
+                return Response::from_parts(parts, FullBytesBody::new(bytes));
+            }
+            if status >= 500 && !has_shards_field(&bytes) {
+                let text = String::from_utf8_lossy(&bytes);
+                let (error_type, reason) = error_of(&text);
+                failed_nodes.push((me.clone(), error_type, reason));
+            } else {
+                bodies.push(bytes);
+                template = Some(Response::from_parts(parts, FullBytesBody::empty()));
+            }
         }
         let mut first_status = template.as_ref().map(|t| t.status().as_u16());
         for answer in &answers {
@@ -729,7 +1318,7 @@ impl ForwardingHandler {
             };
         }
         let refs: Vec<&[u8]> = bodies.iter().map(Vec::as_slice).collect();
-        match fanout::merge_shards(&refs) {
+        match fanout::merge_shards_with_failures(&refs, &plan, &failed_nodes) {
             Some(merged) => match template {
                 Some(t) => {
                     let (mut parts, _) = t.into_parts();
@@ -967,7 +1556,10 @@ impl ForwardingHandler {
         }
     }
 
-    async fn bulk(&self, ctx: HttpRequestContext) -> Response<FullBytesBody> {
+    async fn bulk(&self, mut ctx: HttpRequestContext) -> Response<FullBytesBody> {
+        if let Err(denied) = quorix_http::authorize_request(&self.engine, &mut ctx) {
+            return error_response(&denied);
+        }
         let query = ctx.uri.query().map(str::to_owned);
         let deadline = Self::deadline(query.as_deref(), &["timeout"], WRITE_TIMEOUT);
         let body = ctx.body.clone();
@@ -981,19 +1573,41 @@ impl ForwardingHandler {
         if actions.is_empty() {
             return self.run_local(ctx, None).await;
         }
+        let denied: Vec<Option<QuorixError>> = if ctx.security_context.access.is_some() {
+            let state = self.core.state();
+            actions
+                .iter()
+                .map(|a| {
+                    let name = a.index.as_deref()?;
+                    placement::check_bulk_item_rights(&state, &ctx.security_context, name, a.op)
+                        .err()
+                })
+                .collect()
+        } else {
+            vec![None; actions.len()]
+        };
         let url_require_alias =
             query_value(query.as_deref(), "require_alias").is_some_and(|v| v == "true");
+        let query_pipeline = query_value(query.as_deref(), "pipeline");
         let mut creates: BTreeMap<&str, bool> = BTreeMap::new();
-        for action in &actions {
-            if matches!(action.op, "index" | "create")
-                && let Some(name) = action.index.as_deref()
-            {
-                let req_alias = action.require_alias.unwrap_or(url_require_alias);
-                creates
-                    .entry(name)
-                    .and_modify(|v| *v |= req_alias)
-                    .or_insert(req_alias);
+        for (action, err) in actions.iter().zip(&denied) {
+            if err.is_some() || !matches!(action.op, "index" | "create") {
+                continue;
             }
+            let Some(name) = action.index.as_deref() else {
+                continue;
+            };
+            let line = text.get(action.line.clone()).unwrap_or("");
+            let line_pipeline = bulk::action_meta_value(line, action.op, "pipeline");
+            let eff_pipeline = line_pipeline.as_deref().or(query_pipeline);
+            if eff_pipeline.is_some_and(|p| p != "_none") {
+                continue;
+            }
+            let req_alias = action.require_alias.unwrap_or(url_require_alias);
+            creates
+                .entry(name)
+                .and_modify(|v| *v &= req_alias)
+                .or_insert(req_alias);
         }
         if !creates.is_empty() {
             let state = self.core.state();
@@ -1004,7 +1618,7 @@ impl ForwardingHandler {
                     || write_index(&state, name).is_some()
                     || name.is_empty()
                     || name.starts_with(['_', '-', '+'])
-                    || name.contains(['*', ',', '/', ' ', '?', '#'])
+                    || name.contains(['*', ',', '/', ' ', '?', '#', ':'])
                 {
                     continue;
                 }
@@ -1018,6 +1632,19 @@ impl ForwardingHandler {
                     return response;
                 }
             }
+        }
+        let any_split = {
+            let state = self.core.state();
+            actions.iter().any(|a| {
+                a.index
+                    .as_deref()
+                    .is_some_and(|name| is_split_target(&state, name))
+            })
+        };
+        if any_split {
+            return self
+                .bulk_split_sharded(&ctx, &body, text, &actions, denied, deadline)
+                .await;
         }
         {
             let state = self.core.state();
@@ -1092,7 +1719,8 @@ impl ForwardingHandler {
         actions: &[bulk::Action],
         deadline: Instant,
     ) -> Response<FullBytesBody> {
-        let base = node_request(ctx, Self::call_timeout(deadline));
+        let mut base = node_request(ctx, Self::call_timeout(deadline));
+        base.body = Default::default();
         let answer = self
             .bulk_split_with_base(&base, ctx.uri.query(), text, actions, deadline)
             .await;
@@ -1121,8 +1749,8 @@ impl ForwardingHandler {
             for &p in &pending {
                 match self.bulk_target(&state, &actions[p]) {
                     BulkTarget::Node(node, index) => match unclear.get(&p) {
-                        // The name leads to another index now; the document may be in the old one.
-                        Some(first) if first.index != index => {
+                        // The name leads to another index or shard now; the document may be in the old one.
+                        Some(first) if !first.same_target(index.map(ShardKey::whole)) => {
                             items[p] = Some(call_failed(&actions[p], &first.err));
                         }
                         _ => groups.entry(node).or_default().push((p, index)),
@@ -1155,28 +1783,21 @@ impl ForwardingHandler {
                         took = took.max(t);
                         for (p, mut item) in positions.iter().copied().zip(answered) {
                             if let Some(first) = unclear.get(&p) {
-                                let status = bulk::item_status(&item);
                                 let action_line = lines.get(&p).map_or_else(
                                     || text.get(actions[p].line.clone()).unwrap_or(""),
                                     String::as_str,
                                 );
-                                if let Some(sent_seq) = bulk::if_seq_no_of(action_line)
-                                    && (status == Some(409)
-                                        || (actions[p].op == "delete" && status == Some(404)))
-                                    && bulk::conflict_may_be_own_write(sent_seq, &item)
-                                {
-                                    items[p] = Some(bulk::failed_item(
-                                        &actions[p],
-                                        503,
-                                        "unavailable_shards_exception",
-                                        &format!(
-                                            "{}; write may have been executed",
-                                            first.err.reason
-                                        ),
-                                    ));
+                                if let Some(failed) = unclear_if_seq_no_failed_item(
+                                    &actions[p],
+                                    action_line,
+                                    &item,
+                                    first,
+                                ) {
+                                    items[p] = Some(failed);
                                     continue;
                                 }
                                 if let Some(line) = lines.get(&p) {
+                                    let status = bulk::item_status(&item);
                                     let stream = actions[p]
                                         .index
                                         .as_deref()
@@ -1217,7 +1838,7 @@ impl ForwardingHandler {
                             if action.repeats && has_id {
                                 retry = true;
                                 unclear.entry(p).or_insert_with(|| Unclear {
-                                    index,
+                                    target: index.map(ShardKey::whole),
                                     err: err.clone(),
                                 });
                             } else {
@@ -1252,6 +1873,611 @@ impl ForwardingHandler {
             body: body.into_bytes().into(),
         }
     }
+
+    /// Bulk path used when at least one action targets a split index: runs ingest pipelines once
+    /// before routing, generates auto ids with a mark before routing, splits into `(unit, primary)`
+    /// groups with bounded concurrency, keeps same-document items ordered, isolates group errors,
+    /// and merges answers back in request order.
+    async fn bulk_split_sharded(
+        &self,
+        ctx: &HttpRequestContext,
+        raw_body: &quorix_http::Bytes,
+        text: &str,
+        actions: &[bulk::Action],
+        denied: Vec<Option<QuorixError>>,
+        deadline: Instant,
+    ) -> Response<FullBytesBody> {
+        let mut base = node_request(ctx, Self::call_timeout(deadline));
+        base.body = Default::default();
+        let answer = self
+            .bulk_split_sharded_with_base(
+                &base,
+                ctx.uri.query(),
+                &ctx.security_context,
+                raw_body,
+                text,
+                actions,
+                denied,
+                deadline,
+            )
+            .await;
+        to_response(answer, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn bulk_split_sharded_with_base(
+        &self,
+        base: &NodeHttpRequest,
+        query: Option<&str>,
+        sec: &quorix_common::SecurityContext,
+        raw_body: &quorix_http::Bytes,
+        text: &str,
+        actions: &[bulk::Action],
+        denied: Vec<Option<QuorixError>>,
+        deadline: Instant,
+    ) -> NodeHttpResponse {
+        if let Err(reason) = bulk::validate_split_bulk_items(text, actions) {
+            let (parts, body) =
+                error_response(&QuorixError::ActionRequestValidation { reason }).into_parts();
+            return NodeHttpResponse {
+                status: parts.status.as_u16(),
+                headers: vec![(
+                    "content-type".to_owned(),
+                    "application/json; charset=UTF-8".to_owned(),
+                )],
+                body: body.into_bytes(),
+            };
+        }
+        let query_pipeline = query_value(query, "pipeline").map(str::to_owned);
+        let query_routing = query_value(query, "routing").map(str::to_owned);
+        let query_require_alias = query_value(query, "require_alias") == Some("true");
+        let query_takes_id = repeat::query_takes_id(query);
+        let query_takes_id_after_pipeline = repeat::query_takes_id_after_pipeline(query);
+        let mut base = base.clone();
+        base.body = Default::default();
+        let mut lines: BTreeMap<usize, String> = BTreeMap::new();
+        let mut sources: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+        let mut eff_index: Vec<Option<String>> = actions.iter().map(|a| a.index.clone()).collect();
+        let mut eff_id: Vec<Option<String>> = vec![None; actions.len()];
+        let mut eff_routing: Vec<Option<String>> = vec![None; actions.len()];
+        let mut generated_positions: BTreeSet<usize> = BTreeSet::new();
+        let mut pipeline_ran_positions: BTreeSet<usize> = BTreeSet::new();
+        let mut items: Vec<Option<String>> = actions
+            .iter()
+            .zip(denied)
+            .map(|(action, err)| {
+                err.map(|err| {
+                    bulk::failed_item(
+                        action,
+                        err.status_code(),
+                        err.error_type(),
+                        &err.to_string(),
+                    )
+                })
+            })
+            .collect();
+        let mut pipeline_jobs: Vec<PipelineJob> = Vec::new();
+
+        {
+            let state = self.core.state();
+            for (p, action) in actions.iter().enumerate() {
+                if items[p].is_some() {
+                    continue;
+                }
+                let line = text.get(action.line.clone()).unwrap_or("");
+                eff_id[p] = bulk::action_meta_value(line, action.op, "_id");
+                eff_routing[p] = bulk::action_meta_value(line, action.op, "routing")
+                    .or_else(|| query_routing.clone());
+                if !matches!(action.op, "index" | "create") {
+                    continue;
+                }
+                let Some(target) = eff_index[p].as_deref() else {
+                    continue;
+                };
+                let is_split = is_split_target(&state, target);
+                if !is_split {
+                    continue;
+                }
+                let line_pipeline = bulk::action_meta_value(line, action.op, "pipeline");
+                let override_pipeline = line_pipeline.or_else(|| query_pipeline.clone());
+                let pipeline_target = write_index_ref(&state, target)
+                    .and_then(Result::ok)
+                    .unwrap_or(target);
+                let (init, fin) =
+                    resolve_index_pipelines(&state, pipeline_target, override_pipeline.as_deref());
+                if init.is_some() || fin.is_some() {
+                    pipeline_jobs.push((
+                        p,
+                        target.to_owned(),
+                        eff_id[p].clone(),
+                        eff_routing[p].clone(),
+                        action.line.end..action.range.end,
+                        override_pipeline,
+                    ));
+                }
+            }
+        }
+
+        if !pipeline_jobs.is_empty() {
+            let job_positions: Vec<usize> = pipeline_jobs.iter().map(|(p, ..)| *p).collect();
+            let engine = Arc::clone(&self.engine);
+            let pipeline_body = raw_body.clone();
+            let work = tokio::task::spawn_blocking(move || {
+                pipeline_jobs
+                    .into_iter()
+                    .map(|(p, idx, id, routing, range, ov)| {
+                        let raw_slice = pipeline_body.get(range).unwrap_or(&[]);
+                        let mut end = raw_slice.len();
+                        while end > 0 && matches!(raw_slice[end - 1], b'\r' | b'\n') {
+                            end -= 1;
+                        }
+                        let res = engine.shard_run_ingest_pipeline(
+                            &idx,
+                            id.as_deref(),
+                            routing.as_deref(),
+                            &raw_slice[..end],
+                            ov.as_deref(),
+                        );
+                        (p, idx, res)
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let ran = match tokio::time::timeout_at(deadline, work).await {
+                Ok(joined) => Ok(joined),
+                Err(_) => Err("ingest pipeline did not finish before the request deadline"),
+            };
+            match ran {
+                Err(reason) => {
+                    for p in job_positions {
+                        if items[p].is_none() {
+                            items[p] = Some(bulk::failed_item(
+                                &actions[p],
+                                408,
+                                "timeout_exception",
+                                reason,
+                            ));
+                        }
+                    }
+                }
+                Ok(Ok(results)) => {
+                    for (p, orig_idx, res) in results {
+                        match res {
+                            Ok(Some(out)) => {
+                                if out.index != orig_idx {
+                                    let state = self.core.state();
+                                    if let Err(err) = placement::check_bulk_item_rights(
+                                        &state,
+                                        sec,
+                                        &out.index,
+                                        actions[p].op,
+                                    ) {
+                                        items[p] = Some(bulk::failed_item(
+                                            &actions[p],
+                                            err.status_code(),
+                                            err.error_type(),
+                                            &err.to_string(),
+                                        ));
+                                        continue;
+                                    }
+                                    drop(state);
+                                }
+                                if out.dropped {
+                                    items[p] = Some(bulk::dropped_item(
+                                        &actions[p],
+                                        &out.index,
+                                        out.id.as_deref().unwrap_or(""),
+                                    ));
+                                    continue;
+                                }
+                                let line = text.get(actions[p].line.clone()).unwrap_or("");
+                                let item_req_alias =
+                                    bulk::action_bool_value(line, actions[p].op, "require_alias")
+                                        .unwrap_or(query_require_alias);
+                                if out.index != orig_idx
+                                    && !item_req_alias
+                                    && let Some(err_resp) = self
+                                        .ensure_index_with_base(&base, &out.index, deadline)
+                                        .await
+                                {
+                                    let status = err_resp.status().as_u16();
+                                    let body = err_resp.into_body().into_bytes();
+                                    let (etype, reason) = error_of(&String::from_utf8_lossy(&body));
+                                    items[p] = Some(bulk::failed_item(
+                                        &actions[p],
+                                        status,
+                                        &etype,
+                                        &reason,
+                                    ));
+                                    continue;
+                                }
+                                eff_index[p] = Some(out.index);
+                                eff_id[p] = out.id;
+                                eff_routing[p] = out.routing;
+                                sources.insert(p, out.source);
+                                pipeline_ran_positions.insert(p);
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                items[p] = Some(bulk::failed_item(
+                                    &actions[p],
+                                    err.status_code(),
+                                    err.error_type(),
+                                    &err.to_string(),
+                                ));
+                            }
+                        }
+                    }
+                }
+                Ok(Err(err)) => {
+                    let reason = format!("ingest pipeline task failed: {err}");
+                    for p in job_positions {
+                        if items[p].is_none() {
+                            items[p] = Some(bulk::failed_item(
+                                &actions[p],
+                                500,
+                                "internal_server_error",
+                                &reason,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Generate auto ids before routing for split-index actions without one, and rewrite lines
+        // modified by either ingest pipelines or auto-id generation.
+        {
+            let state = self.core.state();
+            for (p, action) in actions.iter().enumerate() {
+                if items[p].is_some() {
+                    continue;
+                }
+                let line = text.get(action.line.clone()).unwrap_or("");
+                let pipeline_ran = pipeline_ran_positions.contains(&p);
+                let is_split = eff_index[p]
+                    .as_deref()
+                    .is_some_and(|name| is_split_target(&state, name));
+                let mut generated = false;
+                if is_split
+                    && matches!(action.op, "index" | "create")
+                    && eff_id[p].is_none()
+                    && (if pipeline_ran {
+                        query_takes_id_after_pipeline
+                    } else {
+                        query_takes_id
+                    })
+                    && bulk::split_line_takes_id(line, pipeline_ran)
+                {
+                    let id = self.ids.next_id().to_string();
+                    eff_id[p] = Some(id);
+                    generated_positions.insert(p);
+                    generated = true;
+                }
+                if (pipeline_ran || generated)
+                    && let Some(rewritten) = bulk::rewrite_action_line(
+                        line,
+                        action.op,
+                        pipeline_ran.then_some(eff_index[p].as_deref()).flatten(),
+                        eff_id[p].as_deref(),
+                        if pipeline_ran {
+                            eff_routing[p].as_deref()
+                        } else {
+                            None
+                        },
+                        pipeline_ran,
+                    )
+                {
+                    lines.insert(p, rewritten);
+                }
+            }
+        }
+
+        let mut pending: Vec<usize> = (0..actions.len()).filter(|p| items[*p].is_none()).collect();
+        let mut unclear: BTreeMap<usize, Unclear> = BTreeMap::new();
+        let mut found: BTreeSet<usize> = BTreeSet::new();
+        let mut took = 0u64;
+        while !pending.is_empty() && Instant::now() < deadline {
+            let state = self.core.state();
+            let mut routed: Vec<(usize, Option<ShardKey>, NodeId, bool)> =
+                Vec::with_capacity(pending.len());
+            let mut waiting = false;
+            for &p in &pending {
+                let Some(target) = eff_index[p].as_deref() else {
+                    routed.push((
+                        p,
+                        None,
+                        self.me().clone(),
+                        pipeline_ran_positions.contains(&p),
+                    ));
+                    continue;
+                };
+                let meta_opt = write_index_ref(&state, target)
+                    .and_then(Result::ok)
+                    .and_then(|name| state.index_by_name(name));
+                let (key, node) = if let Some(meta) = meta_opt.filter(|m| m.is_split()) {
+                    let id = eff_id[p].as_deref().unwrap_or("");
+                    let routing = eff_routing[p].as_deref();
+                    let check = if matches!(actions[p].op, "index" | "create") {
+                        repeat::check_split_write_routing(meta, id, routing)
+                    } else {
+                        repeat::check_split_read_routing(meta, id, routing)
+                    };
+                    if let Err(err) = check {
+                        items[p] = Some(bulk::failed_item(
+                            &actions[p],
+                            err.status_code(),
+                            err.error_type(),
+                            &err.to_string(),
+                        ));
+                        continue;
+                    }
+                    let unit = meta.unit_of(id, routing);
+                    match write_target_unit(&state, target, unit, |n| is_present(&state, n)) {
+                        UnitWriteTarget::Primary {
+                            uuid, unit, node, ..
+                        } => (Some(ShardKey::new(uuid, unit)), node),
+                        UnitWriteTarget::Unassigned { .. } => {
+                            waiting = true;
+                            continue;
+                        }
+                        UnitWriteTarget::Missing | UnitWriteTarget::Ambiguous => {
+                            (None, self.me().clone())
+                        }
+                    }
+                } else {
+                    match write_target(&state, target, |n| is_present(&state, n)) {
+                        WriteTarget::Primary { node, index } => {
+                            let key = state
+                                .index_by_name(&index)
+                                .map(|meta| ShardKey::whole(meta.uuid));
+                            (key, node)
+                        }
+                        WriteTarget::Unassigned { .. } => {
+                            waiting = true;
+                            continue;
+                        }
+                        WriteTarget::Missing | WriteTarget::Ambiguous => (None, self.me().clone()),
+                    }
+                };
+                if let Some(first) = unclear.get(&p)
+                    && !first.same_target(key)
+                {
+                    items[p] = Some(call_failed(&actions[p], &first.err));
+                    continue;
+                }
+                routed.push((p, key, node, pipeline_ran_positions.contains(&p)));
+            }
+
+            let mut first_waves = Vec::new();
+            let mut has_more_waves = false;
+            for (queue_key, mut waves) in bulk::group_sharded_actions(&routed) {
+                if waves.len() > 1 {
+                    has_more_waves = true;
+                }
+                if !waves.is_empty() {
+                    first_waves.push((queue_key, waves.swap_remove(0)));
+                }
+            }
+            let mut groups = first_waves.into_iter();
+            let mut set = JoinSet::new();
+            let mut retry = waiting;
+
+            let spawn_next = |set: &mut JoinSet<_>,
+                              lines: &BTreeMap<usize, String>,
+                              ((_, node), (pipeline_ran, sent)): (
+                bulk::ShardedQueueKey,
+                bulk::ShardedBatch,
+            )| {
+                let mut request = base.clone();
+                if pipeline_ran {
+                    request.path = strip_query_param(&request.path, "pipeline");
+                    request
+                        .headers
+                        .push((repeat::PIPELINE_DONE_HEADER.to_owned(), "1".to_owned()));
+                }
+                let gen_indices: Vec<String> = sent
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (p, _))| generated_positions.contains(p))
+                    .map(|(i, _)| i.to_string())
+                    .collect();
+                if !gen_indices.is_empty() {
+                    request.headers.push((
+                        repeat::GENERATED_IDS_HEADER.to_owned(),
+                        gen_indices.join(","),
+                    ));
+                }
+                request.body = bulk::assemble_with_sources(
+                    text,
+                    actions,
+                    sent.iter().map(|(p, _)| *p),
+                    lines,
+                    &sources,
+                )
+                .into();
+                request.timeout = Self::call_timeout(deadline);
+                let core = Arc::clone(&self.core);
+                let is_local = node == core.node_id;
+                set.spawn(async move {
+                    if is_local {
+                        core.wait_primaries_applied(deadline).await;
+                    }
+                    let result = call_node_http(&core, &node, request).await;
+                    (sent, result)
+                });
+            };
+
+            for _ in 0..MAX_BULK_SHARD_CONCURRENCY {
+                if let Some(group) = groups.next() {
+                    spawn_next(&mut set, &lines, group);
+                } else {
+                    break;
+                }
+            }
+
+            let mut drop_done: Vec<usize> = Vec::new();
+            while let Some(joined) = set.join_next().await {
+                if let Some(next_group) = groups.next() {
+                    spawn_next(&mut set, &lines, next_group);
+                }
+                let Ok((sent, result)) = joined else {
+                    retry = true;
+                    continue;
+                };
+                let positions: Vec<usize> = sent.iter().map(|(p, _)| *p).collect();
+                match settle_group(actions, &positions, result) {
+                    Settled::Done { answered, took: t } => {
+                        took = took.max(t);
+                        for (p, mut item) in positions.iter().copied().zip(answered) {
+                            if let Some(first) = unclear.get(&p) {
+                                let action_line = lines.get(&p).map_or_else(
+                                    || text.get(actions[p].line.clone()).unwrap_or(""),
+                                    String::as_str,
+                                );
+                                if let Some(failed) = unclear_if_seq_no_failed_item(
+                                    &actions[p],
+                                    action_line,
+                                    &item,
+                                    first,
+                                ) {
+                                    items[p] = Some(failed);
+                                    drop_done.push(p);
+                                    continue;
+                                }
+                                if generated_positions.contains(&p)
+                                    && let Some(line) = lines.get(&p)
+                                {
+                                    let status = bulk::item_status(&item);
+                                    let stream = eff_index[p]
+                                        .as_deref()
+                                        .and_then(|name| stream_index(&state, name));
+                                    if status == Some(409)
+                                        && !found.contains(&p)
+                                        && let Some(again) =
+                                            bulk::line_as_index(line, stream.as_deref())
+                                    {
+                                        found.insert(p);
+                                        lines.insert(p, again);
+                                        retry = true;
+                                        continue;
+                                    }
+                                    if status == Some(200) {
+                                        item = repeat::as_created(&item);
+                                    }
+                                    if found.contains(&p) {
+                                        item = item.replacen("\"index\"", "\"create\"", 1);
+                                    }
+                                }
+                            }
+                            items[p] = Some(item);
+                            drop_done.push(p);
+                        }
+                    }
+                    Settled::Failed(list) => {
+                        for (p, item) in positions.iter().zip(list) {
+                            items[*p] = Some(item);
+                            drop_done.push(*p);
+                        }
+                    }
+                    Settled::Unclear(err) => {
+                        let mask = bulk::unclear_retry_mask(
+                            actions,
+                            &eff_id,
+                            &pipeline_ran_positions,
+                            &sent,
+                        );
+                        for ((p, target_key), should_retry) in sent.into_iter().zip(mask) {
+                            if should_retry {
+                                retry = true;
+                                unclear.entry(p).or_insert_with(|| Unclear {
+                                    target: target_key,
+                                    err: err.clone(),
+                                });
+                            } else {
+                                items[p] = Some(call_failed(&actions[p], &err));
+                                drop_done.push(p);
+                            }
+                        }
+                    }
+                    Settled::Retry => retry = true,
+                }
+            }
+            for p in drop_done {
+                sources.remove(&p);
+                lines.remove(&p);
+            }
+            pending.retain(|p| items[*p].is_none());
+            if retry && !pending.is_empty() && !self.wait_change(deadline).await {
+                break;
+            }
+            if !has_more_waves && !retry && !pending.is_empty() {
+                break;
+            }
+        }
+        for p in pending {
+            items[p] = Some(bulk::failed_item(
+                &actions[p],
+                503,
+                "unavailable_shards_exception",
+                &time_up_reason(unclear.get(&p)),
+            ));
+        }
+        let list: Vec<String> = items.into_iter().flatten().collect();
+        let body = bulk::merge(took, &list);
+        NodeHttpResponse {
+            status: 200,
+            headers: vec![(
+                "content-type".to_owned(),
+                "application/json; charset=UTF-8".to_owned(),
+            )],
+            body: body.into_bytes().into(),
+        }
+    }
+}
+
+fn by_query_needs_cluster(
+    state: &quorix_common::ClusterState,
+    me: &NodeId,
+    source_expr: Option<&str>,
+    dest_name: Option<&str>,
+    usable: impl Fn(&NodeId) -> bool,
+) -> bool {
+    let copies = copies_of(state, source_expr);
+    if copies.is_empty() {
+        return false;
+    }
+    let unit_copies = copies_for_all_units(state, &copies);
+    let src_node = read_node(me, &unit_copies, &state.data_order, 0, &usable, &[]);
+    match (src_node, dest_name) {
+        (None, _) => true,
+        (Some(src), Some(dest)) => {
+            if let Some(meta) = write_index_ref(state, dest)
+                .and_then(Result::ok)
+                .and_then(|name| state.index_by_name(name))
+                .filter(|m| m.is_split())
+            {
+                !meta.unit_allocations().all(|(unit, _)| {
+                    matches!(
+                        write_target_unit(state, dest, unit, &usable),
+                        UnitWriteTarget::Primary { node, .. } if node == src
+                    )
+                })
+            } else {
+                !matches!(
+                    write_target(state, dest, &usable),
+                    WriteTarget::Primary { node, .. } if node == src
+                )
+            }
+        }
+        (Some(_), None) => false,
+    }
+}
+
+fn has_shards_field(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.as_object().map(|m| m.contains_key("_shards")))
+        .unwrap_or(false)
 }
 
 enum BulkTarget {
@@ -1262,9 +2488,37 @@ enum BulkTarget {
 
 /// The first try of a write that broke off: nobody knows whether it was executed.
 struct Unclear {
-    /// The index it went to. A repeat may only go to the same one.
-    index: Option<IndexUuid>,
+    /// The index and shard unit it went to. A repeat may only go to the same one.
+    target: Option<ShardKey>,
     err: NodeCallError,
+}
+
+impl Unclear {
+    fn same_target(&self, current: Option<ShardKey>) -> bool {
+        self.target == current
+    }
+}
+
+fn unclear_if_seq_no_failed_item(
+    action: &bulk::Action,
+    action_line: &str,
+    item: &str,
+    first: &Unclear,
+) -> Option<String> {
+    let status = bulk::item_status(item);
+    let sent_seq = bulk::if_seq_no_of(action_line)?;
+    if (status == Some(409) || (action.op == "delete" && status == Some(404)))
+        && bulk::conflict_may_be_own_write(sent_seq, item)
+    {
+        Some(bulk::failed_item(
+            action,
+            503,
+            "unavailable_shards_exception",
+            &format!("{}; write may have been executed", first.err.reason),
+        ))
+    } else {
+        None
+    }
 }
 
 fn time_up_reason(unclear: Option<&Unclear>) -> String {
@@ -1278,12 +2532,125 @@ fn time_up_reason(unclear: Option<&Unclear>) -> String {
 }
 
 fn write_time_up(target: &str, unclear: Option<&Unclear>) -> Response<FullBytesBody> {
+    write_time_up_shard(target, None, unclear)
+}
+
+fn write_time_up_shard(
+    target: &str,
+    shard: Option<u32>,
+    unclear: Option<&Unclear>,
+) -> Response<FullBytesBody> {
     error_response(&QuorixError::UnavailableShards {
         index: target.to_owned(),
         index_uuid: None,
-        shard: None,
+        shard: shard.map(quorix_common::ShardId::new),
         reason: time_up_reason(unclear),
     })
+}
+
+fn dropped_write_response(index: &str, id: &str) -> Response<FullBytesBody> {
+    let body = serde_json::json!({
+        "_index": index,
+        "_id": id,
+        "_version": 0,
+        "result": "noop",
+        "_shards": {"total": 1, "successful": 1, "failed": 0},
+        "_seq_no": -1,
+        "_primary_term": 0
+    });
+    to_response(
+        NodeHttpResponse {
+            status: 200,
+            headers: vec![(
+                "content-type".to_owned(),
+                "application/json; charset=UTF-8".to_owned(),
+            )],
+            body: serde_json::to_vec(&body).unwrap_or_default().into(),
+        },
+        None,
+    )
+}
+
+fn is_doc_read_group(group: &str) -> bool {
+    matches!(
+        group,
+        "get" | "exists" | "get_source" | "exists_source" | "explain" | "termvectors"
+    )
+}
+
+fn extract_doc_read_key(group: &str, ctx: &HttpRequestContext) -> (String, Option<String>) {
+    let mut id = ctx.matched.param("id").map(str::to_owned);
+    let mut routing = query_value(ctx.uri.query(), "routing").map(str::to_owned);
+    if group == "termvectors"
+        && (id.is_none() || routing.is_none())
+        && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&ctx.body)
+    {
+        if id.is_none() {
+            id = value
+                .get("_id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+        }
+        if routing.is_none() {
+            routing = value
+                .get("routing")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+        }
+    }
+    (id.unwrap_or_default(), routing)
+}
+
+fn rewrite_doc_path(
+    path_and_query: &str,
+    index: &str,
+    id: Option<&str>,
+    routing: Option<&str>,
+    create: bool,
+    strip_pipeline: bool,
+) -> String {
+    let query = path_and_query.split_once('?').map_or("", |(_, q)| q);
+    let mut out = format!("/{}", percent_encode(index));
+    match id {
+        Some(id) => {
+            out.push_str(if create { "/_create/" } else { "/_doc/" });
+            out.push_str(&percent_encode(id));
+        }
+        None => out.push_str("/_doc"),
+    }
+    let mut sep = '?';
+    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+        let key = pair.split('=').next().unwrap_or("");
+        if key == "routing" || (strip_pipeline && key == "pipeline") {
+            continue;
+        }
+        out.push(sep);
+        out.push_str(pair);
+        sep = '&';
+    }
+    if let Some(routing) = routing {
+        out.push(sep);
+        out.push_str("routing=");
+        out.push_str(&percent_encode(routing));
+    }
+    out
+}
+
+fn strip_query_param(path_and_query: &str, name: &str) -> String {
+    let Some((path, query)) = path_and_query.split_once('?') else {
+        return path_and_query.to_owned();
+    };
+    let mut out = path.to_owned();
+    let mut sep = '?';
+    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+        if pair.split('=').next() == Some(name) {
+            continue;
+        }
+        out.push(sep);
+        out.push_str(pair);
+        sep = '&';
+    }
+    out
 }
 
 fn call_failed(action: &bulk::Action, err: &NodeCallError) -> String {
@@ -1370,12 +2737,13 @@ fn is_not_run(answer: &NodeHttpResponse) -> bool {
 }
 
 /// Requests whose target indices are in the body, which is not read here.
-const BODY_TARGETED: [&str; 5] = [
+const BODY_TARGETED: [&str; 6] = [
     "msearch",
     "msearch_template",
     "mget",
     "mtermvectors",
     "sql.query",
+    "ppl.query",
 ];
 
 /// The indices that the body of a multi-document or multi-search request names, `None` when it
@@ -1406,11 +2774,88 @@ fn body_indices(group: &str, body: &[u8]) -> Option<String> {
                 add(header.get("index")?);
             }
         }
+        "sql.query" => {
+            let doc: serde_json::Value = serde_json::from_slice(body).ok()?;
+            let raw = doc.get("query")?.as_str()?;
+            let query =
+                if let Some(params) = doc.get("parameters").and_then(serde_json::Value::as_array) {
+                    quorix_plugins::quorix_sql_ppl::substitute_sql_parameters(raw, params).ok()?
+                } else {
+                    raw.to_owned()
+                };
+            let plan = quorix_plugins::quorix_sql_ppl::parse_and_lower(&query).ok()?;
+            names = quorix_plugins::quorix_sql_ppl::collect_sql_tables(&plan);
+        }
+        "ppl.query" => {
+            let doc: serde_json::Value = serde_json::from_slice(body).ok()?;
+            let query = doc.get("query")?.as_str()?;
+            let plan = quorix_plugins::quorix_sql_ppl::parse_and_lower_ppl(query).ok()?;
+            names = quorix_plugins::quorix_sql_ppl::collect_ppl_tables(&plan);
+        }
         _ => return None,
     }
     names.sort();
     names.dedup();
     (!names.is_empty()).then(|| names.join(","))
+}
+
+/// Resolves concrete index names referenced by a `sql.query` or `ppl.query` body (including
+/// parameterized SQL, date math, aliases, data streams, wildcards, and exclusions) so a single
+/// node holding every shard unit receives the forwarded statement.
+fn sql_ppl_target_indices(state: &ClusterState, group: &str, body: &[u8]) -> Option<String> {
+    let doc: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let raw_query = doc.get("query")?.as_str()?;
+    let table_exprs = match group {
+        "sql.query" => {
+            let query = if let Some(params) =
+                doc.get("parameters").and_then(serde_json::Value::as_array)
+            {
+                quorix_plugins::quorix_sql_ppl::substitute_sql_parameters(raw_query, params).ok()?
+            } else {
+                raw_query.to_owned()
+            };
+            let plan = quorix_plugins::quorix_sql_ppl::parse_and_lower(&query).ok()?;
+            if matches!(
+                plan,
+                quorix_plugins::quorix_sql_ppl::LogicalPlan::ShowTables { .. }
+                    | quorix_plugins::quorix_sql_ppl::LogicalPlan::DescribeTables { pattern: None }
+            ) {
+                return None;
+            }
+            if matches!(
+                &plan,
+                quorix_plugins::quorix_sql_ppl::LogicalPlan::DescribeTables {
+                    pattern: Some(pat),
+                    ..
+                } if pat.contains('%')
+            ) {
+                return None;
+            }
+            quorix_plugins::quorix_sql_ppl::collect_sql_tables(&plan)
+        }
+        "ppl.query" => {
+            let plan = quorix_plugins::quorix_sql_ppl::parse_and_lower_ppl(raw_query).ok()?;
+            quorix_plugins::quorix_sql_ppl::collect_ppl_tables(&plan)
+        }
+        _ => return None,
+    };
+    let mut resolved_indices: Vec<String> = Vec::new();
+    for expr in table_exprs {
+        let expanded = quorix_http::resolve_index_date_math(&expr).ok()?;
+        let resolved = quorix_index::resolve_targets(
+            state,
+            Some(&expanded),
+            quorix_index::TargetOptions {
+                ignore_unavailable: true,
+                allow_no_indices: true,
+            },
+        )
+        .ok()?;
+        resolved_indices.extend(resolved.indices);
+    }
+    resolved_indices.sort();
+    resolved_indices.dedup();
+    (!resolved_indices.is_empty()).then(|| resolved_indices.join(","))
 }
 
 fn reindex_sources(body: &[u8]) -> Option<String> {
@@ -1553,6 +2998,18 @@ mod tests {
         assert_eq!(body_indices("mget", br#"{"docs":[{"_id":"1"}]}"#), None);
         assert_eq!(body_indices("mget", br#"{"ids":["1"]}"#), None);
         assert_eq!(body_indices("sql.query", b"{}"), None);
+        assert_eq!(
+            body_indices(
+                "sql.query",
+                br#"{"query":"SELECT a.id FROM t_b a JOIN t_a b ON a.id = b.id"}"#
+            )
+            .as_deref(),
+            Some("t_a,t_b")
+        );
+        assert_eq!(
+            body_indices("ppl.query", br#"{"query":"source=orders | stats count()"}"#).as_deref(),
+            Some("orders")
+        );
     }
 
     #[test]
@@ -1631,5 +3088,106 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&merged.body).expect("json");
         assert_eq!(value["num_freed"], 5);
         assert_eq!(value["succeeded"], true);
+    }
+
+    #[test]
+    fn unclear_repeat_requires_same_index_and_shard_unit() {
+        let u1 = IndexUuid::from_bytes([1; 16]);
+        let u2 = IndexUuid::from_bytes([2; 16]);
+        let first = Unclear {
+            target: Some(ShardKey::new(u1, 0)),
+            err: NodeCallError::cut("gone"),
+        };
+        assert!(first.same_target(Some(ShardKey::new(u1, 0))));
+        assert!(!first.same_target(Some(ShardKey::new(u1, 1))));
+        assert!(!first.same_target(Some(ShardKey::new(u2, 0))));
+        assert!(!first.same_target(None));
+    }
+
+    #[test]
+    fn doc_read_group_matches_single_document_reads_only() {
+        for group in [
+            "get",
+            "exists",
+            "get_source",
+            "exists_source",
+            "explain",
+            "termvectors",
+        ] {
+            assert!(is_doc_read_group(group), "{group}");
+        }
+        for group in ["search", "mget", "scroll", "index", "bulk"] {
+            assert!(!is_doc_read_group(group), "{group}");
+        }
+    }
+
+    #[test]
+    fn by_query_needs_cluster_checks_all_units_of_split_indices() {
+        use quorix_common::{
+            ClusterState, ClusterStateDelta, IndexAllocation, IndexMapping, IndexSettings,
+        };
+        let n1 = NodeId::new("n1").unwrap();
+        let n2 = NodeId::new("n2").unwrap();
+        let mut state = ClusterState::empty(IndexUuid::from_bytes([1; 16]), "test");
+        let u_src = IndexUuid::from_bytes([10; 16]);
+        let u_dst = IndexUuid::from_bytes([11; 16]);
+        for (name, uuid) in [("src_split", u_src), ("dst_split", u_dst)] {
+            state = state
+                .apply_delta_pure(ClusterStateDelta::CreateIndex {
+                    name: name.to_owned(),
+                    uuid,
+                    settings: IndexSettings::new(2, 0),
+                    mapping: IndexMapping::default(),
+                    shards: Vec::new(),
+                    primary_terms: Vec::new(),
+                })
+                .unwrap()
+                .next_state;
+        }
+        state.data_order = Arc::new(vec![n1.clone(), n2.clone()]);
+        let alloc = |node: &NodeId| IndexAllocation {
+            primary_term: 1,
+            primary: Some(node.clone()),
+            in_sync: vec![node.clone()],
+            recovering: Vec::new(),
+            ..IndexAllocation::default()
+        };
+        let mut src = (**state.index_by_uuid(&u_src).unwrap()).clone();
+        src.allocation = alloc(&n1);
+        src.shard_allocations = vec![alloc(&n1)];
+        Arc::make_mut(&mut state.indices).insert(u_src, Arc::new(src));
+        assert!(!by_query_needs_cluster(
+            &state,
+            &n1,
+            Some("src_split"),
+            None,
+            |_| true,
+        ));
+
+        let mut src_split_nodes = (**state.index_by_uuid(&u_src).unwrap()).clone();
+        src_split_nodes.shard_allocations = vec![alloc(&n2)];
+        Arc::make_mut(&mut state.indices).insert(u_src, Arc::new(src_split_nodes));
+        assert!(by_query_needs_cluster(
+            &state,
+            &n1,
+            Some("src_split"),
+            None,
+            |_| true,
+        ));
+
+        let mut src_local = (**state.index_by_uuid(&u_src).unwrap()).clone();
+        src_local.shard_allocations = vec![alloc(&n1)];
+        Arc::make_mut(&mut state.indices).insert(u_src, Arc::new(src_local));
+        let mut dst = (**state.index_by_uuid(&u_dst).unwrap()).clone();
+        dst.allocation = alloc(&n1);
+        dst.shard_allocations = vec![alloc(&n2)];
+        Arc::make_mut(&mut state.indices).insert(u_dst, Arc::new(dst));
+        assert!(by_query_needs_cluster(
+            &state,
+            &n1,
+            Some("src_split"),
+            Some("dst_split"),
+            |_| true,
+        ));
     }
 }

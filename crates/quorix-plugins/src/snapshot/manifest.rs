@@ -162,6 +162,98 @@ impl SnapshotDataStream {
     }
 }
 
+/// Layout of an index entry inside a snapshot manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SnapshotIndexLayout {
+    /// Whole index stored in a single unit (1.0.x format).
+    #[default]
+    Whole,
+    /// Split index stored as one record per physical shard unit.
+    PerShard,
+}
+
+fn unit_stats(files: &[SnapshotFileRef], commit: &[u8], commit_new: bool) -> SnapshotStats {
+    let mut stats = SnapshotStats::of(files);
+    if !commit.is_empty() {
+        let len = commit.len() as u64;
+        stats.total_file_count += 1;
+        stats.total_size += len;
+        if commit_new {
+            stats.incremental_file_count += 1;
+            stats.incremental_size += len;
+        }
+    }
+    stats
+}
+
+/// Per-unit (physical shard) part of a split index in a snapshot manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotUnitRecord {
+    /// Physical shard unit number (`0..shard_count`).
+    pub shard: u32,
+    /// Content of the unit's commit file (carries sequence numbers, checkpoints, primary term).
+    pub commit: Vec<u8>,
+    /// Whether this snapshot wrote the commit (a clone refers to its source).
+    pub commit_new: bool,
+    /// Files of the unit's commit.
+    pub files: Vec<SnapshotFileRef>,
+    /// Why this unit could not be snapshotted; it has no files then.
+    pub failure: Option<String>,
+    /// Start of copying this unit, Unix epoch milliseconds.
+    pub start_time_in_millis: u64,
+    /// Duration of copying this unit.
+    pub time_in_millis: u64,
+}
+
+impl SnapshotUnitRecord {
+    /// Counts of the files of this unit.
+    #[must_use]
+    pub fn stats(&self) -> SnapshotStats {
+        unit_stats(&self.files, &self.commit, self.commit_new)
+    }
+
+    fn to_value(&self) -> Value {
+        let up = UploadedIndex {
+            commit: self.commit.clone(),
+            files: self.files.clone(),
+        }
+        .to_value();
+        json!({
+            "shard": self.shard,
+            "commit": up["commit"],
+            "commit_new": self.commit_new,
+            "files": up["files"],
+            "failure": self.failure,
+            "start_time_in_millis": self.start_time_in_millis,
+            "time_in_millis": self.time_in_millis,
+        })
+    }
+
+    fn from_value(v: &Value) -> Result<Self, SnapshotError> {
+        let shard = v
+            .get("shard")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| SnapshotError::Invalid("snapshot unit entry: shard".to_owned()))?;
+        let up = UploadedIndex::from_value(&json!({
+            "commit": v.get("commit").cloned().unwrap_or_else(|| json!("")),
+            "files": v.get("files").cloned().unwrap_or_else(|| json!([])),
+        }))?;
+        Ok(Self {
+            shard,
+            commit: up.commit,
+            commit_new: v.get("commit_new").and_then(Value::as_bool).unwrap_or(true),
+            files: up.files,
+            failure: v.get("failure").and_then(Value::as_str).map(str::to_owned),
+            start_time_in_millis: v
+                .get("start_time_in_millis")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            time_in_millis: v.get("time_in_millis").and_then(Value::as_u64).unwrap_or(0),
+        })
+    }
+}
+
 /// Per-index part of a manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotIndexRecord {
@@ -175,13 +267,15 @@ pub struct SnapshotIndexRecord {
     pub settings_json: String,
     /// Number of primary shards.
     pub shard_count: usize,
-    /// Content of the commit file; it is kept in the manifest and counts as a file.
+    /// Content of the commit file for an unsplit index; empty for a split index.
     pub commit: Vec<u8>,
     /// Whether this snapshot wrote the commit (a clone refers to the one of its source).
     pub commit_new: bool,
-    /// The files of the commit.
+    /// The files of the commit for an unsplit index; empty for a split index.
     pub files: Vec<SnapshotFileRef>,
-    /// Why the index could not be taken; it has no files then.
+    /// Per-unit records for a split index; empty for an unsplit index.
+    pub units: Vec<SnapshotUnitRecord>,
+    /// Why the index could not be taken; for a split index, summarizes any failed units.
     pub failure: Option<String>,
     /// Start of the copy of this index, Unix epoch milliseconds.
     pub start_time_in_millis: u64,
@@ -190,20 +284,33 @@ pub struct SnapshotIndexRecord {
 }
 
 impl SnapshotIndexRecord {
+    /// Whether this index was snapshotted as separate physical shard units.
+    #[must_use]
+    pub fn is_split(&self) -> bool {
+        !self.units.is_empty()
+    }
+
+    /// Layout of this index inside the snapshot manifest.
+    #[must_use]
+    pub fn layout(&self) -> SnapshotIndexLayout {
+        if self.is_split() {
+            SnapshotIndexLayout::PerShard
+        } else {
+            SnapshotIndexLayout::Whole
+        }
+    }
+
     /// Counts of the files of this index.
     #[must_use]
     pub fn stats(&self) -> SnapshotStats {
-        let mut stats = SnapshotStats::of(&self.files);
-        if !self.commit.is_empty() {
-            let len = self.commit.len() as u64;
-            stats.total_file_count += 1;
-            stats.total_size += len;
-            if self.commit_new {
-                stats.incremental_file_count += 1;
-                stats.incremental_size += len;
+        if !self.units.is_empty() {
+            let mut stats = SnapshotStats::default();
+            for unit in &self.units {
+                stats.add(unit.stats());
             }
+            return stats;
         }
-        stats
+        unit_stats(&self.files, &self.commit, self.commit_new)
     }
 
     pub(crate) fn uploaded(&self) -> UploadedIndex {
@@ -214,16 +321,35 @@ impl SnapshotIndexRecord {
     }
 
     fn to_value(&self) -> Value {
-        let up = self.uploaded().to_value();
+        if self.units.is_empty() {
+            let up = self.uploaded().to_value();
+            return json!({
+                "name": self.name,
+                "uuid": self.uuid,
+                "mappings": self.mappings_json,
+                "settings": self.settings_json,
+                "shard_count": self.shard_count,
+                "commit": up["commit"],
+                "commit_new": self.commit_new,
+                "files": up["files"],
+                "failure": self.failure,
+                "start_time_in_millis": self.start_time_in_millis,
+                "time_in_millis": self.time_in_millis,
+            });
+        }
+        // Write explicit nulls for `commit` and `files` so 1.0.2 fails immediately in
+        // `UploadedIndex::from_value` instead of substituting `""` and restoring an empty index.
         json!({
             "name": self.name,
             "uuid": self.uuid,
             "mappings": self.mappings_json,
             "settings": self.settings_json,
             "shard_count": self.shard_count,
-            "commit": up["commit"],
-            "commit_new": self.commit_new,
-            "files": up["files"],
+            "layout": "per_shard",
+            "commit": Value::Null,
+            "commit_new": false,
+            "files": Value::Null,
+            "units": self.units.iter().map(SnapshotUnitRecord::to_value).collect::<Vec<_>>(),
             "failure": self.failure,
             "start_time_in_millis": self.start_time_in_millis,
             "time_in_millis": self.time_in_millis,
@@ -237,24 +363,73 @@ impl SnapshotIndexRecord {
                 .unwrap_or_default()
                 .to_owned()
         };
-        let up = UploadedIndex::from_value(&json!({
-            "commit": v.get("commit").cloned().unwrap_or_else(|| json!("")),
-            "files": v.get("files").cloned().unwrap_or_else(|| json!([])),
-        }))?;
+        let shard_count = v
+            .get("shard_count")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(1)
+            .max(1);
+        let layout = match v.get("layout") {
+            None | Some(Value::Null) => SnapshotIndexLayout::Whole,
+            Some(Value::String(s)) if s == "whole" => SnapshotIndexLayout::Whole,
+            Some(Value::String(s)) if s == "per_shard" => SnapshotIndexLayout::PerShard,
+            Some(other) => {
+                return Err(SnapshotError::Invalid(format!(
+                    "unsupported snapshot index layout [{other}]"
+                )));
+            }
+        };
+        let (commit, commit_new, files, units) = match layout {
+            SnapshotIndexLayout::Whole => {
+                let up = UploadedIndex::from_value(&json!({
+                    "commit": v.get("commit").cloned().unwrap_or_else(|| json!("")),
+                    "files": v.get("files").cloned().unwrap_or_else(|| json!([])),
+                }))?;
+                (
+                    up.commit,
+                    v.get("commit_new").and_then(Value::as_bool).unwrap_or(true),
+                    up.files,
+                    Vec::new(),
+                )
+            }
+            SnapshotIndexLayout::PerShard => {
+                let raw_units = v.get("units").and_then(Value::as_array).ok_or_else(|| {
+                    SnapshotError::Invalid("snapshot index entry: units".to_owned())
+                })?;
+                if raw_units.is_empty() || raw_units.len() > shard_count {
+                    return Err(SnapshotError::Invalid(
+                        "snapshot index entry: invalid unit count".to_owned(),
+                    ));
+                }
+                let mut seen = BTreeSet::new();
+                let mut parsed = Vec::with_capacity(raw_units.len());
+                for item in raw_units {
+                    let unit = SnapshotUnitRecord::from_value(item)?;
+                    if usize::try_from(unit.shard)
+                        .ok()
+                        .is_none_or(|s| s >= shard_count)
+                        || !seen.insert(unit.shard)
+                    {
+                        return Err(SnapshotError::Invalid(format!(
+                            "snapshot index entry: invalid shard unit [{}]",
+                            unit.shard
+                        )));
+                    }
+                    parsed.push(unit);
+                }
+                (Vec::new(), false, Vec::new(), parsed)
+            }
+        };
         Ok(Self {
             name: text("name"),
             uuid: text("uuid"),
             mappings_json: text("mappings"),
             settings_json: text("settings"),
-            shard_count: v
-                .get("shard_count")
-                .and_then(Value::as_u64)
-                .and_then(|n| usize::try_from(n).ok())
-                .unwrap_or(1)
-                .max(1),
-            commit: up.commit,
-            commit_new: v.get("commit_new").and_then(Value::as_bool).unwrap_or(true),
-            files: up.files,
+            shard_count,
+            commit,
+            commit_new,
+            files,
+            units,
             failure: v.get("failure").and_then(Value::as_str).map(str::to_owned),
             start_time_in_millis: v
                 .get("start_time_in_millis")
@@ -328,11 +503,17 @@ impl SnapshotManifest {
     /// Every blob hash that this manifest refers to.
     #[must_use]
     pub fn referenced_blob_hashes(&self) -> BTreeSet<String> {
-        self.indices
-            .iter()
-            .flat_map(|i| chunk_hashes(&i.files))
-            .map(str::to_owned)
-            .collect()
+        let mut hashes = BTreeSet::new();
+        for idx in &self.indices {
+            if idx.is_split() {
+                for unit in &idx.units {
+                    hashes.extend(chunk_hashes(&unit.files).map(str::to_owned));
+                }
+            } else {
+                hashes.extend(chunk_hashes(&idx.files).map(str::to_owned));
+            }
+        }
+        hashes
     }
 
     /// The counts of all files of the snapshot.
@@ -551,34 +732,79 @@ impl SnapshotManifest {
         let started = if running { self.total_shards } else { 0 };
         let mut indices = Map::new();
         for idx in &self.indices {
-            let failed = idx.failure.is_some();
+            let (shards_stats, shards_map) = if idx.is_split() {
+                let total = idx.units.len();
+                let failed = idx.units.iter().filter(|u| u.failure.is_some()).count();
+                let done = total.saturating_sub(failed);
+                let mut map = Map::new();
+                for unit in &idx.units {
+                    let ustats = unit.stats();
+                    let ufailed = unit.failure.is_some();
+                    let mut entry = json!({
+                        "stage": if ufailed { "FAILURE" } else { "DONE" },
+                        "stats": {
+                            "incremental": {
+                                "file_count": ustats.incremental_file_count,
+                                "size_in_bytes": ustats.incremental_size,
+                            },
+                            "total": {
+                                "file_count": ustats.total_file_count,
+                                "size_in_bytes": ustats.total_size,
+                            },
+                            "start_time_in_millis": unit.start_time_in_millis,
+                            "time_in_millis": unit.time_in_millis,
+                        },
+                    });
+                    if let (Some(reason), Some(obj)) = (&unit.failure, entry.as_object_mut()) {
+                        obj.insert("reason".into(), json!(reason));
+                    }
+                    map.insert(unit.shard.to_string(), entry);
+                }
+                (
+                    json!({
+                        "initializing": 0,
+                        "started": 0,
+                        "finalizing": 0,
+                        "done": done,
+                        "failed": failed,
+                        "total": total,
+                    }),
+                    Value::Object(map),
+                )
+            } else {
+                let failed = idx.failure.is_some();
+                let stats = idx.stats();
+                let mut shard = json!({
+                    "stage": if failed { "FAILURE" } else { "DONE" },
+                    "stats": {
+                        "incremental": {
+                            "file_count": stats.incremental_file_count,
+                            "size_in_bytes": stats.incremental_size,
+                        },
+                        "total": {
+                            "file_count": stats.total_file_count,
+                            "size_in_bytes": stats.total_size,
+                        },
+                        "start_time_in_millis": idx.start_time_in_millis,
+                        "time_in_millis": idx.time_in_millis,
+                    },
+                });
+                if let (Some(reason), Some(obj)) = (&idx.failure, shard.as_object_mut()) {
+                    obj.insert("reason".into(), json!(reason));
+                }
+                (
+                    json!({
+                        "initializing": 0,
+                        "started": 0,
+                        "finalizing": 0,
+                        "done": if failed { 0 } else { idx.shard_count },
+                        "failed": if failed { idx.shard_count } else { 0 },
+                        "total": idx.shard_count,
+                    }),
+                    json!({ "0": shard }),
+                )
+            };
             let stats = idx.stats();
-            let shards_stats = json!({
-                "initializing": 0,
-                "started": 0,
-                "finalizing": 0,
-                "done": if failed { 0 } else { idx.shard_count },
-                "failed": if failed { idx.shard_count } else { 0 },
-                "total": idx.shard_count,
-            });
-            let mut shard = json!({
-                "stage": if failed { "FAILURE" } else { "DONE" },
-                "stats": {
-                    "incremental": {
-                        "file_count": stats.incremental_file_count,
-                        "size_in_bytes": stats.incremental_size,
-                    },
-                    "total": {
-                        "file_count": stats.total_file_count,
-                        "size_in_bytes": stats.total_size,
-                    },
-                    "start_time_in_millis": idx.start_time_in_millis,
-                    "time_in_millis": idx.time_in_millis,
-                },
-            });
-            if let (Some(reason), Some(obj)) = (&idx.failure, shard.as_object_mut()) {
-                obj.insert("reason".into(), json!(reason));
-            }
             let mut istats = stats.to_status();
             if let Some(obj) = istats.as_object_mut() {
                 obj.insert(
@@ -592,7 +818,7 @@ impl SnapshotManifest {
                 json!({
                     "shards_stats": shards_stats,
                     "stats": istats,
-                    "shards": { "0": shard },
+                    "shards": shards_map,
                 }),
             );
         }

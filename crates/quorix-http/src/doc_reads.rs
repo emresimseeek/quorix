@@ -482,7 +482,16 @@ pub(crate) fn execute_mget(
         };
         let found = crate::access::check_expression(engine, sec, index, &[MGET_SHARD])
             .and_then(|()| reads.prepare(engine, index, id))
-            .and_then(|()| engine.get_doc_with_security(index, id, realtime, refresh, sec))
+            .and_then(|()| {
+                engine.get_doc_with_routing(
+                    index,
+                    id,
+                    reads.routing.as_deref(),
+                    realtime,
+                    refresh,
+                    sec,
+                )
+            })
             .and_then(|snap| match snap {
                 Some(snap) => reads.visible(engine, snap),
                 None => Ok(None),

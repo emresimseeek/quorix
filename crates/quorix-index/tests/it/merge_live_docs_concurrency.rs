@@ -1342,12 +1342,13 @@ fn merge_multi_section_compaction_parity_all_formats() {
         );
     }
 
-    let expected_live = if cfg!(miri) { 8u32 } else { 9u32 };
+    let expected_live = if cfg!(miri) { 7u32 } else { 8u32 };
     let expected_in = if cfg!(miri) { 10u32 } else { 12u32 };
     assert_eq!(input_doc_count, expected_in);
     assert_eq!(live_doc_count, expected_live);
     assert_eq!(reclaimed_deletes, expected_in - expected_live);
     assert_eq!(remap.map(seg_a_ulid, 1), Some(DELETED_DOC_ID));
+    assert_eq!(remap.map(seg_a_ulid, 2), Some(DELETED_DOC_ID));
     assert_eq!(remap.map(seg_b_ulid, 2), Some(DELETED_DOC_ID));
 
     let merged_arc: Arc<[u8]> = Arc::from(qseg_bytes);
@@ -1386,8 +1387,8 @@ fn merge_multi_section_compaction_parity_all_formats() {
         !terms.contains_key("zeta"),
         "term only in deleted doc must be dropped"
     );
-    assert_eq!(terms["alpha"].doc_freq, 5); // A:{0,4}->0,3 and B:{0,1,3}->5,6,7
-    assert_eq!(terms["common"].doc_freq, 8); // A:5 + B:3
+    assert_eq!(terms["alpha"].doc_freq, 5); // A:{0,4}->0,2 and B:{0,1,3}->4,5,6
+    assert_eq!(terms["common"].doc_freq, 7); // A:4 + B:3
     assert_eq!(terms["alpha"].flags & TERM_FLAG_HAS_OFFSETS, 0);
     assert_ne!(terms["alpha"].flags & TERM_FLAG_HAS_POSITIONS, 0);
     assert_ne!(terms["alpha"].flags & TERM_FLAG_HAS_FREQS, 0);
@@ -1403,7 +1404,7 @@ fn merge_multi_section_compaction_parity_all_formats() {
         }
         alpha_docs.push((d, cur.freq()));
     }
-    assert_eq!(alpha_docs, vec![(0, 2), (3, 1), (5, 1), (6, 1), (7, 1)]);
+    assert_eq!(alpha_docs, vec![(0, 2), (2, 1), (4, 1), (5, 1), (6, 1)]);
 
     let mut pos_cur = pos_r
         .open_term(&terms["alpha"].to_term_positions_meta())
@@ -1441,7 +1442,7 @@ fn merge_multi_section_compaction_parity_all_formats() {
     assert_eq!(
         dv_r.open_numeric_column(FieldId::new(10))
             .expect("c10")
-            .iter_doc_values_i64(5)
+            .iter_doc_values_i64(4)
             .expect("i")
             .collect::<Vec<_>>(),
         vec![100, 101]
@@ -1449,7 +1450,7 @@ fn merge_multi_section_compaction_parity_all_formats() {
     assert_eq!(
         dv_r.open_numeric_column(FieldId::new(11))
             .expect("c11")
-            .iter_doc_values_u64(6)
+            .iter_doc_values_u64(5)
             .expect("i")
             .collect::<Vec<_>>(),
         vec![2000, 2001]
@@ -1465,7 +1466,7 @@ fn merge_multi_section_compaction_parity_all_formats() {
     assert_eq!(
         dv_r.open_numeric_column(FieldId::new(13))
             .expect("c13")
-            .iter_doc_values_bool(5)
+            .iter_doc_values_bool(4)
             .expect("i")
             .collect::<Vec<_>>(),
         vec![true, false]
@@ -1473,14 +1474,14 @@ fn merge_multi_section_compaction_parity_all_formats() {
     assert_eq!(
         dv_r.open_numeric_column(FieldId::new(14))
             .expect("c14")
-            .iter_doc_values_i64(5)
+            .iter_doc_values_i64(4)
             .expect("i")
             .collect::<Vec<_>>(),
         vec![10_000, 10_001]
     );
     let kw_r = dv_r.sorted_keyword_column(FieldId::new(15)).expect("c15");
     let mut ords = Vec::new();
-    kw_r.doc_ordinals(5, &mut ords).expect("doc 5 ords");
+    kw_r.doc_ordinals(4, &mut ords).expect("doc 4 ords");
     let kw5: Vec<String> = ords
         .iter()
         .map(|&o| String::from_utf8(kw_r.dict().get_term_owned(o).expect("term")).expect("utf8"))
@@ -1501,7 +1502,7 @@ fn merge_multi_section_compaction_parity_all_formats() {
         )
         .expect("range");
     assert_eq!(bkd_bs.count_ones(), 2);
-    assert!(bkd_bs.contains(5) && bkd_bs.contains(7));
+    assert!(bkd_bs.contains(4) && bkd_bs.contains(6));
     let mut u_bs = FixedBitset::new_empty(live_doc_count);
     bkd_r
         .field(FieldId::new(11))
@@ -1560,9 +1561,9 @@ fn merge_multi_section_compaction_parity_all_formats() {
         .block_on(sf_r.fetch_stored_sources(&all_ids, &SecurityContext::unrestricted()))
         .expect("fetch");
     assert_eq!(srcs[0].as_deref(), Some(br#"{"src":"A","d":0}"#.as_slice()));
-    assert_eq!(srcs[5].as_deref(), Some(br#"{"src":"B","d":0}"#.as_slice()));
+    assert_eq!(srcs[4].as_deref(), Some(br#"{"src":"B","d":0}"#.as_slice()));
     #[cfg(not(miri))]
-    assert_eq!(srcs[8].as_deref(), Some(br#"{"src":"C","d":0}"#.as_slice()));
+    assert_eq!(srcs[7].as_deref(), Some(br#"{"src":"C","d":0}"#.as_slice()));
 
     // 6. NORMS (unified 32B QNRM).
     let norms_r = NormsReader::open(merged.section_bytes(SectionKind::Norms).expect("norms"))
@@ -1570,7 +1571,7 @@ fn merge_multi_section_compaction_parity_all_formats() {
     assert_eq!(norms_r.doc_count(), live_doc_count);
     assert!(norms_r.norms_slice(FieldId::new(1)).is_some());
 
-    // 7. ID_PRIMARY_INDEX (dedup kept highest seq_no/version: B doc 0 -> new_doc 5).
+    // 7. ID_PRIMARY_INDEX (dedup kept highest seq_no/version: B doc 0 -> new_doc 4).
     let id_r = IdPrimaryIndexReader::open(
         merged
             .section_bytes(SectionKind::IdPrimaryIndex)
@@ -1578,7 +1579,7 @@ fn merge_multi_section_compaction_parity_all_formats() {
     )
     .expect("id_r");
     let dup = id_r.lookup("shared-dup").expect("dup entry");
-    assert_eq!(dup.doc_id, 5);
+    assert_eq!(dup.doc_id, 4);
     assert_eq!(dup.version, 2);
     assert_eq!(dup.seq_no, seq_no(20));
     assert!(id_r.lookup("a-1").is_none());
@@ -1591,7 +1592,7 @@ fn merge_multi_section_compaction_parity_all_formats() {
         .iter()
         .find(|s| s.field_id == 1)
         .expect("bm25");
-    assert_eq!(bm25.doc_count, 8);
+    assert_eq!(bm25.doc_count, 7);
     let mm10: &FieldMinMaxStats = merged
         .footer()
         .min_max_stats

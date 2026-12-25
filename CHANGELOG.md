@@ -7,6 +7,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.6] - 2026-12-25
+
+New multi-shard indices are split into one engine per shard; during a rolling upgrade, nothing is split until every node runs 1.0.6 and the cluster switches to placement version 3. **After that switch, there is no way back to 1.0.5 or older** except restoring a snapshot taken before the upgrade, so take a snapshot first. A standalone node splits new multi-shard indices immediately, and 1.0.5 refuses to start on that data directory afterwards.
+
+### Added
+
+- Multi-shard indices (`number_of_shards > 1`) are now split into one engine per shard and spread across data nodes once every node supports placement version 2; older unsplit indices stay whole until `POST /{index}/_convert_shards` is run in a cluster.
+- SQL and PPL queries now run over indices whose shards or tables live on different nodes, streaming per-unit Arrow IPC pages over point-in-time scan contexts with DLS/FLS enforcement, circuit breaker limits, cancellation cleanup, copy failover before a unit's first page, cursor support, and remote scan reporting in `_explain`.
+
+### Fixed
+
+- Restored indices whose original index had changed its primary refused writes and never built replicas because they started at primary term 1 ([#116](https://github.com/emresimseeek/quorix/issues/116)). Stuck indices heal automatically after all nodes are upgraded.
+- A node that restarted with an old cluster state no longer deletes local shard files before it has caught up with the leader.
+- A document that was written twice before its segment was flushed could come back as a second, outdated hit after a crash
+  or on a new replica. The older copy is now removed before the segment is stored.
+- After a crash, the version of a document from before its last change could come back beside the new one, so searches
+  found the document twice. The older version is now removed when the node starts, and copies that already hold such
+  documents are cleaned when their segments are merged (`POST /{index}/_forcemerge?max_num_segments=1` does it at once).
+- A write that waited while its primary moved to another node could be missing on a replica. The new primary now waits for
+  such writes first.
+- A write waiting for active copies or a multi-shard `_bulk` request holding a write permit for one shard while waiting on
+  another could stall write drains (during promotion, recovery, move finish, or shard conversion). Writes no longer hold an
+  in-flight slot while waiting for active copies, replication waits stop at once when the shard leaves its term, a
+  multi-shard batch flushes and releases held permits before waiting on a blocked shard under one shared request deadline
+  (reporting per-operation outcomes across partial flushes), and the global checkpoint no longer advances while a shard is
+  not active.
+- A forwarded request whose caller has gone is no longer run afterwards, so a retried write is not overwritten by its
+  first attempt.
+- When a node restarts, requests that already run on a connection to it are no longer cut off.
+- When the node that manages the cluster was killed and came back at once, the other nodes kept using their old connection
+  to it for up to a minute. Copies on that node missed the writes of that moment for so long, although the cluster was
+  green, and writes to their shards waited. The old connection is now closed at once, and a copy that is found behind is
+  taken out and built again.
+- `_stats?level=shards` shows on a replica that it is one, with its own counters, and the real global checkpoint.
+- SQL and PPL table names (quoted with backticks or double quotes, joins, subqueries, `UNION`, `DESCRIBE`, `source=`,
+  `index=`, `join`, `lookup`, `append`) now resolve through the search index expression resolver: aliases with
+  OR-combined filters, data streams, wildcards, comma lists, exclusions, and date math. Multi-index tables merge
+  schemas with order-independent type widening and Arrow casts (missing fields become typed nulls, different scalar
+  families widen to `keyword` text with mixed-field pushdown disabled so `SUM` returns `400`, and structural conflicts
+  such as `geo_point`/list vs scalar error with `400` only when projected or filtered), derive remote
+  `scaled_float`/`half_float` `_source` reads from each unit's own schema, expose `_index` when referenced,
+  enforce DLS/FLS/masking per index, return `403` for forbidden named targets while omitting forbidden wildcard matches,
+  route parameterized SQL statements when one node holds all units, and pin only referenced indices
+  ([#99](https://github.com/emresimseeek/quorix/issues/99)).
+- PPL aggregations now type-check at plan time (rejecting unknown functions and invalid `SUM`/`AVG` types with `400`, supporting typed `MIN`/`MAX` on text, boolean, and timestamp and `AVG` on timestamp), omit unused structural-conflict columns when output is limited or explicitly excluded, and format dates cast to text in mixed columns as UTC `yyyy-MM-dd HH:mm:ss[.fraction]`.
+- `_cluster/stats`, `_stats`, `_segments`, `_recovery`, and `_cat/{shards,indices,recovery}` now report per-shard counts and placement for split indices, and maintenance operations target each shard's primary and copies.
+- `_split`, `_shrink`, `_clone`, and data stream rollover now work across nodes for split indices in a cluster, including splitting a one-shard index into a split target.
+- Small `_bulk` requests no longer wait 2 ms for extra companions before syncing the WAL, cutting single-client latency without reducing durability ([#118](https://github.com/emresimseeek/quorix/issues/118)).
+- Multi-shard `_bulk` requests now enqueue all touched shards' WAL records before waiting for disk syncs so syncs overlap across shards and across blocking storage workers without reducing durability ([#119](https://github.com/emresimseeek/quorix/issues/119)).
+
 ## [1.0.5] - 2026-12-25
 
 This version only repairs. A node can go back to 1.0.4, which does not know the mapping parameters that are new here
@@ -463,11 +513,9 @@ First release of Quorix, a Rust server compatible with the OpenSearch 3.10.1 RES
 
 Answers were compared with OpenSearch 3.10.1; what still differs is listed in the open issues. The main points:
 
-- In a cluster, an index restored from a snapshot refuses writes and builds no replicas when the original index had
-  changed its primary, for example after a node restart. Restart the node that holds the restored copy, once for each
-  change ([#116](https://github.com/emresimseeek/quorix/issues/116)).
-- An index is not split over nodes, so one node must hold all of it, and merged searches over indices on
-  different nodes support the common options only ([#1](https://github.com/emresimseeek/quorix/issues/1)).
+- Indices created before 1.0.6 stay unsplit until `POST /{index}/_convert_shards` is run in a cluster at placement version 2, and merged searches over indices on different nodes support the common options only ([#1](https://github.com/emresimseeek/quorix/issues/1)).
+- `POST /_cluster/reroute` supports `move` and `cancel`, not `allocate_replica`, `allocate_stale_primary`, or `allocate_empty_primary` yet ([#115](https://github.com/emresimseeek/quorix/issues/115)).
+- If `_split`, `_shrink`, or `_clone` is interrupted before it finishes, the target index stays blocked for reads and writes; delete it and run the operation again.
 - `date_histogram` and `histogram` ignore an `order` by a sub-aggregation
   ([#39](https://github.com/emresimseeek/quorix/issues/39)), and a sort with `numeric_type` compares the values before
   the conversion ([#40](https://github.com/emresimseeek/quorix/issues/40)).
@@ -480,7 +528,8 @@ Answers were compared with OpenSearch 3.10.1; what still differs is listed in th
   ([#47](https://github.com/emresimseeek/quorix/issues/47)).
 - Side cases of finished features are collected in [#38](https://github.com/emresimseeek/quorix/issues/38).
 
-[Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.0.5...HEAD
+[Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.0.6...HEAD
+[1.0.6]: https://github.com/emresimseeek/quorix/compare/v1.0.5...v1.0.6
 [1.0.5]: https://github.com/emresimseeek/quorix/compare/v1.0.4...v1.0.5
 [1.0.4]: https://github.com/emresimseeek/quorix/compare/v1.0.3...v1.0.4
 [1.0.3]: https://github.com/emresimseeek/quorix/compare/v1.0.2...v1.0.3

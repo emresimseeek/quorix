@@ -38,7 +38,7 @@ As cross-crate dependencies grow across the workspace, `cargo-hakari` (`workspac
 ### Layer 1: Foundation & Storage
 
 - `quorix-common` — Shared IDs/types, `SecurityContext`, `MetadataStore` trait, `OpenSearchErrorEnvelope`, Murmur3, circuit breakers, `pulp` SIMD helpers, `BitsetView`/`ParentBitset`.
-- `quorix-storage` — `StorageIo` / `RandomReadWrite`, 4KB `AlignedBuf`, per-core Linux `io_uring` reactor + `EPERM` fallback, macOS `F_NOCACHE`/`F_FULLFSYNC`, recycled 64MB `O_DIRECT` WAL + XXH3, `foyer` S3-FIFO hybrid cache, `object_store`, `SimStorageIo`.
+- `quorix-storage` — `StorageIo` / `RandomReadWrite`, 4KB `AlignedBuf`, per-core Linux `io_uring` reactor + `EPERM` fallback, macOS `F_NOCACHE`/`F_FULLFSYNC`, recycled `O_DIRECT` WAL (64 MiB library default; 4 MiB in the server CLI) + XXH3, `foyer` S3-FIFO hybrid cache, `object_store`, `SimStorageIo`.
 
 ### Layer 2: Analysis, Index & Execution Core
 
@@ -52,7 +52,7 @@ As cross-crate dependencies grow across the workspace, `cargo-hakari` (`workspac
 
 ### Layer 3: Distributed Cluster & Remote Storage
 
-The `quorix` server forms its cluster with `quorix-transport` and `quorix-raft`, and its own cluster module in `quorix-cli` for discovery, replication and recovery (see `deploy/README.md`). `quorix-cluster` is not used by the server yet.
+The `quorix` server forms its cluster with `quorix-transport` and `quorix-raft`, and its own cluster module in `quorix-cli` for discovery, shard placement, in-place shard conversion, file splitting, replication, and recovery (see `deploy/README.md`). The replication layer of `quorix-cluster` is not used by the server yet.
 
 - `quorix-transport` — 3-plane QUIC (`quinn`) + TCP+TLS fallback, ALPN, Protobuf + version-pinned `rkyv`, 24B wire header + W3C Trace TLV, `QuorixNetwork` trait.
 - `quorix-raft` — `OpenRaftMetadataStore`, `ArcSwap<ClusterState>`, atomic partial-apply `PutMappingDelta`, 64–256 virtual bucket leases.

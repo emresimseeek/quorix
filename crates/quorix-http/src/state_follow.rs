@@ -12,7 +12,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use quorix_common::{ClusterState, IndexMetadata, IndexUuid, NodeId, QuorixError, QuorixResult};
+use quorix_common::{
+    ClusterState, IndexMetadata, IndexUuid, MetadataStore, NodeId, QuorixError, QuorixResult,
+    ShardKey,
+};
 use serde_json::{Value, json};
 
 use crate::durable_state::{
@@ -78,10 +81,12 @@ pub(crate) struct FollowState {
 struct Applied {
     /// State whose indices were last followed.
     indices: Option<Arc<ClusterState>>,
+    /// Shards detached from memory while not caught up, waiting for catch-up before deleting.
+    deferred_deletes: BTreeMap<ShardKey, String>,
     /// State whose custom documents were last followed.
     custom: Option<Arc<ClusterState>>,
-    /// Metadata each local copy was last checked against, so an unchanged index costs no lock.
-    synced: HashMap<IndexUuid, Arc<IndexMetadata>>,
+    /// Metadata each local shard unit was last checked against, so an unchanged unit costs no lock.
+    synced: HashMap<ShardKey, Arc<IndexMetadata>>,
 }
 
 impl FollowState {
@@ -188,10 +193,12 @@ impl SingleNodeEngine {
         if let Some(node) = state.node(&self.cluster().local_node_id()) {
             crate::by_query::register_local_node(node);
         }
+        let caught_up = self.store.is_caught_up();
         let indices_same = applied
             .indices
             .as_ref()
-            .is_some_and(|prev| Arc::ptr_eq(&prev.indices, &state.indices));
+            .is_some_and(|prev| Arc::ptr_eq(&prev.indices, &state.indices))
+            && (applied.deferred_deletes.is_empty() || !caught_up);
         let custom_same = applied
             .custom
             .as_ref()
@@ -202,7 +209,14 @@ impl SingleNodeEngine {
         let mut first_error = None;
         if !indices_same {
             let me = self.cluster().local_node_id();
-            match self.follow_indices(&state, &me, &mut applied.synced) {
+            let applied = &mut *applied;
+            match self.follow_indices(
+                &state,
+                &me,
+                caught_up,
+                &mut applied.synced,
+                &mut applied.deferred_deletes,
+            ) {
                 Ok(()) => applied.indices = Some(Arc::clone(&state)),
                 Err(err) => first_error = Some(err),
             }
@@ -223,44 +237,82 @@ impl SingleNodeEngine {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .values()
+            .flatten()
             .any(|shard| shard.uuid == uuid)
+    }
+
+    /// Whether this node holds shard unit `key`.
+    #[must_use]
+    pub fn has_local_shard(&self, key: ShardKey) -> bool {
+        self.indices
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .flatten()
+            .any(|shard| shard.key == key)
     }
 
     /// Indices whose copy this node must obtain by recovery: `(uuid, name, primary term)`.
     #[must_use]
     pub fn pending_recoveries(&self) -> Vec<(IndexUuid, String, u64)> {
+        self.pending_shard_recoveries()
+            .into_iter()
+            .filter(|(key, _, _)| key.shard == 0)
+            .map(|(key, name, term)| (key.uuid, name, term))
+            .collect()
+    }
+
+    /// Shard units whose copy this node must obtain by recovery: `(key, name, primary term)`.
+    #[must_use]
+    pub fn pending_shard_recoveries(&self) -> Vec<(ShardKey, String, u64)> {
         let state = self.store.current_state();
         let me = self.cluster().local_node_id();
-        let local: HashSet<IndexUuid> = self
+        let local: HashSet<ShardKey> = self
             .indices
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .values()
-            .map(|shard| shard.uuid)
+            .flatten()
+            .map(|shard| shard.key)
             .collect();
-        let mut out: Vec<(IndexUuid, String, u64)> = state
-            .indices
-            .values()
-            .filter(|meta| !local.contains(&meta.uuid))
-            .filter(|meta| self.copy_role(&state, meta, &me) == CopyRole::Recover)
-            .map(|meta| (meta.uuid, meta.name.clone(), meta.allocation.primary_term))
-            .collect();
-        out.sort_by(|a, b| a.1.cmp(&b.1));
+        let mut out = Vec::new();
+        for meta in state.indices.values() {
+            let units = self.unit_count_for(meta);
+            for unit in 0..units {
+                let key = ShardKey::new(meta.uuid, unit);
+                if local.contains(&key) {
+                    continue;
+                }
+                let alloc = meta.unit_allocation(unit).unwrap_or(&meta.allocation);
+                if self.copy_role_for_alloc(&state, meta, alloc, key, &me) == CopyRole::Recover {
+                    out.push((key, meta.name.clone(), alloc.primary_term));
+                }
+            }
+        }
+        out.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.shard.cmp(&b.0.shard)));
         out
     }
 
-    fn has_local_data(&self, meta: &IndexMetadata) -> bool {
+    fn has_local_data_for_key(&self, name: &str, key: ShardKey) -> bool {
         self.persistence
             .as_ref()
-            .is_some_and(|p| p.has_local_data(&meta.name, meta.uuid))
+            .is_some_and(|p| p.has_local_data(name, key))
     }
 
-    /// The rule that separates a new index from one that must be recovered: a new index has one
-    /// in-sync copy, this node's, was never written to (its primary term is 1) and has no
-    /// directory here. A node without any registered data node (an engine that was never
-    /// connected to a cluster) treats every index like that.
-    fn copy_role(&self, state: &ClusterState, meta: &IndexMetadata, me: &NodeId) -> CopyRole {
-        let allocation = &meta.allocation;
+    /// The rule that separates a new shard unit from one that must be recovered.
+    fn copy_role_for_alloc(
+        &self,
+        state: &ClusterState,
+        meta: &IndexMetadata,
+        allocation: &quorix_common::IndexAllocation,
+        key: ShardKey,
+        me: &NodeId,
+    ) -> CopyRole {
+        // Units of a converting node come from splitting its local unit 0, never as empty new
+        // shards or network recoveries.
+        if allocation.converting.contains(me) {
+            return CopyRole::Absent;
+        }
         let unclustered = state.data_order.is_empty()
             && allocation.in_sync.is_empty()
             && allocation.primary.is_none();
@@ -272,114 +324,188 @@ impl SingleNodeEngine {
             || (allocation.primary.as_ref() == Some(me)
                 && allocation.in_sync.len() == 1
                 && allocation.primary_term <= 1);
-        if never_written && !self.has_local_data(meta) {
+        if never_written && !self.has_local_data_for_key(&meta.name, key) {
             CopyRole::New
         } else {
             CopyRole::Recover
         }
     }
 
-    /// Whether the local copy of `meta` is no longer wanted: the state lists copies on other
-    /// nodes that are in sync and present, and not this node.
-    ///
-    /// A node that the state does not show as present keeps its copy: it leaves, or was cut off.
-    /// The copy still serves reads, is flushed at shutdown, and its files make the recovery
-    /// short when the node comes back.
-    fn copy_moved_away(state: &ClusterState, meta: &IndexMetadata, me: &NodeId) -> bool {
-        let allocation = &meta.allocation;
+    /// Whether `me` is currently marked present in `state`.
+    fn node_present(state: &ClusterState, me: &NodeId) -> bool {
+        state.node(me).is_some_and(|node| node.present)
+    }
+
+    /// Whether another node (not `me`) listed in `in_sync` is currently present in `state`.
+    fn other_in_sync_present(
+        state: &ClusterState,
+        alloc: &quorix_common::IndexAllocation,
+        me: &NodeId,
+    ) -> bool {
+        alloc
+            .in_sync
+            .iter()
+            .any(|node| node != me && state.node(node).is_some_and(|n| n.present))
+    }
+
+    /// Whether the local copy of `unit` in `meta` is no longer wanted: the state lists copies on
+    /// other nodes that are in sync and present, and not this node.
+    fn copy_moved_away(state: &ClusterState, meta: &IndexMetadata, unit: u32, me: &NodeId) -> bool {
+        let Some(allocation) = meta.unit_allocation(unit) else {
+            return false;
+        };
         let listed = allocation.in_sync.contains(me)
             || allocation.recovering.contains(me)
+            || allocation.converting.contains(me)
             || allocation.primary.as_ref() == Some(me);
         !listed
-            && state.node(me).is_some_and(|node| node.present)
-            && allocation
-                .in_sync
-                .iter()
-                .any(|node| state.node(node).is_some_and(|n| n.present))
+            && Self::node_present(state, me)
+            && Self::other_in_sync_present(state, allocation, me)
     }
 
     fn follow_indices(
         &self,
         state: &Arc<ClusterState>,
         me: &NodeId,
-        synced: &mut HashMap<IndexUuid, Arc<IndexMetadata>>,
+        caught_up: bool,
+        synced: &mut HashMap<ShardKey, Arc<IndexMetadata>>,
+        deferred_deletes: &mut BTreeMap<ShardKey, String>,
     ) -> QuorixResult<()> {
-        let local: Vec<Arc<IndexShard>> = self
+        let local: Vec<Vec<Arc<IndexShard>>> = self
             .indices
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .values()
             .cloned()
             .collect();
-        let mut present: HashSet<IndexUuid> = HashSet::with_capacity(local.len());
-        for shard in local {
-            match state.index_by_uuid(&shard.uuid) {
-                Some(meta) if !Self::copy_moved_away(state, meta, me) => {
-                    present.insert(shard.uuid);
-                    if synced
-                        .get(&shard.uuid)
-                        .is_some_and(|done| Arc::ptr_eq(done, meta))
-                    {
-                        continue;
+        let mut present: HashSet<ShardKey> = HashSet::new();
+        for units in local {
+            let mut dropped_keys = Vec::new();
+            let mut index_name = None;
+            for shard in &units {
+                index_name.get_or_insert_with(|| shard.name.clone());
+                match state.index_by_uuid(&shard.uuid) {
+                    Some(meta) if !Self::copy_moved_away(state, meta, shard.key.shard, me) => {
+                        present.insert(shard.key);
+                        if synced
+                            .get(&shard.key)
+                            .is_some_and(|done| Arc::ptr_eq(done, meta))
+                        {
+                            continue;
+                        }
+                        let mut guard = Self::lock(shard);
+                        if !Arc::ptr_eq(&guard.metadata, meta) {
+                            self.sync_metadata(shard, &mut guard)?;
+                        }
+                        drop(guard);
+                        synced.insert(shard.key, Arc::clone(meta));
                     }
-                    let mut guard = Self::lock(&shard);
-                    if !Arc::ptr_eq(&guard.metadata, meta) {
-                        self.sync_metadata(&shard, &mut guard)?;
+                    _ => {
+                        if !caught_up {
+                            self.detach_local_unit(shard);
+                            synced.remove(&shard.key);
+                            deferred_deletes.insert(shard.key, shard.name.clone());
+                        } else {
+                            self.drop_local_unit(shard)?;
+                            deferred_deletes.remove(&shard.key);
+                        }
+                        dropped_keys.push(shard.key);
                     }
-                    drop(guard);
-                    synced.insert(shard.uuid, Arc::clone(meta));
                 }
-                _ => self.drop_local_copy(&shard)?,
             }
-        }
-        synced.retain(|uuid, _| present.contains(uuid));
-        let mut missing: Vec<&Arc<IndexMetadata>> = state
-            .indices
-            .values()
-            .filter(|meta| !present.contains(&meta.uuid))
-            .collect();
-        missing.sort_by(|a, b| a.name.cmp(&b.name));
-        for meta in missing {
-            if self.copy_role(state, meta, me) == CopyRole::New {
-                self.create_local_copy(meta)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Creates the empty local copy of a new index.
-    fn create_local_copy(&self, meta: &Arc<IndexMetadata>) -> QuorixResult<()> {
-        let shard = Arc::new(self.build_shard(&meta.name, meta.uuid, Arc::clone(meta))?);
-        if let Some(p) = &self.persistence {
-            p.on_index_created(&meta.name, meta.uuid)?;
-        }
-        self.indices
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .entry(meta.name.clone())
-            .or_insert(shard);
-        Ok(())
-    }
-
-    /// Closes the local copy and deletes its data.
-    fn drop_local_copy(&self, shard: &Arc<IndexShard>) -> QuorixResult<()> {
-        shard.stop_merges();
-        if let Some(p) = &self.persistence {
-            p.on_index_deleted(&shard.name, shard.uuid)?;
-        }
-        {
-            let mut indices = self.indices.write().unwrap_or_else(|p| p.into_inner());
-            if indices
-                .get(&shard.name)
-                .is_some_and(|held| held.uuid == shard.uuid)
+            if !dropped_keys.is_empty()
+                && let Some(name) = index_name
             {
-                indices.remove(&shard.name);
+                let mut indices = self.indices.write().unwrap_or_else(|p| p.into_inner());
+                let remove_index = if let Some(held) = indices.get_mut(&name) {
+                    held.retain(|s| !dropped_keys.contains(&s.key));
+                    held.is_empty()
+                } else {
+                    false
+                };
+                if remove_index {
+                    indices.remove(&name);
+                    drop(indices);
+                    self.index_analyzers
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&name);
+                }
             }
         }
-        self.index_analyzers
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&shard.name);
+        synced.retain(|key, _| present.contains(key));
+        let mut first_error: Option<QuorixError> = None;
+        if caught_up && !deferred_deletes.is_empty() {
+            let pending = std::mem::take(deferred_deletes);
+            for (key, name) in pending {
+                if present.contains(&key) {
+                    continue;
+                }
+                let should_delete = match state.index_by_uuid(&key.uuid) {
+                    None => true,
+                    Some(meta) => Self::copy_moved_away(state, meta, key.shard, me),
+                };
+                if should_delete
+                    && let Some(p) = &self.persistence
+                    && let Err(err) = p.on_index_deleted(&name, key)
+                {
+                    deferred_deletes.insert(key, name);
+                    first_error.get_or_insert(err);
+                }
+            }
+        }
+        let mut missing: Vec<(&Arc<IndexMetadata>, u32)> = Vec::new();
+        for meta in state.indices.values() {
+            let units = self.unit_count_for(meta);
+            for unit in 0..units {
+                let key = ShardKey::new(meta.uuid, unit);
+                if present.contains(&key) {
+                    continue;
+                }
+                let alloc = meta.unit_allocation(unit).unwrap_or(&meta.allocation);
+                if self.copy_role_for_alloc(state, meta, alloc, key, me) == CopyRole::New {
+                    missing.push((meta, unit));
+                }
+            }
+        }
+        missing.sort_by(|a, b| a.0.name.cmp(&b.0.name).then_with(|| a.1.cmp(&b.1)));
+        for (meta, unit) in missing {
+            self.create_local_unit(meta, unit)?;
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// Creates one empty local shard unit.
+    fn create_local_unit(&self, meta: &Arc<IndexMetadata>, unit: u32) -> QuorixResult<()> {
+        let key = ShardKey::new(meta.uuid, unit);
+        let shard = Arc::new(self.build_shard_unit(&meta.name, key, Arc::clone(meta), &[])?);
+        if let Some(p) = &self.persistence {
+            p.on_index_created(&meta.name, key)?;
+        }
+        let mut indices = self.indices.write().unwrap_or_else(|p| p.into_inner());
+        let units = indices.entry(meta.name.clone()).or_default();
+        if units.iter().all(|existing| existing.key != key) {
+            units.push(shard);
+            units.sort_by_key(|s| s.key.shard);
+        }
+        Ok(())
+    }
+
+    /// Detaches one local shard unit from memory without deleting its files on disk.
+    fn detach_local_unit(&self, shard: &Arc<IndexShard>) {
+        shard.detach();
+        drop(Self::lock(shard));
+    }
+
+    /// Closes one local shard unit and deletes its data.
+    fn drop_local_unit(&self, shard: &Arc<IndexShard>) -> QuorixResult<()> {
+        shard.detach();
+        // Wait for any in-flight refresh or merge swap holding the shard lock before deleting
+        // its directory.
+        drop(Self::lock(shard));
+        if let Some(p) = &self.persistence {
+            p.on_index_deleted(&shard.name, shard.key)?;
+        }
         Ok(())
     }
 

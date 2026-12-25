@@ -263,6 +263,36 @@ impl AdaptiveTransport {
         }
     }
 
+    /// Closes QUIC data connections to `peer` unless a probe on the existing bulk connection
+    /// confirms it already speaks to the expected process.
+    pub async fn drop_data_connections_unless(
+        &self,
+        peer: &NodeId,
+        method: &str,
+        timeout: Duration,
+        keep: impl Fn(&[u8]) -> bool + Send + Sync,
+    ) {
+        if let Some(quic) = &self.quic {
+            quic.drop_data_connections_unless(peer, method, timeout, keep)
+                .await;
+        }
+    }
+
+    /// Closes QUIC search connections and probes both control and bulk connections to `peer`,
+    /// closing any that are dead or do not match the expected process.
+    pub async fn drop_connections_unless(
+        &self,
+        peer: &NodeId,
+        method: &str,
+        timeout: Duration,
+        keep: impl Fn(&[u8]) -> bool + Send + Sync,
+    ) {
+        if let Some(quic) = &self.quic {
+            quic.drop_connections_unless(peer, method, timeout, keep)
+                .await;
+        }
+    }
+
     /// Forgets a peer on both transports.
     pub fn remove_peer(&self, peer: &NodeId) {
         if let Some(quic) = &self.quic {

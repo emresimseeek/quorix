@@ -3,13 +3,14 @@
 //! next page and a node that is gone costs only its own shards. A context answers only to the
 //! user who opened it, which each node checks with the credentials of the request.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use quorix_common::{NodeId, QuorixError};
 use quorix_http::cluster_service::NodeHttpRequest;
 use quorix_http::core_handler::{Plan, Rendered, plan};
-use quorix_http::remote_search::{QueryReply, QueryStep, ScrollStep, merge};
+use quorix_http::remote_search::{QueryReply, QueryStep, ScrollStep, UNITS_HEADER, merge};
 use quorix_http::{FullBytesBody, HttpRequestContext, Response, error_response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -17,10 +18,14 @@ use tokio::time::Instant;
 
 use super::cursor_ids::{IdKind, split};
 use super::http_parts::{node_request, percent_encode, to_response};
-use super::placement::{copies_of, has_alias_filter, read_node};
+use super::placement::{
+    SearchPreference, any_split, assign_unit_parts, copies_for_all_units, copies_of,
+    has_alias_filter, node_matches_selectors, parse_preference, read_node, unit_targets_for,
+};
 use super::split::{Part, assign_parts, call_all, json_response, raw_json_response};
 use super::steps::{
-    Answered, Failed, Lost, Queried, Search, error_body, fill, speaks_steps, step_request,
+    Answered, Failed, Lost, Queried, Search, compute_shard_bases, compute_slice_shards, error_body,
+    fill, shard_count_of, sort_answered_deterministically, speaks_steps, step_request,
 };
 use super::{ForwardingHandler, READ_WAIT, is_present};
 
@@ -48,6 +53,9 @@ struct NodeContext {
     i: Vec<String>,
     /// Their shards.
     s: u64,
+    /// Specific physical units held for split indices (empty for whole indices).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    u: BTreeMap<String, Vec<u32>>,
 }
 
 /// What an id over several nodes says.
@@ -59,9 +67,18 @@ struct CrossId {
     /// Indices that had failed when the search started.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     l: Vec<String>,
+    /// Split units `(index, shard)` that had failed when the search started.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    lu: Vec<(String, u32)>,
     /// Shards of indices none of whose primaries was allocated.
     #[serde(default)]
     u: u64,
+    /// Base `_shard_doc` ordinal per index so pages share identical `_shard_doc` values.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    sb: BTreeMap<String, u32>,
+    /// Full searched shard list per split index when `slice` is active.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    sl: BTreeMap<String, Vec<u32>>,
     /// What the merge of a scroll page needs of the body.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     b: String,
@@ -144,14 +161,17 @@ fn scroll_plan_params(saved: &BTreeMap<String, String>) -> BTreeMap<String, Stri
 }
 
 /// The `_scroll_id` of a scroll whose first page `answered` gave.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn scroll_id(
     search: &Search,
     plan: &Plan,
     names: &[String],
     answered: &[Answered],
     lost: &[Lost],
-    missing: &[String],
+    missing: &[(String, u32)],
     unassigned: u64,
+    shard_bases: &BTreeMap<String, u32>,
+    slice_shards: &BTreeMap<String, Vec<u32>>,
 ) -> String {
     let raw: Value = serde_json::from_slice(&search.body).unwrap_or_default();
     let mut body = Map::new();
@@ -161,8 +181,31 @@ pub(super) fn scroll_id(
         }
     }
     body.insert("size".to_owned(), json!(plan.merge.size));
-    let mut failed: Vec<String> = missing.to_vec();
-    failed.extend(lost.iter().flat_map(|l| l.part.indices.clone()));
+    let mut failed: Vec<String> = Vec::new();
+    let mut failed_units: Vec<(String, u32)> = Vec::new();
+    for (name, shard) in missing {
+        if *shard == 0 && !answered.iter().any(|a| a.part.units.contains_key(name)) {
+            failed.push(name.clone());
+        } else {
+            failed_units.push((name.clone(), *shard));
+        }
+    }
+    for entry in lost {
+        if entry.part.units.is_empty() {
+            failed.extend(entry.part.indices.clone());
+        } else {
+            for name in &entry.part.indices {
+                match entry.part.units.get(name) {
+                    Some(list) => {
+                        for &shard in list {
+                            failed_units.push((name.clone(), shard));
+                        }
+                    }
+                    None => failed.push(name.clone()),
+                }
+            }
+        }
+    }
     let mut parts = Vec::new();
     for answer in answered {
         match &answer.reply.scroll {
@@ -174,16 +217,35 @@ pub(super) fn scroll_id(
                     c: context.clone(),
                     i: answer.part.indices.clone(),
                     s: counts["total"].as_u64().unwrap_or(0),
+                    u: answer.part.units.clone(),
                 });
             }
-            None => failed.extend(answer.part.indices.clone()),
+            None => {
+                if answer.part.units.is_empty() {
+                    failed.extend(answer.part.indices.clone());
+                } else {
+                    for name in &answer.part.indices {
+                        match answer.part.units.get(name) {
+                            Some(list) => {
+                                for &shard in list {
+                                    failed_units.push((name.clone(), shard));
+                                }
+                            }
+                            None => failed.push(name.clone()),
+                        }
+                    }
+                }
+            }
         }
     }
     CrossId {
         p: parts,
         o: names.to_vec(),
         l: failed,
+        lu: failed_units,
         u: unassigned,
+        sb: shard_bases.clone(),
+        sl: slice_shards.clone(),
         b: Value::Object(body).to_string(),
         q: {
             let mut params: BTreeMap<String, String> = search
@@ -296,6 +358,7 @@ impl ForwardingHandler {
                 parts.push(Part {
                     node: node.clone(),
                     indices: context.i.clone(),
+                    units: context.u.clone(),
                 });
                 requests.push((node, request));
             }
@@ -325,10 +388,13 @@ impl ForwardingHandler {
             })
             .filter_map(lost_context)
             .collect();
+        let mut missing_units: Vec<(String, u32)> =
+            cursor.l.iter().map(|n| (n.clone(), 0)).collect();
+        missing_units.extend(cursor.lu.iter().cloned());
         let queried = Queried {
             answered,
             lost,
-            missing: cursor.l.clone(),
+            missing: missing_units,
         };
         let mut out = match self
             .counted(&base, &search, &plan, &queried, 404, deadline)
@@ -402,6 +468,7 @@ impl ForwardingHandler {
         started: Instant,
     ) -> Result<Rendered, Failed> {
         let deadline = started + READ_WAIT;
+        sort_answered_deterministically(&mut answered, order);
         self.reduced(base, search, plan, order, &mut answered, &mut out, deadline)
             .await?;
         if let Some(suggest_req) = &plan.suggest {
@@ -457,13 +524,25 @@ impl ForwardingHandler {
         if !self.core.has_cluster() {
             return None;
         }
-        let (parts, missing, order, filtered) = {
+        let (_, preference) =
+            parse_preference(ctx.query.extra.get("preference").map(String::as_str));
+        let rotate = self.rotate.fetch_add(1, Ordering::Relaxed);
+        let (parts, missing_whole, missing_units, order, shard_bases, filtered) = {
             let state = self.core.state();
             let copies = copies_of(&state, expr);
-            if copies.is_empty()
-                || read_node(
+            if copies.is_empty() {
+                return None;
+            }
+            let has_split = any_split(&state, &copies);
+            let check_copies = if has_split {
+                copies_for_all_units(&state, &copies)
+            } else {
+                copies.clone()
+            };
+            if preference == SearchPreference::Default
+                && read_node(
                     self.me(),
-                    &copies,
+                    &check_copies,
                     &state.data_order,
                     0,
                     |n| is_present(&state, n),
@@ -473,11 +552,65 @@ impl ForwardingHandler {
             {
                 return None;
             }
-            let (parts, missing) = assign_parts(&copies, self.me(), &state.data_order, |n| {
-                self.asks(&state, n)
-            });
             let order: Vec<String> = copies.iter().map(|c| c.name.clone()).collect();
-            (parts, missing, order, has_alias_filter(&state, expr))
+            let (parts, missing_whole, missing_units) = if has_split
+                || preference != SearchPreference::Default
+            {
+                let mut resolved = match self.engine.resolve_search_targets(expr, true, true) {
+                    Ok(r) => r,
+                    Err(_) => return None,
+                };
+                if let Err(err) =
+                    self.engine
+                        .restrict_search_routing(&mut resolved, expr, &ctx.query.extra)
+                {
+                    let (status, value) =
+                        error_body(err.status_code(), err.error_type(), &err.to_string());
+                    return Some(json_response(status, &value));
+                }
+                let (unit_targets, _) = unit_targets_for(&state, &order, &resolved.index_shards);
+                let (unit_parts, missing) = assign_unit_parts(
+                    &unit_targets,
+                    self.me(),
+                    &state.data_order,
+                    rotate,
+                    &preference,
+                    |n| self.asks(&state, n),
+                    |n, sel| {
+                        state
+                            .node(n)
+                            .is_some_and(|node| node_matches_selectors(node, sel))
+                    },
+                );
+                let mut whole = Vec::new();
+                let mut split_missing = Vec::new();
+                for (name, shard) in missing {
+                    if state.index_by_name(&name).is_some_and(|m| m.is_split()) {
+                        split_missing.push((name, shard));
+                    } else {
+                        whole.push(name);
+                    }
+                }
+                (
+                    unit_parts.into_iter().map(Part::from_unit_part).collect(),
+                    whole,
+                    split_missing,
+                )
+            } else {
+                let (parts, missing) = assign_parts(&copies, self.me(), &state.data_order, |n| {
+                    self.asks(&state, n)
+                });
+                (parts, missing, Vec::new())
+            };
+            let shard_bases = compute_shard_bases(&state, &order, true);
+            (
+                parts,
+                missing_whole,
+                missing_units,
+                order,
+                shard_bases,
+                has_alias_filter(&state, expr),
+            )
         };
         if let Err((status, value)) = pit_alias_allowed(filtered) {
             return Some(json_response(status, &value));
@@ -494,14 +627,28 @@ impl ForwardingHandler {
             .map(|part| {
                 let names: Vec<String> = part.indices.iter().map(|n| percent_encode(n)).collect();
                 let mut request = base.clone();
-                request.path = format!("/{}/_search/point_in_time?{query}", names.join(","));
+                request.path = if query.is_empty() {
+                    format!("/{}/_search/point_in_time", names.join(","))
+                } else {
+                    format!("/{}/_search/point_in_time?{query}", names.join(","))
+                };
+                if !part.units.is_empty()
+                    && let Ok(encoded) = serde_json::to_string(&part.units)
+                {
+                    request
+                        .headers
+                        .retain(|(k, _)| !k.eq_ignore_ascii_case(UNITS_HEADER));
+                    request.headers.push((UNITS_HEADER.to_owned(), encoded));
+                }
                 (part.node.clone(), request)
             })
             .collect();
         let results = call_all(&self.core, requests).await;
         let mut cursor = CrossId {
             o: order,
-            l: missing,
+            l: missing_whole,
+            lu: missing_units,
+            sb: shard_bases,
             ..CrossId::default()
         };
         let mut successful = 0;
@@ -535,12 +682,28 @@ impl ForwardingHandler {
                         c: context,
                         i: part.indices,
                         s: shards,
+                        u: part.units,
                     });
                 }
-                _ => cursor.l.extend(part.indices),
+                _ => {
+                    if part.units.is_empty() {
+                        cursor.l.extend(part.indices);
+                    } else {
+                        for name in part.indices {
+                            match part.units.get(&name) {
+                                Some(list) => {
+                                    for &shard in list {
+                                        cursor.lu.push((name.clone(), shard));
+                                    }
+                                }
+                                None => cursor.l.push(name),
+                            }
+                        }
+                    }
+                }
             }
         }
-        let partial = !cursor.l.is_empty();
+        let partial = !cursor.l.is_empty() || !cursor.lu.is_empty();
         if refused.is_some() || cursor.p.is_empty() || partial && !allow_partial {
             let held = contexts_of(&cursor);
             self.close_on_nodes(&base, PIT_PATH, "pit_id", held).await;
@@ -556,7 +719,7 @@ impl ForwardingHandler {
                 }
             });
         }
-        let failed = cursor.l.len() as u64;
+        let failed = (cursor.l.len() + cursor.lu.len()) as u64;
         let total = cursor.p.iter().map(|p| p.s).sum::<u64>() + failed;
         Some(json_response(
             200,
@@ -632,12 +795,6 @@ impl ForwardingHandler {
         if let Some(map) = body.as_object_mut() {
             map.remove("pit");
         }
-        // Each node numbers its own documents, so a page after such a value would skip hits.
-        if body["sort"].to_string().contains("_shard_doc") {
-            return Err(refused(
-                "[_shard_doc] cannot be sorted on over indices that live on different nodes",
-            ));
-        }
         let bytes = serde_json::to_vec(body).unwrap_or_default();
         let plan = plan(&self.engine, None, &cursor.o, &bytes, params)
             .filter(|plan| plan.inner.is_empty())
@@ -671,6 +828,29 @@ impl ForwardingHandler {
         };
         let mut parts = Vec::new();
         let mut pit_by_node: BTreeMap<String, String> = BTreeMap::new();
+        let slice_shards = if !cursor.sl.is_empty() {
+            cursor.sl.clone()
+        } else if step_body.get("slice").is_some() {
+            let state = self.core.state();
+            let mut held_shards: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+            for ctx in &cursor.p {
+                for (name, list) in &ctx.u {
+                    held_shards
+                        .entry(name.clone())
+                        .or_default()
+                        .extend(list.iter().copied());
+                }
+            }
+            compute_slice_shards(&state, &cursor.o, &held_shards, true)
+        } else {
+            BTreeMap::new()
+        };
+        let shard_bases = if !cursor.sb.is_empty() {
+            cursor.sb.clone()
+        } else {
+            let state = self.core.state();
+            compute_shard_bases(&state, &cursor.o, true)
+        };
         {
             let state = self.core.state();
             for context in &cursor.p {
@@ -683,11 +863,16 @@ impl ForwardingHandler {
                 parts.push(Part {
                     node,
                     indices: context.i.clone(),
+                    units: context.u.clone(),
                 });
             }
         }
+        let mut missing_units: Vec<(String, u32)> =
+            cursor.l.iter().map(|n| (n.clone(), 0)).collect();
+        missing_units.extend(cursor.lu.iter().cloned());
         let (active_parts, dfs_lost, dfs_missing, global_stats) = if plan.dfs {
             let body_text = step_body.to_string();
+            let empty_shards = BTreeMap::new();
             self.dfs_steps(
                 &base,
                 &search,
@@ -695,17 +880,35 @@ impl ForwardingHandler {
                 &body_text,
                 &cursor.o,
                 &[],
+                &empty_shards,
                 parts,
-                cursor.l.clone(),
+                missing_units,
                 Some((&pit, &pit_by_node)),
                 deadline,
             )
             .await?
         } else {
-            (parts, Vec::new(), cursor.l.clone(), None)
+            (parts, Vec::new(), missing_units, None)
+        };
+        let (req_total, own_totals) = {
+            let state = self.core.state();
+            let live: u64 = cursor
+                .p
+                .iter()
+                .map(|c| u64::from(shard_count_of(&state, &c.i, &c.u)))
+                .sum();
+            let lost_whole = u64::from(shard_count_of(&state, &cursor.l, &BTreeMap::new()));
+            let lost_units = cursor.lu.len() as u64;
+            let total = u32::try_from(live.saturating_add(lost_whole).saturating_add(lost_units))
+                .unwrap_or(u32::MAX);
+            let own: Vec<u32> = active_parts
+                .iter()
+                .map(|part| shard_count_of(&state, &part.indices, &part.units))
+                .collect();
+            (total, own)
         };
         let mut requests = Vec::new();
-        for part in &active_parts {
+        for (part, own_total) in active_parts.iter().zip(own_totals) {
             let Some(pit_id) = pit_by_node.get(part.node.as_str()) else {
                 continue;
             };
@@ -720,6 +923,10 @@ impl ForwardingHandler {
                 now: plan.now,
                 global_stats: global_stats.clone(),
                 hybrid_fetch_depth: plan.hybrid.as_ref().map(|h| h.fetch_depth),
+                units: part.units.clone(),
+                shard_bases: shard_bases.clone(),
+                slice_shards: slice_shards.clone(),
+                total_shards: (req_total != own_total).then_some(req_total),
             };
             let request = step_request(
                 &base,
@@ -971,10 +1178,12 @@ fn lost_context(context: &NodeContext) -> Option<Lost> {
         part: Part {
             node: NodeId::new(&context.n).ok()?,
             indices: context.i.clone(),
+            units: context.u.clone(),
         },
         kind: "search_context_missing_exception".to_owned(),
         reason: format!("No search context found for id [{}]", context.c),
         shards: context.s,
+        no_local_units: Vec::new(),
     })
 }
 
@@ -990,6 +1199,7 @@ mod tests {
                 c: "AQE_-9".to_owned(),
                 i: vec!["logs".to_owned(), "\u{e9}t\u{e9}".to_owned()],
                 s: 3,
+                u: BTreeMap::new(),
             }],
             o: vec!["logs".to_owned()],
             l: vec!["gone".to_owned()],
@@ -1015,6 +1225,7 @@ mod tests {
             c: "c".to_owned(),
             i: Vec::new(),
             s: shards,
+            u: BTreeMap::new(),
         };
         let id = |p, u| {
             CrossId {
@@ -1063,6 +1274,46 @@ mod tests {
             step_deadline(started, Some(Duration::MAX)).duration_since(started),
             READ_WAIT
         );
+    }
+
+    #[test]
+    fn cross_id_preserves_three_split_units_and_shard_bases() {
+        let id = CrossId {
+            p: vec![
+                NodeContext {
+                    n: "n1".to_owned(),
+                    c: "c1".to_owned(),
+                    i: vec!["events".to_owned()],
+                    s: 1,
+                    u: BTreeMap::from([("events".to_owned(), vec![0])]),
+                },
+                NodeContext {
+                    n: "n2".to_owned(),
+                    c: "c2".to_owned(),
+                    i: vec!["events".to_owned()],
+                    s: 1,
+                    u: BTreeMap::from([("events".to_owned(), vec![1])]),
+                },
+                NodeContext {
+                    n: "n3".to_owned(),
+                    c: "c3".to_owned(),
+                    i: vec!["events".to_owned()],
+                    s: 1,
+                    u: BTreeMap::from([("events".to_owned(), vec![2])]),
+                },
+            ],
+            o: vec!["events".to_owned()],
+            l: Vec::new(),
+            lu: Vec::new(),
+            u: 0,
+            sb: BTreeMap::from([("events".to_owned(), 0)]),
+            sl: BTreeMap::from([("events".to_owned(), vec![0, 1, 2])]),
+            b: String::new(),
+            q: BTreeMap::new(),
+        };
+        let encoded = id.encode();
+        assert!(is_cross(&encoded));
+        assert_eq!(CrossId::decode(&encoded, 3), Some(id));
     }
 
     #[test]

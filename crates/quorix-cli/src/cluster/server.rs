@@ -299,6 +299,7 @@ async fn run_http(core: &Arc<ClusterCore>, call: NodeCallContext) -> Result<(), 
         respond,
         deadline,
         peer,
+        cancel,
         ..
     } = call;
     let mut head: HttpCallHead = decode(&header)?;
@@ -325,11 +326,23 @@ async fn run_http(core: &Arc<ClusterCore>, call: NodeCallContext) -> Result<(), 
     }
     let limit = usize::try_from(core.settings.max_request_body).unwrap_or(usize::MAX);
     let body = body.collect(limit).await?;
-    // The sender chose this node by a state that may not have arrived here yet.
-    wait_for_version(core, head.state_version, deadline)
+    // The sender chose this node by a state that may not have arrived here yet. Abort before
+    // running locally if the caller disconnected while we waited so a cancelled write cannot
+    // execute after a retry already answered.
+    let cancelled = || NodeCallError::cancelled("the caller disconnected before the request ran");
+    wait_until_ready(
+        cancel.cancelled(),
+        wait_for_version(core, head.state_version, deadline),
+    )
+    .await
+    .map_err(|()| cancelled())?
+    .map_err(|e| NodeCallError::from_quorix(&e, false))?;
+    wait_until_ready(cancel.cancelled(), core.wait_primaries_applied(deadline))
         .await
-        .map_err(|err| NodeCallError::from_quorix(&err, false))?;
-    core.wait_primaries_applied(deadline).await;
+        .map_err(|()| cancelled())?;
+    if cancel.is_cancelled() {
+        return Err(cancelled());
+    }
     let timeout = deadline
         .saturating_duration_since(tokio::time::Instant::now())
         .max(Duration::from_millis(1));
@@ -349,4 +362,36 @@ async fn run_http(core: &Arc<ClusterCore>, call: NodeCallContext) -> Result<(), 
     let bytes = encode_http_answer(&head, &answer.body)
         .map_err(|err| NodeCallError::from_quorix(&err, true))?;
     respond_bytes(&respond, &bytes).await
+}
+
+/// Runs `work` unless `cancelled` completes first.
+async fn wait_until_ready<T>(
+    cancelled: impl std::future::Future<Output = ()>,
+    work: impl std::future::Future<Output = T>,
+) -> Result<T, ()> {
+    tokio::select! {
+        biased;
+        () = cancelled => Err(()),
+        value = work => Ok(value),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn wait_until_ready_stops_when_caller_cancels() {
+        let cancel = quorix_transport::CallCancel::new();
+        cancel.cancel();
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_work = std::sync::Arc::clone(&ran);
+        let result = wait_until_ready(cancel.cancelled(), async move {
+            tokio::task::yield_now().await;
+            ran_work.store(true, std::sync::atomic::Ordering::Release);
+        })
+        .await;
+        assert!(result.is_err());
+        assert!(!ran.load(std::sync::atomic::Ordering::Acquire));
+    }
 }

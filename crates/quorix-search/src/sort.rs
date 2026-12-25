@@ -287,6 +287,23 @@ fn compare_present_values(a: &SortValue, b: &SortValue) -> Ordering {
     match (a, b) {
         (SortValue::Score(x), SortValue::Score(y)) => x.total_cmp(y),
         (SortValue::Doc(x), SortValue::Doc(y)) => x.cmp(y),
+        (SortValue::ShardDoc(x), SortValue::ShardDoc(y)) => x.cmp(y),
+        (SortValue::ShardDoc(x), SortValue::I64(y)) => x.cmp(y),
+        (SortValue::I64(x), SortValue::ShardDoc(y)) => x.cmp(y),
+        (SortValue::ShardDoc(x), SortValue::U64(y)) => {
+            if *x < 0 {
+                Ordering::Less
+            } else {
+                (*x as u64).cmp(y)
+            }
+        }
+        (SortValue::U64(x), SortValue::ShardDoc(y)) => {
+            if *y < 0 {
+                Ordering::Greater
+            } else {
+                x.cmp(&(*y as u64))
+            }
+        }
         (SortValue::I64(x), SortValue::I64(y)) => x.cmp(y),
         (SortValue::U64(x), SortValue::U64(y)) => x.cmp(y),
         (SortValue::F64(x), SortValue::F64(y)) => x.total_cmp(y),
@@ -432,6 +449,8 @@ pub fn extract_window_sort_keys_with_analyzers(
     extract_window_sort_keys_inner(
         segment,
         seg_doc_offset,
+        0,
+        0,
         base_doc,
         active_mask,
         sort_specs,
@@ -450,6 +469,8 @@ pub fn extract_window_sort_keys_with_analyzers(
 pub(crate) fn extract_window_sort_keys_deferring_ids(
     segment: &dyn SegmentReader,
     seg_doc_offset: u32,
+    group_base_offset: u32,
+    shard_ordinal: u32,
     base_doc: u32,
     active_mask: &SelectionMask,
     sort_specs: &[SortSpec],
@@ -461,6 +482,8 @@ pub(crate) fn extract_window_sort_keys_deferring_ids(
     extract_window_sort_keys_inner(
         segment,
         seg_doc_offset,
+        group_base_offset,
+        shard_ordinal,
         base_doc,
         active_mask,
         sort_specs,
@@ -476,6 +499,8 @@ pub(crate) fn extract_window_sort_keys_deferring_ids(
 fn extract_window_sort_keys_inner(
     segment: &dyn SegmentReader,
     seg_doc_offset: u32,
+    group_base_offset: u32,
+    shard_ordinal: u32,
     base_doc: u32,
     active_mask: &SelectionMask,
     sort_specs: &[SortSpec],
@@ -508,12 +533,22 @@ fn extract_window_sort_keys_inner(
                     col_buf[rel as usize] = SortValue::Score(scores[rel as usize]);
                 });
             }
-            SortField::Doc | SortField::ShardDoc => {
+            SortField::Doc => {
                 active_mask.for_each_active(|rel| {
                     let global_doc = seg_doc_offset
                         .saturating_add(base_doc)
                         .saturating_add(u32::from(rel));
                     col_buf[rel as usize] = SortValue::Doc(global_doc);
+                });
+            }
+            SortField::ShardDoc => {
+                let high = i64::from(shard_ordinal) << 32;
+                let local_seg_offset = seg_doc_offset.saturating_sub(group_base_offset);
+                active_mask.for_each_active(|rel| {
+                    let shard_doc = local_seg_offset
+                        .saturating_add(base_doc)
+                        .saturating_add(u32::from(rel));
+                    col_buf[rel as usize] = SortValue::ShardDoc(high | i64::from(shard_doc));
                 });
             }
             SortField::Field(_) if is_id_sort_spec(spec) => {

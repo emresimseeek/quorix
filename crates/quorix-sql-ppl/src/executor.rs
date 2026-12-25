@@ -14,7 +14,7 @@ use quorix_common::SecurityContext;
 use quorix_index::SegmentReader;
 use quorix_query::Query;
 
-use crate::scan::{QuorixTableProvider, SCORE_COLUMN_NAME};
+use crate::scan::{LocalIndexMember, QuorixTableProvider, SCORE_COLUMN_NAME};
 use crate::sql::{IrExpr, IrProjection, LogicalPlan, parse_and_lower};
 
 /// Executes OpenSearch SQL queries over registered Quorix `.qseg` indices via Apache DataFusion.
@@ -22,6 +22,7 @@ pub struct QuorixSqlExecutor {
     ctx: SessionContext,
     dotted_fields: Mutex<BTreeSet<String>>,
     field_types: Mutex<BTreeMap<String, String>>,
+    known_tables: Mutex<BTreeSet<String>>,
     providers: Mutex<Vec<Arc<QuorixTableProvider>>>,
 }
 
@@ -39,6 +40,7 @@ impl QuorixSqlExecutor {
             ctx: SessionContext::new(),
             dotted_fields: Mutex::new(BTreeSet::new()),
             field_types: Mutex::new(BTreeMap::new()),
+            known_tables: Mutex::new(BTreeSet::new()),
             providers: Mutex::new(Vec::new()),
         }
     }
@@ -62,10 +64,43 @@ impl QuorixSqlExecutor {
             security,
             multi_value_fields,
         ));
-        self.record_dotted_fields(&provider);
+        self.record_table(index_name, &provider);
         self.ctx
             .register_table(index_name, Arc::clone(&provider) as Arc<_>)?;
         Ok(provider)
+    }
+
+    /// Registers a logical table backed by multiple local concrete indices, each with its own
+    /// security context and optional base query (e.g. alias filter).
+    pub fn register_multi_index(
+        &self,
+        table_name: &str,
+        members: Vec<LocalIndexMember>,
+        security: SecurityContext,
+        multi_value_fields: BTreeSet<String>,
+        expose_index_col: bool,
+    ) -> DfResult<Arc<QuorixTableProvider>> {
+        let provider = Arc::new(
+            QuorixTableProvider::from_members(
+                members,
+                security,
+                multi_value_fields,
+                expose_index_col,
+            )
+            .map_err(crate::remote_scan::quorix_to_df_err)?,
+        );
+        self.record_table(table_name, &provider);
+        self.ctx
+            .register_table(table_name, Arc::clone(&provider) as Arc<_>)?;
+        Ok(provider)
+    }
+
+    fn record_table(&self, table_name: &str, provider: &Arc<QuorixTableProvider>) {
+        self.known_tables
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(table_name.to_owned());
+        self.record_dotted_fields(provider);
     }
 
     /// Registers an index with an explicit Arrow schema (useful when FLS-denied columns must
@@ -84,7 +119,7 @@ impl QuorixSqlExecutor {
             multi_value_fields,
             schema,
         ));
-        self.record_dotted_fields(&provider);
+        self.record_table(index_name, &provider);
         self.ctx
             .register_table(index_name, Arc::clone(&provider) as Arc<_>)?;
         Ok(provider)
@@ -103,7 +138,29 @@ impl QuorixSqlExecutor {
         let provider = Arc::new(
             QuorixTableProvider::new(segments, security, multi_value_fields).with_query(query),
         );
-        self.record_dotted_fields(&provider);
+        self.record_table(index_name, &provider);
+        self.ctx
+            .register_table(index_name, Arc::clone(&provider) as Arc<_>)?;
+        Ok(provider)
+    }
+
+    /// Registers a table backed by a remote per-unit Arrow batch source.
+    pub fn register_remote_table(
+        &self,
+        index_name: &str,
+        source: Arc<dyn crate::remote_scan::RemoteUnitSource>,
+        query: Option<Query>,
+        query_dsl: Option<Vec<u8>>,
+    ) -> DfResult<Arc<QuorixTableProvider>> {
+        let mut provider = QuorixTableProvider::from_remote(source);
+        if let Some(q) = query {
+            provider = provider.with_query(q);
+        }
+        if let Some(dsl) = query_dsl {
+            provider = provider.with_base_query_dsl(dsl);
+        }
+        let provider = Arc::new(provider);
+        self.record_table(index_name, &provider);
         self.ctx
             .register_table(index_name, Arc::clone(&provider) as Arc<_>)?;
         Ok(provider)
@@ -159,7 +216,11 @@ impl QuorixSqlExecutor {
                     let guard = self.dotted_fields.lock().unwrap_or_else(|p| p.into_inner());
                     guard.clone()
                 };
-                let rewritten = rewrite_sql_for_datafusion(sql, &known_fields);
+                let known_tables: BTreeSet<String> = {
+                    let guard = self.known_tables.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.clone()
+                };
+                let rewritten = rewrite_sql_for_datafusion(sql, &known_fields, &known_tables);
                 let df = self.ctx.sql(&rewritten).await?;
                 let arrow_schema = Arc::new(df.schema().as_arrow().clone());
                 let mut batches = df.collect().await?;
@@ -1005,10 +1066,209 @@ fn is_ident_cont(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn rewrite_sql_for_datafusion(sql: &str, known_dotted: &BTreeSet<String>) -> String {
-    let quoted = quote_dotted_fields(sql, known_dotted);
+fn rewrite_sql_for_datafusion(
+    sql: &str,
+    known_dotted: &BTreeSet<String>,
+    known_tables: &BTreeSet<String>,
+) -> String {
+    let unbackticked = rewrite_backtick_idents(sql);
+    let table_quoted = quote_table_patterns(&unbackticked, known_tables);
+    let quoted = quote_dotted_fields(&table_quoted, known_dotted);
     let functions = rewrite_sql_functions(&quoted);
     rewrite_order_by_nulls(&functions)
+}
+
+fn table_name_needs_quoting(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if first.is_ascii_digit() {
+        return true;
+    }
+    if !(first.is_ascii_lowercase() || first == '_') {
+        return true;
+    }
+    chars.any(|c| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
+}
+
+fn rewrite_backtick_idents(sql: &str) -> String {
+    if !sql.contains('`') {
+        return sql.to_owned();
+    }
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 8);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' {
+            let quote = b;
+            out.push(quote as char);
+            i += 1;
+            while i < bytes.len() {
+                let ch = sql[i..].chars().next().expect("valid utf8");
+                let ch_len = ch.len_utf8();
+                if bytes[i] == quote {
+                    out.push(quote as char);
+                    if i + 1 < bytes.len() && bytes[i + 1] == quote {
+                        out.push(quote as char);
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                out.push(ch);
+                i += ch_len;
+            }
+            continue;
+        }
+        if b == b'`' {
+            out.push('"');
+            i += 1;
+            while i < bytes.len() {
+                let ch = sql[i..].chars().next().expect("valid utf8");
+                let ch_len = ch.len_utf8();
+                if ch == '`' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'`' {
+                        out.push('`');
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                if ch == '"' {
+                    out.push('"');
+                    out.push('"');
+                } else {
+                    out.push(ch);
+                }
+                i += ch_len;
+            }
+            out.push('"');
+            continue;
+        }
+        let ch = sql[i..].chars().next().expect("valid utf8");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_pat_start_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_' || ch == '*' || ch == '.'
+}
+
+fn is_pat_body_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '*' || ch == '.'
+}
+
+fn scan_unquoted_table_pattern(sql: &str, start: usize) -> usize {
+    let mut i = start;
+    let mut angle_depth: usize = 0;
+    while i < sql.len() {
+        let ch = sql[i..].chars().next().expect("valid utf8");
+        if angle_depth > 0 {
+            if ch == '\r' || ch == '\n' {
+                break;
+            }
+            i += ch.len_utf8();
+            if ch == '<' {
+                angle_depth += 1;
+            } else if ch == '>' {
+                angle_depth -= 1;
+            }
+            continue;
+        }
+        if ch == '<' {
+            angle_depth = 1;
+            i += ch.len_utf8();
+        } else if is_pat_body_char(ch) {
+            i += ch.len_utf8();
+        } else if ch == ',' {
+            let mut look = sql[i..].chars().skip(1);
+            let after = look.next();
+            let after2 = look.next();
+            let valid = after.is_some_and(|n| is_pat_start_char(n) || n == '<')
+                || (after == Some('-') && after2.is_some_and(|n| is_pat_start_char(n) || n == '<'));
+            if valid {
+                i += 1;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn quote_table_patterns(sql: &str, known_tables: &BTreeSet<String>) -> String {
+    if known_tables.is_empty() || !known_tables.iter().any(|t| table_name_needs_quoting(t)) {
+        return sql.to_owned();
+    }
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 16);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' {
+            let quote = b;
+            out.push(quote as char);
+            i += 1;
+            while i < bytes.len() {
+                let ch = sql[i..].chars().next().expect("valid utf8");
+                let ch_len = ch.len_utf8();
+                if bytes[i] == quote {
+                    out.push(quote as char);
+                    if i + 1 < bytes.len() && bytes[i + 1] == quote {
+                        out.push(quote as char);
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                out.push(ch);
+                i += ch_len;
+            }
+            continue;
+        }
+        if is_ident_start(b) {
+            let start = i;
+            let mut end = i + 1;
+            while end < bytes.len() && is_ident_cont(bytes[end]) {
+                end += 1;
+            }
+            let ident = &sql[start..end];
+            out.push_str(ident);
+            i = end;
+            if ident.eq_ignore_ascii_case("from") || ident.eq_ignore_ascii_case("join") {
+                let mut j = i;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    out.push(bytes[j] as char);
+                    j += 1;
+                }
+                i = j;
+                if j < bytes.len() && !matches!(bytes[j], b'(' | b'"' | b'\'') {
+                    let pat_end = scan_unquoted_table_pattern(sql, j);
+                    let token = &sql[j..pat_end];
+                    if known_tables.contains(token) && table_name_needs_quoting(token) {
+                        out.push('"');
+                        out.push_str(&token.replace('"', "\"\""));
+                        out.push('"');
+                        i = pat_end;
+                    }
+                }
+            }
+            continue;
+        }
+        let ch = sql[i..].chars().next().expect("valid utf8");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn quote_dotted_fields(sql: &str, known_dotted: &BTreeSet<String>) -> String {

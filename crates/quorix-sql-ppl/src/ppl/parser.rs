@@ -202,14 +202,21 @@ impl PplParser {
             });
         }
 
-        // Optional leading `search` keyword before `source=...`.
+        // Optional leading `search` keyword before `source=...` or `index=...`.
         let _ = self.eat_kw("search");
-        if self.eat_kw("source") {
+        let source_kw = if self.eat_kw("source") {
+            Some("source")
+        } else if self.eat_kw("index") {
+            Some("index")
+        } else {
+            None
+        };
+        if let Some(kw) = source_kw {
             if !matches!(self.peek().kind, TokenKind::Eq | TokenKind::EqEq) {
                 let tok = self.peek();
                 return Err(SqlError::syntax_at(
                     format!(
-                        "expected '=' after 'source', found '{}'",
+                        "expected '=' after '{kw}', found '{}'",
                         describe_token(&tok.kind)
                     ),
                     tok.span,
@@ -279,7 +286,7 @@ impl PplParser {
                 TokenKind::Dot => ".".to_string(),
                 TokenKind::Slash => "/".to_string(),
                 TokenKind::Plus => "+".to_string(),
-                // Comma-separated multi-index patterns without spaces (e.g. `idx-a,idx-b`).
+                // Comma-separated multi-index patterns without spaces (e.g. `idx-a,idx-b`, `a,-b`).
                 TokenKind::Comma => {
                     let next = self.peek_at(1);
                     if !next.is_adjacent_to(tok)
@@ -289,6 +296,7 @@ impl PplParser {
                                 | TokenKind::Star
                                 | TokenKind::Dot
                                 | TokenKind::IntLit(_)
+                                | TokenKind::Minus
                         )
                     {
                         break;
@@ -1270,6 +1278,7 @@ impl PplParser {
                     // Distinguish `[ search ... ]` / `[ source=... ]` subsearch from array list `[a, b]`.
                     if self.check_kw_at(1, "search")
                         || self.check_kw_at(1, "source")
+                        || self.check_kw_at(1, "index")
                         || self.check_kw_at(1, "describe")
                         || self.check_kw_at(1, "explain")
                     {

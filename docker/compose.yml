@@ -11,7 +11,7 @@
 
 services:
   quorix:
-    image: ${QUORIX_IMAGE:-ghcr.io/emresimseeek/quorix:1.0.5}
+    image: ${QUORIX_IMAGE:-ghcr.io/emresimseeek/quorix:1.0.6}
     restart: unless-stopped
     mem_limit: 2g
     ports:

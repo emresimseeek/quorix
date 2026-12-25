@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use quorix_common::{ClusterState, NodeId};
 use quorix_http::cluster_service::{NodeHttpRequest, NodeHttpResponse};
-use quorix_http::{FullBytesBody, HttpRequestContext, Response};
+use quorix_http::{FullBytesBody, HttpRequestContext, Response, error_response};
 use quorix_transport::NodeCallError;
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
@@ -17,7 +17,7 @@ use tokio::time::Instant;
 
 use super::http_parts::{node_request, percent_encode, to_response};
 use super::merge::{avg_as_stats, merge_count, merge_field_caps, merge_search};
-use super::placement::{IndexCopies, copies_of, has_alias_filter, read_node};
+use super::placement::{IndexCopies, copies_of, has_alias_filter, read_node, read_node_for_unit};
 use super::steps::Search;
 use super::{ForwardingHandler, READ_WAIT, call_node_http, error_of, is_present};
 use crate::cluster::core::ClusterCore;
@@ -46,11 +46,33 @@ impl Kind {
     }
 }
 
-/// Indices that one node answers for.
+/// Indices (and optional physical shard units for split indices) that one node answers for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Part {
     pub(super) node: NodeId,
     pub(super) indices: Vec<String>,
+    /// Selected units per split index (empty for whole indices).
+    pub(super) units: BTreeMap<String, Vec<u32>>,
+}
+
+impl Part {
+    pub(super) fn from_unit_part(part: super::placement::UnitPart) -> Self {
+        Self {
+            node: part.node,
+            indices: part.indices,
+            units: part.units,
+        }
+    }
+
+    pub(super) fn unit_count(&self) -> u64 {
+        self.indices
+            .iter()
+            .map(|name| match self.units.get(name) {
+                Some(list) => list.len() as u64,
+                None => 1,
+            })
+            .sum()
+    }
 }
 
 fn serves(node: &NodeId, index: &IndexCopies) -> bool {
@@ -92,6 +114,7 @@ pub(super) fn assign_parts(
         parts.push(Part {
             node: node.clone(),
             indices: take.iter().map(|c| c.name.clone()).collect(),
+            units: BTreeMap::new(),
         });
         remaining = keep;
     }
@@ -430,24 +453,22 @@ fn unsupported(kind: Kind, body: &Value, query: &str) -> Option<String> {
         .then(|| "[scroll] cannot be used over indices that live on different nodes".to_owned())
 }
 
-/// Runs a search, count or field caps request over the indices of `copies`, each on a node that
-/// holds it, and merges the answers.
-async fn run_across(
+/// Runs a search, count, field caps or validate query request over `parts`, attaching
+/// `x-quorix-search-units` for split unit parts, and merges the answers.
+#[allow(clippy::too_many_arguments)]
+async fn run_across_parts(
     core: &Arc<ClusterCore>,
     kind: Kind,
     base: &NodeHttpRequest,
     query: &str,
     body: &Value,
-    copies: &[IndexCopies],
+    order: &[String],
+    parts: Vec<Part>,
+    missing: Vec<(String, u32)>,
 ) -> Merged {
     if let Some(reason) = unsupported(kind, body, query) {
         return Err(refuse(&reason));
     }
-    let me = core.node_id.clone();
-    let (parts, missing) = {
-        let state = core.state();
-        assign_parts(copies, &me, &state.data_order, |n| is_present(&state, n))
-    };
     if parts.is_empty() {
         return Err((
             503,
@@ -487,6 +508,16 @@ async fn run_across(
         request.method = if has_body { "POST" } else { "GET" }.to_owned();
         request.path = path;
         request.headers = json_headers(base, "application/json");
+        request
+            .headers
+            .retain(|(k, _)| !k.eq_ignore_ascii_case(quorix_http::remote_search::UNITS_HEADER));
+        if !part.units.is_empty()
+            && let Ok(encoded) = serde_json::to_string(&part.units)
+        {
+            request
+                .headers
+                .push((quorix_http::remote_search::UNITS_HEADER.to_owned(), encoded));
+        }
         request.body = if has_body {
             serde_json::to_vec(&node_body).unwrap_or_default().into()
         } else {
@@ -499,11 +530,24 @@ async fn run_across(
     let mut failures: Vec<Value> = Vec::new();
     let mut failed_shards = 0u64;
     let mut failed_answer: Option<(u16, Value)> = None;
-    let mut fail = |indices: &[String], node: &NodeId, kind: &str, reason: &str| {
-        for index in indices {
-            failed_shards += 1;
-            failures.push(json!({"shard": 0, "index": index, "node": node.as_str(),
-                "reason": {"type": kind, "reason": reason}}));
+    let mut fail_part = |part: &Part, kind: &str, reason: &str| {
+        for index in &part.indices {
+            match part.units.get(index) {
+                Some(list) => {
+                    for &shard in list {
+                        failed_shards += 1;
+                        failures.push(json!({"shard": shard, "index": index,
+                            "node": part.node.as_str(),
+                            "reason": {"type": kind, "reason": reason}}));
+                    }
+                }
+                None => {
+                    failed_shards += 1;
+                    failures.push(json!({"shard": 0, "index": index,
+                        "node": part.node.as_str(),
+                        "reason": {"type": kind, "reason": reason}}));
+                }
+            }
         }
     };
     for (part, result) in parts.iter().zip(results) {
@@ -511,9 +555,8 @@ async fn run_across(
             Ok(answer) if (200..300).contains(&answer.status) => {
                 match serde_json::from_slice::<Value>(&answer.body) {
                     Ok(value) => answers.push(value),
-                    Err(_) => fail(
-                        &part.indices,
-                        &part.node,
+                    Err(_) => fail_part(
+                        part,
                         "illegal_state_exception",
                         "the answer of the node could not be read",
                     ),
@@ -529,13 +572,13 @@ async fn run_across(
             }
             Err(err) => {
                 let (t, r) = failure_of(&err);
-                fail(&part.indices, &part.node, &t, &r);
+                fail_part(part, &t, &r);
             }
         }
     }
-    for index in &missing {
+    for (index, shard) in &missing {
         failed_shards += 1;
-        failures.push(json!({"shard": 0, "index": index, "node": null,
+        failures.push(json!({"shard": shard, "index": index, "node": null,
             "reason": {"type": "no_shard_available_action_exception",
                 "reason": "no node holds an in-sync copy"}}));
     }
@@ -562,14 +605,31 @@ async fn run_across(
             merge_field_caps(&answers),
             super::merge::BucketOrder::default(),
         )),
-        Kind::ValidateQuery => {
-            let order: Vec<String> = copies.iter().map(|c| c.name.clone()).collect();
-            Ok((
-                merge_validate_query(&answers, &order, failed_shards),
-                super::merge::BucketOrder::default(),
-            ))
-        }
+        Kind::ValidateQuery => Ok((
+            merge_validate_query(&answers, order, failed_shards),
+            super::merge::BucketOrder::default(),
+        )),
     }
+}
+
+/// Runs a search, count or field caps request over the indices of `copies`, each on a node that
+/// holds it, and merges the answers.
+async fn run_across(
+    core: &Arc<ClusterCore>,
+    kind: Kind,
+    base: &NodeHttpRequest,
+    query: &str,
+    body: &Value,
+    copies: &[IndexCopies],
+) -> Merged {
+    let me = core.node_id.clone();
+    let (parts, missing) = {
+        let state = core.state();
+        assign_parts(copies, &me, &state.data_order, |n| is_present(&state, n))
+    };
+    let order: Vec<String> = copies.iter().map(|c| c.name.clone()).collect();
+    let missing_units = missing.into_iter().map(|name| (name, 0)).collect();
+    run_across_parts(core, kind, base, query, body, &order, parts, missing_units).await
 }
 
 /// What serves a read of some indices.
@@ -625,14 +685,27 @@ impl ForwardingHandler {
             return Serving::One(self.me().clone());
         }
         let rotate = self.rotate.fetch_add(1, Ordering::Relaxed);
-        match read_node(
-            self.me(),
-            &copies,
-            &state.data_order,
-            rotate,
-            |n| is_present(state, n),
-            &[],
-        ) {
+        let single = if super::placement::any_split(state, &copies) {
+            let unit_copies = super::placement::copies_for_all_units(state, &copies);
+            read_node(
+                self.me(),
+                &unit_copies,
+                &state.data_order,
+                rotate,
+                |n| is_present(state, n),
+                &[],
+            )
+        } else {
+            read_node(
+                self.me(),
+                &copies,
+                &state.data_order,
+                rotate,
+                |n| is_present(state, n),
+                &[],
+            )
+        };
+        match single {
             Some(node) => Serving::One(node),
             None => Serving::Nobody(copies),
         }
@@ -779,6 +852,9 @@ impl ForwardingHandler {
             "mget" => self.mget_split(ctx).await,
             "mtermvectors" => self.mtermvectors_split(ctx, expr).await,
             "msearch" => self.msearch_split(ctx).await,
+            "search_template" => self.search_template_split(ctx, expr).await,
+            "msearch_template" => self.msearch_template_split(ctx, expr).await,
+            "rank_eval" => self.rank_eval_split(ctx, expr).await,
             "asynchronous_search.search" => self.async_search_split(ctx, expr).await,
             _ => None,
         }
@@ -820,6 +896,13 @@ impl ForwardingHandler {
                         return found
                             .map(|rendered| rendered.response())
                             .map_err(failed_to_error);
+                    }
+                    if super::placement::any_split(&runner.core.state(), &copies) {
+                        return Err(quorix_common::QuorixError::IllegalArgument {
+                            reason: "this asynchronous search cannot be used over a split index \
+                                     whose shards live on different nodes"
+                                .to_owned(),
+                        });
                     }
                     if filtered {
                         return Err(quorix_common::QuorixError::IllegalArgument {
@@ -871,16 +954,20 @@ impl ForwardingHandler {
         {
             return Some(response);
         }
-        let (copies, filtered) = {
+        let (copies, filtered, has_split) = {
             let state = self.core.state();
             match self.serving(&state, expr) {
                 Serving::One(_) => return None,
-                Serving::Nobody(copies) => (copies, has_alias_filter(&state, expr)),
+                Serving::Nobody(copies) => (
+                    copies.clone(),
+                    has_alias_filter(&state, expr),
+                    super::placement::any_split(&state, &copies),
+                ),
             }
         };
         let base = node_request(ctx, Self::call_timeout(Instant::now() + READ_WAIT));
-        // A count needs the steps only for a filtered alias.
-        if kind == Kind::Search || (kind == Kind::Count && filtered) {
+        // A count needs the steps for a filtered alias or any split index.
+        if kind == Kind::Search || (kind == Kind::Count && (filtered || has_split)) {
             let search = Search {
                 expr: expr.map(str::to_owned),
                 params: ctx.query.extra.clone(),
@@ -911,12 +998,299 @@ impl ForwardingHandler {
             serde_json::from_slice(&ctx.body).ok()?
         };
         let query = ctx.uri.query().unwrap_or("").to_owned();
+        if kind == Kind::FieldCaps && has_split && body.get("index_filter").is_some() {
+            let order: Vec<String> = copies.iter().map(|c| c.name.clone()).collect();
+            let rotate = self.rotate.fetch_add(1, Ordering::Relaxed);
+            let (parts, missing) = {
+                let state = self.core.state();
+                let (targets, _) =
+                    super::placement::unit_targets_for(&state, &order, &BTreeMap::new());
+                super::placement::assign_unit_parts(
+                    &targets,
+                    self.me(),
+                    &state.data_order,
+                    rotate,
+                    &super::placement::SearchPreference::Default,
+                    |n| is_present(&state, n),
+                    |_, _| false,
+                )
+            };
+            let parts = parts.into_iter().map(Part::from_unit_part).collect();
+            return Some(
+                match run_across_parts(
+                    &self.core, kind, &base, &query, &body, &order, parts, missing,
+                )
+                .await
+                {
+                    Ok((value, order)) => raw_json_response(200, order.to_json_bytes(&value)),
+                    Err((status, value)) => json_response(status, &value),
+                },
+            );
+        }
+        if kind == Kind::ValidateQuery && has_split {
+            let order: Vec<String> = copies.iter().map(|c| c.name.clone()).collect();
+            let all_shards = query_flag(&query, "all_shards");
+            let rotate = self.rotate.fetch_add(1, Ordering::Relaxed);
+            let (parts, missing) = {
+                let state = self.core.state();
+                validate_query_parts(&state, self.me(), rotate, &order, all_shards)
+            };
+            return Some(
+                match run_across_parts(
+                    &self.core, kind, &base, &query, &body, &order, parts, missing,
+                )
+                .await
+                {
+                    Ok((value, order)) => raw_json_response(200, order.to_json_bytes(&value)),
+                    Err((status, value)) => json_response(status, &value),
+                },
+            );
+        }
+        let copies = if has_split && kind == Kind::FieldCaps {
+            let state = self.core.state();
+            any_unit_copies(&state, &copies)
+        } else {
+            copies
+        };
         Some(
             match run_across(&self.core, kind, &base, &query, &body, &copies).await {
                 Ok((value, order)) => raw_json_response(200, order.to_json_bytes(&value)),
                 Err((status, value)) => json_response(status, &value),
             },
         )
+    }
+
+    async fn search_template_split(
+        &self,
+        ctx: &HttpRequestContext,
+        expr: Option<&str>,
+    ) -> Option<Response<FullBytesBody>> {
+        let (copies, has_split) = {
+            let state = self.core.state();
+            match self.serving(&state, expr) {
+                Serving::One(_) => return None,
+                Serving::Nobody(copies) => {
+                    let split = super::placement::any_split(&state, &copies);
+                    (copies, split)
+                }
+            }
+        };
+        let prepared = match quorix_http::search_template::prepare_search_template(
+            &self.engine,
+            &ctx.effective_body,
+            &ctx.query.extra,
+        ) {
+            Ok(Ok(rendered)) => rendered,
+            Ok(Err(resp)) => return Some(resp),
+            Err(err) => return Some(error_response(&err)),
+        };
+        let base = node_request(ctx, Self::call_timeout(Instant::now() + READ_WAIT));
+        let search = Search {
+            expr: expr.map(str::to_owned),
+            params: prepared.params,
+            body: prepared.body.into_bytes(),
+        };
+        if let Some(found) = self.search_in_steps(&base, &search, &copies).await {
+            return Some(match found {
+                Ok(rendered) => raw_json_response(200, rendered.response()),
+                Err((status, value)) => json_response(status, &value),
+            });
+        }
+        if has_split {
+            let (status, value) = refuse(
+                "[search_template] could not run this query over a split index whose shards live \
+                 on different nodes",
+            );
+            return Some(json_response(status, &value));
+        }
+        let body: Value = serde_json::from_slice(&search.body).unwrap_or_else(|_| json!({}));
+        let query = search
+            .params
+            .iter()
+            .map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v)))
+            .collect::<Vec<_>>()
+            .join("&");
+        Some(
+            match run_across(&self.core, Kind::Search, &base, &query, &body, &copies).await {
+                Ok((value, order)) => raw_json_response(200, order.to_json_bytes(&value)),
+                Err((status, value)) => json_response(status, &value),
+            },
+        )
+    }
+
+    async fn msearch_template_split(
+        &self,
+        ctx: &HttpRequestContext,
+        expr: Option<&str>,
+    ) -> Option<Response<FullBytesBody>> {
+        let mut needs_split = false;
+        {
+            let state = self.core.state();
+            if let Some(path_expr) = expr
+                && !matches!(self.serving(&state, Some(path_expr)), Serving::One(ref n) if n == self.me())
+            {
+                needs_split = true;
+            } else if let Ok(items) =
+                quorix_http::search_dsl::parse_msearch_items(&ctx.effective_body)
+            {
+                for item in items {
+                    let target = item.index.as_deref().or(expr);
+                    if !matches!(self.serving(&state, target), Serving::One(ref n) if n == self.me())
+                    {
+                        needs_split = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !needs_split {
+            return None;
+        }
+        let started = Instant::now();
+        let items = match quorix_http::search_template::prepare_msearch_template(
+            &self.engine,
+            expr,
+            &ctx.effective_body,
+            &ctx.query.extra,
+        ) {
+            Ok(items) => items,
+            Err(err) => return Some(error_response(&err)),
+        };
+        let deadline = started + READ_WAIT;
+        let base = node_request(ctx, Self::call_timeout(deadline));
+        let mut responses = Vec::with_capacity(items.len());
+        let mut took = 0u64;
+        for item in items {
+            match item {
+                quorix_http::search_template::RenderedMsearchItem::Error(bytes) => {
+                    responses.push(bytes);
+                }
+                quorix_http::search_template::RenderedMsearchItem::Search {
+                    expr,
+                    params,
+                    body,
+                } => {
+                    let allowed_expr = match quorix_http::authorize_search_target(
+                        &self.engine,
+                        &ctx.security_context,
+                        expr.as_deref(),
+                    ) {
+                        Ok(allowed) => allowed,
+                        Err(err) => {
+                            let env = quorix_http::server::err_to_http_envelope(&err);
+                            let entry = json!({"error": env.error, "status": env.status});
+                            responses.push(serde_json::to_vec(&entry).unwrap_or_default());
+                            continue;
+                        }
+                    };
+                    let mut step_base = base.clone();
+                    step_base.timeout = Self::call_timeout(deadline);
+                    let res = call_local_kind(
+                        self,
+                        Kind::Search,
+                        &step_base,
+                        allowed_expr,
+                        body.into_bytes(),
+                        params,
+                    )
+                    .await;
+                    match res {
+                        Ok(mut bytes) => {
+                            if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                                took = took.max(v.get("took").and_then(Value::as_u64).unwrap_or(0));
+                            }
+                            if bytes.pop() == Some(b'}') {
+                                bytes.extend_from_slice(b",\"status\":200}");
+                            }
+                            responses.push(bytes);
+                        }
+                        Err(err) => {
+                            let env = quorix_http::server::err_to_http_envelope(&err);
+                            let entry = json!({"error": env.error, "status": env.status});
+                            responses.push(serde_json::to_vec(&entry).unwrap_or_default());
+                        }
+                    }
+                }
+            }
+        }
+        took = took.max(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+        let mut out = format!("{{\"took\":{took},\"responses\":[").into_bytes();
+        for (idx, resp) in responses.iter().enumerate() {
+            if idx > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(resp);
+        }
+        out.extend_from_slice(b"]}");
+        Some(raw_json_response(200, out))
+    }
+
+    async fn rank_eval_split(
+        &self,
+        ctx: &HttpRequestContext,
+        expr: Option<&str>,
+    ) -> Option<Response<FullBytesBody>> {
+        {
+            let state = self.core.state();
+            if matches!(self.serving(&state, expr), Serving::One(_)) {
+                return None;
+            }
+        }
+        let prepared = match quorix_http::rank_eval::prepare_rank_eval(
+            &self.engine,
+            &ctx.effective_body,
+            &ctx.query.extra,
+        ) {
+            Ok(Ok(prepared)) => prepared,
+            Ok(Err(resp)) => return Some(resp),
+            Err(err) => return Some(error_response(&err)),
+        };
+        let deadline = Instant::now() + READ_WAIT;
+        let base = node_request(ctx, Self::call_timeout(deadline));
+        let mut details: Vec<(String, Value)> = Vec::new();
+        let mut failures: Vec<(String, Value)> = Vec::new();
+        for item in &prepared.items {
+            match item {
+                quorix_http::rank_eval::RankEvalItem::Failure { id, value } => {
+                    failures.push((id.clone(), value.clone()));
+                }
+                quorix_http::rank_eval::RankEvalItem::Search {
+                    id,
+                    slot,
+                    body,
+                    params,
+                } => {
+                    let mut step_base = base.clone();
+                    step_base.timeout = Self::call_timeout(deadline);
+                    match call_local_kind(
+                        self,
+                        Kind::Search,
+                        &step_base,
+                        expr.map(str::to_owned),
+                        body.clone(),
+                        params.clone(),
+                    )
+                    .await
+                    {
+                        Ok(reply) => {
+                            let detail = prepared.evaluate_response(*slot, &reply);
+                            details.retain(|(have, _)| have != id);
+                            details.push((id.clone(), detail));
+                        }
+                        Err(err) => {
+                            failures.push((
+                                id.clone(),
+                                quorix_http::rank_eval::PreparedRankEval::error_entry(err),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Some(match prepared.finish(details, failures) {
+            Ok(bytes) => raw_json_response(200, bytes),
+            Err(err) => error_response(&err),
+        })
     }
 
     async fn mtermvectors_split(
@@ -931,16 +1305,157 @@ impl ForwardingHandler {
         let ids = body.get("ids")?.as_array()?;
         let id_count = ids.len();
         let expr = expr?;
-        let (parts, missing) = {
+        let routing = ctx.query.extra.get("routing").map(String::as_str);
+        let (has_split, split_groups, missing_units, whole_parts, whole_missing) = {
             let state = self.core.state();
             let copies = copies_of(&state, Some(expr));
             if copies.is_empty() {
                 return None;
             }
-            assign_parts(&copies, self.me(), &state.data_order, |n| {
-                is_present(&state, n)
-            })
+            let has_split = super::placement::any_split(&state, &copies);
+            if !has_split {
+                let (parts, missing) = assign_parts(&copies, self.me(), &state.data_order, |n| {
+                    is_present(&state, n)
+                });
+                (false, BTreeMap::new(), Vec::new(), parts, missing)
+            } else {
+                let rotate = self.rotate.fetch_add(1, Ordering::Relaxed);
+                let mut groups: BTreeMap<(NodeId, String), Vec<(usize, Value)>> = BTreeMap::new();
+                let mut missing = Vec::new();
+                for copy in &copies {
+                    let Some(meta) = state.index_by_name(&copy.name) else {
+                        continue;
+                    };
+                    if meta.is_split() {
+                        for (slot, id_val) in ids.iter().enumerate() {
+                            let id = id_val.as_str().unwrap_or("");
+                            let unit = meta.unit_of(id, routing);
+                            match read_node_for_unit(
+                                self.me(),
+                                &state,
+                                meta,
+                                unit,
+                                rotate,
+                                |n| is_present(&state, n),
+                                &[],
+                            ) {
+                                Some(node) => {
+                                    groups
+                                        .entry((node, meta.name.clone()))
+                                        .or_default()
+                                        .push((slot, id_val.clone()));
+                                }
+                                None => missing.push(format!("{}[{unit}]", meta.name)),
+                            }
+                        }
+                    } else {
+                        match read_node(
+                            self.me(),
+                            std::slice::from_ref(copy),
+                            &state.data_order,
+                            rotate,
+                            |n| is_present(&state, n),
+                            &[],
+                        ) {
+                            Some(node) => {
+                                let entries = groups.entry((node, meta.name.clone())).or_default();
+                                for (slot, id_val) in ids.iter().enumerate() {
+                                    entries.push((slot, id_val.clone()));
+                                }
+                            }
+                            None => missing.push(meta.name.clone()),
+                        }
+                    }
+                }
+                (true, groups, missing, Vec::new(), Vec::new())
+            }
         };
+        if has_split {
+            if missing_units.is_empty() && split_groups.keys().all(|(n, _)| n == self.me()) {
+                return None;
+            }
+            if !missing_units.is_empty() {
+                let (status, value) = super::steps::error_body(
+                    503,
+                    "no_shard_available_action_exception",
+                    &format!(
+                        "no node holds an in-sync copy of [{}]",
+                        missing_units.join(", ")
+                    ),
+                );
+                return Some(json_response(status, &value));
+            }
+            let base = node_request(ctx, Self::call_timeout(Instant::now() + READ_WAIT));
+            let query = ctx.uri.query().unwrap_or("");
+            let mut requests = Vec::with_capacity(split_groups.len());
+            let mut slots_per_req: Vec<Vec<usize>> = Vec::with_capacity(split_groups.len());
+            for ((node, index), entries) in split_groups {
+                let mut req_body = body.clone();
+                let mut subset_ids = Vec::with_capacity(entries.len());
+                let mut slots = Vec::with_capacity(entries.len());
+                for (slot, id_val) in entries {
+                    slots.push(slot);
+                    subset_ids.push(id_val);
+                }
+                if let Some(map) = req_body.as_object_mut() {
+                    map.insert("ids".to_owned(), Value::Array(subset_ids));
+                }
+                let mut request = base.clone();
+                request.method = "POST".to_owned();
+                request.path = if query.is_empty() {
+                    format!("/{}/_mtermvectors", percent_encode(&index))
+                } else {
+                    format!("/{}/_mtermvectors?{query}", percent_encode(&index))
+                };
+                request.headers = json_headers(&base, "application/json");
+                request.body = serde_json::to_vec(&req_body).unwrap_or_default().into();
+                requests.push((node, request));
+                slots_per_req.push(slots);
+            }
+            let results = call_all(&self.core, requests).await;
+            let mut lists: Vec<Vec<Value>> = Vec::new();
+            let mut per_slot: Vec<Vec<Value>> = vec![Vec::new(); id_count];
+            for (slots, result) in slots_per_req.into_iter().zip(results) {
+                match result {
+                    Ok(answer) if (200..300).contains(&answer.status) => {
+                        let parsed: Value = serde_json::from_slice(&answer.body).ok()?;
+                        let docs = parsed.get("docs")?.as_array()?.clone();
+                        if docs.len() != slots.len() {
+                            return None;
+                        }
+                        for (slot, doc) in slots.into_iter().zip(docs) {
+                            per_slot[slot].push(doc);
+                        }
+                    }
+                    Ok(answer) => {
+                        return Some(super::http_parts::to_response(answer, None));
+                    }
+                    Err(err) => {
+                        let (kind, reason) = failure_of(&err);
+                        let (status, value) = super::steps::error_body(503, &kind, &reason);
+                        return Some(json_response(status, &value));
+                    }
+                }
+            }
+            let max_depth = per_slot.iter().map(Vec::len).max().unwrap_or(0);
+            for d in 0..max_depth {
+                let mut row = Vec::with_capacity(id_count);
+                for slot_entries in &per_slot {
+                    row.push(
+                        slot_entries
+                            .get(d)
+                            .cloned()
+                            .unwrap_or_else(|| json!({"found": false})),
+                    );
+                }
+                lists.push(row);
+            }
+            return Some(json_response(
+                200,
+                &json!({"docs": merge_mtermvectors_ids(lists, id_count)}),
+            ));
+        }
+        let (parts, missing) = (whole_parts, whole_missing);
         if parts.is_empty() {
             return None;
         }
@@ -1004,21 +1519,102 @@ impl ForwardingHandler {
     }
 
     async fn mget_split(&self, ctx: &HttpRequestContext) -> Option<Response<FullBytesBody>> {
+        if let Err(denied) = ctx.security_context.check_cluster("indices:data/read/mget") {
+            return Some(error_response(&denied));
+        }
         let body: Value = serde_json::from_slice(&ctx.body).ok()?;
-        let docs = body.get("docs")?.as_array()?.clone();
         let path_index = ctx.matched.param("index").map(str::to_owned);
-        // The node of every document; documents of one index go to one node.
+        let default_routing = ctx.query.extra.get("routing").map(String::as_str);
+        let docs: Vec<Value> = if let Some(arr) = body.get("docs").and_then(Value::as_array) {
+            arr.clone()
+        } else if let Some(ids) = body.get("ids").and_then(Value::as_array)
+            && let Some(ref idx) = path_index
+        {
+            let state = self.core.state();
+            if !state.index_by_name(idx).is_some_and(|m| m.is_split()) {
+                return None;
+            }
+            ids.iter()
+                .map(|id| {
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("_index".to_owned(), Value::String(idx.clone()));
+                    obj.insert("_id".to_owned(), id.clone());
+                    if let Some(r) = default_routing {
+                        obj.insert("routing".to_owned(), Value::String(r.to_owned()));
+                    }
+                    Value::Object(obj)
+                })
+                .collect()
+        } else {
+            return None;
+        };
+        // The node of every document; whole indices share one node, split indices route per unit.
         let mut targets: Vec<(NodeId, String)> = Vec::with_capacity(docs.len());
+        let mut errors: BTreeMap<usize, Value> = BTreeMap::new();
         {
             let state = self.core.state();
             let mut chosen: BTreeMap<String, NodeId> = BTreeMap::new();
-            for doc in &docs {
+            let rotate = self.rotate.fetch_add(1, Ordering::Relaxed);
+            for (pos, doc) in docs.iter().enumerate() {
                 let index = doc
                     .get("_index")
                     .and_then(Value::as_str)
                     .map(str::to_owned)
                     .or_else(|| path_index.clone())
                     .unwrap_or_default();
+                let split_meta = (!index.is_empty())
+                    .then(|| state.index_by_name(&index))
+                    .flatten()
+                    .filter(|meta| meta.is_split());
+                if let Some(meta) = split_meta {
+                    if let Err(err) = super::placement::check_mget_item_rights(
+                        &state,
+                        &ctx.security_context,
+                        &index,
+                    ) {
+                        errors.insert(
+                            pos,
+                            json!({
+                                "_index": index,
+                                "_id": doc.get("_id").cloned().unwrap_or(Value::Null),
+                                "error": {"type": err.error_type(), "reason": err.to_string()},
+                            }),
+                        );
+                        targets.push((self.me().clone(), index));
+                        continue;
+                    }
+                    let id = doc.get("_id").and_then(Value::as_str).unwrap_or("");
+                    let routing = doc
+                        .get("routing")
+                        .or_else(|| doc.get("_routing"))
+                        .and_then(Value::as_str)
+                        .or(default_routing);
+                    if let Err(err) = super::repeat::check_split_read_routing(meta, id, routing) {
+                        errors.insert(
+                            pos,
+                            json!({
+                                "_index": index,
+                                "_id": doc.get("_id").cloned().unwrap_or(Value::Null),
+                                "error": {"type": err.error_type(), "reason": err.to_string()},
+                            }),
+                        );
+                        targets.push((self.me().clone(), index));
+                        continue;
+                    }
+                    let unit = meta.unit_of(id, routing);
+                    let node = read_node_for_unit(
+                        self.me(),
+                        &state,
+                        meta,
+                        unit,
+                        rotate,
+                        |n| is_present(&state, n),
+                        &[],
+                    )
+                    .unwrap_or_else(|| self.me().clone());
+                    targets.push((node, index));
+                    continue;
+                }
                 let node = match chosen.get(&index) {
                     Some(node) => node.clone(),
                     None => {
@@ -1035,13 +1631,15 @@ impl ForwardingHandler {
                 targets.push((node, index));
             }
         }
-        if targets.iter().all(|(n, _)| n == self.me()) {
+        if errors.is_empty() && targets.iter().all(|(n, _)| n == self.me()) {
             return None;
         }
         let base = node_request(ctx, Self::call_timeout(Instant::now() + READ_WAIT));
         let mut groups: BTreeMap<NodeId, Vec<usize>> = BTreeMap::new();
         for (position, (node, _)) in targets.iter().enumerate() {
-            groups.entry(node.clone()).or_default().push(position);
+            if !errors.contains_key(&position) {
+                groups.entry(node.clone()).or_default().push(position);
+            }
         }
         let mut requests = Vec::new();
         for (node, positions) in &groups {
@@ -1056,6 +1654,9 @@ impl ForwardingHandler {
         }
         let results = call_all(&self.core, requests).await;
         let mut items: Vec<Option<Value>> = vec![None; docs.len()];
+        for (pos, err_item) in errors {
+            items[pos] = Some(err_item);
+        }
         for ((_, positions), result) in groups.iter().zip(results) {
             let answered: Option<Vec<Value>> = match &result {
                 Ok(answer) if (200..300).contains(&answer.status) => {
@@ -1539,7 +2140,8 @@ async fn call_local_kind(
                 }
             };
             let parsed: Value = if kind == Kind::Count
-                && has_alias_filter(&runner.core.state(), local_expr.as_deref())
+                && (has_alias_filter(&runner.core.state(), local_expr.as_deref())
+                    || super::placement::any_split(&runner.core.state(), &copies))
             {
                 let parsed = parse_body(&fwd_body)?;
                 let search = Search {
@@ -1554,12 +2156,150 @@ async fn call_local_kind(
             } else {
                 parse_body(&fwd_body)?
             };
+            if kind == Kind::FieldCaps
+                && super::placement::any_split(&runner.core.state(), &copies)
+                && parsed.get("index_filter").is_some()
+            {
+                let order: Vec<String> = copies.iter().map(|c| c.name.clone()).collect();
+                let (parts, missing) = {
+                    let state = runner.core.state();
+                    let (targets, _) =
+                        super::placement::unit_targets_for(&state, &order, &BTreeMap::new());
+                    super::placement::assign_unit_parts(
+                        &targets,
+                        runner.me(),
+                        &state.data_order,
+                        0,
+                        &super::placement::SearchPreference::Default,
+                        |n| is_present(&state, n),
+                        |_, _| false,
+                    )
+                };
+                let parts = parts.into_iter().map(Part::from_unit_part).collect();
+                return run_across_parts(
+                    &runner.core,
+                    kind,
+                    base,
+                    &query,
+                    &parsed,
+                    &order,
+                    parts,
+                    missing,
+                )
+                .await
+                .map(|(value, order)| order.to_json_bytes(&value))
+                .map_err(failed_to_error);
+            }
+            if kind == Kind::ValidateQuery
+                && super::placement::any_split(&runner.core.state(), &copies)
+            {
+                let order: Vec<String> = copies.iter().map(|c| c.name.clone()).collect();
+                let all_shards = query_flag(&query, "all_shards");
+                let (parts, missing) = {
+                    let state = runner.core.state();
+                    validate_query_parts(&state, runner.me(), 0, &order, all_shards)
+                };
+                return run_across_parts(
+                    &runner.core,
+                    kind,
+                    base,
+                    &query,
+                    &parsed,
+                    &order,
+                    parts,
+                    missing,
+                )
+                .await
+                .map(|(value, order)| order.to_json_bytes(&value))
+                .map_err(failed_to_error);
+            }
             run_across(&runner.core, kind, base, &query, &parsed, &copies)
                 .await
                 .map(|(value, order)| order.to_json_bytes(&value))
                 .map_err(failed_to_error)
         }
     }
+}
+
+fn query_flag(query: &str, name: &str) -> bool {
+    query.split('&').any(|pair| {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, "true"));
+        k == name && (v.is_empty() || v.eq_ignore_ascii_case("true") || v == "1")
+    })
+}
+
+fn validate_query_parts(
+    state: &ClusterState,
+    me: &NodeId,
+    rotate: usize,
+    order: &[String],
+    all_shards: bool,
+) -> (Vec<Part>, Vec<(String, u32)>) {
+    let (all_targets, _) = super::placement::unit_targets_for(state, order, &BTreeMap::new());
+    let targets = if all_shards {
+        all_targets
+    } else {
+        let mut chosen = Vec::with_capacity(order.len());
+        for name in order {
+            let group: Vec<_> = all_targets
+                .iter()
+                .filter(|t| t.index == *name)
+                .cloned()
+                .collect();
+            let pick = group
+                .iter()
+                .find(|t| is_present(state, me) && t.serves_in_sync(me))
+                .or_else(|| {
+                    group
+                        .iter()
+                        .find(|t| t.in_sync.iter().any(|n| is_present(state, n)))
+                })
+                .or_else(|| group.first())
+                .cloned();
+            if let Some(target) = pick {
+                chosen.push(target);
+            }
+        }
+        chosen
+    };
+    let (parts, missing) = super::placement::assign_unit_parts(
+        &targets,
+        me,
+        &state.data_order,
+        rotate,
+        &super::placement::SearchPreference::Default,
+        |n| is_present(state, n),
+        |_, _| false,
+    );
+    (
+        parts.into_iter().map(Part::from_unit_part).collect(),
+        missing,
+    )
+}
+
+fn any_unit_copies(state: &ClusterState, copies: &[IndexCopies]) -> Vec<IndexCopies> {
+    copies
+        .iter()
+        .map(|entry| {
+            let Some(meta) = state.index_by_name(&entry.name).filter(|m| m.is_split()) else {
+                return entry.clone();
+            };
+            let mut in_sync = Vec::new();
+            for (_, alloc) in meta.unit_allocations() {
+                for node in &alloc.in_sync {
+                    if !in_sync.contains(node) {
+                        in_sync.push(node.clone());
+                    }
+                }
+            }
+            IndexCopies {
+                name: entry.name.clone(),
+                primary: entry.primary.clone(),
+                in_sync,
+                recovering: Vec::new(),
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]

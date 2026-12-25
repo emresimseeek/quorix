@@ -10,7 +10,9 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
-use super::cluster::{ClusterNode, IndexAllocation};
+use super::cluster::{
+    ClusterNode, IndexAllocation, PRIMARY_TERM_PLACEMENT_VERSION, SHARD_PLACEMENT_VERSION, is_zero,
+};
 use super::templates::{
     AliasAction, AliasDefinition, ComponentTemplate, DataStreamMetadata, IndexTemplate,
     IngestPipelineMetadata, LegacyIndexTemplate, patterns_actually_overlap, wildcard_match,
@@ -1705,9 +1707,114 @@ pub struct IndexMetadata {
     /// Contiguous flat shard routing slice in canonical order.
     #[serde(with = "serde_arc_slice")]
     pub shards: Arc<[ShardRouting]>,
-    /// Where the copies of this index live; `shards` is derived from it.
+    /// Where the copies of this index (unit 0) live; `shards` is derived from it.
     #[serde(default)]
     pub allocation: IndexAllocation,
+    /// Where the copies of units `1..n` live when the index is split; empty for a whole index.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shard_allocations: Vec<IndexAllocation>,
+}
+
+impl IndexMetadata {
+    /// Returns `true` when each logical shard has its own allocation unit.
+    #[must_use]
+    pub fn is_split(&self) -> bool {
+        !self.shard_allocations.is_empty()
+    }
+
+    /// Number of allocation units (`1` for a whole index, `1 + shard_allocations.len()` when split).
+    #[must_use]
+    pub fn unit_count(&self) -> u32 {
+        u32::try_from(self.shard_allocations.len())
+            .unwrap_or(u32::MAX)
+            .saturating_add(1)
+    }
+
+    /// Returns the allocation of `unit` (`0` is [`Self::allocation`]).
+    #[must_use]
+    pub fn unit_allocation(&self, unit: u32) -> Option<&IndexAllocation> {
+        if unit == 0 {
+            Some(&self.allocation)
+        } else {
+            let idx = usize::try_from(unit - 1).ok()?;
+            self.shard_allocations.get(idx)
+        }
+    }
+
+    /// Returns a mutable reference to the allocation of `unit` (`0` is [`Self::allocation`]).
+    pub fn unit_allocation_mut(&mut self, unit: u32) -> Option<&mut IndexAllocation> {
+        if unit == 0 {
+            Some(&mut self.allocation)
+        } else {
+            let idx = usize::try_from(unit - 1).ok()?;
+            self.shard_allocations.get_mut(idx)
+        }
+    }
+
+    /// Iterates `(unit, allocation)` in ascending unit order.
+    pub fn unit_allocations(&self) -> impl Iterator<Item = (u32, &IndexAllocation)> {
+        std::iter::once((0, &self.allocation)).chain(self.shard_allocations.iter().enumerate().map(
+            |(i, alloc)| {
+                (
+                    u32::try_from(i).unwrap_or(u32::MAX).saturating_add(1),
+                    alloc,
+                )
+            },
+        ))
+    }
+
+    /// Copies all unit allocations into a `Vec` in ascending unit order.
+    pub(crate) fn clone_unit_allocations(&self) -> Vec<IndexAllocation> {
+        let mut all = Vec::with_capacity(1 + self.shard_allocations.len());
+        all.push(self.allocation.clone());
+        all.extend(self.shard_allocations.iter().cloned());
+        all
+    }
+
+    /// Logical shards represented by one unit: `number_of_shards` for a whole index, `1` when split.
+    #[must_use]
+    pub fn unit_shards(&self, _unit: u32) -> u32 {
+        if self.shard_allocations.is_empty() {
+            self.settings.number_of_shards
+        } else {
+            1
+        }
+    }
+
+    /// `index.routing_partition_size` parsed identically to `index_settings::limit`.
+    #[must_use]
+    pub fn routing_partition_size(&self) -> u32 {
+        self.settings
+            .extra
+            .get("index.routing_partition_size")
+            .or_else(|| self.settings.extra.get("routing_partition_size"))
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(1)
+            .max(1)
+    }
+
+    /// How routing values map to logical shards for this index.
+    #[must_use]
+    pub fn shard_math(&self) -> crate::routing::ShardMath {
+        let slots = self.settings.routing_num_shards.max(1);
+        crate::routing::ShardMath {
+            routing_num_shards: slots,
+            routing_factor: self.settings.routing_factor.clamp(1, slots),
+            partition_size: self.routing_partition_size(),
+        }
+    }
+
+    /// Physical allocation unit for the document `(id, routing)`: `0` for a whole index,
+    /// `ShardMath::doc_shard(id, routing)` for a split one.
+    #[must_use]
+    pub fn unit_of(&self, id: &str, routing: Option<&str>) -> u32 {
+        if !self.is_split() {
+            0
+        } else {
+            self.shard_math().doc_shard(id, routing)
+        }
+    }
 }
 
 /// Immutable cluster-wide metadata snapshot swapped atomically via `ArcSwap<ClusterState>`.
@@ -2271,6 +2378,26 @@ pub enum ClusterStateDelta {
         /// Optional explicit shard routing entries (synthesized when empty).
         #[serde(default)]
         shards: Vec<ShardRouting>,
+        /// Optional initial primary term per allocation unit (snapshot restore / takeover).
+        /// Empty for normal creates so payloads match older versions.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        primary_terms: Vec<u64>,
+    },
+    /// Creates a new split index (per-shard allocation units) with `number_of_shards > 1`.
+    /// Requires placement version 2 in a cluster.
+    CreateSplitIndex {
+        /// Unique index UUID.
+        uuid: IndexUuid,
+        /// Lowercase OpenSearch index name.
+        name: String,
+        /// Index settings (`number_of_shards >= 2`).
+        settings: IndexSettings,
+        /// Optional initial mapping (defaults to empty mapping at version `1`).
+        #[serde(default)]
+        mapping: IndexMapping,
+        /// Optional initial primary term per allocation unit (snapshot restore / takeover).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        primary_terms: Vec<u64>,
     },
     /// Deletes an existing index by UUID.
     DeleteIndex {
@@ -2331,6 +2458,25 @@ pub enum ClusterStateDelta {
         /// Optional explicit shard routings for the initial backing index.
         #[serde(default)]
         shards: Vec<ShardRouting>,
+        /// Optional initial primary term per allocation unit (snapshot restore).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        primary_terms: Vec<u64>,
+    },
+    /// Creates a new data stream whose initial backing index uses per-shard allocation units.
+    /// Requires `number_of_shards > 1` and placement version 2 in a cluster.
+    CreateSplitDataStream {
+        /// Data stream metadata (initial generation `1`, single backing index).
+        data_stream: DataStreamMetadata,
+        /// UUID of the initial backing index.
+        backing_uuid: IndexUuid,
+        /// Initial backing index settings (`number_of_shards >= 2`).
+        settings: IndexSettings,
+        /// Initial backing index mapping.
+        #[serde(default)]
+        mapping: IndexMapping,
+        /// Optional initial primary term per allocation unit (snapshot restore).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        primary_terms: Vec<u64>,
     },
     /// Atomically rolls over a data stream to a new backing index and increments `generation`.
     RolloverDataStream {
@@ -2350,6 +2496,29 @@ pub enum ClusterStateDelta {
         /// Optional explicit shard routings for the new backing index.
         #[serde(default)]
         shards: Vec<ShardRouting>,
+        /// Optional initial primary term per allocation unit (snapshot restore).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        primary_terms: Vec<u64>,
+    },
+    /// Atomically rolls over a data stream to a split backing index (per-shard units).
+    /// Requires `number_of_shards > 1` and placement version 2 in a cluster.
+    RolloverSplitDataStream {
+        /// Data stream name.
+        name: String,
+        /// Expected current generation for CAS fencing.
+        expected_generation: u64,
+        /// New backing index name.
+        new_backing_index: String,
+        /// UUID of the new backing index.
+        new_backing_uuid: IndexUuid,
+        /// New backing index settings (`number_of_shards >= 2`).
+        settings: IndexSettings,
+        /// New backing index mapping.
+        #[serde(default)]
+        mapping: IndexMapping,
+        /// Optional initial primary term per allocation unit (snapshot restore).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        primary_terms: Vec<u64>,
     },
     /// Atomically deletes a data stream and all of its backing indices.
     DeleteDataStream {
@@ -2406,6 +2575,9 @@ pub enum ClusterStateDelta {
     CopyStarted {
         /// Index of the copy.
         index_uuid: IndexUuid,
+        /// Shard unit of the copy (`0` for a whole index).
+        #[serde(default, skip_serializing_if = "is_zero")]
+        shard: u32,
         /// Node holding the copy.
         node_id: NodeId,
         /// Primary term the recovery ran against.
@@ -2419,16 +2591,22 @@ pub enum ClusterStateDelta {
     CopyFailed {
         /// Index of the copy.
         index_uuid: IndexUuid,
+        /// Shard unit of the copy (`0` for a whole index).
+        #[serde(default, skip_serializing_if = "is_zero")]
+        shard: u32,
         /// Node holding the copy.
         node_id: NodeId,
         /// Primary term of the writer that saw the failure.
         primary_term: u64,
     },
-    /// Moves the copy of an index from one node to another: the new node recovers it, then the
-    /// old copy goes away (reroute `move`).
+    /// Moves the copy of an index or shard unit from one node to another: the new node recovers
+    /// it, then the old copy goes away (reroute `move`).
     MoveCopy {
         /// Index to move.
         index_uuid: IndexUuid,
+        /// Shard unit to move (`0` for a whole index).
+        #[serde(default, skip_serializing_if = "is_zero")]
+        shard: u32,
         /// Node that holds the copy now.
         from_node: NodeId,
         /// Node that gets the copy.
@@ -2438,6 +2616,9 @@ pub enum ClusterStateDelta {
     CancelMove {
         /// Index of the copy.
         index_uuid: IndexUuid,
+        /// Shard unit of the move (`0` for a whole index).
+        #[serde(default, skip_serializing_if = "is_zero")]
+        shard: u32,
         /// Node on either side of the move.
         node_id: NodeId,
     },
@@ -2446,6 +2627,9 @@ pub enum ClusterStateDelta {
     MoveFinished {
         /// Index of the move.
         index_uuid: IndexUuid,
+        /// Shard unit of the move (`0` for a whole index).
+        #[serde(default, skip_serializing_if = "is_zero")]
+        shard: u32,
         /// Primary term of the proposer.
         primary_term: u64,
         /// Node whose copy goes away.
@@ -2458,6 +2642,9 @@ pub enum ClusterStateDelta {
     RenewRecoveries {
         /// Index of the copies.
         index_uuid: IndexUuid,
+        /// Shard unit of the copies (`0` for a whole index).
+        #[serde(default, skip_serializing_if = "is_zero")]
+        shard: u32,
         /// Primary term of the proposer.
         primary_term: u64,
     },
@@ -2467,6 +2654,44 @@ pub enum ClusterStateDelta {
         version: u32,
         /// Every node the leader knows, all of which support the version.
         nodes: Vec<NodeId>,
+    },
+    /// Converts a whole index into one allocation unit per logical shard in place, keeping the
+    /// same copies, primary, and primary term on every unit while marking every in-sync copy as
+    /// converting until its files are ready on disk.
+    ConvertLayout {
+        /// Index to convert in place.
+        index_uuid: IndexUuid,
+        /// Expected primary term of unit `0` when the conversion was prepared.
+        primary_term: u64,
+    },
+    /// Marks one node's local shard files ready after [`Self::ConvertLayout`].
+    ConversionReady {
+        /// Index whose local conversion finished on `node_id`.
+        index_uuid: IndexUuid,
+        /// Node whose files for units `0..N` are ready and open.
+        node_id: NodeId,
+    },
+    /// Raises the primary term of a shard unit to at least `primary_term` when `node_id` is its
+    /// current primary. Heals copies whose commit carries a higher term than cluster state.
+    /// Requires placement version 3.
+    RaisePrimaryTerm {
+        /// Target index UUID.
+        index_uuid: IndexUuid,
+        /// Shard unit (`0` for a whole index).
+        #[serde(default, skip_serializing_if = "is_zero")]
+        shard: u32,
+        /// Current primary proposing the raise.
+        node_id: NodeId,
+        /// Minimum primary term the unit must hold afterwards.
+        primary_term: u64,
+    },
+    /// Rolls a failed [`Self::ConvertLayout`] back to a whole index when no copy finished
+    /// converting yet.
+    RollbackConvertLayout {
+        /// Index to roll back to a whole layout.
+        index_uuid: IndexUuid,
+        /// Expected primary term of unit `0` when the conversion started.
+        primary_term: u64,
     },
 }
 
@@ -2493,6 +2718,7 @@ impl ClusterStateDelta {
                 | Self::CancelMove { .. }
                 | Self::MoveFinished { .. }
                 | Self::SetPlacementVersion { .. }
+                | Self::ConvertLayout { .. }
         )
     }
 
@@ -2502,15 +2728,44 @@ impl ClusterStateDelta {
     fn changes_placement(&self) -> bool {
         match self {
             Self::CreateIndex { .. }
+            | Self::CreateSplitIndex { .. }
             | Self::DeleteIndex { .. }
             | Self::UpdateSettings { .. }
             | Self::CreateDataStream { .. }
+            | Self::CreateSplitDataStream { .. }
             | Self::RolloverDataStream { .. }
+            | Self::RolloverSplitDataStream { .. }
             | Self::DeleteDataStream { .. } => true,
             Self::PutCustom { kind, .. } | Self::DeleteCustom { kind, .. } => {
                 kind == "cluster_settings"
             }
             _ => false,
+        }
+    }
+
+    /// Minimum placement version a node must support to apply this delta.
+    #[must_use]
+    pub fn required_placement_version(&self) -> Option<u32> {
+        match self {
+            Self::SetPlacementVersion { version, .. } => Some(*version),
+            Self::RaisePrimaryTerm { .. } => Some(PRIMARY_TERM_PLACEMENT_VERSION),
+            Self::CreateIndex { primary_terms, .. }
+            | Self::CreateSplitIndex { primary_terms, .. }
+            | Self::CreateDataStream { primary_terms, .. }
+            | Self::CreateSplitDataStream { primary_terms, .. }
+            | Self::RolloverDataStream { primary_terms, .. }
+            | Self::RolloverSplitDataStream { primary_terms, .. }
+                if !primary_terms.is_empty() =>
+            {
+                Some(PRIMARY_TERM_PLACEMENT_VERSION)
+            }
+            Self::ConvertLayout { .. }
+            | Self::ConversionReady { .. }
+            | Self::RollbackConvertLayout { .. }
+            | Self::CreateSplitIndex { .. }
+            | Self::CreateSplitDataStream { .. }
+            | Self::RolloverSplitDataStream { .. } => Some(SHARD_PLACEMENT_VERSION),
+            _ => None,
         }
     }
 
@@ -2523,6 +2778,7 @@ impl ClusterStateDelta {
                 settings,
                 mapping,
                 shards,
+                primary_terms,
             } => {
                 let mut sorted_shards = shards.clone();
                 sort_shards_canonically(&mut sorted_shards);
@@ -2532,6 +2788,7 @@ impl ClusterStateDelta {
                     settings: settings.clone(),
                     mapping: mapping.clone(),
                     shards: sorted_shards,
+                    primary_terms: primary_terms.clone(),
                 };
                 serde_json::to_vec(&canonical)
             }
@@ -2594,7 +2851,31 @@ impl ClusterState {
                 settings,
                 mapping,
                 shards,
-            } => self.apply_create_index(uuid, name, settings, mapping, shards),
+                primary_terms,
+            } => self.apply_create_index_with_layout(
+                uuid,
+                name,
+                settings,
+                mapping,
+                shards,
+                false,
+                primary_terms,
+            ),
+            ClusterStateDelta::CreateSplitIndex {
+                uuid,
+                name,
+                settings,
+                mapping,
+                primary_terms,
+            } => self.apply_create_index_with_layout(
+                uuid,
+                name,
+                settings,
+                mapping,
+                Vec::new(),
+                true,
+                primary_terms,
+            ),
             ClusterStateDelta::DeleteIndex { index_uuid } => self.apply_delete_index(index_uuid),
             ClusterStateDelta::PutMappingDelta(put) => self.apply_put_mapping(put),
             ClusterStateDelta::UpdateSettings { index_uuid, update } => {
@@ -2628,7 +2909,29 @@ impl ClusterState {
                 settings,
                 mapping,
                 shards: _,
-            } => self.apply_create_data_stream(data_stream, backing_uuid, settings, mapping),
+                primary_terms,
+            } => self.apply_create_data_stream_with_layout(
+                data_stream,
+                backing_uuid,
+                settings,
+                mapping,
+                false,
+                primary_terms,
+            ),
+            ClusterStateDelta::CreateSplitDataStream {
+                data_stream,
+                backing_uuid,
+                settings,
+                mapping,
+                primary_terms,
+            } => self.apply_create_data_stream_with_layout(
+                data_stream,
+                backing_uuid,
+                settings,
+                mapping,
+                true,
+                primary_terms,
+            ),
             ClusterStateDelta::RolloverDataStream {
                 name,
                 expected_generation,
@@ -2637,13 +2940,34 @@ impl ClusterState {
                 settings,
                 mapping,
                 shards: _,
-            } => self.apply_rollover_data_stream(
+                primary_terms,
+            } => self.apply_rollover_data_stream_with_layout(
                 name,
                 expected_generation,
                 new_backing_index,
                 new_backing_uuid,
                 settings,
                 mapping,
+                false,
+                primary_terms,
+            ),
+            ClusterStateDelta::RolloverSplitDataStream {
+                name,
+                expected_generation,
+                new_backing_index,
+                new_backing_uuid,
+                settings,
+                mapping,
+                primary_terms,
+            } => self.apply_rollover_data_stream_with_layout(
+                name,
+                expected_generation,
+                new_backing_index,
+                new_backing_uuid,
+                settings,
+                mapping,
+                true,
+                primary_terms,
             ),
             ClusterStateDelta::DeleteDataStream { name } => self.apply_delete_data_stream(name),
             ClusterStateDelta::PutIngestPipeline(pipeline) => {
@@ -2662,61 +2986,119 @@ impl ClusterState {
             ClusterStateDelta::NodeReleased { node_id } => self.apply_node_released(node_id),
             ClusterStateDelta::CopyStarted {
                 index_uuid,
+                shard,
                 node_id,
                 primary_term,
                 recovery_id,
-            } => self.apply_copy_event(index_uuid, node_id, primary_term, true, recovery_id),
+            } => self.apply_copy_event(index_uuid, shard, node_id, primary_term, true, recovery_id),
             ClusterStateDelta::CopyFailed {
                 index_uuid,
+                shard,
                 node_id,
                 primary_term,
-            } => self.apply_copy_event(index_uuid, node_id, primary_term, false, None),
+            } => self.apply_copy_event(index_uuid, shard, node_id, primary_term, false, None),
             ClusterStateDelta::MoveCopy {
                 index_uuid,
+                shard,
                 from_node,
                 to_node,
-            } => self.apply_move_copy(index_uuid, from_node, to_node),
+            } => self.apply_move_copy(index_uuid, shard, from_node, to_node),
             ClusterStateDelta::CancelMove {
                 index_uuid,
+                shard,
                 node_id,
-            } => self.apply_cancel_move(index_uuid, node_id),
+            } => self.apply_cancel_move(index_uuid, shard, node_id),
             ClusterStateDelta::MoveFinished {
                 index_uuid,
+                shard,
                 primary_term,
                 source,
                 target,
-            } => self.apply_move_finished(index_uuid, primary_term, source, target),
+            } => self.apply_move_finished(index_uuid, shard, primary_term, source, target),
             ClusterStateDelta::RenewRecoveries {
                 index_uuid,
+                shard,
                 primary_term,
-            } => self.apply_renew_recoveries(index_uuid, primary_term),
+            } => self.apply_renew_recoveries(index_uuid, shard, primary_term),
             ClusterStateDelta::SetPlacementVersion { version, nodes } => {
                 self.apply_set_placement_version(version, nodes)
             }
+            ClusterStateDelta::ConvertLayout {
+                index_uuid,
+                primary_term,
+            } => self.apply_convert_layout(index_uuid, primary_term),
+            ClusterStateDelta::ConversionReady {
+                index_uuid,
+                node_id,
+            } => self.apply_conversion_ready(index_uuid, node_id),
+            ClusterStateDelta::RaisePrimaryTerm {
+                index_uuid,
+                shard,
+                node_id,
+                primary_term,
+            } => self.apply_raise_primary_term(index_uuid, shard, node_id, primary_term),
+            ClusterStateDelta::RollbackConvertLayout {
+                index_uuid,
+                primary_term,
+            } => self.apply_rollback_convert_layout(index_uuid, primary_term),
         }
     }
 
-    fn apply_create_index(
+    #[allow(clippy::too_many_arguments)]
+    fn apply_create_index_with_layout(
         &self,
         uuid: IndexUuid,
         name: String,
         settings: IndexSettings,
         mut mapping: IndexMapping,
         shards: Vec<ShardRouting>,
+        force_split: bool,
+        primary_terms: Vec<u64>,
     ) -> QuorixResult<StateTransition> {
         validate_index_name(&name)?;
         settings.validate()?;
+        self.validate_primary_terms(&name, &settings, force_split, &primary_terms)?;
+        if force_split {
+            if settings.number_of_shards <= 1 {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!(
+                        "split index [{name}] requires number_of_shards > 1, got {}",
+                        settings.number_of_shards
+                    ),
+                });
+            }
+            if self.is_clustered_state() && self.placement_version < SHARD_PLACEMENT_VERSION {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!(
+                        "split index [{name}] requires placement version [{SHARD_PLACEMENT_VERSION}], cluster runs [{}]",
+                        self.placement_version
+                    ),
+                });
+            }
+        }
 
         if let Some(existing_uuid) = self.indices_by_name.get(&name) {
             if *existing_uuid == uuid {
                 // The same create sent again after a lost answer.
-                return Ok(self.unchanged_transition(ClusterStateDelta::CreateIndex {
-                    uuid,
-                    name,
-                    settings,
-                    mapping,
-                    shards: Vec::new(),
-                }));
+                let delta = if force_split {
+                    ClusterStateDelta::CreateSplitIndex {
+                        uuid,
+                        name,
+                        settings,
+                        mapping,
+                        primary_terms,
+                    }
+                } else {
+                    ClusterStateDelta::CreateIndex {
+                        uuid,
+                        name,
+                        settings,
+                        mapping,
+                        shards: Vec::new(),
+                        primary_terms,
+                    }
+                };
+                return Ok(self.unchanged_transition(delta));
             }
             return Err(QuorixError::ResourceAlreadyExists {
                 resource_type: "index".to_owned(),
@@ -2797,7 +3179,14 @@ impl ClusterState {
         }
 
         let mapping_version = mapping.version;
-        let meta = self.new_index_metadata(uuid, name.clone(), settings.clone(), mapping.clone());
+        let meta = self.new_index_metadata_with_layout(
+            uuid,
+            name.clone(),
+            settings.clone(),
+            mapping.clone(),
+            force_split,
+            &primary_terms,
+        );
 
         let mut next_indices = (*self.indices).clone();
         let mut next_by_name = (*self.indices_by_name).clone();
@@ -2832,15 +3221,27 @@ impl ClusterState {
             rejected_groups: Vec::new(),
         };
 
-        Ok(StateTransition {
-            next_state,
-            canonical_delta: ClusterStateDelta::CreateIndex {
+        let canonical_delta = if force_split {
+            ClusterStateDelta::CreateSplitIndex {
+                uuid,
+                name,
+                settings,
+                mapping,
+                primary_terms,
+            }
+        } else {
+            ClusterStateDelta::CreateIndex {
                 uuid,
                 name,
                 settings,
                 mapping,
                 shards: Vec::new(),
-            },
+                primary_terms,
+            }
+        };
+        Ok(StateTransition {
+            next_state,
+            canonical_delta,
             outcome,
             mutated: true,
         })
@@ -3034,6 +3435,7 @@ impl ClusterState {
             },
             shards: Arc::clone(&existing_meta.shards),
             allocation: existing_meta.allocation.clone(),
+            shard_allocations: existing_meta.shard_allocations.clone(),
         });
 
         let mut next_indices = (*self.indices).clone();
@@ -3119,10 +3521,11 @@ impl ClusterState {
         }
         next_settings.validate()?;
 
-        let (planned_settings, allocation, routing) =
+        let (planned_settings, allocation, shard_allocations, routing) =
             self.replan_index(existing_meta, next_settings.clone());
         next_settings = planned_settings;
         let next_shards: Arc<[ShardRouting]> = if allocation == existing_meta.allocation
+            && shard_allocations == existing_meta.shard_allocations
             && next_settings.number_of_replicas == old_replicas
         {
             Arc::clone(&existing_meta.shards)
@@ -3137,6 +3540,7 @@ impl ClusterState {
             mapping: existing_meta.mapping.clone(),
             shards: next_shards,
             allocation,
+            shard_allocations,
         });
 
         let mut next_indices = (*self.indices).clone();
@@ -3758,14 +4162,36 @@ impl ClusterState {
         })
     }
 
-    fn apply_create_data_stream(
+    #[allow(clippy::too_many_arguments)]
+    fn apply_create_data_stream_with_layout(
         &self,
         data_stream: DataStreamMetadata,
         backing_uuid: IndexUuid,
         settings: IndexSettings,
         mut mapping: IndexMapping,
+        force_split: bool,
+        primary_terms: Vec<u64>,
     ) -> QuorixResult<StateTransition> {
         validate_index_name(&data_stream.name)?;
+        self.validate_primary_terms(&data_stream.name, &settings, force_split, &primary_terms)?;
+        if force_split {
+            if settings.number_of_shards <= 1 {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!(
+                        "split data stream [{}] requires number_of_shards > 1, got {}",
+                        data_stream.name, settings.number_of_shards
+                    ),
+                });
+            }
+            if self.is_clustered_state() && self.placement_version < SHARD_PLACEMENT_VERSION {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!(
+                        "split data stream [{}] requires placement version [{SHARD_PLACEMENT_VERSION}], cluster runs [{}]",
+                        data_stream.name, self.placement_version
+                    ),
+                });
+            }
+        }
         if let Some(existing) = self.data_streams.get(&data_stream.name) {
             let backing_matches = data_stream.backing_indices.len() == 1
                 && existing.backing_indices.first() == data_stream.backing_indices.first()
@@ -3775,15 +4201,25 @@ impl ClusterState {
                     .is_some_and(|m| Some(&m.name) == data_stream.backing_indices.first());
             if backing_matches {
                 // The same create sent again after a lost answer.
-                return Ok(
-                    self.unchanged_transition(ClusterStateDelta::CreateDataStream {
+                let delta = if force_split {
+                    ClusterStateDelta::CreateSplitDataStream {
+                        data_stream,
+                        backing_uuid,
+                        settings,
+                        mapping,
+                        primary_terms,
+                    }
+                } else {
+                    ClusterStateDelta::CreateDataStream {
                         data_stream,
                         backing_uuid,
                         settings,
                         mapping,
                         shards: Vec::new(),
-                    }),
-                );
+                        primary_terms,
+                    }
+                };
+                return Ok(self.unchanged_transition(delta));
             }
             return Err(QuorixError::ResourceAlreadyExists {
                 resource_type: "data_stream".to_owned(),
@@ -3853,11 +4289,13 @@ impl ClusterState {
         mapping.version = mapping.version.max(1);
 
         let mapping_version = mapping.version;
-        let meta = self.new_index_metadata(
+        let meta = self.new_index_metadata_with_layout(
             backing_uuid,
             backing_name.clone(),
             settings.clone(),
             mapping.clone(),
+            force_split,
+            &primary_terms,
         );
 
         let mut next_indices = (*self.indices).clone();
@@ -3888,15 +4326,27 @@ impl ClusterState {
             placement_version: self.placement_version,
         };
 
-        Ok(StateTransition {
-            next_state,
-            canonical_delta: ClusterStateDelta::CreateDataStream {
+        let canonical_delta = if force_split {
+            ClusterStateDelta::CreateSplitDataStream {
+                data_stream,
+                backing_uuid,
+                settings,
+                mapping,
+                primary_terms,
+            }
+        } else {
+            ClusterStateDelta::CreateDataStream {
                 data_stream,
                 backing_uuid,
                 settings,
                 mapping,
                 shards: Vec::new(),
-            },
+                primary_terms,
+            }
+        };
+        Ok(StateTransition {
+            next_state,
+            canonical_delta,
             outcome: ApplyOutcome {
                 state_version: next_state_version,
                 mapping_version: Some(mapping_version),
@@ -3908,7 +4358,7 @@ impl ClusterState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn apply_rollover_data_stream(
+    fn apply_rollover_data_stream_with_layout(
         &self,
         name: String,
         expected_generation: u64,
@@ -3916,7 +4366,28 @@ impl ClusterState {
         new_backing_uuid: IndexUuid,
         settings: IndexSettings,
         mut mapping: IndexMapping,
+        force_split: bool,
+        primary_terms: Vec<u64>,
     ) -> QuorixResult<StateTransition> {
+        self.validate_primary_terms(&new_backing_index, &settings, force_split, &primary_terms)?;
+        if force_split {
+            if settings.number_of_shards <= 1 {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!(
+                        "split data stream rollover [{name}] requires number_of_shards > 1, got {}",
+                        settings.number_of_shards
+                    ),
+                });
+            }
+            if self.is_clustered_state() && self.placement_version < SHARD_PLACEMENT_VERSION {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!(
+                        "split data stream rollover [{name}] requires placement version [{SHARD_PLACEMENT_VERSION}], cluster runs [{}]",
+                        self.placement_version
+                    ),
+                });
+            }
+        }
         let Some(existing_ds) = self.data_streams.get(&name) else {
             return Err(QuorixError::ResourceNotFound {
                 resource_type: "data_stream".to_owned(),
@@ -3932,8 +4403,18 @@ impl ClusterState {
                 .is_some_and(|m| m.name == new_backing_index)
         {
             // The same rollover sent again after a lost answer.
-            return Ok(
-                self.unchanged_transition(ClusterStateDelta::RolloverDataStream {
+            let delta = if force_split {
+                ClusterStateDelta::RolloverSplitDataStream {
+                    name,
+                    expected_generation,
+                    new_backing_index,
+                    new_backing_uuid,
+                    settings,
+                    mapping,
+                    primary_terms,
+                }
+            } else {
+                ClusterStateDelta::RolloverDataStream {
                     name,
                     expected_generation,
                     new_backing_index,
@@ -3941,8 +4422,10 @@ impl ClusterState {
                     settings,
                     mapping,
                     shards: Vec::new(),
-                }),
-            );
+                    primary_terms,
+                }
+            };
+            return Ok(self.unchanged_transition(delta));
         }
         if existing_ds.generation != expected_generation {
             let current_write_index = existing_ds
@@ -3988,11 +4471,13 @@ impl ClusterState {
         mapping.version = mapping.version.max(1);
 
         let mapping_version = mapping.version;
-        let meta = self.new_index_metadata(
+        let meta = self.new_index_metadata_with_layout(
             new_backing_uuid,
             new_backing_index.clone(),
             settings.clone(),
             mapping.clone(),
+            force_split,
+            &primary_terms,
         );
 
         let mut updated_ds = (**existing_ds).clone();
@@ -4027,9 +4512,18 @@ impl ClusterState {
             placement_version: self.placement_version,
         };
 
-        Ok(StateTransition {
-            next_state,
-            canonical_delta: ClusterStateDelta::RolloverDataStream {
+        let canonical_delta = if force_split {
+            ClusterStateDelta::RolloverSplitDataStream {
+                name,
+                expected_generation,
+                new_backing_index,
+                new_backing_uuid,
+                settings,
+                mapping,
+                primary_terms,
+            }
+        } else {
+            ClusterStateDelta::RolloverDataStream {
                 name,
                 expected_generation,
                 new_backing_index,
@@ -4037,7 +4531,12 @@ impl ClusterState {
                 settings,
                 mapping,
                 shards: Vec::new(),
-            },
+                primary_terms,
+            }
+        };
+        Ok(StateTransition {
+            next_state,
+            canonical_delta,
             outcome: ApplyOutcome {
                 state_version: next_state_version,
                 mapping_version: Some(mapping_version),
@@ -4717,4 +5216,42 @@ fn merge_field_mapping(
     }
 
     Ok((merged, added_count, mutated))
+}
+
+#[cfg(test)]
+mod unit_of_tests {
+    use super::*;
+
+    #[test]
+    fn unit_of_returns_zero_for_whole_and_shard_math_for_split() {
+        let mut meta = IndexMetadata {
+            uuid: IndexUuid::from_bytes([2; 16]),
+            name: "docs".to_owned(),
+            settings: IndexSettings::new(4, 0),
+            mapping: IndexMapping::default(),
+            shards: Arc::from([]),
+            allocation: IndexAllocation::default(),
+            shard_allocations: Vec::new(),
+        };
+        assert_eq!(meta.unit_of("doc-a", None), 0);
+        assert_eq!(meta.unit_of("doc-a", Some("tenant-1")), 0);
+
+        meta.shard_allocations = vec![
+            IndexAllocation::default(),
+            IndexAllocation::default(),
+            IndexAllocation::default(),
+        ];
+        assert_eq!(
+            meta.unit_of("doc-a", Some("tenant-1")),
+            meta.shard_math().doc_shard("doc-a", Some("tenant-1"))
+        );
+        meta.settings
+            .extra
+            .insert("index.routing_partition_size".to_owned(), "2".to_owned());
+        assert_eq!(meta.routing_partition_size(), 2);
+        assert_eq!(
+            meta.unit_of("doc-a", Some("tenant-1")),
+            meta.shard_math().doc_shard("doc-a", Some("tenant-1"))
+        );
+    }
 }

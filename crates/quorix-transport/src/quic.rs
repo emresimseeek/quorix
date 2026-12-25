@@ -449,6 +449,78 @@ impl ConnectionPool {
         }
     }
 
+    /// Closes the pooled connection to `peer` unless a probe call sent over that exact
+    /// connection answers within `timeout` and satisfies `keep`.
+    async fn drop_peer_unless(
+        &self,
+        peer: &NodeId,
+        identity: &HelloIdentity,
+        class: CallClass,
+        method: &str,
+        timeout: Duration,
+        keep: &(dyn Fn(&[u8]) -> bool + Send + Sync),
+    ) {
+        let Some(entry) = self.entries.lock().await.get(peer).cloned() else {
+            return;
+        };
+        entry.in_flight.fetch_add(1, Ordering::AcqRel);
+        entry.touch();
+        let existing = entry.slot.lock().await.clone();
+        let Some(connection) = existing else {
+            entry.touch();
+            entry.in_flight.fetch_sub(1, Ordering::AcqRel);
+            return;
+        };
+        let lease = ConnectionLease {
+            entry: Arc::clone(&entry),
+            connection: connection.clone(),
+        };
+        let keep_open = if connection.close_reason().is_none() {
+            let deadline = tokio::time::Instant::now() + timeout;
+            match tokio::time::timeout_at(deadline, connection.open_bi()).await {
+                Ok(Ok((send, recv))) => {
+                    let request = NodeCallRequest::new(class, method, Vec::new(), timeout);
+                    match run_client_call(
+                        CallRead::Quic(recv),
+                        CallWrite::Quic(send),
+                        identity,
+                        peer,
+                        request,
+                        deadline,
+                        Box::new(lease),
+                    )
+                    .await
+                    {
+                        Ok(response) => match response.collect(64 * 1024).await {
+                            Ok(bytes) => keep(&bytes),
+                            Err(_) => false,
+                        },
+                        Err(_) => false,
+                    }
+                }
+                _ => {
+                    drop(lease);
+                    false
+                }
+            }
+        } else {
+            drop(lease);
+            false
+        };
+        if keep_open {
+            return;
+        }
+        let mut slot = entry.slot.lock().await;
+        if slot
+            .as_ref()
+            .is_some_and(|current| current.stable_id() == connection.stable_id())
+        {
+            slot.take();
+            connection.close(VarInt::from_u32(0), b"peer-removed");
+            decrement_active(&self.metrics.active_connections);
+        }
+    }
+
     /// Time until the next connect attempt to `peer` is allowed.
     async fn retry_in(&self, peer: &NodeId) -> Duration {
         let entry = self.entries.lock().await.get(peer).cloned();
@@ -1137,6 +1209,65 @@ impl QuicTransport {
     pub async fn drop_data_connections(&self, peer: &NodeId) {
         self.search_pool.drop_peer(peer).await;
         self.bulk_pool.drop_peer(peer).await;
+    }
+
+    /// Closes the search connection to `peer` and probes its existing bulk connection with
+    /// `method` before closing it. A live bulk connection that answers and satisfies `keep`
+    /// stays open, avoiding cutting in-flight calls to a peer's new process when its
+    /// `NodeJoined` commits after a restart.
+    pub async fn drop_data_connections_unless(
+        &self,
+        peer: &NodeId,
+        method: &str,
+        timeout: Duration,
+        keep: impl Fn(&[u8]) -> bool + Send + Sync,
+    ) {
+        self.search_pool.drop_peer(peer).await;
+        self.bulk_pool
+            .drop_peer_unless(
+                peer,
+                &self.identity,
+                CallClass::Bulk,
+                method,
+                timeout,
+                &keep,
+            )
+            .await;
+    }
+
+    /// Closes the search connection to `peer` and probes its existing control and bulk
+    /// connections with `method` (control first, so a bulk drop cannot send `CopyFailed` over a
+    /// doomed control connection). Any pooled connection that is dead or does not satisfy `keep`
+    /// is closed immediately so state changes (such as `CopyFailed`) and replication calls do not
+    /// wait for the control idle timeout after a peer restart.
+    pub async fn drop_connections_unless(
+        &self,
+        peer: &NodeId,
+        method: &str,
+        timeout: Duration,
+        keep: impl Fn(&[u8]) -> bool + Send + Sync,
+    ) {
+        self.search_pool.drop_peer(peer).await;
+        self.control_pool
+            .drop_peer_unless(
+                peer,
+                &self.identity,
+                CallClass::Control,
+                method,
+                timeout,
+                &keep,
+            )
+            .await;
+        self.bulk_pool
+            .drop_peer_unless(
+                peer,
+                &self.identity,
+                CallClass::Bulk,
+                method,
+                timeout,
+                &keep,
+            )
+            .await;
     }
 
     /// Forgets a peer: closes its connections and fails calls that wait for it.

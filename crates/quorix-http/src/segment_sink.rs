@@ -1074,16 +1074,19 @@ pub(crate) fn add_merged_vectors_section(
     Ok(())
 }
 
+struct BuiltSegmentWriter {
+    writer: QsegWriter,
+    field_infos: quorix_index::qseg::FieldInfosProto,
+    bm25_stats: Vec<quorix_index::qseg::FieldBm25Stats>,
+    min_max_stats: Vec<quorix_index::qseg::FieldMinMaxStats>,
+    superseded_doc_ids: Vec<u32>,
+}
+
 fn build_writer_with_mapping_types(
     dwpt: &DwptBuffer,
     field_types: &BTreeMap<String, FieldType>,
     stored_dicts: &StoredDictCache,
-) -> QuorixResult<(
-    QsegWriter,
-    quorix_index::qseg::FieldInfosProto,
-    Vec<quorix_index::qseg::FieldBm25Stats>,
-    Vec<quorix_index::qseg::FieldMinMaxStats>,
-)> {
+) -> QuorixResult<BuiltSegmentWriter> {
     let mut field_infos = dwpt.build_field_infos();
     for entry in &mut field_infos.fields {
         match field_types.get(&entry.name) {
@@ -1104,12 +1107,18 @@ fn build_writer_with_mapping_types(
 
     let primary_ids = dwpt.primary_ids();
     // Last-write-wins dedup in first-seen (document) order so flush output stays deterministic.
+    // Track every dropped doc_id so the segment is compacted before hitting disk: once omitted
+    // from QIDIDX02, a live duplicate can never be found or deleted on replay, recovery, or merge.
     let mut dedup: Vec<(&str, IdEntry)> = Vec::with_capacity(primary_ids.len());
     let mut dedup_slots: HashBrownMap<&str, usize> = HashBrownMap::with_capacity(primary_ids.len());
+    let mut superseded_doc_ids: Vec<u32> = Vec::new();
     for (id, entry) in primary_ids {
         if let Some(&slot) = dedup_slots.get(id.as_str()) {
             if (entry.seq_no, entry.doc_id) > (dedup[slot].1.seq_no, dedup[slot].1.doc_id) {
+                superseded_doc_ids.push(dedup[slot].1.doc_id);
                 dedup[slot].1 = *entry;
+            } else {
+                superseded_doc_ids.push(entry.doc_id);
             }
         } else {
             dedup_slots.insert(id.as_str(), dedup.len());
@@ -1123,45 +1132,72 @@ fn build_writer_with_mapping_types(
     id_writer.write_to_qseg(&mut writer)?;
     writer.set_field_stats(bm25_stats.clone());
     writer.set_min_max_stats(min_max_stats.clone());
-    Ok((writer, field_infos, bm25_stats, min_max_stats))
+    Ok(BuiltSegmentWriter {
+        writer,
+        field_infos,
+        bm25_stats,
+        min_max_stats,
+        superseded_doc_ids,
+    })
 }
 
-/// Rewrites a flushed bundle in the order of the index sort. Returns the writer of the sorted
-/// bundle and the new document id of every buffered document.
-fn sort_flushed_segment(
+/// Rewrites a flushed bundle to drop intra-segment duplicate `doc_id`s and, when `plan` is set,
+/// reorder documents by the index sort. Returns the rewritten writer and old-to-new doc map
+/// (`DELETED_DOC_ID` for dropped duplicates).
+fn rewrite_flushed_segment(
     writer: QsegWriter,
-    plan: &quorix_index::IndexSortPlan,
+    plan: Option<&quorix_index::IndexSortPlan>,
     knn_configs: &BTreeMap<String, (usize, String)>,
+    superseded_doc_ids: &[u32],
 ) -> QuorixResult<(QsegWriter, Option<Vec<u32>>)> {
     let (bytes, summary) = writer.into_bytes()?;
     let qseg = Arc::new(QsegReader::open_owned(bytes)?);
-    let keys = quorix_index::sort_keys_from_qseg(&qseg, plan)?;
-    let live = quorix_index::LiveDocs::new_all_live(summary.segment_ulid, summary.doc_count)
+    let mut live = quorix_index::LiveDocs::new_all_live(summary.segment_ulid, summary.doc_count)
         .map_err(internal)?;
+    let mut dead_mask = vec![false; summary.doc_count as usize];
+    for &doc_id in superseded_doc_ids {
+        live.delete(doc_id).map_err(internal)?;
+        if let Some(slot) = dead_mask.get_mut(doc_id as usize) {
+            *slot = true;
+        }
+    }
     let inputs = [quorix_index::MergeSegmentInput::new(
         Arc::clone(&qseg),
         live,
     )?];
-    let result = quorix_index::compact_segments_sorted(
-        &inputs,
-        summary.segment_ulid,
-        &plan.spec,
-        &[keys],
-        &quorix_index::CompactionOptions::default(),
-    )?;
+    let result = match plan {
+        Some(plan) => {
+            let keys = quorix_index::sort_keys_from_qseg(&qseg, plan)?;
+            quorix_index::compact_segments_sorted(
+                &inputs,
+                summary.segment_ulid,
+                &plan.spec,
+                &[keys],
+                &quorix_index::CompactionOptions::default(),
+            )?
+        }
+        None => quorix_index::compact_segments(
+            &inputs,
+            summary.segment_ulid,
+            &quorix_index::CompactionOptions::default(),
+        )?,
+    };
     let quorix_index::CompactionResult::Merged {
         mut writer, remap, ..
     } = result
     else {
-        return Err(internal("sorting a flushed segment dropped every document"));
+        return Err(internal(
+            "rewriting a flushed segment dropped every document",
+        ));
     };
     add_merged_vectors_section(&mut writer, &inputs, &remap, knn_configs)?;
     let doc_remap = (0..summary.doc_count)
         .map(|old| {
-            remap
-                .map(summary.segment_ulid, old)
-                .filter(|new| *new != quorix_index::DELETED_DOC_ID)
-                .unwrap_or(old)
+            if dead_mask.get(old as usize).copied().unwrap_or(false) {
+                quorix_index::DELETED_DOC_ID
+            } else {
+                remap.map(summary.segment_ulid, old).unwrap_or(old)
+            }
         })
         .collect();
     Ok((writer, Some(doc_remap)))
@@ -1171,8 +1207,13 @@ impl DwptFlushSink for SearchSegmentSink {
     fn flush_dwpt(&self, dwpt: DwptBuffer) -> QuorixResult<FlushedSegmentInfo> {
         let bytes_flushed = dwpt.estimated_bytes();
         let (field_types, knn_configs) = self.snapshot_mapping_info();
-        let (mut writer, field_infos, bm25_stats, min_max_stats) =
-            build_writer_with_mapping_types(&dwpt, &field_types, &self.stored_dicts)?;
+        let BuiltSegmentWriter {
+            mut writer,
+            field_infos,
+            bm25_stats,
+            min_max_stats,
+            superseded_doc_ids,
+        } = build_writer_with_mapping_types(&dwpt, &field_types, &self.stored_dicts)?;
         add_inverted_sections(&dwpt, &mut writer)?;
         add_doc_values_section(&dwpt, &field_types, &mut writer)?;
         add_bkd_section(&dwpt, &field_types, &mut writer)?;
@@ -1186,8 +1227,10 @@ impl DwptFlushSink for SearchSegmentSink {
             bj.write_to_qseg(&mut writer).map_err(internal)?;
         }
         let (writer, doc_remap) = match self.index_sort() {
-            Some(plan) => sort_flushed_segment(writer, &plan, &knn_configs)?,
-            None => (writer, None),
+            None if superseded_doc_ids.is_empty() => (writer, None),
+            plan => {
+                rewrite_flushed_segment(writer, plan.as_deref(), &knn_configs, &superseded_doc_ids)?
+            }
         };
         let (file_store, capture_bytes) = {
             let guard = self.registry.read().unwrap_or_else(|p| p.into_inner());
@@ -1357,5 +1400,48 @@ mod tests {
         assert!(!sink.replace_unregistered(&[a, b], merged, reader, (1, 2), None));
         assert_eq!(sink.flushed_ulids(), vec![a, b]);
         assert!(sink.reader(merged).is_none());
+    }
+
+    #[test]
+    fn flushing_duplicate_ids_drops_superseded_doc_from_segment_and_remap() {
+        let sink = SearchSegmentSink::new();
+        let ulid = SegmentUlid::from_bytes([7u8; 16]);
+        let mut dwpt = DwptBuffer::new(ulid);
+        let fid = FieldId::new(1);
+        for (id, seq, body, raw) in [
+            ("dup", 0, "old value", br#"{"body":"old value"}"#.as_slice()),
+            ("keep", 1, "solo", br#"{"body":"solo"}"#.as_slice()),
+            ("dup", 2, "new value", br#"{"body":"new value"}"#.as_slice()),
+        ] {
+            let fields = [(fid, "body", DwptFieldValue::Text(body))];
+            let doc = DwptDocument {
+                id: DocumentId::user_provided(id).expect("valid id"),
+                op_type: DocOpType::Index,
+                concurrency: ConcurrencyCheck::None,
+                primary_term: PrimaryTerm::INITIAL,
+                fields: &fields,
+                raw_source: raw,
+            };
+            dwpt.index_document(&doc, SeqNo::new(seq).expect("seq"), 1)
+                .expect("index doc");
+        }
+        let info = sink.flush_dwpt(dwpt).expect("flush dwpt");
+        assert_eq!(
+            info.doc_count, 2,
+            "superseded intra-segment doc must be dropped"
+        );
+        let remap = info.doc_remap.expect("doc_remap");
+        assert_eq!(remap[0], quorix_index::DELETED_DOC_ID);
+        assert_ne!(remap[1], quorix_index::DELETED_DOC_ID);
+        assert_ne!(remap[2], quorix_index::DELETED_DOC_ID);
+        let reader = sink.reader(ulid).expect("reader");
+        let id_bytes = reader
+            .section_bytes(SectionKind::IdPrimaryIndex)
+            .expect("id index");
+        let id_index = quorix_index::IdPrimaryIndexReader::open(id_bytes).expect("open id index");
+        assert_eq!(id_index.entry_count(), 2);
+        let dup_entry = id_index.lookup("dup").expect("dup present");
+        assert_eq!(dup_entry.seq_no, SeqNo::new(2).expect("seq 2"));
+        assert_eq!(dup_entry.doc_id, remap[2]);
     }
 }

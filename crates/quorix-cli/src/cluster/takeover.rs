@@ -1,10 +1,11 @@
 //! Takes the metadata of a node that ran alone over into the cluster it founds.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use quorix_common::{
     AliasAction, ClusterState, ClusterStateDelta, IndexUuid, LocalWalMetadataStore, MetadataStore,
-    QuorixError, QuorixResult,
+    QuorixError, QuorixResult, ShardKey,
 };
 
 use super::core::ClusterCore;
@@ -60,6 +61,15 @@ pub fn read_local_state(
 /// Data streams are refused: their generations and backing indices cannot be rebuilt from
 /// the state alone, and losing them silently is worse than a refusal.
 pub fn takeover_deltas(state: &ClusterState) -> QuorixResult<Vec<ClusterStateDelta>> {
+    takeover_deltas_with_terms(state, &BTreeMap::new())
+}
+
+/// Like [`takeover_deltas`], preserving per-unit primary terms above `1` from `commit_terms`
+/// or from `state` so restored or cloned standalone indices keep their term in the cluster.
+pub fn takeover_deltas_with_terms(
+    state: &ClusterState,
+    commit_terms: &BTreeMap<IndexUuid, Vec<u64>>,
+) -> QuorixResult<Vec<ClusterStateDelta>> {
     if !state.data_streams.is_empty() {
         return Err(QuorixError::IllegalArgument {
             reason: "the standalone metadata contains data streams, which cannot be taken over \
@@ -115,13 +125,38 @@ pub fn takeover_deltas(state: &ClusterState) -> QuorixResult<Vec<ClusterStateDel
     let mut indices: Vec<_> = state.indices.values().collect();
     indices.sort_by(|a, b| a.name.cmp(&b.name));
     for meta in indices {
-        deltas.push(ClusterStateDelta::CreateIndex {
-            uuid: meta.uuid,
-            name: meta.name.clone(),
-            settings: meta.settings.clone(),
-            mapping: meta.mapping.clone(),
-            shards: Vec::new(),
-        });
+        let mut primary_terms: Vec<u64> = (0..meta.unit_count())
+            .map(|unit| {
+                let state_term = meta.unit_allocation(unit).map_or(0, |a| a.primary_term);
+                let disk_term = commit_terms
+                    .get(&meta.uuid)
+                    .and_then(|v| v.get(unit as usize))
+                    .copied()
+                    .unwrap_or(0);
+                state_term.max(disk_term)
+            })
+            .collect();
+        if primary_terms.iter().all(|&t| t <= 1) {
+            primary_terms.clear();
+        }
+        if meta.is_split() {
+            deltas.push(ClusterStateDelta::CreateSplitIndex {
+                uuid: meta.uuid,
+                name: meta.name.clone(),
+                settings: meta.settings.clone(),
+                mapping: meta.mapping.clone(),
+                primary_terms,
+            });
+        } else {
+            deltas.push(ClusterStateDelta::CreateIndex {
+                uuid: meta.uuid,
+                name: meta.name.clone(),
+                settings: meta.settings.clone(),
+                mapping: meta.mapping.clone(),
+                shards: Vec::new(),
+                primary_terms,
+            });
+        }
     }
     let mut actions = Vec::new();
     let mut aliases: Vec<_> = state.aliases.iter().collect();
@@ -169,14 +204,29 @@ pub fn ensure_takeover_safe(
     }
     // Without the data role the index would wait for the first data node, which has no documents.
     if !state.node(me).is_some_and(|node| node.is_data())
-        && deltas
-            .iter()
-            .any(|delta| matches!(delta, ClusterStateDelta::CreateIndex { .. }))
+        && deltas.iter().any(|delta| {
+            matches!(
+                delta,
+                ClusterStateDelta::CreateIndex { .. } | ClusterStateDelta::CreateSplitIndex { .. }
+            )
+        })
     {
         return Err(QuorixError::IllegalArgument {
             reason: format!(
                 "node [{me}] holds the documents of a node that ran alone but has no data role; \
                  give it the data role until its indices have copies on other nodes"
+            ),
+        });
+    }
+    if let Some(required) = deltas
+        .iter()
+        .filter_map(ClusterStateDelta::required_placement_version)
+        .find(|&required| required > state.placement_version)
+    {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!(
+                "refusing to take over standalone indices requiring placement version [{required}] while cluster runs [{}]; keeping the standalone metadata file untouched",
+                state.placement_version
             ),
         });
     }
@@ -190,7 +240,10 @@ pub fn ensure_takeover_safe(
     let mut simulated = state.clone();
     for delta in deltas {
         let create_target = match delta {
-            ClusterStateDelta::CreateIndex { uuid, name, .. } => Some((*uuid, name.as_str())),
+            ClusterStateDelta::CreateIndex { uuid, name, .. }
+            | ClusterStateDelta::CreateSplitIndex { uuid, name, .. } => {
+                Some((*uuid, name.as_str()))
+            }
             _ => None,
         };
         match simulated.apply_delta_pure(delta.clone()) {
@@ -198,20 +251,31 @@ pub fn ensure_takeover_safe(
                 if let Some((uuid, name)) = create_target
                     && transition.mutated
                 {
-                    let primary = transition
-                        .next_state
-                        .index_by_uuid(&uuid)
-                        .and_then(|meta| meta.allocation.primary.as_ref());
-                    if primary != Some(me) {
-                        let placed = primary.map_or("none", quorix_common::NodeId::as_str);
+                    let Some(meta) = transition.next_state.index_by_uuid(&uuid) else {
                         return Err(QuorixError::IllegalArgument {
                             reason: format!(
                                 "refusing to take over standalone metadata: index [{name}] would \
-                                 place its primary on [{placed}] instead of [{me}] because other \
+                                 place its primary on [none] instead of [{me}] because other \
                                  data nodes are already in the cluster; keeping the standalone \
                                  metadata file untouched"
                             ),
                         });
+                    };
+                    for shard in 0..meta.unit_count() {
+                        let primary = meta
+                            .unit_allocation(shard)
+                            .and_then(|alloc| alloc.primary.as_ref());
+                        if primary != Some(me) {
+                            let placed = primary.map_or("none", quorix_common::NodeId::as_str);
+                            return Err(QuorixError::IllegalArgument {
+                                reason: format!(
+                                    "refusing to take over standalone metadata: index [{name}] \
+                                     shard [{shard}] would place its primary on [{placed}] \
+                                     instead of [{me}] because other data nodes are already in \
+                                     the cluster; keeping the standalone metadata file untouched"
+                                ),
+                            });
+                        }
                     }
                 }
                 simulated = transition.next_state;
@@ -241,13 +305,34 @@ pub async fn run(core: &ClusterCore) -> QuorixResult<usize> {
     let uuid = core.own_cluster_uuid;
     let name = core.settings.cluster_name.clone();
     let dir = state_dir.clone();
-    let local = tokio::task::spawn_blocking(move || read_local_state(&dir, uuid, &name))
-        .await
-        .map_err(|err| QuorixError::Internal {
-            reason: format!("reading the standalone metadata failed: {err}"),
-            caused_by: None,
-        })??;
-    let deltas = takeover_deltas(&local)?;
+    let path_data = core.path_data.clone();
+    let (local, commit_terms) = tokio::task::spawn_blocking(move || {
+        let local = read_local_state(&dir, uuid, &name)?;
+        let mut commit_terms = BTreeMap::new();
+        for meta in local.indices.values() {
+            let terms: Vec<u64> = (0..meta.unit_count())
+                .map(|unit| {
+                    let shard_dir = crate::config::stripe_shard_dir(
+                        &path_data,
+                        &meta.name,
+                        ShardKey::new(meta.uuid, unit),
+                    );
+                    crate::recovery_files::latest_commit_primary_term(
+                        &shard_dir,
+                        *meta.uuid.as_bytes(),
+                    )
+                })
+                .collect();
+            commit_terms.insert(meta.uuid, terms);
+        }
+        Ok::<_, QuorixError>((local, commit_terms))
+    })
+    .await
+    .map_err(|err| QuorixError::Internal {
+        reason: format!("reading the standalone metadata failed: {err}"),
+        caused_by: None,
+    })??;
+    let deltas = takeover_deltas_with_terms(&local, &commit_terms)?;
     ensure_takeover_safe(&core.state(), &core.node_id, &deltas)?;
     let count = deltas.len();
     for delta in deltas {
@@ -284,6 +369,7 @@ mod tests {
                 settings: IndexSettings::default(),
                 mapping: Default::default(),
                 shards: Vec::new(),
+                primary_terms: Vec::new(),
             })
             .expect("create")
             .next_state;
@@ -358,6 +444,7 @@ mod tests {
             settings: IndexSettings::new(1, replicas),
             mapping: Default::default(),
             shards: Vec::new(),
+            primary_terms: Vec::new(),
         }
     }
 
@@ -541,11 +628,137 @@ mod tests {
                     settings: IndexSettings::new(1, 0),
                     mapping: Default::default(),
                     shards: Vec::new(),
+                    primary_terms: Vec::new(),
                 })
                 .expect("create data stream");
         }
         let err = check_metadata(&dir, uuid, "c").expect_err("data streams must be refused");
         assert!(err.to_string().contains("data streams"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn takeover_preserves_split_indices_and_checks_version_and_all_units() {
+        let me = quorix_common::NodeId::new("a").expect("id");
+        let uuid = IndexUuid::from_bytes([21; 16]);
+        let split_uuid = IndexUuid::from_bytes([22; 16]);
+        let solo = ClusterState::empty(uuid, "c")
+            .apply_delta_pure(ClusterStateDelta::CreateSplitIndex {
+                uuid: split_uuid,
+                name: "split-books".to_owned(),
+                settings: IndexSettings::new(2, 0),
+                mapping: Default::default(),
+                primary_terms: Vec::new(),
+            })
+            .expect("create split standalone")
+            .next_state;
+        let deltas = takeover_deltas(&solo).expect("deltas");
+        assert_eq!(deltas.len(), 1);
+        assert!(
+            matches!(&deltas[0], ClusterStateDelta::CreateSplitIndex { name, .. } if name == "split-books")
+        );
+
+        let a_v2 = test_node("a", 1, &["cluster_manager", "data"], 2);
+        let b_v2 = test_node("b", 2, &["cluster_manager", "data"], 2);
+        let apply = |state: &ClusterState, delta| {
+            state
+                .apply_delta_pure(delta)
+                .expect("delta applies")
+                .next_state
+        };
+        let v0 = apply(
+            &ClusterState::empty(uuid, "c"),
+            ClusterStateDelta::NodeJoined { node: a_v2.clone() },
+        );
+        let err = ensure_takeover_safe(&v0, &me, &deltas)
+            .expect_err("split takeover must wait for placement version 2");
+        assert!(err.to_string().contains("placement version"), "{err}");
+
+        let two = apply(
+            &apply(&v0, ClusterStateDelta::NodeJoined { node: b_v2.clone() }),
+            ClusterStateDelta::SetPlacementVersion {
+                version: 1,
+                nodes: [me.clone(), b_v2.id.clone()].into_iter().collect(),
+            },
+        );
+        let two = apply(
+            &apply(&two, ClusterStateDelta::NodeJoined { node: a_v2 }),
+            ClusterStateDelta::NodeJoined { node: b_v2.clone() },
+        );
+        let two_v2 = apply(
+            &two,
+            ClusterStateDelta::SetPlacementVersion {
+                version: quorix_common::SHARD_PLACEMENT_VERSION,
+                nodes: [me.clone(), b_v2.id.clone()].into_iter().collect(),
+            },
+        );
+        let err = ensure_takeover_safe(&two_v2, &me, &deltas)
+            .expect_err("shard 1 placed on b must refuse takeover");
+        assert!(err.to_string().contains("shard [1]"), "{err}");
+        assert!(err.to_string().contains("[b]"), "{err}");
+    }
+
+    #[test]
+    fn takeover_preserves_commit_primary_terms_above_one() {
+        let me = quorix_common::NodeId::new("a").expect("id");
+        let uuid = IndexUuid::from_bytes([31; 16]);
+        let idx_uuid = IndexUuid::from_bytes([32; 16]);
+        let solo = ClusterState::empty(uuid, "c")
+            .apply_delta_pure(create_index_delta("restored", idx_uuid, 0))
+            .expect("create")
+            .next_state;
+        let mut commit_terms = BTreeMap::new();
+        commit_terms.insert(idx_uuid, vec![3]);
+        let deltas = takeover_deltas_with_terms(&solo, &commit_terms).expect("deltas");
+        assert!(matches!(
+            &deltas[0],
+            ClusterStateDelta::CreateIndex { primary_terms, .. } if primary_terms == &[3]
+        ));
+
+        let v2 = ClusterState::empty(uuid, "c")
+            .apply_delta_pure(ClusterStateDelta::NodeJoined {
+                node: test_node("a", 1, &["cluster_manager", "data"], 2),
+            })
+            .expect("join")
+            .next_state
+            .apply_delta_pure(ClusterStateDelta::SetPlacementVersion {
+                version: 1,
+                nodes: vec![me.clone()],
+            })
+            .expect("v1")
+            .next_state
+            .apply_delta_pure(ClusterStateDelta::NodeJoined {
+                node: test_node("a", 1, &["cluster_manager", "data"], 2),
+            })
+            .expect("rejoin v2")
+            .next_state
+            .apply_delta_pure(ClusterStateDelta::SetPlacementVersion {
+                version: quorix_common::SHARD_PLACEMENT_VERSION,
+                nodes: vec![me.clone()],
+            })
+            .expect("v2")
+            .next_state;
+        let err = ensure_takeover_safe(&v2, &me, &deltas)
+            .expect_err("term > 1 takeover must wait for placement version 3");
+        assert!(err.to_string().contains("[3]"), "{err}");
+
+        let v3 = v2
+            .apply_delta_pure(ClusterStateDelta::NodeJoined {
+                node: test_node(
+                    "a",
+                    1,
+                    &["cluster_manager", "data"],
+                    quorix_common::PRIMARY_TERM_PLACEMENT_VERSION,
+                ),
+            })
+            .expect("rejoin v3")
+            .next_state
+            .apply_delta_pure(ClusterStateDelta::SetPlacementVersion {
+                version: quorix_common::PRIMARY_TERM_PLACEMENT_VERSION,
+                nodes: vec![me.clone()],
+            })
+            .expect("v3")
+            .next_state;
+        ensure_takeover_safe(&v3, &me, &deltas).expect("v3 allows term > 1 takeover");
     }
 }

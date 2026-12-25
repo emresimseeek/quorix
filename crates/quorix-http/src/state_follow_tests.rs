@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use quorix_common::{
-    ClusterStateDelta, LocalWalMetadataStore, NodeId, QuorixError, ThreadPoolRegistry,
+    ClusterStateDelta, LocalWalMetadataStore, MetadataStore, NodeId, QuorixError,
+    ThreadPoolRegistry,
 };
 use serde_json::json;
 
@@ -221,6 +222,7 @@ fn a_node_that_left_keeps_its_copy_until_the_state_places_it_elsewhere() {
     };
     commit(ClusterStateDelta::CopyStarted {
         index_uuid: uuid,
+        shard: 0,
         node_id: peer.clone(),
         primary_term: term,
         recovery_id: None,
@@ -434,4 +436,466 @@ fn k_nn_models_follow_the_state() {
     p.b.delete_knn_model("m1").expect("delete");
     p.a.apply_cluster_state().expect("follow");
     assert!(p.a.get_knn_model("m1").is_err());
+}
+
+#[test]
+fn converting_layout_does_not_create_empty_units_or_start_recoveries() {
+    let store = Arc::new(LocalWalMetadataStore::in_memory(fresh_uuid(), "conv"));
+    let id_a: NodeId = "node-a".parse().expect("node id");
+    let id_b: NodeId = "node-b".parse().expect("node id");
+    let make_node = |id: &NodeId| {
+        let mut node = (*unknown_node(id.clone())).clone();
+        node.placement_version = quorix_common::SHARD_PLACEMENT_VERSION;
+        node.process_id = format!("{id}-1");
+        node
+    };
+    for id in [&id_a, &id_b] {
+        store
+            .apply_delta_sync(ClusterStateDelta::NodeJoined {
+                node: make_node(id),
+            })
+            .expect("join");
+    }
+    store
+        .apply_delta_sync(ClusterStateDelta::SetPlacementVersion {
+            version: 1,
+            nodes: vec![id_a.clone(), id_b.clone()],
+        })
+        .expect("v1");
+    for id in [&id_a, &id_b] {
+        store
+            .apply_delta_sync(ClusterStateDelta::NodeJoined {
+                node: make_node(id),
+            })
+            .expect("rejoin");
+    }
+    store
+        .apply_delta_sync(ClusterStateDelta::SetPlacementVersion {
+            version: quorix_common::SHARD_PLACEMENT_VERSION,
+            nodes: vec![id_a.clone(), id_b.clone()],
+        })
+        .expect("v2");
+    let a = engine_on(&store, &id_a);
+    let b = engine_on(&store, &id_b);
+
+    // Case 1: single-copy term-1 index (replicas=0).
+    let uuid1 = fresh_uuid();
+    store
+        .apply_delta_sync(ClusterStateDelta::CreateIndex {
+            uuid: uuid1,
+            name: "solo".to_owned(),
+            settings: quorix_common::IndexSettings::new(2, 0),
+            mapping: quorix_common::IndexMapping::default(),
+            shards: Vec::new(),
+            primary_terms: Vec::new(),
+        })
+        .expect("create solo");
+    let solo_meta = store
+        .current_state()
+        .index_by_uuid(&uuid1)
+        .cloned()
+        .expect("solo");
+    let solo_primary = solo_meta.allocation.primary.clone().expect("primary");
+    let solo_engine = if solo_primary == id_a { &a } else { &b };
+    solo_engine.apply_cluster_state().expect("open unit 0");
+    assert!(solo_engine.has_local_shard(quorix_common::ShardKey::new(uuid1, 0)));
+    store
+        .apply_delta_sync(ClusterStateDelta::ConvertLayout {
+            index_uuid: uuid1,
+            primary_term: solo_meta.allocation.primary_term,
+        })
+        .expect("convert solo");
+    solo_engine.apply_cluster_state().expect("follow convert");
+    assert!(solo_engine.has_local_shard(quorix_common::ShardKey::new(uuid1, 0)));
+    assert!(!solo_engine.has_local_shard(quorix_common::ShardKey::new(uuid1, 1)));
+    assert!(solo_engine.pending_shard_recoveries().is_empty());
+
+    // Case 2: two-copy index (replicas=1); neither primary nor replica queues recoveries while converting.
+    let uuid2 = fresh_uuid();
+    store
+        .apply_delta_sync(ClusterStateDelta::CreateIndex {
+            uuid: uuid2,
+            name: "pair".to_owned(),
+            settings: quorix_common::IndexSettings::new(2, 1),
+            mapping: quorix_common::IndexMapping::default(),
+            shards: Vec::new(),
+            primary_terms: Vec::new(),
+        })
+        .expect("create pair");
+    let pair_meta = store
+        .current_state()
+        .index_by_uuid(&uuid2)
+        .cloned()
+        .expect("pair");
+    let pair_primary = pair_meta.allocation.primary.clone().expect("primary");
+    let replica = if pair_primary == id_a {
+        id_b.clone()
+    } else {
+        id_a.clone()
+    };
+    let rec_id = pair_meta.allocation.recovery_ids.get(&replica).copied();
+    store
+        .apply_delta_sync(ClusterStateDelta::CopyStarted {
+            index_uuid: uuid2,
+            shard: 0,
+            node_id: replica.clone(),
+            primary_term: pair_meta.allocation.primary_term,
+            recovery_id: rec_id,
+        })
+        .expect("copy started");
+    a.apply_cluster_state().expect("follow a");
+    b.apply_cluster_state().expect("follow b");
+    store
+        .apply_delta_sync(ClusterStateDelta::ConvertLayout {
+            index_uuid: uuid2,
+            primary_term: pair_meta.allocation.primary_term,
+        })
+        .expect("convert pair");
+    a.apply_cluster_state().expect("follow a convert");
+    b.apply_cluster_state().expect("follow b convert");
+    for engine in [&a, &b] {
+        assert!(!engine.has_local_shard(quorix_common::ShardKey::new(uuid2, 1)));
+        assert!(engine.pending_shard_recoveries().is_empty());
+    }
+}
+
+#[test]
+fn stale_state_keeps_files_until_caught_up_then_removes_moved_and_deleted_copies() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use quorix_common::{
+        ApplyOutcome, BoxFuture, ClusterNode, ClusterState, IndexUuid, SegmentUlid, ShardKey,
+    };
+
+    use crate::engine::{NodePersistence, SyncMetadataStore, WalOp};
+
+    struct GatedStore {
+        inner: Arc<LocalWalMetadataStore>,
+        caught_up: AtomicBool,
+    }
+
+    impl MetadataStore for GatedStore {
+        fn current_state(&self) -> Arc<ClusterState> {
+            self.inner.current_state()
+        }
+
+        fn last_leader_contact_ms(&self) -> u64 {
+            self.inner.last_leader_contact_ms()
+        }
+
+        fn is_caught_up(&self) -> bool {
+            self.caught_up.load(Ordering::Acquire)
+        }
+
+        fn wait_for_security_epoch(
+            &self,
+            epoch: u64,
+            timeout: Duration,
+        ) -> BoxFuture<'_, quorix_common::QuorixResult<()>> {
+            self.inner.wait_for_security_epoch(epoch, timeout)
+        }
+
+        fn apply_delta(
+            &self,
+            delta: ClusterStateDelta,
+        ) -> BoxFuture<'_, quorix_common::QuorixResult<ApplyOutcome>> {
+            self.inner.apply_delta(delta)
+        }
+
+        fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+            self.inner.subscribe()
+        }
+
+        fn wait_for_state_version(
+            &self,
+            version: u64,
+            timeout: Duration,
+        ) -> BoxFuture<'_, quorix_common::QuorixResult<()>> {
+            self.inner.wait_for_state_version(version, timeout)
+        }
+    }
+
+    impl SyncMetadataStore for GatedStore {
+        fn apply_delta_sync(
+            &self,
+            delta: ClusterStateDelta,
+        ) -> quorix_common::QuorixResult<ApplyOutcome> {
+            self.inner.apply_delta_sync(delta)
+        }
+    }
+
+    struct DeleteTracker {
+        deleted: Mutex<Vec<ShardKey>>,
+    }
+
+    impl NodePersistence for DeleteTracker {
+        fn on_index_created(
+            &self,
+            _index: &str,
+            _key: ShardKey,
+        ) -> quorix_common::QuorixResult<()> {
+            Ok(())
+        }
+
+        fn on_index_deleted(&self, _index: &str, key: ShardKey) -> quorix_common::QuorixResult<()> {
+            self.deleted.lock().unwrap().push(key);
+            Ok(())
+        }
+
+        fn on_wal_record(
+            &self,
+            _index: &str,
+            _key: ShardKey,
+            _op: &WalOp<'_>,
+        ) -> quorix_common::QuorixResult<()> {
+            Ok(())
+        }
+
+        fn on_segment_flushed(
+            &self,
+            _index: &str,
+            _key: ShardKey,
+            _ulid: SegmentUlid,
+            _doc_count: u32,
+            _qseg_bytes: &[u8],
+            _file_xxh3_128: u128,
+            _active_segments: &[(SegmentUlid, u32, u64, u128)],
+            _max_seq_no: u64,
+            _primary_term: u64,
+        ) -> quorix_common::QuorixResult<()> {
+            Ok(())
+        }
+    }
+
+    let make_node = |id: &NodeId, present: bool| ClusterNode {
+        id: id.clone(),
+        raft_id: ClusterNode::raft_id_for(id),
+        name: id.as_str().to_owned(),
+        control_addr: "127.0.0.1:1".to_owned(),
+        data_addr: "127.0.0.1:2".to_owned(),
+        http_addr: "127.0.0.1:3".to_owned(),
+        roles: vec!["data".to_owned(), "cluster_manager".to_owned()],
+        version: "1.0.6".to_owned(),
+        attributes: std::collections::BTreeMap::new(),
+        present,
+        placement_version: quorix_common::PLACEMENT_VERSION,
+        process_id: format!("p-{id}"),
+    };
+
+    let raw = Arc::new(LocalWalMetadataStore::in_memory(fresh_uuid(), "stale106"));
+    let gated = Arc::new(GatedStore {
+        inner: Arc::clone(&raw),
+        caught_up: AtomicBool::new(true),
+    });
+    let id_a: NodeId = "node-a".parse().expect("id");
+    let id_b: NodeId = "node-b".parse().expect("id");
+    for id in [&id_a, &id_b] {
+        raw.apply_delta_sync(ClusterStateDelta::NodeJoined {
+            node: make_node(id, true),
+        })
+        .expect("join");
+    }
+    raw.apply_delta_sync(ClusterStateDelta::SetPlacementVersion {
+        version: quorix_common::PLACEMENT_VERSION,
+        nodes: vec![id_a.clone(), id_b.clone()],
+    })
+    .expect("v1");
+
+    let uuid = fresh_uuid();
+    raw.apply_delta_sync(ClusterStateDelta::CreateIndex {
+        uuid,
+        name: "moved".to_owned(),
+        settings: quorix_common::IndexSettings::new(1, 0),
+        mapping: quorix_common::IndexMapping::default(),
+        shards: Vec::new(),
+        primary_terms: Vec::new(),
+    })
+    .expect("create");
+    let key0 = ShardKey::new(uuid, 0);
+    let primary = raw
+        .current_state()
+        .index_by_uuid(&uuid)
+        .expect("meta")
+        .allocation
+        .primary
+        .clone()
+        .expect("primary");
+    let other = if primary == id_a {
+        id_b.clone()
+    } else {
+        id_a.clone()
+    };
+
+    let tracker = Arc::new(DeleteTracker {
+        deleted: Mutex::new(Vec::new()),
+    });
+    let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
+    let engine = SingleNodeEngine::with_engine_store_and_persistence(
+        EngineMetadataStore::from_sync(Arc::clone(&gated) as Arc<dyn SyncMetadataStore>),
+        pools,
+        DEFAULT_INDEXING_BUFFER_BYTES,
+        Some(Arc::clone(&tracker) as Arc<dyn NodePersistence>),
+    )
+    .expect("engine");
+    engine.set_cluster(Arc::new(StandaloneCluster::new(primary.clone())));
+    engine.apply_cluster_state().expect("initial follow");
+    assert!(engine.has_local_copy(uuid));
+
+    // Move the copy to `other`, finish the move, then simulate restarting with that old state
+    // before catching up.
+    let complete_move = |idx: IndexUuid, from: &NodeId, to: &NodeId| {
+        let meta = raw
+            .current_state()
+            .index_by_uuid(&idx)
+            .cloned()
+            .expect("meta");
+        raw.apply_delta_sync(ClusterStateDelta::MoveCopy {
+            index_uuid: idx,
+            shard: 0,
+            from_node: from.clone(),
+            to_node: to.clone(),
+        })
+        .expect("move");
+        let rec_id = raw
+            .current_state()
+            .index_by_uuid(&idx)
+            .and_then(|m| m.allocation.recovery_ids.get(to).copied());
+        raw.apply_delta_sync(ClusterStateDelta::CopyStarted {
+            index_uuid: idx,
+            shard: 0,
+            node_id: to.clone(),
+            primary_term: meta.allocation.primary_term,
+            recovery_id: rec_id,
+        })
+        .expect("copy started");
+        raw.apply_delta_sync(ClusterStateDelta::MoveFinished {
+            index_uuid: idx,
+            shard: 0,
+            source: from.clone(),
+            target: to.clone(),
+            primary_term: meta.allocation.primary_term,
+        })
+        .expect("move finished");
+    };
+    complete_move(uuid, &primary, &other);
+
+    gated.caught_up.store(false, Ordering::Release);
+    engine
+        .apply_cluster_state()
+        .expect("deferred while not caught up");
+    assert!(
+        !engine.has_local_copy(uuid),
+        "copy must be detached from memory"
+    );
+    assert!(
+        tracker.deleted.lock().unwrap().is_empty(),
+        "must not delete moved copy before caught up"
+    );
+
+    // Once caught up with the exact same state_version still saying moved away, files are deleted.
+    gated.caught_up.store(true, Ordering::Release);
+    engine
+        .apply_cluster_state()
+        .expect("cleanup runs after caught up");
+    assert_eq!(*tracker.deleted.lock().unwrap(), vec![key0]);
+
+    // Also verify an index missing from the state (e.g. old snapshot) is never deleted before
+    // catch-up, and is deleted once caught up with the same state_version.
+    let uuid_del = fresh_uuid();
+    raw.apply_delta_sync(ClusterStateDelta::CreateIndex {
+        uuid: uuid_del,
+        name: "gone".to_owned(),
+        settings: quorix_common::IndexSettings::new(1, 0),
+        mapping: quorix_common::IndexMapping::default(),
+        shards: Vec::new(),
+        primary_terms: Vec::new(),
+    })
+    .expect("create gone");
+    let gone_primary = raw
+        .current_state()
+        .index_by_uuid(&uuid_del)
+        .expect("meta")
+        .allocation
+        .primary
+        .clone()
+        .expect("primary");
+    engine.set_cluster(Arc::new(StandaloneCluster::new(gone_primary)));
+    engine.apply_cluster_state().expect("follow gone");
+    assert!(engine.has_local_copy(uuid_del));
+
+    raw.apply_delta_sync(ClusterStateDelta::DeleteIndex {
+        index_uuid: uuid_del,
+    })
+    .expect("delete gone");
+    tracker.deleted.lock().unwrap().clear();
+    gated.caught_up.store(false, Ordering::Release);
+    engine
+        .apply_cluster_state()
+        .expect("deferred delete while not caught up");
+    assert!(!engine.has_local_copy(uuid_del));
+    assert!(
+        tracker.deleted.lock().unwrap().is_empty(),
+        "must not delete unknown index before caught up"
+    );
+
+    gated.caught_up.store(true, Ordering::Release);
+    engine
+        .apply_cluster_state()
+        .expect("cleanup deleted index after caught up");
+    assert_eq!(
+        *tracker.deleted.lock().unwrap(),
+        vec![ShardKey::new(uuid_del, 0)]
+    );
+    // Moved away and back before catching up: files are never deleted.
+    let uuid_back = fresh_uuid();
+    raw.apply_delta_sync(ClusterStateDelta::CreateIndex {
+        uuid: uuid_back,
+        name: "back".to_owned(),
+        settings: quorix_common::IndexSettings::new(1, 0),
+        mapping: quorix_common::IndexMapping::default(),
+        shards: Vec::new(),
+        primary_terms: Vec::new(),
+    })
+    .expect("create back");
+    let back_p = raw
+        .current_state()
+        .index_by_uuid(&uuid_back)
+        .expect("meta")
+        .allocation
+        .primary
+        .clone()
+        .expect("primary");
+    let back_other = if back_p == id_a {
+        id_b.clone()
+    } else {
+        id_a.clone()
+    };
+    engine.set_cluster(Arc::new(StandaloneCluster::new(back_p.clone())));
+    engine.apply_cluster_state().expect("follow back");
+    assert!(engine.has_local_copy(uuid_back));
+
+    complete_move(uuid_back, &back_p, &back_other);
+
+    tracker.deleted.lock().unwrap().clear();
+    gated.caught_up.store(false, Ordering::Release);
+    engine
+        .apply_cluster_state()
+        .expect("old state before catch-up");
+    assert!(
+        tracker.deleted.lock().unwrap().is_empty(),
+        "old moved-away state must not delete files"
+    );
+
+    complete_move(uuid_back, &back_other, &back_p);
+
+    gated.caught_up.store(true, Ordering::Release);
+    engine
+        .apply_cluster_state()
+        .expect("caught up with copy moved back");
+    assert!(
+        tracker.deleted.lock().unwrap().is_empty(),
+        "files must survive when copy moved away and back before catch-up"
+    );
 }

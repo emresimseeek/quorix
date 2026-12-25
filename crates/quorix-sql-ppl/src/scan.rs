@@ -31,7 +31,7 @@ use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
     SendableRecordBatchStream,
 };
-use quorix_common::{InternalSystemPrivilege, SecurityContext};
+use quorix_common::{InternalSystemPrivilege, QuorixError, QuorixResult, SecurityContext};
 use quorix_index::{ColumnKind, SegmentReader};
 use quorix_query::{
     AnalyzerRegistry, BoolQuery, Query, QueryExecOptions, RangeBound, RangeQuery, RangeValue,
@@ -40,6 +40,22 @@ use quorix_query::{
 
 /// Virtual relevance score column exposed on every `QuorixTableProvider` schema.
 pub const SCORE_COLUMN_NAME: &str = "_score";
+
+/// Virtual source index metadata column exposed when a SQL/PPL query references `_index`.
+pub const INDEX_COLUMN_NAME: &str = "_index";
+
+/// Arrow field metadata key recording the original OpenSearch/Quorix mapping type.
+pub const FIELD_TYPE_METADATA_KEY: &str = "quorix.field_type";
+
+/// Arrow field metadata key set to `"1"` when merged member indices disagree on a field's
+/// mapping or Arrow type, disabling filter pushdown on that field so DataFusion evaluates the
+/// exact predicate after casting.
+pub const FIELD_MIXED_METADATA_KEY: &str = "quorix.field_mixed";
+
+/// Arrow field metadata key carrying the 400 error message for a structural type conflict
+/// (e.g., `geo_point` or `List` vs a scalar). Kept in the schema so `SHOW`/`DESCRIBE` and queries
+/// that do not project or filter the column succeed, and raised lazily when the column is used.
+pub const FIELD_CONFLICT_METADATA_KEY: &str = "quorix.field_conflict";
 
 /// Internal marker field attached to root documents in nested Block-Join segments.
 const QUORIX_ROOT_FIELD: &str = "_quorix_root";
@@ -126,6 +142,7 @@ pub fn discover_schema(
         for name in seg.scoped_field_names(security) {
             if !security.is_field_allowed(&name)
                 || name == SCORE_COLUMN_NAME
+                || name == INDEX_COLUMN_NAME
                 || name == QUORIX_ROOT_FIELD
             {
                 continue;
@@ -170,15 +187,597 @@ pub fn discover_schema(
     Arc::new(Schema::new(arrow_fields))
 }
 
-/// DataFusion [`TableProvider`] wrapping Quorix immutable `.qseg` segments.
+/// One concrete local index belonging to a multi-index table scan.
+///
+/// Each member keeps its own [`SecurityContext`] (DLS/FLS/masking) and `base_query`
+/// (e.g. alias filter) so rules from one index never leak into another.
+#[derive(Clone)]
+pub struct LocalIndexMember {
+    /// Concrete index name exposed via `_index`.
+    pub index_name: String,
+    /// Immutable local `.qseg` segments for this index.
+    pub segments: Vec<Arc<dyn SegmentReader>>,
+    /// Per-index security context (DLS/FLS/masking).
+    pub security: SecurityContext,
+    /// Optional per-index base query (e.g. alias filter or pushed full-text query).
+    pub base_query: Option<Query>,
+    /// Analyzer registry used when running `base_query` / pushed filters on this index.
+    pub analyzers: Arc<AnalyzerRegistry>,
+}
+
+/// Pure, commutative, and associative merge of two definitions of the same field from different
+/// indices.
+///
+/// Rules:
+/// - Structural conflicts ([`FIELD_CONFLICT_METADATA_KEY`]) are absorbing (top element).
+/// - `Null` is the identity element.
+/// - Integer types widen to the widest integer type; integer + float widens to `Float64`.
+/// - Float types widen to `Float64` when mixed (`scaled_float` mixed with `float`/`half_float`
+///   promotes to `double`).
+/// - Date types widen to the finer time unit (`date` + `date_nanos` -> `Timestamp(Nanosecond, UTC)`
+///   with `quorix.field_type = "date_nanos"`).
+/// - String-like types (`keyword`, `constant_keyword`, `wildcard`, `match_only_text`, `text`,
+///   plain or dictionary-encoded UTF-8) unify to one string type (`Dictionary<UInt32, Utf8>` when
+///   both sides use it, otherwise `Utf8`).
+/// - Two different scalar families (string, numeric, boolean, date, ip) widen to `Utf8` with
+///   `quorix.field_type = "keyword"` and `quorix.field_mixed = "1"`; each member is cast directly
+///   from its own original type to `Utf8` so text values never depend on merge order.
+/// - `List<T>` merges item types recursively.
+/// - Structural conflicts (e.g. `geo_point`, struct, or `List` vs scalar) stay in the schema with
+///   `DataType::Null` and [`FIELD_CONFLICT_METADATA_KEY`] so queries that do not project or filter
+///   the column succeed, and raise `400` lazily when the column is used.
+pub fn merge_field_types(
+    field_name: &str,
+    left_index: &str,
+    left: &Field,
+    right_index: &str,
+    right: &Field,
+) -> QuorixResult<Field> {
+    let nullable = left.is_nullable() || right.is_nullable();
+    if left.metadata().contains_key(FIELD_CONFLICT_METADATA_KEY)
+        || right.metadata().contains_key(FIELD_CONFLICT_METADATA_KEY)
+    {
+        return Ok(make_conflict_field(
+            field_name,
+            left_index,
+            left,
+            right_index,
+            right,
+            nullable,
+        ));
+    }
+    if matches!(left.data_type(), DataType::Null) {
+        return Ok(right.clone());
+    }
+    if matches!(right.data_type(), DataType::Null) {
+        return Ok(left.clone());
+    }
+
+    let mixed_in = is_field_mixed(left) || is_field_mixed(right);
+
+    if let (DataType::List(li), DataType::List(ri)) = (left.data_type(), right.data_type()) {
+        let merged_item = merge_field_types(
+            field_name,
+            left_index,
+            li.as_ref(),
+            right_index,
+            ri.as_ref(),
+        )?;
+        if let Some(reason) = merged_item.metadata().get(FIELD_CONFLICT_METADATA_KEY) {
+            let mut meta = std::collections::HashMap::with_capacity(2);
+            meta.insert(FIELD_CONFLICT_METADATA_KEY.to_owned(), reason.clone());
+            meta.insert(FIELD_MIXED_METADATA_KEY.to_owned(), "1".to_owned());
+            return Ok(Field::new(field_name, DataType::Null, nullable).with_metadata(meta));
+        }
+        let mut meta = std::collections::HashMap::new();
+        if let Some(ft) = merged_item.metadata().get(FIELD_TYPE_METADATA_KEY) {
+            meta.insert(FIELD_TYPE_METADATA_KEY.to_owned(), ft.clone());
+        }
+        if mixed_in || is_field_mixed(&merged_item) || left.data_type() != right.data_type() {
+            meta.insert(FIELD_MIXED_METADATA_KEY.to_owned(), "1".to_owned());
+        }
+        return Ok(
+            Field::new(field_name, DataType::List(Arc::new(merged_item)), nullable)
+                .with_metadata(meta),
+        );
+    }
+
+    let lc = classify_field(left);
+    let rc = classify_field(right);
+    let (merged_dt, merged_ft, newly_mixed) = match (&lc, &rc) {
+        (FieldClass::Int(a), FieldClass::Int(b)) => {
+            let rank = (*a).max(*b);
+            let dt = widest_int_arrow(left.data_type(), right.data_type())
+                .unwrap_or_else(|| left.data_type().clone());
+            let mixed = a != b || left.data_type() != right.data_type();
+            (dt, Some(int_rank_name(rank)), mixed)
+        }
+        (FieldClass::Int(_), FieldClass::Float(_)) | (FieldClass::Float(_), FieldClass::Int(_)) => {
+            (DataType::Float64, Some("double"), true)
+        }
+        (FieldClass::Float(a), FieldClass::Float(b)) => {
+            if a == b && left.data_type() == right.data_type() {
+                (left.data_type().clone(), Some(float_rank_name(*a)), false)
+            } else {
+                let rank = if (*a == 2 && *b != 2) || (*b == 2 && *a != 2) {
+                    3
+                } else {
+                    (*a).max(*b)
+                };
+                (DataType::Float64, Some(float_rank_name(rank)), true)
+            }
+        }
+        (
+            FieldClass::Date {
+                unit: u1,
+                tz: tz1,
+                nanos_mapping: n1,
+            },
+            FieldClass::Date {
+                unit: u2,
+                tz: tz2,
+                nanos_mapping: n2,
+            },
+        ) => {
+            if *n1 && *n2 && left.data_type() == right.data_type() {
+                (left.data_type().clone(), Some("date_nanos"), false)
+            } else if *n1 || *n2 {
+                (
+                    DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+                    Some("date_nanos"),
+                    true,
+                )
+            } else {
+                let unit = if time_unit_rank(*u1) >= time_unit_rank(*u2) {
+                    *u1
+                } else {
+                    *u2
+                };
+                let tz = if tz1 == tz2 {
+                    tz1.clone()
+                } else {
+                    Some("UTC".into())
+                };
+                let mixed = u1 != u2 || left.data_type() != right.data_type();
+                (DataType::Timestamp(unit, tz), Some("date"), mixed)
+            }
+        }
+        (FieldClass::String(a), FieldClass::String(b)) => {
+            let rank = match (a, b) {
+                (Some(x), Some(y)) => Some((*x).max(*y)),
+                (Some(x), None) | (None, Some(x)) => Some(*x),
+                (None, None) => None,
+            };
+            let dt = if is_u32_utf8_dict(left.data_type()) && is_u32_utf8_dict(right.data_type()) {
+                keyword_dictionary_type()
+            } else {
+                DataType::Utf8
+            };
+            let mixed = a != b || left.data_type() != right.data_type();
+            (dt, rank.map(string_rank_name), mixed)
+        }
+        (FieldClass::Boolean, FieldClass::Boolean) => (DataType::Boolean, Some("boolean"), false),
+        (FieldClass::GeoPoint, FieldClass::GeoPoint) => (
+            DataType::Struct(geo_point_fields()),
+            Some("geo_point"),
+            false,
+        ),
+        (FieldClass::Ip, FieldClass::Ip) => (left.data_type().clone(), Some("ip"), false),
+        (FieldClass::Other(a), FieldClass::Other(b))
+            if a == b && left.data_type() == right.data_type() =>
+        {
+            (
+                left.data_type().clone(),
+                left.metadata()
+                    .get(FIELD_TYPE_METADATA_KEY)
+                    .map(String::as_str),
+                false,
+            )
+        }
+        // Two different scalar families unify to plain Utf8 (`keyword`, `mixed = 1`).
+        _ if lc.is_scalar()
+            && rc.is_scalar()
+            && !matches!(left.data_type(), DataType::List(_))
+            && !matches!(right.data_type(), DataType::List(_)) =>
+        {
+            (DataType::Utf8, Some("keyword"), true)
+        }
+        _ => {
+            return Ok(make_conflict_field(
+                field_name,
+                left_index,
+                left,
+                right_index,
+                right,
+                nullable,
+            ));
+        }
+    };
+
+    let mut meta = std::collections::HashMap::new();
+    if let Some(ft) = merged_ft {
+        meta.insert(FIELD_TYPE_METADATA_KEY.to_owned(), ft.to_owned());
+    }
+    if mixed_in || newly_mixed {
+        meta.insert(FIELD_MIXED_METADATA_KEY.to_owned(), "1".to_owned());
+    }
+    Ok(Field::new(field_name, merged_dt, nullable).with_metadata(meta))
+}
+
+fn make_conflict_field(
+    field_name: &str,
+    left_index: &str,
+    left: &Field,
+    right_index: &str,
+    right: &Field,
+    nullable: bool,
+) -> Field {
+    let reason = if let Some(existing) = left.metadata().get(FIELD_CONFLICT_METADATA_KEY) {
+        existing.clone()
+    } else if let Some(existing) = right.metadata().get(FIELD_CONFLICT_METADATA_KEY) {
+        existing.clone()
+    } else {
+        let a = (left_index, field_type_label(left));
+        let b = (right_index, field_type_label(right));
+        let (first, second) = if a <= b { (a, b) } else { (b, a) };
+        format!(
+            "field [{field_name}] has incompatible types across indices: [{}] is [{}] and [{}] is [{}]",
+            first.0, first.1, second.0, second.1
+        )
+    };
+    let mut meta = std::collections::HashMap::with_capacity(2);
+    meta.insert(FIELD_CONFLICT_METADATA_KEY.to_owned(), reason);
+    meta.insert(FIELD_MIXED_METADATA_KEY.to_owned(), "1".to_owned());
+    Field::new(field_name, DataType::Null, nullable).with_metadata(meta)
+}
+
+/// Returns `true` when casting a member column from `from` to the merged schema type `to` is
+/// permitted by the same safe widening families as [`merge_field_types`].
+///
+/// Prevents Arrow's permissive string-to-number casts from hiding incompatible types sent by a
+/// remote node.
+#[must_use]
+pub fn is_safe_member_cast(from: &DataType, to: &DataType) -> bool {
+    if from == to || matches!(from, DataType::Null) {
+        return true;
+    }
+    match (from, to) {
+        (DataType::List(a), DataType::List(b)) => is_safe_member_cast(a.data_type(), b.data_type()),
+        (a, b) if is_arrow_int(a) && is_arrow_int(b) => widest_int_arrow(a, b).as_ref() == Some(b),
+        (a, DataType::Float64) if is_arrow_int(a) || is_arrow_float(a) => true,
+        (a, b) if is_arrow_string(a) && is_arrow_string(b) => true,
+        // Scalar families widen to plain string when mixed across indices.
+        (a, b) if is_arrow_scalar(a) && is_arrow_string(b) => true,
+        (DataType::Timestamp(u1, _), DataType::Timestamp(u2, _)) => {
+            time_unit_rank(*u2) >= time_unit_rank(*u1)
+        }
+        _ => false,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FieldClass {
+    Int(u8),
+    Float(u8),
+    Boolean,
+    Date {
+        unit: TimeUnit,
+        tz: Option<Arc<str>>,
+        nanos_mapping: bool,
+    },
+    String(Option<u8>),
+    GeoPoint,
+    Ip,
+    Other(String),
+}
+
+impl FieldClass {
+    const fn is_scalar(&self) -> bool {
+        matches!(
+            self,
+            Self::Int(_)
+                | Self::Float(_)
+                | Self::Boolean
+                | Self::Date { .. }
+                | Self::String(_)
+                | Self::Ip
+        )
+    }
+}
+
+fn classify_field(field: &Field) -> FieldClass {
+    let dt = field.data_type();
+    if let Some(ft) = field.metadata().get(FIELD_TYPE_METADATA_KEY) {
+        return match ft.as_str() {
+            "byte" => FieldClass::Int(0),
+            "short" => FieldClass::Int(1),
+            "integer" | "int" => FieldClass::Int(2),
+            "long" | "i64" => FieldClass::Int(3),
+            "unsigned_long" => FieldClass::Int(4),
+            "half_float" => FieldClass::Float(0),
+            "float" => FieldClass::Float(1),
+            "scaled_float" => FieldClass::Float(2),
+            "double" | "f64" => FieldClass::Float(3),
+            "boolean" | "bool" => FieldClass::Boolean,
+            "date" | "timestamp" => {
+                let (unit, tz) = match dt {
+                    DataType::Timestamp(u, tz) => (*u, tz.clone()),
+                    _ => (TimeUnit::Millisecond, Some("UTC".into())),
+                };
+                FieldClass::Date {
+                    unit,
+                    tz,
+                    nanos_mapping: false,
+                }
+            }
+            "date_nanos" => {
+                let (unit, tz) = match dt {
+                    DataType::Timestamp(u, tz) => (*u, tz.clone()),
+                    _ => (TimeUnit::Millisecond, Some("UTC".into())),
+                };
+                FieldClass::Date {
+                    unit,
+                    tz,
+                    nanos_mapping: true,
+                }
+            }
+            "constant_keyword" => FieldClass::String(Some(0)),
+            "keyword" => FieldClass::String(Some(1)),
+            "wildcard" => FieldClass::String(Some(2)),
+            "match_only_text" => FieldClass::String(Some(3)),
+            "text" => FieldClass::String(Some(4)),
+            "geo_point" => FieldClass::GeoPoint,
+            "ip" => FieldClass::Ip,
+            other => FieldClass::Other(other.to_owned()),
+        };
+    }
+    match dt {
+        DataType::Int8 => FieldClass::Int(0),
+        DataType::Int16 => FieldClass::Int(1),
+        DataType::Int32 => FieldClass::Int(2),
+        DataType::Int64 => FieldClass::Int(3),
+        DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
+            FieldClass::Int(4)
+        }
+        DataType::Float16 => FieldClass::Float(0),
+        DataType::Float32 => FieldClass::Float(1),
+        DataType::Float64 => FieldClass::Float(3),
+        DataType::Boolean => FieldClass::Boolean,
+        DataType::Timestamp(u, tz) => FieldClass::Date {
+            unit: *u,
+            tz: tz.clone(),
+            nanos_mapping: *u == TimeUnit::Nanosecond,
+        },
+        d if is_arrow_string(d) => FieldClass::String(None),
+        DataType::Struct(fields) if is_geo_point_fields(fields) => FieldClass::GeoPoint,
+        other => FieldClass::Other(format!("{other:?}")),
+    }
+}
+
+fn is_field_mixed(field: &Field) -> bool {
+    field
+        .metadata()
+        .get(FIELD_MIXED_METADATA_KEY)
+        .is_some_and(|v| v == "1")
+}
+
+fn field_type_label(field: &Field) -> String {
+    field
+        .metadata()
+        .get(FIELD_TYPE_METADATA_KEY)
+        .cloned()
+        .unwrap_or_else(|| format!("{:?}", field.data_type()))
+}
+
+const fn int_rank_name(rank: u8) -> &'static str {
+    match rank {
+        0 => "byte",
+        1 => "short",
+        2 => "integer",
+        3 => "long",
+        _ => "unsigned_long",
+    }
+}
+
+const fn float_rank_name(rank: u8) -> &'static str {
+    match rank {
+        0 => "half_float",
+        1 => "float",
+        2 => "scaled_float",
+        _ => "double",
+    }
+}
+
+const fn string_rank_name(rank: u8) -> &'static str {
+    match rank {
+        0 => "constant_keyword",
+        1 => "keyword",
+        2 => "wildcard",
+        3 => "match_only_text",
+        _ => "text",
+    }
+}
+
+const fn time_unit_rank(unit: TimeUnit) -> u8 {
+    match unit {
+        TimeUnit::Second => 0,
+        TimeUnit::Millisecond => 1,
+        TimeUnit::Microsecond => 2,
+        TimeUnit::Nanosecond => 3,
+    }
+}
+
+fn is_arrow_int(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+    )
+}
+
+fn is_arrow_float(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Float16 | DataType::Float32 | DataType::Float64
+    )
+}
+
+fn is_arrow_scalar(dt: &DataType) -> bool {
+    is_arrow_int(dt)
+        || is_arrow_float(dt)
+        || is_arrow_string(dt)
+        || matches!(dt, DataType::Boolean | DataType::Timestamp(_, _))
+}
+
+fn is_plain_utf8(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    )
+}
+
+fn is_arrow_string(dt: &DataType) -> bool {
+    is_plain_utf8(dt) || matches!(dt, DataType::Dictionary(_, v) if is_plain_utf8(v.as_ref()))
+}
+
+fn is_u32_utf8_dict(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Dictionary(k, v)
+            if matches!(k.as_ref(), DataType::UInt32) && matches!(v.as_ref(), DataType::Utf8)
+    )
+}
+
+fn is_geo_point_fields(fields: &Fields) -> bool {
+    fields.len() == 2
+        && fields
+            .iter()
+            .any(|f| f.name() == "lat" && matches!(f.data_type(), DataType::Float64))
+        && fields
+            .iter()
+            .any(|f| f.name() == "lon" && matches!(f.data_type(), DataType::Float64))
+}
+
+fn widest_int_arrow(a: &DataType, b: &DataType) -> Option<DataType> {
+    if !is_arrow_int(a) || !is_arrow_int(b) {
+        return None;
+    }
+    let signed_rank = |dt: &DataType| match dt {
+        DataType::Int8 => Some(0_u8),
+        DataType::Int16 => Some(1),
+        DataType::Int32 => Some(2),
+        DataType::Int64 => Some(3),
+        _ => None,
+    };
+    let unsigned_rank = |dt: &DataType| match dt {
+        DataType::UInt8 => Some(0_u8),
+        DataType::UInt16 => Some(1),
+        DataType::UInt32 => Some(2),
+        DataType::UInt64 => Some(3),
+        _ => None,
+    };
+    if let (Some(ra), Some(rb)) = (signed_rank(a), signed_rank(b)) {
+        return Some(match ra.max(rb) {
+            0 => DataType::Int8,
+            1 => DataType::Int16,
+            2 => DataType::Int32,
+            _ => DataType::Int64,
+        });
+    }
+    if let (Some(ra), Some(rb)) = (unsigned_rank(a), unsigned_rank(b)) {
+        return Some(match ra.max(rb) {
+            0 => DataType::UInt8,
+            1 => DataType::UInt16,
+            2 => DataType::UInt32,
+            _ => DataType::UInt64,
+        });
+    }
+    Some(DataType::Int64)
+}
+
+/// Merges member index schemas deterministically using [`merge_field_types`].
+///
+/// Order-independent: every node computes the same merged schema regardless of discovery order.
+/// When `expose_index_col` is `true`, appends `_index: Dictionary<UInt32, Utf8>` right before
+/// `_score: Float32`.
+pub fn discover_merged_schema(
+    member_schemas: &[(&str, SchemaRef)],
+    expose_index_col: bool,
+) -> QuorixResult<SchemaRef> {
+    let mut fields_map: BTreeMap<String, (String, Field)> = BTreeMap::new();
+    for (index_name, schema) in member_schemas {
+        for field in schema.fields() {
+            let name = field.name();
+            if name == SCORE_COLUMN_NAME || name == INDEX_COLUMN_NAME {
+                continue;
+            }
+            if let Some((prev_index, prev_field)) = fields_map.get(name) {
+                let merged =
+                    merge_field_types(name, prev_index, prev_field, index_name, field.as_ref())?;
+                let right_won = merged.metadata().get(FIELD_TYPE_METADATA_KEY)
+                    == field.metadata().get(FIELD_TYPE_METADATA_KEY)
+                    && merged.data_type() == field.data_type()
+                    && (merged.metadata().get(FIELD_TYPE_METADATA_KEY)
+                        != prev_field.metadata().get(FIELD_TYPE_METADATA_KEY)
+                        || merged.data_type() != prev_field.data_type());
+                let origin = if right_won {
+                    (*index_name).to_owned()
+                } else {
+                    prev_index.clone()
+                };
+                fields_map.insert(name.clone(), (origin, merged));
+            } else {
+                fields_map.insert(
+                    name.clone(),
+                    ((*index_name).to_owned(), field.as_ref().clone()),
+                );
+            }
+        }
+    }
+    let names: Vec<String> = fields_map.keys().cloned().collect();
+    let mut arrow_fields: Vec<Field> =
+        Vec::with_capacity(names.len() + 1 + usize::from(expose_index_col));
+    for name in crate::field_order::tree_order(&names) {
+        if let Some((_, field)) = fields_map.remove(&name) {
+            arrow_fields.push(field);
+        }
+    }
+    if expose_index_col {
+        arrow_fields.push(Field::new(
+            INDEX_COLUMN_NAME,
+            keyword_dictionary_type(),
+            true,
+        ));
+    }
+    arrow_fields.push(Field::new(SCORE_COLUMN_NAME, DataType::Float32, true));
+    Ok(Arc::new(Schema::new(arrow_fields)))
+}
+
+/// Table backing store: immutable local `.qseg` segments, multiple local indices with per-index
+/// security/alias filters, or a remote per-unit batch source.
+enum TableSource {
+    Local(Vec<Arc<dyn SegmentReader>>),
+    Multi { members: Vec<LocalIndexMember> },
+    Remote(Arc<dyn crate::remote_scan::RemoteUnitSource>),
+}
+
+/// DataFusion [`TableProvider`] wrapping Quorix immutable `.qseg` segments or a remote per-unit
+/// batch source.
 ///
 /// Enforces fail-closed [`SecurityContext`] (DLS/FLS/masking) on schema discovery,
 /// filter pushdown, statistics reporting, and execution.
 pub struct QuorixTableProvider {
-    segments: Vec<Arc<dyn SegmentReader>>,
+    source: TableSource,
     security: SecurityContext,
     multi_value_fields: BTreeSet<String>,
     base_query: Option<Query>,
+    base_query_dsl: Option<Vec<u8>>,
     analyzers: Arc<AnalyzerRegistry>,
     schema: SchemaRef,
     doc_value_fields: RwLock<BTreeSet<String>>,
@@ -186,12 +785,23 @@ pub struct QuorixTableProvider {
 
 impl fmt::Debug for QuorixTableProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (is_remote, segment_count) = match &self.source {
+            TableSource::Local(segments) => (false, segments.len()),
+            TableSource::Multi { members, .. } => {
+                (false, members.iter().map(|m| m.segments.len()).sum())
+            }
+            TableSource::Remote(remote) => (true, remote.units().len()),
+        };
         f.debug_struct("QuorixTableProvider")
-            .field("segment_count", &self.segments.len())
+            .field("remote", &is_remote)
+            .field("segment_or_unit_count", &segment_count)
             .field("has_dls", &self.security.has_dls())
             .field("has_fls", &self.security.has_fls())
             .field("multi_value_fields", &self.multi_value_fields)
-            .field("has_base_query", &self.base_query.is_some())
+            .field(
+                "has_base_query",
+                &(self.base_query.is_some() || self.base_query_dsl.is_some()),
+            )
             .field("schema", &self.schema)
             .finish()
     }
@@ -207,10 +817,11 @@ impl QuorixTableProvider {
     ) -> Self {
         let schema = discover_schema(&segments, &security, &multi_value_fields);
         Self {
-            segments,
+            source: TableSource::Local(segments),
             security,
             multi_value_fields,
             base_query: None,
+            base_query_dsl: None,
             analyzers: Arc::new(AnalyzerRegistry::default()),
             schema,
             doc_value_fields: RwLock::new(BTreeSet::new()),
@@ -227,10 +838,59 @@ impl QuorixTableProvider {
         schema: SchemaRef,
     ) -> Self {
         Self {
-            segments,
+            source: TableSource::Local(segments),
             security,
             multi_value_fields,
             base_query: None,
+            base_query_dsl: None,
+            analyzers: Arc::new(AnalyzerRegistry::default()),
+            schema,
+            doc_value_fields: RwLock::new(BTreeSet::new()),
+        }
+    }
+
+    /// Creates a [`QuorixTableProvider`] over multiple concrete local indices, each with its
+    /// own [`SecurityContext`] and optional `base_query` (e.g. alias filter).
+    pub fn from_members(
+        members: Vec<LocalIndexMember>,
+        security: SecurityContext,
+        multi_value_fields: BTreeSet<String>,
+        expose_index_col: bool,
+    ) -> QuorixResult<Self> {
+        let member_schemas: Vec<(&str, SchemaRef)> = members
+            .iter()
+            .map(|m| {
+                (
+                    m.index_name.as_str(),
+                    discover_schema(&m.segments, &m.security, &multi_value_fields),
+                )
+            })
+            .collect();
+        let schema = discover_merged_schema(&member_schemas, expose_index_col)?;
+        Ok(Self {
+            source: TableSource::Multi { members },
+            security,
+            multi_value_fields,
+            base_query: None,
+            base_query_dsl: None,
+            analyzers: Arc::new(AnalyzerRegistry::default()),
+            schema,
+            doc_value_fields: RwLock::new(BTreeSet::new()),
+        })
+    }
+
+    /// Creates a [`QuorixTableProvider`] backed by a remote per-unit Arrow batch source.
+    #[must_use]
+    pub fn from_remote(source: Arc<dyn crate::remote_scan::RemoteUnitSource>) -> Self {
+        let security = source.security().clone();
+        let multi_value_fields = source.multi_value_fields().clone();
+        let schema = source.schema();
+        Self {
+            source: TableSource::Remote(source),
+            security,
+            multi_value_fields,
+            base_query: None,
+            base_query_dsl: None,
             analyzers: Arc::new(AnalyzerRegistry::default()),
             schema,
             doc_value_fields: RwLock::new(BTreeSet::new()),
@@ -243,6 +903,19 @@ impl QuorixTableProvider {
     pub fn with_query(mut self, query: Query) -> Self {
         self.base_query = Some(query);
         self
+    }
+
+    /// Attaches raw OpenSearch Query DSL JSON bytes forwarded to remote scan units.
+    #[must_use]
+    pub fn with_base_query_dsl(mut self, query_dsl: Vec<u8>) -> Self {
+        self.base_query_dsl = Some(query_dsl);
+        self
+    }
+
+    /// Returns `true` when this table scans units over a remote batch source.
+    #[must_use]
+    pub fn is_remote(&self) -> bool {
+        matches!(self.source, TableSource::Remote(_))
     }
 
     /// Overrides the analyzer registry used when executing pushed-down full-text queries.
@@ -279,33 +952,73 @@ impl QuorixTableProvider {
 
     /// Returns whether `expr` may be handed to the index as a query.
     ///
-    /// A literal compared with a `float`, `half_float` or `scaled_float` column is compared in
-    /// the double domain of the decoded doc values, which the index terms do not share, so
-    /// DataFusion evaluates those filters on the scanned values.
+    /// A literal compared with a `float`, `half_float`, `scaled_float`, or mixed-type column
+    /// (whose members disagree on type/mapping) is evaluated by DataFusion after casting rather
+    /// than pushed into individual indices.
     fn is_pushable(&self, expr: &Expr) -> bool {
         expr.column_refs().iter().all(|col| {
-            self.schema
-                .field_with_name(&col.name)
-                .ok()
-                .and_then(|f| f.metadata().get("quorix.field_type"))
-                .is_none_or(|t| !matches!(t.as_str(), "float" | "half_float" | "scaled_float"))
+            self.schema.field_with_name(&col.name).ok().is_none_or(|f| {
+                !is_field_mixed(f)
+                    && f.metadata().get(FIELD_TYPE_METADATA_KEY).is_none_or(|t| {
+                        !matches!(t.as_str(), "float" | "half_float" | "scaled_float")
+                    })
+            })
         })
     }
 
-    /// Builds a [`QuorixScanExec`] directly for inspection (e.g., checking `partition_statistics`).
-    pub fn build_scan_exec(
+    fn compute_source_fields(&self, projected_schema: &SchemaRef) -> BTreeSet<String> {
+        let doc_value_fields = self
+            .doc_value_fields
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        projected_schema
+            .fields()
+            .iter()
+            .filter(|f| {
+                matches!(f.data_type(), DataType::Float64)
+                    && f.metadata()
+                        .get("quorix.field_type")
+                        .is_some_and(|t| t == "scaled_float" || t == "half_float")
+                    && !doc_value_fields.contains(f.name())
+            })
+            .map(|f| f.name().clone())
+            .collect()
+    }
+
+    fn project_and_push_filters(
         &self,
         projection: Option<&[usize]>,
         filters: &[Expr],
-        limit: Option<usize>,
-    ) -> DfResult<QuorixScanExec> {
+    ) -> DfResult<(SchemaRef, Vec<Query>)> {
         let projected_schema = match projection {
             Some(indices) => Arc::new(self.schema.project(indices).map_err(|e| {
                 DataFusionError::ArrowError(Box::new(e), Some("projection failed".to_owned()))
             })?),
             None => Arc::clone(&self.schema),
         };
-
+        // Raise structural field conflicts lazily only when a query projects or filters the field.
+        for field in projected_schema.fields() {
+            if let Some(reason) = field.metadata().get(FIELD_CONFLICT_METADATA_KEY) {
+                return Err(crate::remote_scan::quorix_to_df_err(
+                    QuorixError::IllegalArgument {
+                        reason: reason.clone(),
+                    },
+                ));
+            }
+        }
+        for expr in filters {
+            for col in expr.column_refs() {
+                if let Ok(field) = self.schema.field_with_name(&col.name)
+                    && let Some(reason) = field.metadata().get(FIELD_CONFLICT_METADATA_KEY)
+                {
+                    return Err(crate::remote_scan::quorix_to_df_err(
+                        QuorixError::IllegalArgument {
+                            reason: reason.clone(),
+                        },
+                    ));
+                }
+            }
+        }
         let mut pushed_filters = Vec::new();
         for expr in filters {
             if !self.is_pushable(expr) {
@@ -315,30 +1028,28 @@ impl QuorixTableProvider {
                 pushed_filters.push(q);
             }
         }
+        Ok((projected_schema, pushed_filters))
+    }
 
-        let effective_query = combine_queries(self.base_query.as_ref(), &pushed_filters);
-
-        let source_fields: BTreeSet<String> = {
-            let doc_value_fields = self
-                .doc_value_fields
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            projected_schema
-                .fields()
-                .iter()
-                .filter(|f| {
-                    matches!(f.data_type(), DataType::Float64)
-                        && f.metadata()
-                            .get("quorix.field_type")
-                            .is_some_and(|t| t == "scaled_float" || t == "half_float")
-                        && !doc_value_fields.contains(f.name())
-                })
-                .map(|f| f.name().clone())
-                .collect()
+    /// Builds a [`QuorixScanExec`] directly for inspection (e.g., checking `partition_statistics`).
+    pub fn build_scan_exec(
+        &self,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> DfResult<QuorixScanExec> {
+        let TableSource::Local(ref segments) = self.source else {
+            return Err(DataFusionError::Execution(
+                "cannot build local QuorixScanExec for a remote table".to_owned(),
+            ));
         };
+        let (projected_schema, pushed_filters) =
+            self.project_and_push_filters(projection, filters)?;
+        let effective_query = combine_queries(self.base_query.as_ref(), &pushed_filters);
+        let source_fields = self.compute_source_fields(&projected_schema);
 
         Ok(QuorixScanExec::new(
-            self.segments.clone(),
+            segments.clone(),
             self.security.clone(),
             self.multi_value_fields.clone(),
             projected_schema,
@@ -347,6 +1058,71 @@ impl QuorixTableProvider {
             limit,
         )
         .with_source_fields(source_fields))
+    }
+
+    /// Builds either [`QuorixScanExec`] (local tables) or
+    /// [`crate::remote_scan::RemoteScanExec`] (tables with remote units).
+    pub fn build_exec(
+        &self,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        match &self.source {
+            TableSource::Local(_) => {
+                Ok(Arc::new(self.build_scan_exec(projection, filters, limit)?)
+                    as Arc<dyn ExecutionPlan>)
+            }
+            TableSource::Multi { members } => {
+                let (projected_schema, pushed_filters) =
+                    self.project_and_push_filters(projection, filters)?;
+                let doc_value_fields = self
+                    .doc_value_fields
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                Ok(Arc::new(MultiIndexScanExec::new(
+                    members.clone(),
+                    self.multi_value_fields.clone(),
+                    Arc::clone(&self.schema),
+                    projected_schema,
+                    self.base_query.clone(),
+                    pushed_filters,
+                    doc_value_fields,
+                    limit,
+                )) as Arc<dyn ExecutionPlan>)
+            }
+            TableSource::Remote(remote) => {
+                let (projected_schema, pushed_filters) =
+                    self.project_and_push_filters(projection, filters)?;
+                let pushed_only = if self.base_query_dsl.is_some() {
+                    combine_queries(None, &pushed_filters)
+                } else {
+                    combine_queries(self.base_query.as_ref(), &pushed_filters)
+                };
+                let query_dsl = crate::remote_scan::combine_query_dsl(
+                    self.base_query_dsl.as_deref(),
+                    pushed_only.as_ref(),
+                );
+                let source_fields = self.compute_source_fields(&projected_schema);
+                let doc_value_fields = self
+                    .doc_value_fields
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                Ok(Arc::new(
+                    crate::remote_scan::RemoteScanExec::new(
+                        Arc::clone(remote),
+                        projected_schema,
+                        query_dsl,
+                        self.multi_value_fields.clone(),
+                        source_fields,
+                        limit,
+                    )
+                    .with_doc_value_fields(doc_value_fields),
+                ) as Arc<dyn ExecutionPlan>)
+            }
+        }
     }
 }
 
@@ -391,11 +1167,8 @@ impl TableProvider for QuorixTableProvider {
         'life3: 'async_trait,
         Self: 'async_trait,
     {
-        let res = self.build_scan_exec(projection, filters, limit);
-        Box::pin(async move {
-            let exec = res?;
-            Ok(Arc::new(exec) as Arc<dyn ExecutionPlan>)
-        })
+        let res = self.build_exec(projection, filters, limit);
+        Box::pin(async move { res })
     }
 }
 
@@ -557,57 +1330,69 @@ impl QuorixScanExec {
         seg: &dyn SegmentReader,
         limit: Option<usize>,
     ) -> DfResult<Vec<(u32, f32)>> {
-        if let Some(ref query) = self.pushed_query {
-            let res = execute_query_on_segment(
-                query,
-                seg,
-                &self.security,
-                &self.analyzers,
-                QueryExecOptions::default(),
-            )
+        collect_matching_docs_on_segment(
+            seg,
+            &self.security,
+            self.pushed_query.as_ref(),
+            &self.analyzers,
+            limit,
+        )
+    }
+}
+
+/// Collects matching `(doc_id, score)` rows from `seg` honoring block-join root filtering and
+/// fail-closed [`SecurityContext`] enforcement.
+pub fn collect_matching_docs_on_segment(
+    seg: &dyn SegmentReader,
+    sec: &SecurityContext,
+    pushed_query: Option<&Query>,
+    analyzers: &AnalyzerRegistry,
+    limit: Option<usize>,
+) -> DfResult<Vec<(u32, f32)>> {
+    if let Some(query) = pushed_query {
+        let res = execute_query_on_segment(query, seg, sec, analyzers, QueryExecOptions::default())
             .map_err(|e| DataFusionError::Execution(format!("quorix-query failed: {e}")))?;
 
-            let bj = seg.block_join(&self.security);
-            let root_bits = bj.as_ref().and_then(|b| b.parent_bitset(0));
-            let mut out: Vec<(u32, f32)> = res
-                .hits
-                .into_iter()
-                .filter(|hit| root_bits.is_none_or(|pb| pb.is_parent(hit.doc_id)))
-                .map(|hit| (hit.doc_id, hit.score))
-                .collect();
-            if let Some(max) = limit {
-                out.truncate(max);
-            }
-            return Ok(out);
-        }
-
-        let live = seg.effective_live_docs(&self.security);
-        let bj = seg.block_join(&self.security);
+        let bj = seg.block_join(sec);
         let root_bits = bj.as_ref().and_then(|b| b.parent_bitset(0));
-        let priv_token =
-            InternalSystemPrivilege::acquire_audited_internal("quorix-sql-ppl::scan_live_docs");
-        let doc_count = seg.doc_count_internal(&priv_token);
-        let mut out = Vec::new();
-        let mut cursor = 0_u32;
-        while let Some(doc) = live.next_live(cursor) {
-            if doc >= doc_count {
+        let mut out: Vec<(u32, f32)> = res
+            .hits
+            .into_iter()
+            .filter(|hit| root_bits.is_none_or(|pb| pb.is_parent(hit.doc_id)))
+            .map(|hit| (hit.doc_id, hit.score))
+            .collect();
+        if let Some(max) = limit {
+            out.truncate(max);
+        }
+        return Ok(out);
+    }
+
+    let live = seg.effective_live_docs(sec);
+    let bj = seg.block_join(sec);
+    let root_bits = bj.as_ref().and_then(|b| b.parent_bitset(0));
+    let priv_token =
+        InternalSystemPrivilege::acquire_audited_internal("quorix-sql-ppl::scan_live_docs");
+    let doc_count = seg.doc_count_internal(&priv_token);
+    let mut out = Vec::new();
+    let mut cursor = 0_u32;
+    while let Some(doc) = live.next_live(cursor) {
+        if doc >= doc_count {
+            break;
+        }
+        if root_bits.is_none_or(|pb| pb.is_parent(doc)) {
+            out.push((doc, 1.0_f32));
+            if let Some(max) = limit
+                && out.len() >= max
+            {
                 break;
             }
-            if root_bits.is_none_or(|pb| pb.is_parent(doc)) {
-                out.push((doc, 1.0_f32));
-                if let Some(max) = limit
-                    && out.len() >= max
-                {
-                    break;
-                }
-            }
-            match doc.checked_add(1) {
-                Some(next) => cursor = next,
-                None => break,
-            }
         }
-        Ok(out)
+        match doc.checked_add(1) {
+            Some(next) => cursor = next,
+            None => break,
+        }
     }
+    Ok(out)
 }
 
 impl DisplayAs for QuorixScanExec {
@@ -678,6 +1463,299 @@ impl ExecutionPlan for QuorixScanExec {
     }
 }
 
+/// Physical DataFusion [`ExecutionPlan`] scanning multiple local indices into a single
+/// logical table while enforcing each member index's own [`SecurityContext`] and base query.
+pub struct MultiIndexScanExec {
+    members: Vec<LocalIndexMember>,
+    multi_value_fields: BTreeSet<String>,
+    table_schema: SchemaRef,
+    projected_schema: SchemaRef,
+    base_query: Option<Query>,
+    pushed_filters: Vec<Query>,
+    doc_value_fields: BTreeSet<String>,
+    limit: Option<usize>,
+    properties: Arc<PlanProperties>,
+}
+
+impl fmt::Debug for MultiIndexScanExec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MultiIndexScanExec")
+            .field("member_count", &self.members.len())
+            .field("pushed_filter_count", &self.pushed_filters.len())
+            .field("limit", &self.limit)
+            .field("projected_schema", &self.projected_schema)
+            .finish()
+    }
+}
+
+impl MultiIndexScanExec {
+    /// Constructs a new [`MultiIndexScanExec`].
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn new(
+        members: Vec<LocalIndexMember>,
+        multi_value_fields: BTreeSet<String>,
+        table_schema: SchemaRef,
+        projected_schema: SchemaRef,
+        base_query: Option<Query>,
+        pushed_filters: Vec<Query>,
+        doc_value_fields: BTreeSet<String>,
+        limit: Option<usize>,
+    ) -> Self {
+        let eq_properties = EquivalenceProperties::new(Arc::clone(&projected_schema));
+        let properties = Arc::new(PlanProperties::new(
+            eq_properties,
+            Partitioning::UnknownPartitioning(1),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        ));
+        Self {
+            members,
+            multi_value_fields,
+            table_schema,
+            projected_schema,
+            base_query,
+            pushed_filters,
+            doc_value_fields,
+            limit,
+            properties,
+        }
+    }
+
+    fn statistics_disabled(&self) -> bool {
+        self.base_query.is_some()
+            || !self.pushed_filters.is_empty()
+            || self.members.iter().any(|m| {
+                m.security.has_dls()
+                    || !m.security.fls.is_unrestricted()
+                    || m.security.has_masking()
+                    || m.base_query.is_some()
+            })
+    }
+
+    fn collect_batches(&self) -> DfResult<Vec<RecordBatch>> {
+        let mut batches = Vec::new();
+        let mut remaining = self.limit;
+
+        for member in &self.members {
+            if matches!(remaining, Some(0)) {
+                break;
+            }
+            let member_schema =
+                discover_schema(&member.segments, &member.security, &self.multi_value_fields);
+            let scan_schema = build_member_scan_schema(&self.projected_schema, &member_schema);
+            let member_source_fields: BTreeSet<String> = scan_schema
+                .fields()
+                .iter()
+                .filter(|f| {
+                    matches!(f.data_type(), DataType::Float64)
+                        && f.metadata()
+                            .get(FIELD_TYPE_METADATA_KEY)
+                            .is_some_and(|t| t == "scaled_float" || t == "half_float")
+                        && !self.doc_value_fields.contains(f.name())
+                })
+                .map(|f| f.name().clone())
+                .collect();
+            let member_pushed: Vec<Query> = self
+                .pushed_filters
+                .iter()
+                .filter(|q| query_matches_schema(q, &member_schema, &self.table_schema))
+                .cloned()
+                .collect();
+            let effective_base = match (&member.base_query, &self.base_query) {
+                (None, None) => None,
+                (Some(m), None) => Some(m.clone()),
+                (None, Some(q)) => Some(q.clone()),
+                (Some(m), Some(q)) => {
+                    let mut b = BoolQuery::default();
+                    b.must.push(m.clone());
+                    b.filter.push(q.clone());
+                    Some(Query::Bool(b))
+                }
+            };
+            let effective_query = combine_queries(effective_base.as_ref(), &member_pushed);
+
+            for seg in &member.segments {
+                if matches!(remaining, Some(0)) {
+                    break;
+                }
+                let matched_docs = collect_matching_docs_on_segment(
+                    seg.as_ref(),
+                    &member.security,
+                    effective_query.as_ref(),
+                    &member.analyzers,
+                    remaining,
+                )?;
+                if matched_docs.is_empty() {
+                    continue;
+                }
+                if let Some(ref mut rem) = remaining {
+                    *rem = rem.saturating_sub(matched_docs.len());
+                }
+                for chunk in matched_docs.chunks(DEFAULT_BATCH_SIZE) {
+                    let raw = build_record_batch(
+                        seg.as_ref(),
+                        &member.security,
+                        &scan_schema,
+                        &self.multi_value_fields,
+                        &member_source_fields,
+                        chunk,
+                    )?;
+                    let aligned = crate::remote_scan::align_batch_to_schema_with_index(
+                        &raw,
+                        &self.projected_schema,
+                        Some(&member.index_name),
+                    )?;
+                    batches.push(aligned);
+                }
+            }
+        }
+        Ok(batches)
+    }
+}
+
+fn build_member_scan_schema(projected_schema: &SchemaRef, member_schema: &SchemaRef) -> SchemaRef {
+    let mut fields = Vec::with_capacity(projected_schema.fields().len());
+    for target_field in projected_schema.fields() {
+        if target_field.name() == INDEX_COLUMN_NAME {
+            continue;
+        }
+        if target_field.name() == SCORE_COLUMN_NAME {
+            fields.push(target_field.as_ref().clone());
+            continue;
+        }
+        // Scan each member with its own type and metadata; align_batch_to_schema_with_index casts
+        // to the merged schema afterwards.
+        if let Ok(member_field) = member_schema.field_with_name(target_field.name()) {
+            fields.push(member_field.clone());
+        }
+    }
+    Arc::new(Schema::new(fields))
+}
+
+fn query_matches_schema(
+    query: &Query,
+    member_schema: &SchemaRef,
+    target_schema: &SchemaRef,
+) -> bool {
+    let field_ok = |name: &str| {
+        matches!(
+            (
+                member_schema.field_with_name(name),
+                target_schema.field_with_name(name),
+            ),
+            (Ok(mf), Ok(tf))
+                if !is_field_mixed(tf)
+                    && mf.data_type() == tf.data_type()
+                    && mf.metadata().get(FIELD_TYPE_METADATA_KEY)
+                        == tf.metadata().get(FIELD_TYPE_METADATA_KEY)
+        )
+    };
+    match query {
+        Query::Term(t) => field_ok(&t.field),
+        Query::Terms(t) => field_ok(&t.field),
+        Query::Range(r) => field_ok(&r.field),
+        Query::Bool(b) => {
+            b.must
+                .iter()
+                .all(|q| query_matches_schema(q, member_schema, target_schema))
+                && b.filter
+                    .iter()
+                    .all(|q| query_matches_schema(q, member_schema, target_schema))
+                && b.should
+                    .iter()
+                    .all(|q| query_matches_schema(q, member_schema, target_schema))
+                && b.must_not
+                    .iter()
+                    .all(|q| query_matches_schema(q, member_schema, target_schema))
+        }
+        Query::MatchAll(_) => true,
+        _ => false,
+    }
+}
+
+impl DisplayAs for MultiIndexScanExec {
+    fn fmt_as(&self, t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match t {
+            DisplayFormatType::Default
+            | DisplayFormatType::Verbose
+            | DisplayFormatType::TreeRender => {
+                write!(
+                    f,
+                    "MultiIndexScanExec: members={}, pushed_filters={}, limit={:?}",
+                    self.members.len(),
+                    self.pushed_filters.len(),
+                    self.limit
+                )
+            }
+        }
+    }
+}
+
+impl ExecutionPlan for MultiIndexScanExec {
+    fn name(&self) -> &str {
+        "MultiIndexScanExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        Vec::new()
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        if !children.is_empty() {
+            return Err(DataFusionError::Internal(
+                "MultiIndexScanExec does not accept child execution plans".to_owned(),
+            ));
+        }
+        Ok(self)
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DfResult<TreeNodeRecursion>,
+    ) -> DfResult<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn partition_statistics(&self, _partition: Option<usize>) -> DfResult<Arc<Statistics>> {
+        if self.statistics_disabled() {
+            return Ok(Arc::new(Statistics::new_unknown(&self.projected_schema)));
+        }
+        Ok(Arc::new(Statistics::new_unknown(&self.projected_schema)))
+    }
+
+    fn execute(
+        &self,
+        _partition: usize,
+        _context: Arc<TaskContext>,
+    ) -> DfResult<SendableRecordBatchStream> {
+        let schema = Arc::clone(&self.projected_schema);
+        let batches = self.collect_batches()?;
+        let stream = MemoryStream::try_new(batches, schema, None)?;
+        Ok(Box::pin(stream))
+    }
+}
+
+/// Builds a single Arrow [`RecordBatch`] from matched `(doc_id, score)` rows on `seg`,
+/// strictly passing `&SecurityContext` to every `SegmentReader` / `ScopedDocValues` access.
+pub fn build_record_batch_from_docs(
+    seg: &dyn SegmentReader,
+    sec: &SecurityContext,
+    schema: &SchemaRef,
+    multi_value_fields: &BTreeSet<String>,
+    source_fields: &BTreeSet<String>,
+    docs: &[(u32, f32)],
+) -> DfResult<RecordBatch> {
+    build_record_batch(seg, sec, schema, multi_value_fields, source_fields, docs)
+}
+
 /// Builds a single Arrow [`RecordBatch`] from matched `(doc_id, score)` rows on `seg`,
 /// strictly passing `&SecurityContext` to every `SegmentReader` / `ScopedDocValues` access.
 fn build_record_batch(
@@ -688,6 +1766,20 @@ fn build_record_batch(
     source_fields: &BTreeSet<String>,
     docs: &[(u32, f32)],
 ) -> DfResult<RecordBatch> {
+    if schema.fields().is_empty() {
+        return RecordBatch::try_new_with_options(
+            Arc::clone(schema),
+            Vec::new(),
+            &datafusion::arrow::record_batch::RecordBatchOptions::new()
+                .with_row_count(Some(docs.len())),
+        )
+        .map_err(|e| {
+            DataFusionError::ArrowError(
+                Box::new(e),
+                Some("failed to construct empty-schema RecordBatch".to_owned()),
+            )
+        });
+    }
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());
 
     let needs_source = schema_has_source_fallback(seg, sec, schema)
@@ -1296,7 +2388,7 @@ pub fn translate_expr_to_query(expr: &Expr) -> Option<Query> {
             | Operator::Gt
             | Operator::GtEq => {
                 let (field, value, op) = extract_col_lit_pair(&bin.left, &bin.right, bin.op)?;
-                if field == SCORE_COLUMN_NAME {
+                if field == SCORE_COLUMN_NAME || field == INDEX_COLUMN_NAME {
                     return None;
                 }
                 match op {
@@ -1351,7 +2443,7 @@ pub fn translate_expr_to_query(expr: &Expr) -> Option<Query> {
         },
         Expr::InList(in_list) => {
             let field = unwrap_column_name(&in_list.expr)?;
-            if field == SCORE_COLUMN_NAME {
+            if field == SCORE_COLUMN_NAME || field == INDEX_COLUMN_NAME {
                 return None;
             }
             let mut values = Vec::with_capacity(in_list.list.len());
@@ -1459,5 +2551,244 @@ fn scalar_to_range_value(val: &ScalarValue) -> Option<RangeValue> {
         ScalarValue::Float32(Some(v)) => Some(RangeValue::Float(f64::from(*v))),
         ScalarValue::TimestampMillisecond(Some(ms), _) => Some(RangeValue::DateMillis(*ms)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    fn typed_field(name: &str, dt: DataType, ft: &str) -> Field {
+        let mut meta = HashMap::new();
+        meta.insert(FIELD_TYPE_METADATA_KEY.to_owned(), ft.to_owned());
+        Field::new(name, dt, true).with_metadata(meta)
+    }
+
+    #[test]
+    fn merge_field_types_is_commutative_associative_and_rejects_incompatible() {
+        // long + double (both orders) -> Float64 / double / mixed
+        let long_f = typed_field("v", DataType::Int64, "long");
+        let double_f = typed_field("v", DataType::Float64, "double");
+        let ab = merge_field_types("v", "logs-1", &long_f, "logs-2", &double_f).expect("l+d");
+        let ba = merge_field_types("v", "logs-2", &double_f, "logs-1", &long_f).expect("d+l");
+        assert_eq!(ab, ba);
+        assert_eq!(ab.data_type(), &DataType::Float64);
+        assert_eq!(
+            ab.metadata()
+                .get(FIELD_TYPE_METADATA_KEY)
+                .map(String::as_str),
+            Some("double")
+        );
+        assert_eq!(
+            ab.metadata()
+                .get(FIELD_MIXED_METADATA_KEY)
+                .map(String::as_str),
+            Some("1")
+        );
+
+        // integer + long (both orders) -> Int64 / long / mixed
+        let int_f = typed_field("n", DataType::Int32, "integer");
+        let n_long = typed_field("n", DataType::Int64, "long");
+        let n_ab = merge_field_types("n", "i1", &int_f, "i2", &n_long).expect("i+l");
+        let n_ba = merge_field_types("n", "i2", &n_long, "i1", &int_f).expect("l+i");
+        assert_eq!(n_ab, n_ba);
+        assert_eq!(n_ab.data_type(), &DataType::Int64);
+        assert_eq!(
+            n_ab.metadata()
+                .get(FIELD_TYPE_METADATA_KEY)
+                .map(String::as_str),
+            Some("long")
+        );
+        assert_eq!(
+            n_ab.metadata()
+                .get(FIELD_MIXED_METADATA_KEY)
+                .map(String::as_str),
+            Some("1")
+        );
+
+        // integer + float + double associativity
+        let float_f = typed_field("v", DataType::Float64, "float");
+        let left_assoc = merge_field_types(
+            "v",
+            "i1",
+            &merge_field_types("v", "i1", &int_f, "i2", &float_f).expect("i+f"),
+            "i3",
+            &double_f,
+        )
+        .expect("(i+f)+d");
+        let right_assoc = merge_field_types(
+            "v",
+            "i1",
+            &int_f,
+            "i2",
+            &merge_field_types("v", "i2", &float_f, "i3", &double_f).expect("f+d"),
+        )
+        .expect("i+(f+d)");
+        assert_eq!(left_assoc, right_assoc);
+        assert_eq!(left_assoc.data_type(), &DataType::Float64);
+
+        // date + date_nanos (both orders) -> Timestamp(Nanosecond, UTC) / date_nanos / mixed
+        let date_ms = typed_field(
+            "ts",
+            DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
+            "date",
+        );
+        let date_ns = typed_field(
+            "ts",
+            DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
+            "date_nanos",
+        );
+        let d_ab = merge_field_types("ts", "i1", &date_ms, "i2", &date_ns).expect("d+dn");
+        let d_ba = merge_field_types("ts", "i2", &date_ns, "i1", &date_ms).expect("dn+d");
+        assert_eq!(d_ab, d_ba);
+        assert_eq!(
+            d_ab.data_type(),
+            &DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()))
+        );
+        assert_eq!(
+            d_ab.metadata()
+                .get(FIELD_TYPE_METADATA_KEY)
+                .map(String::as_str),
+            Some("date_nanos")
+        );
+        assert_eq!(
+            d_ab.metadata()
+                .get(FIELD_MIXED_METADATA_KEY)
+                .map(String::as_str),
+            Some("1")
+        );
+
+        // text + keyword (both orders), and dictionary + plain Utf8 -> Utf8
+        let kw_f = typed_field("s", keyword_dictionary_type(), "keyword");
+        let txt_f = typed_field("s", keyword_dictionary_type(), "text");
+        let s_ab = merge_field_types("s", "i1", &kw_f, "i2", &txt_f).expect("k+t");
+        let s_ba = merge_field_types("s", "i2", &txt_f, "i1", &kw_f).expect("t+k");
+        assert_eq!(s_ab, s_ba);
+        assert_eq!(
+            s_ab.metadata()
+                .get(FIELD_TYPE_METADATA_KEY)
+                .map(String::as_str),
+            Some("text")
+        );
+        assert_eq!(
+            s_ab.metadata()
+                .get(FIELD_MIXED_METADATA_KEY)
+                .map(String::as_str),
+            Some("1")
+        );
+        let plain_s = Field::new("s", DataType::Utf8, true);
+        let s_utf8 = merge_field_types("s", "i1", &kw_f, "i2", &plain_s).expect("dict+utf8");
+        assert_eq!(s_utf8.data_type(), &DataType::Utf8);
+
+        // Null is the identity element.
+        let null_f = Field::new("v", DataType::Null, true);
+        assert_eq!(
+            merge_field_types("v", "i1", &null_f, "i2", &long_f).expect("null+l"),
+            long_f
+        );
+        assert_eq!(
+            merge_field_types("v", "i1", &long_f, "i2", &null_f).expect("l+null"),
+            long_f
+        );
+
+        // Scalar family conflict: keyword + long -> Utf8 / keyword / mixed (never fails table).
+        let kw_v = typed_field("v", keyword_dictionary_type(), "keyword");
+        let kl_ab = merge_field_types("v", "logs-a", &kw_v, "logs-b", &long_f).expect("k+l");
+        let kl_ba = merge_field_types("v", "logs-b", &long_f, "logs-a", &kw_v).expect("l+k");
+        assert_eq!(kl_ab, kl_ba);
+        assert_eq!(kl_ab.data_type(), &DataType::Utf8);
+        assert_eq!(
+            kl_ab
+                .metadata()
+                .get(FIELD_TYPE_METADATA_KEY)
+                .map(String::as_str),
+            Some("keyword")
+        );
+        assert_eq!(
+            kl_ab
+                .metadata()
+                .get(FIELD_MIXED_METADATA_KEY)
+                .map(String::as_str),
+            Some("1")
+        );
+
+        // Three scalar types (long, keyword, double) in all 6 orders -> identical merged field.
+        let triples = [
+            (("a", &long_f), ("b", &kw_v), ("c", &double_f)),
+            (("a", &long_f), ("c", &double_f), ("b", &kw_v)),
+            (("b", &kw_v), ("a", &long_f), ("c", &double_f)),
+            (("b", &kw_v), ("c", &double_f), ("a", &long_f)),
+            (("c", &double_f), ("a", &long_f), ("b", &kw_v)),
+            (("c", &double_f), ("b", &kw_v), ("a", &long_f)),
+        ];
+        for ((i1, f1), (i2, f2), (i3, f3)) in triples {
+            let step = merge_field_types("v", i1, f1, i2, f2).expect("step");
+            let full = merge_field_types("v", i1, &step, i3, f3).expect("full");
+            assert_eq!(full, kl_ab);
+        }
+
+        // Structural conflict: geo_point + keyword stays in schema with conflict metadata.
+        let geo_f = typed_field("v", DataType::Struct(geo_point_fields()), "geo_point");
+        let g_ab = merge_field_types("v", "logs-a", &geo_f, "logs-b", &kw_v).expect("g+k");
+        let g_ba = merge_field_types("v", "logs-b", &kw_v, "logs-a", &geo_f).expect("k+g");
+        assert_eq!(g_ab, g_ba);
+        assert_eq!(g_ab.data_type(), &DataType::Null);
+        let reason = g_ab
+            .metadata()
+            .get(FIELD_CONFLICT_METADATA_KEY)
+            .expect("conflict metadata");
+        for needle in ["v", "geo_point", "keyword", "logs-a", "logs-b"] {
+            assert!(reason.contains(needle), "missing [{needle}] in [{reason}]");
+        }
+
+        // Conflict absorbs Null and other types.
+        assert_eq!(
+            merge_field_types("v", "logs-a", &g_ab, "logs-c", &null_f).expect("conflict+null"),
+            g_ab
+        );
+        assert_eq!(
+            merge_field_types("v", "logs-c", &null_f, "logs-a", &g_ab).expect("null+conflict"),
+            g_ab
+        );
+
+        // discover_merged_schema is order-independent.
+        let schema1 = Arc::new(Schema::new(vec![long_f.clone(), kw_f.clone()]));
+        let schema2 = Arc::new(Schema::new(vec![double_f.clone(), txt_f.clone()]));
+        let m12 = discover_merged_schema(
+            &[("logs-1", schema1.clone()), ("logs-2", schema2.clone())],
+            false,
+        )
+        .expect("m12");
+        let m21 = discover_merged_schema(&[("logs-2", schema2), ("logs-1", schema1)], false)
+            .expect("m21");
+        assert_eq!(m12, m21);
+    }
+
+    #[test]
+    fn query_matches_schema_fails_closed_for_mixed_and_unknown_queries() {
+        let long_f = typed_field("v", DataType::Int64, "long");
+        let double_f = typed_field("v", DataType::Float64, "double");
+        let merged = merge_field_types("v", "logs-1", &long_f, "logs-2", &double_f).expect("merge");
+        let member_schema = Arc::new(Schema::new(vec![long_f]));
+        let target_schema = Arc::new(Schema::new(vec![merged]));
+
+        let term_q = Query::Term(TermQuery {
+            doc_freq: None,
+            field: "v".to_owned(),
+            value: TermValue::Int(2),
+            boost: 1.0,
+        });
+        assert!(!query_matches_schema(
+            &term_q,
+            &member_schema,
+            &target_schema
+        ));
+
+        let same_schema = Arc::new(Schema::new(vec![typed_field("v", DataType::Int64, "long")]));
+        assert!(query_matches_schema(&term_q, &same_schema, &same_schema));
+        let other_q = Query::MatchNone(quorix_query::MatchNoneQuery);
+        assert!(!query_matches_schema(&other_q, &same_schema, &same_schema));
     }
 }

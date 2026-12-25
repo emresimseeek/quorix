@@ -22,7 +22,10 @@ use futures_core::Stream;
 use openraft::storage::{EntryResponder, RaftSnapshotBuilder, RaftStateMachine};
 use openraft::type_config::alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf};
 use openraft::{EntryPayload, OptionalSend};
-use quorix_common::{ClusterState, ClusterStateDelta, IndexUuid, PLACEMENT_VERSION, QuorixError};
+use quorix_common::{
+    ClusterState, ClusterStateDelta, IndexUuid, QuorixError, SPLIT_INDICES_ENABLED,
+    reported_placement_version,
+};
 use quorix_storage::StorageIo;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, watch};
@@ -82,39 +85,58 @@ impl SnapshotPayload {
     }
 }
 
-fn placement_version_refusal(version: u32) -> io::Error {
+fn placement_version_refusal(version: u32, max_known: u32) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
         format!(
-            "the cluster state has placement version [{version}], this node knows up to [{PLACEMENT_VERSION}]; start it with the version the cluster runs"
+            "the cluster state has placement version [{version}], this node knows up to [{max_known}]; start it with the version the cluster runs"
         ),
     )
 }
 
-/// Refuses a replicated `SetPlacementVersion` above what this build knows before it can touch
-/// `last_applied_log` or any later entry.
-fn check_delta_placement_version(payload: &[u8]) -> io::Result<()> {
-    if let Ok(ClusterStateDelta::SetPlacementVersion { version, .. }) =
-        serde_json::from_slice::<ClusterStateDelta>(payload)
-        && version > PLACEMENT_VERSION
-    {
-        return Err(placement_version_refusal(version));
+/// Rejects a cluster state carrying a placement version newer than `max_known`.
+fn check_placement_version(version: u32, max_known: u32) -> io::Result<()> {
+    if version > max_known {
+        return Err(placement_version_refusal(version, max_known));
     }
     Ok(())
 }
 
-/// Reads a snapshot, and refuses one of a later version: this build would compute other states
-/// from the same log.
-fn decode_snapshot_any(bytes: &[u8]) -> io::Result<(SnapshotPayload, Option<SnapshotStreamStats>)> {
+/// Refuses a replicated delta above `max_known` before it can touch `last_applied_log` or any
+/// later entry.
+fn check_delta_placement_version(payload: &[u8], max_known: u32) -> io::Result<()> {
+    if let Ok(delta) = serde_json::from_slice::<ClusterStateDelta>(payload)
+        && let Some(version) = delta.required_placement_version()
+    {
+        check_placement_version(version, max_known)?;
+    }
+    Ok(())
+}
+
+/// Decodes a snapshot's placement version and rejects it when newer than `max_known`.
+pub fn check_snapshot_placement_version(bytes: &[u8], max_known: u32) -> io::Result<u32> {
+    let (payload, _stats) = decode_snapshot_bytes(bytes)?;
+    let version = payload
+        .cluster_state
+        .as_ref()
+        .map_or(0, |state| state.placement_version);
+    check_placement_version(version, max_known)?;
+    Ok(version)
+}
+
+/// Reads a snapshot, and refuses one of a later version than `max_known`: this build would
+/// compute other states or lack support for the stored layout.
+fn decode_snapshot_any(
+    bytes: &[u8],
+    max_known: u32,
+) -> io::Result<(SnapshotPayload, Option<SnapshotStreamStats>)> {
     let decoded = decode_snapshot_bytes(bytes)?;
     let version = decoded
         .0
         .cluster_state
         .as_ref()
         .map_or(0, |state| state.placement_version);
-    if version > PLACEMENT_VERSION {
-        return Err(placement_version_refusal(version));
-    }
+    check_placement_version(version, max_known)?;
     Ok(decoded)
 }
 
@@ -173,6 +195,7 @@ pub struct QuorixRaftStateMachine<S: StorageIo> {
     mapping_barrier: MappingVersionBarrier,
     last_leader_contact_ms: Arc<AtomicU64>,
     last_snapshot_stats: Arc<Mutex<Option<SnapshotStreamStats>>>,
+    max_placement_version: u32,
 }
 
 impl<S: StorageIo> Clone for QuorixRaftStateMachine<S> {
@@ -188,6 +211,7 @@ impl<S: StorageIo> Clone for QuorixRaftStateMachine<S> {
             mapping_barrier: self.mapping_barrier.clone(),
             last_leader_contact_ms: Arc::clone(&self.last_leader_contact_ms),
             last_snapshot_stats: Arc::clone(&self.last_snapshot_stats),
+            max_placement_version: self.max_placement_version,
         }
     }
 }
@@ -211,6 +235,24 @@ impl<S: StorageIo> QuorixRaftStateMachine<S> {
         cluster_uuid: IndexUuid,
         cluster_name: impl Into<String>,
     ) -> io::Result<Self> {
+        Self::open_with_max_placement_version(
+            storage,
+            dir,
+            cluster_uuid,
+            cluster_name,
+            reported_placement_version(SPLIT_INDICES_ENABLED),
+        )
+        .await
+    }
+
+    /// Opens or recovers the state machine enforcing an explicit maximum placement version.
+    pub async fn open_with_max_placement_version(
+        storage: Arc<S>,
+        dir: PathBuf,
+        cluster_uuid: IndexUuid,
+        cluster_name: impl Into<String>,
+        max_placement_version: u32,
+    ) -> io::Result<Self> {
         let mut inner = StateMachineInner {
             last_applied_log: None,
             last_membership: QMembership::default(),
@@ -222,7 +264,7 @@ impl<S: StorageIo> QuorixRaftStateMachine<S> {
             last_snapshot_stats: None,
         };
         if let Some(bytes) = read_optional_file(storage.as_ref(), &dir, SNAPSHOT_FILENAME).await? {
-            let (payload, stats) = decode_snapshot_any(&bytes)?;
+            let (payload, stats) = decode_snapshot_any(&bytes, max_placement_version)?;
             inner.last_applied_log = payload.last_applied_log;
             inner.last_membership = payload.last_membership;
             inner.secrets = extract_secrets_from_data(&payload.data)?;
@@ -259,6 +301,7 @@ impl<S: StorageIo> QuorixRaftStateMachine<S> {
             mapping_barrier,
             last_leader_contact_ms,
             last_snapshot_stats,
+            max_placement_version,
         })
     }
 
@@ -422,7 +465,7 @@ impl<S: StorageIo> RaftStateMachine<QuorixRaftTypeConfig> for QuorixRaftStateMac
             if let EntryPayload::Normal(RaftCommand::RawMetadata { op, payload }) = &entry.payload
                 && op == CLUSTER_STATE_DELTA_OP
             {
-                check_delta_placement_version(payload)?;
+                check_delta_placement_version(payload, self.max_placement_version)?;
             }
             guard.last_applied_log = Some(entry.log_id);
             self.touch_leader_contact();
@@ -624,7 +667,7 @@ impl<S: StorageIo> RaftStateMachine<QuorixRaftTypeConfig> for QuorixRaftStateMac
         snapshot: Self::SnapshotData,
     ) -> Result<(), io::Error> {
         let bytes = snapshot.into_inner();
-        let (payload, stats) = decode_snapshot_any(&bytes)?;
+        let (payload, stats) = decode_snapshot_any(&bytes, self.max_placement_version)?;
         if payload.last_applied_log != meta.last_log_id
             || payload.last_membership != meta.last_membership
         {
@@ -671,7 +714,7 @@ impl<S: StorageIo> RaftStateMachine<QuorixRaftTypeConfig> for QuorixRaftStateMac
         else {
             return Ok(None);
         };
-        let (payload, _stats) = decode_snapshot_any(&bytes)?;
+        let (payload, _stats) = decode_snapshot_any(&bytes, self.max_placement_version)?;
         Ok(Some(QSnapshot {
             meta: payload.meta(),
             snapshot: Cursor::new(bytes),
@@ -691,7 +734,8 @@ fn encode_reply(reply: &RaftDeltaReply) -> io::Result<Vec<u8>> {
 impl<S: StorageIo> QuorixRaftStateMachine<S> {
     /// Applies one replicated delta. A payload that does not decode, or a delta that is
     /// rejected, becomes the same error reply on every replica and never stops the state machine,
-    /// except an unsupported `SetPlacementVersion`, which fails closed.
+    /// except a `SetPlacementVersion`, `ConvertLayout`, or `ConversionReady` above
+    /// `max_placement_version`, which fails closed.
     fn apply_cluster_state_delta(
         &self,
         state: &mut ClusterState,
@@ -705,10 +749,13 @@ impl<S: StorageIo> QuorixRaftStateMachine<S> {
                 }));
             }
         };
-        if let ClusterStateDelta::SetPlacementVersion { version, .. } = &delta
-            && *version > PLACEMENT_VERSION
+        if let Some(version) = delta.required_placement_version()
+            && version > self.max_placement_version
         {
-            return Err(placement_version_refusal(*version));
+            return Err(placement_version_refusal(
+                version,
+                self.max_placement_version,
+            ));
         }
         let prev_epoch = state.security_epoch;
         Ok(match state.apply_delta_pure(delta) {
@@ -760,6 +807,7 @@ mod tests {
 
     use openraft::type_config::alias::{EntryOf, LeaderIdOf};
     use openraft::vote::RaftLeaderId;
+    use quorix_common::PLACEMENT_VERSION;
     use quorix_storage::SimStorageIo;
 
     use super::*;
@@ -820,16 +868,17 @@ mod tests {
         let mut sm = QuorixRaftStateMachine::open(storage, dir)
             .await
             .expect("open");
+        let max_known = reported_placement_version(SPLIT_INDICES_ENABLED);
         let entries = VecStream(VecDeque::from([
             Ok(put_entry(1, "before")),
-            Ok(placement_entry(2, PLACEMENT_VERSION + 1)),
+            Ok(placement_entry(2, max_known + 1)),
             Ok(put_entry(3, "after")),
         ]));
         let err = sm.apply(entries).await.expect_err("must fail closed");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert_eq!(
             err.to_string(),
-            placement_version_refusal(PLACEMENT_VERSION + 1).to_string()
+            placement_version_refusal(max_known + 1, max_known).to_string()
         );
         assert_eq!(sm.applied_index().await, 1);
         assert!(sm.get("before").await.is_some());
@@ -837,11 +886,182 @@ mod tests {
 
         // An upgraded binary replaying from index 2 applies the version and later entries cleanly.
         let retry = VecStream(VecDeque::from([
-            Ok(placement_entry(2, PLACEMENT_VERSION)),
+            Ok(placement_entry(2, max_known)),
             Ok(put_entry(3, "after")),
         ]));
         sm.apply(retry).await.expect("replays after upgrade");
         assert_eq!(sm.applied_index().await, 3);
         assert!(sm.get("after").await.is_some());
+    }
+
+    fn delta_entry(index: u64, delta: &ClusterStateDelta) -> EntryResponder<QuorixRaftTypeConfig> {
+        let payload = serde_json::to_vec(delta).expect("serialize delta");
+        (
+            EntryOf::<QuorixRaftTypeConfig> {
+                log_id: log_id(index),
+                payload: EntryPayload::Normal(RaftCommand::RawMetadata {
+                    op: CLUSTER_STATE_DELTA_OP.to_owned(),
+                    payload,
+                }),
+            },
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn convert_layout_and_conversion_ready_stop_older_node_before_advancing() {
+        let uuid = IndexUuid::from_bytes([0x42; 16]);
+        let node_a = quorix_common::NodeId::new("a").expect("node id");
+        for delta in [
+            ClusterStateDelta::ConvertLayout {
+                index_uuid: uuid,
+                primary_term: 1,
+            },
+            ClusterStateDelta::ConversionReady {
+                index_uuid: uuid,
+                node_id: node_a.clone(),
+            },
+            ClusterStateDelta::RollbackConvertLayout {
+                index_uuid: uuid,
+                primary_term: 1,
+            },
+            ClusterStateDelta::CreateSplitIndex {
+                uuid,
+                name: "split-idx".to_owned(),
+                settings: quorix_common::IndexSettings::new(2, 0),
+                mapping: quorix_common::IndexMapping::default(),
+                primary_terms: Vec::new(),
+            },
+            ClusterStateDelta::CreateSplitDataStream {
+                data_stream: quorix_common::DataStreamMetadata {
+                    name: "logs".to_owned(),
+                    timestamp_field: "@timestamp".to_owned(),
+                    generation: 1,
+                    backing_indices: vec![".ds-logs-000001".to_owned()],
+                    template: "logs-tpl".to_owned(),
+                    hidden: false,
+                    allow_custom_routing: false,
+                    created_at_ms: 0,
+                },
+                backing_uuid: uuid,
+                settings: quorix_common::IndexSettings::new(2, 0),
+                mapping: quorix_common::IndexMapping::default(),
+                primary_terms: Vec::new(),
+            },
+            ClusterStateDelta::RolloverSplitDataStream {
+                name: "logs".to_owned(),
+                expected_generation: 1,
+                new_backing_index: ".ds-logs-000002".to_owned(),
+                new_backing_uuid: uuid,
+                settings: quorix_common::IndexSettings::new(2, 0),
+                mapping: quorix_common::IndexMapping::default(),
+                primary_terms: Vec::new(),
+            },
+        ] {
+            let storage = Arc::new(SimStorageIo::new());
+            let dir = PathBuf::from("/sm-convert-old");
+            storage.create_dir_all(&dir).expect("dir");
+            let mut sm = QuorixRaftStateMachine::open_with_max_placement_version(
+                storage,
+                dir,
+                IndexUuid::from_bytes([0x01; 16]),
+                "test-cluster",
+                PLACEMENT_VERSION,
+            )
+            .await
+            .expect("open v1 state machine");
+            let entries = VecStream(VecDeque::from([
+                Ok(put_entry(1, "before")),
+                Ok(delta_entry(2, &delta)),
+                Ok(put_entry(3, "after")),
+            ]));
+            let err = sm.apply(entries).await.expect_err("must stop older node");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(
+                err.to_string(),
+                placement_version_refusal(
+                    quorix_common::SHARD_PLACEMENT_VERSION,
+                    PLACEMENT_VERSION
+                )
+                .to_string()
+            );
+            assert_eq!(sm.applied_index().await, 1);
+            assert!(sm.get("before").await.is_some());
+            assert!(sm.get("after").await.is_none());
+        }
+
+        // A 1.0.6 node (max placement version 2) must refuse version-3 term deltas and snapshots.
+        for delta in [
+            ClusterStateDelta::CreateIndex {
+                uuid,
+                name: "term-idx".to_owned(),
+                settings: quorix_common::IndexSettings::new(1, 0),
+                mapping: quorix_common::IndexMapping::default(),
+                shards: Vec::new(),
+                primary_terms: vec![2],
+            },
+            ClusterStateDelta::CreateSplitIndex {
+                uuid,
+                name: "split-term".to_owned(),
+                settings: quorix_common::IndexSettings::new(2, 0),
+                mapping: quorix_common::IndexMapping::default(),
+                primary_terms: vec![2, 1],
+            },
+            ClusterStateDelta::RaisePrimaryTerm {
+                index_uuid: uuid,
+                shard: 0,
+                node_id: node_a,
+                primary_term: 2,
+            },
+        ] {
+            let storage = Arc::new(SimStorageIo::new());
+            let dir = PathBuf::from("/sm-term-106");
+            storage.create_dir_all(&dir).expect("dir");
+            let mut sm = QuorixRaftStateMachine::open_with_max_placement_version(
+                storage,
+                dir,
+                IndexUuid::from_bytes([0x01; 16]),
+                "test-cluster",
+                quorix_common::SHARD_PLACEMENT_VERSION,
+            )
+            .await
+            .expect("open v2 state machine");
+            let entries = VecStream(VecDeque::from([
+                Ok(put_entry(1, "before")),
+                Ok(delta_entry(2, &delta)),
+                Ok(put_entry(3, "after")),
+            ]));
+            let err = sm.apply(entries).await.expect_err("must stop 1.0.6 node");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(
+                err.to_string(),
+                placement_version_refusal(
+                    quorix_common::PRIMARY_TERM_PLACEMENT_VERSION,
+                    quorix_common::SHARD_PLACEMENT_VERSION
+                )
+                .to_string()
+            );
+            assert_eq!(sm.applied_index().await, 1);
+        }
+
+        let mut v3_state = ClusterState::empty(IndexUuid::from_bytes([0x01; 16]), "test-cluster");
+        v3_state.placement_version = quorix_common::PRIMARY_TERM_PLACEMENT_VERSION;
+        let payload = SnapshotPayload {
+            snapshot_id: "s-v3".to_owned(),
+            last_applied_log: None,
+            last_membership: QMembership::default(),
+            data: BTreeMap::new(),
+            version: 1,
+            cluster_state: Some(SerializableClusterState::from_state(&v3_state)),
+        };
+        let encoded = crate::codec::encode_envelope(
+            &SNAPSHOT_MAGIC,
+            &serde_json::to_vec(&payload).expect("encode v3 payload"),
+        )
+        .expect("encode v3 envelope");
+        let err =
+            check_snapshot_placement_version(&encoded, quorix_common::SHARD_PLACEMENT_VERSION)
+                .expect_err("1.0.6 node must refuse v3 snapshot");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

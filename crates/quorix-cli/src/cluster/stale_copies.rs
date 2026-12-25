@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use quorix_common::NodeId;
 use tokio::time::Instant;
 
 use super::replicator::Replicator;
@@ -22,14 +23,38 @@ impl Replicator {
             self.runtime.spawn(async move {
                 let term = tracker.term();
                 let deadline = Instant::now() + this.settings.write_timeout;
-                match this
-                    .commit_copy_failed_at(tracker.uuid(), &node, term, deadline)
-                    .await
-                {
-                    Ok(version) => tracker.failure_committed(&node, version),
-                    Err(_) => tracker.suspend(),
+                loop {
+                    match this
+                        .commit_copy_failed_at(tracker.key(), &node, term, deadline)
+                        .await
+                    {
+                        Ok(version) => {
+                            if tracker.failure_committed(&node, version)
+                                || !tracker.serves_term(term)
+                                || !self_lists_in_sync(&this, &tracker, &node)
+                            {
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            if tracker.serves_term(term) {
+                                tracker.suspend();
+                            }
+                            break;
+                        }
+                    }
                 }
             });
         }
     }
+}
+
+fn self_lists_in_sync(replicator: &Replicator, tracker: &ShardTracker, node: &NodeId) -> bool {
+    let key = tracker.key();
+    replicator
+        .core
+        .state()
+        .index_by_uuid(&key.uuid)
+        .and_then(|meta| meta.unit_allocation(key.shard))
+        .is_some_and(|alloc| alloc.in_sync.contains(node))
 }

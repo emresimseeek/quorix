@@ -48,6 +48,12 @@ pub const DEFAULT_RING_ENTRIES: u32 = MIN_RING_ENTRIES;
 /// Upper cap for the default worker formula `min(4, cores / 4).max(1)`.
 pub const MAX_DEFAULT_WORKERS: usize = 4;
 
+/// Lower cap for default blocking fallback worker threads.
+pub const MIN_DEFAULT_BLOCKING_WORKERS: usize = 4;
+
+/// Upper cap for default blocking fallback worker threads.
+pub const MAX_DEFAULT_BLOCKING_WORKERS: usize = 16;
+
 /// Configuration for dedicated storage I/O reactor threads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReactorConfig {
@@ -88,6 +94,36 @@ impl ReactorConfig {
                 .map(std::num::NonZeroUsize::get)
                 .unwrap_or(1);
             Self::default_worker_count_for_cores(cores)
+        }
+    }
+
+    /// Computes `(cores * 2).clamp(4, 16)` for blocking I/O pools where each thread executes one
+    /// synchronous syscall (`pwrite`/`fdatasync`/`F_FULLFSYNC`) at a time.
+    #[must_use]
+    pub const fn default_blocking_worker_count_for_cores(cores: usize) -> usize {
+        let twice = cores.saturating_mul(2);
+        if twice < MIN_DEFAULT_BLOCKING_WORKERS {
+            MIN_DEFAULT_BLOCKING_WORKERS
+        } else if twice > MAX_DEFAULT_BLOCKING_WORKERS {
+            MAX_DEFAULT_BLOCKING_WORKERS
+        } else {
+            twice
+        }
+    }
+
+    /// Detects host parallelism and returns `(cores * 2).clamp(4, 16)`.
+    #[must_use]
+    pub fn default_blocking_worker_count() -> usize {
+        #[cfg(miri)]
+        {
+            MIN_DEFAULT_BLOCKING_WORKERS
+        }
+        #[cfg(not(miri))]
+        {
+            let cores = std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1);
+            Self::default_blocking_worker_count_for_cores(cores)
         }
     }
 
@@ -423,6 +459,26 @@ mod tests {
         assert_eq!(ReactorConfig::default_worker_count_for_cores(16), 4);
         assert_eq!(ReactorConfig::default_worker_count_for_cores(64), 4);
         assert_eq!(ReactorConfig::default_worker_count_for_cores(128), 4);
+    }
+
+    #[test]
+    fn default_blocking_worker_count_scales_with_cores_and_clamps() {
+        assert_eq!(ReactorConfig::default_blocking_worker_count_for_cores(0), 4);
+        assert_eq!(ReactorConfig::default_blocking_worker_count_for_cores(1), 4);
+        assert_eq!(ReactorConfig::default_blocking_worker_count_for_cores(2), 4);
+        assert_eq!(ReactorConfig::default_blocking_worker_count_for_cores(4), 8);
+        assert_eq!(
+            ReactorConfig::default_blocking_worker_count_for_cores(6),
+            12
+        );
+        assert_eq!(
+            ReactorConfig::default_blocking_worker_count_for_cores(8),
+            16
+        );
+        assert_eq!(
+            ReactorConfig::default_blocking_worker_count_for_cores(64),
+            16
+        );
     }
 
     #[test]

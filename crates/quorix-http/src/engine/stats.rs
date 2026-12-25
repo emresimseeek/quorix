@@ -50,11 +50,14 @@ fn term_bytes(readers: &[Arc<QsegSegmentReader>], field: &str) -> u64 {
 }
 
 impl SingleNodeEngine {
-    /// The statistics of the local copy of `name`.
-    pub(crate) fn stats_data(&self, name: &str, with_fields: bool) -> QuorixResult<StatsData> {
-        let shard = self.shard(name)?;
-        let state = Self::lock(&shard);
-        let (docs_count, docs_deleted) = Self::searchable_docs(&shard);
+    fn stats_data_of_shard(
+        &self,
+        shard: &Arc<IndexShard>,
+        with_fields: bool,
+        include_request_cache: bool,
+    ) -> StatsData {
+        let state = Self::lock(shard);
+        let (docs_count, docs_deleted) = Self::searchable_docs(shard);
         let vmap = shard.pool.live_version_map();
         let c = &shard.stats;
         let load = |a: &AtomicU64| a.load(Ordering::Relaxed);
@@ -100,13 +103,21 @@ impl SingleNodeEngine {
             merge_current_bytes: load(&c.merge_current_bytes),
             request_cache_hits: load(&c.request_cache_hits),
             request_cache_misses: load(&c.request_cache_misses),
-            request_cache_bytes: self.request_cache_bytes_of(shard.uuid),
+            request_cache_bytes: if include_request_cache {
+                self.request_cache_bytes_of(shard.uuid)
+            } else {
+                0
+            },
             segments_count: state.segments.len() as u64,
             translog_ops: load(&c.translog_ops),
             translog_bytes: load(&c.translog_bytes),
             translog_age_ms: c.translog_age_ms(),
             max_seq_no: vmap.max_seq_no().as_i64(),
             local_checkpoint: vmap.local_checkpoint().as_i64(),
+            global_checkpoint: shard
+                .repl
+                .global()
+                .unwrap_or_else(|| vmap.local_checkpoint().as_i64()),
             ..StatsData::default()
         };
         if !state.segments.is_empty() {
@@ -137,7 +148,57 @@ impl SingleNodeEngine {
                 data.completion.insert(field, bytes);
             }
         }
-        Ok(data)
+        data
+    }
+
+    /// Returns `(unit, stats)` for every local shard unit of `name`.
+    pub(crate) fn stats_data_units(
+        &self,
+        name: &str,
+        with_fields: bool,
+    ) -> QuorixResult<Vec<(u32, StatsData)>> {
+        let units = self.shard_units(name)?;
+        Ok(units
+            .iter()
+            .enumerate()
+            .map(|(idx, shard)| {
+                (
+                    shard.key.shard,
+                    self.stats_data_of_shard(shard, with_fields, idx == 0),
+                )
+            })
+            .collect())
+    }
+
+    /// Returns `(unit, docs_count, docs_deleted, store_bytes)` for every local shard unit of `name`.
+    pub(crate) fn unit_copy_sizes(&self, name: &str) -> QuorixResult<Vec<(u32, u64, u64, u64)>> {
+        let units = self.shard_units(name)?;
+        Ok(units
+            .iter()
+            .map(|shard| {
+                let state = Self::lock(shard);
+                let (docs_count, docs_deleted) = Self::searchable_docs(shard);
+                (
+                    shard.key.shard,
+                    docs_count,
+                    docs_deleted,
+                    state.store_size_bytes,
+                )
+            })
+            .collect())
+    }
+
+    /// The statistics of all local shard units of `name`.
+    pub(crate) fn stats_data(&self, name: &str, with_fields: bool) -> QuorixResult<StatsData> {
+        let units = self.stats_data_units(name, with_fields)?;
+        let mut total: Option<StatsData> = None;
+        for (_, data) in units {
+            match &mut total {
+                Some(acc) => acc.add(&data),
+                None => total = Some(data),
+            }
+        }
+        Ok(total.unwrap_or_default())
     }
 }
 
@@ -180,5 +241,37 @@ impl Drop for MergeWatch<'_> {
             self.started.elapsed(),
             now < self.segments,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stats_data_units_reports_tracked_global_checkpoint() {
+        let engine = SingleNodeEngine::new().expect("engine");
+        let uuid = engine
+            .create_index(
+                "cp_idx",
+                br#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#,
+            )
+            .expect("index")
+            .uuid;
+        for i in 0..3 {
+            let id = format!("d{i}");
+            engine
+                .index_doc("cp_idx", Some(&id), br#"{"n":1}"#, &WriteOptions::default())
+                .expect("index doc");
+        }
+        engine
+            .set_global_checkpoint_of(ShardKey::whole(uuid), 1)
+            .expect("set global checkpoint");
+        let rows = engine
+            .stats_data_units("cp_idx", false)
+            .expect("stats_data_units");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1.local_checkpoint, 2);
+        assert_eq!(rows[0].1.global_checkpoint, 1);
     }
 }

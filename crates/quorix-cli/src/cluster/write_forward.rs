@@ -10,6 +10,7 @@ use quorix_http::{
 };
 use tokio::time::Instant;
 
+use super::engine_port::ShardEngineOps;
 use super::repl_wire::{WriteKind, WriteOpsReply, WriteOpsRequest};
 use super::tracker::{Phase, Trackers};
 
@@ -44,11 +45,11 @@ impl WriteForwardService {
             .ok_or_else(|| QuorixError::IllegalArgument {
                 reason: "a write needs an index".to_owned(),
             })?;
-        let uuid = index
-            .uuid()
+        let key = index
+            .shard_key()
             .map_err(|err| QuorixError::IllegalArgument { reason: err.reason })?;
         let name = index.name.clone();
-        match self.trackers.get(&uuid) {
+        match self.trackers.get(&key) {
             Some(tracker) if tracker.phase() != Phase::Idle => {}
             _ => return Err(not_primary(&name)),
         }
@@ -60,9 +61,11 @@ impl WriteForwardService {
         let id = (!request.id.is_empty()).then(|| request.id.clone());
         let source = request.source;
         let work = tokio::task::spawn_blocking(move || match kind {
-            WriteKind::Delete => engine.delete_doc_here(&name, id.as_deref().unwrap_or(""), &opts),
+            WriteKind::Delete => {
+                engine.shard_delete_doc_here(key, &name, id.as_deref().unwrap_or(""), &opts)
+            }
             WriteKind::Index | WriteKind::Create => {
-                engine.index_doc_here(&name, id.as_deref(), &source, &opts)
+                engine.shard_index_doc_here(key, &name, id.as_deref(), &source, &opts)
             }
         });
         let outcome = match tokio::time::timeout_at(deadline, work).await {
@@ -110,6 +113,7 @@ pub fn options_of(request: &WriteOpsRequest, kind: WriteKind) -> QuorixResult<Wr
         user: None,
         wait_for_active_shards: request.wait_for_active_shards.clone(),
         timeout: (request.timeout_ms > 0).then(|| Duration::from_millis(request.timeout_ms)),
+        generated_id: request.generated_id,
         ..Default::default()
     })
 }
@@ -225,6 +229,11 @@ mod tests {
         assert_eq!(opts.routing.as_deref(), Some("r"));
         assert!(matches!(opts.refresh, RefreshPolicy::WaitFor));
         let opts = options_of(&request(WriteKind::Index), WriteKind::Index).unwrap();
+        assert!(!opts.generated_id);
+        let mut gen_req = request(WriteKind::Create);
+        gen_req.generated_id = true;
+        let gen_opts = options_of(&gen_req, WriteKind::Create).unwrap();
+        assert!(gen_opts.generated_id);
         assert!(!opts.create_only);
     }
 

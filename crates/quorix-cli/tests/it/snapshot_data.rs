@@ -548,3 +548,362 @@ async fn a_restore_that_cannot_read_a_blob_keeps_the_closed_index_it_would_repla
         .await
         .expect("shutdown");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restored_high_term_index_accepts_writes_and_restarts_on_standalone() {
+    let tmp = TempDir::new("standalone-term");
+    let (node, addr) = start_node(&tmp).await;
+    register_repo(addr).await;
+
+    let (st, body) = call(addr, "PUT", "/books", json!({})).await;
+    assert_eq!(st, 200, "{body}");
+    let engine = node.engine().expect("engine");
+    let uuid = engine.get_index_metadata("books").expect("meta").uuid;
+    engine.set_primary_term(&uuid, 3).expect("raise term");
+    let (st, body) = call(
+        addr,
+        "PUT",
+        "/books/_doc/1?refresh=true",
+        json!({"title": "old"}),
+    )
+    .await;
+    assert!(st == 200 || st == 201, "{body}");
+    assert_eq!(body["_primary_term"], 3, "{body}");
+    let seq_no = body["_seq_no"].as_i64().expect("seq_no");
+    engine.flush_index("books").expect("flush");
+
+    let (st, body) = call(
+        addr,
+        "PUT",
+        "/_snapshot/repo1/s1?wait_for_completion=true",
+        json!({"indices": "books"}),
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+
+    let (st, body) = call(
+        addr,
+        "POST",
+        "/_snapshot/repo1/s1/_restore?wait_for_completion=true",
+        json!({"rename_pattern": "books", "rename_replacement": "restored-books"}),
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(
+        engine
+            .get_index_metadata("restored-books")
+            .expect("restored meta")
+            .allocation
+            .primary_term,
+        4
+    );
+
+    let (st, body) = call(
+        addr,
+        "PUT",
+        &format!("/restored-books/_doc/1?if_seq_no={seq_no}&if_primary_term=3&refresh=true"),
+        json!({"title": "updated"}),
+    )
+    .await;
+    assert!(st == 200 || st == 201, "{body}");
+    assert_eq!(body["_primary_term"], 4, "{body}");
+
+    let (st, body) = call(
+        addr,
+        "PUT",
+        "/restored-books/_doc/2?refresh=true",
+        json!({"title": "new"}),
+    )
+    .await;
+    assert!(st == 200 || st == 201, "{body}");
+    assert_eq!(body["_primary_term"], 4, "{body}");
+    node.shutdown_gracefully(Duration::from_secs(30))
+        .await
+        .expect("shutdown");
+
+    // Restart the standalone node and confirm reads and writes keep term 4.
+    let (node, addr) = start_node(&tmp).await;
+    let engine = node.engine().expect("engine");
+    assert_eq!(
+        engine
+            .get_index_metadata("restored-books")
+            .expect("reopened meta")
+            .allocation
+            .primary_term,
+        4
+    );
+    let (st, body) = call(addr, "GET", "/restored-books/_doc/1", Value::Null).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(body["_primary_term"], 4, "{body}");
+    assert_eq!(body["_source"]["title"], "updated");
+    let (st, body) = call(
+        addr,
+        "PUT",
+        "/restored-books/_doc/3?refresh=true",
+        json!({"title": "after-restart"}),
+    )
+    .await;
+    assert!(st == 200 || st == 201, "{body}");
+    assert_eq!(body["_primary_term"], 4, "{body}");
+    node.shutdown_gracefully(Duration::from_secs(30))
+        .await
+        .expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restored_split_index_keeps_per_unit_terms_and_accepts_writes() {
+    let tmp = TempDir::new("split-term");
+    let (node, addr) = start_node(&tmp).await;
+    register_repo(addr).await;
+
+    let (st, body) = call(
+        addr,
+        "PUT",
+        "/split-src",
+        json!({"settings": {"number_of_shards": 2, "number_of_replicas": 0}}),
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    let engine = node.engine().expect("engine");
+    let meta = engine.get_index_metadata("split-src").expect("meta");
+    assert!(meta.is_split());
+    engine
+        .set_primary_term_of(quorix_common::ShardKey::new(meta.uuid, 0), 2)
+        .expect("term u0");
+    engine
+        .set_primary_term_of(quorix_common::ShardKey::new(meta.uuid, 1), 5)
+        .expect("term u1");
+    let math = quorix_common::ShardMath {
+        routing_num_shards: meta.settings.routing_num_shards,
+        routing_factor: meta.settings.routing_factor,
+        partition_size: 1,
+    };
+    let id_for = |target: u32| {
+        (0..10_000)
+            .map(|i| format!("s-{i}"))
+            .find(|s| math.doc_shard(s, None) == target)
+            .expect("doc id")
+    };
+    let id0 = id_for(0);
+    let id1 = id_for(1);
+    for (id, want) in [(&id0, 2), (&id1, 5)] {
+        let (st, body) = call(
+            addr,
+            "PUT",
+            &format!("/split-src/_doc/{id}?refresh=true"),
+            json!({"u": want}),
+        )
+        .await;
+        assert!(st == 200 || st == 201, "{body}");
+        assert_eq!(body["_primary_term"], want, "{body}");
+    }
+    engine.flush_index("split-src").expect("flush");
+
+    let (st, body) = call(
+        addr,
+        "PUT",
+        "/_snapshot/repo1/s1?wait_for_completion=true",
+        json!({"indices": "split-src"}),
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    let (st, body) = call(
+        addr,
+        "POST",
+        "/_snapshot/repo1/s1/_restore?wait_for_completion=true",
+        json!({"rename_pattern": "split-src", "rename_replacement": "split-back"}),
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    let back = engine.get_index_metadata("split-back").expect("back meta");
+    assert_eq!(back.allocation.primary_term, 3);
+    assert_eq!(back.shard_allocations[0].primary_term, 6);
+
+    for (id, want) in [(&id0, 3), (&id1, 6)] {
+        let (st, body) = call(
+            addr,
+            "PUT",
+            &format!("/split-back/_doc/{id}?refresh=true"),
+            json!({"u": want, "after": true}),
+        )
+        .await;
+        assert!(st == 200 || st == 201, "{body}");
+        assert_eq!(body["_primary_term"], want, "{body}");
+    }
+    node.shutdown_gracefully(Duration::from_secs(30))
+        .await
+        .expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restored_data_stream_keeps_backing_term_and_accepts_writes() {
+    let tmp = TempDir::new("ds-term");
+    let (node, addr) = start_node(&tmp).await;
+    register_repo(addr).await;
+
+    let (st, body) = call(
+        addr,
+        "PUT",
+        "/_index_template/logs-tpl",
+        json!({
+            "index_patterns": ["logs*"],
+            "data_stream": {},
+            "template": {"mappings": {"properties": {"@timestamp": {"type": "date"}}}}
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    let (st, body) = call(addr, "PUT", "/_data_stream/logs", Value::Null).await;
+    assert_eq!(st, 200, "{body}");
+
+    let engine = node.engine().expect("engine");
+    let backing = engine.get_data_streams(Some("logs"))[0].backing_indices[0].clone();
+    let uuid = engine.get_index_metadata(&backing).expect("backing").uuid;
+    engine
+        .set_primary_term(&uuid, 3)
+        .expect("raise backing term");
+    let (st, body) = call(
+        addr,
+        "PUT",
+        "/logs/_create/1?refresh=true",
+        json!({"@timestamp": "2026-01-01T00:00:00Z", "m": "one"}),
+    )
+    .await;
+    assert!(st == 200 || st == 201, "{body}");
+    assert_eq!(body["_primary_term"], 3, "{body}");
+    engine.flush_index(&backing).expect("flush backing");
+
+    let (st, body) = call(
+        addr,
+        "PUT",
+        "/_snapshot/repo1/s1?wait_for_completion=true",
+        json!({"indices": "_all"}),
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    let (st, body) = call(addr, "DELETE", "/_data_stream/logs", Value::Null).await;
+    assert_eq!(st, 200, "{body}");
+    let (st, body) = call(
+        addr,
+        "POST",
+        "/_snapshot/repo1/s1/_restore?wait_for_completion=true",
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+
+    let restored_backing = engine.get_data_streams(Some("logs"))[0].backing_indices[0].clone();
+    assert_eq!(
+        engine
+            .get_index_metadata(&restored_backing)
+            .expect("restored backing")
+            .allocation
+            .primary_term,
+        4
+    );
+    let (st, body) = call(
+        addr,
+        "PUT",
+        "/logs/_create/2?refresh=true",
+        json!({"@timestamp": "2026-01-02T00:00:00Z", "m": "two"}),
+    )
+    .await;
+    assert!(st == 200 || st == 201, "{body}");
+    assert_eq!(body["_primary_term"], 4, "{body}");
+    node.shutdown_gracefully(Duration::from_secs(30))
+        .await
+        .expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restore_over_closed_index_takes_max_primary_term() {
+    let tmp = TempDir::new("closed-term");
+    let (node, addr) = start_node(&tmp).await;
+    register_repo(addr).await;
+
+    let (st, body) = call(addr, "PUT", "/src", json!({})).await;
+    assert_eq!(st, 200, "{body}");
+    let engine = node.engine().expect("engine");
+    let src_uuid = engine.get_index_metadata("src").expect("src").uuid;
+    engine.set_primary_term(&src_uuid, 3).expect("term 3");
+    let (st, body) = call(addr, "PUT", "/src/_doc/1?refresh=true", json!({"n": 1})).await;
+    assert!(st == 200 || st == 201, "{body}");
+    engine.flush_index("src").expect("flush");
+    let (st, body) = call(
+        addr,
+        "PUT",
+        "/_snapshot/repo1/s3?wait_for_completion=true",
+        json!({"indices": "src"}),
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+
+    engine.set_primary_term(&src_uuid, 5).expect("term 5");
+    engine.flush_index("src").expect("flush 5");
+    let (st, body) = call(
+        addr,
+        "PUT",
+        "/_snapshot/repo1/s5?wait_for_completion=true",
+        json!({"indices": "src"}),
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+
+    // Restore s5 into target-high so its cluster state holds term 6 (5 + 1), then close it.
+    let (st, body) = call(
+        addr,
+        "POST",
+        "/_snapshot/repo1/s5/_restore?wait_for_completion=true",
+        json!({"indices": "src", "rename_pattern": "src", "rename_replacement": "target-high"}),
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(
+        engine
+            .get_index_metadata("target-high")
+            .expect("target-high")
+            .allocation
+            .primary_term,
+        6
+    );
+    let (st, body) = call(addr, "POST", "/target-high/_close", Value::Null).await;
+    assert_eq!(st, 200, "{body}");
+
+    // Create target-low at term 1 and close it.
+    let (st, body) = call(addr, "PUT", "/target-low", json!({})).await;
+    assert_eq!(st, 200, "{body}");
+    let (st, body) = call(addr, "POST", "/target-low/_close", Value::Null).await;
+    assert_eq!(st, 200, "{body}");
+
+    // Restoring term-3 snapshot over term-6 bumps max(3,6)+1=7; over term-1 bumps max(3,1)+1=4.
+    for (name, expected_term) in [("target-high", 7u64), ("target-low", 4)] {
+        let (st, body) = call(
+            addr,
+            "POST",
+            "/_snapshot/repo1/s3/_restore?wait_for_completion=true",
+            json!({"indices": "src", "rename_pattern": "src", "rename_replacement": name}),
+        )
+        .await;
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(
+            engine
+                .get_index_metadata(name)
+                .expect("restored")
+                .allocation
+                .primary_term,
+            expected_term
+        );
+        let (st, body) = call(
+            addr,
+            "PUT",
+            &format!("/{name}/_doc/after?refresh=true"),
+            json!({"n": 2}),
+        )
+        .await;
+        assert!(st == 200 || st == 201, "{body}");
+        assert_eq!(body["_primary_term"], expected_term, "{body}");
+    }
+    node.shutdown_gracefully(Duration::from_secs(30))
+        .await
+        .expect("shutdown");
+}

@@ -16,20 +16,24 @@ use std::time::{Duration, Instant as StdInstant};
 
 use quorix_common::{
     ClusterState, ClusterStateDelta, IndexUuid, NodeId, OsRng, QuorixError, QuorixResult,
-    ReplicationFault,
+    ReplicationFault, ShardKey,
 };
 use quorix_http::{RecoverySource, SingleNodeEngine};
 use tokio::time::{Instant, timeout_at};
 
 use super::core::ClusterCore;
+use super::engine_port::ShardEngineOps;
 use super::recovery::SOURCE_IDLE_EXPIRY;
 use super::repl_calls::{call_apply, call_checkpoints};
 use super::repl_wire::{
     ApplyRequest, CheckpointsRequest, FileRef, IndexRef, MAX_READ_BYTES, RecoveryFinalizeReply,
     RecoveryFinalizeRequest, RecoveryReadReply, RecoveryReadRequest, RecoveryReleaseReply,
-    RecoveryReleaseRequest, RecoveryStartReply, RecoveryStartRequest,
+    RecoveryReleaseRequest, RecoveryStartReply, RecoveryStartRequest, index_ref_for_placement,
+    require_shard_for_placement,
 };
-use super::tracker::{NO_CHECKPOINT, Phase, ShardTracker, TrackerRefusal, Trackers, WriteBlock};
+use super::tracker::{
+    NO_CHECKPOINT, Phase, RecoveryPhase, ShardTracker, TrackerRefusal, Trackers, WriteBlock,
+};
 
 /// Sources a node serves at the same time, at most.
 const MAX_SOURCES: usize = 256;
@@ -73,7 +77,7 @@ pub(super) enum Gone {
 }
 
 struct Entry<T> {
-    uuid: IndexUuid,
+    key: ShardKey,
     term: u64,
     target: NodeId,
     tracker: Arc<ShardTracker>,
@@ -83,7 +87,7 @@ struct Entry<T> {
 
 impl<T> Entry<T> {
     /// The primary of the handle still serves it: same term, writing, and the copy is still
-    /// listed as recovering.
+    /// recovering in the `Started` phase (receiving live operations).
     fn serves(&self) -> bool {
         self.tracker.phase() == Phase::Active
             && self.tracker.term() == self.term
@@ -91,14 +95,14 @@ impl<T> Entry<T> {
                 .tracker
                 .recovering_copies()
                 .iter()
-                .any(|(node, _)| *node == self.target)
+                .any(|(node, copy)| *node == self.target && copy.phase == RecoveryPhase::Started)
     }
 }
 
 /// What a call needs from a live source.
 pub(super) struct Live<T> {
     pub data: T,
-    pub uuid: IndexUuid,
+    pub key: ShardKey,
     pub term: u64,
     pub target: NodeId,
     pub tracker: Arc<ShardTracker>,
@@ -134,11 +138,11 @@ impl<T: Clone> Sources<T> {
         self.lock().len()
     }
 
-    /// Keeps `data` under a new handle. A source that the same copy had before is released: the
-    /// copy starts again.
+    /// Keeps `data` under a new handle. A source that the same shard copy had before is released:
+    /// the copy starts again.
     pub(super) fn register(
         &self,
-        uuid: IndexUuid,
+        key: ShardKey,
         term: u64,
         target: NodeId,
         tracker: Arc<ShardTracker>,
@@ -146,7 +150,7 @@ impl<T: Clone> Sources<T> {
         now: StdInstant,
     ) -> QuorixResult<[u8; 16]> {
         let mut table = self.lock();
-        table.retain(|_, entry| !(entry.uuid == uuid && entry.target == target));
+        table.retain(|_, entry| !(entry.key == key && entry.target == target));
         if table.len() >= MAX_SOURCES {
             return Err(QuorixError::RejectedExecution {
                 reason: format!("this node serves {MAX_SOURCES} recoveries already"),
@@ -156,7 +160,7 @@ impl<T: Clone> Sources<T> {
         table.insert(
             id,
             Entry {
-                uuid,
+                key,
                 term,
                 target,
                 tracker,
@@ -170,15 +174,15 @@ impl<T: Clone> Sources<T> {
     /// The source of `id`, marked as used. A source that the primary no longer serves is removed
     /// (and its copy leaves the set of copies that writes go to).
     pub(super) fn touch(&self, id: &[u8], now: StdInstant) -> Result<Live<T>, Gone> {
-        let Ok(key) = <[u8; 16]>::try_from(id) else {
+        let Ok(handle) = <[u8; 16]>::try_from(id) else {
             return Err(Gone::Unknown);
         };
         let mut table = self.lock();
-        let Some(entry) = table.get_mut(&key) else {
+        let Some(entry) = table.get_mut(&handle) else {
             return Err(Gone::Unknown);
         };
         if !entry.serves() {
-            if let Some(gone) = table.remove(&key) {
+            if let Some(gone) = table.remove(&handle) {
                 gone.tracker.cancel_recovering_target(&gone.target);
             }
             return Err(Gone::Invalid);
@@ -186,7 +190,7 @@ impl<T: Clone> Sources<T> {
         entry.last_used = now;
         Ok(Live {
             data: entry.data.clone(),
-            uuid: entry.uuid,
+            key: entry.key,
             term: entry.term,
             target: entry.target.clone(),
             tracker: Arc::clone(&entry.tracker),
@@ -274,14 +278,16 @@ fn timeout_error(what: &str) -> QuorixError {
     }
 }
 
-fn index_of(index: Option<&IndexRef>) -> QuorixResult<(IndexUuid, String)> {
+fn shard_of(index: Option<&IndexRef>) -> QuorixResult<(ShardKey, String)> {
     let index = index.ok_or_else(|| QuorixError::IllegalArgument {
         reason: "the message names no index".to_owned(),
     })?;
-    let uuid = index.uuid().map_err(|err| QuorixError::IllegalArgument {
-        reason: err.to_string(),
-    })?;
-    Ok((uuid, index.name.clone()))
+    let key = index
+        .shard_key()
+        .map_err(|err| QuorixError::IllegalArgument {
+            reason: err.to_string(),
+        })?;
+    Ok((key, index.name.clone()))
 }
 
 fn not_primary(index: &str) -> QuorixError {
@@ -339,13 +345,12 @@ pub(super) async fn wait_for_no_writes(tracker: &ShardTracker, deadline: Instant
 }
 
 /// The listing of the recovering copy of `target` that a `CopyStarted` reports for.
-pub(super) fn recovery_id_of(
-    state: &ClusterState,
-    index: &IndexUuid,
-    target: &NodeId,
-) -> Option<u64> {
-    let meta = state.index_by_uuid(index)?;
-    meta.allocation.recovery_ids.get(target).copied()
+pub(super) fn recovery_id_of(state: &ClusterState, key: ShardKey, target: &NodeId) -> Option<u64> {
+    let meta = state.index_by_uuid(&key.uuid)?;
+    meta.unit_allocation(key.shard)?
+        .recovery_ids
+        .get(target)
+        .copied()
 }
 
 /// Runs `commit`, the proposal of `CopyStarted` for `target`, while writes are blocked, and
@@ -446,7 +451,8 @@ impl RecoveryService {
         caller: &NodeId,
     ) -> QuorixResult<RecoveryStartReply> {
         self.expire_sources();
-        let (uuid, name) = index_of(request.index.as_ref())?;
+        let (key, name) = shard_of(request.index.as_ref())?;
+        require_shard_for_placement(key, &name, self.core.state().placement_version)?;
         let target = NodeId::new(request.target)?;
         if target != *caller {
             return Err(QuorixError::Forbidden {
@@ -455,7 +461,7 @@ impl RecoveryService {
                 ),
             });
         }
-        let tracker = self.trackers.get(&uuid).ok_or_else(|| not_primary(&name))?;
+        let tracker = self.trackers.get(&key).ok_or_else(|| not_primary(&name))?;
         if tracker.phase() != Phase::Active {
             return Err(TrackerRefusal::NotActive(tracker.phase()).into_error(&name));
         }
@@ -497,7 +503,7 @@ impl RecoveryService {
         let epoch = tracker
             .add_recovering_target(&target)
             .map_err(|refusal| refusal.into_error(&name))?;
-        let opened = self.open_source(&tracker, uuid, epoch, deadline).await;
+        let opened = self.open_source(&tracker, key, epoch, deadline).await;
         let source = match opened {
             Ok(source) => source,
             Err(err) => {
@@ -517,7 +523,7 @@ impl RecoveryService {
             fault: None,
         };
         let id = self.sources.register(
-            uuid,
+            key,
             term,
             target.clone(),
             Arc::clone(&tracker),
@@ -545,14 +551,14 @@ impl RecoveryService {
     async fn open_source(
         &self,
         tracker: &Arc<ShardTracker>,
-        uuid: IndexUuid,
+        key: ShardKey,
         epoch: u64,
         deadline: Instant,
     ) -> QuorixResult<RecoverySource> {
         wait_for_writes_before(tracker, epoch, deadline).await?;
         // Every write that did not see the target is over, so its operation is at or below this.
-        let needed = self.engine.checkpoints(&uuid)?.max_seq_no;
-        let first = self.commit_and_pin(uuid).await?;
+        let needed = self.engine.shard_checkpoints(key)?.max_seq_no;
+        let first = self.commit_and_pin(key).await?;
         if first.committed_seq_no >= needed {
             return Ok(first);
         }
@@ -565,8 +571,8 @@ impl RecoveryService {
         if !wait_for_no_writes(tracker, limit).await {
             return Err(timeout_error("waiting for the writes in flight to end"));
         }
-        let needed = self.engine.checkpoints(&uuid)?.max_seq_no;
-        let second = self.commit_and_pin(uuid).await?;
+        let needed = self.engine.shard_checkpoints(key)?.max_seq_no;
+        let second = self.commit_and_pin(key).await?;
         drop(first);
         if second.committed_seq_no < needed {
             return Err(QuorixError::IllegalState {
@@ -580,9 +586,9 @@ impl RecoveryService {
         Ok(second)
     }
 
-    async fn commit_and_pin(&self, uuid: IndexUuid) -> QuorixResult<RecoverySource> {
+    async fn commit_and_pin(&self, key: ShardKey) -> QuorixResult<RecoverySource> {
         let engine = Arc::clone(&self.engine);
-        tokio::task::spawn_blocking(move || engine.open_recovery_source(&uuid))
+        tokio::task::spawn_blocking(move || engine.shard_open_recovery_source(key))
             .await
             .map_err(|err| QuorixError::Internal {
                 reason: format!("opening the source of a recovery failed: {err}"),
@@ -644,7 +650,7 @@ impl RecoveryService {
         let block = live.tracker.block_writes();
         let limit = deadline.min(Instant::now() + WRITE_BLOCK_LIMIT);
         let drained = wait_for_no_writes(&live.tracker, limit).await;
-        let primary_local = self.engine.checkpoints(&live.uuid)?.local;
+        let primary_local = self.engine.shard_checkpoints(live.key)?.local;
         let mut copy_local = request.local_checkpoint;
         if drained && copy_local < primary_local {
             // Writes reached the copy after it had sent its request, so it is asked again now
@@ -679,10 +685,11 @@ impl RecoveryService {
             return Err(err);
         }
         let delta = ClusterStateDelta::CopyStarted {
-            index_uuid: live.uuid,
+            index_uuid: live.key.uuid,
+            shard: live.key.shard,
             node_id: live.target.clone(),
             primary_term: live.term,
-            recovery_id: recovery_id_of(&self.core.state(), &live.uuid, &live.target),
+            recovery_id: recovery_id_of(&self.core.state(), live.key, &live.target),
         };
         let timeout = deadline
             .saturating_duration_since(Instant::now())
@@ -710,8 +717,14 @@ impl RecoveryService {
         live: &Live<Arc<RecoverySource>>,
         deadline: Instant,
     ) -> Option<i64> {
+        let index = index_ref_for_placement(
+            live.key,
+            live.tracker.name(),
+            self.core.state().placement_version,
+        )
+        .ok()?;
         let request = CheckpointsRequest {
-            index: Some(IndexRef::new(&live.uuid, live.tracker.name())),
+            index: Some(index),
             primary_term: live.term,
             state_version: 0,
             sender: self.core.node_id.to_string(),
@@ -732,8 +745,13 @@ impl RecoveryService {
         live: &Live<Arc<RecoverySource>>,
         deadline: Instant,
     ) -> QuorixResult<()> {
+        let index = index_ref_for_placement(
+            live.key,
+            live.tracker.name(),
+            self.core.state().placement_version,
+        )?;
         let request = ApplyRequest {
-            index: Some(IndexRef::new(&live.uuid, live.tracker.name())),
+            index: Some(index),
             primary_term: live.term,
             state_version: 0,
             global_checkpoint: -1,
@@ -826,6 +844,10 @@ mod tests {
         assert_eq!(judge(-1, 0), CatchUp::Behind { needed: 0 });
     }
 
+    fn key_of(uuid: IndexUuid) -> ShardKey {
+        ShardKey::whole(uuid)
+    }
+
     #[test]
     fn a_handle_serves_while_the_primary_serves_it() {
         let index = uuid();
@@ -834,7 +856,7 @@ mod tests {
         let now = StdInstant::now();
         tracker.add_recovering_target(&node("b")).expect("added");
         let id = sources
-            .register(index, 2, node("b"), Arc::clone(&tracker), 7, now)
+            .register(key_of(index), 2, node("b"), Arc::clone(&tracker), 7, now)
             .expect("registered");
         let live = sources.touch(&id, now).expect("serves");
         assert_eq!(live.data, 7);
@@ -852,7 +874,7 @@ mod tests {
         let now = StdInstant::now();
         tracker.add_recovering_target(&node("b")).expect("added");
         let id = sources
-            .register(index, 2, node("b"), Arc::clone(&tracker), 7, now)
+            .register(key_of(index), 2, node("b"), Arc::clone(&tracker), 7, now)
             .expect("registered");
         assert!(sources.is_for(&id, &node("b")));
         assert!(!sources.is_for(&id, &node("c")));
@@ -877,7 +899,7 @@ mod tests {
         let now = StdInstant::now();
         tracker.add_recovering_target(&node("b")).expect("added");
         let id = sources
-            .register(index, 2, node("b"), Arc::clone(&tracker), 7, now)
+            .register(key_of(index), 2, node("b"), Arc::clone(&tracker), 7, now)
             .expect("registered");
         // The state moves the copy to in sync.
         let synced = IndexAllocation {
@@ -893,6 +915,23 @@ mod tests {
     }
 
     #[test]
+    fn a_handle_ends_when_its_target_leaves_started_phase() {
+        let index = uuid();
+        let tracker = active_tracker(index);
+        let sources: Sources<u32> = Sources::new();
+        let now = StdInstant::now();
+        tracker.add_recovering_target(&node("b")).expect("added");
+        let id = sources
+            .register(key_of(index), 2, node("b"), Arc::clone(&tracker), 7, now)
+            .expect("registered");
+        assert!(sources.touch(&id, now).is_ok());
+        // Cancelling moves the copy from Started back to Listed; the source must stop serving.
+        tracker.cancel_recovering_target(&node("b"));
+        assert_eq!(sources.touch(&id, now).err(), Some(Gone::Invalid));
+        assert_eq!(sources.len(), 0);
+    }
+
+    #[test]
     fn a_handle_ends_when_the_term_moves_on() {
         let index = uuid();
         let tracker = active_tracker(index);
@@ -901,7 +940,7 @@ mod tests {
         tracker.add_recovering_target(&node("b")).expect("added");
         // The source was made for term 1 while the tracker serves term 2.
         let id = sources
-            .register(index, 1, node("b"), Arc::clone(&tracker), 7, now)
+            .register(key_of(index), 1, node("b"), Arc::clone(&tracker), 7, now)
             .expect("registered");
         assert_eq!(sources.touch(&id, now).err(), Some(Gone::Invalid));
     }
@@ -914,7 +953,7 @@ mod tests {
         let start = StdInstant::now();
         tracker.add_recovering_target(&node("b")).expect("added");
         sources
-            .register(index, 2, node("b"), Arc::clone(&tracker), 7, start)
+            .register(key_of(index), 2, node("b"), Arc::clone(&tracker), 7, start)
             .expect("registered");
         assert_eq!(tracker.targets().recovering, vec![node("b")]);
         let idle = Duration::from_secs(300);
@@ -935,14 +974,49 @@ mod tests {
         let now = StdInstant::now();
         tracker.add_recovering_target(&node("b")).expect("added");
         let first = sources
-            .register(index, 2, node("b"), Arc::clone(&tracker), 1, now)
+            .register(key_of(index), 2, node("b"), Arc::clone(&tracker), 1, now)
             .expect("registered");
         let second = sources
-            .register(index, 2, node("b"), Arc::clone(&tracker), 2, now)
+            .register(key_of(index), 2, node("b"), Arc::clone(&tracker), 2, now)
             .expect("registered");
         assert_eq!(sources.len(), 1);
         assert_eq!(sources.touch(&first, now).err(), Some(Gone::Unknown));
         assert_eq!(sources.touch(&second, now).ok().map(|l| l.data), Some(2));
+    }
+
+    #[test]
+    fn same_target_recovers_two_shards_without_replacing_each_other() {
+        let index = uuid();
+        let s0 = ShardKey::new(index, 0);
+        let s1 = ShardKey::new(index, 1);
+        let t0 = ShardTracker::for_shard(s0, "idx", node("a"));
+        let t1 = ShardTracker::for_shard(s1, "idx", node("a"));
+        let allocation = IndexAllocation {
+            primary_term: 2,
+            primary: Some(node("a")),
+            in_sync: vec![node("a")],
+            recovering: vec![node("b")],
+            ..IndexAllocation::default()
+        };
+        for t in [&t0, &t1] {
+            t.apply_state(&allocation, 1);
+            t.activate(2, &allocation, 1, -1, -1).expect("active");
+            t.add_recovering_target(&node("b")).expect("target");
+        }
+        let sources: Sources<u32> = Sources::new();
+        let now = StdInstant::now();
+        let id0 = sources
+            .register(s0, 2, node("b"), Arc::clone(&t0), 10, now)
+            .expect("s0");
+        let id1 = sources
+            .register(s1, 2, node("b"), Arc::clone(&t1), 20, now)
+            .expect("s1");
+        assert_eq!(sources.len(), 2);
+        sources.release(&id0, true);
+        assert!(t0.targets().recovering.is_empty());
+        assert_eq!(t1.targets().recovering, vec![node("b")]);
+        assert_eq!(sources.touch(&id1, now).expect("s1 alive").data, 20);
+        assert_eq!(sources.touch(&id0, now).err(), Some(Gone::Unknown));
     }
 
     #[test]
@@ -953,12 +1027,12 @@ mod tests {
         let now = StdInstant::now();
         tracker.add_recovering_target(&node("b")).expect("added");
         let id = sources
-            .register(index, 2, node("b"), Arc::clone(&tracker), 7, now)
+            .register(key_of(index), 2, node("b"), Arc::clone(&tracker), 7, now)
             .expect("registered");
         sources.release(&id, false);
         assert_eq!(tracker.targets().recovering, vec![node("b")]);
         let id = sources
-            .register(index, 2, node("b"), Arc::clone(&tracker), 7, now)
+            .register(key_of(index), 2, node("b"), Arc::clone(&tracker), 7, now)
             .expect("registered");
         sources.release(&id, true);
         assert!(tracker.targets().recovering.is_empty());

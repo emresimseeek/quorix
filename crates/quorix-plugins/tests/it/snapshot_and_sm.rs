@@ -40,9 +40,11 @@ fn mem_index(name: &str, files: &[(String, Vec<u8>)]) -> InMemoryIndex {
             mappings_json: r#"{"properties":{"msg":{"type":"text"}}}"#.to_owned(),
             settings_json: r#"{"settings":{"number_of_shards":1}}"#.to_owned(),
             shard_count: 1,
+            split: false,
         },
         commit: format!("commit-of-{name}").into_bytes(),
         files: files.iter().cloned().collect(),
+        unit_data: Vec::new(),
     }
 }
 
@@ -716,4 +718,337 @@ fn a_policy_keeps_the_user_of_the_request_and_never_one_from_the_body() {
     );
     restored.import_state(&saved).expect("import");
     assert!(restored.export_state().contains("\"ann\""));
+}
+
+type UnitFixture = (Vec<u8>, Vec<(String, Vec<u8>)>);
+
+fn split_mem_index(name: &str, units: Vec<UnitFixture>) -> InMemoryIndex {
+    let shard_count = units.len();
+    InMemoryIndex {
+        meta: SnapshotIndexMeta {
+            name: name.to_owned(),
+            uuid: format!("uuid-{name}"),
+            mappings_json: r#"{"properties":{"msg":{"type":"text"}}}"#.to_owned(),
+            settings_json: format!(
+                r#"{{"settings":{{"index":{{"number_of_shards":{shard_count},"number_of_replicas":0}}}}}}"#
+            ),
+            shard_count,
+            split: true,
+        },
+        commit: Vec::new(),
+        files: BTreeMap::new(),
+        unit_data: units
+            .into_iter()
+            .map(|(commit, files)| (commit, files.into_iter().collect()))
+            .collect(),
+    }
+}
+
+#[test]
+fn split_index_snapshot_restore_partial_clone_and_delete() {
+    block_on(async {
+        let (engine, store) = repo_engine(77);
+        let cluster = InMemorySnapshotCluster::new();
+        let shared = (
+            "_0.qseg".to_owned(),
+            b"shared-segment-bytes-0123456789".to_vec(),
+        );
+        let units = vec![
+            (
+                b"commit-u0".to_vec(),
+                vec![shared.clone(), ("_1.qseg".to_owned(), b"u0-only".to_vec())],
+            ),
+            (
+                b"commit-u1".to_vec(),
+                vec![shared.clone(), ("_1.qseg".to_owned(), b"u1-only".to_vec())],
+            ),
+            (
+                b"commit-u2".to_vec(),
+                vec![shared.clone(), ("_1.qseg".to_owned(), b"u2-only".to_vec())],
+            ),
+        ];
+        cluster.put_index(split_mem_index("split-idx", units.clone()));
+
+        // Full 3-unit snapshot: shared blob is stored once.
+        let snap1 = engine
+            .create_snapshot("sim-repo", "split-1", &request(), &cluster)
+            .await
+            .expect("split-1");
+        assert_eq!(snap1.state.as_str(), "SUCCESS");
+        assert_eq!(
+            (
+                snap1.total_shards,
+                snap1.successful_shards,
+                snap1.failed_shards
+            ),
+            (3, 3, 0)
+        );
+        assert!(snap1.indices[0].is_split());
+        assert_eq!(snap1.indices[0].units.len(), 3);
+        assert_eq!(blob_names(&store).await.len(), 4);
+
+        // Manifest marks layout "per_shard" and writes explicit nulls for commit/files so 1.0.2 rejects it.
+        let raw: serde_json::Value =
+            serde_json::from_str(&snap1.to_manifest_json()).expect("manifest json");
+        let rec = &raw["indices"][0];
+        assert_eq!(rec["layout"], "per_shard");
+        assert!(rec["commit"].is_null());
+        assert!(rec["files"].is_null());
+        let legacy_err = UploadedIndex::from_value(&serde_json::json!({
+            "commit": rec.get("commit").cloned().unwrap_or_else(|| serde_json::json!("")),
+            "files": rec.get("files").cloned().unwrap_or_else(|| serde_json::json!([])),
+        }))
+        .expect_err("1.0.2 must reject split manifest");
+        assert!(legacy_err.to_string().contains("commit"), "{legacy_err}");
+
+        // Status lists each shard separately.
+        let status: serde_json::Value =
+            serde_json::from_str(&snap1.to_status_json()).expect("status json");
+        assert_eq!(status["indices"]["split-idx"]["shards_stats"]["total"], 3);
+        assert_eq!(
+            status["indices"]["split-idx"]["shards"]["0"]["stage"],
+            "DONE"
+        );
+        assert_eq!(
+            status["indices"]["split-idx"]["shards"]["2"]["stage"],
+            "DONE"
+        );
+
+        // Second snapshot with no changes writes only the 3 commits; clone zeroes new_bytes too.
+        let snap2 = engine
+            .create_snapshot("sim-repo", "split-2", &request(), &cluster)
+            .await
+            .expect("split-2");
+        assert_eq!(snap2.stats().incremental_file_count, 3);
+        let cloned = engine
+            .clone_snapshot("sim-repo", "split-1", "split-clone", &[])
+            .await
+            .expect("clone");
+        assert_eq!(cloned.stats().incremental_file_count, 0);
+        assert_eq!(cloned.stats().incremental_size, 0);
+
+        // Deleting split-1 keeps every blob needed by split-2 and split-clone.
+        engine
+            .delete_snapshot("sim-repo", "split-1")
+            .await
+            .expect("del 1");
+        assert_eq!(blob_names(&store).await.len(), 4);
+
+        // Restore with rename and changed settings preserves all 3 units.
+        let target = InMemorySnapshotCluster::new();
+        let restore_req = RestoreRequest {
+            rename_pattern: Some("split-(.+)".to_owned()),
+            rename_replacement: Some("restored-$1".to_owned()),
+            index_settings_json: Some(r#"{"index.number_of_replicas":1}"#.to_owned()),
+            ..RestoreRequest::default()
+        };
+        let res = engine
+            .restore_snapshot("sim-repo", "split-clone", &restore_req, &target, None)
+            .await
+            .expect("restore split");
+        assert_eq!(res.indices, vec!["restored-idx"]);
+        assert_eq!(
+            (res.total_shards, res.successful_shards, res.failed_shards),
+            (3, 3, 0)
+        );
+        let restored = target.get_index("restored-idx").expect("restored index");
+        assert!(restored.meta.split);
+        assert_eq!(restored.unit_data.len(), 3);
+        for (i, (commit, files)) in units.iter().enumerate() {
+            assert_eq!(restored.unit_data[i].0, *commit);
+            assert_eq!(restored.unit_data[i].1, files.iter().cloned().collect());
+        }
+
+        // One failing unit yields PARTIAL when requested and records shard_id = 1.
+        cluster.set_unreadable("split-idx#1", true);
+        let partial = engine
+            .create_snapshot(
+                "sim-repo",
+                "split-partial",
+                &CreateSnapshotRequest {
+                    partial: true,
+                    ..request()
+                },
+                &cluster,
+            )
+            .await
+            .expect("split-partial");
+        assert_eq!(partial.state.as_str(), "PARTIAL");
+        assert_eq!(
+            (
+                partial.total_shards,
+                partial.successful_shards,
+                partial.failed_shards
+            ),
+            (3, 2, 1)
+        );
+        assert_eq!(partial.failures.len(), 1);
+        assert_eq!(partial.failures[0].shard_id, 1);
+
+        // Restoring the partial split snapshot without `partial: true` refuses cleanly.
+        let target2 = InMemorySnapshotCluster::new();
+        let err = engine
+            .restore_snapshot(
+                "sim-repo",
+                "split-partial",
+                &RestoreRequest::default(),
+                &target2,
+                None,
+            )
+            .await
+            .expect_err("must refuse partial split index");
+        assert!(matches!(err, SnapshotError::Restore(_)), "{err}");
+        assert!(target2.list_index_names().is_empty());
+
+        // With `partial: true`, units 0 and 2 restore and unit 1 stays empty.
+        let pres = engine
+            .restore_snapshot(
+                "sim-repo",
+                "split-partial",
+                &RestoreRequest {
+                    partial: true,
+                    ..RestoreRequest::default()
+                },
+                &target2,
+                None,
+            )
+            .await
+            .expect("partial restore");
+        assert_eq!(
+            (
+                pres.total_shards,
+                pres.successful_shards,
+                pres.failed_shards
+            ),
+            (3, 2, 1)
+        );
+        let pgot = target2.get_index("split-idx").expect("partial restored");
+        assert_eq!(pgot.unit_data[0].0, b"commit-u0");
+        assert!(pgot.unit_data[1].0.is_empty());
+        assert_eq!(pgot.unit_data[2].0, b"commit-u2");
+    });
+}
+
+#[test]
+fn unsplit_manifest_format_and_legacy_read() {
+    block_on(async {
+        let (engine, _store) = repo_engine(9);
+        let cluster = InMemorySnapshotCluster::new();
+        cluster.put_index(mem_index("single", &make_files(1)));
+        let snap = engine
+            .create_snapshot("sim-repo", "legacy-shape", &request(), &cluster)
+            .await
+            .expect("snap");
+        let raw: serde_json::Value =
+            serde_json::from_str(&snap.to_manifest_json()).expect("manifest json");
+        let rec = &raw["indices"][0];
+        assert!(rec.get("layout").is_none());
+        assert!(rec.get("units").is_none());
+        assert!(rec["commit"].is_string());
+        assert!(rec["files"].is_array());
+        assert_eq!(raw["format"], 2);
+
+        let parsed = quorix_plugins::SnapshotManifest::from_manifest_json(
+            snap.to_manifest_json().as_bytes(),
+        )
+        .expect("parse 1.0.x manifest");
+        assert!(!parsed.indices[0].is_split());
+        assert!(parsed.indices[0].units.is_empty());
+        let target = InMemorySnapshotCluster::new();
+        let res = engine
+            .restore_snapshot(
+                "sim-repo",
+                "legacy-shape",
+                &RestoreRequest::default(),
+                &target,
+                None,
+            )
+            .await
+            .expect("restore old");
+        assert_eq!(res.indices, vec!["single"]);
+        let got = target.get_index("single").expect("restored single");
+        assert!(!got.meta.split);
+        assert!(got.unit_data.is_empty());
+    });
+}
+
+struct SplitUnitStalling {
+    inner: InMemorySnapshotCluster,
+    stalled_unit: u32,
+}
+
+impl SnapshotClusterBackend for SplitUnitStalling {
+    fn select_indices(&self, patterns: &[String]) -> Vec<SnapshotIndexMeta> {
+        self.inner.select_indices(patterns)
+    }
+
+    fn snapshot_index<'a>(
+        &'a self,
+        repo: &'a SnapshotRepository,
+        index: &'a SnapshotIndexMeta,
+    ) -> BoxFuture<'a, Result<UploadedIndex, SnapshotError>> {
+        self.inner.snapshot_index(repo, index)
+    }
+
+    fn snapshot_unit<'a>(
+        &'a self,
+        repo: &'a SnapshotRepository,
+        index: &'a SnapshotIndexMeta,
+        unit: u32,
+    ) -> BoxFuture<'a, Result<UploadedIndex, SnapshotError>> {
+        if unit == self.stalled_unit {
+            return Box::pin(std::future::pending());
+        }
+        self.inner.snapshot_unit(repo, index, unit)
+    }
+
+    fn restore_index<'a>(
+        &'a self,
+        repo: &'a SnapshotRepository,
+        data: RestoredIndexData,
+    ) -> BoxFuture<'a, Result<(), SnapshotError>> {
+        self.inner.restore_index(repo, data)
+    }
+}
+
+#[test]
+fn an_interrupted_split_snapshot_leaves_only_unreferenced_blobs() {
+    block_on(async {
+        let (engine, store) = repo_engine(19);
+        let inner = InMemorySnapshotCluster::new();
+        inner.put_index(split_mem_index(
+            "split-int",
+            vec![
+                (
+                    b"c0".to_vec(),
+                    vec![("_0.qseg".to_owned(), b"unit-0-bytes".to_vec())],
+                ),
+                (
+                    b"c1".to_vec(),
+                    vec![("_0.qseg".to_owned(), b"unit-1-bytes".to_vec())],
+                ),
+                (
+                    b"c2".to_vec(),
+                    vec![("_0.qseg".to_owned(), b"unit-2-bytes".to_vec())],
+                ),
+            ],
+        ));
+        let backend = SplitUnitStalling {
+            inner,
+            stalled_unit: 2,
+        };
+        let req = request();
+        {
+            let mut fut = std::pin::pin!(engine.create_snapshot("sim-repo", "cut", &req, &backend));
+            assert!(matches!(poll_once(&mut fut), Poll::Pending));
+        }
+        assert!(engine.get_snapshots("sim-repo", "cut").await.is_err());
+        assert_eq!(blob_names(&store).await.len(), 2);
+        let cleanup = engine
+            .cleanup_repository("sim-repo")
+            .await
+            .expect("cleanup");
+        assert_eq!(cleanup.deleted_blobs, 2);
+        assert!(blob_names(&store).await.is_empty());
+    });
 }

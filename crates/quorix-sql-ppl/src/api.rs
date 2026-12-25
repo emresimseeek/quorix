@@ -7,7 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use quorix_common::{OsRng, QuorixRng, SecurityContext};
+use quorix_common::{
+    BreakerKind, CircuitBreakerRegistry, MemoryReservation, OsRng, QuorixError, QuorixResult,
+    QuorixRng, SecurityContext,
+};
 use quorix_search::ContextOwner;
 
 use datafusion::arrow::array::{
@@ -134,6 +137,126 @@ pub fn arrow_type_to_opensearch_ppl(dt: &DataType) -> &'static str {
         DataType::Struct(_) | DataType::Map(_, _) => "object",
         DataType::Null => "null",
         _ => "string",
+    }
+}
+
+/// Replaces `?` parameter placeholders outside quoted strings/identifiers with typed SQL
+/// literals from `params`.
+pub fn substitute_sql_parameters(query: &str, params: &[Value]) -> QuorixResult<String> {
+    let mut literals = Vec::with_capacity(params.len());
+    for param in params {
+        literals.push(sql_parameter_literal(param)?);
+    }
+    let bytes = query.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(query.len() + 16);
+    let mut next = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' {
+            let quote = b;
+            out.push(quote);
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == quote {
+                    out.push(quote);
+                    if i + 1 < bytes.len() && bytes[i + 1] == quote {
+                        out.push(quote);
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                out.push(bytes[i]);
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'?' {
+            let Some(lit) = literals.get(next) else {
+                return Err(QuorixError::IllegalArgument {
+                    reason: "SQL parameter count does not match query placeholders".to_owned(),
+                });
+            };
+            out.extend_from_slice(lit.as_bytes());
+            next += 1;
+            i += 1;
+            continue;
+        }
+        out.push(b);
+        i += 1;
+    }
+    if next != literals.len() {
+        return Err(QuorixError::IllegalArgument {
+            reason: "SQL parameter count does not match query placeholders".to_owned(),
+        });
+    }
+    String::from_utf8(out).map_err(|e| QuorixError::IllegalArgument {
+        reason: format!("invalid UTF-8 in SQL parameter substitution: {e}"),
+    })
+}
+
+fn sql_parameter_literal(param: &Value) -> QuorixResult<String> {
+    let ty = param
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("string")
+        .to_ascii_lowercase();
+    let value = param.get("value").unwrap_or(&Value::Null);
+    if value.is_null() {
+        return Ok("NULL".to_owned());
+    }
+    match ty.as_str() {
+        "integer" | "int" | "long" | "short" | "byte" | "float" | "double" | "half_float"
+        | "scaled_float" | "unsigned_long" => {
+            let num = match value {
+                Value::Number(n) => n.to_string(),
+                Value::String(s) => s.trim().to_owned(),
+                _ => {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!("invalid numeric SQL parameter value [{value}]"),
+                    });
+                }
+            };
+            if num.parse::<f64>().is_err() {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!("invalid numeric SQL parameter value [{num}]"),
+                });
+            }
+            Ok(num)
+        }
+        "boolean" | "bool" => {
+            let b = match value {
+                Value::Bool(b) => *b,
+                Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                    "true" => true,
+                    "false" => false,
+                    _ => {
+                        return Err(QuorixError::IllegalArgument {
+                            reason: format!("invalid boolean SQL parameter value [{s}]"),
+                        });
+                    }
+                },
+                _ => {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!("invalid boolean SQL parameter value [{value}]"),
+                    });
+                }
+            };
+            Ok(if b {
+                "TRUE".to_owned()
+            } else {
+                "FALSE".to_owned()
+            })
+        }
+        _ => {
+            let raw = match value {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            Ok(format!("'{}'", raw.replace('\'', "''")))
+        }
     }
 }
 
@@ -413,7 +536,7 @@ fn extract_schema_and_rows_with_mode(
                     };
                 row.push(match narrowed {
                     Some(v) => f32_to_json(v as f32),
-                    None if is_ppl => ppl_timestamp_cell(col, r)
+                    None if is_ppl => format_timestamp_utc(col, r)
                         .map_or_else(|| arrow_cell_to_json(col, r), Value::String),
                     None => arrow_cell_to_json(col, r),
                 });
@@ -424,9 +547,9 @@ fn extract_schema_and_rows_with_mode(
     (cols, rows)
 }
 
-/// Renders a PPL timestamp cell as `yyyy-MM-dd HH:mm:ss[.fraction]` (UTC); `None` for other
+/// Renders a timestamp cell as `yyyy-MM-dd HH:mm:ss[.fraction]` (UTC); `None` for other
 /// column types and null cells.
-fn ppl_timestamp_cell(col: &ArrayRef, row: usize) -> Option<String> {
+pub(crate) fn format_timestamp_utc(col: &ArrayRef, row: usize) -> Option<String> {
     let DataType::Timestamp(unit, _) = col.data_type() else {
         return None;
     };
@@ -745,6 +868,7 @@ struct CursorEntry {
     security_epoch: u64,
     expires_at: Instant,
     keep_alive: Duration,
+    _reservation: Option<MemoryReservation>,
 }
 
 /// Thread-safe JDBC cursor pagination manager.
@@ -776,16 +900,52 @@ impl SqlCursorManager {
         keep_alive: Duration,
         sec: &SecurityContext,
     ) -> (Option<String>, Vec<RecordBatch>, usize) {
+        self.create_cursor_inner(batches, fetch_size, keep_alive, sec, None)
+            .unwrap_or((None, Vec::new(), 0))
+    }
+
+    /// Like [`Self::create_cursor`], reserving memory for the remaining buffered pages against
+    /// `breaker` ([`BreakerKind::Request`]) until the cursor is exhausted, closed, or expires.
+    pub fn create_cursor_bounded(
+        &self,
+        batches: Vec<RecordBatch>,
+        fetch_size: usize,
+        keep_alive: Duration,
+        sec: &SecurityContext,
+        breaker: &CircuitBreakerRegistry,
+    ) -> QuorixResult<(Option<String>, Vec<RecordBatch>, usize)> {
+        self.create_cursor_inner(batches, fetch_size, keep_alive, sec, Some(breaker))
+    }
+
+    fn create_cursor_inner(
+        &self,
+        batches: Vec<RecordBatch>,
+        fetch_size: usize,
+        keep_alive: Duration,
+        sec: &SecurityContext,
+        breaker: Option<&CircuitBreakerRegistry>,
+    ) -> QuorixResult<(Option<String>, Vec<RecordBatch>, usize)> {
         let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
         if fetch_size == 0 || total_rows <= fetch_size {
-            return (None, batches, total_rows);
+            return Ok((None, batches, total_rows));
         }
 
         let pages = slice_batches_into_pages(&batches, fetch_size);
         let first_page = pages.first().cloned().into_iter().collect();
         if pages.len() <= 1 {
-            return (None, first_page, total_rows);
+            return Ok((None, first_page, total_rows));
         }
+
+        let reservation = match breaker {
+            Some(b) => {
+                let held_bytes: u64 = pages[1..]
+                    .iter()
+                    .map(|p| u64::try_from(p.get_array_memory_size()).unwrap_or(u64::MAX))
+                    .fold(0u64, u64::saturating_add);
+                Some(b.reserve(BreakerKind::Request, held_bytes)?)
+            }
+            None => None,
+        };
 
         let mut rand_bytes = [0u8; 16];
         OsRng::new().fill_bytes(&mut rand_bytes);
@@ -808,9 +968,10 @@ impl SqlCursorManager {
                 security_epoch: sec.security_epoch,
                 expires_at: now + keep_alive,
                 keep_alive,
+                _reservation: reservation,
             },
         );
-        (Some(cursor_id), first_page, total_rows)
+        Ok((Some(cursor_id), first_page, total_rows))
     }
 
     /// Advances an active cursor owned by `sec` and returns `(page_batches, next_cursor, total_rows)`.

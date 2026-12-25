@@ -44,7 +44,11 @@ mod cluster_tests;
 #[cfg(test)]
 mod tests;
 
-pub use cluster::{ClusterNode, CopyMove, IndexAllocation, MAX_CLUSTER_NODES, PLACEMENT_VERSION};
+pub use cluster::{
+    ClusterNode, CopyMove, IndexAllocation, MAX_CLUSTER_NODES, PLACEMENT_VERSION,
+    PRIMARY_TERM_PLACEMENT_VERSION, SHARD_PLACEMENT_VERSION, SPLIT_INDICES_ENABLED,
+    reported_placement_version, should_split_new_index, should_split_new_index_with,
+};
 pub use local_wal::{LocalWalMetadataStore, WalRecoveryStats};
 pub use state::{
     ApplyOutcome, ClusterState, ClusterStateDelta, DEFAULT_COERCE, DEFAULT_IGNORE_MALFORMED,
@@ -78,6 +82,13 @@ pub trait MetadataStore: Send + Sync + 'static {
 
     /// Returns the Unix epoch timestamp (milliseconds) of the last committed metadata contact.
     fn last_leader_contact_ms(&self) -> u64;
+
+    /// Whether this node has joined and applied the leader's current committed state.
+    ///
+    /// Standalone stores with no cluster return `true`.
+    fn is_caught_up(&self) -> bool {
+        true
+    }
 
     /// Waits until `current_state().security_epoch >= epoch` or `timeout` elapses.
     fn wait_for_security_epoch(

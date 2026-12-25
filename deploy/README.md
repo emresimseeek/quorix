@@ -6,18 +6,26 @@ and replace nodes, restart them, and what happens when nodes fail.
 
 ## What to know first
 
-- **An index is not split over nodes.** Every copy of an index is complete. An index with
-  `number_of_replicas: r` has `r + 1` copies, each on a different node. One node must have the disk and
-  memory for the whole index, and the cluster as a whole needs `(r + 1)` times the size of the data.
-- **Copies go to the nodes that hold the fewest.** A new index takes the data nodes with the fewest
-  copies (ties go to the node that joined first), and its primary the one with the fewest primaries. The
-  decision is kept in the cluster state, so an index moves only for a reason: a node joins, copies become
-  uneven, a node is excluded, or you ask for it. When a data node joins, or the nodes hold copies that
-  differ by two or more, whole copies move from the fullest to the emptiest node until they differ by less
-  than two. A move builds the copy on the new node first and drops the old one only when it is in sync, so
-  no index has fewer copies while it moves. At most `cluster.routing.allocation.cluster_concurrent_rebalance`
-  (default 2) indices move at the same time. `cluster.routing.rebalance.enable` and
-  `cluster.routing.allocation.allow_rebalance` work as in OpenSearch.
+- **Multi-shard indices are split across nodes.** New indices (and data stream backing indices) with
+  `number_of_shards > 1` get one engine per shard. With `number_of_replicas: r`, each shard has `r + 1`
+  copies, each on a different data node. The cluster as a whole needs `(r + 1)` times the data size; a
+  single node only needs disk and memory for the shards it holds. Unsplit indices created before 1.0.6 keep
+  every copy whole until converted with `POST /{index}/_convert_shards`, so one node must hold a whole copy
+  of those.
+- **Each shard has its own engine and WAL.** Every shard copy preallocates a `4 MiB` write-ahead log file
+  (keeping up to `2` retired files for recycling) and shares the node's write-buffer budget (by default
+  `1/24` of the node memory limit, between `4 MiB` and `256 MiB`). Many small shards cost memory and disk,
+  so use one shard for small indices.
+- **Copies go to the nodes that hold the fewest.** A new shard copy (or a whole copy of an unsplit index)
+  takes the data nodes with the fewest copies (ties go to the node that joined first), and its primary the
+  one with the fewest primaries. The decision is kept in the cluster state, so a copy moves only for a
+  reason: a node joins, copies become uneven, a node is excluded, or you ask for it. When a data node joins,
+  or the nodes hold unit counts that differ by two or more, shard copies (or whole copies for unsplit
+  indices) move from the fullest to the emptiest node until they differ by less than two. A move builds the
+  copy on the new node first and drops the old one only when it is in sync, so no shard or index has fewer
+  copies while it moves. At most `cluster.routing.allocation.cluster_concurrent_rebalance` (default 2) moves
+  run at the same time. `cluster.routing.rebalance.enable` and `cluster.routing.allocation.allow_rebalance`
+  work as in OpenSearch.
 - **Background jobs run on the cluster manager** and work on indices of any node: index state management,
   snapshot management, rollups, transforms, monitors and anomaly detectors read and write an index that has
   no copy on the manager through the same node-to-node requests as a client request. With security on, a
@@ -49,7 +57,7 @@ curl -s 'http://127.0.0.1:9200/_cluster/health?wait_for_status=green&timeout=120
 reachable from this machine only, on `127.0.0.1:9200`, `9201` and `9202`. Each has its own volume and a
 2 GiB memory limit. `docker compose -f docker/compose.cluster.yml down` keeps the volumes, `down -v`
 deletes the data. The nodes run the released image
-`ghcr.io/emresimseeek/quorix:1.0.5`; to use another one, set `QUORIX_IMAGE`.
+`ghcr.io/emresimseeek/quorix:1.0.6`; to use another one, set `QUORIX_IMAGE`.
 
 ### Plain processes
 
@@ -198,11 +206,17 @@ counts them in `relocating_shards`). Nothing has to be changed on the indices.
 ## Empty a node
 
 `PUT /_cluster/settings {"persistent":{"cluster.routing.allocation.exclude._name":"quorix-3"}}` moves every
-copy off the node (`_ip`, `_host`, `_id` and node attributes work too), and `index.routing.allocation.*`,
-`cluster.routing.allocation.enable` and `total_shards_per_node` apply to the placement as in OpenSearch. When
-`_cat/allocation` shows no copy on the node, stop it. Copies also move on request:
+copy off the node (`_ip`, `_host`, `_id` and node attributes work too), and `index.routing.allocation.*`
+and `cluster.routing.allocation.enable` apply to the placement as in OpenSearch. Cluster-level
+`total_shards_per_node` and `total_primary_shards_per_node` count logical shards (`1` per unit on split
+indices, `number_of_shards` on an unsplit index); index-level `index.routing.allocation.total_shards_per_node`
+and `total_primary_shards_per_node` apply to split indices only. When `_cat/allocation` shows no copy on
+the node, stop it. Copies also move on request:
 `POST /_cluster/reroute {"commands":[{"move":{"index":"logs","shard":0,"from_node":"quorix-1","to_node":"quorix-3"}}]}`
-moves the whole copy of the index (the shard number is ignored), `cancel` with the node of the move stops it.
+moves that shard copy for a split index, or the whole index copy for an unsplit index (where the shard
+number is ignored); `cancel` with the node of the move stops it. The `allocate_replica`,
+`allocate_stale_primary`, and `allocate_empty_primary` commands are not supported yet (issue #115; they are
+refused unless `explain=true`).
 A cluster with a single data node keeps its own rules for single shards.
 
 ## Remove a node
@@ -263,6 +277,35 @@ A node that is down counts too. The cluster forgets it after
 `index.unassigned.node_left.delayed_timeout` and then switches. It cannot forget a node that holds the only
 copy of an index: start that node again with the new version, or delete the index.
 
+### Split indices and placement version 2
+
+In 1.0.6, new indices (and data stream backing indices) with `number_of_shards > 1` are created with one
+engine per shard and spread over the data nodes. Existing indices created before 1.0.6 keep their single-unit
+layout until you convert them in place:
+
+```bash
+curl -XPOST 'localhost:9200/{index}/_convert_shards?wait_for_completion=true'
+```
+
+During a rolling upgrade from 1.0.5 or older, nothing is split and `_convert_shards` is refused while any
+known node (including a down node, until forgotten after `index.unassigned.node_left.delayed_timeout`) still
+reports an older placement version. Once every known node runs 1.0.6 or newer, the cluster switches to
+placement version 3 automatically (`placement_version_set` in the log); split indices need version 2, restores
+that keep the primary term of their shards need version 3. **There is no way back to 1.0.5 or
+older after that switch**: older binaries are refused when joining and will not start on cluster state or
+snapshots written after the switch. Take a snapshot before upgrading. A converted index can only return to
+a single-unit layout by reindexing, shrinking, or restoring a snapshot taken before conversion.
+
+**Standalone nodes:** Without a cluster, 1.0.6 splits new indices and data streams with `number_of_shards > 1`
+immediately. Once one has been created, 1.0.5 refuses to start on that data directory because it cannot read
+the metadata log entry; take a snapshot first if you may need to go back. Existing unsplit indices on a
+standalone node cannot be converted with `_convert_shards` (reindex or restore instead). When a standalone
+node with split indices later founds a cluster, takeover waits until the cluster reaches placement version 2.
+
+**Interrupted resize operations:** If `_split`, `_shrink`, or `_clone` is interrupted before it finishes
+(for example, the coordinating node stops or crashes), the target index stays blocked for reads and writes.
+Delete the target index (`DELETE /{target}`) and run the operation again.
+
 ## Backup
 
 Use the snapshot API. A repository of type `fs` is a directory that every node can write to under the same
@@ -306,21 +349,21 @@ a copy of one node's directory does not start as a node of another cluster.
 
 | What fails | What happens |
 | --- | --- |
-| One node of three | Failure is noticed within seconds (refused connection) or after about 30 seconds (silent node). Reads continue. Writes to indices whose primary was on the node wait until another copy is promoted, usually a few seconds, up to about half a minute, then continue. The cluster is `yellow`. After one minute its copies are built on another node, if there is one. If it returns earlier, it catches up. |
+| One node of three | Failure is noticed within seconds (refused connection) or after about 30 seconds (silent node). Reads continue. Writes to shards (or unsplit indices) whose primary was on the node wait until another copy is promoted, usually a few seconds, up to about half a minute, then continue. The cluster is `yellow`. After one minute its shard copies (or whole copies for unsplit indices) are built on another node, if there is one. If it returns earlier, it catches up. |
 | The cluster manager | Another node is elected; metadata changes and writes wait until then, which can take several seconds. |
-| Two of three | No majority: no cluster manager. Writes, index creation and every other state change answer `503` after waiting 30 to 60 seconds. Reads continue on the surviving node for indices it holds a copy of (all of them only with 2 replicas). `discovered_cluster_manager` is `false`. When one of the two returns, the cluster works again with no data lost. |
+| Two of three | No majority: no cluster manager. Writes, index creation and every other state change answer `503` after waiting 30 to 60 seconds. Reads continue on the surviving node for shards or unsplit indices it holds a copy of (all of them only with 2 replicas). `discovered_cluster_manager` is `false`. When one of the two returns, the cluster works again with no data lost. |
 | All three | Start them in any order with their old data and settings. The cluster forms when a majority is up. |
 | A node that stops answering but is not dead | Treated like a failed node; it rejoins when it answers again and its stale copy is rebuilt from the others. |
 
 ## Limits
 
-- An index is not split over nodes. It cannot be larger than one node, and every search over it runs on one
-  node. More nodes give more copies, not more room for one index.
-- Copies go to the data nodes that hold the fewest, so a node that joins takes its share of the existing indices.
-- Up to the number of copies minus one nodes may fail without losing an index; a majority of voters must
+- New multi-shard indices are split across nodes (one engine per shard); existing indices from before 1.0.6
+  stay unsplit until `POST /{index}/_convert_shards` is called in a cluster at placement version 2.
+- Copies are spread by unit count (one per shard for split indices, one per index for unsplit indices), so a
+  node that joins takes its share of the cluster.
+- `POST /_cluster/reroute` supports `move` and `cancel`, not `allocate_*` commands yet (issue #115).
+- If `_split`, `_shrink`, or `_clone` is interrupted before it finishes, the target index stays blocked for
+  reads and writes; delete it and run the operation again.
+- Up to the number of copies minus one nodes may fail without losing a shard; a majority of voters must
   stay up for writes and changes.
-- Merged searches over indices on different nodes support the common aggregations (`terms`, `histogram`,
-  `date_histogram`, `range`, `date_range`, `filter`, `filters`, `missing`, `global`, `min`, `max`, `sum`, `avg`, `stats`,
-  `value_count`); others, and `collapse`, `rescore`, `suggest`, `profile`, `pit` and `scroll`, and a
-  filtered alias, answer `400` when the indices are not on one node. Searches over indices that share a node are not limited.
 - Query data source credentials are kept in the cluster state in clear text.
