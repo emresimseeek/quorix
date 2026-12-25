@@ -344,6 +344,12 @@ fn cell_order(key: &str) -> (u64, u64, &str) {
     }
 }
 
+/// Order of the cells of a grid, given by key and count.
+pub(crate) fn compare_cells(a: (&str, u64), b: (&str, u64)) -> std::cmp::Ordering {
+    b.1.cmp(&a.1)
+        .then_with(|| cell_order(b.0).cmp(&cell_order(a.0)))
+}
+
 /// Shared execution kernel for `geohash_grid`, `geotile_grid`, and `geohex_grid`. Every cell is
 /// counted exactly, so `shard_size` has nothing to limit.
 #[allow(clippy::too_many_arguments)]
@@ -445,10 +451,7 @@ where
     }
 
     let mut entries: Vec<(String, u64)> = global_counts.into_iter().collect();
-    entries.sort_by(|a, b| {
-        b.1.cmp(&a.1)
-            .then_with(|| cell_order(&b.0).cmp(&cell_order(&a.0)))
-    });
+    entries.sort_by(|a, b| compare_cells((&a.0, a.1), (&b.0, b.1)));
     entries.truncate(size);
 
     let mut buckets = Vec::with_capacity(entries.len());

@@ -755,17 +755,26 @@ where
     let mut samples: BTreeMap<usize, DiverseSample> = BTreeMap::new();
     tracker.reserve((shard_size as u64).saturating_mul(4 * size_of::<SampledDoc>() as u64))?;
 
-    // A field that no segment has cannot tell documents apart; the sample stays empty.
-    if max_per_key > 0 && columns.iter().any(Option::is_some) {
+    // A field that no segment of an index has cannot tell its documents apart; the sample of
+    // that index stays empty.
+    let with_field: BTreeSet<usize> = (0..segments.len())
+        .filter(|&segment| columns[segment].is_some())
+        .map(|segment| ctx.owner(segment))
+        .collect();
+    let owners: Vec<Option<usize>> = (0..segments.len())
+        .map(|segment| Some(ctx.owner(segment)).filter(|owner| with_field.contains(owner)))
+        .collect();
+    if max_per_key > 0 && !with_field.is_empty() {
         for_each_scored_doc(segments, sec, ctx, fill_mask, |doc| {
-            let sample = samples
-                .entry(ctx.owner(doc.segment))
-                .or_insert_with(|| DiverseSample {
-                    size: shard_size,
-                    max_per_key,
-                    best: BTreeMap::new(),
-                    per_key: HashMap::new(),
-                });
+            let Some(owner) = owners[doc.segment] else {
+                return Ok(());
+            };
+            let sample = samples.entry(owner).or_insert_with(|| DiverseSample {
+                size: shard_size,
+                max_per_key,
+                best: BTreeMap::new(),
+                per_key: HashMap::new(),
+            });
             if !sample.rejects(&doc) {
                 let key = sample_key(columns[doc.segment].as_ref(), doc.doc_id)?;
                 sample.insert(doc, key);

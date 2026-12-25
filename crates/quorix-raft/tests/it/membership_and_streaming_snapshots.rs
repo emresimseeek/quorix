@@ -20,9 +20,9 @@ use quorix_common::{
 };
 use quorix_raft::{
     BootstrapAction, ClusterBootstrapConfig, DEFAULT_INDICES_PER_CHUNK, QuorixRaftNode,
-    QuorixRaftTypeConfig, SNAPSHOT_FILENAME, SerializableClusterState, SnapshotChunk,
-    SnapshotChunkReceiver, SnapshotChunkSender, SnapshotStreamConfig, bootstrap_cluster_node,
-    ensure_fresh_for_bootstrap,
+    QuorixRaftStateMachine, QuorixRaftTypeConfig, SNAPSHOT_FILENAME, SerializableClusterState,
+    SnapshotChunk, SnapshotChunkReceiver, SnapshotChunkSender, SnapshotStreamConfig,
+    bootstrap_cluster_node, ensure_fresh_for_bootstrap,
 };
 use quorix_storage::{
     AlignedBuf, OpenFlags, PAGE_SIZE, RandomReadWrite, SimStorageIo, StorageIo, SyncMode,
@@ -35,7 +35,7 @@ use crate::support::{
 
 const PEAK_BUFFER_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 
-fn snapshot_config(cluster_name: &str) -> Arc<Config> {
+pub(crate) fn snapshot_config(cluster_name: &str) -> Arc<Config> {
     raft_config(Config {
         snapshot_policy: SnapshotPolicy::LogsSinceLast(200),
         max_in_snapshot_log_to_keep: 0,
@@ -99,10 +99,11 @@ fn make_cluster_state(
         custom: BTreeMap::new(),
         nodes: Vec::new(),
         data_order: Vec::new(),
+        placement_version: 0,
     }
 }
 
-async fn write_sim_file(storage: &SimStorageIo, path: &Path, data: &[u8]) {
+pub(crate) async fn write_sim_file(storage: &SimStorageIo, path: &Path, data: &[u8]) {
     let file = storage
         .open_buffered(path, OpenFlags::create_truncate())
         .await
@@ -112,6 +113,64 @@ async fn write_sim_file(storage: &SimStorageIo, path: &Path, data: &[u8]) {
     let (res, _) = file.write_at(0, buf, SyncMode::None).await;
     res.expect("write_at");
     file.fsync().await.expect("fsync");
+}
+
+#[test]
+fn a_snapshot_with_a_placement_version_has_the_other_magic_and_reads_back() {
+    let mut cluster_state = make_cluster_state(uuid_from_u64(7), "placed", 3);
+    for (version, magic) in [(0, b"QSC1"), (1, b"QSC2")] {
+        cluster_state.placement_version = version;
+        let (bytes, _) = SnapshotChunkSender::from_parts(
+            "placed".to_owned(),
+            None,
+            &StoredMembershipOf::<QuorixRaftTypeConfig>::default(),
+            &BTreeMap::new(),
+            1,
+            Some(&cluster_state),
+            SnapshotStreamConfig::default(),
+        )
+        .expect("sender")
+        .encode_all_framed()
+        .expect("encodes");
+        assert_eq!(&bytes[..4], magic);
+        let (read, _) =
+            SnapshotChunkReceiver::decode_framed_stream(&bytes, SnapshotStreamConfig::default())
+                .expect("reads");
+        assert_eq!(
+            read.cluster_state.map(|state| state.placement_version),
+            Some(version)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_snapshot_of_a_later_placement_version_is_not_opened() {
+    let mut cluster_state = make_cluster_state(uuid_from_u64(8), "later", 1);
+    cluster_state.placement_version = quorix_common::PLACEMENT_VERSION + 1;
+    let (bytes, _) = SnapshotChunkSender::from_parts(
+        "later".to_owned(),
+        None,
+        &StoredMembershipOf::<QuorixRaftTypeConfig>::default(),
+        &BTreeMap::new(),
+        1,
+        Some(&cluster_state),
+        SnapshotStreamConfig::default(),
+    )
+    .expect("sender")
+    .encode_all_framed()
+    .expect("encodes");
+    let storage = Arc::new(SimStorageIo::new());
+    let dir = PathBuf::from("/later");
+    storage.create_dir_all(&dir).expect("create_dir_all");
+    write_sim_file(storage.as_ref(), &dir.join(SNAPSHOT_FILENAME), &bytes).await;
+    let refused = QuorixRaftStateMachine::open(storage, dir)
+        .await
+        .err()
+        .expect("refused");
+    assert!(
+        refused.to_string().contains("placement version"),
+        "{refused}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

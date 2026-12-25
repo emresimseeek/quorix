@@ -545,6 +545,10 @@ pub(crate) fn collect_span_stats(
         }
     }
     // A term counts towards the weight in every segment, also in those that lack it.
+    // FieldMaskingSpanQuery uses collection statistics of the masked field with term frequencies
+    // from each leaf's real field.
+    let masked_fs = shard_stats.with_every_field_type(|s| s.field_stats(q.field()));
+    let masked_fs = (masked_fs.doc_count > 0).then_some(masked_fs);
     let mut seen: HashSet<(String, Vec<u8>)> = HashSet::new();
     let mut sum = 0.0_f64;
     let mut first = None;
@@ -552,8 +556,9 @@ pub(crate) fn collect_span_stats(
         if seen.contains(&key) {
             continue;
         }
-        if let Some((fs, df)) = cache.get(&key) {
-            first.get_or_insert(*fs);
+        if let Some((leaf_fs, df)) = cache.get(&key) {
+            let fs = masked_fs.unwrap_or(*leaf_fs);
+            first.get_or_insert(fs);
             if *df > 0 {
                 let eff_n = fs.doc_count.max(*df).max(1);
                 sum += f64::from(compute_idf(eff_n, (*df).min(eff_n)) as f32);
@@ -755,8 +760,14 @@ fn prepare(
                 }
             }
         }
-        // Masking only renames the logical field; leaves keep evaluating on their real field.
-        SpanQuery::FieldMasking(m) => prepare(&m.inner, segment, sec, leaves)?,
+        // Masking only renames the logical field; enforce field security on both fields while
+        // keeping leaves on their real postings.
+        SpanQuery::FieldMasking(m) => {
+            if !sec.can_access_field_unmasked(&m.field) {
+                return Ok(Node::Empty);
+            }
+            prepare(&m.inner, segment, sec, leaves)?
+        }
     })
 }
 
@@ -940,14 +951,20 @@ impl<'a> PosReaders<'a> {
 /// Sums `idf` over unique `(field, term)` leaves, falling back to segment-local statistics when
 /// the shard-level `cache` has no entry.
 fn sum_idf_and_field_stats(
+    scoring_field: &str,
     leaves: &[Leaf],
     segment: &dyn SegmentReader,
     sec: &SecurityContext,
     cache: &TermStatCache,
 ) -> (f64, ShardFieldStats) {
+    let masked_fs = segment
+        .field_id_by_name(scoring_field, sec)
+        .and_then(|fid| segment.field_bm25_stats(fid, sec))
+        .map(|fs| ShardFieldStats::from_segment_stats(std::iter::once(fs)))
+        .filter(|fs| fs.doc_count > 0);
     let mut seen: HashSet<(&str, &[u8])> = HashSet::new();
     let mut sum = 0.0_f64;
-    let mut scoring_stats: Option<ShardFieldStats> = None;
+    let mut scoring_stats: Option<ShardFieldStats> = masked_fs;
     for (li, leaf) in leaves.iter().filter(|l| l.weighs).enumerate() {
         let seg_fs = || {
             segment
@@ -960,10 +977,11 @@ fn sum_idf_and_field_stats(
             if !seen.insert((leaf.field.as_str(), bytes.as_slice())) {
                 continue;
             }
-            let (fs, df) = cache.get(&(leaf.field.clone(), bytes.clone())).map_or_else(
+            let (leaf_fs, df) = cache.get(&(leaf.field.clone(), bytes.clone())).map_or_else(
                 || (seg_fs(), u64::from(meta.doc_freq)),
                 |(fs, df)| (*fs, *df),
             );
+            let fs = masked_fs.unwrap_or(leaf_fs);
             if li == 0 && scoring_stats.is_none() {
                 scoring_stats = Some(fs);
             }
@@ -993,6 +1011,23 @@ fn span_term_counts(leaves: &[Leaf], cache: &TermStatCache) -> Vec<(u64, u64)> {
         }
     }
     out
+}
+
+/// Frequency of `q` in one document, `None` when it does not match.
+pub(crate) fn freq_in_doc(
+    q: &SpanQuery,
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    doc_id: u32,
+) -> QuorixResult<Option<f64>> {
+    let mut leaves = Vec::new();
+    let root = prepare(q, segment, sec, &mut leaves)?;
+    if is_empty(&root) {
+        return Ok(None);
+    }
+    let mut readers = PosReaders::new(segment, sec, leaves.len());
+    let (hit, freq) = accumulate_span_freq(readers.build(&root, &leaves, doc_id)?.as_mut());
+    Ok(hit.then_some(freq))
 }
 
 /// Evaluates a [`SpanQuery`] over a 1024-doc micro-batch window using two-phase execution:
@@ -1030,7 +1065,8 @@ pub(crate) fn eval_span_window(
     let boost = q.boost();
     let mut model: Option<PhraseModel> = None;
     let (sum_idf, norm_lut, norms) = if needs_score {
-        let (mut sum_idf, fs) = sum_idf_and_field_stats(&leaves, segment, sec, term_stat_cache);
+        let (mut sum_idf, fs) =
+            sum_idf_and_field_stats(q.field(), &leaves, segment, sec, term_stat_cache);
         if let Some((_, bits)) = term_stat_cache.get(&(span_sum_key(q), Vec::new())) {
             sum_idf = f64::from_bits(*bits);
         }
@@ -1044,9 +1080,9 @@ pub(crate) fn eval_span_window(
         } else {
             sum_idf
         };
-        let norms = leaves
-            .first()
-            .and_then(|l| segment.field_id_by_name(&l.field, sec))
+        // Norms come from the logical (masked) field, matching Lucene FieldMaskingSpanQuery.
+        let norms = segment
+            .field_id_by_name(q.field(), sec)
             .and_then(|fid| segment.norms(fid, sec));
         model = fs
             .similarity

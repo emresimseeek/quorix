@@ -9,10 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A scroll and a point in time work over indices on different nodes. A node that is gone fails
+  only its own shards, with `search_context_missing_exception`.
+- Copies of indices are spread over the data nodes instead of staying on the first ones: a node that joins takes its
+  share, and `cluster.routing.allocation.exclude._name` moves every copy off a node.
+- The `move` and `cancel` commands of `POST /_cluster/reroute` move a copy of an index between nodes and stop a move.
+- `cluster.routing.allocation.*` filters, `enable`, rebalance settings, `total_shards_per_node` and
+  `index.auto_expand_replicas` apply to where copies are placed.
+- Learning to rank `sltr` queries (standalone and in `rescore`), `ext.ltr_log`, `derived_expression` and `script_feature` features, `feature_normalizers`, and XGBoost `splits`/`missing_as_zero` models ([#78](https://github.com/emresimseeek/quorix/issues/78)).
 - Helm chart: `snapshot.existingClaim` mounts a shared volume in every pod and sets `path.repo`
   ([#46](https://github.com/emresimseeek/quorix/issues/46)).
 - Painless scripts now run lambdas and method references in the Tier-0 VM with `List`, `Map`, `Stream`,
   `Comparator.comparing`, and `Collectors` support ([#41](https://github.com/emresimseeek/quorix/issues/41)).
+- Searches over indices on different nodes run as a query step and a fetch step: `collapse`,
+  `rescore`, `profile`, `suggest` (term, phrase and completion), asynchronous search and filtered
+  aliases (also in `_count` and `_cat/count`) work there, sort values keep their type, and equal
+  values come in the same order as from one node. A node that fails is reported per shard in
+  `_shards.failures`, and `allow_partial_search_results` applies.
+- Aggregations over indices on different nodes: every kind works, with sub-aggregations and pipelines, and gives the
+  result of one node with all documents, because the nodes send partial results instead of finished ones.
+- Search phase statistics: `phase_took=true` and `indices.search.request` in `_nodes/stats`
+  ([#38](https://github.com/emresimseeek/quorix/issues/38)).
 
 ### Changed
 
@@ -25,6 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Scores of `function_score`, `match_phrase` on `match_only_text` and `combined_fields` now follow OpenSearch 3.10.1,
   so the order of hits can change
   ([#93](https://github.com/emresimseeek/quorix/issues/93)).
+- A cluster upgraded from 1.0 switches to the new placement when every node runs the new version. After that it
+  cannot go back to 1.0; see `deploy/README.md`.
 - `terms`, `multi_terms`, `significant_terms`, and `significant_text` aggregations now reject `size: 0` and
   `shard_size: 0`, and `moving_avg` rejects `minimize: true` for `simple` and `linear` models
   ([#74](https://github.com/emresimseeek/quorix/issues/74)).
@@ -33,6 +52,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `_explain`, `explain: true` and `_validate/query?explain=true` describe a query as OpenSearch does: each clause says
+  whether it matched, functions show their filters, weights and limits, nested and joined queries show the child that
+  scores, and the parts add up to the score of the hit ([#83](https://github.com/emresimseeek/quorix/issues/83)).
+- `field_masking_span` is accepted as an alias for `span_field_masking`, checks field security on both the inner and
+  masked fields, and scores with the collection statistics and norms of the masked field
+  ([#94](https://github.com/emresimseeek/quorix/issues/94)).
 - Unknown query parameters are now rejected with `400` and OpenSearch-style `did you mean` suggestions across the
   verified routes instead of being silently ignored ([#88](https://github.com/emresimseeek/quorix/issues/88)).
 - Geo queries, `_geo_distance` sorting, decay functions, `distance_feature`, and geo aggregations now share the
@@ -52,6 +77,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Several `_analyze` error types and texts match, including missing `word_list` for
   `hyphenation_decompounder`. Index documents again to get the new tokens
   ([#90](https://github.com/emresimseeek/quorix/issues/90)).
+- `doc_count_error_upper_bound` of `terms` and `multi_terms` is `-1` when the order says nothing about the terms that
+  were left out, for example with `_count` ascending ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- `significant_terms` does not count the documents of an index without the field, and `typed_keys` names
+  `significant_text` `sigsterms` ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- `now` in a query, a range or an aggregation stands for the same moment in the whole search.
+- An index none of whose primaries is allocated: a search or a count over it and others counts its
+  shards,
+  `_validate/query` does not count them as successful, and `_analyze`, `_termvectors` and
+  `_explain` answer `no_shard_available_action_exception`.
+- A primary whose process restarted before the cluster noticed kept its term, so a late write sent before the restart
+  could still reach another copy ([#45](https://github.com/emresimseeek/quorix/issues/45)).
+- `_cat/segments`, `_cat/count` and `_upgrade` answer when the indices are on different nodes.
+- `_shards` of `_refresh`, `_flush`, `_forcemerge` and `_cache/clear` counted a copy more than once when several nodes
+  held copies of the index.
+- `_recovery` and `_cat/recovery` show a moved copy as `peer` with its source node instead of `empty_store`.
+- After a node was killed and started again, the first write to it waited about 30 s for the dead connection. Now it
+  fails or succeeds within seconds.
+- A primary that died while a new copy was becoming in sync could leave a failed, unacknowledged write on some copies
+  only.
 - An empty string in a numeric field and `null` in a `geo_point` field count as missing values instead of refusing the
   document, and a `binary` field that nothing can read takes any value. A single number in a range field is refused. Errors
   of values that do not fit name the document, the value and the cause
@@ -90,6 +134,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   metadata fields of OpenSearch ([#82](https://github.com/emresimseeek/quorix/issues/82)).
 - A search with a point in time returns its `pit_id`, also in `_msearch`
   ([#81](https://github.com/emresimseeek/quorix/issues/81)).
+- Painless has nearly all classes and methods that OpenSearch allows: `java.time` with its formatters, units and fields,
+  `BigDecimal` and `BigInteger`, `DecimalFormat`, `SimpleDateFormat`, `Calendar`, `Optional`, number streams, all
+  `Collectors`, sorted maps and sets, and methods such as `groupBy`, `findResults` and `getByPath` on lists and maps
+  ([#79](https://github.com/emresimseeek/quorix/issues/79)).
+- A Painless script with a statement whose result is not used, such as `x + 1;`, is refused like in OpenSearch
+  ([#79](https://github.com/emresimseeek/quorix/issues/79)).
+
+### Fixed
+
+- A Painless script that became native code failed on every document when it called a method that only the interpreter has,
+  such as `List.stream`; it now stays in the interpreter. `hashCode` of lists, maps and numbers was 0 in native code, and
+  `doc['field'][0]` failed there
+  ([#79](https://github.com/emresimseeek/quorix/issues/79)).
+- A `catch` of a Painless script catches only the classes it names. Before, the first `catch` ran for every exception, and
+  the others never did ([#79](https://github.com/emresimseeek/quorix/issues/79)).
+- `ZonedDateTime.parse` keeps the offset of the text instead of moving the time to UTC, and a negative index of a list or an
+  array counts from its end ([#79](https://github.com/emresimseeek/quorix/issues/79)).
+- Doc values in Painless have the methods of `List`, and those of a `geo_point` field also `lats`, `lons`,
+  `geohashDistance` and `geohashDistanceWithDefault`. A geo point prints as `lat, lon`, a default distance is used for a
+  document without the field, and an unknown name is an error of the document, not of the whole script
+  ([#79](https://github.com/emresimseeek/quorix/issues/79)).
 - `path.repo` allows every directory of a list, not only the first
   ([#67](https://github.com/emresimseeek/quorix/issues/67)).
 - A write is repeated when the connection to the primary breaks before the answer, for example because its node was killed.
@@ -154,6 +219,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request ([#77](https://github.com/emresimseeek/quorix/issues/77)).
 - The `term` suggester takes `analyzer`, `accuracy`, `string_distance`, `shard_size` and `max_inspections`, and chooses and
   scores its suggestions like OpenSearch does ([#77](https://github.com/emresimseeek/quorix/issues/77)).
+- `terms` over several indices shows its error bounds also without an `order`, and those of an index whose list of terms
+  was just full
+  ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- `multi_terms` ordered by a sub-aggregation counts the documents of all buckets it leaves out in `sum_other_doc_count`
+  ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- `diversified_sampler` over several indices takes no documents from an index without its field
+  ([#38](https://github.com/emresimseeek/quorix/issues/38)).
 - `fuzzy` and `regexp` queries on `keyword` fields with a normalizer now normalize the pattern, and `term` queries on
   `completion` fields return no hits, matching OpenSearch ([#38](https://github.com/emresimseeek/quorix/issues/38)).
 - `_reindex` validation errors for negative `max_docs` and invalid `version_type` now return `x_content_parse_exception`,

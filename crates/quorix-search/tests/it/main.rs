@@ -2,6 +2,7 @@
 
 mod async_search;
 mod derived_fields;
+mod explain_sltr;
 mod fetch_multifield_script_refs;
 mod fgac_7_channels_adversarial;
 mod geo_queries_and_sort;

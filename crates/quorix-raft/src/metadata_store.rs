@@ -19,7 +19,7 @@ use openraft::type_config::async_runtime::WatchReceiver;
 use openraft::{Config, Raft};
 use quorix_common::{
     ApplyOutcome, BoxFuture, ClusterState, ClusterStateDelta, IndexUuid, MetadataStore,
-    QuorixError, QuorixResult,
+    PLACEMENT_VERSION, QuorixError, QuorixResult,
 };
 use quorix_storage::StorageIo;
 use tokio::sync::{Mutex, RwLock, watch};
@@ -52,6 +52,7 @@ pub struct OpenRaftMetadataStore<S: StorageIo> {
     mapping_barrier: MappingVersionBarrier,
     last_leader_contact_ms: Arc<AtomicU64>,
     last_snapshot_stats: Arc<Mutex<Option<SnapshotStreamStats>>>,
+    state_machine: QuorixRaftStateMachine<S>,
     node_id: u64,
 }
 
@@ -90,6 +91,7 @@ impl<S: StorageIo> OpenRaftMetadataStore<S> {
             mapping_barrier: state_machine.mapping_barrier(),
             last_leader_contact_ms: state_machine.leader_contact_handle(),
             last_snapshot_stats: state_machine.snapshot_stats_handle(),
+            state_machine: state_machine.clone(),
             node_id,
         }
     }
@@ -121,6 +123,7 @@ impl<S: StorageIo> OpenRaftMetadataStore<S> {
         let mapping_barrier = sm.mapping_barrier();
         let last_leader_contact_ms = sm.leader_contact_handle();
         let last_snapshot_stats = sm.snapshot_stats_handle();
+        let state_machine = sm.clone();
 
         let raft = Raft::new(node_id, config, network, log_store, sm)
             .await
@@ -135,6 +138,7 @@ impl<S: StorageIo> OpenRaftMetadataStore<S> {
             mapping_barrier,
             last_leader_contact_ms,
             last_snapshot_stats,
+            state_machine,
             node_id,
         })
     }
@@ -244,6 +248,39 @@ impl<S: StorageIo> OpenRaftMetadataStore<S> {
                 reason: format!("failed to trigger Raft snapshot: {err}"),
                 caused_by: None,
             })
+    }
+
+    /// Writes a snapshot that holds everything this node has applied and drops the log up to it.
+    /// After a change that an older build must not read, its start on this data then fails.
+    pub async fn seal_applied_state(&self) -> QuorixResult<()> {
+        let failed = |err: String| QuorixError::Internal {
+            reason: format!("failed to seal the applied state: {err}"),
+            caused_by: None,
+        };
+        // Not from the metrics: they can be behind the state that the caller has seen.
+        let target = self.state_machine.applied_index().await;
+        let mut metrics = self.raft.metrics();
+        loop {
+            let held = metrics
+                .borrow_watched()
+                .snapshot
+                .as_ref()
+                .map_or(0, |id| id.index);
+            if held >= target {
+                break;
+            }
+            // A build that was running may end below the target, so it is asked again.
+            self.trigger_snapshot().await?;
+            metrics
+                .changed()
+                .await
+                .map_err(|err| failed(err.to_string()))?;
+        }
+        self.raft
+            .trigger()
+            .purge_log(target)
+            .await
+            .map_err(|err| failed(err.to_string()))
     }
 
     /// Commits a ciphertext-only [`EncryptedSecretEnvelope`] through OpenRaft consensus.
@@ -686,6 +723,14 @@ impl<S: StorageIo> MetadataStore for OpenRaftMetadataStore<S> {
 
     fn apply_delta(&self, delta: ClusterStateDelta) -> BoxFuture<'_, QuorixResult<ApplyOutcome>> {
         Box::pin(async move {
+            // Refuse unknown placement versions before they can enter the Raft log.
+            if let ClusterStateDelta::SetPlacementVersion { version, .. } = &delta
+                && *version > PLACEMENT_VERSION
+            {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!("placement version [{version}] is not known to this node"),
+                });
+            }
             let payload = serde_json::to_vec(&delta).map_err(|err| QuorixError::Internal {
                 reason: format!("failed to serialize ClusterStateDelta: {err}"),
                 caused_by: None,

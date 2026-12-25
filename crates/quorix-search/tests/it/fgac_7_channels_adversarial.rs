@@ -23,13 +23,13 @@ use quorix_index::{
 };
 use quorix_painless::ScriptContext;
 use quorix_query::{
-    AnalyzerRegistry, CompiledSearchScript, HighlightContext, HighlightRequest, MatchAllQuery,
-    PreparedShardPlan, Query, QueryExecOptions, ScriptSpec, SegmentDocValuesBridge, TermQuery,
-    TermValue, highlight_field,
+    AnalyzerRegistry, BoolQuery, CompiledSearchScript, HighlightContext, HighlightRequest,
+    MatchAllQuery, PreparedShardPlan, Query, QueryExecOptions, ScriptSpec, SegmentDocValuesBridge,
+    TermQuery, TermValue, highlight_field,
 };
 use quorix_search::{
     CompletionEntry, CompletionIndex, CompletionSuggestSpec, LocalSearchCoordinator, SearchRequest,
-    explain_hit,
+    explain_document, explain_hit,
 };
 use quorix_vector::{DistanceMetric, FastScanFlatStore, FilteredSearchParams, RaBitQBits};
 
@@ -517,6 +517,53 @@ fn adversarial_all_seven_fgac_channels_and_scripts_fail_closed() {
         !exp_fls_json.contains("secret"),
         "FLS field name leaked in explain: {exp_fls_json}"
     );
+
+    // The same clause below a condition that fails: neither its text nor its field is shown.
+    let term = |field: &str, value: &str| {
+        Query::Term(TermQuery {
+            doc_freq: None,
+            field: field.to_owned(),
+            value: TermValue::String(value.to_owned()),
+            boost: 1.0,
+        })
+    };
+    let failing = Query::Bool(BoolQuery {
+        must: vec![
+            term("secret", "nuclear-launch-code-999"),
+            term("email", "sec@example.com"),
+            term("tenant", "nobody"),
+        ],
+        ..BoolQuery::default()
+    });
+    let plan = PreparedShardPlan::prepare_unfolded(
+        &failing,
+        &[seg.as_ref()],
+        &[seg.as_ref()],
+        &sec,
+        &analyzers,
+        Default::default(),
+    )
+    .expect("prepare failing plan");
+    let failure = explain_document(&plan, seg.as_ref(), 0, None, None, &sec, &analyzers);
+    assert_eq!(failure.value, 0.0);
+    let failure = sonic_rs::to_string(&failure).expect("failure json");
+    assert!(failure.contains("Failure to meet condition"), "{failure}");
+    let text = quorix_search::lucene::query_text(
+        &failing,
+        &quorix_common::IndexMapping::default(),
+        &[seg.as_ref()],
+        &sec,
+        &analyzers,
+    );
+    for hidden in [
+        "nuclear-launch-code-999",
+        "secret",
+        "sec@example.com",
+        "email",
+    ] {
+        assert!(!failure.contains(hidden), "{hidden} in {failure}");
+        assert!(!text.contains(hidden), "{hidden} in {text}");
+    }
 
     // Painless doc['secret'] and params._source.secret under FLS exclusion return empty cleanly.
     let mut bridge = SegmentDocValuesBridge::all_scoped_fields(seg.as_ref(), &sec);

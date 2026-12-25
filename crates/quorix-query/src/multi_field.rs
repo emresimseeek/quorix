@@ -896,7 +896,7 @@ pub fn collect_multi_field_stats(
 }
 
 /// Groups fields by their effective analyzer name while preserving first-seen group order.
-fn group_fields_by_analyzer(
+pub(crate) fn group_fields_by_analyzer(
     fields: &[ResolvedField],
     override_analyzer: Option<&str>,
     segments: &[&dyn SegmentReader],
@@ -969,7 +969,7 @@ pub(crate) fn cross_fields_clauses(
 /// each step down in the ranking by real document frequency. The smallest token count among those
 /// fields and the document count of the field itself bound the value. `0` marks a field without
 /// the term.
-fn blend_doc_freqs(fields: &[(u64, ShardFieldStats)]) -> Vec<u64> {
+pub(crate) fn blend_doc_freqs(fields: &[(u64, ShardFieldStats)]) -> Vec<u64> {
     let mut blended = vec![0; fields.len()];
     let mut ranked: Vec<usize> = (0..fields.len()).filter(|&i| fields[i].0 > 0).collect();
     ranked.sort_by_key(|&i| std::cmp::Reverse(fields[i].0));
@@ -1461,7 +1461,7 @@ pub fn combined_fields_score_oracle_f64(
     f64::from(boost) * idf * pseudo_tf / (pseudo_tf + norm)
 }
 
-fn lookup_field_stats(
+pub(crate) fn lookup_field_stats(
     field: &str,
     segment: &dyn SegmentReader,
     sec: &SecurityContext,
@@ -1481,7 +1481,7 @@ fn lookup_field_stats(
         })
 }
 
-fn lookup_term_df(
+pub(crate) fn lookup_term_df(
     field: &str,
     term: &[u8],
     segment: &dyn SegmentReader,

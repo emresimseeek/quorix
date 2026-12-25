@@ -33,7 +33,7 @@ use crate::ast::{
     MAX_ADJACENCY_MATRIX_FILTERS, MAX_RARE_TERMS_MAX_DOC_COUNT, MultiTermsBucket, MultiTermsResult,
     MultiTermsSpec, RareTermsResult, RareTermsSpec, SignificanceHeuristic, SignificantTermsBucket,
     SignificantTermsResult, SignificantTermsSpec, SignificantTextSpec, TermsBucket, TermsMissing,
-    TermsOrderCriterion, TermsOrderDir, TermsOrderKey,
+    TermsOrderCriterion, TermsOrderDir, TermsOrderKey, UNBOUNDED_ERROR, has_unbounded_error,
 };
 use crate::executor::execute_sub_aggs;
 use crate::parallel::MonotonicDocCursor;
@@ -773,7 +773,9 @@ where
         .collect();
 
     if !has_sub_order {
-        qualifying.sort_by(|a, b| compare_multi_tuples(&a.0, a.1, &b.0, b.1, &spec.order));
+        qualifying.sort_by(|a, b| {
+            compare_multi_tuples(&a.0, a.1, &b.0, b.1, &spec.order, compare_key_slices)
+        });
     } else {
         qualifying.sort_by(|a, b| match b.1.cmp(&a.1) {
             Ordering::Equal => compare_key_slices(&a.0, &b.0),
@@ -781,20 +783,21 @@ where
         });
     }
 
+    let distinct = qualifying.len();
     let candidate_limit = if has_sub_order {
         qualifying.len()
     } else {
         qualifying.len().min(spec.size)
     };
 
-    let sum_other_doc_count: u64 = qualifying
+    let mut sum_other_doc_count: u64 = qualifying
         .iter()
         .skip(spec.size)
         .filter(|(_, c)| *c >= final_min_doc)
         .map(|(_, c)| *c)
         .sum();
 
-    let mut winners: Vec<(Vec<HashBucketKey>, u64)> = qualifying
+    let winners: Vec<(Vec<HashBucketKey>, u64)> = qualifying
         .into_iter()
         .take(candidate_limit)
         .filter(|(_, c)| *c >= final_min_doc)
@@ -803,32 +806,13 @@ where
     let mut buckets: Vec<MultiTermsBucket> = winners
         .iter()
         .map(|(tuple, doc_count)| {
-            let key: Vec<BucketKey> = tuple
-                .iter()
-                .zip(&spec.terms)
-                .map(
-                    |(k, term)| match (k.to_bucket_key(), term.time_zone.as_deref()) {
-                        (BucketKey::Integer(ms), Some(zone)) => {
-                            crate::histogram::resolve_time_zone(Some(zone)).map_or(
-                                BucketKey::Integer(ms),
-                                |tz| {
-                                    BucketKey::String(
-                                        crate::histogram::format_epoch_millis_with_format(
-                                            ms, &tz, None,
-                                        ),
-                                    )
-                                },
-                            )
-                        }
-                        (other, _) => other,
-                    },
-                )
-                .collect();
-            let key_as_string = key
-                .iter()
-                .map(|k| k.as_filter_string().into_owned())
-                .collect::<Vec<_>>()
-                .join("|");
+            let raw = tuple.iter().map(HashBucketKey::to_bucket_key).collect();
+            let key = if ctx.partial().is_some() {
+                raw
+            } else {
+                zoned_multi_key(spec, raw)
+            };
+            let key_as_string = multi_key_text(&key);
             MultiTermsBucket {
                 key,
                 key_as_string,
@@ -940,41 +924,132 @@ where
     }
 
     if has_sub_order {
-        buckets.sort_by(|a, b| {
-            for crit in &spec.order {
-                let ord = match &crit.key {
-                    TermsOrderKey::Count => match crit.dir {
-                        TermsOrderDir::Asc => a.doc_count.cmp(&b.doc_count),
-                        TermsOrderDir::Desc => b.doc_count.cmp(&a.doc_count),
-                    },
-                    TermsOrderKey::Key => {
-                        let c = a.key_as_string.cmp(&b.key_as_string);
-                        match crit.dir {
-                            TermsOrderDir::Asc => c,
-                            TermsOrderDir::Desc => c.reverse(),
-                        }
-                    }
-                    TermsOrderKey::SubAgg(path) => compare_opt_f64(
-                        resolve_sub_agg_metric(&a.sub_aggs, path),
-                        resolve_sub_agg_metric(&b.sub_aggs, path),
-                        crit.dir,
-                    ),
-                };
-                if ord != Ordering::Equal {
-                    return ord;
-                }
-            }
-            a.key_as_string.cmp(&b.key_as_string)
-        });
-        buckets.truncate(spec.size);
+        buckets.sort_by(|a, b| compare_multi_values(a, b, &spec.order));
+        // The dropped ones are known only now.
+        sum_other_doc_count = buckets
+            .drain(spec.size.min(buckets.len())..)
+            .map(|b| b.doc_count)
+            .sum();
     }
-    winners.truncate(spec.size);
+
+    // Several indices are counted together and exactly.
+    let one_index = (1..segments.len()).all(|at| ctx.owner(at) == ctx.owner(0));
+    let shard_size = spec
+        .shard_size
+        .unwrap_or_else(|| crate::partial::default_shard_size(spec.size))
+        .max(spec.size);
+    let mut error = 0;
+    if one_index && has_unbounded_error(&spec.order, distinct, shard_size) {
+        error = UNBOUNDED_ERROR;
+        for bucket in &mut buckets {
+            bucket.doc_count_error_upper_bound = bucket.doc_count_error_upper_bound.map(|_| error);
+        }
+    }
 
     Ok(MultiTermsResult {
-        doc_count_error_upper_bound: 0,
+        doc_count_error_upper_bound: error,
         sum_other_doc_count,
         buckets,
     })
+}
+
+/// Dates of a term with a time zone are shown as text.
+fn zoned_multi_key(spec: &MultiTermsSpec, key: Vec<BucketKey>) -> Vec<BucketKey> {
+    key.into_iter()
+        .zip(&spec.terms)
+        .map(|(key, term)| match (key, term.time_zone.as_deref()) {
+            (BucketKey::Integer(ms), Some(zone)) => crate::histogram::resolve_time_zone(Some(zone))
+                .map_or(BucketKey::Integer(ms), |tz| {
+                    BucketKey::String(crate::histogram::format_epoch_millis_with_format(
+                        ms, &tz, None,
+                    ))
+                }),
+            (other, _) => other,
+        })
+        .collect()
+}
+
+fn multi_key_text(key: &[BucketKey]) -> String {
+    key.iter()
+        .map(|k| k.as_filter_string().into_owned())
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+/// Order of buckets that values of sub-aggregations decide.
+fn compare_multi_values(
+    a: &MultiTermsBucket,
+    b: &MultiTermsBucket,
+    order: &[TermsOrderCriterion],
+) -> Ordering {
+    for crit in order {
+        let ord = match &crit.key {
+            TermsOrderKey::Count => match crit.dir {
+                TermsOrderDir::Asc => a.doc_count.cmp(&b.doc_count),
+                TermsOrderDir::Desc => b.doc_count.cmp(&a.doc_count),
+            },
+            TermsOrderKey::Key => {
+                let c = a.key_as_string.cmp(&b.key_as_string);
+                match crit.dir {
+                    TermsOrderDir::Asc => c,
+                    TermsOrderDir::Desc => c.reverse(),
+                }
+            }
+            TermsOrderKey::SubAgg(path) => compare_opt_f64(
+                resolve_sub_agg_metric(&a.sub_aggs, path),
+                resolve_sub_agg_metric(&b.sub_aggs, path),
+                crit.dir,
+            ),
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.key_as_string.cmp(&b.key_as_string)
+}
+
+/// Orders the merged buckets of parts, whose keys are those of the columns, shows their keys and
+/// cuts them to `size`. Gives the documents of the dropped buckets too.
+pub(crate) fn order_multi_terms<T>(
+    spec: &MultiTermsSpec,
+    mut rows: Vec<(MultiTermsBucket, T)>,
+) -> (Vec<(MultiTermsBucket, T)>, u64) {
+    let by_value = spec
+        .order
+        .iter()
+        .any(|o| matches!(o.key, TermsOrderKey::SubAgg(_)));
+    if !by_value {
+        rows.sort_by(|(a, _), (b, _)| {
+            compare_multi_tuples(
+                &a.key,
+                a.doc_count,
+                &b.key,
+                b.doc_count,
+                &spec.order,
+                compare_plain_keys,
+            )
+        });
+    }
+    for (bucket, _) in &mut rows {
+        bucket.key = zoned_multi_key(spec, std::mem::take(&mut bucket.key));
+        bucket.key_as_string = multi_key_text(&bucket.key);
+    }
+    if by_value {
+        rows.sort_by(|(a, _), (b, _)| compare_multi_values(a, b, &spec.order));
+    }
+    let dropped = rows
+        .drain(spec.size.min(rows.len())..)
+        .map(|(b, _)| b.doc_count)
+        .fold(0, u64::saturating_add);
+    (rows, dropped)
+}
+
+fn compare_plain_keys(a: &[BucketKey], b: &[BucketKey]) -> Ordering {
+    a.iter()
+        .zip(b)
+        .map(|(ka, kb)| compare_bucket_keys(ka, kb))
+        .find(|ord| ord.is_ne())
+        .unwrap_or_else(|| a.len().cmp(&b.len()))
 }
 
 fn compare_key_slices(a: &[HashBucketKey], b: &[HashBucketKey]) -> Ordering {
@@ -987,16 +1062,17 @@ fn compare_key_slices(a: &[HashBucketKey], b: &[HashBucketKey]) -> Ordering {
     a.len().cmp(&b.len())
 }
 
-fn compare_multi_tuples(
-    a_key: &[HashBucketKey],
+fn compare_multi_tuples<K>(
+    a_key: &[K],
     a_cnt: u64,
-    b_key: &[HashBucketKey],
+    b_key: &[K],
     b_cnt: u64,
     order: &[TermsOrderCriterion],
+    compare_keys: fn(&[K], &[K]) -> Ordering,
 ) -> Ordering {
     if order.is_empty() {
         return match b_cnt.cmp(&a_cnt) {
-            Ordering::Equal => compare_key_slices(a_key, b_key),
+            Ordering::Equal => compare_keys(a_key, b_key),
             other => other,
         };
     }
@@ -1007,7 +1083,7 @@ fn compare_multi_tuples(
                 TermsOrderDir::Desc => b_cnt.cmp(&a_cnt),
             },
             TermsOrderKey::Key => {
-                let c = compare_key_slices(a_key, b_key);
+                let c = compare_keys(a_key, b_key);
                 match crit.dir {
                     TermsOrderDir::Asc => c,
                     TermsOrderDir::Desc => c.reverse(),
@@ -1019,7 +1095,7 @@ fn compare_multi_tuples(
             return ord;
         }
     }
-    compare_key_slices(a_key, b_key)
+    compare_keys(a_key, b_key)
 }
 
 /// Column kind and mapped date format of `field`, taken from the first segment that has it.
@@ -1085,6 +1161,24 @@ pub fn execute_rare_terms_agg<F>(
     tracker: &mut AggMemoryTracker<'_>,
     fill_mask: &mut F,
 ) -> QuorixResult<RareTermsResult>
+where
+    F: FnMut(usize, u32, &mut SelectionMask),
+{
+    rare_terms_and_frequent(spec, sub_aggs, segments, sec, ctx, tracker, fill_mask)
+        .map(|(result, _)| result)
+}
+
+/// The result of a `rare_terms`. A partial run also gives the hashes of the terms that are not
+/// rare: another part may hold few documents of them.
+pub(crate) fn rare_terms_and_frequent<F>(
+    spec: &RareTermsSpec,
+    sub_aggs: &AggTree,
+    segments: &[Arc<dyn SegmentReader>],
+    sec: &SecurityContext,
+    ctx: AggContext<'_>,
+    tracker: &mut AggMemoryTracker<'_>,
+    fill_mask: &mut F,
+) -> QuorixResult<(RareTermsResult, Vec<u64>)>
 where
     F: FnMut(usize, u32, &mut SelectionMask),
 {
@@ -1189,6 +1283,15 @@ where
     }
 
     let (col_kind, date_format) = rare_column_render(&spec.field, segments, sec);
+    let frequent: Vec<u64> = if ctx.partial().is_some() {
+        counts
+            .iter()
+            .filter(|(_, c)| **c > spec.max_doc_count)
+            .map(|(k, _)| crate::partial::term_hash(&rare_key_render(k, col_kind, None).0))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut winners: Vec<(HashBucketKey, u64)> = counts
         .into_iter()
         .filter(|(_, c)| *c >= 1 && *c <= spec.max_doc_count)
@@ -1282,7 +1385,31 @@ where
         }
     }
 
-    Ok(RareTermsResult { buckets })
+    Ok((RareTermsResult { buckets }, frequent))
+}
+
+/// Orders the merged buckets of a `rare_terms` and gives them the text of their column.
+pub(crate) fn order_rare_terms(
+    buckets: &mut [TermsBucket],
+    kind: Option<ColumnKind>,
+    date_format: Option<&str>,
+) {
+    buckets.sort_by(|a, b| {
+        a.doc_count
+            .cmp(&b.doc_count)
+            .then_with(|| compare_bucket_keys(&a.key, &b.key))
+    });
+    for bucket in buckets {
+        let BucketKey::Integer(value) = bucket.key else {
+            continue;
+        };
+        bucket.key_as_string = match kind {
+            // Its keys are wrapped into signed numbers.
+            Some(ColumnKind::NumericU64) => Some((value as u64).to_string()),
+            Some(kind) => crate::terms::key_text(&bucket.key, kind, date_format),
+            None => None,
+        };
+    }
 }
 
 // ============================================================================
@@ -1302,8 +1429,10 @@ pub fn execute_significant_terms_agg<F>(
 where
     F: FnMut(usize, u32, &mut SelectionMask),
 {
-    // A field no segment maps answers with an empty bucket list and no totals.
-    if !segments.is_empty()
+    // A field no segment maps answers with an empty bucket list and no totals. In a partial run
+    // another part may map it, and then these documents count too.
+    if ctx.partial().is_none()
+        && !segments.is_empty()
         && segments
             .iter()
             .all(|s| s.field_id_by_name(&spec.field, sec).is_none())
@@ -1322,21 +1451,41 @@ where
         spec.min_doc_count
     };
 
-    let fg_seg_docs = collect_masked_doc_ids(segments, sec, fill_mask);
+    // Documents of an index that does not have the field count neither here nor there.
+    let with_field: HashSet<usize> = segments
+        .iter()
+        .enumerate()
+        .filter(|(_, segment)| segment.field_id_by_name(&spec.field, sec).is_some())
+        .map(|(at, _)| ctx.owner(at))
+        .collect();
+    let counts = |at: usize| with_field.contains(&ctx.owner(at));
+    let mut fg_seg_docs = collect_masked_doc_ids(segments, sec, fill_mask);
+    for (at, docs) in fg_seg_docs.iter_mut().enumerate() {
+        if !counts(at) {
+            docs.clear();
+        }
+    }
     let fg_total: u64 = fg_seg_docs.iter().map(|d| d.len() as u64).sum();
 
-    let bg_seg_docs: Vec<Vec<u32>> = if let Some(ref bg_query) = spec.background_filter {
+    let mut bg_seg_docs: Vec<Vec<u32>> = if let Some(ref bg_query) = spec.background_filter {
         let analyzers = AnalyzerRegistry::with_builtins();
         eval_query_doc_ids(bg_query, segments, sec, &analyzers)?
     } else {
         collect_masked_doc_ids(segments, sec, &mut |_s, _b, m| m.set_all())
     };
+    for (at, docs) in bg_seg_docs.iter_mut().enumerate() {
+        if !counts(at) {
+            docs.clear();
+        }
+    }
     let bg_total: u64 = if spec.background_filter.is_some() || !sec.can_use_min_doc_count_zero() {
         bg_seg_docs.iter().map(|d| d.len() as u64).sum()
     } else {
         segments
             .iter()
-            .map(|s| u64::from(s.effective_live_docs(sec).max_doc()))
+            .enumerate()
+            .filter(|(at, _)| counts(*at))
+            .map(|(_, s)| u64::from(s.effective_live_docs(sec).max_doc()))
             .sum()
     };
 
@@ -1358,56 +1507,26 @@ where
     )?;
 
     let mut scorer = SignificanceScorer::new(&spec.heuristic);
-    let mut scored: Vec<(HashBucketKey, u64, u64, f64)> = Vec::new();
+    let mut scored: Vec<Scored<HashBucketKey>> = Vec::new();
     for (k, fg_c) in fg_counts {
         if fg_c < min_doc {
             continue;
         }
         let bg_c = bg_counts.get(&k).copied().unwrap_or(0);
         let score = scorer.score(fg_c, fg_total, bg_c, bg_total)?;
-        // Terms that are not over-represented in the foreground score <= 0 and are dropped.
-        if score > 0.0 {
-            scored.push((k, fg_c, bg_c, score));
+        // Terms that are not over-represented in the foreground score <= 0 and are dropped, but
+        // not before all parts are known.
+        if score > 0.0 || ctx.partial().is_some() {
+            scored.push((k.to_bucket_key(), fg_c, bg_c, score, k));
         }
     }
 
-    if scored
-        .iter()
-        .all(|s| matches!(s.0, HashBucketKey::String(_)))
-    {
-        // Equal scores come out in the order of the reference's heaps and hash table.
-        scored.sort_by(|a, b| compare_bucket_keys(&a.0.to_bucket_key(), &b.0.to_bucket_key()));
-        let shard_size = spec
-            .shard_size
-            .unwrap_or_else(|| 2 * (spec.size.saturating_mul(3) / 2 + 10));
-        scored = crate::sig_order::reference_order(
-            scored,
-            |s| s.3,
-            |s| match &s.0 {
-                HashBucketKey::String(text) => text.clone(),
-                _ => String::new(),
-            },
-            shard_size,
-            spec.size,
-        );
-    } else {
-        scored.sort_by(|a, b| match b.3.total_cmp(&a.3) {
-            Ordering::Equal => match b.1.cmp(&a.1) {
-                Ordering::Equal => compare_bucket_keys(&a.0.to_bucket_key(), &b.0.to_bucket_key()),
-                other => other,
-            },
-            other => other,
-        });
-        scored.truncate(
-            spec.shard_size
-                .map_or(spec.size, |shard| shard.min(spec.size)),
-        );
-    }
+    let scored = rank_significant(scored, spec.shard_size, spec.size, true);
 
     let mut buckets: Vec<SignificantTermsBucket> = scored
         .iter()
-        .map(|(k, fg_c, bg_c, score)| SignificantTermsBucket {
-            key: k.to_bucket_key(),
+        .map(|(key, fg_c, bg_c, score, _)| SignificantTermsBucket {
+            key: key.clone(),
             key_as_string: None,
             doc_count: *fg_c,
             score: *score,
@@ -1418,7 +1537,7 @@ where
 
     if !sub_aggs.is_empty() && !scored.is_empty() {
         let mut winner_index: HashMap<HashBucketKey, usize> = HashMap::with_capacity(scored.len());
-        for (i, (k, _, _, _)) in scored.iter().enumerate() {
+        for (i, (.., k)) in scored.iter().enumerate() {
             winner_index.insert(k.clone(), i);
         }
         let mut bucket_seg_docs: Vec<Vec<Vec<u32>>> =
@@ -1483,6 +1602,44 @@ where
         bg_count: Some(bg_total),
         buckets,
     })
+}
+
+/// A term with its foreground and background count, its score and what else belongs to it.
+pub(crate) type Scored<T> = (BucketKey, u64, u64, f64, T);
+
+/// The best `size` significant terms in their order. With `hash_order` equal scores of text come
+/// out in the order of the reference's heaps and hash table.
+pub(crate) fn rank_significant<T>(
+    mut scored: Vec<Scored<T>>,
+    shard_size: Option<usize>,
+    size: usize,
+    hash_order: bool,
+) -> Vec<Scored<T>> {
+    if hash_order && scored.iter().all(|s| matches!(s.0, BucketKey::String(_))) {
+        scored.sort_by(|a, b| compare_bucket_keys(&a.0, &b.0));
+        return crate::sig_order::reference_order(
+            scored,
+            |s| s.3,
+            |s| match &s.0 {
+                BucketKey::String(text) => text.clone(),
+                _ => String::new(),
+            },
+            shard_size.unwrap_or_else(|| default_significant_shard_size(size)),
+            size,
+        );
+    }
+    scored.sort_by(|a, b| {
+        b.3.total_cmp(&a.3)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| compare_bucket_keys(&a.0, &b.0))
+    });
+    scored.truncate(shard_size.map_or(size, |shard| shard.min(size)));
+    scored
+}
+
+/// How many significant terms a shard keeps when the request does not say it.
+pub(crate) fn default_significant_shard_size(size: usize) -> usize {
+    2 * (size.saturating_mul(3) / 2 + 10)
 }
 
 fn count_field_terms_for_doc_lists(
@@ -1858,34 +2015,24 @@ fn finalize_significant_text(
     }
 
     let mut scorer = SignificanceScorer::new(&spec.heuristic);
-    let mut scored: Vec<(String, u64, u64, f64)> = Vec::new();
+    let mut scored: Vec<Scored<()>> = Vec::new();
     for (term, fg_c) in fg_counts {
         if fg_c < min_doc {
             continue;
         }
         let bg_c = bg_counts.get(&term).copied().unwrap_or(0);
         let score = scorer.score(fg_c, prep.fg_total, bg_c, prep.bg_total)?;
-        if score > 0.0 {
-            scored.push((term, fg_c, bg_c, score));
+        if score > 0.0 || ctx.partial().is_some() {
+            scored.push((BucketKey::String(term), fg_c, bg_c, score, ()));
         }
     }
 
-    scored.sort_by(|a, b| match b.3.total_cmp(&a.3) {
-        Ordering::Equal => match b.1.cmp(&a.1) {
-            Ordering::Equal => a.0.cmp(&b.0),
-            other => other,
-        },
-        other => other,
-    });
-    scored.truncate(
-        spec.shard_size
-            .map_or(spec.size, |shard| shard.min(spec.size)),
-    );
+    let scored = rank_significant(scored, spec.shard_size, spec.size, false);
 
     let mut buckets: Vec<SignificantTermsBucket> = scored
         .iter()
-        .map(|(term, fg_c, bg_c, score)| SignificantTermsBucket {
-            key: BucketKey::String(term.clone()),
+        .map(|(key, fg_c, bg_c, score, ())| SignificantTermsBucket {
+            key: key.clone(),
             key_as_string: None,
             doc_count: *fg_c,
             score: *score,
@@ -1896,8 +2043,10 @@ fn finalize_significant_text(
 
     if !sub_aggs.is_empty() && !scored.is_empty() {
         let mut winner_index: HashMap<&str, usize> = HashMap::with_capacity(scored.len());
-        for (i, (term, _, _, _)) in scored.iter().enumerate() {
-            winner_index.insert(term.as_str(), i);
+        for (i, (key, ..)) in scored.iter().enumerate() {
+            if let BucketKey::String(term) = key {
+                winner_index.insert(term.as_str(), i);
+            }
         }
         let mut bucket_seg_docs: Vec<Vec<Vec<u32>>> =
             vec![vec![Vec::new(); segments.len()]; scored.len()];

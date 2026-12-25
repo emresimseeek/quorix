@@ -258,6 +258,8 @@ pub fn expand_query_string_fields(
 pub struct QueryStringParseOptions {
     /// Default resolved fields (used when a clause has no explicit field prefix).
     pub default_fields: Vec<ResolvedField>,
+    /// Whether `default_fields` came from an explicit field list rather than expanding all fields.
+    pub explicit_default_fields: bool,
     /// All FLS-visible field names (used to expand `field*:...` / `f?eld:...` prefixes).
     pub visible_fields: Vec<String>,
     /// Analyzed text fields: their wildcard and prefix terms are normalized to lowercase.
@@ -345,6 +347,7 @@ impl Default for QueryStringParseOptions {
     fn default() -> Self {
         Self {
             default_fields: Vec::new(),
+            explicit_default_fields: true,
             visible_fields: Vec::new(),
             normalized_fields: Vec::new(),
             visible_aliases: Vec::new(),
@@ -462,8 +465,11 @@ pub fn parse_query_string(
         })
         .map(str::to_owned)
         .collect();
+    let explicit_default_fields =
+        !q.fields.is_empty() || q.default_field.as_deref().is_some_and(|df| df != "*");
     let opts = QueryStringParseOptions {
         default_fields,
+        explicit_default_fields,
         visible_fields,
         normalized_fields,
         visible_aliases,
@@ -992,6 +998,7 @@ pub fn parse_query_string_expr(expr: &str, opts: &QueryStringParseOptions) -> Qu
         tokens: &tokens,
         pos: 0,
         opts,
+        in_field_prefix: false,
     };
     let parsed = apply_top_level_msm(
         parser.parse_query(&opts.default_fields, 0)?,
@@ -1082,6 +1089,7 @@ struct QsParser<'a> {
     tokens: &'a [QsToken],
     pos: usize,
     opts: &'a QueryStringParseOptions,
+    in_field_prefix: bool,
 }
 
 impl<'a> QsParser<'a> {
@@ -1248,13 +1256,32 @@ impl<'a> QsParser<'a> {
             }));
         }
 
-        let target_fields = self.resolve_prefix_fields(field_pattern);
-
-        // `field:(a OR b)`
-        if matches!(self.peek(), Some(QsToken::LParen)) {
-            return self.parse_group(&target_fields, depth);
+        // `*:*` matches every visible document.
+        if field_pattern == "*"
+            && matches!(
+                self.peek(),
+                Some(QsToken::Term {
+                    value,
+                    has_unescaped_wildcard: true,
+                }) if value == "*"
+            )
+        {
+            self.pos += 1;
+            let boost = self.parse_optional_boost()?;
+            return Ok(Query::MatchAll(MatchAllQuery { boost }));
         }
-        self.parse_value_for_fields(&target_fields)
+
+        let target_fields = self.resolve_prefix_fields(field_pattern);
+        let prev = self.in_field_prefix;
+        self.in_field_prefix = true;
+        // `field:(a OR b)`
+        let res = if matches!(self.peek(), Some(QsToken::LParen)) {
+            self.parse_group(&target_fields, depth)
+        } else {
+            self.parse_value_for_fields(&target_fields)
+        };
+        self.in_field_prefix = prev;
+        res
     }
 
     fn parse_value_for_fields(&mut self, fields: &[ResolvedField]) -> QuorixResult<Query> {
@@ -1404,23 +1431,27 @@ impl<'a> QsParser<'a> {
                 // Bare `*` or `*:*`
                 if value == "*" && *has_unescaped_wildcard {
                     let boost = self.parse_optional_boost()?;
-                    return if fields.is_empty() {
-                        Ok(Query::MatchAll(MatchAllQuery { boost }))
-                    } else {
-                        Ok(combine_across_fields(
-                            fields,
-                            self.opts.query_type,
-                            self.opts.tie_breaker,
-                            boost,
-                            |f, fb| {
-                                Query::Exists(ExistsQuery {
-                                    field: f.to_owned(),
-                                    boost: fb,
-                                    is_leaf: false,
-                                })
-                            },
-                        ))
-                    };
+                    if self.in_field_prefix && fields.is_empty() {
+                        return Ok(Query::match_none());
+                    }
+                    if !self.in_field_prefix
+                        && (fields.is_empty() || !self.opts.explicit_default_fields)
+                    {
+                        return Ok(Query::MatchAll(MatchAllQuery { boost }));
+                    }
+                    return Ok(combine_across_fields(
+                        fields,
+                        self.opts.query_type,
+                        self.opts.tie_breaker,
+                        boost,
+                        |f, fb| {
+                            Query::Exists(ExistsQuery {
+                                field: f.to_owned(),
+                                boost: fb,
+                                is_leaf: false,
+                            })
+                        },
+                    ));
                 }
 
                 // Fuzzy suffix `~` or `~N`

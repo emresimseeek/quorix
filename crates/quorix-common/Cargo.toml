@@ -15,6 +15,7 @@ arc-swap.workspace = true
 bumpalo = { workspace = true, features = ["collections"] }
 crossbeam-queue.workspace = true
 hashbrown.workspace = true
+jiff.workspace = true
 pulp.workspace = true
 rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "pem", "ring"], optional = true }
 regex.workspace = true

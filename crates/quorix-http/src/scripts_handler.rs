@@ -701,7 +701,7 @@ fn write_def_value_json(out: &mut Vec<u8>, arena: &ScriptArena, value: DefValue,
             out.push(b'}');
         }
         ValueTag::Date => write_i64(out, value.payload as i64),
-        ValueTag::Pattern | ValueTag::Function => out.extend_from_slice(b"null"),
+        ValueTag::Pattern | ValueTag::Function | ValueTag::Object => out.extend_from_slice(b"null"),
     }
 }
 
@@ -749,7 +749,7 @@ fn def_value_to_string(arena: &ScriptArena, value: DefValue) -> String {
             String::from_utf8(out).unwrap_or_default()
         }
         ValueTag::Date => (value.payload as i64).to_string(),
-        ValueTag::Pattern | ValueTag::Function => "null".to_owned(),
+        ValueTag::Pattern | ValueTag::Function | ValueTag::Object => "null".to_owned(),
     }
 }
 

@@ -16,10 +16,10 @@
 use quorix_common::SecurityContext;
 
 use crate::runtime_error::ScriptError;
-use crate::stdlib_math::compare_f64;
+use crate::stdlib_math::{compare_f64, java_double_to_string};
 
 /// Exact OpenSearch message for `.value` on an empty or missing field.
-pub const EMPTY_FIELD_MESSAGE: &str = "A document doesn't have a value for a field! Use doc[<field>].size()==0 to check if a field is empty";
+pub const EMPTY_FIELD_MESSAGE: &str = "A document doesn't have a value for a field! Use doc[<field>].size()==0 to check if a document is missing a field!";
 
 /// Earth's mean radius in meters and exact distance helpers shared with `quorix-common`.
 pub use quorix_common::geo::{EARTH_MEAN_RADIUS_METERS, haversin_meters, plane_distance_meters};
@@ -77,6 +77,16 @@ impl GeoPoint {
     #[must_use]
     pub const fn get_lon(self) -> f64 {
         self.lon
+    }
+
+    /// Java `GeoPoint.toString()`.
+    #[must_use]
+    pub fn to_text(self) -> String {
+        format!(
+            "{}, {}",
+            java_double_to_string(self.lat),
+            java_double_to_string(self.lon)
+        )
     }
 
     /// Java `GeoPoint.getLat()` alias.
@@ -641,6 +651,35 @@ impl<'a> ScriptDocValues<'a> {
         self.contains(DocValue::Keyword(candidate))
     }
 
+    /// Name of the OpenSearch class behind the field, for messages.
+    #[must_use]
+    pub const fn class_name(&self) -> &'static str {
+        match self.kind {
+            Some(DocValuesFieldKind::NumericInt | DocValuesFieldKind::NumericLong) => {
+                "org.opensearch.index.fielddata.ScriptDocValues.Longs"
+            }
+            Some(DocValuesFieldKind::NumericFloat | DocValuesFieldKind::NumericDouble) => {
+                "org.opensearch.index.fielddata.ScriptDocValues.Doubles"
+            }
+            Some(DocValuesFieldKind::DateMillis | DocValuesFieldKind::DateNanos) => {
+                "org.opensearch.index.fielddata.ScriptDocValues.Dates"
+            }
+            Some(DocValuesFieldKind::UnsignedLong) => {
+                "org.opensearch.index.fielddata.ScriptDocValues.UnsignedLongs"
+            }
+            Some(DocValuesFieldKind::Boolean) => {
+                "org.opensearch.index.fielddata.ScriptDocValues.Booleans"
+            }
+            Some(DocValuesFieldKind::Keyword | DocValuesFieldKind::Text) => {
+                "org.opensearch.index.fielddata.ScriptDocValues.Strings"
+            }
+            Some(DocValuesFieldKind::GeoPoint) => {
+                "org.opensearch.index.fielddata.ScriptDocValues.GeoPoints"
+            }
+            None => "org.opensearch.index.fielddata.ScriptDocValues",
+        }
+    }
+
     fn require_geo_points(&self) -> Result<&'a [GeoPoint], ScriptError> {
         let Some(values) = self.values else {
             return Err(ScriptError::IllegalStateMessage(
@@ -703,7 +742,6 @@ impl<'a> ScriptDocValues<'a> {
     /// Java `GeoPoints.arcDistance(double lat, double lon)` using Lucene's
     /// Haversine formula and Earth mean radius (meters).
     pub fn arc_distance(&self, lat: f64, lon: f64) -> Result<f64, ScriptError> {
-        validate_lat_lon(lat, lon)?;
         let point = self.min_geo_point()?;
         Ok(haversin_meters(point.lat, point.lon, lat, lon))
     }
@@ -721,10 +759,15 @@ impl<'a> ScriptDocValues<'a> {
         self.arc_distance(lat, lon)
     }
 
+    /// Java `GeoPoints.geohashDistance(String)` in meters.
+    pub fn geohash_distance(&self, hash: &str) -> Result<f64, ScriptError> {
+        let corner = geohash_corner(hash)?;
+        self.arc_distance(corner.lat, corner.lon)
+    }
+
     /// Java `GeoPoints.planeDistance(double lat, double lon)` using Lucene's
     /// equirectangular approximation (meters).
     pub fn plane_distance(&self, lat: f64, lon: f64) -> Result<f64, ScriptError> {
-        validate_lat_lon(lat, lon)?;
         let point = self.min_geo_point()?;
         Ok(plane_distance_meters(point.lat, point.lon, lat, lon))
     }
@@ -743,13 +786,39 @@ impl<'a> ScriptDocValues<'a> {
     }
 }
 
-fn validate_lat_lon(lat: f64, lon: f64) -> Result<(), ScriptError> {
-    if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
-        return Err(ScriptError::IllegalArgumentMessage(format!(
-            "latitude/longitude out of range: ({lat}, {lon})"
-        )));
+/// The corner of a geohash cell with the lowest latitude and longitude, the point OpenSearch
+/// measures the distance to. Characters after the twelfth do not count.
+fn geohash_corner(hash: &str) -> Result<GeoPoint, ScriptError> {
+    const SYMBOLS: &[u8; 32] = b"0123456789bcdefghjkmnpqrstuvwxyz";
+    if hash.is_empty() {
+        return Err(ScriptError::IllegalArgumentMessage(
+            "empty geohash".to_owned(),
+        ));
     }
-    Ok(())
+    let mut low = [-180.0_f64, -90.0];
+    let mut size = [360.0_f64, 180.0];
+    let mut axis = 0;
+    for (position, symbol) in hash.chars().enumerate() {
+        let Some(bits) = SYMBOLS
+            .iter()
+            .position(|&known| char::from(known) == symbol)
+        else {
+            return Err(ScriptError::IllegalArgumentMessage(format!(
+                "unsupported symbol [{symbol}] in geohash [{hash}]"
+            )));
+        };
+        if position >= 12 {
+            continue;
+        }
+        for bit in (0..5).rev() {
+            size[axis] /= 2.0;
+            if bits >> bit & 1 == 1 {
+                low[axis] += size[axis];
+            }
+            axis ^= 1;
+        }
+    }
+    Ok(GeoPoint::new(low[1], low[0]))
 }
 
 #[cfg(test)]
@@ -841,5 +910,34 @@ mod tests {
         let distance = view.arc_distance(51.5074, -0.1278).expect("distance");
         assert!((distance - 5_570_222.0).abs() < 50_000.0);
         assert!(view.plane_distance(51.5074, -0.1278).expect("plane") > 5_000_000.0);
+    }
+
+    #[test]
+    fn geohash_distance_is_measured_to_the_corner_of_the_cell() {
+        static POINTS: [GeoPoint; 1] = [GeoPoint::new(9.999999990686774, -20.500000035390258)];
+        let provider = SingleProvider {
+            kind: DocValuesFieldKind::GeoPoint,
+            values: DocValuesRef::GeoPoint(&POINTS),
+        };
+        let security = SecurityContext::unrestricted();
+        let view = ScriptDocValues::new(&provider, "f", &security).expect("view");
+        for (hash, meters) in [
+            ("s", 2_525_713.642_409_306),
+            ("sxk", 5_857_309.908_383_46),
+            ("u33db2", 5_620_936.500_001_03),
+            ("sxk8sxk8sxk8", 5_933_568.824_896_542),
+            ("sxk8sxk8sxk8sxk", 5_933_568.824_896_542),
+        ] {
+            let found = view.geohash_distance(hash).expect("distance");
+            assert!((found - meters).abs() < 1e-6, "{hash}: {found}");
+        }
+        for (hash, message) in [
+            ("", "empty geohash"),
+            ("a!", "unsupported symbol [a] in geohash [a!]"),
+            ("SXK", "unsupported symbol [S] in geohash [SXK]"),
+        ] {
+            let error = view.geohash_distance(hash).expect_err("bad geohash");
+            assert_eq!(error.detail_message(), message);
+        }
     }
 }

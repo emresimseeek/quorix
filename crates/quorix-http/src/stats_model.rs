@@ -69,6 +69,8 @@ pub(crate) struct StatsData {
     pub file_sizes: BTreeMap<String, FileSize>,
     pub max_seq_no: i64,
     pub local_checkpoint: i64,
+    /// Phase times of the searches a node received: in the node statistics only.
+    pub request: Option<crate::request_phases::Snapshot>,
 }
 
 impl StatsData {
@@ -406,6 +408,20 @@ pub(crate) fn render_sections(data: &StatsData, opts: &StatsOptions) -> Vec<(Str
             )
             .u("suggest_current", 0)
             .u("search_idle_reactivate_count_total", 0);
+        if let Some(phases) = &data.request {
+            let mut request = Obj::new(h);
+            for (name, (millis, current, total)) in phases {
+                request = request.j(
+                    name,
+                    Obj::new(h)
+                        .time("time", "time_in_millis", *millis)
+                        .u("current", *current)
+                        .u("total", *total)
+                        .done(),
+                );
+            }
+            o = o.j("request", request.done());
+        }
         if !opts.groups.is_empty() {
             let mut groups = Obj::new(h);
             for (name, g) in &data.groups {

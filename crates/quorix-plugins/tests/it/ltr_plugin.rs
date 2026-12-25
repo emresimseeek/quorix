@@ -620,3 +620,144 @@ fn official_ltr_lifecycle_and_security_stories() {
         version: 1,
     };
 }
+
+#[test]
+fn xgboost_splits_missing_as_zero_and_strict_objectives() {
+    let def = r#"{
+        "objective": "rank:pairwise",
+        "missing_as_zero": false,
+        "splits": [{
+            "nodeid": 0,
+            "depth": 0,
+            "split": "f1",
+            "split_condition": 1.0,
+            "yes": 1,
+            "no": 2,
+            "missing": 2,
+            "children": [
+                {"nodeid": 1, "leaf": 10.0},
+                {"nodeid": 2, "leaf": -5.0}
+            ]
+        }]
+    }"#;
+    let fnames = vec!["f1".to_owned()];
+    let model = LtrModel::parse(ModelType::XgboostJson, def, &fnames).expect("parse splits");
+    assert!(!model.missing_as_zero());
+    let eval = model
+        .compile_evaluator(&fnames, &BTreeMap::new())
+        .expect("compile evaluator");
+    assert_close(
+        f64::from(eval.score(&[f32::NAN])),
+        -5.0,
+        "missing goes to no",
+    );
+    assert_close(
+        f64::from(eval.score(&[0.0])),
+        10.0,
+        "present 0.0 goes to yes",
+    );
+
+    let zero_def = def.replace(r#""missing_as_zero": false"#, r#""missing_as_zero": true"#);
+    let zero_model =
+        LtrModel::parse(ModelType::XgboostJson, &zero_def, &fnames).expect("parse missing_as_zero");
+    assert!(zero_model.missing_as_zero());
+    let zero_eval = zero_model
+        .compile_evaluator(&fnames, &BTreeMap::new())
+        .expect("compile");
+    assert_close(
+        f64::from(zero_eval.score(&[f32::NAN])),
+        10.0,
+        "nan treated as 0.0",
+    );
+
+    let bad_obj = def.replace("rank:pairwise", "reg:gamma");
+    assert!(LtrModel::parse(ModelType::XgboostJson, &bad_obj, &fnames).is_err());
+
+    let bad_child = def.replace(r#""missing": 2"#, r#""missing": 99"#);
+    assert!(LtrModel::parse(ModelType::XgboostJson, &bad_child, &fnames).is_err());
+}
+
+#[test]
+fn feature_normalizers_and_bounds() {
+    let fnames = vec!["a".to_owned(), "b".to_owned()];
+    let norms_json = parse_json(
+        r#"{
+            "a": {"standard": {"mean": 2.0, "standard_deviation": 4.0}},
+            "b": {"min_max": {"minimum": 10.0, "maximum": 30.0}}
+        }"#,
+    )
+    .expect("parse norms");
+    let norms = quorix_plugins::parse_feature_normalizers(&norms_json).expect("valid norms");
+    let model =
+        LtrModel::parse(ModelType::Linear, r#"{"a": 1.0, "b": 1.0}"#, &fnames).expect("linear");
+    let eval = model.compile_evaluator(&fnames, &norms).expect("compile");
+    // a: (6 - 2) / 4 = 1.0, b: (20 - 10) / (30 - 10) = 0.5 -> 1.5
+    assert_close(
+        f64::from(eval.score(&[6.0, 20.0])),
+        1.5,
+        "normalized linear",
+    );
+
+    let bad_std = parse_json(r#"{"a": {"standard": {"mean": 0.0, "standard_deviation": 0.0}}}"#)
+        .expect("json");
+    assert!(quorix_plugins::parse_feature_normalizers(&bad_std).is_err());
+
+    let bad_mm =
+        parse_json(r#"{"a": {"min_max": {"minimum": 5.0, "maximum": 5.0}}}"#).expect("json");
+    assert!(quorix_plugins::parse_feature_normalizers(&bad_mm).is_err());
+
+    let unknown =
+        parse_json(r#"{"zzz": {"min_max": {"minimum": 0.0, "maximum": 1.0}}}"#).expect("json");
+    let unknown_map = quorix_plugins::parse_feature_normalizers(&unknown).expect("valid shape");
+    assert!(model.compile_evaluator(&fnames, &unknown_map).is_err());
+
+    // Build an overly deep XGBoost tree (> MAX_TREE_DEPTH = 128) and ensure clean rejection.
+    let mut node = r#"{"nodeid": 999, "leaf": 1.0}"#.to_owned();
+    for depth in (0..132).rev() {
+        node = format!(
+            r#"{{"nodeid":{depth},"split":"a","split_condition":1.0,"yes":{y},"no":{n},"missing":{n},"children":[{node},{{"nodeid":{n},"leaf":0.0}}]}}"#,
+            y = depth + 1,
+            n = depth + 1000
+        );
+    }
+    let deep = format!("[{node}]");
+    assert!(LtrModel::parse(ModelType::XgboostJson, &deep, &fnames).is_err());
+}
+
+#[test]
+fn derived_expression_and_mustache_checked() {
+    let mut ords = BTreeMap::new();
+    ords.insert("f0".to_owned(), 0);
+    ords.insert("f1".to_owned(), 1);
+    ords.insert("f2".to_owned(), 2);
+
+    let expr = quorix_plugins::CompiledDerivedExpr::compile(
+        "f0 > 0 ? (f0 + max(f1, 1.0)) * 2.0 : -1.0",
+        &ords,
+        2,
+        true,
+    )
+    .expect("compile expr");
+    assert_close(
+        f64::from(expr.eval(&[3.0, f32::NAN])),
+        8.0,
+        "ternary + nan as 0",
+    );
+    assert_close(f64::from(expr.eval(&[0.0, 5.0])), -1.0, "else branch");
+    // Forward reference and unknown feature must fail.
+    assert!(quorix_plugins::CompiledDerivedExpr::compile("f2 + 1", &ords, 2, true).is_err());
+    assert!(quorix_plugins::CompiledDerivedExpr::compile("nope + 1", &ords, 2, true).is_err());
+
+    let tpl = parse_json(r#"{"match":{"title":"{{kw}}"},"boost":"{{b}}"}"#).expect("tpl");
+    let mut params = BTreeMap::new();
+    assert!(quorix_plugins::render_mustache_checked(&tpl, &["kw".to_owned()], &params).is_err());
+    params.insert("kw".to_owned(), LtrJson::string("a \"quoted\" word"));
+    params.insert("b".to_owned(), LtrJson::f64(2.5));
+    let rendered =
+        quorix_plugins::render_mustache_checked(&tpl, &["kw".to_owned()], &params).expect("render");
+    assert_eq!(
+        rendered.get("match").and_then(|m| m.get_str("title")),
+        Some("a \"quoted\" word")
+    );
+    assert_eq!(rendered.get("boost").and_then(LtrJson::as_f64), Some(2.5));
+}

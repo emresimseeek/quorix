@@ -1045,6 +1045,48 @@ fn nested_match_groups(
     nested_match_groups_mode(q, segment, sec, analyzers, bm25, true, stats)
 }
 
+/// The documents of the block of `parent` that a `nested` query matches, with their scores.
+pub(crate) fn children_of(
+    q: &NestedQuery,
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    analyzers: &AnalyzerRegistry,
+    bm25: Bm25Params,
+    parent: u32,
+) -> QuorixResult<Vec<(u32, f32)>> {
+    let groups = nested_match_groups(q, segment, sec, analyzers, bm25, None)?;
+    Ok(groups
+        .into_iter()
+        .find(|(doc, _)| *doc == parent)
+        .map(|(_, children)| children)
+        .unwrap_or_default())
+}
+
+/// Join field of `doc_id`, and the relation of the parents of `child_type`.
+pub(crate) fn parts_of(
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    doc_id: u32,
+    child_type: &str,
+) -> QuorixResult<crate::explain_parts::JoinParts> {
+    let state = load_join_state(segment, sec)?;
+    let raw = state.values.get(&doc_id);
+    let parent_of_type = state
+        .values
+        .iter()
+        .filter(|(_, raw)| relation_of(raw) == child_type)
+        .find_map(|(doc, _)| state.parent_relation.get(doc).cloned());
+    Ok(crate::explain_parts::JoinParts {
+        relation: raw.map(|raw| relation_of(raw).to_owned()),
+        parent_relation: state.parent_relation.get(&doc_id).cloned(),
+        parent_id: raw
+            .and_then(|raw| raw.split_once(JOIN_RELATION_SEPARATOR))
+            .map(|(_, id)| id.to_owned()),
+        parent_of_type,
+        field: state.join_field.unwrap_or_default(),
+    })
+}
+
 /// Returns `parent -> [(child_doc, child_score)]` for a `has_child` query after applying
 /// relation filtering and `min_children` / `max_children`.
 fn has_child_match_groups(
@@ -1489,6 +1531,11 @@ fn inner_hit_owners<'q>(query: &'q Query, out: &mut Vec<(&'q Query, &'q InnerHit
         }
         Query::FunctionScore(f) => inner_hit_owners(&f.query, out),
         Query::ScriptScore(ss) => inner_hit_owners(&ss.query, out),
+        Query::Sltr(q) => {
+            for feature in q.model.features.iter().filter_map(|f| f.query.as_ref()) {
+                inner_hit_owners(feature, out);
+            }
+        }
         _ => {}
     }
 }

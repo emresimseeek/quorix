@@ -73,7 +73,11 @@ Answers are compared with a real OpenSearch 3.10.1 node; most requests match, so
 - the same `_id` written with two routings is one document, where OpenSearch keeps two when the routings lead to different shards
 - a `slice` on a field other than `_id` splits the whole index, not each shard, and `_cat/shards` shows the index document count on every shard
 - index files are Quorix segments, and JVM plugins do not load
-- Painless has no lambdas, and `histogram` aggregations cannot be sorted by a sub-aggregation
+- `histogram` aggregations cannot be sorted by a sub-aggregation
+- Painless leaves out Java classes that scripts rarely need: `Bidi`, `BreakIterator`, `Collator`, `Normalizer`, `AttributedString`,
+  `ChoiceFormat`, `MessageFormat`, `Currency`, `Formatter`, `DateTimeFormatterBuilder`, `ZoneRules`, `Spliterator`,
+  `Character.UnicodeBlock`, `Character.UnicodeScript`, `StackTraceElement`, and calendars other than ISO; texts of dates and
+  numbers know the English names and the signs of common locales
 - searches on indices of a remote cluster (`remote:index`) are refused
 
 Please report differences with the [compatibility label](https://github.com/emresimseeek/quorix/issues?q=label%3Acompatibility).

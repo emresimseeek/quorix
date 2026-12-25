@@ -496,7 +496,9 @@ impl<'de> QueryParser<'de> {
             "span_multi" => self.parse_span_root("span_multi", depth + 1)?,
             "span_containing" => self.parse_span_root("span_containing", depth + 1)?,
             "span_within" => self.parse_span_root("span_within", depth + 1)?,
-            "span_field_masking" => self.parse_span_root("span_field_masking", depth + 1)?,
+            "span_field_masking" | "field_masking_span" => {
+                self.parse_span_root("span_field_masking", depth + 1)?
+            }
             "bool" => self.parse_bool(depth + 1)?,
             "constant_score" => self.parse_constant_score(depth + 1)?,
             "boosting" => self.parse_boosting(depth + 1)?,
@@ -517,6 +519,7 @@ impl<'de> QueryParser<'de> {
             "hybrid" => self.parse_hybrid(depth + 1)?,
             "script" => self.parse_script_query()?,
             "script_score" => self.parse_script_score_query(depth + 1)?,
+            "sltr" => self.parse_sltr_query(depth + 1)?,
             "wrapper" => self.parse_wrapper(depth + 1)?,
             other => {
                 return Err(self.error(format!(
@@ -2778,11 +2781,7 @@ impl<'de> QueryParser<'de> {
             Some(b'"') => {
                 let s = self.read_string_after_quote()?;
                 if s == "now" {
-                    let ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis() as i64)
-                        .unwrap_or(0);
-                    return Ok(DistanceOrigin::DateMillis(ms));
+                    return Ok(DistanceOrigin::DateMillis(crate::moment::now_millis()));
                 }
                 // `distance_feature` parses its origin like the upper end of a range: a date
                 // without a time names the end of its period.
@@ -3685,6 +3684,51 @@ impl<'de> QueryParser<'de> {
             script: spec,
             boost,
         }))
+    }
+
+    fn parse_sltr_query(&mut self, depth: usize) -> QuorixResult<Query> {
+        let mut request = crate::sltr::SltrRequest::default();
+        let mut boost = 1.0_f32;
+        let mut name = None;
+        self.for_each_object_field(|this, key| {
+            match key {
+                "model" => request.model = Some(this.parse_string_or_scalar_as_string()?),
+                "featureset" => {
+                    request.featureset = Some(this.parse_string_or_scalar_as_string()?);
+                }
+                "store" => request.store = Some(this.parse_string_or_scalar_as_string()?),
+                "params" => {
+                    if this.peek_ws() != Some(b'{') {
+                        return Err(this.error("[sltr] failed to parse field [params]"));
+                    }
+                    request.params = Some(this.capture_raw_json_str(depth)?.to_owned());
+                }
+                "active_features" => {
+                    request.active_features =
+                        this.parse_string_array_or_single("sltr", "active_features")?;
+                }
+                // The feature values are not cached here, so both settings answer alike.
+                "cache" => {
+                    let flag = this
+                        .parse_bool_value()
+                        .map_err(|_| this.error("[sltr] failed to parse field [cache]"))?;
+                    request.cache = Some(flag);
+                }
+                "boost" => boost = this.parse_f32_finite("boost")?,
+                "_name" => name = Some(this.parse_string_or_scalar_as_string()?),
+                other => {
+                    return Err(this.error(format!("[sltr] query does not support [{other}]")));
+                }
+            }
+            Ok(())
+        })?;
+        if request.model.is_none() && request.featureset.is_none() {
+            return Err(self.error("Either [model] or [featureset] must be set."));
+        }
+        if request.params.is_none() {
+            return Err(self.error("Field [params] is mandatory."));
+        }
+        crate::sltr::resolve(request, boost, name).map(Query::Sltr)
     }
 
     fn parse_script_score_query(&mut self, depth: usize) -> QuorixResult<Query> {
@@ -5314,10 +5358,7 @@ pub(crate) fn eval_date_math_millis(
     };
 
     let mut ms = if anchor == "now" {
-        let dur = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?;
-        i64::try_from(dur.as_millis()).ok()?
+        crate::moment::now_millis()
     } else {
         format
             .and_then(|fmt| parse_date_with_format(anchor, fmt))
@@ -5998,8 +6039,26 @@ impl<'de> QueryParser<'de> {
                 }
             }
             first = false;
-            out.push(self.parse_span_object(depth, what)?);
+            let node = self.parse_span_object(depth, what)?;
+            self.check_no_span_boost(what, "clauses", &node)?;
+            out.push(node);
         }
+    }
+
+    /// Rejects non-default boost on nested span clauses, matching OpenSearch `SpanQueryBuilder`.
+    fn check_no_span_boost(
+        &self,
+        query_name: &str,
+        field_name: &str,
+        clause: &SpanQuery,
+    ) -> QuorixResult<()> {
+        let boost = clause.boost();
+        if boost != 1.0 {
+            return Err(self.error_at_prev(format!(
+                "{query_name} [{field_name}] as a nested span clause can't have non-default boost value [{boost:?}]"
+            )));
+        }
+        Ok(())
     }
 
     fn parse_span_body(&mut self, kind: &str, depth: usize) -> QuorixResult<SpanQuery> {
@@ -6013,7 +6072,7 @@ impl<'de> QueryParser<'de> {
             "span_multi" => self.parse_span_multi(depth),
             "span_containing" => self.parse_span_containing_within(depth, true),
             "span_within" => self.parse_span_containing_within(depth, false),
-            "span_field_masking" => self.parse_span_field_masking(depth),
+            "span_field_masking" | "field_masking_span" => self.parse_span_field_masking(depth),
             other => Err(self.error(format!("unknown span query [{other}]"))),
         }
     }
@@ -6140,11 +6199,15 @@ impl<'de> QueryParser<'de> {
         let mut boost = 1.0_f32;
         self.for_each_object_field(|p, key| match key {
             "include" => {
-                include = Some(p.parse_span_object(depth + 1, "span_not.include")?);
+                let node = p.parse_span_object(depth + 1, "span_not.include")?;
+                p.check_no_span_boost("span_not", "include", &node)?;
+                include = Some(node);
                 Ok(())
             }
             "exclude" => {
-                exclude = Some(p.parse_span_object(depth + 1, "span_not.exclude")?);
+                let node = p.parse_span_object(depth + 1, "span_not.exclude")?;
+                p.check_no_span_boost("span_not", "exclude", &node)?;
+                exclude = Some(node);
                 Ok(())
             }
             "dist" => {
@@ -6199,7 +6262,9 @@ impl<'de> QueryParser<'de> {
         let mut boost = 1.0_f32;
         self.for_each_object_field(|p, key| match key {
             "match" => {
-                inner = Some(p.parse_span_object(depth + 1, "span_first")?);
+                let node = p.parse_span_object(depth + 1, "span_first")?;
+                p.check_no_span_boost("span_first", "match", &node)?;
+                inner = Some(node);
                 Ok(())
             }
             "end" => {
@@ -6280,11 +6345,15 @@ impl<'de> QueryParser<'de> {
         let mut boost = 1.0_f32;
         self.for_each_object_field(|p, key| match key {
             "little" => {
-                little = Some(p.parse_span_object(depth + 1, name)?);
+                let node = p.parse_span_object(depth + 1, name)?;
+                p.check_no_span_boost(name, "little", &node)?;
+                little = Some(node);
                 Ok(())
             }
             "big" => {
-                big = Some(p.parse_span_object(depth + 1, name)?);
+                let node = p.parse_span_object(depth + 1, name)?;
+                p.check_no_span_boost(name, "big", &node)?;
+                big = Some(node);
                 Ok(())
             }
             "boost" => {
@@ -6317,7 +6386,9 @@ impl<'de> QueryParser<'de> {
         let mut boost = 1.0_f32;
         self.for_each_object_field(|p, key| match key {
             "query" => {
-                inner = Some(p.parse_span_object(depth + 1, "span_field_masking")?);
+                let node = p.parse_span_object(depth + 1, "span_field_masking")?;
+                p.check_no_span_boost("span_field_masking", "query", &node)?;
+                inner = Some(node);
                 Ok(())
             }
             "field" => {
@@ -7424,6 +7495,7 @@ const QUERY_NAMES: &[&str] = &[
     "dis_max",
     "distance_feature",
     "exists",
+    "field_masking_span",
     "function_score",
     "fuzzy",
     "geo_bounding_box",

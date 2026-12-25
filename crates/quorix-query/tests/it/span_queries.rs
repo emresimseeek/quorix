@@ -741,20 +741,19 @@ fn boost_canonical_eq_and_nesting_limits() {
 }
 
 #[test]
-fn nested_boost_ignored_but_root_boost_scales() {
+fn nested_boost_refused_and_root_boost_scales() {
     let seg = corpus();
     let base = run(&seg, &near(&format!("{QUICK},{FOX}"), 5, true));
-    let nested = run(
-        &seg,
-        &near(
-            &format!(r#"{QUICK},{{"span_term":{{"body":{{"value":"fox","boost":9.0}}}}}}"#),
-            5,
-            true,
-        ),
-    );
-    assert_eq!(
-        base, nested,
-        "nested boosts never affect the root SpanWeight"
+    let err = parse_query_dsl(&near(
+        &format!(r#"{QUICK},{{"span_term":{{"body":{{"value":"fox","boost":9.0}}}}}}"#),
+        5,
+        true,
+    ))
+    .expect_err("nested boost must be refused");
+    assert!(
+        err.to_string()
+            .contains("as a nested span clause can't have non-default boost value [9.0]"),
+        "{err}"
     );
     let root = run(
         &seg,
@@ -834,6 +833,100 @@ fn fls_and_dls_fail_closed() {
         .expect("execute");
     assert_eq!(res.hits.len(), 1);
     assert_eq!(res.hits[0].doc_id, 5);
+}
+
+#[test]
+fn field_masking_span_alias_security_and_scoring() {
+    let masked_alias = parse_query_dsl(
+        r#"{"field_masking_span":{"query":{"span_term":{"title":"fox"}},"field":"body","boost":2.0,"_name":"m1"}}"#,
+    )
+    .expect("parse field_masking_span");
+    let masked_pref = parse_query_dsl(
+        r#"{"span_field_masking":{"query":{"span_term":{"title":"fox"}},"field":"body","boost":2.0}}"#,
+    )
+    .expect("parse span_field_masking");
+    let Query::Span(a) = &masked_alias else {
+        panic!("expected span");
+    };
+    let Query::Span(b) = &masked_pref else {
+        panic!("expected span");
+    };
+    assert_eq!(a.field(), "body");
+    assert!(a.canonical_eq(b));
+    assert!(
+        parse_query_dsl(
+            r#"{"field_masking_span":{"query":{"span_term":{"title":"fox"}},"field":"body","bad":1}}"#
+        )
+        .is_err()
+    );
+
+    // Corpus where `body` is longer than `title`, so norms of `body` produce a lower score than
+    // norms of `title`.
+    let seg = build_segment(&[
+        TestDoc::new(&["a", "b", "c", "d", "e", "f", "g", "h"], &["fox"], "t1"),
+        TestDoc::new(&["quick", "brown", "fox"], &["fox"], "t2"),
+    ]);
+    let analyzers = AnalyzerRegistry::with_builtins();
+    let unrestricted = SecurityContext::unrestricted();
+    let masked_q = parse_query_dsl(
+        r#"{"field_masking_span":{"query":{"span_term":{"title":"fox"}},"field":"body"}}"#,
+    )
+    .expect("parse masked");
+    let raw_q = parse_query_dsl(r#"{"span_term":{"title":"fox"}}"#).expect("parse raw");
+    let masked_res = execute_query_on_segment(
+        &masked_q,
+        &seg,
+        &unrestricted,
+        &analyzers,
+        QueryExecOptions::default(),
+    )
+    .expect("exec masked");
+    let raw_res = execute_query_on_segment(
+        &raw_q,
+        &seg,
+        &unrestricted,
+        &analyzers,
+        QueryExecOptions::default(),
+    )
+    .expect("exec raw");
+    assert_eq!(masked_res.hits.len(), 2);
+    // Doc 0 has longer `body` (8 vs 3), so masking as `body` ranks doc 1 above doc 0.
+    let m0 = masked_res
+        .hits
+        .iter()
+        .find(|h| h.doc_id == 0)
+        .unwrap()
+        .score;
+    let m1 = masked_res
+        .hits
+        .iter()
+        .find(|h| h.doc_id == 1)
+        .unwrap()
+        .score;
+    assert!(
+        m1 > m0,
+        "expected masked body norms to rank doc 1 higher: {m0} vs {m1}"
+    );
+    let r0 = raw_res.hits.iter().find(|h| h.doc_id == 0).unwrap().score;
+    assert_ne!(m0, r0, "masked score must use body norms, not title norms");
+
+    // Denying either the inner field or the masked field returns no match.
+    for denied in ["title", "body"] {
+        let fls =
+            SecurityContext::unrestricted().with_fls(FlsPolicy::Exclude(vec![denied.to_owned()]));
+        let res = execute_query_on_segment(
+            &masked_q,
+            &seg,
+            &fls,
+            &analyzers,
+            QueryExecOptions::default(),
+        )
+        .expect("exec fls");
+        assert!(
+            res.hits.is_empty(),
+            "denying {denied} must return 0 hits for field_masking_span"
+        );
+    }
 }
 
 #[test]

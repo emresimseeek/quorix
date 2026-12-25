@@ -14,10 +14,11 @@ use hyper::{Response, StatusCode};
 use quorix_common::{QuorixError, QuorixResult};
 use quorix_index::render_mapping_json;
 use quorix_search::ScoreExplanation;
+use quorix_search::response::ExactNumber;
 
 use crate::engine::SingleNodeEngine;
 use crate::indices_ops::FieldCapEntry;
-use crate::json_out::{write_bool, write_f32, write_json_str, write_key, write_u64};
+use crate::json_out::{write_bool, write_f32, write_f64, write_json_str, write_key, write_u64};
 use crate::sax::{DocArenaPool, parse_document_dedup};
 use crate::server::{FullBytesBody, HttpRequestContext, json_response};
 
@@ -126,10 +127,10 @@ fn write_ack_with_index(index: &str) -> Vec<u8> {
 
 fn write_explanation(out: &mut Vec<u8>, exp: &ScoreExplanation) {
     out.extend_from_slice(b"{\"value\":");
-    if exp.is_count() {
-        write_u64(out, exp.value as u64);
-    } else {
-        write_f32(out, exp.value);
+    match exp.exact {
+        Some(ExactNumber::Long(value)) => out.extend_from_slice(value.to_string().as_bytes()),
+        Some(ExactNumber::Double(value)) => write_f64(out, value),
+        None => write_f32(out, exp.value),
     }
     out.extend_from_slice(b",\"description\":");
     write_json_str(out, &exp.description);
@@ -406,11 +407,12 @@ async fn op_forcemerge(
     let eng = Arc::clone(engine);
     let work = move || -> QuorixResult<serde_json::Value> {
         let state = eng.metadata_store().current_state();
-        let targets = quorix_index::resolve_indices_with(&state, expr.as_deref(), &opts)?;
+        let mut targets = quorix_index::resolve_indices_with(&state, expr.as_deref(), &opts)?;
+        crate::cluster_view::ClusterView::of(&eng).retain_held(&mut targets);
         eng.forcemerge_indices(&targets, max_num_segments, only_expunge_deletes, flush)?;
-        let counts = crate::cluster_view::ClusterView::of(&eng)
-            .health(Some(&targets))
-            .counts;
+        let view = crate::cluster_view::ClusterView::of(&eng);
+        view.retain_counted(&mut targets);
+        let counts = view.health(Some(&targets)).counts;
         let (total, ok) = if primary_only {
             (counts.active_primary, counts.active_primary)
         } else {
@@ -453,7 +455,8 @@ async fn op_clear_cache(
     let expr = ctx.matched.param("index").map(str::to_owned);
     let eng = Arc::clone(engine);
     let total = blocking(move || {
-        let targets = eng.resolve_indices(expr.as_deref(), false, true)?;
+        let mut targets = eng.resolve_indices(expr.as_deref(), false, true)?;
+        crate::cluster_view::ClusterView::of(&eng).retain_held(&mut targets);
         eng.clear_cache(&targets)
     })
     .await?;
@@ -502,7 +505,9 @@ async fn op_recovery(
     let expr = ctx.matched.param("index").map(str::to_owned);
     let eng = Arc::clone(engine);
     let infos = blocking(move || {
-        let targets = eng.resolve_indices(expr.as_deref(), false, true)?;
+        let mut targets = eng.resolve_indices(expr.as_deref(), false, true)?;
+        // The nodes that hold the other indices answer for those.
+        crate::cluster_view::ClusterView::of(&eng).retain_held(&mut targets);
         eng.recovery_info(&targets)
     })
     .await?;
@@ -524,11 +529,6 @@ async fn op_recovery(
         let Some(index) = view.index(&info.index) else {
             continue;
         };
-        let primary_node = index
-            .allocation
-            .primary
-            .as_ref()
-            .and_then(|id| view.node(id));
         let mut first = true;
         let mut body = Vec::new();
         for routing in &index.routing {
@@ -543,8 +543,9 @@ async fn op_recovery(
                 body.push(b',');
             }
             first = false;
-            let peer = !routing.primary && primary_node.is_some();
-            let restored = if routing.primary {
+            let source = crate::cluster_report::copy_source(&view, index, routing);
+            let peer = source.is_some();
+            let restored = if routing.primary && !peer {
                 engine
                     .get_index_metadata(&info.index)
                     .ok()
@@ -605,7 +606,7 @@ async fn op_recovery(
             body.extend_from_slice(
                 format!(",\"total_time_in_millis\":{took},\"source\":").as_bytes(),
             );
-            match (&restored, primary_node.filter(|_| peer)) {
+            match (&restored, source) {
                 (Some(note), _) => body.extend_from_slice(
                     serde_json::json!({
                         "repository": note.repository,
@@ -734,10 +735,12 @@ async fn op_segments(
     );
     let eng = Arc::clone(engine);
     let infos = blocking(move || {
-        let targets = eng
+        let mut targets = eng
             .resolve_search_targets(expr.as_deref(), ignore_unavailable, allow_no_indices)?
             .indices;
         none_matched(&targets, expr.as_deref(), allow_no_indices)?;
+        // The nodes that hold the other indices answer for those.
+        crate::cluster_view::ClusterView::of(&eng).retain_held(&mut targets);
         eng.segments_info(&targets)
     })
     .await?;
@@ -1244,9 +1247,10 @@ async fn op_validate_query(
     crate::validate_query::require_query(ctx)?;
     let query_dsl = crate::validate_query::read_query(ctx);
     let eng = Arc::clone(engine);
+    let sec = ctx.security_context.clone();
     let res = blocking(move || {
         let targets = eng.resolve_indices(expr.as_deref(), false, true)?;
-        Ok(eng.validate_query(&targets, &query_dsl, explain, rewrite, all_shards))
+        Ok(eng.validate_query(&targets, &query_dsl, explain, rewrite, all_shards, &sec))
     })
     .await?;
     let mut out = Vec::with_capacity(256);
@@ -1386,11 +1390,12 @@ async fn op_upgrade(
     let eng = Arc::clone(engine);
     let (infos, counts) = blocking(move || {
         let state = eng.metadata_store().current_state();
-        let targets = quorix_index::resolve_indices_with(&state, expr.as_deref(), &opts)?;
+        let mut targets = quorix_index::resolve_indices_with(&state, expr.as_deref(), &opts)?;
+        let view = crate::cluster_view::ClusterView::of(&eng);
+        view.retain_held(&mut targets);
         let infos = eng.upgrade_info(&targets)?;
-        let counts = crate::cluster_view::ClusterView::of(&eng)
-            .health(Some(&targets))
-            .counts;
+        view.retain_counted(&mut targets);
+        let counts = view.health(Some(&targets)).counts;
         Ok((infos, counts))
     })
     .await?;
@@ -1425,7 +1430,8 @@ async fn op_get_upgrade(
     let expr = ctx.matched.param("index").map(str::to_owned);
     let eng = Arc::clone(engine);
     let infos = blocking(move || {
-        let targets = eng.resolve_indices(expr.as_deref(), false, true)?;
+        let mut targets = eng.resolve_indices(expr.as_deref(), false, true)?;
+        crate::cluster_view::ClusterView::of(&eng).retain_held(&mut targets);
         eng.upgrade_info(&targets)
     })
     .await?;

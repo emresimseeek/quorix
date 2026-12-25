@@ -150,22 +150,47 @@ impl Serialize for FieldValue {
 pub struct ScoreExplanation {
     /// Numeric value computed at this node.
     pub value: f32,
+    /// The value where Lucene explains a `long` or a `double`.
+    pub exact: Option<ExactNumber>,
     /// Human-readable description of the scoring component.
     pub description: String,
     /// Child contribution nodes.
     pub details: Vec<ScoreExplanation>,
 }
 
+/// A number that a `float` cannot hold.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum ExactNumber {
+    /// A count, a date or a distance, printed without a fraction.
+    Long(i64),
+    /// A number with full precision.
+    Double(f64),
+}
+
 impl ScoreExplanation {
-    /// Whether the value is a count Lucene explains as a `long` (document frequency and
-    /// document count), which is printed without a fraction.
+    /// A node with a `float` value.
     #[must_use]
-    pub fn is_count(&self) -> bool {
-        self.description
-            .starts_with("n, number of documents containing term")
-            || self
-                .description
-                .starts_with("N, total number of documents with field")
+    pub fn new(value: f32, description: impl Into<String>, details: Vec<Self>) -> Self {
+        Self {
+            value,
+            exact: None,
+            description: description.into(),
+            details,
+        }
+    }
+
+    /// A node without details whose value is no `float`.
+    #[must_use]
+    pub fn exact(number: ExactNumber, description: impl Into<String>) -> Self {
+        let value = match number {
+            ExactNumber::Long(v) => v as f32,
+            ExactNumber::Double(v) => v as f32,
+        };
+        Self {
+            exact: Some(number),
+            ..Self::new(value, description, Vec::new())
+        }
     }
 }
 
@@ -173,10 +198,9 @@ impl Serialize for ScoreExplanation {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
         let mut st = serializer.serialize_struct("ScoreExplanation", 3)?;
-        if self.is_count() {
-            st.serialize_field("value", &(self.value as u64))?;
-        } else {
-            st.serialize_field("value", &self.value)?;
+        match &self.exact {
+            Some(number) => st.serialize_field("value", number)?,
+            None => st.serialize_field("value", &self.value)?,
         }
         st.serialize_field("description", &self.description)?;
         st.serialize_field("details", &self.details)?;

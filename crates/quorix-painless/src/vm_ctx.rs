@@ -189,7 +189,7 @@ pub struct ScriptHelperVtable {
     /// Constructs an allowlisted object.
     pub new_object: extern "C" fn(*mut ScriptVmCtx, u32, *const u64, u32) -> i32,
     /// Allocates a zero-filled array of the requested length.
-    pub new_array_size: extern "C" fn(*mut ScriptVmCtx, i32) -> i32,
+    pub new_array_size: extern "C" fn(*mut ScriptVmCtx, i32, i32) -> i32,
     /// Evaluates a runtime `instanceof` test.
     pub instance_of: extern "C" fn(*mut ScriptVmCtx, u64, u64, u32) -> i32,
     /// Returns the number of elements yielded by an iterable value.

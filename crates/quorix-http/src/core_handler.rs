@@ -7,6 +7,11 @@
 //! fallback handler (the admin handler wraps this handler and supplies `indices` / `_cat` / `_cluster` /
 //! `_nodes`); the default fallback answers `501 not_implemented_exception`.
 
+mod steps;
+
+pub(crate) use steps::HeldSearch;
+pub use steps::{InnerSearch, Plan, Rendered, plan};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,7 +24,7 @@ use quorix_common::{
     RootCause, SecurityContext,
 };
 use quorix_index::{ConcurrencyCheck, VersionType};
-use quorix_query::{Query, RangeBound, RangeValue};
+use quorix_query::{Query, RangeBound, RangeValue, moment};
 use quorix_search::{SearchRequest, SourceFilter, SourceProjector};
 
 use crate::doc_reads::{
@@ -700,8 +705,13 @@ impl<F> CoreHttpHandler<F> {
         };
         let engine = Arc::clone(&self.engine);
         let sec = ctx.security_context.clone();
+        let step = steps::Step::of(&self.engine, &ctx.headers);
         let result = blocking(move || {
             let mut out = Vec::with_capacity(1024);
+            if let Some(step) = step {
+                step.run(&engine, expr.as_deref(), &payload, &params, &sec, &mut out)?;
+                return Ok(out);
+            }
             run_search(
                 &engine,
                 expr.as_deref(),
@@ -743,10 +753,17 @@ impl<F> CoreHttpHandler<F> {
             let mut resolved = engine.resolve_search_targets(expr.as_deref(), ignore, allow)?;
             engine.restrict_search_routing(&mut resolved, expr.as_deref(), &params)?;
             let mut parsed =
-                parse_count_request_with_limit(&payload, &params, engine.bool_max_clause_count())?;
+                quorix_query::sltr::scoped(crate::ltr_sltr::resolver_for(&engine, &sec), || {
+                    parse_count_request_with_limit(
+                        &payload,
+                        &params,
+                        engine.bool_max_clause_count(),
+                    )
+                })?;
             if parsed.request.timeout.is_none() && !params.contains_key("timeout") {
                 parsed.request.timeout = engine.default_search_timeout();
             }
+            let unassigned = resolved.unassigned_shards;
             let scope = Arc::new(engine.open_search_scope(resolved)?);
             let (scope, sec) = engine.scope_for_user(scope, &sec)?;
             if let Some(fields) = engine.index_default_fields(&scope.indices) {
@@ -763,7 +780,7 @@ impl<F> CoreHttpHandler<F> {
                 result.terminated_early = true;
             }
             let mut out = Vec::with_capacity(96);
-            write_count_response(&mut out, &result);
+            write_count_response(&mut out, &result, unassigned);
             Ok(out)
         })
         .await?;
@@ -1246,6 +1263,7 @@ fn suggest_only_result(took: Duration, shards_total: u32) -> crate::engine::Engi
         failures: Vec::new(),
         shards_skipped: 0,
         num_reduce_phases: 1,
+        shards_unavailable: 0,
     }
 }
 
@@ -1630,6 +1648,21 @@ pub(crate) fn check_indices(
     scroll: bool,
     allow_partial: bool,
 ) -> QuorixResult<(Vec<usize>, Vec<quorix_common::ShardSearchFailure>)> {
+    let (kept, failures) = probe_indices(engine, indices, parsed, request, scroll)?;
+    if !failures.is_empty() && (kept.is_empty() || !allow_partial) {
+        return Err(crate::engine::failed_phase(indices.len(), failures));
+    }
+    Ok((kept, failures))
+}
+
+/// [`check_indices`] without the rule that decides whether the failures end the search.
+fn probe_indices(
+    engine: &SingleNodeEngine,
+    indices: &[String],
+    parsed: &ParsedSearch,
+    request: &SearchRequest,
+    scroll: bool,
+) -> QuorixResult<(Vec<usize>, Vec<quorix_common::ShardSearchFailure>)> {
     let mut kept = Vec::with_capacity(indices.len());
     let mut failures = Vec::new();
     for (position, index) in indices.iter().enumerate() {
@@ -1648,9 +1681,6 @@ pub(crate) fn check_indices(
             }
             Err(err) => failures.push(engine.shard_failure(index, err)),
         }
-    }
-    if !failures.is_empty() && (kept.is_empty() || !allow_partial) {
-        return Err(crate::engine::failed_phase(indices.len(), failures));
     }
     Ok((kept, failures))
 }
@@ -1708,6 +1738,18 @@ pub(crate) fn hit_request(parsed: &ParsedSearch) -> SearchRequest {
     request
 }
 
+/// Runs `search` and counts its time as the query phase when no part of it did.
+fn run_as_query<T>(engine: &SingleNodeEngine, search: impl FnOnce() -> T) -> T {
+    use crate::request_phases::{Phase, add, spent};
+    let before = spent(Phase::Query);
+    let started = Instant::now();
+    let result = search();
+    if spent(Phase::Query) == before {
+        add(engine.request_stats(), Phase::Query, started.elapsed());
+    }
+    result
+}
+
 /// Leaves the result of a query phase as it is.
 fn keep_result(_: &mut crate::engine::EngineSearchResult) -> QuorixResult<()> {
     Ok(())
@@ -1752,10 +1794,9 @@ impl SearchRun<'_> {
             engine,
             scope,
             parsed,
-            named_queries,
-            named_scores,
             sec,
             allow_partial,
+            ..
         } = *self;
         let started_with = engine.shard_total_of(&scope.resolved);
         engine.require_embedding_provider(&request.query)?;
@@ -1767,65 +1808,113 @@ impl SearchRun<'_> {
             scope: kept_scope,
             kept,
             failures,
-        } = engine.run_partial(scope, allow_partial, |scope| {
-            engine.search_scope_with_aggs(
-                scope,
-                request,
-                aggs,
-                parsed.post_filter.as_ref(),
-                sec,
-                scroll,
-            )
+        } = run_as_query(engine, || {
+            engine.run_partial(scope, allow_partial, |scope| {
+                engine.search_scope_with_aggs(
+                    scope,
+                    request,
+                    aggs,
+                    parsed.post_filter.as_ref(),
+                    sec,
+                    scroll,
+                )
+            })
         })?;
         result.failures = failures;
         result.shards_total = started_with;
-        let scope = &kept_scope;
-        let fetch_started = std::time::Instant::now();
-        let run = SearchRun { scope, ..*self };
         let last_sort_values = result.response.hits.last().map(|h| h.sort.clone());
         for hit in &mut result.response.hits {
             hit.sort.truncate(request.sort.len());
         }
+        let run = SearchRun {
+            scope: &kept_scope,
+            ..*self
+        };
         if let Some(limit) = parsed.terminate_after.filter(|&limit| limit > 0) {
             run.terminate_after(request, limit, &mut result)?;
         }
-        if let Some(names) = request.stored_fields.as_deref() {
-            crate::stored_hit_fields::populate(scope, names, &mut result)
-                .map_err(|err| run.fetch_failed(err))?;
-        }
-        after_query(&mut result)?;
+        run.decorate(request, &mut result, after_query)?;
+        Ok(SearchPage {
+            result,
+            last_sort_values,
+            scope: kept_scope,
+            kept,
+        })
+    }
 
-        normalize_sort_values_and_order(engine, scope, &request.sort, &mut result);
+    /// Adds to the hits of `result` everything the request asks to see with them.
+    fn decorate(
+        &self,
+        request: &SearchRequest,
+        result: &mut crate::engine::EngineSearchResult,
+        after_query: impl FnOnce(&mut crate::engine::EngineSearchResult) -> QuorixResult<()>,
+    ) -> QuorixResult<()> {
+        let &SearchRun {
+            engine,
+            scope,
+            parsed,
+            named_queries,
+            named_scores,
+            sec,
+            ..
+        } = self;
+        let fetch_started = std::time::Instant::now();
+        if let Some(names) = request.stored_fields.as_deref() {
+            crate::stored_hit_fields::populate(scope, names, result)
+                .map_err(|err| self.fetch_failed(err))?;
+        }
+        after_query(result)?;
+
+        normalize_sort_values_and_order(engine, scope, &request.sort, result);
         if quorix_query::joining::query_has_inner_hits(&request.query) {
             engine
-                .populate_inner_hits(scope, &request.query, &mut result, sec)
-                .map_err(|err| run.fetch_failed(err))?;
+                .populate_inner_hits(scope, &request.query, result, sec)
+                .map_err(|err| self.fetch_failed(err))?;
         }
-        engine.populate_ignored_metadata(scope, &mut result, sec);
-        crate::join_field::populate_routing(scope, &mut result, sec);
+        engine.populate_ignored_metadata(scope, result, sec);
+        crate::join_field::populate_routing(scope, result, sec);
         if !parsed.fetch_fields.is_empty() {
             let skip = request.derived.keys().map(String::as_str).collect();
-            crate::fetch_fields::populate(scope, &parsed.fetch_fields, &skip, &mut result, sec)
-                .map_err(|err| run.fetch_failed(err))?;
+            crate::fetch_fields::populate(scope, &parsed.fetch_fields, &skip, result, sec)
+                .map_err(|err| self.fetch_failed(err))?;
             crate::derived_overlay::populate_fields(
                 scope,
                 &parsed.fetch_fields,
                 &request.derived,
-                &mut result,
+                result,
                 sec,
             )
-            .map_err(|err| run.fetch_failed(err))?;
+            .map_err(|err| self.fetch_failed(err))?;
         }
         engine
-            .populate_matched_queries(scope, named_queries, named_scores, &mut result, sec)
-            .map_err(|err| run.fetch_failed(err))?;
+            .populate_matched_queries(scope, named_queries, named_scores, result, sec)
+            .map_err(|err| self.fetch_failed(err))?;
+        if !parsed.ltr_log_specs.is_empty() {
+            crate::ltr_sltr::populate_ltr_logs(
+                engine,
+                scope,
+                &parsed.ltr_log_specs,
+                request,
+                &parsed.sltr_queries,
+                result,
+                sec,
+            )
+            .map_err(|err| self.fetch_failed(err))?;
+        }
         let hit_count = result.response.hits.len();
         if result.hit_extras.len() < hit_count {
             result.hit_extras.resize_with(hit_count, || None);
         }
+        let mut expanding = std::time::Duration::ZERO;
         if let Some(collapse) = &parsed.collapse {
-            run.expand_groups(request, collapse, &mut result)
-                .map_err(|err| run.fetch_failed(err))?;
+            let started = Instant::now();
+            crate::request_phases::run(
+                engine.request_stats(),
+                crate::request_phases::Phase::Expand,
+                || self.expand_groups(request, collapse, result),
+            )
+            .map_err(|err| self.fetch_failed(err))?;
+            expanding = started.elapsed();
         }
         if let Some(highlight) = &parsed.highlight {
             let highlight_fields: Vec<String> = highlight.fields.keys().cloned().collect();
@@ -1836,7 +1925,7 @@ impl SearchRun<'_> {
                 &result.response.hits,
                 sec,
             )
-            .map_err(|err| run.fetch_failed(err))?;
+            .map_err(|err| self.fetch_failed(err))?;
             let highlights = compute_highlights(
                 engine,
                 highlight,
@@ -1845,7 +1934,7 @@ impl SearchRun<'_> {
                 &derived_sources,
                 sec,
             )
-            .map_err(|err| run.fetch_failed(err))?;
+            .map_err(|err| self.fetch_failed(err))?;
             for (slot, extra) in result.hit_extras.iter_mut().zip(highlights) {
                 if let Some(extra) = extra {
                     slot.get_or_insert_with(serde_json::Map::new).extend(extra);
@@ -1892,18 +1981,18 @@ impl SearchRun<'_> {
             .stored_fields
             .as_deref()
             .is_some_and(|sf| sf.len() == 1 && sf[0] == "_none_");
+        crate::request_phases::add(
+            engine.request_stats(),
+            crate::request_phases::Phase::Fetch,
+            fetch_started.elapsed().saturating_sub(expanding),
+        );
         if hit_count > 0 {
             let took = fetch_started.elapsed();
             for shard in &scope.snapshot.shards {
                 shard.stats.on_fetch(took, &scope.stats_groups);
             }
         }
-        Ok(SearchPage {
-            result,
-            last_sort_values,
-            scope: kept_scope,
-            kept,
-        })
+        Ok(())
     }
 
     /// The error of a failure while the hits of the search were read: the shard failed in the
@@ -2322,10 +2411,13 @@ struct ScrollState {
     suggest_json: Option<String>,
     /// Indices of the search, with the ones that failed when it started.
     shards_total: u32,
+    shards_unavailable: u32,
     failures: Vec<quorix_common::ShardSearchFailure>,
     created: Instant,
     /// Set once the context is registered; one that was refused is not a scroll.
     registered: Arc<std::sync::atomic::AtomicBool>,
+    /// Set when the node that asked merges this scroll with those of other nodes.
+    step: Option<steps::StepScroll>,
 }
 
 impl Drop for ScrollState {
@@ -2374,6 +2466,8 @@ pub(crate) fn run_scroll(
     let state = cursor
         .attachment
         .and_then(|a| a.downcast::<ScrollState>().ok())
+        // A part of a scroll over several nodes is read only by the step of its page.
+        .filter(|state| state.step.is_none())
         .ok_or_else(|| QuorixError::ResourceNotFound {
             resource_type: "scroll".to_owned(),
             resource_id: scroll_id.to_owned(),
@@ -2410,6 +2504,7 @@ pub(crate) fn run_scroll(
         result.response.total_hits = total;
     }
     result.shards_total = state.shards_total;
+    result.shards_unavailable = state.shards_unavailable;
     let page_failures = std::mem::take(&mut result.failures);
     result.failures.clone_from(&state.failures);
     result.failures.extend(page_failures);
@@ -2531,6 +2626,45 @@ pub(crate) fn run_search(
     out: &mut Vec<u8>,
     status: Option<u16>,
 ) -> QuorixResult<()> {
+    let running = engine.request_stats().begin(None);
+    let tell = match params.get("phase_took") {
+        Some(_) => param_bool(params, "phase_took", false)?,
+        None => engine.default_phase_took(),
+    };
+    let start = out.len();
+    let (result, spent) = crate::request_phases::collect(|| {
+        // The whole search sees one `now`.
+        moment::at(Some(moment::now_millis()), || {
+            run_search_as(engine, expr, body, params, sec, out, status, None)
+        })
+    });
+    result?;
+    running.finish();
+    if tell {
+        const BEFORE: &[u8] = b",\"timed_out\":";
+        if let Some(at) = out[start..]
+            .windows(BEFORE.len())
+            .position(|window| window == BEFORE)
+        {
+            let member = format!(",{}", crate::request_phases::phase_took(&spent));
+            out.splice(start + at..start + at, member.into_bytes());
+        }
+    }
+    Ok(())
+}
+
+/// [`run_search`], or with `step` only its query step over the indices that the step names.
+#[allow(clippy::too_many_arguments)]
+fn run_search_as(
+    engine: &SingleNodeEngine,
+    expr: Option<&str>,
+    body: &[u8],
+    params: &BTreeMap<String, String>,
+    sec: &SecurityContext,
+    out: &mut Vec<u8>,
+    status: Option<u16>,
+    step: Option<&steps::Asked<'_>>,
+) -> QuorixResult<()> {
     let ignore = param_bool(params, "ignore_unavailable", false)?;
     let allow = param_bool(params, "allow_no_indices", true)?;
     let dated = match expr {
@@ -2571,25 +2705,28 @@ pub(crate) fn run_search(
         Some(_) => b"{}",
         None => effective_body,
     };
-    let (mut parsed, shard_parse_error) = match parse_search_request_with_limit(
-        parsed_body,
-        params,
-        engine.bool_max_clause_count(),
-    ) {
-        Ok(parsed) => (
-            parsed,
-            missing_script.map(|id| QuorixError::ResourceNotFound {
-                resource_type: "script".to_owned(),
-                reason: format!("unable to find script [{id}] in cluster state"),
-                resource_id: id,
-            }),
-        ),
-        Err(err) if crate::query_param_errors::raised_on_shards(&err) => (
-            parse_search_request_with_limit(b"{}", params, engine.bool_max_clause_count())?,
-            Some(crate::query_param_errors::shard_failure(err)),
-        ),
-        Err(err) => return Err(err),
-    };
+    let (mut parsed, shard_parse_error) =
+        match quorix_query::sltr::scoped(crate::ltr_sltr::resolver_for(engine, sec), || {
+            parse_search_request_with_limit(parsed_body, params, engine.bool_max_clause_count())
+        }) {
+            Ok(parsed) => (
+                parsed,
+                missing_script.map(|id| QuorixError::ResourceNotFound {
+                    resource_type: "script".to_owned(),
+                    reason: format!("unable to find script [{id}] in cluster state"),
+                    resource_id: id,
+                }),
+            ),
+            Err(err @ QuorixError::QueryShard { .. }) => (
+                parse_search_request_with_limit(b"{}", params, engine.bool_max_clause_count())?,
+                Some(err),
+            ),
+            Err(err) if crate::query_param_errors::raised_on_shards(&err) => (
+                parse_search_request_with_limit(b"{}", params, engine.bool_max_clause_count())?,
+                Some(crate::query_param_errors::shard_failure(err)),
+            ),
+            Err(err) => return Err(err),
+        };
     // A search option that a shard refuses fails on the shards, after the indices are known.
     let options_error = match validate_search_options(&parsed, expr, params) {
         _ if shard_parse_error.is_some() => shard_parse_error,
@@ -2648,6 +2785,11 @@ pub(crate) fn run_search(
                 engine.resolve_search_targets_expanding(expr, ignore, allow, expand_closed)?;
             let mut resolved = engine.searchable_targets(resolved, sec)?;
             engine.restrict_search_routing(&mut resolved, expr, params)?;
+            if let Some(step) = step {
+                resolved
+                    .indices
+                    .retain(|name| step.message.indices.contains(name));
+            }
             let mut opened = engine.open_search_scope(resolved)?;
             opened.stats_groups = crate::stats_counters::search_stats_groups(effective_body);
             Arc::new(opened)
@@ -2683,14 +2825,19 @@ pub(crate) fn run_search(
         }
     }
     // Every index checks the request alone; the ones that fail are left out.
-    let (kept, mut failures) = check_indices(
-        engine,
-        &scope.indices,
-        &parsed,
-        &request,
-        scroll.is_some(),
-        allow_partial,
-    )?;
+    // A step with no index left still answers: the other nodes may have some.
+    let (kept, mut failures) = if step.is_some() && allow_partial {
+        probe_indices(engine, &scope.indices, &parsed, &request, scroll.is_some())?
+    } else {
+        check_indices(
+            engine,
+            &scope.indices,
+            &parsed,
+            &request,
+            scroll.is_some(),
+            allow_partial,
+        )?
+    };
     let (open_scope, scope) = if kept.len() == total_indices {
         (open_scope, scope)
     } else {
@@ -2707,6 +2854,26 @@ pub(crate) fn run_search(
         scroll.is_some(),
         &mut request,
     )?;
+
+    if let Some(step) = step {
+        return steps::query(
+            step,
+            &steps::Prepared {
+                engine,
+                open_scope: &open_scope,
+                scroll: scroll.map(String::as_str),
+                scope: &scope,
+                parsed: &parsed,
+                request: &request,
+                body: effective_body,
+                sec,
+                allow_partial,
+                total_shards,
+            },
+            failures,
+            out,
+        );
+    }
 
     // Suggest-only request: the suggesters run, no query phase does.
     if parsed.suggest_only
@@ -2758,6 +2925,7 @@ pub(crate) fn run_search(
         && failures.is_empty()
         && is_agg_or_count_only
         && request_cache_param_allows
+        && scope.resolved.unassigned_shards == 0
         && !request.explain
         && scroll.is_none()
         && request.pit.is_none()
@@ -2769,6 +2937,8 @@ pub(crate) fn run_search(
         // The answer of a rollup search is repaired after the search; the body that the cache
         // would key on is the rewritten one, which several searches share.
         && rollup.body.is_none()
+        && parsed.sltr_queries.is_empty()
+        && parsed.ltr_log_specs.is_empty()
         && sec.dls.is_unrestricted()
         && sec.fls.is_unrestricted()
         && sec.masking.is_empty();
@@ -2815,31 +2985,44 @@ pub(crate) fn run_search(
     }
 
     let search_started = Instant::now();
-    let named_queries = if effective_body.windows(7).any(|w| w == b"\"_name\"") {
+    let mut named_queries = if effective_body.windows(7).any(|w| w == b"\"_name\"") {
         extract_named_queries(effective_body)
     } else {
         Vec::new()
     };
+    for sltr in &parsed.sltr_queries {
+        if let Some(name) = &sltr.name
+            && !named_queries.iter().any(|(existing, _)| existing == name)
+        {
+            named_queries.push((name.clone(), Query::Sltr(sltr.clone())));
+        }
+    }
     let named_scores = params
         .get("include_named_queries_score")
         .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-    let can_match = crate::can_match::filter_scope(
-        engine,
-        &scope,
-        &crate::can_match::CanMatchInput {
-            query: &request.query,
-            aggs: parsed.aggs.as_ref(),
-            has_suggest: parsed.suggest.is_some(),
-            pre_filter_shard_size: params
-                .get("pre_filter_shard_size")
-                .and_then(|v| v.parse::<u32>().ok()),
-            total_shards,
-            dfs: request.dfs_statistics,
-            sort: &request.sort,
-            search_after: request.search_after.as_deref(),
-            omit_total: parsed.omit_total,
+    let can_match = crate::request_phases::run(
+        engine.request_stats(),
+        crate::request_phases::Phase::CanMatch,
+        || {
+            crate::can_match::filter_scope(
+                engine,
+                &scope,
+                &crate::can_match::CanMatchInput {
+                    query: &request.query,
+                    aggs: parsed.aggs.as_ref(),
+                    has_suggest: parsed.suggest.is_some(),
+                    pre_filter_shard_size: params
+                        .get("pre_filter_shard_size")
+                        .and_then(|v| v.parse::<u32>().ok()),
+                    total_shards,
+                    dfs: request.dfs_statistics,
+                    sort: &request.sort,
+                    search_after: request.search_after.as_deref(),
+                    omit_total: parsed.omit_total,
+                },
+                sec,
+            )
         },
-        sec,
     );
     let (open_scope, exec_scope) = if can_match.kept.len() == scope.indices.len() {
         (open_scope, Arc::clone(&scope))
@@ -2897,7 +3080,8 @@ pub(crate) fn run_search(
     };
     failures.append(&mut result.failures);
     result.failures = failures;
-    result.shards_total = total_shards;
+    result.shards_total = total_shards + scope.resolved.unassigned_shards;
+    result.shards_unavailable = scope.resolved.unassigned_shards;
     let batch = params
         .get("batched_reduce_size")
         .and_then(|v| v.parse::<usize>().ok())
@@ -2989,9 +3173,11 @@ pub(crate) fn run_search(
                     max_score: result.response.max_score,
                     suggest_json: result.suggest_json.clone(),
                     shards_total: result.shards_total,
+                    shards_unavailable: result.shards_unavailable,
                     failures: result.failures.clone(),
                     created: Instant::now(),
                     registered: Arc::clone(&registered),
+                    step: None,
                 })),
                 request: request.clone(),
             };

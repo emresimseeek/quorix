@@ -800,6 +800,8 @@ pub fn execute_query_to_bitset(
             field_stat_cache: HashMap::new(),
             term_stat_cache: HashMap::new(),
             seg_term_metas: std::mem::take(&mut shard_stats.seg_term_metas),
+            request: None,
+            only_doc: None,
         }
     } else {
         PreparedShardPlan::from_lowered(
@@ -1537,6 +1539,19 @@ fn collect_plan_stats(
             }
         }
         Query::Script(_) => {}
+        Query::Sltr(q) => {
+            for feature in q.model.features.iter().filter_map(|f| f.query.as_ref()) {
+                collect_plan_stats(
+                    feature,
+                    shard_stats,
+                    segments,
+                    sec,
+                    analyzers,
+                    field_stat_cache,
+                    cache,
+                )?;
+            }
+        }
         Query::ScriptScore(q) => {
             collect_plan_stats(
                 &q.query,
@@ -3022,6 +3037,24 @@ fn resolve_plan_node<'seg>(
                 }
             }
         }
+        Query::Sltr(q) => {
+            for feature in q.model.features.iter().filter_map(|f| f.query.as_ref()) {
+                resolve_plan_node(
+                    feature,
+                    segment,
+                    seg_ulid,
+                    sec,
+                    analyzers,
+                    true,
+                    term_stat_cache,
+                    seg_term_metas,
+                    bm25,
+                    analyzed_cache,
+                    term_memo,
+                    out,
+                )?;
+            }
+        }
         Query::ScriptScore(q) => {
             resolve_plan_node(
                 &q.query,
@@ -4126,6 +4159,15 @@ fn eval_query_window(
             ctx,
         ),
         Query::Script(q) => eval_script_query_window(
+            q,
+            base_doc,
+            active_mask,
+            needs_score,
+            out_mask,
+            out_scores,
+            ctx,
+        ),
+        Query::Sltr(q) => eval_sltr_window(
             q,
             base_doc,
             active_mask,
@@ -5647,6 +5689,63 @@ fn eval_knn_score_script_window(
         }
     }
     *out_mask = final_mask;
+    Ok(())
+}
+
+fn eval_sltr_window(
+    q: &crate::sltr::SltrQuery,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    needs_score: bool,
+    out_mask: &mut SelectionMask,
+    out_scores: &mut ScoreBuffer,
+    ctx: &mut ExecCtx<'_, '_>,
+) -> QuorixResult<()> {
+    // Every live document matches, whatever its features say.
+    let mut surviving = SelectionMask::new_empty();
+    eval_query_window(
+        &Query::MatchAll(crate::dsl::MatchAllQuery::default()),
+        base_doc,
+        active_mask,
+        false,
+        &mut surviving,
+        &mut ScoreBuffer::new(),
+        ctx,
+    )?;
+    if needs_score && !surviving.is_empty() {
+        let count = q.model.features.len();
+        // Unmatched features stay NaN so tree models can follow their `missing` branch
+        // while linear/RankLib models and `missing_as_zero` replace NaN with 0.0.
+        let mut values = vec![f32::NAN; MICRO_BATCH_DOCS * count];
+        for (at, feature) in q.model.features.iter().enumerate() {
+            if let Some(query) = &feature.query {
+                let mut matched = SelectionMask::new_empty();
+                let mut scores = ScoreBuffer::new();
+                eval_query_window(
+                    query,
+                    base_doc,
+                    &surviving,
+                    true,
+                    &mut matched,
+                    &mut scores,
+                    ctx,
+                )?;
+                matched.for_each_active(|rel| {
+                    values[usize::from(rel) * count + at] = scores.0[usize::from(rel)] * q.boost;
+                });
+            } else if let Some(expr) = &feature.derived {
+                surviving.for_each_active(|rel| {
+                    let row = usize::from(rel) * count;
+                    values[row + at] = expr.eval(&values[row..row + at]);
+                });
+            }
+        }
+        surviving.for_each_active(|rel| {
+            let row = usize::from(rel) * count;
+            out_scores.0[usize::from(rel)] += q.model.ranker.score(&values[row..row + count]);
+        });
+    }
+    *out_mask = surviving;
     Ok(())
 }
 
@@ -10000,7 +10099,14 @@ pub struct PreparedShardPlan {
     field_stat_cache: HashMap<String, ShardFieldStats>,
     term_stat_cache: HashMap<(String, Vec<u8>), (ShardFieldStats, u64)>,
     seg_term_metas: FastHashMap<SegTermMetaKey, Option<TermMeta>>,
+    /// The query before its lowering, kept for explanations.
+    request: Option<Box<Query>>,
+    /// The only document that is looked at, when there is one.
+    only_doc: Option<u32>,
 }
+
+type FieldStatCache = HashMap<String, ShardFieldStats>;
+type TermStatCache = HashMap<(String, Vec<u8>), (ShardFieldStats, u64)>;
 
 impl PreparedShardPlan {
     /// Optimizes `query` (when `options.enable_cbo` is `true`) and caches shard-level BM25
@@ -10076,6 +10182,8 @@ impl PreparedShardPlan {
             field_stat_cache,
             term_stat_cache,
             seg_term_metas,
+            request: None,
+            only_doc: None,
         })
     }
 
@@ -10089,6 +10197,78 @@ impl PreparedShardPlan {
     #[must_use]
     pub const fn bm25(&self) -> Bm25Params {
         self.bm25
+    }
+
+    /// Like [`Self::prepare`], with the clauses and boosts left where the request has them. The
+    /// explanation of a score is written from this form.
+    pub fn prepare_unfolded(
+        query: &Query,
+        segments: &[&dyn SegmentReader],
+        stats_segments: &[&dyn SegmentReader],
+        sec: &SecurityContext,
+        analyzers: &AnalyzerRegistry,
+        bm25: Bm25Params,
+    ) -> QuorixResult<Self> {
+        let mut shard_stats = ShardStatsView::from_segments(stats_segments, sec)
+            .with_similarity_from(segments, stats_segments);
+        shard_stats.bm25 = bm25;
+        let plan =
+            lower_multi_field_queries(query.clone(), &mut shard_stats, segments, sec, analyzers)?;
+        let mut plan = Self::from_lowered(plan, &mut shard_stats, segments, sec, analyzers, bm25)?;
+        plan.request = Some(Box::new(query.clone()));
+        Ok(plan)
+    }
+
+    /// The query that [`Self::prepare_unfolded`] was called with.
+    #[must_use]
+    pub fn requested_query(&self) -> &Query {
+        self.request.as_deref().unwrap_or(&self.plan)
+    }
+
+    /// Score of one clause of this plan for one document of `segment`, with the statistics of the
+    /// plan; `None` when the clause does not match.
+    pub fn score_clause(
+        &self,
+        clause: Query,
+        segment: &dyn SegmentReader,
+        doc_id: u32,
+        sec: &SecurityContext,
+        analyzers: &AnalyzerRegistry,
+    ) -> QuorixResult<Option<f32>> {
+        let single = Self {
+            plan: clause,
+            bm25: self.bm25,
+            field_stat_cache: self.field_stat_cache.clone(),
+            term_stat_cache: self.term_stat_cache.clone(),
+            seg_term_metas: self.seg_term_metas.clone(),
+            request: None,
+            only_doc: Some(doc_id),
+        };
+        let window = doc_id as usize / MICRO_BATCH_DOCS;
+        let rel = doc_id as usize % MICRO_BATCH_DOCS;
+        let mut found = None;
+        single.eval_segment_window_range_public(
+            segment,
+            0,
+            window,
+            window + 1,
+            sec,
+            analyzers,
+            &CancellationToken::new(),
+            true,
+            |_, mask, scores| {
+                if mask.is_set(rel) {
+                    found = Some(scores.0[rel]);
+                }
+                Ok(())
+            },
+        )?;
+        Ok(found)
+    }
+
+    /// Statistics of the fields and terms of this plan.
+    pub(crate) const fn statistics(&self) -> (&FieldStatCache, &TermStatCache) {
+        (&self.field_stat_cache, &self.term_stat_cache)
     }
 
     /// Returns the cached shard-level `(field_stats, doc_freq)` for `(field, term)`, if present.
@@ -10196,6 +10376,79 @@ impl PreparedShardPlan {
             None,
             on_window,
         )
+    }
+
+    /// Evaluates each feature of `sltr` for the requested `(segment_index, doc_id)` pairs.
+    /// Returns one `Vec<f32>` per doc in the order of `docs`, with `f32::NAN` for unmatched or
+    /// inactive features.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a feature query fails to prepare or execute.
+    pub fn eval_sltr_features(
+        sltr: &crate::sltr::SltrQuery,
+        segments: &[&dyn SegmentReader],
+        docs: &[(usize, u32)],
+        sec: &SecurityContext,
+        analyzers: &AnalyzerRegistry,
+        cancel: &CancellationToken,
+    ) -> QuorixResult<Vec<Vec<f32>>> {
+        let count = sltr.model.features.len();
+        let mut out = vec![vec![f32::NAN; count]; docs.len()];
+        if docs.is_empty() || count == 0 {
+            return Ok(out);
+        }
+        let mut windows: std::collections::BTreeMap<(usize, usize), Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (pos, &(seg_idx, doc_id)) in docs.iter().enumerate() {
+            windows
+                .entry((seg_idx, doc_id as usize / MICRO_BATCH_DOCS))
+                .or_default()
+                .push(pos);
+        }
+        for (at, feature) in sltr.model.features.iter().enumerate() {
+            if let Some(query) = &feature.query {
+                let plan = PreparedShardPlan::prepare(
+                    query,
+                    segments,
+                    sec,
+                    analyzers,
+                    QueryExecOptions::default(),
+                )?;
+                for ((seg_idx, win), positions) in &windows {
+                    let Some(segment) = segments.get(*seg_idx) else {
+                        continue;
+                    };
+                    plan.eval_segment_window_range_public(
+                        *segment,
+                        *seg_idx,
+                        *win,
+                        *win + 1,
+                        sec,
+                        analyzers,
+                        cancel,
+                        true,
+                        |base_doc, mask, scores| {
+                            for &pos in positions {
+                                let doc_id = docs[pos].1;
+                                if let Some(rel) = doc_id.checked_sub(base_doc)
+                                    && (rel as usize) < MICRO_BATCH_DOCS
+                                    && mask.is_set(rel as usize)
+                                {
+                                    out[pos][at] = scores.0[rel as usize] * sltr.boost;
+                                }
+                            }
+                            Ok(())
+                        },
+                    )?;
+                }
+            } else if let Some(expr) = &feature.derived {
+                for row in &mut out {
+                    row[at] = expr.eval(&row[..at]);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Like [`Self::eval_segment_window_range_public`], but `window_gate` is consulted with the
@@ -10362,6 +10615,14 @@ impl PreparedShardPlan {
             let active_live = live_mask.fill_from_effective_live_docs(&live_docs, base_doc);
             if active_live > 0 {
                 live_mask.and_assign(&valid_tail_mask(valid));
+                // A script must not fail on a document that nobody asked for.
+                if let Some(doc) = self.only_doc {
+                    let mut one = SelectionMask::new_empty();
+                    if doc as usize / MICRO_BATCH_DOCS == win_idx {
+                        one.set(doc as usize % MICRO_BATCH_DOCS);
+                    }
+                    live_mask.and_assign(&one);
+                }
                 if !live_mask.is_empty() {
                     out_mask.clear_all();
                     let mut ctx = ExecCtx {

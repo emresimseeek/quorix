@@ -22,6 +22,7 @@ use crate::ir::{
 };
 use crate::token::Span;
 use crate::typecheck::{IntoScript, compile_to_ir};
+use crate::value::DefValue;
 
 /// Sentinel jump target meaning "no target" for optional handler destinations.
 pub const NO_TARGET: u32 = u32::MAX;
@@ -491,12 +492,14 @@ pub enum Instruction {
         /// Value register.
         value: u16,
     },
-    /// Allocate a new array (represented as an arena list of nulls).
+    /// Allocate a new array (represented as an arena list).
     NewArray {
         /// Destination register.
         dst: u16,
         /// Size register (integral).
         size: u16,
+        /// Value of every element.
+        fill: DefValue,
     },
     /// Construct an allowlisted object (`ArrayList`, `HashMap`, `Exception`, ...).
     NewObject {
@@ -635,6 +638,8 @@ pub struct CompiledBytecode {
     pub context: ScriptContext,
     /// Inferred script result type, when statically known.
     pub result_type: Option<PainlessType>,
+    /// Whether the script uses members of the text tables of the allowlist.
+    pub extended: bool,
 }
 
 impl CompiledBytecode {
@@ -833,6 +838,7 @@ impl<'a> Compiler<'a> {
             method_refs: self.pool.method_refs,
             context: ir.context,
             result_type: ir.result_type.clone(),
+            extended: ir.extended,
         })
     }
 }
@@ -1364,9 +1370,7 @@ impl<'a, 'p> Lowering<'a, 'p> {
             let end_jump = self.emit_jump_placeholder(|target| Instruction::Jump { target });
             let catch_pc = self.current_pc();
             self.patch_jump(handler, catch_pc);
-            if let Some(catch) = catches.first() {
-                self.compile_catch_clause(catch, exc_reg)?;
-            }
+            self.compile_catches(catches, exc_reg)?;
             let end = self.current_pc();
             self.patch_jump(end_jump, end);
             return Ok(());
@@ -1392,9 +1396,7 @@ impl<'a, 'p> Lowering<'a, 'p> {
         let normal_jump = self.emit_jump_placeholder(|target| Instruction::Jump { target });
         let catch_pc = self.current_pc();
         self.patch_jump(inner_handler, catch_pc);
-        if let Some(catch) = catches.first() {
-            self.compile_catch_clause(catch, inner_exc_reg)?;
-        }
+        self.compile_catches(catches, inner_exc_reg)?;
         self.emit(Instruction::PopHandler);
         let catch_done_jump = self.emit_jump_placeholder(|target| Instruction::Jump { target });
         let finally_error_pc = self.current_pc();
@@ -1405,6 +1407,45 @@ impl<'a, 'p> Lowering<'a, 'p> {
         self.patch_jump(normal_jump, finally_normal_pc);
         self.patch_jump(catch_done_jump, finally_normal_pc);
         self.compile_typed_block(finally)?;
+        Ok(())
+    }
+
+    /// Runs the first clause that names the class of the exception or a class above it; an
+    /// exception without a clause goes on to the next handler.
+    fn compile_catches(&mut self, catches: &[TypedCatchClause], exc_reg: u16) -> CompileResult<()> {
+        let mut done = Vec::new();
+        for catch in catches {
+            let mut matched = Vec::new();
+            for class in &catch.exception_types {
+                let cond = self.alloc_reg(catch.span)?;
+                let type_name = self.intern_str(&class.name);
+                self.emit(Instruction::InstanceOf {
+                    dst: cond,
+                    src: exc_reg,
+                    type_name,
+                });
+                matched.push(
+                    self.emit_jump_placeholder(|target| Instruction::JumpIfTrue {
+                        condition: cond,
+                        target,
+                    }),
+                );
+            }
+            let next = self.emit_jump_placeholder(|target| Instruction::Jump { target });
+            let body = self.current_pc();
+            for jump in matched {
+                self.patch_jump(jump, body);
+            }
+            self.compile_catch_clause(catch, exc_reg)?;
+            done.push(self.emit_jump_placeholder(|target| Instruction::Jump { target }));
+            let after = self.current_pc();
+            self.patch_jump(next, after);
+        }
+        self.emit(Instruction::Rethrow { value: exc_reg });
+        let end = self.current_pc();
+        for jump in done {
+            self.patch_jump(jump, end);
+        }
         Ok(())
     }
 
@@ -1669,7 +1710,10 @@ impl<'a, 'p> Lowering<'a, 'p> {
                 Ok(dst)
             }
             TypedExprKind::NewArray {
-                size, initializer, ..
+                size,
+                initializer,
+                element_ty,
+                ..
             } => {
                 if let Some(initializer) = initializer {
                     let dst = self.alloc_reg(expr.span)?;
@@ -1686,6 +1730,7 @@ impl<'a, 'p> Lowering<'a, 'p> {
                         self.emit(Instruction::NewArray {
                             dst,
                             size: size_reg,
+                            fill: DefValue::array_default(element_ty),
                         });
                     } else {
                         self.emit(Instruction::NewList { dst });
@@ -1783,14 +1828,10 @@ impl<'a, 'p> Lowering<'a, 'p> {
         // Static class field (e.g. Math.PI, Integer.MAX_VALUE, Boolean.TRUE).
         if let TypedExprKind::Ident { name } = &object.kind
             && self.lookup_local(name).is_none()
-            && let Some(spec) = allowlist::allowlist_class(name)
-            && spec
-                .fields
-                .iter()
-                .any(|field| field.name == property && field.is_static)
+            && let Some(owner) = allowlist::static_field_owner(name, property)
         {
             let dst = self.alloc_reg(expr.span)?;
-            let owner = self.intern_str(spec.name);
+            let owner = self.intern_str(owner);
             let field = self.intern_str(property);
             self.emit(Instruction::LoadStaticField { dst, owner, field });
             return Ok(dst);

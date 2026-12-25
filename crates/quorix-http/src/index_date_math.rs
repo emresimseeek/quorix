@@ -53,9 +53,7 @@ pub(crate) fn resolve_json_names(value: &mut serde_json::Value) -> QuorixResult<
 }
 
 fn now_millis() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+    quorix_query::moment::now_millis()
 }
 
 /// Resolves every name of a comma separated list; an exclusion (`-<name>`) keeps its sign.

@@ -3,6 +3,7 @@
 mod support;
 
 mod cluster_join_and_restart;
+mod data_of_1_0;
 mod encrypted_secrets;
 mod failover;
 mod mapping_delta_and_barrier;

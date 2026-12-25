@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use hyper::HeaderMap;
-use quorix_common::{ClusterNode, NodeId, ShardRouting, ShardState};
+use hyper::body::Bytes;
+use quorix_common::{ClusterNode, NodeId, QuorixError, QuorixResult, ShardRouting, ShardState};
 use serde::Deserialize;
 
 use crate::cat_list::{
@@ -14,6 +15,7 @@ use crate::cat_list::{
     row_of,
 };
 use crate::cluster_health::{Status, write_percent};
+use crate::cluster_service::NODE_CALL_HEADER;
 use crate::cluster_view::{ClusterView, IndexView, host_of, role_letters};
 use crate::engine::SingleNodeEngine;
 use crate::host_stats::{disk_usage, file_descriptors, load_average, process_rss, total_memory};
@@ -86,7 +88,50 @@ struct SizeRow {
     store: Option<String>,
 }
 
-fn percent_encode(raw: &str) -> String {
+/// Asks, for every index of `names` that this node holds no copy of, the node of its primary
+/// for `/{route}/{indices}{query}` and returns the bodies. A request that another node sent
+/// asks nobody, so it cannot go in a circle.
+pub(crate) async fn get_from_owners(
+    engine: &Arc<SingleNodeEngine>,
+    names: &[String],
+    route: &str,
+    query: &str,
+    headers: &HeaderMap,
+) -> QuorixResult<Vec<Bytes>> {
+    if names.is_empty() || headers.contains_key(NODE_CALL_HEADER) {
+        return Ok(Vec::new());
+    }
+    let view = ClusterView::of(engine);
+    let mut owners: BTreeMap<NodeId, Vec<String>> = BTreeMap::new();
+    for name in names {
+        if let Some(index) = view.index(name)
+            && let Some(primary) = &index.allocation.primary
+        {
+            owners
+                .entry(primary.clone())
+                .or_default()
+                .push(percent_encode(name));
+        }
+    }
+    let cluster = engine.cluster();
+    let mut bodies = Vec::with_capacity(owners.len());
+    for (owner, names) in owners {
+        let Some(node) = view.node(&owner) else {
+            continue;
+        };
+        let path = format!("/{route}/{}{query}", names.join(","));
+        let nodes = [Arc::clone(node)];
+        for reply in get_from_nodes(&cluster, &nodes, &path, headers, FANOUT_TIMEOUT).await {
+            let body = reply
+                .body
+                .map_err(|reason| QuorixError::ServiceUnavailable { reason })?;
+            bodies.push(body);
+        }
+    }
+    Ok(bodies)
+}
+
+pub(crate) fn percent_encode(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for byte in raw.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') {
@@ -230,6 +275,39 @@ pub(crate) fn uuid_base64(uuid: &quorix_common::IndexUuid) -> String {
     out
 }
 
+/// The node a copy is moving to, when `routing` is the old copy of a move.
+fn relocation_target(index: &IndexView, routing: &ShardRouting) -> Option<NodeId> {
+    let from = routing.node_id.as_ref()?;
+    if routing.state != ShardState::Relocating {
+        return None;
+    }
+    index
+        .allocation
+        .moves()
+        .into_iter()
+        .find(|(old, _)| *old == from)
+        .map(|(_, new)| new.clone())
+}
+
+/// The `node` column of `_cat/shards`: a copy that moves reads `from -> ip id to`.
+fn node_cell(
+    view: &ClusterView,
+    index: &IndexView,
+    routing: &ShardRouting,
+    node: Option<&Arc<ClusterNode>>,
+) -> String {
+    let name = node.map_or_else(String::new, |n| n.name.clone());
+    match relocation_target(index, routing).and_then(|id| view.node(&id).cloned()) {
+        Some(target) => format!(
+            "{name} -> {} {} {}",
+            host_of(&target.data_addr),
+            target.id.as_str(),
+            target.name
+        ),
+        None => name,
+    }
+}
+
 /// `_cat/shards`: one row per copy; copies without a node are `UNASSIGNED`.
 pub(crate) fn shard_rows(
     view: &ClusterView,
@@ -260,7 +338,7 @@ pub(crate) fn shard_rows(
                     "id",
                     node.map_or_else(String::new, |n| n.id.as_str().to_owned()),
                 ),
-                ("node", node.map_or_else(String::new, |n| n.name.clone())),
+                ("node", node_cell(view, index, routing, node)),
                 ("sync_id", String::new()),
             ];
             if let Some(size) = size {
@@ -423,12 +501,25 @@ pub(crate) fn allocation_rows(
         .unwrap_or(0);
     let mut rows: Vec<Vec<String>> = Vec::new();
     for node in nodes {
-        let copies = view
+        // A copy that is moving here counts for its new node already.
+        let copies: usize = view
             .indices()
             .iter()
-            .flat_map(|index| index.routing.iter())
-            .filter(|routing| routing.node_id.as_ref() == Some(&node.id))
-            .count();
+            .map(|index| {
+                let held = index
+                    .routing
+                    .iter()
+                    .filter(|routing| routing.node_id.as_ref() == Some(&node.id))
+                    .count();
+                let arriving = index
+                    .allocation
+                    .moves()
+                    .iter()
+                    .filter(|(_, to)| **to == node.id)
+                    .count();
+                held + arriving * index.number_of_shards as usize
+            })
+            .sum();
         rows.push(row_of(
             COLS_CAT_ALLOCATION,
             vec![
@@ -464,6 +555,24 @@ pub(crate) fn allocation_rows(
     rows
 }
 
+/// The node a copy was fetched from: the one the state remembers, or the primary for a replica.
+pub(crate) fn copy_source<'a>(
+    view: &'a ClusterView,
+    index: &IndexView,
+    routing: &ShardRouting,
+) -> Option<&'a Arc<ClusterNode>> {
+    let target = routing.node_id.as_ref()?;
+    let source = match index.allocation.copied_from.get(target) {
+        Some(source) => Some(source),
+        None => index
+            .allocation
+            .primary
+            .as_ref()
+            .filter(|_| !routing.primary),
+    };
+    source.and_then(|id| view.node(id))
+}
+
 /// `_cat/recovery`: one row per assigned copy.
 pub(crate) fn recovery_rows(
     view: &ClusterView,
@@ -476,11 +585,6 @@ pub(crate) fn recovery_rows(
 ) -> Vec<Vec<String>> {
     let mut rows = Vec::new();
     for index in indices {
-        let primary_node = index
-            .allocation
-            .primary
-            .as_ref()
-            .and_then(|id| view.node(id));
         for routing in &index.routing {
             let Some(target) = routing.node_id.as_ref().and_then(|id| view.node(id)) else {
                 continue;
@@ -489,16 +593,16 @@ pub(crate) fn recovery_rows(
             if active_only && done {
                 continue;
             }
-            let (kind, source_host, source_node) = match (routing.primary, primary_node) {
-                (false, Some(source)) => (
+            let (kind, source_host, source_node) = match copy_source(view, index, routing) {
+                Some(source) => (
                     "peer",
                     host_of(&source.data_addr).to_owned(),
                     source.name.clone(),
                 ),
-                _ if closed.contains(&index.name) => {
+                None if closed.contains(&index.name) => {
                     ("existing_store", "n/a".to_owned(), "n/a".to_owned())
                 }
-                _ => ("empty_store", "n/a".to_owned(), "n/a".to_owned()),
+                None => ("empty_store", "n/a".to_owned(), "n/a".to_owned()),
             };
             // A new primary starts from nothing: no files or bytes are copied.
             let empty = kind == "empty_store";
@@ -574,7 +678,12 @@ fn write_routing_entry(out: &mut Vec<u8>, index: &IndexView, routing: &ShardRout
         Some(node) => write_json_str(out, node.as_str()),
         None => out.extend_from_slice(b"null"),
     }
-    out.extend_from_slice(b",\"relocating_node\":null,\"shard\":");
+    out.extend_from_slice(b",\"relocating_node\":");
+    match relocation_target(index, routing) {
+        Some(target) => write_json_str(out, target.as_str()),
+        None => out.extend_from_slice(b"null"),
+    }
+    out.extend_from_slice(b",\"shard\":");
     write_u64(out, u64::from(routing.shard_id.as_u32()));
     out.extend_from_slice(b",\"index\":");
     write_json_str(out, &index.name);

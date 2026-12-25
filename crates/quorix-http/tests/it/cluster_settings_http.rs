@@ -137,6 +137,92 @@ impl Node {
     }
 }
 
+#[tokio::test]
+async fn an_index_without_any_primary_answers_like_one_without_shards() {
+    let n = node().await;
+    for (name, extra) in [
+        (
+            "red",
+            r#","index.routing.allocation.require._name":"nobody""#,
+        ),
+        ("green", ""),
+    ] {
+        let body = format!(r#"{{"settings":{{"number_of_shards":2{extra}}}}}"#);
+        let made = n
+            .put(&format!("/{name}?wait_for_active_shards=0"), &body)
+            .await;
+        assert_eq!(made.status, StatusCode::OK, "{}", made.text());
+    }
+
+    let both = n.post("/red,green/_search", "").await;
+    assert_eq!(both.status, StatusCode::OK, "{}", both.text());
+    let shards = &both.json()["_shards"];
+    assert_eq!(
+        [&shards["total"], &shards["successful"], &shards["failed"]],
+        [&json!(4), &json!(2), &json!(0)],
+        "{}",
+        both.text()
+    );
+
+    // Later pages of a scroll count the same shards.
+    for (id, doc) in [("1", r#"{"t":"a"}"#), ("2", r#"{"t":"b"}"#)] {
+        n.put(&format!("/green/_doc/{id}?refresh=true"), doc).await;
+    }
+    let first = n
+        .post("/red,green/_search?scroll=1m", r#"{"size":1}"#)
+        .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    let next = json!({"scroll_id": first.json()["_scroll_id"]}).to_string();
+    let page = n.post("/_search/scroll", &next).await;
+    assert_eq!(
+        page.json()["_shards"],
+        first.json()["_shards"],
+        "{}",
+        page.text()
+    );
+    assert_eq!(page.json()["_shards"]["successful"], 2, "{}", page.text());
+
+    let counted = n.get("/red,green/_count").await;
+    assert_eq!(
+        counted.json()["_shards"],
+        json!({"total": 4, "successful": 2, "skipped": 0, "failed": 0}),
+        "{}",
+        counted.text()
+    );
+
+    let valid = n.get("/red/_validate/query?q=t:a").await;
+    assert_eq!(valid.status, StatusCode::OK, "{}", valid.text());
+    assert_eq!(
+        valid.json(),
+        json!({"_shards": {"total": 1, "successful": 0, "failed": 0}, "valid": true})
+    );
+
+    let refused = [
+        (
+            n.post("/red/_analyze", r#"{"text":"a"}"#).await,
+            "analyze [red]",
+        ),
+        (n.get("/red/_termvectors/1").await, "termvectors [red][1]"),
+        (
+            n.post("/red/_explain/1", r#"{"query":{"match_all":{}}}"#)
+                .await,
+            "explain [red][1]",
+        ),
+    ];
+    for (reply, what) in refused {
+        assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{what}");
+        let error = &reply.json()["error"];
+        let kind = json!("no_shard_available_action_exception");
+        assert_eq!(error["type"], kind, "{}", reply.text());
+        assert_eq!(error["root_cause"][0]["type"], kind, "{}", reply.text());
+        assert_eq!(
+            error["reason"],
+            json!(format!("No shard available for [{what}: routing [null]]")),
+        );
+    }
+    n.shutdown().await;
+}
+
 const WILDCARD_REFUSED: &str = "Wildcard expressions or all indices are not allowed";
 
 fn error_of(reply: &Reply) -> (String, String) {

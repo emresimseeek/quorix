@@ -8,6 +8,8 @@
 
 use std::fmt;
 
+pub mod ext;
+
 use crate::context::ScriptContext;
 use crate::ir::{PainlessType, ResolvedConstructor, ResolvedField, ResolvedMethod};
 
@@ -652,19 +654,19 @@ const STREAM_METHODS: &[MethodSig] = &[
     im(
         "mapToInt",
         1,
-        TypeDesc::Object("Stream"),
+        TypeDesc::Object("IntStream"),
         &[TypeDesc::Function],
     ),
     im(
         "mapToLong",
         1,
-        TypeDesc::Object("Stream"),
+        TypeDesc::Object("LongStream"),
         &[TypeDesc::Function],
     ),
     im(
         "mapToDouble",
         1,
-        TypeDesc::Object("Stream"),
+        TypeDesc::Object("DoubleStream"),
         &[TypeDesc::Function],
     ),
     im(
@@ -2233,10 +2235,22 @@ const DOC_VALUES_METHODS: &[MethodSig] = &[
         TypeDesc::Double,
         &[TypeDesc::Double, TypeDesc::Double, TypeDesc::Double],
     ),
+    im("getLats", 0, TypeDesc::Def, &[]),
+    im("getLons", 0, TypeDesc::Def, &[]),
+    im("geohashDistance", 1, TypeDesc::Double, &[TypeDesc::String]),
+    im(
+        "geohashDistanceWithDefault",
+        2,
+        TypeDesc::Double,
+        &[TypeDesc::String, TypeDesc::Double],
+    ),
     im("toString", 0, TypeDesc::String, &[]),
 ];
 
 const DOC_VALUES_FIELDS: &[FieldSig] = &[
+    field("lats", TypeDesc::Def, false, false),
+    field("lons", TypeDesc::Def, false, false),
+    field("length", TypeDesc::Int, false, false),
     field("value", TypeDesc::Def, false, false),
     field("values", TypeDesc::Object("List"), false, false),
     field("empty", TypeDesc::Boolean, false, false),
@@ -2768,6 +2782,10 @@ pub static ALLOWLIST_CLASSES: &[ClassSpec] = &[
 /// script/geo namespaces.
 #[must_use]
 pub fn canonical_class_name(name: &str) -> Option<&'static str> {
+    compiled_class_name(name).or_else(|| ext::canonical(name))
+}
+
+fn compiled_class_name(name: &str) -> Option<&'static str> {
     let simple = if name.contains('.') && name != "Map.Entry" {
         const PREFIXES: &[&str] = &[
             "java.lang.",
@@ -2798,7 +2816,10 @@ pub fn canonical_class_name(name: &str) -> Option<&'static str> {
 #[must_use]
 pub fn allowlist_class(name: &str) -> Option<&'static ClassSpec> {
     let canonical = canonical_class_name(name)?;
-    ALLOWLIST_CLASSES.iter().find(|spec| spec.name == canonical)
+    ALLOWLIST_CLASSES
+        .iter()
+        .find(|spec| spec.name == canonical)
+        .or_else(|| ext::class(canonical))
 }
 
 /// Returns `true` when `name` (simple or fully qualified) is allowlisted.
@@ -2961,6 +2982,7 @@ pub fn compatibility_score(expected: TypeDesc, actual: &PainlessType) -> Option<
         },
         TypeDesc::Function => match actual {
             PainlessType::Function => Some(100),
+            PainlessType::Object(name) if ext::is_functional(name) => Some(100),
             _ => None,
         },
         TypeDesc::Object(expected_name) => object_compatibility(expected_name, actual),
@@ -2999,41 +3021,43 @@ fn object_compatibility(expected_name: &str, actual: &PainlessType) -> Option<u1
 }
 
 fn is_subclass(actual: &str, expected: &str) -> bool {
-    matches!(
-        (actual, expected),
-        ("ArrayList", "List")
-            | ("ArrayList", "Collection")
-            | ("List", "Collection")
-            | ("HashSet", "Set")
-            | ("HashSet", "Collection")
-            | ("Set", "Collection")
-            | ("HashMap", "Map")
-            | ("StringBuilder", "CharSequence")
-            | ("String", "CharSequence")
-            | ("List", "Object")
-            | ("Set", "Object")
-            | ("Map", "Object")
-            | ("Collection", "Object")
-            | ("ArrayList", "Object")
-            | ("HashSet", "Object")
-            | ("HashMap", "Object")
-            | ("Map.Entry", "Object")
-            | ("StringBuilder", "Object")
-            | ("Matcher", "Object")
-            | ("Pattern", "Object")
-            | ("ZonedDateTime", "Object")
-            | ("Instant", "Object")
-            | ("LocalDate", "Object")
-            | ("LocalTime", "Object")
-            | ("LocalDateTime", "Object")
-            | ("Duration", "Object")
-            | ("ZoneId", "Object")
-            | ("IllegalArgumentException", "Exception")
-            | ("IllegalStateException", "Exception")
-            | ("IllegalArgumentException", "Object")
-            | ("IllegalStateException", "Object")
-            | ("Exception", "Object")
-    )
+    ext::is_subclass(actual, expected)
+        || (expected == "Object" && ext::is_extended_class(actual))
+        || matches!(
+            (actual, expected),
+            ("ArrayList", "List")
+                | ("ArrayList", "Collection")
+                | ("List", "Collection")
+                | ("HashSet", "Set")
+                | ("HashSet", "Collection")
+                | ("Set", "Collection")
+                | ("HashMap", "Map")
+                | ("StringBuilder", "CharSequence")
+                | ("String", "CharSequence")
+                | ("List", "Object")
+                | ("Set", "Object")
+                | ("Map", "Object")
+                | ("Collection", "Object")
+                | ("ArrayList", "Object")
+                | ("HashSet", "Object")
+                | ("HashMap", "Object")
+                | ("Map.Entry", "Object")
+                | ("StringBuilder", "Object")
+                | ("Matcher", "Object")
+                | ("Pattern", "Object")
+                | ("ZonedDateTime", "Object")
+                | ("Instant", "Object")
+                | ("LocalDate", "Object")
+                | ("LocalTime", "Object")
+                | ("LocalDateTime", "Object")
+                | ("Duration", "Object")
+                | ("ZoneId", "Object")
+                | ("IllegalArgumentException", "Exception")
+                | ("IllegalStateException", "Exception")
+                | ("IllegalArgumentException", "Object")
+                | ("IllegalStateException", "Object")
+                | ("Exception", "Object")
+        )
 }
 
 /// Returns whether `actual` can be assigned to a variable/parameter of type
@@ -3094,7 +3118,14 @@ pub fn is_assignable(expected: &PainlessType, actual: &PainlessType) -> bool {
                 || expected_name == "String"
         }
         (PainlessType::Object(expected_name), PainlessType::Array) => expected_name == "Object",
-        (PainlessType::Object(expected_name), PainlessType::Function) => expected_name == "Object",
+        (PainlessType::Object(expected_name), PainlessType::Function) => {
+            expected_name == "Object"
+                || expected_name == "Comparator"
+                || ext::is_functional(expected_name)
+        }
+        (PainlessType::Function, PainlessType::Object(actual_name)) => {
+            ext::is_functional(actual_name)
+        }
         (PainlessType::String, PainlessType::Object(actual_name)) => actual_name == "String",
         (PainlessType::Array, PainlessType::Object(actual_name)) => actual_name == "Array",
         // Boxing/unboxing between wrappers and primitives.
@@ -3193,6 +3224,33 @@ pub fn resolve_method_on_class(
     arity: usize,
     arg_types: &[PainlessType],
 ) -> Result<ResolvedMethod, AllowlistError> {
+    let error = match resolve_compiled(class, method, arity, arg_types) {
+        Ok(resolved) => return Ok(resolved),
+        Err(error) => error,
+    };
+    let Some(class) = canonical_class_name(class) else {
+        return Err(error);
+    };
+    let candidates = ext::methods_of(class, method, arity);
+    let Ok(selected) = select_candidate(&candidates, arg_types, class, method, arity) else {
+        return Err(error);
+    };
+    Ok(ResolvedMethod {
+        owner: class.to_owned(),
+        name: method.to_owned(),
+        arity,
+        return_type: selected.return_type.to_type(),
+        is_static: selected.is_static,
+        extended: true,
+    })
+}
+
+fn resolve_compiled(
+    class: &str,
+    method: &str,
+    arity: usize,
+    arg_types: &[PainlessType],
+) -> Result<ResolvedMethod, AllowlistError> {
     let Some(spec) = allowlist_class(class) else {
         return Err(AllowlistError::ClassNotAllowed(class.to_owned()));
     };
@@ -3225,6 +3283,7 @@ pub fn resolve_method_on_class(
         arity,
         return_type,
         is_static: selected.is_static,
+        extended: ext::is_extended_class(spec.name),
     })
 }
 
@@ -3266,63 +3325,30 @@ pub fn resolve_method(
     arg_types: &[PainlessType],
 ) -> Result<ResolvedMethod, AllowlistError> {
     if matches!(receiver, PainlessType::Def) {
-        let mut candidates: Vec<&MethodSig> = Vec::new();
-        let mut owners: Vec<&'static str> = Vec::new();
-        for spec in ALLOWLIST_CLASSES {
-            for sig in spec.methods {
-                if sig.name == method && sig.arity == arity {
-                    candidates.push(sig);
-                    owners.push(spec.name);
-                }
-            }
+        let more: Vec<_> = ext::methods_named(method, arity).collect();
+        let compiled = resolve_dynamic(method, arity, arg_types);
+        if more.is_empty() {
+            return compiled;
         }
-        if candidates.is_empty() {
-            return Err(AllowlistError::MethodNotAllowed {
-                receiver: "def".to_owned(),
-                method: method.to_owned(),
+        let (owner, sig) = more[0];
+        let mut resolved = match compiled {
+            Ok(resolved) => resolved,
+            Err(_) => ResolvedMethod {
+                owner: (*owner).to_owned(),
+                name: method.to_owned(),
                 arity,
-            });
-        }
-        // Deduplicate identical signatures coming from shared inheritance tables.
-        let mut deduped: Vec<(&MethodSig, &'static str)> = Vec::new();
-        for (sig, owner) in candidates.iter().zip(owners) {
-            if !deduped.iter().any(|(existing, _)| {
-                existing.name == sig.name
-                    && existing.arity == sig.arity
-                    && existing.return_type == sig.return_type
-                    && existing.params == sig.params
-            }) {
-                deduped.push((sig, owner));
-            }
-        }
-        let sigs: Vec<&MethodSig> = deduped.iter().map(|(sig, _)| *sig).collect();
-        let selected = select_candidate(&sigs, arg_types, "def", method, arity)?;
-        let owner = deduped
-            .iter()
-            .find(|(sig, _)| std::ptr::eq(*sig, selected))
-            .map_or("def", |(_, owner)| *owner);
-        // If dynamic dispatch matches several classes with different return
-        // types, expose `def` rather than guessing a concrete Java type.
-        let distinct_returns: Vec<PainlessType> = deduped
-            .iter()
-            .map(|(sig, _)| sig.return_type.to_type())
-            .collect();
-        let return_type = if arg_types.iter().any(|ty| matches!(ty, PainlessType::Def))
-            && distinct_returns
-                .iter()
-                .any(|ty| *ty != selected.return_type.to_type())
-        {
-            PainlessType::Def
-        } else {
-            selected.return_type.to_type()
+                return_type: sig.return_type.to_type(),
+                is_static: false,
+                extended: true,
+            },
         };
-        return Ok(ResolvedMethod {
-            owner: owner.to_owned(),
-            name: method.to_owned(),
-            arity,
-            return_type,
-            is_static: selected.is_static,
-        });
+        // `Stream` has methods of these names as well, which take no function.
+        if matches!(method, "collect" | "find" | "split")
+            && matches!(arg_types, [PainlessType::Function])
+        {
+            resolved.extended = true;
+        }
+        return Ok(resolved);
     }
     let Some(class) = receiver_class_name(receiver) else {
         return Err(AllowlistError::MethodNotAllowed {
@@ -3332,6 +3358,78 @@ pub fn resolve_method(
         });
     };
     resolve_method_on_class(class, method, arity, arg_types)
+}
+
+/// Whether the methods of this name and arity do not all return the same type.
+#[must_use]
+pub fn return_type_varies(method: &str, arity: usize, return_type: &PainlessType) -> bool {
+    ext::methods_named(method, arity).any(|(_, sig)| sig.return_type.to_type() != *return_type)
+}
+
+/// Resolves a method of the compiled tables for a receiver without a static type.
+fn resolve_dynamic(
+    method: &str,
+    arity: usize,
+    arg_types: &[PainlessType],
+) -> Result<ResolvedMethod, AllowlistError> {
+    let mut candidates: Vec<&MethodSig> = Vec::new();
+    let mut owners: Vec<&'static str> = Vec::new();
+    for spec in ALLOWLIST_CLASSES {
+        for sig in spec.methods {
+            if sig.name == method && sig.arity == arity {
+                candidates.push(sig);
+                owners.push(spec.name);
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Err(AllowlistError::MethodNotAllowed {
+            receiver: "def".to_owned(),
+            method: method.to_owned(),
+            arity,
+        });
+    }
+    // Deduplicate identical signatures coming from shared inheritance tables.
+    let mut deduped: Vec<(&MethodSig, &'static str)> = Vec::new();
+    for (sig, owner) in candidates.iter().zip(owners) {
+        if !deduped.iter().any(|(existing, _)| {
+            existing.name == sig.name
+                && existing.arity == sig.arity
+                && existing.return_type == sig.return_type
+                && existing.params == sig.params
+        }) {
+            deduped.push((sig, owner));
+        }
+    }
+    let sigs: Vec<&MethodSig> = deduped.iter().map(|(sig, _)| *sig).collect();
+    let selected = select_candidate(&sigs, arg_types, "def", method, arity)?;
+    let owner = deduped
+        .iter()
+        .find(|(sig, _)| std::ptr::eq(*sig, selected))
+        .map_or("def", |(_, owner)| *owner);
+    // If dynamic dispatch matches several classes with different return
+    // types, expose `def` rather than guessing a concrete Java type.
+    let distinct_returns: Vec<PainlessType> = deduped
+        .iter()
+        .map(|(sig, _)| sig.return_type.to_type())
+        .collect();
+    let return_type = if arg_types.iter().any(|ty| matches!(ty, PainlessType::Def))
+        && distinct_returns
+            .iter()
+            .any(|ty| *ty != selected.return_type.to_type())
+    {
+        PainlessType::Def
+    } else {
+        selected.return_type.to_type()
+    };
+    Ok(ResolvedMethod {
+        owner: owner.to_owned(),
+        name: method.to_owned(),
+        arity,
+        return_type,
+        is_static: selected.is_static,
+        extended: false,
+    })
 }
 
 /// Resolves an allowlisted field on a receiver type.
@@ -3346,6 +3444,7 @@ pub fn resolve_field(
             field_type: PainlessType::Int,
             is_static: false,
             writable: false,
+            extended: false,
         });
     }
     if matches!(
@@ -3362,6 +3461,7 @@ pub fn resolve_field(
             field_type: PainlessType::Def,
             is_static: false,
             writable: true,
+            extended: false,
         });
     }
     let Some(class) = receiver_class_name(receiver) else {
@@ -3373,11 +3473,18 @@ pub fn resolve_field(
     let Some(spec) = allowlist_class(class) else {
         return Err(AllowlistError::ClassNotAllowed(class.to_owned()));
     };
-    let Some(sig) = spec.fields.iter().find(|sig| sig.name == field) else {
-        return Err(AllowlistError::FieldNotAllowed {
-            receiver: spec.name.to_owned(),
-            field: field.to_owned(),
-        });
+    let compiled = !ext::is_extended_class(spec.name);
+    let (sig, extended) = match spec.fields.iter().find(|sig| sig.name == field) {
+        Some(sig) => (sig, !compiled),
+        None => match ext::field(spec.name, field) {
+            Some(sig) => (sig, true),
+            None => {
+                return Err(AllowlistError::FieldNotAllowed {
+                    receiver: spec.name.to_owned(),
+                    field: field.to_owned(),
+                });
+            }
+        },
     };
     Ok(ResolvedField {
         owner: spec.name.to_owned(),
@@ -3385,7 +3492,20 @@ pub fn resolve_field(
         field_type: sig.field_type.to_type(),
         is_static: sig.is_static,
         writable: sig.writable,
+        extended,
     })
+}
+
+/// Resolves `Class.FIELD`: the canonical class when it has this static field.
+#[must_use]
+pub fn static_field_owner(class: &str, field: &str) -> Option<&'static str> {
+    let spec = allowlist_class(class)?;
+    spec.fields
+        .iter()
+        .find(|sig| sig.name == field)
+        .or_else(|| ext::field(spec.name, field))
+        .filter(|sig| sig.is_static)
+        .map(|_| spec.name)
 }
 
 /// Resolves an allowlisted constructor for `type_name` by arity.
@@ -3406,9 +3526,12 @@ pub fn resolve_constructor(
             arity,
         });
     }
+    let more = ext::class(canonical).map_or(&[][..], |class| class.constructors);
+    let extended = ext::is_extended_class(canonical);
     let mut candidates = spec
         .constructors
         .iter()
+        .chain(more)
         .filter(|constructor| constructor.arity == arity);
     let mut found = false;
     for constructor in &mut candidates {
@@ -3424,6 +3547,7 @@ pub fn resolve_constructor(
                 owner: canonical.to_owned(),
                 arity,
                 return_type: type_from_class_name(canonical).unwrap_or(PainlessType::Def),
+                extended,
             });
         }
     }

@@ -692,6 +692,58 @@ pub(crate) async fn submit(
     engine: &Arc<SingleNodeEngine>,
     ctx: &HttpRequestContext,
 ) -> QuorixResult<Resp> {
+    let worker = Arc::clone(engine);
+    submit_with(engine, ctx, move |expr, body, params, sec| {
+        Box::pin(async move {
+            let joined = tokio::task::spawn_blocking(move || {
+                let mut out = Vec::with_capacity(1024);
+                crate::core_handler::run_search(
+                    &worker,
+                    expr.as_deref(),
+                    &body,
+                    &params,
+                    &sec,
+                    &mut out,
+                    None,
+                )?;
+                Ok(out)
+            })
+            .await;
+            joined.unwrap_or_else(|err| {
+                Err(QuorixError::Internal {
+                    reason: format!("engine task failed: {err}"),
+                    caused_by: None,
+                })
+            })
+        })
+    })
+    .await
+}
+
+/// Submits an asynchronous search whose execution is provided by `run`.
+///
+/// The caller keeps the same parameter validation, owner binding, limits, persistence and
+/// `wait_for_completion_timeout` behavior as a single-node search.
+///
+/// # Errors
+///
+/// Returns an error if the request parameters or search body are invalid or the store rejects
+/// the new search.
+pub async fn submit_with<R>(
+    engine: &Arc<SingleNodeEngine>,
+    ctx: &HttpRequestContext,
+    run: R,
+) -> QuorixResult<Resp>
+where
+    R: FnOnce(
+            Option<String>,
+            hyper::body::Bytes,
+            BTreeMap<String, String>,
+            SecurityContext,
+        ) -> quorix_common::BoxFuture<'static, QuorixResult<Vec<u8>>>
+        + Send
+        + 'static,
+{
     let mut params = ctx.query.extra.clone();
     let expr = ctx
         .matched
@@ -788,27 +840,7 @@ pub(crate) async fn submit(
     let worker = Arc::clone(engine);
     let key = id.clone();
     tokio::spawn(async move {
-        let run = Arc::clone(&worker);
-        let joined = tokio::task::spawn_blocking(move || {
-            let mut out = Vec::with_capacity(1024);
-            crate::core_handler::run_search(
-                &run,
-                expr.as_deref(),
-                &body,
-                &params,
-                &sec,
-                &mut out,
-                None,
-            )?;
-            Ok(out)
-        })
-        .await;
-        let result = joined.unwrap_or_else(|err| {
-            Err(QuorixError::Internal {
-                reason: format!("engine task failed: {err}"),
-                caused_by: None,
-            })
-        });
+        let result = run(expr, body, params, sec).await;
         let limits = Limits::read(&worker);
         worker
             .async_searches

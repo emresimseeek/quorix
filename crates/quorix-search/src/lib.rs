@@ -14,6 +14,7 @@ mod collapse;
 pub mod coordinator;
 pub mod derived;
 pub mod explain;
+pub mod lucene;
 pub mod neural;
 mod numeric_type;
 pub mod percolator;
@@ -54,14 +55,15 @@ pub use by_query::{
 };
 pub use collapse::keep_first_per_value;
 pub use coordinator::{
-    InnerDoc, LocalSearchCoordinator, SearchGroup, fetch_inner_hits, rank_inner_docs,
+    Candidate, DocRef, InnerDoc, LocalSearchCoordinator, QueryAnswer, QueryState, SearchGroup,
+    collapse_group, fetch_inner_hits, rank_inner_docs, unscale_candidates,
 };
 pub use derived::{
     DerivedQueryResult, DerivedStatsAgg, agg_derived_histogram, agg_derived_stats,
     agg_derived_terms, eval_derived_for_doc, execute_derived_query_on_segment,
     extract_derived_fields, project_source_for_script, sort_docs_by_derived_field,
 };
-pub use explain::explain_hit;
+pub use explain::{explain_document, explain_hit};
 pub use neural::{
     DEFAULT_FALLBACK_DIM, DeterministicNeuralProvider, NeuralEmbeddingAdapter,
     NeuralInferenceProvider, contains_pending_neural_sparse, rewrite_neural_sparse_queries,
@@ -113,7 +115,8 @@ pub use suggest::{
     PhraseSuggestSpec, RawContext, SmoothingModel, SpellDistance, SpellMode, SpellSort,
     SuggestClause, SuggestHighlight, SuggestMode, SuggestOption, SuggestRequest, SuggestResponse,
     SuggestResultEntry, SuggestSort, TermSuggestSpec, execute_phrase_suggest,
-    execute_search_suggest, execute_suggest, execute_term_suggest, suggester_kind,
+    execute_search_suggest, execute_suggest, execute_term_suggest, merge_suggest_responses,
+    suggester_kind,
 };
 pub use tasks::{
     ACTION_BULK, ACTION_SEARCH, ADMIN_ROLE, ALL_ACCESS_ROLE, CancelTasksRequest,

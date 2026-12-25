@@ -5,6 +5,7 @@
 //! and is never asked to forward it again.
 
 mod bulk;
+mod cross_cursor;
 mod cursor_ids;
 mod fanout;
 mod http_parts;
@@ -13,6 +14,7 @@ mod merge;
 pub(crate) mod placement;
 mod repeat;
 mod split;
+mod steps;
 mod table;
 mod tasks;
 
@@ -26,6 +28,7 @@ use quorix_common::{
     NOT_PRIMARY_ERROR_TYPE, NodeId, OsRng, QuorixError, SystemClock,
 };
 use quorix_http::cluster_service::{NodeHttpRequest, NodeHttpResponse};
+use quorix_http::remote_search::{PEER_HEADER, STEP_HEADER};
 use quorix_http::{FullBytesBody, HttpHandler, HttpRequestContext, Response, error_response};
 use quorix_index::{FlakeIdGenerator, resolve_template};
 use quorix_transport::NodeCallError;
@@ -68,10 +71,15 @@ enum Outcome {
     Failed(Response<FullBytesBody>),
 }
 
+/// How often the search contexts whose time is over are freed.
+const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+
 /// The forwarding handler.
 pub struct ForwardingHandler {
     inner: Arc<dyn HttpHandler>,
     core: Arc<ClusterCore>,
+    /// The engine of this node, which plans the searches that go over several nodes.
+    engine: Arc<quorix_http::SingleNodeEngine>,
     rotate: AtomicUsize,
     /// Ids for documents that leave this node without one.
     ids: FlakeIdGenerator<SystemClock, OsRng>,
@@ -80,10 +88,17 @@ pub struct ForwardingHandler {
 impl ForwardingHandler {
     /// Puts forwarding in front of `inner`.
     #[must_use]
-    pub fn new(inner: Arc<dyn HttpHandler>, core: Arc<ClusterCore>) -> Arc<Self> {
+    pub fn new(
+        inner: Arc<dyn HttpHandler>,
+        core: Arc<ClusterCore>,
+        engine: Arc<quorix_http::SingleNodeEngine>,
+    ) -> Arc<Self> {
+        engine.enable_search_steps();
+        sweep_search_steps(&engine);
         Arc::new(Self {
             inner,
             core,
+            engine,
             rotate: AtomicUsize::new(0),
             ids: FlakeIdGenerator::system(),
         })
@@ -102,10 +117,18 @@ impl ForwardingHandler {
         )
     }
 
-    async fn route(&self, ctx: HttpRequestContext) -> Response<FullBytesBody> {
+    async fn route(&self, mut ctx: HttpRequestContext) -> Response<FullBytesBody> {
+        if self.core.has_cluster()
+            && let Err(fatal) = self.core.metrics().running_state
+        {
+            return Self::unavailable(format!("raft state machine stopped: {fatal}"));
+        }
         if self.is_forwarded(&ctx) {
             return self.inner.handle(ctx).await;
         }
+        // Only a node may ask for a step of a search.
+        ctx.headers.remove(STEP_HEADER);
+        ctx.headers.remove(PEER_HEADER);
         let group = ctx.matched.route.operation_group;
         if group == "info" {
             return self.info(ctx).await;
@@ -485,6 +508,17 @@ impl ForwardingHandler {
         cursor: Option<IdKind>,
     ) -> Response<FullBytesBody> {
         let group = ctx.matched.route.operation_group;
+        if group == "create_pit"
+            && let Some(response) = self.create_pit_across(&ctx, indices.as_deref()).await
+        {
+            return response;
+        }
+        if ((group == "search" && cursor == Some(IdKind::Scroll))
+            || group == "asynchronous_search.search")
+            && let Some(response) = self.read_split(&ctx, indices.as_deref()).await
+        {
+            return response;
+        }
         if cursor.is_none()
             && let Some(response) = self.read_split(&ctx, indices.as_deref()).await
         {
@@ -658,6 +692,9 @@ impl ForwardingHandler {
         }
         if let Some(text) = &body_text {
             ids.extend(request_ids(text, kind));
+        }
+        if let Some(response) = self.cursor_across(&ctx, kind, &ids).await {
+            return response;
         }
         // Ids by node; an id without prefix or with a node that is not here belongs to this node.
         let mut by_node: BTreeMap<NodeId, Vec<String>> = BTreeMap::new();
@@ -1213,6 +1250,23 @@ fn merge_cursor_answers(
         headers: first.headers.clone(),
         body: serde_json::to_vec(&body).ok()?.into(),
     })
+}
+
+/// Frees, while the node runs, the search contexts whose fetch step never came.
+fn sweep_search_steps(engine: &Arc<quorix_http::SingleNodeEngine>) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let engine = Arc::downgrade(engine);
+    runtime.spawn(async move {
+        loop {
+            tokio::time::sleep(SWEEP_INTERVAL).await;
+            let Some(engine) = engine.upgrade() else {
+                break;
+            };
+            engine.sweep_search_steps();
+        }
+    });
 }
 
 impl HttpHandler for ForwardingHandler {

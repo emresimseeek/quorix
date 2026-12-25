@@ -9,227 +9,19 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 
+use quorix_common::metadata::allocation_rules::{
+    AllocationSettings, CLUSTER_ENABLE, CLUSTER_PER_NODE, CLUSTER_PRIMARIES_PER_NODE, Enable,
+    INDEX_ENABLE, INDEX_PER_NODE, INDEX_PRIMARIES_PER_NODE, NodeFacts, filter_refusal, int_setting,
+    lookup, parse_enable,
+};
 use quorix_common::{
-    ClusterNode, ClusterState, IndexMetadata, IndexUuid, QuorixError, QuorixResult, wildcard_match,
+    ClusterNode, ClusterState, IndexMetadata, IndexUuid, QuorixError, QuorixResult,
 };
 
-use crate::cluster_settings::stored_text;
 use crate::engine::{ClusterSettings, SingleNodeEngine};
 
-const CLUSTER_ENABLE: &str = "cluster.routing.allocation.enable";
-const INDEX_ENABLE: &str = "index.routing.allocation.enable";
-const CLUSTER_PER_NODE: &str = "cluster.routing.allocation.total_shards_per_node";
-const CLUSTER_PRIMARIES_PER_NODE: &str = "cluster.routing.allocation.total_primary_shards_per_node";
-const INDEX_PER_NODE: &str = "index.routing.allocation.total_shards_per_node";
-const INDEX_PRIMARIES_PER_NODE: &str = "index.routing.allocation.total_primary_shards_per_node";
-const AUTO_EXPAND: &str = "index.auto_expand_replicas";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Enable {
-    All,
-    Primaries,
-    NewPrimaries,
-    None,
-}
-
-fn parse_enable(text: &str) -> Enable {
-    match text.trim().to_ascii_lowercase().as_str() {
-        "none" => Enable::None,
-        "primaries" => Enable::Primaries,
-        "new_primaries" => Enable::NewPrimaries,
-        _ => Enable::All,
-    }
-}
-
-/// A setting of the index: created with the `index.` prefix, updated without it.
-fn lookup<'a>(extra: &'a BTreeMap<String, String>, key: &str) -> Option<&'a String> {
-    extra
-        .get(key)
-        .or_else(|| extra.get(key.strip_prefix("index.").unwrap_or(key)))
-}
-
-/// `attribute -> values` of one family of filters; the `_tier` filters belong to other deciders.
-type Filters = BTreeMap<String, Vec<String>>;
-
-fn read_filters(prefix: &str, entries: impl Iterator<Item = (String, String)>) -> Filters {
-    let mut out = Filters::new();
-    for (key, value) in entries {
-        let Some(attribute) = key.strip_prefix(prefix) else {
-            continue;
-        };
-        if attribute.starts_with("_tier") {
-            continue;
-        }
-        let values: Vec<String> = value
-            .split(',')
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(str::to_owned)
-            .collect();
-        if !values.is_empty() {
-            out.insert(attribute.to_owned(), values);
-        }
-    }
-    out
-}
-
-/// What the filters can see of a node.
-struct NodeFacts {
-    id: String,
-    name: String,
-    host: String,
-    ip: String,
-    attributes: BTreeMap<String, String>,
-}
-
-impl NodeFacts {
-    fn of(node: &ClusterNode) -> Self {
-        let host = crate::cluster_view::host_of(&node.http_addr).to_owned();
-        Self {
-            id: node.id.as_str().to_owned(),
-            name: node.name.clone(),
-            ip: host.clone(),
-            host,
-            attributes: node.attributes.clone(),
-        }
-    }
-}
-
-/// `DiscoveryNodeFilters#match`: `and` for the `require` filters, otherwise a match of any value
-/// of any attribute is enough.
-fn node_matches(filters: &Filters, and: bool, node: &NodeFacts) -> bool {
-    for (attribute, values) in filters {
-        let text_matches = |candidates: &[&str]| -> Vec<bool> {
-            values
-                .iter()
-                .map(|v| candidates.iter().any(|c| wildcard_match(v, c)))
-                .collect()
-        };
-        let verdicts: Vec<bool> = match attribute.as_str() {
-            "_ip" | "_host_ip" | "_publish_ip" => {
-                let any = text_matches(&[&node.ip]).into_iter().any(|m| m);
-                if and {
-                    if any {
-                        continue;
-                    }
-                    return false;
-                }
-                if any {
-                    return true;
-                }
-                continue;
-            }
-            "_host" => text_matches(&[&node.host]),
-            "_id" => values.iter().map(|v| *v == node.id).collect(),
-            "_name" | "name" => text_matches(&[&node.name]),
-            other => {
-                let Some(actual) = node.attributes.get(other) else {
-                    if and {
-                        return false;
-                    }
-                    continue;
-                };
-                text_matches(&[actual])
-            }
-        };
-        if and {
-            if verdicts.iter().any(|m| !m) {
-                return false;
-            }
-        } else if verdicts.iter().any(|m| *m) {
-            return true;
-        }
-    }
-    and
-}
-
-/// `attribute:"v1 OR v2",...` as `DiscoveryNodeFilters` prints its filters.
-fn filters_text(filters: &Filters, and: bool) -> String {
-    let joiner = if and { " AND " } else { " OR " };
-    filters
-        .iter()
-        .map(|(attribute, values)| format!("{attribute}:\"{}\"", values.join(joiner)))
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
-/// Why the allocation filters refuse `node`, in the words of the filter decider: the filters of
-/// the index first, then the ones of the cluster.
-fn filter_refusal(
-    index_extra: &BTreeMap<String, String>,
-    cluster: &ClusterSettings,
-    node: &NodeFacts,
-) -> Option<String> {
-    let cluster_entries = |family: &str| -> Vec<(String, String)> {
-        let prefix = format!("cluster.routing.allocation.{family}.");
-        let keys: std::collections::BTreeSet<&String> = cluster
-            .persistent
-            .keys()
-            .chain(cluster.transient.keys())
-            .filter(|key| key.starts_with(&prefix))
-            .collect();
-        keys.into_iter()
-            .filter_map(|key| Some((key.clone(), stored_text(cluster, key)?)))
-            .collect()
-    };
-    let index_entries = |family: &str| -> Vec<(String, String)> {
-        let prefix = format!("index.routing.allocation.{family}.");
-        let bare = format!("routing.allocation.{family}.");
-        let mut found = BTreeMap::new();
-        for (key, value) in index_extra {
-            if key.starts_with(&prefix) {
-                found.insert(key.clone(), value.clone());
-            } else if key.starts_with(&bare) {
-                found.insert(format!("index.{key}"), value.clone());
-            }
-        }
-        found.into_iter().collect()
-    };
-    for scope in ["index", "cluster"] {
-        for (and, family) in [(true, "require"), (false, "include"), (false, "exclude")] {
-            let entries = if scope == "index" {
-                index_entries(family)
-            } else {
-                cluster_entries(family)
-            };
-            let key = format!("{scope}.routing.allocation.{family}");
-            let filters = read_filters(&format!("{key}."), entries.into_iter());
-            if filters.is_empty() {
-                continue;
-            }
-            let matched = node_matches(&filters, and, node);
-            let text = filters_text(&filters, and);
-            if family == "exclude" {
-                if matched {
-                    return Some(format!(
-                        "node matches {scope} setting [{key}] filters [{text}]"
-                    ));
-                }
-            } else if !matched {
-                // The decider words the include filter of the cluster without "match".
-                let verb = if scope == "cluster" && family == "include" {
-                    "node does not"
-                } else {
-                    "node does not match"
-                };
-                return Some(format!("{verb} {scope} setting [{key}] filters [{text}]"));
-            }
-        }
-    }
-    None
-}
-
-fn filters_allow(
-    index_extra: &BTreeMap<String, String>,
-    cluster: &ClusterSettings,
-    node: &NodeFacts,
-) -> bool {
-    filter_refusal(index_extra, cluster, node).is_none()
-}
-
-fn int_setting(text: Option<String>) -> i64 {
-    text.and_then(|t| t.trim().parse::<i64>().ok())
-        .unwrap_or(-1)
+fn allocation_settings(cluster: &ClusterSettings) -> AllocationSettings {
+    AllocationSettings::from_maps(&cluster.persistent, &cluster.transient)
 }
 
 /// The number of replicas `index.auto_expand_replicas` asks for on a cluster whose only data
@@ -238,27 +30,10 @@ pub(crate) fn auto_expand_replicas(
     extra: &BTreeMap<String, String>,
     node_allowed: bool,
 ) -> Option<u32> {
-    let raw = lookup(extra, AUTO_EXPAND)?.trim();
-    let (min, max) = raw.split_once('-')?;
-    let min: i64 = min.trim().parse().ok()?;
-    let max: i64 = if max.trim() == "all" {
-        i64::from(i32::MAX)
-    } else {
-        max.trim().parse().ok()?
-    };
-    let matching = i64::from(node_allowed);
-    let ceiling = max.min(matching - 1);
-    let mut replicas = matching - 1;
-    if replicas < min {
-        replicas = min;
-    } else if replicas > ceiling {
-        replicas = ceiling;
-    }
-    if replicas >= min && replicas <= ceiling {
-        u32::try_from(replicas).ok()
-    } else {
-        None
-    }
+    quorix_common::metadata::allocation_rules::auto_expand_replicas(
+        extra,
+        usize::from(node_allowed),
+    )
 }
 
 /// Primaries of every index that are allocated to the node.
@@ -360,7 +135,7 @@ impl Inner {
     fn reconcile(
         &mut self,
         state: &ClusterState,
-        cluster: &ClusterSettings,
+        cluster: &AllocationSettings,
         node: &NodeFacts,
         started_ms: u64,
     ) -> Arc<HashMap<IndexUuid, Vec<bool>>> {
@@ -405,10 +180,11 @@ impl Inner {
             );
         }
 
-        let cluster_enable =
-            parse_enable(&stored_text(cluster, CLUSTER_ENABLE).unwrap_or_default());
-        let cluster_total = int_setting(stored_text(cluster, CLUSTER_PER_NODE));
-        let cluster_primaries = int_setting(stored_text(cluster, CLUSTER_PRIMARIES_PER_NODE));
+        let cluster_enable = cluster
+            .get(CLUSTER_ENABLE)
+            .map_or(Enable::All, parse_enable);
+        let cluster_total = cluster.int(CLUSTER_PER_NODE);
+        let cluster_primaries = cluster.int(CLUSTER_PRIMARIES_PER_NODE);
         let mut on_node: i64 = self
             .placed
             .values()
@@ -421,8 +197,9 @@ impl Inner {
             let extra = &meta.settings.extra;
             let enable = index_enable(meta).unwrap_or(cluster_enable);
             let existing_store = self.restored.contains(&uuid);
-            let index_total = int_setting(lookup(extra, INDEX_PER_NODE).cloned());
-            let index_primaries = int_setting(lookup(extra, INDEX_PRIMARIES_PER_NODE).cloned());
+            let index_total = int_setting(lookup(extra, INDEX_PER_NODE).map(String::as_str));
+            let index_primaries =
+                int_setting(lookup(extra, INDEX_PRIMARIES_PER_NODE).map(String::as_str));
             let Some(placed) = self.placed.get_mut(&uuid) else {
                 continue;
             };
@@ -431,7 +208,7 @@ impl Inner {
             if placed.iter().all(|p| *p) {
                 continue;
             }
-            let filter_ok = filters_allow(extra, cluster, node);
+            let filter_ok = filter_refusal(extra, cluster, node).is_none();
             let mut on_index = placed.iter().filter(|p| **p).count() as i64;
             for slot in placed.iter_mut() {
                 if *slot {
@@ -543,7 +320,12 @@ impl SingleNodeEngine {
             })
             .unwrap_or_default();
         let node = NodeFacts::of(&self.local_node());
-        let active = inner.reconcile(&state, &cluster, &node, self.allocation.started_ms);
+        let active = inner.reconcile(
+            &state,
+            &allocation_settings(&cluster),
+            &node,
+            self.allocation.started_ms,
+        );
         let next = Arc::new(Placement {
             version: state.state_version,
             active,
@@ -566,7 +348,12 @@ impl SingleNodeEngine {
                 transient,
             })
             .unwrap_or_default();
-        filters_allow(extra, &cluster, &NodeFacts::of(&self.local_node()))
+        filter_refusal(
+            extra,
+            &allocation_settings(&cluster),
+            &NodeFacts::of(&self.local_node()),
+        )
+        .is_none()
     }
 
     /// What the allocation deciders say against placing a copy of `meta` on `node`, as pairs of
@@ -587,8 +374,10 @@ impl SingleNodeEngine {
         let facts = NodeFacts::of(node);
         let extra = &meta.settings.extra;
         let mut out = Vec::new();
-        let cluster_enable =
-            parse_enable(&stored_text(&cluster, CLUSTER_ENABLE).unwrap_or_default());
+        let routing = allocation_settings(&cluster);
+        let cluster_enable = routing
+            .get(CLUSTER_ENABLE)
+            .map_or(Enable::All, parse_enable);
         let (enable, from_index) = match index_enable(meta) {
             Some(value) => (value, true),
             None => (cluster_enable, false),
@@ -626,15 +415,16 @@ impl SingleNodeEngine {
             )),
             _ => {}
         }
-        if let Some(text) = filter_refusal(extra, &cluster, &facts) {
+        if let Some(text) = filter_refusal(extra, &routing, &facts) {
             out.push(("filter", text));
         }
         let placement = self.placement();
         let (on_node, on_index) = placement.counts(meta.uuid);
-        let cluster_total = int_setting(stored_text(&cluster, CLUSTER_PER_NODE));
-        let cluster_primaries = int_setting(stored_text(&cluster, CLUSTER_PRIMARIES_PER_NODE));
-        let index_total = int_setting(lookup(extra, INDEX_PER_NODE).cloned());
-        let index_primaries = int_setting(lookup(extra, INDEX_PRIMARIES_PER_NODE).cloned());
+        let cluster_total = routing.int(CLUSTER_PER_NODE);
+        let cluster_primaries = routing.int(CLUSTER_PRIMARIES_PER_NODE);
+        let index_total = int_setting(lookup(extra, INDEX_PER_NODE).map(String::as_str));
+        let index_primaries =
+            int_setting(lookup(extra, INDEX_PRIMARIES_PER_NODE).map(String::as_str));
         let (n, i) = (on_node as i64, on_index as i64);
         let text = if cluster_total > 0 && n >= cluster_total {
             Some(format!(
@@ -703,104 +493,6 @@ impl SingleNodeEngine {
 mod tests {
     use super::*;
 
-    fn node() -> NodeFacts {
-        NodeFacts {
-            id: "id-1".to_owned(),
-            name: "node-a".to_owned(),
-            host: "10.0.0.1".to_owned(),
-            ip: "10.0.0.1".to_owned(),
-            attributes: BTreeMap::from([("rack".to_owned(), "r1".to_owned())]),
-        }
-    }
-
-    fn filters(items: &[(&str, &str)]) -> Filters {
-        read_filters(
-            "p.",
-            items
-                .iter()
-                .map(|(k, v)| (format!("p.{k}"), (*v).to_owned())),
-        )
-    }
-
-    #[test]
-    fn require_needs_every_value_and_attribute() {
-        let me = node();
-        assert!(node_matches(&filters(&[("_name", "node-*")]), true, &me));
-        assert!(!node_matches(&filters(&[("_name", "other")]), true, &me));
-        assert!(!node_matches(&filters(&[("rack", "r2")]), true, &me));
-        assert!(!node_matches(&filters(&[("zone", "z1")]), true, &me));
-        assert!(!node_matches(
-            &filters(&[("_name", "node-a,node-b")]),
-            true,
-            &me
-        ));
-    }
-
-    #[test]
-    fn include_and_exclude_need_one_value() {
-        let me = node();
-        assert!(node_matches(&filters(&[("_name", "x,node-a")]), false, &me));
-        assert!(!node_matches(&filters(&[("rack", "r2")]), false, &me));
-        assert!(node_matches(&filters(&[("_ip", "10.0.*")]), false, &me));
-        assert!(!node_matches(&filters(&[("_id", "id-2")]), false, &me));
-    }
-
-    fn cluster_without_settings() -> ClusterSettings {
-        ClusterSettings::default()
-    }
-
-    #[test]
-    fn a_refusing_filter_is_worded_like_the_filter_decider() {
-        let me = node();
-        let extra = |k: &str, v: &str| BTreeMap::from([(k.to_owned(), v.to_owned())]);
-        let cluster = cluster_without_settings();
-        assert_eq!(
-            filter_refusal(
-                &extra("index.routing.allocation.require._name", "other"),
-                &cluster,
-                &me
-            )
-            .as_deref(),
-            Some(
-                "node does not match index setting [index.routing.allocation.require] filters [_name:\"other\"]"
-            )
-        );
-        // An update keeps the key without the prefix; it counts the same.
-        assert_eq!(
-            filter_refusal(
-                &extra("routing.allocation.exclude._name", "node-a,x"),
-                &cluster,
-                &me
-            )
-            .as_deref(),
-            Some(
-                "node matches index setting [index.routing.allocation.exclude] filters [_name:\"node-a OR x\"]"
-            )
-        );
-        assert!(
-            filter_refusal(
-                &extra("index.routing.allocation.require._name", "node-a"),
-                &cluster,
-                &me
-            )
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn a_setting_is_found_with_and_without_the_prefix() {
-        let extra = BTreeMap::from([("routing.allocation.enable".to_owned(), "none".to_owned())]);
-        assert_eq!(
-            lookup(&extra, INDEX_ENABLE).map(String::as_str),
-            Some("none")
-        );
-        let extra = BTreeMap::from([(INDEX_ENABLE.to_owned(), "all".to_owned())]);
-        assert_eq!(
-            lookup(&extra, INDEX_ENABLE).map(String::as_str),
-            Some("all")
-        );
-    }
-
     #[test]
     fn a_wait_that_ran_out_names_the_timeout_of_the_request() {
         let unavailable = || QuorixError::UnavailableShards {
@@ -829,6 +521,7 @@ mod tests {
 
     #[test]
     fn auto_expand_follows_the_matching_data_nodes() {
+        use quorix_common::metadata::allocation_rules::AUTO_EXPAND;
         let extra = |v: &str| BTreeMap::from([(AUTO_EXPAND.to_owned(), v.to_owned())]);
         assert_eq!(auto_expand_replicas(&extra("0-1"), true), Some(0));
         assert_eq!(auto_expand_replicas(&extra("0-all"), true), Some(0));

@@ -10,6 +10,7 @@ use quorix_index::SegmentReader;
 use quorix_query::SelectionMask;
 
 use crate::ast::MetricResult;
+use crate::partial::PartialRun;
 
 /// Marker prefix in the reason of a [`QuorixError::CircuitBreaking`] that stands for
 /// `too_many_buckets_exception`.
@@ -45,6 +46,7 @@ pub struct AggContext<'a> {
     index_names: Option<&'a [String]>,
     nested_path: Option<&'a str>,
     declared: Option<&'a DeclaredFields>,
+    partial: Option<&'a PartialRun>,
 }
 
 impl<'a> AggContext<'a> {
@@ -58,6 +60,7 @@ impl<'a> AggContext<'a> {
             index_names: None,
             nested_path: None,
             declared: None,
+            partial: None,
         }
     }
 
@@ -74,6 +77,7 @@ impl<'a> AggContext<'a> {
             index_names: self.index_names,
             nested_path: path,
             declared: self.declared,
+            partial: self.partial,
         }
     }
 
@@ -84,6 +88,19 @@ impl<'a> AggContext<'a> {
             declared: Some(fields),
             ..self
         }
+    }
+
+    /// Keeps the states behind the results in `run`, for a result that is merged with others.
+    pub(crate) const fn with_partial(self, run: &'a PartialRun) -> Self {
+        Self {
+            partial: Some(run),
+            ..self
+        }
+    }
+
+    /// Where the states of a partial run go; `None` in a run that gives the final result.
+    pub(crate) const fn partial(&self) -> Option<&'a PartialRun> {
+        self.partial
     }
 
     /// Column kind and date format of `field` in the mapping, if the run was told.

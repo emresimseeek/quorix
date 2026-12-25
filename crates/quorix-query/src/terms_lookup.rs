@@ -100,6 +100,12 @@ pub fn contains_terms_lookup(query: &Query) -> bool {
                     .any(|f| f.filter.as_ref().is_some_and(contains_terms_lookup))
         }
         Query::ScriptScore(q) => contains_terms_lookup(&q.query),
+        Query::Sltr(q) => q
+            .model
+            .features
+            .iter()
+            .filter_map(|f| f.query.as_ref())
+            .any(contains_terms_lookup),
         Query::Pinned(q) => contains_terms_lookup(&q.organic),
         Query::Nested(q) => contains_terms_lookup(&q.query),
         Query::HasChild(q) => contains_terms_lookup(&q.query),
@@ -199,6 +205,7 @@ pub fn resolve_lookups(
             out.query = Box::new(rec(&q.query)?);
             Query::ScriptScore(out)
         }
+        Query::Sltr(q) => Query::Sltr(q.try_map_queries(&mut rec)?),
         Query::Pinned(q) => {
             let mut out = q.clone();
             out.organic = Box::new(rec(&q.organic)?);

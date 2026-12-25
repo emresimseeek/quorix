@@ -38,8 +38,7 @@ use crate::ir::{
     TypedScript, TypedStmt, TypedVarDecl,
 };
 use crate::runtime_error::{
-    ERR_CALL_DEPTH_EXCEEDED, ERR_DIVISION_BY_ZERO, ERR_FUEL_EXHAUSTED, ERR_INDEX_OUT_OF_BOUNDS,
-    ERR_NULL_POINTER,
+    ERR_CALL_DEPTH_EXCEEDED, ERR_DIVISION_BY_ZERO, ERR_FUEL_EXHAUSTED, ERR_NULL_POINTER,
 };
 use crate::token::Span;
 use crate::value::ValueTag;
@@ -288,7 +287,22 @@ pub fn compile_clif_module(
     ir: &TypedScript,
     target: TargetFrontendConfig,
 ) -> CompileResult<CompiledClifModule> {
-    Compiler::new(target).compile(ir)
+    if ir.extended {
+        return Err(CompileError::from_span(
+            ir.span,
+            "the script uses members that only the interpreter has",
+            "<script>",
+        ));
+    }
+    let module = Compiler::new(target).compile(ir)?;
+    if let Some(member) = crate::jit::runtime::unknown_member(&module.call_sites) {
+        return Err(CompileError::from_span(
+            ir.span,
+            format!("only the interpreter has {member}"),
+            "<script>",
+        ));
+    }
+    Ok(module)
 }
 
 /// Lowers a typed script using the host machine's Cranelift frontend config.
@@ -1470,6 +1484,20 @@ impl<'a, 'b> LowerFunction<'a, 'b> {
         if catches.is_empty() && finally.is_none() {
             return self.compile_block(body);
         }
+        // Native code has one handler for every exception.
+        if let Some(catch) = catches.iter().find(|catch| {
+            catches.len() > 1
+                || catch
+                    .exception_types
+                    .iter()
+                    .all(|class| class.name != "Exception")
+        }) {
+            return Err(CompileError::from_span(
+                catch.span,
+                "native code cannot choose a catch by its class",
+                "catch",
+            ));
+        }
         let catch_clause = catches.first();
         let catch_block = catch_clause.map(|_| {
             let block = self.builder.create_block();
@@ -1957,8 +1985,11 @@ impl<'a, 'b> LowerFunction<'a, 'b> {
                 arguments,
             } => self.compile_new_object(&type_ref.name, arguments),
             TypedExprKind::NewArray {
-                size, initializer, ..
-            } => self.compile_new_array(size.as_deref(), initializer.as_deref()),
+                size,
+                initializer,
+                element_ty,
+                ..
+            } => self.compile_new_array(size.as_deref(), initializer.as_deref(), element_ty),
         }
     }
 
@@ -2282,6 +2313,14 @@ impl<'a, 'b> LowerFunction<'a, 'b> {
             && (matches!(left_ty, PainlessType::String)
                 || matches!(right_ty, PainlessType::String));
         if is_string_concat {
+            // Native code keeps a float as a double, which prints more digits.
+            if [left_ty, right_ty].contains(&&PainlessType::Float) {
+                return Err(CompileError::from_span(
+                    span,
+                    "native code has no text form of a float",
+                    "float",
+                ));
+            }
             let (lt, lp) = self.box_value(left)?;
             let (rt, rp) = self.box_value(right)?;
             self.call_helper_checked(
@@ -3072,20 +3111,7 @@ impl<'a, 'b> LowerFunction<'a, 'b> {
     ) -> CompileResult<TypedValue> {
         let is_null = self.builder.ins().icmp_imm_s(IntCC::Equal, obj_tag, 0);
         self.emit_native_error_if(is_null, ERR_NULL_POINTER);
-        // Negative integral indices branch through a cold error block before the helper call.
-        let index_def = match index_val {
-            TypedValue::I32(v) => {
-                let neg = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, v, 0);
-                self.emit_native_error_if(neg, ERR_INDEX_OUT_OF_BOUNDS);
-                self.box_value(TypedValue::I32(v))?
-            }
-            TypedValue::I64(v) => {
-                let neg = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, v, 0);
-                self.emit_native_error_if(neg, ERR_INDEX_OUT_OF_BOUNDS);
-                self.box_value(TypedValue::I64(v))?
-            }
-            other => self.box_value(other)?,
-        };
+        let index_def = self.box_value(index_val)?;
         let _ = index_expr;
         let (idx_tag, idx_payload) = index_def;
         self.call_helper_checked(
@@ -3570,6 +3596,15 @@ impl<'a, 'b> LowerFunction<'a, 'b> {
         type_name: &str,
         arguments: &[TypedExpr],
     ) -> CompileResult<TypedValue> {
+        if !crate::jit::runtime::knows_constructor(type_name) {
+            return Err(CompileError::new(
+                1,
+                1,
+                0,
+                format!("only the interpreter has the constructor of {type_name}"),
+                "<script>",
+            ));
+        }
         let mut args = Vec::with_capacity(arguments.len());
         for argument in arguments {
             args.push(self.compile_expr(argument)?);
@@ -3594,6 +3629,7 @@ impl<'a, 'b> LowerFunction<'a, 'b> {
         &mut self,
         size: Option<&TypedExpr>,
         initializer: Option<&[TypedExpr]>,
+        element: &PainlessType,
     ) -> CompileResult<TypedValue> {
         if let Some(elements) = initializer {
             return self.compile_list_literal(elements);
@@ -3609,10 +3645,12 @@ impl<'a, 'b> LowerFunction<'a, 'b> {
             TypedValue::I32(v) => v,
             _ => self.builder.ins().iconst(types::I32, 0),
         };
+        let tag = crate::value::DefValue::array_default(element).tag() as i64;
+        let fill = self.builder.ins().iconst(types::I32, tag);
         self.call_helper_checked(
             OFF_NEW_ARRAY_SIZE,
-            &[self.ptr_ty, types::I32],
-            &[self.ctx_ptr, size],
+            &[self.ptr_ty, types::I32, types::I32],
+            &[self.ctx_ptr, size, fill],
         );
         let (tag, payload) = self.load_ret_def();
         Ok(TypedValue::Def { tag, payload })

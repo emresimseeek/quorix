@@ -32,6 +32,10 @@ pub struct PeerBook {
 
 #[derive(Default)]
 struct Inner {
+    /// Current process id and the state version that reported it (`0` when unversioned).
+    /// Stale states and unversioned calls cannot overwrite a versioned entry, and removed nodes
+    /// are dropped in `forget`, keeping memory at one entry per known node.
+    processes: HashMap<NodeId, (String, u64)>,
     by_raft: HashMap<u64, NodeId>,
     registered: HashMap<NodeId, Registered>,
     /// Nodes that a state listed. Only these are forgotten when a later state lacks them: a peer
@@ -95,8 +99,15 @@ impl PeerBook {
     /// nothing for a node whose Raft id belongs to another node: it would take over the
     /// messages of that node.
     pub async fn register(&self, node: &ClusterNode) {
+        self.register_with_version(node, None).await;
+    }
+
+    async fn register_with_version(&self, node: &ClusterNode, state_version: Option<u64>) {
         if node.id == self.me || self.raft_id_taken(node) {
             return;
+        }
+        if self.restarted(node, state_version) {
+            self.transport.drop_data_connections(&node.id).await;
         }
         let known = self
             .inner
@@ -140,6 +151,12 @@ impl PeerBook {
         );
     }
 
+    /// Whether `node` replaced an earlier process with a newer one.
+    fn restarted(&self, node: &ClusterNode, state_version: Option<u64>) -> bool {
+        let mut inner = self.inner.write().unwrap_or_else(|p| p.into_inner());
+        record_process(&mut inner.processes, node, state_version)
+    }
+
     fn remember_raft_id(&self, node: &ClusterNode) {
         self.inner
             .write()
@@ -154,10 +171,11 @@ impl PeerBook {
         &self,
         nodes: impl IntoIterator<Item = &'a ClusterNode>,
         members: &BTreeSet<u64>,
+        state_version: u64,
     ) {
         let nodes: Vec<&ClusterNode> = nodes.into_iter().collect();
         for node in &nodes {
-            self.register(node).await;
+            self.register_with_version(node, Some(state_version)).await;
         }
         let listed: std::collections::HashSet<&NodeId> = nodes.iter().map(|n| &n.id).collect();
         let gone: Vec<NodeId> = {
@@ -184,10 +202,50 @@ impl PeerBook {
     /// Forgets a node and closes its connections.
     pub fn forget(&self, id: &NodeId) {
         let mut inner = self.inner.write().unwrap_or_else(|p| p.into_inner());
+        inner.processes.remove(id);
         inner.registered.remove(id);
         inner.by_raft.retain(|_, node| node != id);
         drop(inner);
         self.transport.remove_peer(id);
+    }
+}
+
+/// Records `node`'s process id at `state_version` (or unversioned `None`). Keeps only the latest
+/// process per node; stale states and unversioned calls never overwrite a versioned entry.
+fn record_process(
+    processes: &mut HashMap<NodeId, (String, u64)>,
+    node: &ClusterNode,
+    state_version: Option<u64>,
+) -> bool {
+    if node.process_id.is_empty() {
+        return false;
+    }
+    match processes.get_mut(&node.id) {
+        Some((current, seen_ver)) => match state_version {
+            Some(ver) if ver < *seen_ver => false,
+            Some(ver) if *current == node.process_id => {
+                *seen_ver = (*seen_ver).max(ver);
+                false
+            }
+            Some(ver) => {
+                current.clone_from(&node.process_id);
+                *seen_ver = ver;
+                true
+            }
+            None if *seen_ver > 0 => false,
+            None if *current == node.process_id => false,
+            None => {
+                current.clone_from(&node.process_id);
+                true
+            }
+        },
+        None => {
+            processes.insert(
+                node.id.clone(),
+                (node.process_id.clone(), state_version.unwrap_or(0)),
+            );
+            false
+        }
     }
 }
 
@@ -214,5 +272,40 @@ mod tests {
         );
         assert_eq!(resolve_text("no-port").await, None);
         assert_eq!(resolve_text("host:notaport").await, None);
+    }
+
+    #[test]
+    fn processes_keep_only_the_latest_versioned_process_per_node() {
+        let make = |pid: &str| ClusterNode {
+            id: NodeId::new("b").expect("id"),
+            raft_id: 2,
+            name: "b".to_owned(),
+            control_addr: "127.0.0.1:9300".to_owned(),
+            data_addr: "127.0.0.1:9301".to_owned(),
+            http_addr: "127.0.0.1:9200".to_owned(),
+            roles: vec!["data".to_owned()],
+            version: "3.10.1".to_owned(),
+            attributes: Default::default(),
+            present: true,
+            placement_version: 1,
+            process_id: pid.to_owned(),
+        };
+        let mut processes = HashMap::new();
+        assert!(!record_process(&mut processes, &make("p1"), Some(5)));
+        assert!(record_process(&mut processes, &make("p2"), Some(10)));
+        assert_eq!(processes.len(), 1);
+        // Stale state and unversioned discovery from an older process are ignored.
+        assert!(!record_process(&mut processes, &make("p1"), Some(9)));
+        assert!(!record_process(&mut processes, &make("p1"), None));
+        assert_eq!(
+            processes.get(&NodeId::new("b").expect("id")),
+            Some(&("p2".to_owned(), 10))
+        );
+        // A newer version replaces the entry and drops the old process id.
+        assert!(record_process(&mut processes, &make("p3"), Some(11)));
+        assert_eq!(
+            processes.get(&NodeId::new("b").expect("id")),
+            Some(&("p3".to_owned(), 11))
+        );
     }
 }

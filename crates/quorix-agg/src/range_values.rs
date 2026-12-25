@@ -312,8 +312,7 @@ pub(crate) fn range_value_metric(
     segments: &[std::sync::Arc<dyn SegmentReader>],
     sec: &SecurityContext,
     fill_mask: &mut dyn FnMut(usize, u32, &mut SelectionMask),
-) -> QuorixResult<crate::ast::MetricResult> {
-    use crate::ast::MetricResult;
+) -> QuorixResult<(u64, Option<crate::cardinality::HllPlusPlus>)> {
     let Some((field, threshold)) = range_value_source(spec) else {
         return Err(QuorixError::Internal {
             reason: "not a range value metric".to_owned(),
@@ -364,12 +363,7 @@ pub(crate) fn range_value_metric(
             )?,
         }
     }
-    Ok(match sketch.as_mut() {
-        Some(sk) => MetricResult::Cardinality {
-            value: sk.finalize_estimate(),
-        },
-        None => MetricResult::ValueCount { value: count },
-    })
+    Ok((count, sketch))
 }
 
 /// Values of `histogram` buckets for one segment: the plain numbers of a numeric field, or for

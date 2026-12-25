@@ -15,6 +15,7 @@ use crate::ast::{
     AggKind, AggResult, AggSpec, AggTree, BucketKey, HistogramResult, MetricResult,
     MultiTermsBucket, PercentilesResult, RangeResult, TermsBucket,
 };
+use crate::traits::DeclaredFields;
 
 /// What the values of a field are rendered as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,27 +33,39 @@ struct Column {
     date_format: Option<String>,
 }
 
-fn resolve(
-    field: &str,
-    segments: &[Arc<dyn SegmentReader>],
-    sec: &SecurityContext,
-) -> Option<Column> {
+/// Where the columns are looked up: in segments, or in what the parts of a result told.
+struct Source<'a> {
+    segments: &'a [Arc<dyn SegmentReader>],
+    sec: &'a SecurityContext,
+    known: Option<&'a DeclaredFields>,
+}
+
+const fn style_of(kind: ColumnKind) -> Style {
+    match kind {
+        ColumnKind::NumericI64 | ColumnKind::NumericU64 | ColumnKind::NumericF64 => Style::Number,
+        ColumnKind::DateMillis => Style::Date,
+        ColumnKind::Boolean => Style::Boolean,
+        ColumnKind::SortedKeyword => Style::Other,
+    }
+}
+
+fn resolve(field: &str, from: &Source<'_>) -> Option<Column> {
     if field.is_empty() {
         return None;
     }
-    segments.iter().find_map(|segment| {
+    if let Some(known) = from.known {
+        return known.get(field).map(|(kind, date_format)| Column {
+            style: style_of(*kind),
+            type_name: String::new(),
+            date_format: date_format.clone(),
+        });
+    }
+    let sec = from.sec;
+    from.segments.iter().find_map(|segment| {
         let fid = segment.field_id_by_name(field, sec)?;
         let kind = segment.agg_doc_values(fid, sec)?.column_kind();
-        let style = match kind {
-            ColumnKind::NumericI64 | ColumnKind::NumericU64 | ColumnKind::NumericF64 => {
-                Style::Number
-            }
-            ColumnKind::DateMillis => Style::Date,
-            ColumnKind::Boolean => Style::Boolean,
-            _ => Style::Other,
-        };
         Some(Column {
-            style,
+            style: style_of(kind),
             type_name: segment
                 .field_info(fid, sec)
                 .map_or_else(String::new, |info| info.field_type.clone()),
@@ -108,30 +121,65 @@ fn no_custom_format(field: &str, column: &Column) -> QuorixError {
     }
 }
 
-/// Fills the formatted companions of the bucket aggregations in `results`.
+/// Refuses a `format` on fields that cannot take one, for all levels of `tree`.
+pub(crate) fn check_formats(
+    tree: &AggTree,
+    segments: &[Arc<dyn SegmentReader>],
+    sec: &SecurityContext,
+) -> QuorixResult<()> {
+    let from = Source {
+        segments,
+        sec,
+        known: None,
+    };
+    for (_, spec) in tree.iter() {
+        if matches!(
+            spec.kind,
+            AggKind::Terms(_)
+                | AggKind::RareTerms(_)
+                | AggKind::SignificantTerms(_)
+                | AggKind::Histogram(_)
+                | AggKind::Range(_)
+        ) && pattern_of(spec, 0).is_some()
+        {
+            usable_column(&field_of(&spec.kind, 0), &from, true)?;
+        }
+        check_formats(&spec.sub_aggs, segments, sec)?;
+    }
+    Ok(())
+}
+
+/// Fills the formatted companions of the bucket aggregations in `results`. The columns are those
+/// of `segments`, or the `known` ones when a result is made of parts.
 pub(crate) fn apply_formats(
     tree: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
+    known: Option<&DeclaredFields>,
     results: &mut BTreeMap<String, AggResult>,
 ) -> QuorixResult<()> {
+    let from = &Source {
+        segments,
+        sec,
+        known,
+    };
     for (name, spec) in tree.iter() {
         let Some(result) = results.get_mut(name) else {
             continue;
         };
         match result {
             AggResult::Terms(terms) => {
-                format_terms(&mut terms.buckets, spec, segments, sec)?;
+                format_terms(&mut terms.buckets, spec, from)?;
             }
             AggResult::RareTerms(rare) => {
-                format_terms(&mut rare.buckets, spec, segments, sec)?;
+                format_terms(&mut rare.buckets, spec, from)?;
             }
             AggResult::SignificantTerms(sig) | AggResult::SignificantText(sig) => {
                 let Some(pattern) = pattern_of(spec, 0) else {
                     continue;
                 };
                 let field = field_of(&spec.kind, 0);
-                let Some(column) = usable_column(&field, segments, sec, true)? else {
+                let Some(column) = usable_column(&field, from, true)? else {
                     continue;
                 };
                 for bucket in &mut sig.buckets {
@@ -140,16 +188,16 @@ pub(crate) fn apply_formats(
                     }
                 }
             }
-            AggResult::Histogram(histogram) => format_histogram(histogram, spec, segments, sec)?,
-            AggResult::Range(range) => format_range(range, spec, segments, sec)?,
+            AggResult::Histogram(histogram) => format_histogram(histogram, spec, from)?,
+            AggResult::Range(range) => format_range(range, spec, from)?,
             AggResult::Metric(MetricResult::Percentiles(percentiles)) => {
                 let field = field_of(&spec.kind, 0);
-                if let Some(column) = resolve(&field, segments, sec) {
+                if let Some(column) = resolve(&field, from) {
                     format_percentiles(percentiles, &column, pattern_of(spec, 0));
                 }
             }
             AggResult::MultiTerms(multi) => {
-                format_multi_terms(&mut multi.buckets, spec, segments, sec);
+                format_multi_terms(&mut multi.buckets, spec, from);
             }
             _ => {}
         }
@@ -160,15 +208,14 @@ pub(crate) fn apply_formats(
 /// The column behind a formatted aggregation; a non-numeric one refuses the format.
 fn usable_column(
     field: &str,
-    segments: &[Arc<dyn SegmentReader>],
-    sec: &SecurityContext,
+    from: &Source<'_>,
     refuse_other: bool,
 ) -> QuorixResult<Option<Column>> {
-    let Some(column) = resolve(field, segments, sec) else {
+    let Some(column) = resolve(field, from) else {
         return Ok(None);
     };
     if matches!(column.style, Style::Boolean | Style::Other) {
-        if refuse_other && !field.starts_with('\u{1}') {
+        if refuse_other && from.known.is_none() && !field.starts_with('\u{1}') {
             return Err(no_custom_format(field, &column));
         }
         return Ok(None);
@@ -179,14 +226,13 @@ fn usable_column(
 fn format_terms(
     buckets: &mut [TermsBucket],
     spec: &AggSpec,
-    segments: &[Arc<dyn SegmentReader>],
-    sec: &SecurityContext,
+    from: &Source<'_>,
 ) -> QuorixResult<()> {
     let Some(pattern) = pattern_of(spec, 0) else {
         return Ok(());
     };
     let field = field_of(&spec.kind, 0);
-    let Some(column) = usable_column(&field, segments, sec, true)? else {
+    let Some(column) = usable_column(&field, from, true)? else {
         return Ok(());
     };
     for bucket in buckets {
@@ -200,14 +246,13 @@ fn format_terms(
 fn format_histogram(
     result: &mut HistogramResult,
     spec: &AggSpec,
-    segments: &[Arc<dyn SegmentReader>],
-    sec: &SecurityContext,
+    from: &Source<'_>,
 ) -> QuorixResult<()> {
     let Some(pattern) = pattern_of(spec, 0) else {
         return Ok(());
     };
     let field = field_of(&spec.kind, 0);
-    let Some(column) = usable_column(&field, segments, sec, true)? else {
+    let Some(column) = usable_column(&field, from, true)? else {
         return Ok(());
     };
     match result {
@@ -228,17 +273,12 @@ fn format_histogram(
     Ok(())
 }
 
-fn format_range(
-    result: &mut RangeResult,
-    spec: &AggSpec,
-    segments: &[Arc<dyn SegmentReader>],
-    sec: &SecurityContext,
-) -> QuorixResult<()> {
+fn format_range(result: &mut RangeResult, spec: &AggSpec, from: &Source<'_>) -> QuorixResult<()> {
     let Some(pattern) = pattern_of(spec, 0) else {
         return Ok(());
     };
     let field = field_of(&spec.kind, 0);
-    let Some(column) = usable_column(&field, segments, sec, true)? else {
+    let Some(column) = usable_column(&field, from, true)? else {
         return Ok(());
     };
     // A key the request did not name is built from the bounds; it follows the format.
@@ -297,19 +337,14 @@ fn format_percentiles(result: &mut PercentilesResult, column: &Column, pattern: 
 
 /// `multi_terms` shows date terms as text, in the `format` of the term or of the field, and
 /// numeric terms with a `format` as text too.
-fn format_multi_terms(
-    buckets: &mut [MultiTermsBucket],
-    spec: &AggSpec,
-    segments: &[Arc<dyn SegmentReader>],
-    sec: &SecurityContext,
-) {
+fn format_multi_terms(buckets: &mut [MultiTermsBucket], spec: &AggSpec, from: &Source<'_>) {
     let AggKind::MultiTerms(multi) = &spec.kind else {
         return;
     };
     let columns: Vec<Option<(Column, Option<&str>)>> = (0..multi.terms.len())
         .map(|slot| {
             let slot = u32::try_from(slot).unwrap_or(u32::MAX);
-            let column = resolve(&field_of(&spec.kind, slot), segments, sec)?;
+            let column = resolve(&field_of(&spec.kind, slot), from)?;
             let pattern = pattern_of(spec, slot);
             let wanted = match column.style {
                 Style::Date => true,

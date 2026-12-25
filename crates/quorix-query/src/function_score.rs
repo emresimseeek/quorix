@@ -18,7 +18,7 @@ use crate::dsl::{
 use crate::geo::{GeoDistanceType, GeoPoint, geo_distance_meters};
 
 /// Default seed used when `random_score.seed` is omitted.
-const DEFAULT_RANDOM_SEED: u64 = 0x517c_c1b7_2722_0a95;
+pub const DEFAULT_RANDOM_SEED: u64 = 0x517c_c1b7_2722_0a95;
 
 /// SplitMix64 mixer producing uniform, avalanche-quality 64-bit hashes.
 #[inline]

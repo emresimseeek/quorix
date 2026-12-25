@@ -2,7 +2,7 @@
 
 use super::{FeatureDef, FeatureSetDef, FeatureStore, LtrEngine, StoredModel};
 use crate::ltr::json::{LtrJson, parse_json};
-use crate::ltr::models::{LtrModel, ModelType};
+use crate::ltr::models::{LtrModel, ModelType, parse_feature_normalizers};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -32,6 +32,13 @@ fn model_json(model: &StoredModel) -> LtrJson {
         "feature_names",
         LtrJson::Array(model.feature_names.iter().map(LtrJson::string).collect()),
     );
+    if !model.feature_normalizers.is_empty() {
+        let mut norms = LtrJson::object();
+        for (fname, norm) in &model.feature_normalizers {
+            norms.insert(fname, norm.to_json());
+        }
+        obj.insert("feature_normalizers", norms);
+    }
     obj
 }
 
@@ -56,6 +63,10 @@ fn model_from_json(value: &LtrJson) -> Result<StoredModel, String> {
                 .collect()
         })
         .unwrap_or_default();
+    let feature_normalizers = match value.get("feature_normalizers") {
+        Some(v) => parse_feature_normalizers(v)?,
+        None => BTreeMap::new(),
+    };
     let compiled = Arc::new(LtrModel::parse(
         model_type,
         &definition_raw,
@@ -68,6 +79,7 @@ fn model_from_json(value: &LtrJson) -> Result<StoredModel, String> {
         compiled,
         feature_set_name: value.get_str("featureset_name").map(str::to_owned),
         feature_names,
+        feature_normalizers,
     })
 }
 

@@ -19,9 +19,8 @@ use crate::parallel::{
 };
 
 use crate::advanced_buckets::{
-    execute_adjacency_matrix_agg, execute_multi_terms_agg, execute_rare_terms_agg,
-    execute_significant_terms_agg, execute_significant_text_agg,
-    execute_significant_text_agg_async,
+    execute_adjacency_matrix_agg, execute_multi_terms_agg, execute_significant_terms_agg,
+    execute_significant_text_agg, execute_significant_text_agg_async, rare_terms_and_frequent,
 };
 use crate::ast::{
     AggKind, AggResult, AggTree, MedianAbsoluteDeviationSpec, MetricAggSpec, MetricResult,
@@ -35,12 +34,13 @@ use crate::geo_buckets::{
 };
 use crate::geo_matrix::{GeoBoundsAccumulator, GeoCentroidAccumulator, MatrixStatsAccumulator};
 use crate::histogram::{
-    execute_auto_date_histogram_agg, execute_date_histogram_agg_matched, execute_histogram_agg,
+    auto_date_histogram_with_times, execute_date_histogram_agg_matched, execute_histogram_agg,
 };
 use crate::metrics::{AnyMetricAccumulator, effective_mask_1024, load_single_valued_f64_batch};
+use crate::partial::MetricState;
 use crate::percentiles::{
     NumericSketchRunner, PercentileRanksAccumulator, PercentileSketch, PercentilesAccumulator,
-    account_sketch_growth,
+    TDigest, account_sketch_growth, digest_absolute_deviation,
 };
 use crate::pipeline::{resolve_and_execute_pipelines, strip_pipeline_sub_aggs};
 use crate::range_agg::{execute_date_range_agg, execute_ip_range_agg, execute_range_agg};
@@ -120,6 +120,13 @@ impl FusedSketchAcc {
         match self {
             Self::Percentiles(a) => MetricAccumulator::estimated_bytes(a),
             Self::Ranks(a) => MetricAccumulator::estimated_bytes(a),
+        }
+    }
+
+    fn state(&self) -> MetricState {
+        match self {
+            Self::Percentiles(a) => MetricState::of_sketches(a.shard_sketches()),
+            Self::Ranks(a) => MetricState::of_sketches(a.shard_sketches()),
         }
     }
 
@@ -420,7 +427,7 @@ pub fn execute_aggs_without_documents(
 }
 
 /// Gives date buckets without a `format` the one of their field.
-fn use_declared_formats(tree: &mut AggTree, declared: &DeclaredFields) {
+pub(crate) fn use_declared_formats(tree: &mut AggTree, declared: &DeclaredFields) {
     let of = |field: &str| declared.get(field).and_then(|(_, format)| format.clone());
     for spec in tree.aggs.values_mut() {
         match &mut spec.kind {
@@ -447,7 +454,7 @@ where
     execute_aggs_inner(tree, segments, sec, ctx, None, fill_mask)
 }
 
-fn execute_aggs_inner<F>(
+pub(crate) fn execute_aggs_inner<F>(
     tree: &AggTree,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
@@ -467,18 +474,24 @@ where
         Some(prepared) => (&prepared.tree, prepared.segments.as_slice()),
         None => (tree, segments),
     };
+    if let Some(run) = ctx.partial() {
+        run.note_columns(tree, segments, sec)?;
+    }
     let mut global_accs: Vec<(String, AnyMetricAccumulator)> = Vec::new();
     let mut metric_specs: Vec<&MetricAggSpec> = Vec::new();
     let mut sketch_aggs: Vec<(&String, &MetricAggSpec)> = Vec::new();
     let mut advanced_aggs: Vec<(&String, &MetricAggSpec, &AggTree)> = Vec::new();
     let mut out = BTreeMap::new();
 
-    let now_ms = jiff::Timestamp::now().as_millisecond();
+    let now_ms = quorix_query::moment::now_millis();
 
     for (name, spec) in tree.iter() {
         crate::term_filters::require_number_or_date_field(&spec.kind, segments, sec)?;
         crate::term_filters::reject_range_field_for(&spec.kind, segments, sec)?;
-        crate::term_filters::require_sort_fields_mapped(&spec.kind, segments)?;
+        // Another node may map the field, so a part leaves the check to the last step.
+        if ctx.partial().is_none() {
+            crate::term_filters::require_sort_fields_mapped(&spec.kind, segments)?;
+        }
         if let AggKind::AutoDateHistogram(auto) = &spec.kind {
             // The largest inner interval below years is 30.
             let ceiling = ctx.max_buckets() / 30;
@@ -503,8 +516,27 @@ where
             AggKind::Metric(
                 ref m @ (MetricAggSpec::ValueCount(_) | MetricAggSpec::Cardinality(_)),
             ) if crate::range_values::is_range_value_metric(m, segments, sec) => {
-                let result =
+                let (count, sketch) =
                     crate::range_values::range_value_metric(m, segments, sec, &mut fill_mask)?;
+                let result = match sketch {
+                    Some(mut sketch) => {
+                        let value = sketch.finalize_estimate();
+                        if let Some(run) = ctx.partial() {
+                            run.keep(name, sketch.into_state(), &mut out)?;
+                        }
+                        MetricResult::Cardinality { value }
+                    }
+                    None => {
+                        if let Some(run) = ctx.partial() {
+                            let state = MetricState::Numbers {
+                                count,
+                                values: Vec::new(),
+                            };
+                            run.keep(name, state, &mut out)?;
+                        }
+                        MetricResult::ValueCount { value: count }
+                    }
+                };
                 out.insert(name.clone(), AggResult::Metric(result));
             }
             AggKind::Metric(
@@ -561,13 +593,19 @@ where
                 out.insert(name.clone(), AggResult::Metric(result));
             }
             AggKind::ScriptedMetric(ref sm_spec) => {
-                let result = crate::scripted::execute_scripted_metric_agg(
+                let states = crate::scripted::combined_script_states(
                     sm_spec,
                     segments,
                     sec,
                     ctx,
                     &mut fill_mask,
                 )?;
+                let result = if let Some(run) = ctx.partial() {
+                    run.keep(name, MetricState::Scripts(states), &mut out)?;
+                    quorix_query::ScriptValue::Null
+                } else {
+                    crate::scripted::reduce_script_states(sm_spec, &states)?
+                };
                 out.insert(
                     name.clone(),
                     AggResult::ScriptedMetric(crate::ast::ScriptedMetricResult { value: result }),
@@ -1002,9 +1040,17 @@ where
         if let Some(render) = render {
             acc.mark_render(&render);
         }
+        if let Some(run) = ctx.partial()
+            && let Some((count, values)) = acc.numbers()
+        {
+            run.keep(&name, MetricState::Numbers { count, values }, &mut out)?;
+        }
         out.insert(name, AggResult::Metric(acc.finalize()));
     }
     for (name, acc) in fused_globals {
+        if let Some(run) = ctx.partial() {
+            run.keep(&name, acc.state(), &mut out)?;
+        }
         out.insert(name, AggResult::Metric(acc.finalize()));
     }
 
@@ -1029,6 +1075,9 @@ where
                     global.account_growth(&mut tracker)?;
                 }
                 out.insert(name.clone(), AggResult::Metric(global.finalize()));
+                if let Some(run) = ctx.partial() {
+                    run.keep(name, global.sketch().clone().into_state(), &mut out)?;
+                }
             }
             MetricAggSpec::Percentiles(spec) => {
                 let mut global = PercentilesAccumulator::new(spec.clone());
@@ -1080,7 +1129,16 @@ where
                         &mut fill_mask,
                     )?;
                 }
+                let keys = ctx.partial().map(|run| (run, collector.ranked_keys()));
                 let res = collector.finalize_sync(segments, sec)?;
+                if let Some((run, keys)) = keys {
+                    let state = MetricState::Rows {
+                        total: res.hits.total.value,
+                        max_score: res.hits.max_score,
+                        rows: crate::top_hits::rows_of_hits(keys, &res),
+                    };
+                    run.keep(name, state, &mut out)?;
+                }
                 out.insert(
                     name.clone(),
                     AggResult::Metric(MetricResult::TopHits(Box::new(res))),
@@ -1098,7 +1156,16 @@ where
                         &mut fill_mask,
                     )?;
                 }
+                let keys = ctx.partial().map(|run| (run, collector.ranked_keys()));
                 let res = collector.finalize(segments, sec)?;
+                if let Some((run, keys)) = keys {
+                    let state = MetricState::Rows {
+                        total: 0,
+                        max_score: None,
+                        rows: crate::top_hits::rows_of_metrics(keys, &res),
+                    };
+                    run.keep(name, state, &mut out)?;
+                }
                 out.insert(
                     name.clone(),
                     AggResult::Metric(MetricResult::TopMetrics(res)),
@@ -1130,6 +1197,10 @@ where
                     }
                     global.merge(&seg_acc);
                 }
+                if let Some(run) = ctx.partial() {
+                    let (count, values) = global.numbers();
+                    run.keep(name, MetricState::Numbers { count, values }, &mut out)?;
+                }
                 out.insert(name.clone(), AggResult::Metric(global.finalize()));
             }
             MetricAggSpec::GeoCentroid(spec) => {
@@ -1157,6 +1228,10 @@ where
                         base_doc = next;
                     }
                     global.merge(&seg_acc);
+                }
+                if let Some(run) = ctx.partial() {
+                    let (count, values) = global.numbers();
+                    run.keep(name, MetricState::Numbers { count, values }, &mut out)?;
                 }
                 out.insert(name.clone(), AggResult::Metric(global.finalize()));
             }
@@ -1186,10 +1261,23 @@ where
                     }
                     global.merge(&seg_acc);
                 }
+                if let Some(run) = ctx.partial() {
+                    let (count, values) = global.numbers();
+                    run.keep(name, MetricState::Numbers { count, values }, &mut out)?;
+                }
                 out.insert(name.clone(), AggResult::Metric(global.finalize()));
             }
             MetricAggSpec::MedianAbsoluteDeviation(spec) => {
-                let res = execute_median_absolute_deviation(spec, segments, sec, &mut fill_mask)?;
+                let (res, state) = execute_median_absolute_deviation(
+                    spec,
+                    segments,
+                    sec,
+                    &mut fill_mask,
+                    ctx.partial().is_some(),
+                )?;
+                if let (Some(run), Some(state)) = (ctx.partial(), state) {
+                    run.keep(name, state, &mut out)?;
+                }
                 out.insert(name.clone(), AggResult::Metric(res));
             }
             MetricAggSpec::VariableWidthHistogram(spec) => {
@@ -1279,7 +1367,7 @@ where
                     sec,
                 )?;
                 let sub = strip_pipeline_sub_aggs(&spec.sub_aggs);
-                let result = execute_rare_terms_agg(
+                let (result, frequent) = rare_terms_and_frequent(
                     rt_spec,
                     &sub,
                     segments,
@@ -1288,6 +1376,9 @@ where
                     &mut tracker,
                     &mut fill_mask,
                 )?;
+                if let Some(run) = ctx.partial() {
+                    run.keep(name, MetricState::Hashes(frequent), &mut out)?;
+                }
                 out.insert(name.clone(), AggResult::RareTerms(result));
             }
             AggKind::SignificantTerms(ref st_spec) => {
@@ -1381,7 +1472,7 @@ where
             }
             AggKind::AutoDateHistogram(ref adh_spec) => {
                 let sub = strip_pipeline_sub_aggs(&spec.sub_aggs);
-                let result = execute_auto_date_histogram_agg(
+                let (result, times) = auto_date_histogram_with_times(
                     adh_spec,
                     &sub,
                     segments,
@@ -1391,6 +1482,10 @@ where
                     &mut fill_mask,
                     now_ms,
                 )?;
+                if let Some(run) = ctx.partial() {
+                    let times = times.map_or_else(Vec::new, |(lo, hi)| vec![lo as u64, hi as u64]);
+                    run.keep(name, MetricState::Hashes(times), &mut out)?;
+                }
                 out.insert(name.clone(), AggResult::AutoDateHistogram(result));
             }
             AggKind::Range(ref range_spec) => {
@@ -1613,10 +1708,15 @@ where
         }
     }
 
+    if ctx.partial().is_some() {
+        // Pipelines and formats need the merged buckets.
+        return Ok(out);
+    }
+
     // Post-reduce phase: execute parent and sibling pipeline aggregations in topological order.
     resolve_and_execute_pipelines(tree, &mut out)?;
 
-    crate::key_format::apply_formats(tree, segments, sec, &mut out)?;
+    crate::key_format::apply_formats(tree, segments, sec, None, &mut out)?;
     Ok(out)
 }
 
@@ -1990,12 +2090,19 @@ fn execute_median_absolute_deviation(
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
     fill_mask: &mut dyn FnMut(usize, u32, &mut SelectionMask),
-) -> QuorixResult<MetricResult> {
+    keep_state: bool,
+) -> QuorixResult<(MetricResult, Option<MetricState>)> {
     let values = collect_numeric_values(&spec.field, spec.missing, segments, sec, fill_mask)?;
-    let mad = crate::percentiles::median_absolute_deviation(&values, spec.compression);
+    let mut digest = TDigest::new(spec.compression);
+    for value in values {
+        digest.push(value);
+    }
+    let mad = digest_absolute_deviation(&mut digest, spec.compression);
+    let state = keep_state.then(|| MetricState::digest_of(&digest, mad));
     let value_as_string = format_optional_value(mad, spec.format.as_deref());
-    Ok(MetricResult::Single {
+    let result = MetricResult::Single {
         value: mad,
         value_as_string,
-    })
+    };
+    Ok((result, state))
 }

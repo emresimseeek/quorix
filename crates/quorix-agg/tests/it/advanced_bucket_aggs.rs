@@ -822,6 +822,53 @@ fn dls_fls_fail_closed_and_star_tree_ineligibility() {
     assert_eq!(am.buckets[0].key, BucketKey::String("winter".to_owned()));
 }
 
+#[test]
+fn significant_text_of_several_nodes_is_that_of_one_node() {
+    let segments = [1, 2, 3].map(|seed| build_segment(seed, &sample_docs(), None));
+    crate::partial_aggs::assert_same_results_for(
+        r#"{ "rust": { "filter": { "term": { "tags": "rust" } }, "aggs": { "words": {
+            "significant_text": { "field": "body", "source_fields": ["body"], "min_doc_count": 1 },
+            "aggs": { "avg": { "avg": { "field": "price" } } } } } } }"#,
+        &segments,
+        &SecurityContext::unrestricted(),
+    );
+}
+
+/// What a node sends to another one follows the rules for documents and fields.
+#[test]
+fn a_partial_result_holds_nothing_that_the_reader_may_not_see() {
+    let segments = [1, 2].map(|seed| {
+        let mut allowed = FixedBitset::new_empty(7);
+        allowed.set(4);
+        allowed.set(5);
+        let dls = StaticDlsProvider {
+            allowed: Arc::new(allowed),
+        };
+        build_segment(seed, &sample_docs(), Some(Arc::new(dls)))
+    });
+    let sec = SecurityContext::unrestricted()
+        .with_dls(DlsFilter::Predicate {
+            expr_hash: 1,
+            raw_query_json: r#"{"term":{"region":"eu"}}"#.to_owned(),
+            has_user_substitution: false,
+        })
+        .with_fls(FlsPolicy::Exclude(vec!["tags".to_owned()]));
+    let json = r#"{
+        "names": { "terms": { "field": "category", "min_doc_count": 0 } },
+        "pairs": { "multi_terms": { "terms": [ { "field": "region" }, { "field": "category" } ] } },
+        "rare": { "rare_terms": { "field": "category", "max_doc_count": 5 } },
+        "hidden": { "terms": { "field": "tags" } },
+        "stats": { "stats": { "field": "price" } } }"#;
+    crate::partial_aggs::assert_same_results_for(json, &segments, &sec);
+    let tree = parse_aggs(json).expect("parse");
+    let bytes = crate::partial_aggs::part_for(&tree, &segments, &[0, 1], &sec).to_bytes();
+    let holds = |text: &str| bytes.windows(text.len()).any(|at| at == text.as_bytes());
+    assert!(holds("clothing"));
+    for hidden in ["electronics", "us", "rust", "history", "winter"] {
+        assert!(!holds(hidden), "{hidden}");
+    }
+}
+
 /// Minimal single-threaded poll helper avoiding any extra dev-dependency.
 fn futures_executor_block_on<F: core::future::Future>(fut: F) -> F::Output {
     use core::pin::pin;

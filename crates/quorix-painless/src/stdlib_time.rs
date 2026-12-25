@@ -516,6 +516,23 @@ impl ZoneId {
                 tz: TimeZone::UTC,
             });
         }
+        // An offset behind one of these names belongs to the name.
+        for prefix in ["UTC", "GMT", "UT"] {
+            if let Some(offset) = id.strip_prefix(prefix)
+                && offset.starts_with(['+', '-'])
+            {
+                let offset = ZoneOffset::parse(offset)?;
+                let shown = if offset.seconds == 0 {
+                    String::new()
+                } else {
+                    offset.id()
+                };
+                return Ok(Self {
+                    id: format!("{prefix}{shown}"),
+                    tz: TimeZone::fixed(offset.to_jiff()?),
+                });
+            }
+        }
         let tz = match TimeZone::get(id) {
             Ok(tz) => tz,
             Err(_) => fallback_time_zone(id)
@@ -592,6 +609,69 @@ impl ZoneId {
         Ok(ZoneOffset {
             seconds: self.tz.to_offset(instant.inner).seconds(),
         })
+    }
+
+    /// Offset of a local time given as epoch day and second of the day, and the seconds that the
+    /// local time moves when it lies in a gap. A time that exists twice takes `preferred` when that
+    /// is one of its offsets, else the earlier one.
+    pub fn offset_of_local(
+        &self,
+        day: i64,
+        second: i64,
+        preferred: Option<i32>,
+    ) -> Result<(i32, i32), ScriptError> {
+        let (first, second, gap) = self.local_offsets(day, second)?;
+        if gap {
+            return Ok((second, second - first));
+        }
+        Ok((
+            if preferred == Some(second) {
+                second
+            } else {
+                first
+            },
+            0,
+        ))
+    }
+
+    /// The earlier and the later offset of a local time.
+    pub fn offsets_of_local(&self, day: i64, second: i64) -> Result<(i32, i32), ScriptError> {
+        let (first, second, _) = self.local_offsets(day, second)?;
+        Ok((first, second))
+    }
+
+    fn local_offsets(&self, day: i64, second: i64) -> Result<(i32, i32, bool), ScriptError> {
+        use jiff::tz::AmbiguousOffset;
+        let local = Timestamp::from_second(day * 86_400 + second)
+            .map_err(|_| illegal_argument("date is out of the supported range"))?;
+        let civil = TimeZone::UTC.to_datetime(local);
+        Ok(match self.tz.to_ambiguous_timestamp(civil).offset() {
+            AmbiguousOffset::Unambiguous { offset } => (offset.seconds(), offset.seconds(), false),
+            AmbiguousOffset::Gap { before, after } => (before.seconds(), after.seconds(), true),
+            AmbiguousOffset::Fold { before, after } => (before.seconds(), after.seconds(), false),
+        })
+    }
+
+    /// Short name of the zone at an instant, such as `CET`; `None` when it only has an offset.
+    #[must_use]
+    pub fn short_name(&self, seconds: i64, nanos: i32) -> Option<String> {
+        let instant = Timestamp::new(seconds, nanos).ok()?;
+        let name = self.tz.to_offset_info(instant).abbreviation().to_owned();
+        name.starts_with(|ch: char| ch.is_ascii_alphabetic())
+            .then_some(name)
+    }
+
+    /// Whether daylight saving time is in effect at an epoch second.
+    #[must_use]
+    pub fn is_daylight(&self, seconds: i64) -> bool {
+        Timestamp::from_second(seconds)
+            .is_ok_and(|instant| self.tz.to_offset_info(instant).dst().is_dst())
+    }
+
+    /// Whether both zones have the same offsets, whatever their names are.
+    #[must_use]
+    pub fn same_rules(&self, other: &Self) -> bool {
+        self.tz == other.tz
     }
 
     /// Returns all available IANA zone IDs.
@@ -1487,11 +1567,16 @@ impl LocalDateTime {
 
     /// Java `LocalDateTime.parse(CharSequence)`.
     pub fn parse(text: &str) -> Result<Self, ScriptError> {
-        let inner: DateTime = text.parse().map_err(|_| {
+        let error = || {
             parse_error(format!(
                 "Text '{text}' could not be parsed as a LocalDateTime"
             ))
-        })?;
+        };
+        // A date alone has no time.
+        if !text.contains(['T', 't']) {
+            return Err(error());
+        }
+        let inner: DateTime = text.parse().map_err(|_| error())?;
         Ok(Self { inner })
     }
 
@@ -1985,9 +2070,20 @@ impl ZonedDateTime {
             });
         }
         if let Ok(timestamp) = text.parse::<Timestamp>() {
+            // The zone is the offset of the text.
+            let offset = text
+                .rfind(['+', '-'])
+                .filter(|at| text[..*at].contains(['T', 't']))
+                .and_then(|at| ZoneId::of(&text[at..]).ok());
+            if let Some(zone) = offset {
+                return Ok(Self {
+                    inner: timestamp.to_zoned_datetime(zone.tz),
+                    zone_id: Some(Cow::Owned(zone.id)),
+                });
+            }
             return Ok(Self {
                 inner: timestamp.to_zoned_datetime(TimeZone::UTC),
-                zone_id: Some(Cow::Borrowed("UTC")),
+                zone_id: Some(Cow::Borrowed("Z")),
             });
         }
         if let Ok(datetime) = text.parse::<DateTime>() {
@@ -2745,41 +2841,32 @@ impl Duration {
     #[must_use]
     pub fn to_iso_string(self) -> String {
         let total = self.total_nanos();
-        let negative = total < 0;
-        let mut abs = total.unsigned_abs();
-        let nanos = (abs % 1_000_000_000) as u32;
-        abs /= 1_000_000_000;
-        let secs = abs;
-        let hours = secs / 3600;
-        let minutes = (secs % 3600) / 60;
-        let seconds = secs % 60;
-        let mut out = String::new();
-        if negative {
-            out.push('-');
+        if total == 0 {
+            return "PT0S".to_owned();
         }
-        out.push('P');
-        let has_time = hours > 0 || minutes > 0 || seconds > 0 || nanos > 0;
-        if has_time {
-            out.push('T');
-            if hours > 0 {
-                out.push_str(&format!("{hours}H"));
+        let (seconds, nanos) = (
+            total / 1_000_000_000,
+            (total % 1_000_000_000).unsigned_abs(),
+        );
+        let (hours, minutes, rest) = (seconds / 3_600, seconds % 3_600 / 60, seconds % 60);
+        let mut out = "PT".to_owned();
+        if hours != 0 {
+            out.push_str(&format!("{hours}H"));
+        }
+        if minutes != 0 {
+            out.push_str(&format!("{minutes}M"));
+        }
+        if rest != 0 || nanos != 0 {
+            // Every part has the sign of the whole.
+            if total < 0 {
+                out.push('-');
             }
-            if minutes > 0 {
-                out.push_str(&format!("{minutes}M"));
+            out.push_str(&rest.unsigned_abs().to_string());
+            if nanos != 0 {
+                out.push('.');
+                out.push_str(format!("{nanos:09}").trim_end_matches('0'));
             }
-            if seconds > 0 || nanos > 0 || (hours == 0 && minutes == 0) {
-                if nanos == 0 {
-                    out.push_str(&format!("{seconds}S"));
-                } else {
-                    let mut frac = format!("{nanos:09}");
-                    while frac.ends_with('0') {
-                        frac.pop();
-                    }
-                    out.push_str(&format!("{seconds}.{frac}S"));
-                }
-            }
-        } else {
-            out.push_str("T0S");
+            out.push('S');
         }
         out
     }

@@ -483,6 +483,7 @@ impl<'a> Run<'a> {
             failures: Vec::new(),
             shards_skipped: 0,
             num_reduce_phases: 1,
+            shards_unavailable: 0,
         };
         result.hit_indices = result
             .response

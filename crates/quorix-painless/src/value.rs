@@ -38,6 +38,8 @@ pub enum ValueTag {
     Pattern = 9,
     /// Arena chunk reference to a closure / method-reference function record.
     Function = 10,
+    /// Index of a library object of the interpreter, see `ScriptArena::natives`.
+    Object = 11,
 }
 
 impl ValueTag {
@@ -56,6 +58,7 @@ impl ValueTag {
             8 => Self::Date,
             9 => Self::Pattern,
             10 => Self::Function,
+            11 => Self::Object,
             _ => return None,
         })
     }
@@ -187,6 +190,25 @@ impl DefValue {
         }
     }
 
+    /// Creates a reference to the object with this index.
+    #[must_use]
+    pub(crate) const fn from_object(index: u32) -> Self {
+        Self {
+            tag: ValueTag::Object as u64,
+            payload: index as u64,
+        }
+    }
+
+    /// Index of the object, if this value is tagged [`ValueTag::Object`].
+    #[must_use]
+    pub(crate) const fn as_object(&self) -> Option<u32> {
+        if self.tag == ValueTag::Object as u64 {
+            Some(self.payload as u32)
+        } else {
+            None
+        }
+    }
+
     /// Creates an IEEE-754 `f64` value preserving exact bit patterns.
     #[must_use]
     pub const fn from_f64(value: f64) -> Self {
@@ -265,6 +287,21 @@ impl DefValue {
             Some(self.payload != 0)
         } else {
             None
+        }
+    }
+
+    /// What an element of a new array of this type is.
+    #[must_use]
+    pub fn array_default(element: &crate::ir::PainlessType) -> Self {
+        use crate::ir::PainlessType;
+        match element {
+            PainlessType::Boolean => Self::from_bool(false),
+            PainlessType::Byte | PainlessType::Short | PainlessType::Char | PainlessType::Int => {
+                Self::from_i32(0)
+            }
+            PainlessType::Long => Self::from_i64(0),
+            PainlessType::Float | PainlessType::Double => Self::from_f64(0.0),
+            _ => Self::null(),
         }
     }
 
@@ -405,6 +442,12 @@ impl DefValue {
                 true
             }
             (ValueTag::Date, ValueTag::Date) => self.payload == other.payload,
+            (ValueTag::Object, ValueTag::Object) => {
+                match (arena.native(*self), arena.native(*other)) {
+                    (Some(left), Some(right)) => left.same(right, arena),
+                    _ => false,
+                }
+            }
             (ValueTag::Pattern, ValueTag::Pattern) => {
                 let (Some(left), Some(right)) = (self.as_chunk_ref(), other.as_chunk_ref()) else {
                     return false;

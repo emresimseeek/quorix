@@ -1,6 +1,7 @@
 //! Follows the cluster state: transport peers, cluster uuid, and the engine.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use quorix_common::{ClusterState, MetadataStore};
@@ -34,12 +35,38 @@ pub fn spawn(
         let mut versions = core.raft.subscribe();
         let mut applied: Option<u64> = None;
         let mut saved_uuid = String::new();
+        let sealed_version = Arc::new(AtomicU32::new(0));
+        let sealing = Arc::new(AtomicBool::new(false));
         loop {
+            if let Err(fatal) = core.metrics().running_state {
+                core.logger
+                    .error("cluster", "raft_stopped", &[("error", &fatal.to_string())]);
+                break;
+            }
             let state = core.state();
+            // From the moment the state has a placement version, the files of this node must not
+            // open in a build that would compute other states from them. Re-attempt after a
+            // failure and whenever the version rises.
+            if should_seal(
+                state.placement_version,
+                sealed_version.load(Ordering::Acquire),
+                sealing.load(Ordering::Acquire),
+            ) && sealing
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                seal(
+                    &core,
+                    state.placement_version,
+                    Arc::clone(&sealed_version),
+                    Arc::clone(&sealing),
+                );
+            }
             core.peers
                 .sync(
                     state.nodes.values().map(|node| &**node),
                     &core.raft_members(),
+                    state.state_version,
                 )
                 .await;
             sync_cluster_uuid(&core, &state, &mut saved_uuid);
@@ -103,6 +130,31 @@ pub fn spawn(
     })
 }
 
+fn should_seal(state_version: u32, sealed_version: u32, in_flight: bool) -> bool {
+    state_version > sealed_version && !in_flight
+}
+
+fn seal(
+    core: &Arc<ClusterCore>,
+    version: u32,
+    sealed_version: Arc<AtomicU32>,
+    sealing: Arc<AtomicBool>,
+) {
+    let core = Arc::clone(core);
+    tokio::spawn(async move {
+        match core.raft.seal_applied_state().await {
+            Ok(()) => {
+                sealed_version.fetch_max(version, Ordering::Release);
+            }
+            Err(err) => {
+                core.logger
+                    .warn("cluster", "seal_failed", &[("error", &err.to_string())]);
+            }
+        }
+        sealing.store(false, Ordering::Release);
+    });
+}
+
 /// A node that joined takes the uuid of the cluster: the transport checks it in every call and
 /// the next start reads it from the file.
 fn sync_cluster_uuid(core: &ClusterCore, state: &ClusterState, saved: &mut String) {
@@ -127,4 +179,21 @@ fn sync_cluster_uuid(core: &ClusterCore, state: &ClusterState, saved: &mut Strin
         return;
     }
     *saved = text;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sealing_retries_after_failure_and_runs_again_when_version_rises() {
+        assert!(!should_seal(0, 0, false));
+        assert!(should_seal(1, 0, false));
+        assert!(!should_seal(1, 0, true));
+        // A failure leaves `sealed_version` at 0, so the next pass retries.
+        assert!(should_seal(1, 0, false));
+        assert!(!should_seal(1, 1, false));
+        // A later upgrade raises the version and must seal again.
+        assert!(should_seal(2, 1, false));
+    }
 }

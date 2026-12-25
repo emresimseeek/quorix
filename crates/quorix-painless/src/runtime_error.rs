@@ -82,6 +82,8 @@ pub enum ScriptError {
     /// A non-linear regex exceeded its `script.painless.regex.limit-factor`
     /// bounded backtracking budget.
     RegexLimitExceeded,
+    /// Tier 1 does not know a member; the interpreter has to run the script.
+    NotInTier1(String),
     /// A primitive parser rejected its input (Java `NumberFormatException`).
     NumberFormat(String),
     /// An argument was invalid, with an explicit OpenSearch-style diagnostic.
@@ -92,6 +94,13 @@ pub enum ScriptError {
     UnsupportedOperation,
     /// An uncaught `throw new Exception(msg)`.
     GenericException(String),
+    /// Any other exception of Java: its type in a response and its message.
+    Java {
+        /// Type of the error, such as `arithmetic_exception`.
+        kind: &'static str,
+        /// Message of the error.
+        message: String,
+    },
     /// A bounded stdlib stream exceeded its configured step or element budget.
     StreamLimitExceeded {
         /// `"steps"` or `"elements"`.
@@ -130,7 +139,8 @@ impl ScriptError {
             Self::IllegalStateMessage(_) => ERR_ILLEGAL_STATE_MESSAGE,
             Self::StreamLimitExceeded { .. } => ERR_STREAM_LIMIT_EXCEEDED,
             Self::UnsupportedOperation => ERR_UNSUPPORTED_OPERATION,
-            Self::GenericException(_) => ERR_USER_THROWN,
+            Self::GenericException(_) | Self::Java { .. } => ERR_USER_THROWN,
+            Self::NotInTier1(_) => ERR_ILLEGAL_STATE,
         }
     }
 
@@ -157,6 +167,8 @@ impl ScriptError {
             Self::StreamLimitExceeded { .. } => "stream limit exceeded",
             Self::UnsupportedOperation => "unsupported operation",
             Self::GenericException(_) => "exception",
+            Self::NotInTier1(_) => "not in tier 1",
+            Self::Java { kind, .. } => kind,
         }
     }
 
@@ -176,7 +188,9 @@ impl ScriptError {
             Self::NumberFormat(message)
             | Self::IllegalArgumentMessage(message)
             | Self::IllegalStateMessage(message)
-            | Self::GenericException(message) => message.clone(),
+            | Self::GenericException(message)
+            | Self::NotInTier1(message)
+            | Self::Java { message, .. } => message.clone(),
             Self::StreamLimitExceeded { kind, limit } => {
                 format!("bounded stream exceeded its {kind} budget of {limit}")
             }
@@ -221,6 +235,16 @@ impl ScriptError {
         }
     }
 
+    /// Class and message of the exception that a `catch` of a script gets.
+    #[must_use]
+    pub fn caught(&self) -> (&'static str, String) {
+        match self {
+            Self::DivisionByZero | Self::UnsupportedOperation => self.java_cause(),
+            Self::Java { kind, message } => (*kind, message.clone()),
+            other => (other.cause_type(), other.detail_message()),
+        }
+    }
+
     /// The error an uncaught `throw new <kind>(message)` leaves the script with; `None` for a
     /// class the allowlist does not know.
     #[must_use]
@@ -229,7 +253,10 @@ impl ScriptError {
             "IllegalArgumentException" => Self::IllegalArgumentMessage(message),
             "IllegalStateException" => Self::IllegalStateMessage(message),
             "Exception" => Self::GenericException(message),
-            _ => return None,
+            _ => Self::Java {
+                kind: java_kind(kind)?,
+                message,
+            },
         })
     }
 
@@ -264,7 +291,8 @@ impl fmt::Display for ScriptError {
             Self::NumberFormat(message)
             | Self::IllegalArgumentMessage(message)
             | Self::IllegalStateMessage(message)
-            | Self::GenericException(message) => f.write_str(message),
+            | Self::GenericException(message)
+            | Self::Java { message, .. } => f.write_str(message),
             Self::StreamLimitExceeded { kind, limit } => {
                 write!(f, "bounded stream exceeded its {kind} budget of {limit}")
             }
@@ -286,6 +314,101 @@ impl From<CompileError> for ScriptError {
     fn from(value: CompileError) -> Self {
         Self::Compile(value)
     }
+}
+
+/// Exception classes that a script can throw, with their type in a response.
+const JAVA_KINDS: &[(&str, &str)] = &[
+    ("ArithmeticException", "arithmetic_exception"),
+    (
+        "ArrayIndexOutOfBoundsException",
+        "array_index_out_of_bounds_exception",
+    ),
+    ("ArrayStoreException", "array_store_exception"),
+    ("ClassCastException", "class_cast_exception"),
+    ("ClassNotFoundException", "class_not_found_exception"),
+    (
+        "CloneNotSupportedException",
+        "clone_not_supported_exception",
+    ),
+    ("IllegalAccessException", "illegal_access_exception"),
+    (
+        "IllegalMonitorStateException",
+        "illegal_monitor_state_exception",
+    ),
+    (
+        "IllegalThreadStateException",
+        "illegal_thread_state_exception",
+    ),
+    ("IndexOutOfBoundsException", "index_out_of_bounds_exception"),
+    ("InstantiationException", "instantiation_exception"),
+    ("InterruptedException", "interrupted_exception"),
+    (
+        "NegativeArraySizeException",
+        "negative_array_size_exception",
+    ),
+    ("NoSuchFieldException", "no_such_field_exception"),
+    ("NoSuchMethodException", "no_such_method_exception"),
+    ("NullPointerException", "null_pointer_exception"),
+    ("NumberFormatException", "number_format_exception"),
+    (
+        "ReflectiveOperationException",
+        "reflective_operation_exception",
+    ),
+    ("RuntimeException", "runtime_exception"),
+    ("SecurityException", "security_exception"),
+    (
+        "StringIndexOutOfBoundsException",
+        "string_index_out_of_bounds_exception",
+    ),
+    (
+        "UnsupportedOperationException",
+        "unsupported_operation_exception",
+    ),
+    (
+        "ConcurrentModificationException",
+        "concurrent_modification_exception",
+    ),
+    ("EmptyStackException", "empty_stack_exception"),
+    ("InputMismatchException", "input_mismatch_exception"),
+    ("NoSuchElementException", "no_such_element_exception"),
+    ("DateTimeException", "date_time_exception"),
+    ("DateTimeParseException", "date_time_parse_exception"),
+    ("ParseException", "parse_exception"),
+    (
+        "UnsupportedTemporalTypeException",
+        "unsupported_temporal_type_exception",
+    ),
+];
+
+/// Whether an exception of `kind` is one of `class` or of a class below it.
+#[must_use]
+pub fn is_exception(kind: &str, class: &str) -> bool {
+    let own = java_class(kind);
+    match class {
+        "Object" | "Exception" => true,
+        "RuntimeException" => !matches!(own.as_str(), "Exception" | "ParseException"),
+        _ => own == class || crate::allowlist::ext::is_subclass(&own, class),
+    }
+}
+
+/// Type in a response of an exception class.
+#[must_use]
+pub fn java_kind(class: &str) -> Option<&'static str> {
+    JAVA_KINDS
+        .iter()
+        .find(|(name, _)| *name == class)
+        .map(|(_, kind)| *kind)
+}
+
+/// Exception class of a type in a response; a class name stays what it is.
+#[must_use]
+pub fn java_class(kind: &str) -> String {
+    if !kind.contains('_') && kind != "exception" {
+        return kind.to_owned();
+    }
+    kind.split('_')
+        .map(|part| part[..1].to_uppercase() + &part[1..])
+        .collect()
 }
 
 #[cfg(test)]

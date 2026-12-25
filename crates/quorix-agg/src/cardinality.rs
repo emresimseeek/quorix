@@ -21,6 +21,7 @@ use crate::ast::{
     CardinalitySpec, MAX_CARDINALITY_PRECISION_THRESHOLD, MIN_CARDINALITY_PRECISION_THRESHOLD,
     MetricResult, TermsMissing,
 };
+use crate::partial::MetricState;
 use crate::traits::{AggMemoryTracker, MetricAccumulator};
 
 /// Minimum HLL++ register precision (`m = 16`).
@@ -276,6 +277,42 @@ impl HllPlusPlus {
             }
             self.storage = HllStorage::Dense(regs);
         }
+    }
+
+    /// The hashes of a sparse sketch in ascending order, or the registers of a dense one.
+    pub(crate) fn into_state(mut self) -> MetricState {
+        self.compact_sparse_and_maybe_promote();
+        match self.storage {
+            HllStorage::Sparse { hashes, .. } => MetricState::Hashes(hashes),
+            HllStorage::Dense(registers) => MetricState::Registers(registers),
+        }
+    }
+
+    /// Merges what [`Self::into_state`] gave for a sketch of the same threshold; `None` when the
+    /// state is not one of such a sketch.
+    pub(crate) fn merge_state(&mut self, state: MetricState) -> Option<()> {
+        let storage = match state {
+            MetricState::Hashes(hashes) => HllStorage::Sparse {
+                hashes,
+                sorted: false,
+            },
+            MetricState::Registers(registers) => {
+                let highest = 64 - self.precision + 1;
+                if registers.len() != self.register_count()
+                    || registers.iter().any(|&r| r > highest)
+                {
+                    return None;
+                }
+                HllStorage::Dense(registers)
+            }
+            _ => return None,
+        };
+        self.merge(&Self {
+            precision: self.precision,
+            precision_threshold: self.precision_threshold,
+            storage,
+        });
+        Some(())
     }
 
     /// Merges another [`HllPlusPlus`] sketch into `self` associatively.

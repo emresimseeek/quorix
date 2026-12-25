@@ -1,0 +1,62 @@
+doc['g'].value => 9.999999990686774, -20.500000035390258
+doc['g'].value.toString() => 9.999999990686774, -20.500000035390258
+doc['g'].iterator().next() => 9.999999990686774, -20.500000035390258
+doc['g'].lat => 9.999999990686774
+doc['g'].getLon() => -20.500000035390258
+doc['g'].lats.length => 2
+doc['g'].lats[0] => 9.999999990686774
+doc['g'].getLons()[0] => -20.500000035390258
+doc['no_g'].lats.length => 0
+doc['no_g'].getLons().length => 0
+def d = doc['g'] ;; d.lats[0] => 9.999999990686774
+doc['g'].geohashDistance('') => E empty geohash
+doc['g'].geohashDistance('a!') => E unsupported symbol [a] in geohash [a!]
+doc['no_g'].geohashDistance('sxk') => E A document doesn't have a value for a field! Use doc[<field>].size()==0 to check if a document is missing a field!
+doc['no_g'].geohashDistanceWithDefault('sxk', 7) => 7.0
+doc['no_g'].arcDistanceWithDefault(1, 2, 7) => 7.0
+doc['no_g'].planeDistanceWithDefault(1, 2, 7) => 7.0
+doc['no_g'].lat => E A document doesn't have a value for a field! Use doc[<field>].size()==0 to check if a document is missing a field!
+doc['no_g'].arcDistance(1, 2) => E A document doesn't have a value for a field! Use doc[<field>].size()==0 to check if a document is missing a field!
+doc['g'].x => E Illegal list shortcut value [x].
+doc['no_g'].x => E Illegal list shortcut value [x].
+doc['k'].x => E Illegal list shortcut value [x].
+doc['n'].lat => E Illegal list shortcut value [lat].
+doc['n'].size => E Illegal list shortcut value [size].
+doc['g'].value.x => E dynamic getter [org.opensearch.common.geo.GeoPoint, x] not found
+doc['g'].x() => E dynamic method [org.opensearch.index.fielddata.ScriptDocValues.GeoPoints, x/0] not found
+doc['k'].x() => E dynamic method [org.opensearch.index.fielddata.ScriptDocValues.Strings, x/0] not found
+doc['n'].x() => E dynamic method [org.opensearch.index.fielddata.ScriptDocValues.Longs, x/0] not found
+doc['f'].x() => E dynamic method [org.opensearch.index.fielddata.ScriptDocValues.Doubles, x/0] not found
+doc['d'].x() => E dynamic method [org.opensearch.index.fielddata.ScriptDocValues.Dates, x/0] not found
+doc['b'].x() => E dynamic method [org.opensearch.index.fielddata.ScriptDocValues.Booleans, x/0] not found
+doc['u'].x() => E dynamic method [org.opensearch.index.fielddata.ScriptDocValues.UnsignedLongs, x/0] not found
+doc['g'].x(1) => E dynamic method [org.opensearch.index.fielddata.ScriptDocValues.GeoPoints, x/1] not found
+doc['n'].size(1) => E dynamic method [org.opensearch.index.fielddata.ScriptDocValues.Longs, size/1] not found
+doc['n'].getLat() => E dynamic method [org.opensearch.index.fielddata.ScriptDocValues.Longs, getLat/0] not found
+doc['n'].arcDistance(1, 2) => E dynamic method [org.opensearch.index.fielddata.ScriptDocValues.Longs, arcDistance/2] not found
+doc['k'].get(0, 1) => E dynamic method [org.opensearch.index.fielddata.ScriptDocValues.Strings, get/2] not found
+doc['k'] => [a, b]
+doc['n'] => [3, 5]
+doc['f'] => [1.5, 2.0]
+doc['d'] => [2021-02-02T01:30Z]
+doc['b'] => [false, true]
+doc['u'] => [7]
+doc['no_g'] => []
+doc['g'] => [9.999999990686774, -20.500000035390258, 40.49999997485429, 29.24999998882413]
+doc['k'].length => 2
+doc['n'].0 => 3
+doc['n'][1] => 5
+doc['g'][0] => 9.999999990686774, -20.500000035390258
+doc['k'].join('-') => a-b
+doc['k'].stream().count() => 2
+doc['n'].sum() => 8.0
+doc['k'].indexOf('b') => 1
+doc['k'].hashCode() => 4066
+doc['k'].add('x') => E null
+doc['k'].collect(x -> x + '!') => [a!, b!]
+doc['k'].subList(0, 1) => [a]
+doc['k'].toArray().length => 2
+doc['k'].any(x -> x == 'a') => true
+doc['n'].asCollection() => [3, 5]
+doc['k'].getLength() => 2
+doc['n'].stream().mapToLong(x -> x).sum() => 8

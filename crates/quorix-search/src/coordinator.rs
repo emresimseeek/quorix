@@ -12,7 +12,7 @@ use std::time::Instant;
 use bytes::Bytes;
 use quorix_common::{
     BitsetView, BoxFuture, CancellationToken, InternalSystemPrivilege, MemoryReservation, PoolKind,
-    QuorixError, QuorixResult, SecurityContext, ThreadPoolRegistry,
+    QuorixError, QuorixResult, SecurityContext, SegmentUlid, ThreadPoolRegistry,
 };
 use quorix_index::{ColumnKind, SegmentReader};
 use quorix_query::parallel::{InFlightSearchGuard, adaptive_worker_count, parallel_run_workers};
@@ -23,7 +23,7 @@ use quorix_query::{
     execute_top_k_on_shard, fuse_subquery_hits, parallel_map_indices, parallel_worker_count,
 };
 
-use crate::collapse::{GroupedHits, keep_first_of_group};
+use crate::collapse::{GroupedHits, group_key, keep_first_of_group};
 use crate::explain::explain_hit;
 use crate::numeric_type::NumericCast;
 use crate::request::{CountRequest, SearchRequest, SortField, SortMissing, SortOrder, SortSpec};
@@ -53,6 +53,52 @@ pub struct SearchGroup {
     pub segments: Range<usize>,
     /// Request to run over these segments.
     pub request: SearchRequest,
+}
+
+/// Where a hit is, in terms that hold on the node that found it: the index by its position in the
+/// search, the segment by its id, and the document number in that segment. It stays valid as long
+/// as the segments of the query step are held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DocRef {
+    /// Position of the index among the [`SearchGroup`]s of the search.
+    pub group: u32,
+    /// Segment that holds the document.
+    pub segment: SegmentUlid,
+    /// Document number inside the segment.
+    pub doc_id: u32,
+}
+
+/// One hit of the query step: what a merge orders it by, and what the fetch step needs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Candidate {
+    /// The document.
+    pub doc: DocRef,
+    /// Relevance score.
+    pub score: f32,
+    /// Sort values, aligned with the sort of the request.
+    pub sort_keys: Vec<SortValue>,
+    /// What each `rescore` clause did to the score; recorded only for `explain`.
+    pub rescore_trace: Option<Box<[RescoreStep]>>,
+}
+
+/// Result of the query step: the best `from + size` hits in order and what is known about all
+/// matches.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueryAnswer {
+    /// Hits, best first.
+    pub hits: Vec<Candidate>,
+    /// Number of matches.
+    pub total_hits: TotalHits,
+    /// Best score of all matches, when it was computed.
+    pub max_score: Option<f32>,
+    /// A segment stopped at the deadline of the request; the answer is the partial result.
+    pub timed_out: bool,
+}
+
+/// What the query step keeps for the fetch step and cannot leave the node.
+#[derive(Default)]
+pub struct QueryState {
+    explain_plans: Vec<Option<Arc<PreparedShardPlan>>>,
 }
 
 /// Best candidates of one index, before the hits are read.
@@ -501,10 +547,7 @@ impl LocalSearchCoordinator {
         cancel: CancellationToken,
         force_shard_doc: bool,
     ) -> QuorixResult<SearchResponse> {
-        let shards: Vec<(Range<usize>, &SearchRequest)> = groups
-            .iter()
-            .map(|g| (g.segments.clone(), &g.request))
-            .collect();
+        let shards = shards_of(groups);
         self.search_shards(segments, &shards, analyzers, sec, cancel, force_shard_doc)
     }
 
@@ -529,7 +572,48 @@ impl LocalSearchCoordinator {
         )
     }
 
-    fn search_shards(
+    /// The query step: finds the best `from + size` hits of all `groups` without reading them.
+    /// The answer and the state belong to these `segments`; the caller holds on to them until
+    /// the fetch step ran, so a merge or refresh in between changes nothing.
+    pub fn query(
+        &self,
+        segments: &[Arc<dyn SegmentReader>],
+        groups: &[SearchGroup],
+        analyzers: &AnalyzerRegistry,
+        sec: &SecurityContext,
+        cancel: CancellationToken,
+        force_shard_doc: bool,
+    ) -> QuorixResult<(QueryAnswer, QueryState)> {
+        let shards = shards_of(groups);
+        self.query_shards(segments, &shards, analyzers, sec, cancel, force_shard_doc)
+    }
+
+    /// The fetch step: reads `hits` of a query step over the same `segments` and `groups`, in the
+    /// order given.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fetch(
+        &self,
+        segments: &[Arc<dyn SegmentReader>],
+        groups: &[SearchGroup],
+        state: &QueryState,
+        hits: Vec<Candidate>,
+        analyzers: &AnalyzerRegistry,
+        sec: &SecurityContext,
+        force_shard_doc: bool,
+    ) -> QuorixResult<Vec<SearchHitDocument>> {
+        let shards = shards_of(groups);
+        self.fetch_shards(
+            segments,
+            &shards,
+            state,
+            hits,
+            analyzers,
+            sec,
+            force_shard_doc,
+        )
+    }
+
+    fn query_shards(
         &self,
         segments: &[Arc<dyn SegmentReader>],
         shards: &[(Range<usize>, &SearchRequest)],
@@ -537,8 +621,7 @@ impl LocalSearchCoordinator {
         sec: &SecurityContext,
         cancel: CancellationToken,
         force_shard_doc: bool,
-    ) -> QuorixResult<SearchResponse> {
-        let start = Instant::now();
+    ) -> QuorixResult<(QueryAnswer, QueryState)> {
         let Some(&(_, request)) = shards.first() else {
             return Err(QuorixError::Internal {
                 reason: "a search needs at least one index".to_owned(),
@@ -548,7 +631,7 @@ impl LocalSearchCoordinator {
         let eff_cancel = effective_cancel(cancel, request.timeout);
         if let Err(err) = eff_cancel.check() {
             return if is_timeout(&err) {
-                Ok(timed_out_response(start))
+                Ok((QueryAnswer::timed_out(), QueryState::default()))
             } else {
                 Err(err)
             };
@@ -643,18 +726,59 @@ impl LocalSearchCoordinator {
                 sec,
             )?;
         }
-        let page: Vec<SortCandidate> = phase
+        // Every index brings its own best ones.
+        phase.winners.truncate(k);
+        let hits = phase
             .winners
             .into_iter()
-            .skip(request.from)
-            .take(request.size)
+            .map(|winner| {
+                let group = shards.partition_point(|(r, _)| r.end <= winner.segment_index);
+                Candidate {
+                    doc: DocRef {
+                        group: u32::try_from(group).unwrap_or(u32::MAX),
+                        segment: segments[winner.segment_index].segment_ulid(),
+                        doc_id: winner.doc_id,
+                    },
+                    score: winner.score,
+                    sort_keys: winner.sort_keys,
+                    rescore_trace: winner.rescore_trace,
+                }
+            })
             .collect();
+        Ok((
+            QueryAnswer {
+                hits,
+                total_hits: phase.total_hits,
+                max_score: phase.max_score,
+                timed_out: phase.timed_out,
+            },
+            QueryState {
+                explain_plans: phase.explain_plans,
+            },
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_shards(
+        &self,
+        segments: &[Arc<dyn SegmentReader>],
+        shards: &[(Range<usize>, &SearchRequest)],
+        state: &QueryState,
+        hits: Vec<Candidate>,
+        analyzers: &AnalyzerRegistry,
+        sec: &SecurityContext,
+        force_shard_doc: bool,
+    ) -> QuorixResult<Vec<SearchHitDocument>> {
+        let page = hits
+            .into_iter()
+            .map(|hit| winner_of(segments, shards, hit))
+            .collect::<QuorixResult<Vec<SortCandidate>>>()?;
         let hits = if let [(_, request)] = shards {
             fetch_hits(
                 segments,
                 request,
                 page,
-                phase.explain_plans.first().and_then(Option::as_deref),
+                state.explain_plans.first().and_then(Option::as_deref),
                 FetchMode::root(force_shard_doc),
                 analyzers,
                 sec,
@@ -679,7 +803,7 @@ impl LocalSearchCoordinator {
                     segments,
                     shards[idx].1,
                     winners,
-                    phase.explain_plans.get(idx).and_then(Option::as_deref),
+                    state.explain_plans.get(idx).and_then(Option::as_deref),
                     FetchMode::root(force_shard_doc),
                     analyzers,
                     sec,
@@ -691,22 +815,46 @@ impl LocalSearchCoordinator {
             slots.into_iter().flatten().collect()
         };
 
-        let max_score = if request.size == 0 {
-            None
-        } else if request.sort.is_empty()
-            || request.track_scores
-            || (request.sort[0].field == SortField::Score
-                && request.sort[0].order == SortOrder::Desc)
-        {
-            phase.max_score
-        } else {
-            None
+        Ok(hits)
+    }
+
+    fn search_shards(
+        &self,
+        segments: &[Arc<dyn SegmentReader>],
+        shards: &[(Range<usize>, &SearchRequest)],
+        analyzers: &AnalyzerRegistry,
+        sec: &SecurityContext,
+        cancel: CancellationToken,
+        force_shard_doc: bool,
+    ) -> QuorixResult<SearchResponse> {
+        let start = Instant::now();
+        let (mut answer, state) =
+            self.query_shards(segments, shards, analyzers, sec, cancel, force_shard_doc)?;
+        let Some(&(_, request)) = shards.first() else {
+            return Err(no_index());
         };
+        let page: Vec<Candidate> = answer
+            .hits
+            .drain(..)
+            .skip(request.from)
+            .take(request.size)
+            .collect();
+        let hits = self.fetch_shards(
+            segments,
+            shards,
+            &state,
+            page,
+            analyzers,
+            sec,
+            force_shard_doc,
+        )?;
+
+        let max_score = request.shown_max_score(answer.max_score);
 
         Ok(SearchResponse {
             took_ms: start.elapsed().as_millis() as u64,
-            timed_out: phase.timed_out,
-            total_hits: phase.total_hits,
+            timed_out: answer.timed_out,
+            total_hits: answer.total_hits,
             max_score,
             hits,
             rag_answer: None,
@@ -861,6 +1009,20 @@ impl LocalSearchCoordinator {
                     enable_cbo: request.enable_cbo,
                 },
             )?);
+
+            // An explanation shows the clauses as the request has them.
+            let explain_plan = if request.explain {
+                Some(Arc::new(PreparedShardPlan::prepare_unfolded(
+                    active_query,
+                    &seg_refs,
+                    stats_segments.unwrap_or(&seg_refs),
+                    sec,
+                    analyzers,
+                    request.bm25,
+                )?))
+            } else {
+                None
+            };
 
             let sort_specs = Arc::new(effective_sort);
             let needs_score = sort_needs_score(&request.sort)
@@ -1101,7 +1263,7 @@ impl LocalSearchCoordinator {
                 winners: sorted,
                 total_hits,
                 max_score: global_max_score,
-                explain_plan: request.explain.then_some(plan),
+                explain_plan,
                 timed_out,
             }
         };
@@ -1436,15 +1598,13 @@ impl LocalSearchCoordinator {
             explain_plans.push(if request.explain && !fused.is_empty() {
                 let seg_refs: Vec<&dyn SegmentReader> =
                     segments[range.clone()].iter().map(Arc::as_ref).collect();
-                Some(Arc::new(PreparedShardPlan::prepare(
+                Some(Arc::new(PreparedShardPlan::prepare_unfolded(
                     &request.query,
+                    &seg_refs,
                     &seg_refs,
                     sec,
                     analyzers,
-                    QueryExecOptions {
-                        bm25: request.bm25,
-                        enable_cbo: request.enable_cbo,
-                    },
+                    request.bm25,
                 )?))
             } else {
                 None
@@ -1525,12 +1685,13 @@ fn fetch_hits(
         let seg_refs: Vec<&dyn SegmentReader> = segments.iter().map(Arc::as_ref).collect();
         let mut plans = Vec::with_capacity(request.rescore.len());
         for clause in &request.rescore {
-            let plan = PreparedShardPlan::prepare(
+            let plan = PreparedShardPlan::prepare_unfolded(
                 &clause.query,
+                &seg_refs,
                 &seg_refs,
                 sec,
                 analyzers,
-                QueryExecOptions::default(),
+                quorix_query::Bm25Params::default(),
             )?;
             plans.push((clause, plan));
         }
@@ -1853,6 +2014,48 @@ fn unscale_sort_keys(winners: &mut [SortCandidate], request: &SearchRequest) {
             }
         }
     }
+}
+
+/// Shows `scaled_float` sort values as floats. A node that searches only one of the indices of
+/// a search does this itself, as the merge over several indices would.
+pub fn unscale_candidates(hits: &mut [Candidate], request: &SearchRequest) {
+    for (position, spec) in request.sort.iter().enumerate() {
+        let Some(factor) = spec.scaled_float_factor else {
+            continue;
+        };
+        // Read as another type, the keys are decoded already.
+        if NumericCast::of(spec, "scaled_float").is_some() {
+            continue;
+        }
+        for hit in hits.iter_mut() {
+            if let Some(key @ SortValue::I64(_)) = hit.sort_keys.get_mut(position)
+                && let SortValue::I64(scaled) = *key
+            {
+                *key = SortValue::F64(quorix_index::decode_scaled_float(scaled, factor));
+            }
+        }
+    }
+}
+
+/// The collapse group of a hit, as bytes that are equal for equal values on every node.
+///
+/// # Errors
+///
+/// The document has several values, or the segment is not one of `segments`.
+pub fn collapse_group(
+    segments: &[Arc<dyn SegmentReader>],
+    doc: &DocRef,
+    field: &str,
+    sec: &SecurityContext,
+) -> QuorixResult<Vec<u8>> {
+    let segment = segments
+        .iter()
+        .find(|segment| segment.segment_ulid() == doc.segment)
+        .ok_or_else(|| QuorixError::Internal {
+            reason: "a hit names a segment that this search does not hold".to_owned(),
+            caused_by: None,
+        })?;
+    Ok(group_key(segment.as_ref(), field, doc.doc_id, sec)?.to_bytes())
 }
 
 fn merge_query_phases(
@@ -3085,18 +3288,58 @@ fn check_not_cancelled(token: &CancellationToken) -> QuorixResult<()> {
     Ok(())
 }
 
-/// The answer of a search whose deadline had passed before it started.
-fn timed_out_response(start: Instant) -> SearchResponse {
-    SearchResponse {
-        took_ms: start.elapsed().as_millis() as u64,
-        timed_out: true,
-        total_hits: TotalHits {
-            value: 0,
-            relation: TotalHitsRelation::Eq,
-        },
-        max_score: None,
-        hits: Vec::new(),
-        rag_answer: None,
+fn shards_of(groups: &[SearchGroup]) -> Vec<(Range<usize>, &SearchRequest)> {
+    groups
+        .iter()
+        .map(|g| (g.segments.clone(), &g.request))
+        .collect()
+}
+
+fn no_index() -> QuorixError {
+    QuorixError::Internal {
+        reason: "a search needs at least one index".to_owned(),
+        caused_by: None,
+    }
+}
+
+/// The candidate a reference stands for, in the segment list of this search.
+fn winner_of(
+    segments: &[Arc<dyn SegmentReader>],
+    shards: &[(Range<usize>, &SearchRequest)],
+    hit: Candidate,
+) -> QuorixResult<SortCandidate> {
+    let segment_index = shards
+        .get(hit.doc.group as usize)
+        .and_then(|(range, _)| {
+            range
+                .clone()
+                .find(|&at| segments[at].segment_ulid() == hit.doc.segment)
+        })
+        .ok_or_else(|| QuorixError::Internal {
+            reason: "a hit names a segment that this search does not hold".to_owned(),
+            caused_by: None,
+        })?;
+    Ok(SortCandidate {
+        segment_index,
+        doc_id: hit.doc.doc_id,
+        score: hit.score,
+        sort_keys: hit.sort_keys,
+        rescore_trace: hit.rescore_trace,
+    })
+}
+
+impl QueryAnswer {
+    /// The answer of a search whose deadline had passed before it started.
+    fn timed_out() -> Self {
+        Self {
+            hits: Vec::new(),
+            total_hits: TotalHits {
+                value: 0,
+                relation: TotalHitsRelation::Eq,
+            },
+            max_score: None,
+            timed_out: true,
+        }
     }
 }
 

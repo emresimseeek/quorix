@@ -497,7 +497,7 @@ fn slot_field_mut(kind: &mut AggKind, slot: u32) -> Option<&mut String> {
     }
 }
 
-fn set_slot_field(kind: &mut AggKind, slot: u32, name: &str) {
+pub(crate) fn set_slot_field(kind: &mut AggKind, slot: u32, name: &str) {
     if let AggKind::DiversifiedSampler(s) = kind {
         s.field = Some(name.to_owned());
     } else if let Some(field) = slot_field_mut(kind, slot) {
@@ -862,7 +862,7 @@ fn coerce_missing(
             crate::histogram::parse_date_math_ms_with_format(
                 &text,
                 &TimeZone::UTC,
-                jiff::Timestamp::now().as_millisecond(),
+                quorix_query::moment::now_millis(),
                 date_format,
             )
             .map(Raw::Long)
@@ -959,7 +959,7 @@ fn store(
                         crate::histogram::parse_date_math_ms_with_format(
                             text,
                             &TimeZone::UTC,
-                            jiff::Timestamp::now().as_millisecond(),
+                            quorix_query::moment::now_millis(),
                             date_format,
                         )
                     }

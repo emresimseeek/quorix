@@ -181,8 +181,23 @@ pub fn execute_scripted_metric_agg<F>(
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
     ctx: AggContext<'_>,
-    mut fill_mask: F,
+    fill_mask: F,
 ) -> QuorixResult<ScriptValue>
+where
+    F: FnMut(usize, u32, &mut SelectionMask),
+{
+    let states = combined_script_states(spec, segments, sec, ctx, fill_mask)?;
+    reduce_script_states(spec, &states)
+}
+
+/// What `combine_script` gives for every segment.
+pub(crate) fn combined_script_states<F>(
+    spec: &ScriptedMetricSpec,
+    segments: &[Arc<dyn SegmentReader>],
+    sec: &SecurityContext,
+    ctx: AggContext<'_>,
+    mut fill_mask: F,
+) -> QuorixResult<Vec<ScriptValue>>
 where
     F: FnMut(usize, u32, &mut SelectionMask),
 {
@@ -193,10 +208,10 @@ where
         .transpose()?;
     let map_spec = merge_params(&spec.map_script, &spec.params)?;
     let combine_spec = merge_params(&spec.combine_script, &spec.params)?;
-    let mut reduce_spec = merge_params(&spec.reduce_script, &spec.params)?;
-    reduce_spec.source = rewrite_identifiers_to_params(&reduce_spec.source, &["states"], "__q_");
+    // A name used twice is refused before any script runs.
+    merge_params(&spec.reduce_script, &spec.params)?;
 
-    let mut combined_states: Vec<ScriptParam> = Vec::with_capacity(segments.len());
+    let mut combined_states = Vec::with_capacity(segments.len());
 
     for (seg_idx, segment) in segments.iter().enumerate() {
         let mut state = ScriptValue::Object(BTreeMap::new());
@@ -254,12 +269,23 @@ where
         let mut combine_compiled =
             CompiledSearchScript::compile(&combine_spec, ScriptContext::Aggs)?;
         let combined = combine_compiled.eval_with_params(&[], Some(&state))?;
-        combined_states.push(script_value_to_param(&combined));
+        combined_states.push(combined);
     }
+    Ok(combined_states)
+}
+
+/// Runs `reduce_script` over the combined states.
+pub(crate) fn reduce_script_states(
+    spec: &ScriptedMetricSpec,
+    states: &[ScriptValue],
+) -> QuorixResult<ScriptValue> {
+    let mut reduce_spec = merge_params(&spec.reduce_script, &spec.params)?;
+    reduce_spec.source = rewrite_identifiers_to_params(&reduce_spec.source, &["states"], "__q_");
+    let states = states.iter().map(script_value_to_param).collect();
 
     let mut reduce_compiled = CompiledSearchScript::compile(&reduce_spec, ScriptContext::Aggs)?;
     reduce_compiled.eval_with_params(
-        &[("__q_states".to_owned(), ScriptParam::Array(combined_states))],
+        &[("__q_states".to_owned(), ScriptParam::Array(states))],
         None,
     )
 }

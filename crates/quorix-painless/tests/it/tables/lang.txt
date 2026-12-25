@@ -1,0 +1,175 @@
+'abc'.encodeBase64() => YWJj
+'YWJj'.decodeBase64() => abc
+'a-b-c'.splitOnToken('-').length => 3
+'a-b-c'.splitOnToken('-', 2)[1] => b-c
+'abc'.codePointBefore(1) => 97
+'abc'.codePointCount(0, 2) => 2
+'abc'.offsetByCodePoints(0, 1) => 1
+'abc'.contentEquals('abc') => true
+'abc'.regionMatches(true, 0, 'AB', 0, 2) => true
+'abc'.subSequence(0, 2) => ab
+String.copyValueOf('abc'.toCharArray()) => abc
+String.copyValueOf('abcd'.toCharArray(), 1, 2) => bc
+'abc'.replaceAll(/b/, m -> m.group().toUpperCase()) => aBc
+'abcb'.replaceFirst(/b/, m -> 'x') => axcb
+'a1b22'.replaceAll(/([0-9]+)/, m -> '<' + m.group(1) + '>') => a<1>b<22>
+def m = /(?<y>\d+)-(?<z>\d+)/.matcher('12-34'); m.matches() ;; m.namedGroup('z') => 34
+def x = new int[] {1, 2, 3} ;; x.length => 3
+def x = [7, 8, 9] ;; x.0 => 7
+def x = [7, 8, 9] ;; x.length => 3
+def x = [7, 8, 9]; x.1 = 5 ;; x => [7, 5, 9]
+List x = [7, 8, 9] ;; x.length => 3
+int[][] a = new int[2][3]; a[1][2] = 4 ;; a[1][2] + a[0][0] + a.length + a[0].length => 9
+Comparator c = Comparator.comparing(x -> x.length()); List l = ['ccc', 'a', 'bb']; l.sort(c) ;; l => [a, bb, ccc]
+[1, 2, 3].sum() => 6.0
+[1, 2, 3].sum(x -> x * 2) => 12.0
+[1.5, 2.5].sum() => 4.0
+[1, 2, 3].getLength() => 3
+[1, 2, 3].asList() => [1, 2, 3]
+[1, 2, 3].asCollection().size() => 3
+[1, 2, 3].any(x -> x > 2) => true
+[1, 2, 3].every(x -> x > 2) => false
+[1, 2, 3].collect(x -> x + 1) => [2, 3, 4]
+[1, 2, 3].collect(new ArrayList(), x -> x + 1) => [2, 3, 4]
+[1, 2, 3].find(x -> x > 1) => 2
+[1, 2, 3].find(x -> x > 9) => null
+[1, 2, 3].findAll(x -> x > 1) => [2, 3]
+[1, 2, 3].findResult(x -> x > 1 ? 'y' : null) => y
+[1, 2, 3].findResult('n', x -> x > 9 ? 'y' : null) => n
+[1, 2, 3].findResults(x -> x > 1 ? x * 2 : null) => [4, 6]
+[1, 2, 3].join('-') => 1-2-3
+[1, 2, 3].split(x -> x > 1) => [[2, 3], [1]]
+[1, 2, 3].groupBy(x -> x > 1) => {false=[1], true=[2, 3]}
+List o = []; [1, 2].each(x -> o.add(x * 2)) ;; o => [2, 4]
+List o = []; ['a', 'b'].eachWithIndex((x, i) -> o.add(x + i)) ;; o => [a0, b1]
+[[1, 2], [3]].getByPath('0.1') => 2
+['a': ['b': [5, 6]]].getByPath('a.b.1') => 6
+['a': 1].getByPath('b', 'none') => none
+['a': 1].getByPath('b') => E Could not find value at path [b]
+['a': 1, 'b': 2].collect((k, v) -> k + v) => [a1, b2]
+['a': 1, 'b': 2].count((k, v) -> v > 1) => 1
+['a': 1, 'b': 2].every((k, v) -> v > 1) => false
+['a': 1, 'b': 2].find((k, v) -> v > 1) => b=2
+['a': 1, 'b': 2].findAll((k, v) -> v > 1) => {b=2}
+['a': 1, 'b': 2].findResult((k, v) -> v > 1 ? k : null) => b
+['a': 1, 'b': 2].findResults((k, v) -> v > 1 ? k : null) => [b]
+['a': 1, 'b': 2].groupBy((k, v) -> v > 1) => {false={a=1}, true={b=2}}
+List o = []; ['a': 1].each((k, v) -> o.add(k + v)) ;; o => [a1]
+Integer.toBinaryString(10) => 1010
+Integer.toHexString(-1) => ffffffff
+Integer.toOctalString(8) => 10
+Integer.toString(255, 16) => ff
+Integer.parseInt('ff', 16) => 255
+Integer.reverse(1) => -2147483648
+Integer.highestOneBit(100) => 64
+Integer.numberOfTrailingZeros(8) => 3
+Integer.numberOfLeadingZeros(8) => 28
+Integer.bitCount(255) => 8
+Integer.rotateLeft(1, 33) => 2
+Integer.signum(-5) => -1
+Integer.toUnsignedString(-1) => 4294967295
+Integer.divideUnsigned(-1, 2) => 2147483647
+Integer.remainderUnsigned(-1, 7) => 3
+Integer.parseUnsignedInt('4294967295') => -1
+Integer.reverseBytes(1) => 16777216
+Integer.toUnsignedLong(-1) => 4294967295
+Long.toHexString(-1L) => ffffffffffffffff
+Long.toString(-255L, 16) => -ff
+Long.toUnsignedString(-1L) => 18446744073709551615
+Long.divideUnsigned(-1L, 2L) => 9223372036854775807
+Long.remainderUnsigned(-1L, 7L) => 1
+Long.reverse(1L) => -9223372036854775808
+Long.reverseBytes(1L) => 72057594037927936
+Long.highestOneBit(100L) => 64
+Long.parseUnsignedLong('18446744073709551615') => -1
+Long.numberOfLeadingZeros(8L) => 60
+Double.doubleToLongBits(1.5) => 4609434218613702656
+Double.longBitsToDouble(4609434218613702656L) => 1.5
+Double.toHexString(1.0) => 0x1.0p0
+Double.toHexString(0.1) => 0x1.999999999999ap-4
+Double.MIN_VALUE => 4.9E-324
+Double.MAX_VALUE => 1.7976931348623157E308
+Double.MIN_NORMAL => 2.2250738585072014E-308
+Double.MAX_EXPONENT => 1023
+Double.isFinite(1.0) => true
+Float.floatToIntBits(1.5f) => 1069547520
+Float.intBitsToFloat(1069547520) => 1.5
+Float.toHexString(1.0f) => 0x1.0p0
+Float.MAX_VALUE => 3.4028235E38
+Integer.MAX_VALUE => 2147483647
+Long.MIN_VALUE => -9223372036854775808
+Short.MAX_VALUE => 32767
+Byte.MIN_VALUE => -128
+Byte.toUnsignedInt((byte)-1) => 255
+Short.toUnsignedInt((short)-1) => 65535
+Boolean.logicalXor(true, false) => true
+Boolean.parseBoolean('TRUE') => true
+Boolean.compare(true, false) => 1
+Character.isLetter((char)'a') => true
+Character.isDigit((char)'1') => true
+Character.getNumericValue((char)'z') => 35
+Character.toUpperCase((char)'a') == (char)'A' => true
+Character.isWhitespace((char)' ') => true
+Character.isJavaIdentifierStart((char)'_') => true
+Character.charCount(65536) => 2
+Character.digit((char)'f', 16) => 15
+Character.forDigit(11, 16) == (char)'b' => true
+Character.MAX_RADIX => 36
+Character.isSurrogate((char)'a') => false
+Math.IEEEremainder(5.0, 3.0) => -1.0
+Math.nextUp(1.0) => 1.0000000000000002
+Math.ulp(1.0) => 2.220446049250313E-16
+Math.copySign(1.0, -2.0) => -1.0
+Math.scalb(1.0, 3) => 8.0
+Math.rint(2.5) => 2.0
+StrictMath.hypot(3.0, 4.0) => 5.0
+StringBuilder b = new StringBuilder('abc'); b.insert(1, 'X').reverse() ;; b => cbXa
+StringBuilder b = new StringBuilder('abc'); b.deleteCharAt(1).append(5).setLength(2) ;; b => ac
+StringBuilder b = new StringBuilder('abcd'); b.replace(1, 3, 'ZZZ') ;; b.toString() + b.indexOf('Z') + b.lastIndexOf('Z') => aZZZd13
+StringBuffer b = new StringBuffer('abc'); b.append(true).delete(0, 1) ;; b => bctrue
+new IllegalArgumentException('x').getMessage() => x
+new IllegalStateException('x').toString() => java.lang.IllegalStateException: x
+new UnsupportedOperationException().getMessage() => null
+new Exception('a').getLocalizedMessage() => a
+String.format('%s-%s', new def[] {'a', 1}) => a-1
+String.format('%5d|%-5d|%05d', new def[] {42, 42, 42}) =>    42|42   |00042
+String.format('%,d %+d %(d', new def[] {1234567, 5, -5}) => 1,234,567 +5 (5)
+String.format('%x %X %o', new def[] {255, 255, 8}) => ff FF 10
+String.format('%x', new def[] {-1}) => ffffffff
+String.format('%.2f', new def[] {1.005}) => 1.01
+String.format('%.2f %8.3f %-8.1f|', new def[] {2.345, 3.14159, 2.25}) => 2.35    3.142 2.3     |
+String.format('%,.2f', new def[] {1234567.891}) => 1,234,567.89
+String.format('%e %.2E', new def[] {12345.678, 0.00012}) => 1.234568e+04 1.20E-04
+String.format('%g %g', new def[] {0.0001, 123456789.0}) => 0.000100000 1.23457e+08
+String.format('%b %c %h', new def[] {true, 65, 'abc'}) => true A 17862
+String.format('%S %10s %-10s| %.2s', new def[] {'abc', 'r', 'l', 'cut'}) => ABC          r l         | cu
+String.format('%2$s %1$s %<s', new def[] {'a', 'b'}) => b a a
+String.format('%% %n', new def[] {}).length() => 3
+String.format('%d', new def[] {'x'}) => E d != java.lang.String
+String.format('%s %s', new def[] {'x'}) => E Format specifier '%s'
+String.format('%q', new def[] {'x'}) => E Conversion = 'q'
+String.format(Locale.ROOT, '%.1f', new def[] {0.25}) => 0.3
+String.format('%s', new def[] {[1, 2]}) => [1, 2]
+String.format('%f', new def[] {null}) => null
+String.format('%08.2f', new def[] {-3.14159}) => -0003.14
+String.format('%#x', new def[] {255}) => 0xff
+'' + 1.1f => 1.1
+1.1f + 'x' => 1.1x
+Float.MIN_VALUE => 1.4E-45
+1e-320 => 1.0E-320
+2e-323 => 2.0E-323
+1.0e10 => 1.0E10
+1.0e23 => 1.0E23
+'abc'.hashCode() => 96354
+new IllegalArgumentException().toString() => java.lang.IllegalArgumentException
+['a', 'b'][-2] => a
+Map m = [-1: 'a'] ;; m[-1] => a
+def r = 0; int z = 0; try { r = 1 / z } catch (ArithmeticException e) { r = e.getMessage() } def q = r ;; q => / by zero
+def r = 0; int z = 0; try { r = 1 / z } catch (RuntimeException e) { r = 7 } def q = r ;; q => 7
+def r = 0; try { r = Integer.parseInt('x') } catch (NumberFormatException e) { r = 8 } def q = r ;; q => 8
+def r = 0; try { r = Integer.parseInt('x') } catch (ArithmeticException e) { r = 8 } catch (IllegalArgumentException e) { r = 9 } def q = r ;; q => 9
+def r = 0; try { throw new UnsupportedOperationException('no') } catch (IllegalStateException e) { r = 1 } catch (RuntimeException e) { r = e.toString() } def q = r ;; q => java.lang.UnsupportedOperationException: no
+def r = 0; def n = null; try { n.length() } catch (NullPointerException e) { r = 3 } def q = r ;; q => 3
+def r = 0; try { [1].get(4) } catch (IndexOutOfBoundsException e) { r = 4 } def q = r ;; q => 4
+def r = ''; try { throw new IllegalStateException('s') } catch (IllegalArgumentException e) { r = 'a' } catch (Exception e) { r = 'b' + e.getMessage() } def q = r ;; q => bs
+def r = ''; try { throw new Exception('s') } catch (RuntimeException e) { r = 'a' } catch (Exception e) { r = 'b' } def q = r ;; q => b

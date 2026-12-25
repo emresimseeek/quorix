@@ -79,6 +79,8 @@ const FAN_OUT: &[&str] = &[
     "indices.flush",
     "indices.forcemerge",
     "indices.clear_cache",
+    "indices.upgrade",
+    "indices.get_upgrade",
 ];
 /// Requests that are not reads of documents and not changes of metadata, although they use POST
 /// or PUT.

@@ -670,7 +670,9 @@ fn extract_clause(
         | Query::GeoGrid(_)
         | Query::GeoShape(_)
         | Query::XyShape(_)
-        | Query::Script(_) => {}
+        | Query::Script(_)
+        // The features of a model rank; they do not mark text.
+        | Query::Sltr(_) => {}
         Query::Term(q) => {
             if field_matches(&q.field, field, require_field_match) {
                 out.intern_exact(q.value.as_term_string().into_owned());

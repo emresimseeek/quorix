@@ -473,40 +473,100 @@ impl Cluster {
         let (a, b, c) = start_cluster_with(&dir, a_roles, secure).await;
         let mut slots = BTreeMap::new();
         for (name, node) in [("a", a), ("b", b), ("c", c)] {
-            let core = node.cluster_core().expect("clustered node");
-            let id = core.node_id.clone();
-            let gate: Arc<dyn CallGate> = Arc::new(NodeGate {
-                me: id.clone(),
-                net: Arc::clone(&net),
-            });
-            let _ = core.gate.set(gate);
-            slots.insert(
-                name,
-                Slot {
-                    secure,
-                    roles: if name == "a" {
-                        a_roles.to_vec()
-                    } else {
-                        Vec::new()
-                    },
-                    ports: ports_of(&node),
-                    id,
-                    node: Some(node),
-                },
-            );
+            let roles = if name == "a" {
+                a_roles.to_vec()
+            } else {
+                Vec::new()
+            };
+            slots.insert(name, Self::slot(&net, node, secure, roles));
         }
         let cluster = Self { dir, net, slots };
         cluster.wait_formed().await;
         cluster
     }
 
-    /// Waits until every running node sees all running nodes present and a leader.
+    /// Starts the nodes a and b only; [`Self::add_third`] brings c later.
+    pub async fn start_two(label: &str) -> Self {
+        let dir = TempDir::new(label);
+        let net = Net::new();
+        // A cluster that starts with two nodes names those two, or it would wait for the third.
+        let two = |name: &str, seeds: Vec<String>| {
+            let mut config = config(name, &dir, seeds, Ports::default());
+            config.initial_cluster_manager_nodes = vec!["a".to_owned(), "b".to_owned()];
+            config
+        };
+        let a = QuorixNode::start(two("a", Vec::new()))
+            .await
+            .expect("start a");
+        let seed = seed_of(&a);
+        let b = QuorixNode::start(two("b", vec![seed]))
+            .await
+            .expect("start b");
+        let mut slots = BTreeMap::new();
+        for (name, node) in [("a", a), ("b", b)] {
+            slots.insert(name, Self::slot(&net, node, false, Vec::new()));
+        }
+        slots.insert(
+            "c",
+            Slot {
+                secure: false,
+                roles: Vec::new(),
+                ports: Ports::default(),
+                id: NodeId::new("not-started").expect("id"),
+                node: None,
+            },
+        );
+        let cluster = Self { dir, net, slots };
+        cluster.wait_formed().await;
+        cluster
+    }
+
+    /// Starts the node c, a new node that joins the running cluster.
+    pub async fn add_third(&mut self) {
+        let seed = seed_of(self.node("a"));
+        let node = QuorixNode::start(config("c", &self.dir, vec![seed], Ports::default()))
+            .await
+            .expect("start c");
+        let slot = Self::slot(&self.net, node, false, Vec::new());
+        self.slots.insert("c", slot);
+        self.wait_formed().await;
+    }
+
+    fn slot(net: &Arc<Net>, node: QuorixNode, secure: bool, roles: Vec<&'static str>) -> Slot {
+        let core = node.cluster_core().expect("clustered node");
+        let id = core.node_id.clone();
+        let gate: Arc<dyn CallGate> = Arc::new(NodeGate {
+            me: id.clone(),
+            net: Arc::clone(net),
+        });
+        let _ = core.gate.set(gate);
+        Slot {
+            secure,
+            roles,
+            ports: ports_of(&node),
+            id,
+            node: Some(node),
+        }
+    }
+
+    /// Waits until every running node sees all running nodes present and a leader, the
+    /// cluster has its placement version and knows the process of every node. The last one
+    /// raises terms, which must not happen in the middle of a test.
     pub async fn wait_formed(&self) {
         let count = self.alive().len();
         wait_for("all running nodes present in every state", || async {
-            self.alive()
-                .iter()
-                .all(|name| formed(self.node(name), count))
+            self.alive().iter().all(|via| {
+                let state = self.node(via).cluster_core().expect("core").state();
+                formed(self.node(via), count)
+                    && state.placement_version > 0
+                    && self.alive().iter().all(|name| {
+                        let own = self.node(name).cluster_core().expect("core").describe();
+                        state
+                            .nodes
+                            .get(&own.id)
+                            .is_some_and(|known| known.process_id == own.process_id)
+                    })
+            })
         })
         .await;
     }

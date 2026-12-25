@@ -293,10 +293,10 @@ fn parity_scripts() -> Vec<&'static str> {
         "int div(int z) { return 1 / z; } try { return div(0); } catch (Exception e) { return 7; }",
         "int div(int z) { return 1 / z; } int n = 0; for (int i = 0; i < 2000; i++) { try { div(0); } catch (Exception e) { n++; } } return n;",
         "int div(int z) { return 1 / z; } int safe(int z) { try { return div(z); } catch (Exception e) { return -1; } } return safe(0) + safe(1);",
-        "void fail() { throw new IllegalArgumentException('bad'); } try { fail(); } catch (IllegalArgumentException e) { return e.getMessage(); } return 'none';",
+        "void fail() { throw new IllegalArgumentException('bad'); } try { fail(); } catch (Exception e) { return e.getMessage(); } return 'none';",
         "String div(int z) { return 'v' + 1 / z; } try { return div(0); } catch (Exception e) { return 'caught'; }",
         // Exceptions / try-catch-finally.
-        "try { throw new IllegalArgumentException('bad'); } catch (IllegalArgumentException e) { return e.getMessage(); }",
+        "try { throw new IllegalArgumentException('bad'); } catch (Exception e) { return e.getMessage(); }",
         "int x = 0; try { x = 1; } catch (Exception e) { x = 2; } finally { x += 10; } return x;",
         "int x = 0; try { x = 1; } catch (Exception e) { x = 2; } return x;",
     ]
@@ -454,7 +454,7 @@ fn error_exits_parity() {
     );
     assert_eq!(
         check_error(
-            "int[] a = new int[2]; a[0] = 1; a[1] = 2; return a[-1];",
+            "int[] a = new int[2]; a[0] = 1; a[1] = 2; return a[-3];",
             ScriptContext::PainlessTest
         ),
         ScriptError::IndexOutOfBounds

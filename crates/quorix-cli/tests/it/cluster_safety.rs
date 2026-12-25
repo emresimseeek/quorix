@@ -4,6 +4,8 @@
 
 use quorix_cli::cluster::repl_wire::{PREFIX_RECOVERY, PREFIX_REPLICA};
 use quorix_cli::http_request;
+use quorix_common::ClusterStateDelta;
+use quorix_http::ReplicatedOp;
 
 use super::cluster_support::{Cluster, Kind, NAMES, wait_for};
 
@@ -178,6 +180,58 @@ async fn a_write_the_deposed_primary_could_not_confirm_does_not_make_the_copies_
     cluster.shutdown().await;
 }
 
+/// A primary whose process starts again before the cluster noticed gets a new term, so a write
+/// its former life sent does not reach another copy any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_write_from_before_a_restart_is_refused() {
+    let cluster = Cluster::start("relived").await;
+    cluster.create("a", "ledger", 2).await;
+    let primary = cluster.wait_in_sync("ledger", 3).await;
+    let replica = NAMES
+        .into_iter()
+        .find(|name| *name != primary)
+        .expect("a replica");
+    wait_for("the placement version", || async {
+        NAMES.iter().all(|name| {
+            let core = cluster.node(name).cluster_core().expect("core");
+            core.state().placement_version > 0
+        })
+    })
+    .await;
+    assert!(cluster.put(primary, "ledger", "before", "{}").await);
+    let (uuid, alloc) = cluster.allocation(replica, "ledger").expect("index");
+    let former = alloc.primary_term;
+
+    // What the restarted process announces: the same node with another process id.
+    let node = cluster.node(primary);
+    let mut relived = node.cluster_core().expect("core").describe();
+    relived.process_id = "another".to_owned();
+    let engine = node.engine().expect("engine");
+    engine
+        .metadata_store()
+        .apply_delta_sync(ClusterStateDelta::NodeJoined { node: relived })
+        .expect("joins again");
+
+    let engine = cluster.node(replica).engine().expect("engine");
+    wait_for("the replica to know the new term", || async {
+        engine
+            .checkpoints(&uuid)
+            .is_ok_and(|known| known.primary_term > former)
+    })
+    .await;
+    let late = engine
+        .apply_replicated_ops(&uuid, former, vec![ReplicatedOp::no_op(1, former)], false)
+        .expect_err("a write of the former life");
+    assert!(late.to_string().contains("term"), "{late}");
+    let (_, now) = cluster.allocation(replica, "ledger").expect("index");
+    assert_eq!(
+        cluster.name_of(now.primary.as_ref().expect("primary")),
+        primary
+    );
+    assert!(cluster.put(replica, "ledger", "after", "{}").await);
+    cluster.shutdown().await;
+}
+
 /// Writes that one request makes into more than one index run on every node, also where the
 /// node is not the primary of the index it writes to.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -320,6 +374,21 @@ async fn cluster_wide_answers_come_from_every_node() {
                 if reply.status != 200 || !reply.body.contains(index) {
                     problems.push(format!("{via} {path} lacks {index} ({})", reply.status));
                 }
+            }
+        }
+        // Maintenance over all indices works on a node that lacks some of them.
+        for (method, path) in [
+            ("POST", "/_refresh"),
+            ("POST", "/_flush"),
+            ("POST", "/_forcemerge"),
+            ("POST", "/_cache/clear"),
+        ] {
+            let reply = cluster.http(via, method, path, "").await;
+            if reply.status != 200 {
+                problems.push(format!(
+                    "{via} {method} {path}: {} {}",
+                    reply.status, reply.body
+                ));
             }
         }
         let tasks = cluster.http(via, "GET", "/_tasks", "").await;

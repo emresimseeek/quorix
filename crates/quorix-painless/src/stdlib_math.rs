@@ -1112,7 +1112,12 @@ pub fn java_double_to_string(value: f64) -> String {
         }
         return text;
     }
-    let raw = format!("{value:E}");
+    let mut raw = format!("{value:E}");
+    // Java writes two digits at least, and the nearest ones.
+    let two = format!("{value:.1E}");
+    if !raw.contains('.') && two.parse::<f64>() == Ok(value) {
+        raw = two;
+    }
     if let Some((mantissa, exponent)) = raw.split_once('E') {
         let mantissa = if mantissa.contains('.') {
             mantissa.to_owned()
@@ -1145,10 +1150,23 @@ pub fn java_float_to_string(value: f32) -> String {
         };
     }
     let mut text = format!("{value}");
-    if !text.contains('.') && !text.contains('e') && !text.contains('E') {
+    if !text.contains('.') {
         text.push_str(".0");
     }
-    text
+    if (1e-3..1e7).contains(&value.abs()) {
+        return text;
+    }
+    let mut raw = format!("{value:E}");
+    let two = format!("{value:.1E}");
+    if !raw.contains('.') && two.parse::<f32>() == Ok(value) {
+        raw = two;
+    }
+    match raw.split_once('E') {
+        Some((mantissa, exponent)) if !mantissa.contains('.') => {
+            format!("{mantissa}.0E{exponent}")
+        }
+        _ => raw,
+    }
 }
 
 /// Java `Double.compare(double, double)`.

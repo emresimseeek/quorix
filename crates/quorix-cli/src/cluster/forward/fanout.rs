@@ -32,15 +32,36 @@ pub fn merge_shards(bodies: &[&[u8]]) -> Option<Vec<u8>> {
                 shards.insert(key.to_owned(), Value::from(have.saturating_add(add)));
             }
         }
-        if let Some(Value::Object(theirs)) = other.get("indices")
-            && let Value::Object(mine) = root
-                .entry("indices")
-                .or_insert_with(|| Value::Object(serde_json::Map::new()))
-        {
-            for (name, value) in theirs {
-                mine.entry(name.clone()).or_insert_with(|| value.clone());
+        for (name, value) in &other {
+            let Value::Object(theirs) = value else {
+                continue;
+            };
+            match name.as_str() {
+                "_shards" => {}
+                // Objects that name the indices one level down.
+                "indices" | "upgraded_indices" => {
+                    if let Value::Object(mine) = root
+                        .entry(name.clone())
+                        .or_insert_with(|| Value::Object(serde_json::Map::new()))
+                    {
+                        for (index, entry) in theirs {
+                            mine.entry(index.clone()).or_insert_with(|| entry.clone());
+                        }
+                    }
+                }
+                // `_recovery` and `GET _upgrade` name the indices at the top level.
+                _ => {
+                    root.entry(name.clone()).or_insert_with(|| value.clone());
+                }
             }
         }
+    }
+    if root
+        .get("_shards")
+        .and_then(Value::as_object)
+        .is_some_and(serde_json::Map::is_empty)
+    {
+        root.remove("_shards");
     }
     serde_json::to_vec(&merged).ok()
 }
@@ -48,6 +69,31 @@ pub fn merge_shards(bodies: &[&[u8]]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indices_named_at_the_top_level_are_put_together() {
+        let a = br#"{"one":{"shards":[]}}"#;
+        let b = br#"{"two":{"shards":[]}}"#;
+        let merged = merge_shards(&[a, b]).expect("merged");
+        let value: Value = serde_json::from_slice(&merged).expect("json");
+        assert_eq!(
+            value,
+            serde_json::json!({"one":{"shards":[]},"two":{"shards":[]}})
+        );
+    }
+
+    #[test]
+    fn upgraded_indices_are_put_together() {
+        let a = br#"{"_shards":{"total":2},"upgraded_indices":{"x":{}}}"#;
+        let b = br#"{"_shards":{"total":2},"upgraded_indices":{"y":{}}}"#;
+        let merged = merge_shards(&[a, b]).expect("merged");
+        let value: Value = serde_json::from_slice(&merged).expect("json");
+        assert_eq!(
+            value["upgraded_indices"],
+            serde_json::json!({"x":{},"y":{}})
+        );
+        assert_eq!(value["_shards"]["total"], 4);
+    }
 
     #[test]
     fn shard_counts_add_up() {

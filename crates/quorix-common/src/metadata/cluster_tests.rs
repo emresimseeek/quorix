@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use super::{
     ClusterNode, ClusterState, ClusterStateDelta, IndexMapping, IndexSettings, IndexSettingsUpdate,
-    ShardState,
+    PLACEMENT_VERSION, ShardState,
 };
 use crate::error::QuorixError;
 use crate::ids::{IndexUuid, NodeId};
@@ -29,6 +29,8 @@ fn node(name: &str, data: bool) -> ClusterNode {
         version: "3.10.1".to_owned(),
         attributes: Default::default(),
         present: true,
+        placement_version: PLACEMENT_VERSION,
+        process_id: format!("{name}-1"),
     }
 }
 
@@ -101,8 +103,14 @@ fn started(state: &ClusterState, byte: u8, name: &str) -> ClusterState {
             index_uuid: uuid,
             node_id: nid(name),
             primary_term: term,
+            recovery_id: listing(state, byte, name),
         },
     )
+}
+
+fn listing(state: &ClusterState, byte: u8, name: &str) -> Option<u64> {
+    let a = &state.indices[&IndexUuid::from_bytes([byte; 16])].allocation;
+    a.recovery_ids.get(&nid(name)).copied()
 }
 
 fn alloc(state: &ClusterState, byte: u8) -> (u64, Option<String>, Vec<String>, Vec<String>) {
@@ -328,6 +336,7 @@ fn copy_events_check_the_term_and_are_safe_to_repeat() {
         index_uuid: uuid,
         node_id: nid("b"),
         primary_term: 0,
+        recovery_id: None,
     });
     assert!(matches!(stale, Err(QuorixError::VersionConflict { .. })));
     let stale = state.apply_delta_pure(ClusterStateDelta::CopyFailed {
@@ -343,6 +352,7 @@ fn copy_events_check_the_term_and_are_safe_to_repeat() {
             index_uuid: uuid,
             node_id: nid("b"),
             primary_term: 1,
+            recovery_id: None,
         })
         .expect("started twice");
     assert!(!again.mutated);
@@ -480,7 +490,50 @@ fn random_delta(rng: &mut Rng, state: &ClusterState, next_index: &mut u8) -> Clu
     let mut uuids: Vec<IndexUuid> = state.indices.keys().copied().collect();
     uuids.sort();
     let pick_node = |rng: &mut Rng| nid(POOL[rng.below(POOL.len())]);
-    match rng.below(10) {
+    match rng.below(13) {
+        10 => {
+            const SETTINGS: [&str; 8] = [
+                "{}",
+                "{\"cluster.routing.allocation.exclude._name\":\"n1\"}",
+                "{\"cluster.routing.allocation.exclude._name\":\"n0,n2\"}",
+                "{\"cluster.routing.rebalance.enable\":\"none\"}",
+                "{\"cluster.routing.allocation.cluster_concurrent_rebalance\":\"1\"}",
+                "{\"cluster.routing.allocation.allow_rebalance\":\"always\"}",
+                "{\"cluster.routing.allocation.enable\":\"primaries\"}",
+                "{\"cluster.routing.allocation.total_shards_per_node\":\"3\"}",
+            ];
+            ClusterStateDelta::PutCustom {
+                kind: "cluster_settings".to_owned(),
+                id: "persistent".to_owned(),
+                value: SETTINGS[rng.below(SETTINGS.len())].to_owned(),
+            }
+        }
+        11 if !uuids.is_empty() => ClusterStateDelta::UpdateSettings {
+            index_uuid: uuids[rng.below(uuids.len())],
+            update: IndexSettingsUpdate {
+                extra: std::collections::BTreeMap::from([(
+                    "index.routing.allocation.exclude._name".to_owned(),
+                    [None, Some("n3".to_owned()), Some("n1".to_owned())][rng.below(3)].clone(),
+                )]),
+                ..IndexSettingsUpdate::default()
+            },
+        },
+        12 if !uuids.is_empty() => {
+            let uuid = uuids[rng.below(uuids.len())];
+            let a = &state.indices[&uuid].allocation;
+            if rng.below(2) == 0 {
+                ClusterStateDelta::MoveCopy {
+                    index_uuid: uuid,
+                    from_node: a.wanted.first().cloned().unwrap_or_else(|| pick_node(rng)),
+                    to_node: pick_node(rng),
+                }
+            } else {
+                ClusterStateDelta::CancelMove {
+                    index_uuid: uuid,
+                    node_id: pick_node(rng),
+                }
+            }
+        }
         0..=2 => {
             let name = POOL[rng.below(POOL.len())];
             ClusterStateDelta::NodeJoined {
@@ -529,11 +582,22 @@ fn random_delta(rng: &mut Rng, state: &ClusterState, next_index: &mut u8) -> Clu
             } else {
                 pool[rng.below(pool.len())].clone()
             };
-            if started {
+            if let Some(step) = a.moves.first()
+                && rng.below(3) == 0
+            {
+                ClusterStateDelta::MoveFinished {
+                    index_uuid: uuid,
+                    primary_term: term,
+                    source: step.from.clone(),
+                    target: step.to.clone(),
+                }
+            } else if started {
+                let recovery_id = a.recovery_ids.get(&node_id).copied();
                 ClusterStateDelta::CopyStarted {
                     index_uuid: uuid,
                     node_id,
                     primary_term: term,
+                    recovery_id,
                 }
             } else {
                 ClusterStateDelta::CopyFailed {
@@ -578,7 +642,39 @@ fn check_step(
         }
 
         if let Some(old) = before.indices.get(uuid) {
+            let old_meta = old;
             let old = &old.allocation;
+            let loses_copies = matches!(
+                delta,
+                ClusterStateDelta::NodeLeft { .. }
+                    | ClusterStateDelta::NodeReleased { .. }
+                    | ClusterStateDelta::CopyFailed { .. }
+            );
+            if let ClusterStateDelta::MoveFinished {
+                index_uuid,
+                source,
+                target,
+                ..
+            } = delta
+                && index_uuid == uuid
+            {
+                // Only the source goes, and only for a target that is in sync.
+                assert!(a.in_sync.contains(target), "finished without the target");
+                assert!(
+                    old.in_sync
+                        .iter()
+                        .all(|n| n == source || a.in_sync.contains(n)),
+                    "a copy besides the source went with {delta:?}"
+                );
+            } else if !loses_copies {
+                assert!(
+                    a.in_sync.len() >= old.in_sync.len().min(r + 1),
+                    "fewer in-sync copies after {delta:?}: {:?} -> {:?}",
+                    old.in_sync,
+                    a.in_sync
+                );
+            }
+            let _ = old_meta;
             let moved = a.primary.is_some() && a.primary != old.primary;
             if moved {
                 assert_eq!(
@@ -605,11 +701,27 @@ fn check_step(
             }
         }
 
-        if healthy && a.recovering.is_empty() && !after.data_order.is_empty() {
-            let wanted: BTreeSet<&NodeId> = after.data_order.iter().take(r + 1).collect();
-            let have: BTreeSet<&NodeId> = a.in_sync.iter().collect();
-            assert_eq!(wanted, have, "copies are not a prefix of data_order");
+        let wanted: BTreeSet<&NodeId> = a.wanted.iter().collect();
+        assert_eq!(wanted.len(), a.wanted.len(), "duplicate wanted node");
+        assert!(a.wanted.len() <= r + 1, "more places than copies");
+        assert!(
+            a.wanted.iter().all(|n| after.data_order.contains(n)),
+            "a place on a node that is not a data node"
+        );
+        assert!(
+            a.recovering.iter().all(|n| wanted.contains(n)),
+            "recovering node is not wanted"
+        );
+        if !a.wanted.is_empty() && a.wanted.iter().all(|n| a.in_sync.contains(n)) {
+            // The source of a move stays until the primary has committed its end.
+            assert!(
+                a.in_sync
+                    .iter()
+                    .all(|n| wanted.contains(n) || a.moves.iter().any(|m| m.from == *n)),
+                "old copy outlived its successor"
+            );
         }
+        let _ = healthy;
         let replicas_shown = meta.shards.iter().filter(|s| !s.primary).count();
         assert_eq!(replicas_shown, r * meta.settings.number_of_shards as usize);
     }
@@ -621,13 +733,14 @@ fn check_step(
     ignore = "thousands of steps of safe code, minutes under the interpreter"
 )]
 fn random_sequences_keep_the_placement_invariants() {
-    for seed in 1..=12u64 {
+    for seed in 1..=24u64 {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-        let mut state = empty();
+        let start = step(&empty(), set_placement(&empty()));
+        let mut state = start.clone();
         let mut replay = Vec::new();
         let mut had_primary = BTreeSet::new();
         let mut next_index = 0u8;
-        for _ in 0..300 {
+        for _ in 0..400 {
             let delta = random_delta(&mut rng, &state, &mut next_index);
             match state.apply_delta_pure(delta.clone()) {
                 Ok(transition) => {
@@ -665,11 +778,1065 @@ fn random_sequences_keep_the_placement_invariants() {
             }
         }
 
+        // The planner comes to rest, and then the copies are even.
+        let rested = rest(&state);
+        assert_even(&rested, seed);
+
         // The logged deltas rebuild the same state (replay on a restart).
-        let mut rebuilt = empty();
+        let mut rebuilt = start;
         for delta in replay {
             rebuilt = rebuilt.apply_delta_pure(delta).expect("replay").next_state;
         }
         assert_eq!(rebuilt, state, "replay diverged for seed {seed}");
     }
+}
+
+fn apply(state: &ClusterState, delta: ClusterStateDelta) -> ClusterState {
+    state
+        .apply_delta_pure(delta)
+        .expect("delta applies")
+        .next_state
+}
+
+/// Takes the rules away, brings every data node back and finishes every recovery.
+fn rest(state: &ClusterState) -> ClusterState {
+    let mut state = state.clone();
+    if state
+        .custom_value("cluster_settings", "persistent")
+        .is_some()
+    {
+        state = apply(
+            &state,
+            ClusterStateDelta::DeleteCustom {
+                kind: "cluster_settings".to_owned(),
+                id: "persistent".to_owned(),
+            },
+        );
+    }
+    let mut uuids: Vec<IndexUuid> = state.indices.keys().copied().collect();
+    uuids.sort();
+    for uuid in uuids {
+        if state.indices[&uuid]
+            .settings
+            .extra
+            .contains_key("index.routing.allocation.exclude._name")
+        {
+            state = apply(
+                &state,
+                ClusterStateDelta::UpdateSettings {
+                    index_uuid: uuid,
+                    update: IndexSettingsUpdate {
+                        extra: std::collections::BTreeMap::from([(
+                            "index.routing.allocation.exclude._name".to_owned(),
+                            None,
+                        )]),
+                        ..IndexSettingsUpdate::default()
+                    },
+                },
+            );
+        }
+    }
+    for name in ["n0", "n1", "n2", "n3"] {
+        state = apply(
+            &state,
+            ClusterStateDelta::NodeJoined {
+                node: node(name, true),
+            },
+        );
+    }
+    finish_recoveries(state)
+}
+
+/// Reports every recovery as complete and ends every move, one after the other, until none is
+/// left.
+fn finish_recoveries(mut state: ClusterState) -> ClusterState {
+    for _ in 0..10_000 {
+        let Some(next) = next_report(&state) else {
+            return state;
+        };
+        state = apply(&state, next);
+    }
+    panic!("the planner does not come to rest");
+}
+
+/// What the nodes would commit next: a finished recovery, or the end of a move.
+fn next_report(state: &ClusterState) -> Option<ClusterStateDelta> {
+    let mut uuids: Vec<IndexUuid> = state.indices.keys().copied().collect();
+    uuids.sort();
+    uuids.iter().find_map(|uuid| {
+        let a = &state.indices[uuid].allocation;
+        a.primary.as_ref()?;
+        let (index_uuid, primary_term) = (*uuid, a.primary_term);
+        if let Some(node) = a.recovering.first() {
+            return Some(ClusterStateDelta::CopyStarted {
+                index_uuid,
+                node_id: node.clone(),
+                primary_term,
+                recovery_id: a.recovery_ids.get(node).copied(),
+            });
+        }
+        let step = a.moves.iter().find(|m| a.in_sync.contains(&m.to))?;
+        Some(ClusterStateDelta::MoveFinished {
+            index_uuid,
+            primary_term,
+            source: step.from.clone(),
+            target: step.to.clone(),
+        })
+    })
+}
+
+/// Copies per data node, counted over the places of the indices.
+fn loads(state: &ClusterState) -> Vec<usize> {
+    state
+        .data_order
+        .iter()
+        .map(|node| {
+            state
+                .indices
+                .values()
+                .filter(|meta| meta.allocation.in_sync.contains(node))
+                .count()
+        })
+        .collect()
+}
+
+fn assert_even(state: &ClusterState, seed: u64) {
+    let complete = state.indices.values().all(|meta| {
+        let a = &meta.allocation;
+        let r = meta.settings.number_of_replicas as usize;
+        a.primary.is_some()
+            && a.wanted.len() == r + 1
+            && a.in_sync.len() == r + 1
+            && a.recovering.is_empty()
+    });
+    if !complete {
+        return;
+    }
+    let counts = loads(state);
+    let (low, high) = (
+        counts.iter().min().copied().unwrap_or(0),
+        counts.iter().max().copied().unwrap_or(0),
+    );
+    assert!(
+        high - low < 2,
+        "seed {seed}: copies per node {counts:?} are uneven at rest"
+    );
+}
+
+// ----- spreading copies over the nodes ---------------------------------------------------------
+
+/// A cluster of `names` that places copies the new way.
+fn nodes_up(names: &[&str]) -> ClusterState {
+    let state = names.iter().fold(empty(), |state, name| join(&state, name));
+    step(&state, set_placement(&state))
+}
+
+fn set_placement(state: &ClusterState) -> ClusterStateDelta {
+    ClusterStateDelta::SetPlacementVersion {
+        version: PLACEMENT_VERSION,
+        nodes: state.nodes.keys().cloned().collect(),
+    }
+}
+
+fn put_settings(state: &ClusterState, json: &str) -> ClusterState {
+    step(
+        state,
+        ClusterStateDelta::PutCustom {
+            kind: "cluster_settings".to_owned(),
+            id: "persistent".to_owned(),
+            value: json.to_owned(),
+        },
+    )
+}
+
+fn wanted_of(state: &ClusterState, byte: u8) -> Vec<String> {
+    state.indices[&IndexUuid::from_bytes([byte; 16])]
+        .allocation
+        .wanted
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn moving(state: &ClusterState) -> usize {
+    state
+        .indices
+        .values()
+        .filter(|meta| meta.allocation.is_moving())
+        .count()
+}
+
+/// Never fewer in-sync copies than an index has wanted places, or than it had before.
+fn assert_no_copy_lost(before: &ClusterState, after: &ClusterState) {
+    for (uuid, old) in before.indices.iter() {
+        let new = &after.indices[uuid].allocation;
+        assert!(
+            new.in_sync.len() >= old.allocation.in_sync.len().min(new.wanted.len()),
+            "in-sync copies fell: {:?} -> {:?}",
+            old.allocation.in_sync,
+            new.in_sync
+        );
+    }
+}
+
+fn create_with(
+    state: &ClusterState,
+    byte: u8,
+    replicas: u32,
+    extra: &[(&str, &str)],
+) -> ClusterState {
+    let mut settings = IndexSettings::new(1, replicas);
+    for (key, value) in extra {
+        settings
+            .extra
+            .insert((*key).to_owned(), (*value).to_owned());
+    }
+    step(
+        state,
+        ClusterStateDelta::CreateIndex {
+            uuid: IndexUuid::from_bytes([byte; 16]),
+            name: format!("index-{byte}"),
+            settings,
+            mapping: IndexMapping::default(),
+            shards: Vec::new(),
+        },
+    )
+}
+
+#[test]
+fn new_indices_go_to_the_nodes_with_the_fewest_copies() {
+    let mut state = nodes_up(&["a", "b", "c"]);
+    state = create(&state, 1, 1);
+    assert_eq!(wanted_of(&state, 1), strs(&["a", "b"]));
+    assert_eq!(alloc(&state, 1).1.as_deref(), Some("a"));
+
+    // a and b hold a copy each, c none: c comes first and gets the primary (no primary yet).
+    state = create(&state, 2, 1);
+    assert_eq!(wanted_of(&state, 2), strs(&["c", "a"]));
+    assert_eq!(alloc(&state, 2).1.as_deref(), Some("c"));
+
+    // Now a holds two copies, b and c one: b takes the single copy.
+    state = create(&state, 3, 0);
+    assert_eq!(wanted_of(&state, 3), strs(&["b"]));
+    assert_eq!(alloc(&state, 3).1.as_deref(), Some("b"));
+}
+
+#[test]
+fn state_written_before_the_wanted_nodes_were_kept_does_not_move() {
+    let old: super::IndexAllocation = serde_json::from_str(
+        r#"{"primary_term":1,"primary":"a","in_sync":["a","b"],"recovering":[]}"#,
+    )
+    .expect("decode the old form");
+    assert!(old.wanted.is_empty());
+
+    let mut state = nodes_up(&["a", "b"]);
+    state = create(&state, 1, 1);
+    state = started(&state, 1, "b");
+    // Forget the wanted nodes, as a state written by the previous version has.
+    let uuid = IndexUuid::from_bytes([1; 16]);
+    let meta = &state.indices[&uuid];
+    let mut legacy = (**meta).clone();
+    legacy.allocation.wanted.clear();
+    let mut indices = (*state.indices).clone();
+    indices.insert(uuid, std::sync::Arc::new(legacy));
+    state.indices = std::sync::Arc::new(indices);
+
+    // A third node arrives: the index stays where it is; only its wanted nodes are written.
+    let after = join(&state, "c");
+    assert_eq!(
+        alloc(&after, 1),
+        (1, Some("a".into()), strs(&["a", "b"]), vec![])
+    );
+    assert_eq!(wanted_of(&after, 1), strs(&["a", "b"]));
+}
+
+#[test]
+fn a_joining_node_takes_copies_a_few_at_a_time() {
+    let mut state = nodes_up(&["a", "b"]);
+    for byte in 1..=6 {
+        state = create(&state, byte, 1);
+    }
+    state = finish_recoveries(state);
+    assert_eq!(loads(&state), vec![6, 6]);
+
+    let before = state.clone();
+    state = join(&state, "c");
+    assert_no_copy_lost(&before, &state);
+    // The default allows two copies to move at the same time.
+    assert_eq!(moving(&state), 2);
+
+    let mut finished = 0;
+    while let Some(report) = next_report(&state) {
+        finished += usize::from(matches!(report, ClusterStateDelta::MoveFinished { .. }));
+        let before = state.clone();
+        state = step(&state, report);
+        assert_no_copy_lost(&before, &state);
+        assert!(moving(&state) <= 2);
+    }
+    assert_eq!(loads(&state), vec![4, 4, 4]);
+    // Four copies move, none more than once.
+    assert_eq!(finished, 4);
+}
+
+#[test]
+fn rebalancing_follows_its_settings() {
+    let mut state = nodes_up(&["a", "b"]);
+    for byte in 1..=4 {
+        state = create(&state, byte, 1);
+    }
+    state = finish_recoveries(state);
+    state = put_settings(&state, r#"{"cluster.routing.rebalance.enable":"none"}"#);
+    state = join(&state, "c");
+    assert_eq!(moving(&state), 0);
+
+    state = put_settings(
+        &state,
+        r#"{"cluster.routing.allocation.cluster_concurrent_rebalance":"1"}"#,
+    );
+    assert_eq!(moving(&state), 1);
+
+    // Only primaries may move: copies that hold a replica stay, a move needs a primary copy.
+    let mut state = nodes_up(&["a", "b"]);
+    for byte in 1..=4 {
+        state = create(&state, byte, 1);
+    }
+    state = finish_recoveries(state);
+    state = put_settings(&state, r#"{"cluster.routing.rebalance.enable":"replicas"}"#);
+    state = join(&state, "c");
+    let moves: Vec<_> = state
+        .indices
+        .values()
+        .filter(|m| m.allocation.is_moving())
+        .collect();
+    assert_eq!(moves.len(), 2);
+    assert!(moves.iter().all(|m| {
+        let a = &m.allocation;
+        a.moves.iter().all(|m| a.primary.as_ref() != Some(&m.from))
+    }));
+}
+
+#[test]
+fn rebalancing_waits_for_unassigned_copies_unless_told_not_to() {
+    let mut state = nodes_up(&["a", "b"]);
+    for byte in 1..=4 {
+        state = create(&state, byte, 1);
+    }
+    state = finish_recoveries(state);
+    // An index that wants more copies than there are nodes keeps a copy unassigned.
+    state = create(&state, 9, 5);
+    state = join(&state, "c");
+    assert_eq!(moving(&state), 0);
+    state = put_settings(
+        &state,
+        r#"{"cluster.routing.allocation.allow_rebalance":"always"}"#,
+    );
+    assert!(moving(&state) > 0);
+}
+
+#[test]
+fn excluding_a_node_moves_its_copies_away() {
+    for (key, value) in [
+        ("_name", "a"),
+        ("_ip", "a"),
+        ("_host", "a"),
+        ("_id", "a"),
+        ("rack", "r1"),
+    ] {
+        let mut state = nodes_up(&["a", "b", "c"]);
+        state = step(
+            &state,
+            ClusterStateDelta::NodeJoined {
+                node: ClusterNode {
+                    attributes: [("rack".to_owned(), "r1".to_owned())].into(),
+                    ..node("a", true)
+                },
+            },
+        );
+        for byte in 1..=3 {
+            state = create(&state, byte, 1);
+            let recovering = alloc(&state, byte).3[0].clone();
+            state = started(&state, byte, &recovering);
+        }
+        assert!(
+            state
+                .indices
+                .values()
+                .any(|m| m.allocation.in_sync.contains(&nid("a")))
+        );
+
+        let before = state.clone();
+        state = put_settings(
+            &state,
+            &format!(r#"{{"cluster.routing.allocation.exclude.{key}":"{value}"}}"#),
+        );
+        assert_no_copy_lost(&before, &state);
+        state = finish_recoveries(state);
+        for meta in state.indices.values() {
+            let a = &meta.allocation;
+            assert!(
+                !a.in_sync.contains(&nid("a")),
+                "{key}: a still holds a copy"
+            );
+            assert_eq!(a.in_sync.len(), 2, "{key}: copies lost");
+            assert!(!a.wanted.contains(&nid("a")));
+        }
+    }
+}
+
+#[test]
+fn index_filters_limits_and_enable_switches_decide_where_copies_go() {
+    let state = nodes_up(&["a", "b", "c"]);
+    // `require` pins an index to a node.
+    let pinned = create_with(
+        &state,
+        1,
+        0,
+        &[("index.routing.allocation.require._name", "c")],
+    );
+    assert_eq!(wanted_of(&pinned, 1), strs(&["c"]));
+    // `exclude` keeps a node out; the other two hold both copies.
+    let kept_out = create_with(
+        &state,
+        2,
+        1,
+        &[("index.routing.allocation.exclude._name", "a")],
+    );
+    assert_eq!(wanted_of(&kept_out, 2), strs(&["b", "c"]));
+
+    // At most one shard of the cluster per node: the fourth index has no place until it is lifted.
+    let mut limited = put_settings(
+        &state,
+        r#"{"cluster.routing.allocation.total_shards_per_node":"1"}"#,
+    );
+    for byte in 1..=4 {
+        limited = create(&limited, byte, 0);
+    }
+    assert_eq!(alloc(&limited, 4).1, None);
+    limited = put_settings(
+        &limited,
+        r#"{"cluster.routing.allocation.total_shards_per_node":"2"}"#,
+    );
+    assert!(alloc(&limited, 4).1.is_some());
+
+    // An index that cannot hold its shards on one node at the index limit is never placed.
+    let mut wide = state.clone();
+    wide = step(
+        &wide,
+        ClusterStateDelta::CreateIndex {
+            uuid: IndexUuid::from_bytes([5; 16]),
+            name: "wide".to_owned(),
+            settings: {
+                let mut s = IndexSettings::new(2, 0);
+                s.extra.insert(
+                    "index.routing.allocation.total_shards_per_node".to_owned(),
+                    "1".to_owned(),
+                );
+                s
+            },
+            mapping: IndexMapping::default(),
+            shards: Vec::new(),
+        },
+    );
+    assert_eq!(alloc(&wide, 5).1, None);
+
+    // `enable: none` leaves a new index without a primary until copies may be allocated again.
+    let mut off = put_settings(&state, r#"{"cluster.routing.allocation.enable":"none"}"#);
+    off = create(&off, 1, 1);
+    assert_eq!(alloc(&off, 1).1, None);
+    off = put_settings(&off, r#"{"cluster.routing.allocation.enable":"all"}"#);
+    assert!(alloc(&off, 1).1.is_some());
+
+    // `primaries` places the primary and leaves the replica alone.
+    let mut only = put_settings(
+        &state,
+        r#"{"cluster.routing.allocation.enable":"primaries"}"#,
+    );
+    only = create(&only, 1, 1);
+    assert!(alloc(&only, 1).1.is_some());
+    assert!(alloc(&only, 1).3.is_empty());
+    only = put_settings(&only, r#"{"cluster.routing.allocation.enable":"all"}"#);
+    assert_eq!(alloc(&only, 1).3.len(), 1);
+}
+
+#[test]
+fn auto_expand_replicas_follows_the_data_nodes() {
+    let mut state = nodes_up(&["a", "b"]);
+    state = create_with(&state, 1, 0, &[("index.auto_expand_replicas", "0-all")]);
+    let replicas = |state: &ClusterState| {
+        state.indices[&IndexUuid::from_bytes([1; 16])]
+            .settings
+            .number_of_replicas
+    };
+    assert_eq!(replicas(&state), 1);
+    assert_eq!(wanted_of(&state, 1).len(), 2);
+    state = join(&state, "c");
+    assert_eq!(replicas(&state), 2);
+    assert_eq!(wanted_of(&state, 1).len(), 3);
+    // The routing table has the copies of the new count.
+    let meta = &state.indices[&IndexUuid::from_bytes([1; 16])];
+    assert_eq!(meta.shards.len(), 3);
+
+    // An absent node keeps its place; a released one gives it up.
+    state = leave(&state, "c");
+    assert_eq!(replicas(&state), 2);
+    state = step(
+        &state,
+        ClusterStateDelta::NodeReleased { node_id: nid("c") },
+    );
+    assert_eq!(replicas(&state), 1);
+    assert_eq!(wanted_of(&state, 1).len(), 2);
+}
+
+#[test]
+fn a_node_that_is_away_keeps_its_place_and_returns_without_moves() {
+    let mut state = nodes_up(&["a", "b", "c"]);
+    for byte in 1..=6 {
+        state = create(&state, byte, 1);
+    }
+    state = finish_recoveries(state);
+    let wanted: Vec<Vec<String>> = (1..=6).map(|b| wanted_of(&state, b)).collect();
+    let counts = loads(&state);
+    assert!(counts.iter().max().unwrap() - counts.iter().min().unwrap() < 2);
+
+    state = leave(&state, "b");
+    assert_eq!(
+        (1..=6).map(|b| wanted_of(&state, b)).collect::<Vec<_>>(),
+        wanted
+    );
+    state = join(&state, "b");
+    state = finish_recoveries(state);
+    assert_eq!(
+        (1..=6).map(|b| wanted_of(&state, b)).collect::<Vec<_>>(),
+        wanted
+    );
+    assert_eq!(moving(&state), 0);
+    assert_eq!(loads(&state), counts);
+}
+
+#[test]
+fn a_move_can_be_asked_for_and_cancelled() {
+    let mut state = nodes_up(&["a", "b", "c"]);
+    state = create(&state, 1, 0);
+    let uuid = IndexUuid::from_bytes([1; 16]);
+    assert_eq!(wanted_of(&state, 1), strs(&["a"]));
+
+    let ask = |from: &str, to: &str| ClusterStateDelta::MoveCopy {
+        index_uuid: uuid,
+        from_node: nid(from),
+        to_node: nid(to),
+    };
+    // Not a copy that exists, a node that already holds one.
+    assert!(state.apply_delta_pure(ask("b", "c")).is_err());
+    assert!(state.apply_delta_pure(ask("a", "a")).is_err());
+
+    state = step(&state, ask("a", "b"));
+    assert_eq!(wanted_of(&state, 1), strs(&["b"]));
+    let a = &state.indices[&uuid].allocation;
+    assert!(a.is_moving());
+    assert_eq!(a.moves(), vec![(&nid("a"), &nid("b"))]);
+    let shards = &state.indices[&uuid].shards;
+    assert_eq!(shards.len(), 1);
+    assert_eq!(shards[0].state, ShardState::Relocating);
+    assert!(state.apply_delta_pure(ask("a", "c")).is_err());
+
+    state = step(
+        &state,
+        ClusterStateDelta::CancelMove {
+            index_uuid: uuid,
+            node_id: nid("b"),
+        },
+    );
+    assert_eq!(
+        alloc(&state, 1),
+        (1, Some("a".into()), strs(&["a"]), vec![])
+    );
+    assert_eq!(wanted_of(&state, 1), strs(&["a"]));
+
+    state = step(&state, ask("a", "c"));
+    state = started(&state, 1, "c");
+    // In sync is not handed over: the primary commits that.
+    assert_eq!(
+        alloc(&state, 1),
+        (1, Some("a".into()), strs(&["a", "c"]), vec![])
+    );
+    state = finish_recoveries(state);
+    assert_eq!(
+        alloc(&state, 1),
+        (2, Some("c".into()), strs(&["c"]), vec![])
+    );
+    assert_eq!(state.indices[&uuid].shards[0].state, ShardState::Started);
+}
+
+#[test]
+fn a_target_that_leaves_cancels_its_move() {
+    let mut state = nodes_up(&["a", "b", "c"]);
+    state = create(&state, 1, 0);
+    let uuid = IndexUuid::from_bytes([1; 16]);
+    state = step(
+        &state,
+        ClusterStateDelta::MoveCopy {
+            index_uuid: uuid,
+            from_node: nid("a"),
+            to_node: nid("b"),
+        },
+    );
+    state = leave(&state, "b");
+    assert_eq!(wanted_of(&state, 1), strs(&["a"]));
+    assert_eq!(
+        alloc(&state, 1),
+        (1, Some("a".into()), strs(&["a"]), vec![])
+    );
+}
+
+#[test]
+fn planning_a_thousand_indices_on_fifty_nodes_stays_cheap() {
+    let names: Vec<String> = (0..50).map(|i| format!("w{i:02}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut state = nodes_up(&names);
+    for i in 0..1000u32 {
+        let [hi, lo] = [(i / 250) as u8 + 1, (i % 250) as u8 + 1];
+        state = step(
+            &state,
+            ClusterStateDelta::CreateIndex {
+                uuid: IndexUuid::from_bytes([hi, lo, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3]),
+                name: format!("bulk-{i}"),
+                settings: IndexSettings::new(1, 1),
+                mapping: IndexMapping::default(),
+                shards: Vec::new(),
+            },
+        );
+    }
+    state = finish_recoveries(state);
+    let counts = loads(&state);
+    assert_eq!(counts.iter().sum::<usize>(), 2000);
+    assert!(counts.iter().max().unwrap() - counts.iter().min().unwrap() < 2);
+    // A joining node takes its share, a few copies at a time.
+    state = join(&state, "w50");
+    state = finish_recoveries(state);
+    let counts = loads(&state);
+    assert!(counts.iter().max().unwrap() - counts.iter().min().unwrap() < 2);
+    assert!(counts[50] >= 2000 / 51 - 1);
+}
+
+// ----- moves in two steps, listings of recoveries and the placement version ----------------------
+
+fn index(byte: u8) -> IndexUuid {
+    IndexUuid::from_bytes([byte; 16])
+}
+
+fn move_copy(state: &ClusterState, from: &str, to: &str) -> ClusterState {
+    step(
+        state,
+        ClusterStateDelta::MoveCopy {
+            index_uuid: index(1),
+            from_node: nid(from),
+            to_node: nid(to),
+        },
+    )
+}
+
+fn finished(term: u64, from: &str, to: &str) -> ClusterStateDelta {
+    ClusterStateDelta::MoveFinished {
+        index_uuid: index(1),
+        primary_term: term,
+        source: nid(from),
+        target: nid(to),
+    }
+}
+
+/// Index 1 with its primary on `a` and a replica on `b`, both in sync, and a node `c`.
+fn two_copies_and_a_spare() -> ClusterState {
+    let mut state = nodes_up(&["a", "b"]);
+    state = create(&state, 1, 1);
+    state = started(&state, 1, "b");
+    let state = put_settings(&state, r#"{"cluster.routing.rebalance.enable":"none"}"#);
+    join(&state, "c")
+}
+
+#[test]
+fn a_copy_that_reports_in_sync_drops_nothing_and_takes_nothing_over() {
+    let state = move_copy(&two_copies_and_a_spare(), "a", "c");
+    let state = started(&state, 1, "c");
+    let (term, primary, in_sync, _) = alloc(&state, 1);
+    assert_eq!((term, primary.as_deref()), (1, Some("a")));
+    assert_eq!(in_sync, strs(&["a", "b", "c"]));
+    // The source dies before the move ended: the copies that are in sync carry on.
+    let lost = leave(&state, "a");
+    let (term, primary, in_sync, _) = alloc(&lost, 1);
+    assert_eq!((term, primary.is_some()), (2, true));
+    assert_eq!(in_sync, strs(&["b", "c"]));
+    assert_eq!(moving(&lost), 0);
+    // And a move that the primary ends hands over with a new term.
+    let done = step(&state, finished(1, "a", "c"));
+    let (term, primary, in_sync, _) = alloc(&done, 1);
+    assert_eq!((term, primary.as_deref()), (2, Some("c")));
+    assert_eq!(in_sync, strs(&["b", "c"]));
+}
+
+#[test]
+fn a_moved_copy_remembers_where_it_was_fetched_from() {
+    let state = move_copy(&two_copies_and_a_spare(), "a", "c");
+    let done = step(&started(&state, 1, "c"), finished(1, "a", "c"));
+    let allocation = &done.index_by_uuid(&index(1)).expect("index").allocation;
+    assert_eq!(allocation.copied_from.get(&nid("c")), Some(&nid("a")));
+    assert_eq!(allocation.copied_from.get(&nid("a")), None);
+}
+
+#[test]
+fn a_move_ends_only_in_the_term_of_the_primary_that_checked_it() {
+    let state = move_copy(&two_copies_and_a_spare(), "b", "c");
+    // Not before the new copy is in sync.
+    assert!(state.apply_delta_pure(finished(1, "b", "c")).is_err());
+    let state = started(&state, 1, "c");
+    let failed_over = leave(&state, "a");
+    assert_eq!(alloc(&failed_over, 1).0, 2);
+    assert!(failed_over.apply_delta_pure(finished(1, "b", "c")).is_err());
+    step(&failed_over, finished(2, "b", "c"));
+}
+
+#[test]
+fn a_target_that_goes_gives_its_place_back() {
+    let state = move_copy(&two_copies_and_a_spare(), "b", "c");
+    let state = leave(&started(&state, 1, "c"), "c");
+    assert_eq!(wanted_of(&state, 1), strs(&["a", "b"]));
+    assert_eq!(moving(&state), 0);
+    assert_eq!(alloc(&state, 1).2, strs(&["a", "b"]));
+}
+
+#[test]
+fn a_report_of_a_recovery_that_was_listed_anew_is_refused() {
+    let state = move_copy(&two_copies_and_a_spare(), "b", "c");
+    let old = ClusterStateDelta::CopyStarted {
+        index_uuid: index(1),
+        node_id: nid("c"),
+        primary_term: 1,
+        recovery_id: listing(&state, 1, "c"),
+    };
+    // The primary restarted in the same term and lists the copy anew before it writes.
+    let renewed = step(
+        &state,
+        ClusterStateDelta::RenewRecoveries {
+            index_uuid: index(1),
+            primary_term: 1,
+        },
+    );
+    assert_ne!(listing(&renewed, 1, "c"), listing(&state, 1, "c"));
+    assert!(renewed.apply_delta_pure(old).is_err());
+    started(&renewed, 1, "c");
+}
+
+#[test]
+fn the_placement_version_waits_for_every_node_and_keeps_old_ones_out() {
+    let state = join(&join(&empty(), "a"), "b");
+    // A node that the leader did not see refuses the switch.
+    let partial = ClusterStateDelta::SetPlacementVersion {
+        version: PLACEMENT_VERSION,
+        nodes: vec![nid("a")],
+    };
+    assert!(state.apply_delta_pure(partial).is_err());
+    // Before the switch nothing that 1.0.0 does not know changes anything.
+    assert!(state.apply_delta_pure(finished(1, "a", "b")).is_err());
+    let marked = step(&state, set_placement(&state));
+    let mut old = node("c", true);
+    old.placement_version = 0;
+    assert!(
+        marked
+            .apply_delta_pure(ClusterStateDelta::NodeJoined { node: old })
+            .is_err()
+    );
+}
+
+#[test]
+fn learning_the_version_of_a_node_does_not_count_as_a_change() {
+    let mut old = node("a", true);
+    old.placement_version = 0;
+    let state = step(&empty(), ClusterStateDelta::NodeJoined { node: old });
+    let told = state
+        .apply_delta_pure(ClusterStateDelta::NodeJoined {
+            node: node("a", true),
+        })
+        .expect("joins again");
+    // A node of 1.0.0 sees no change here, so the version of the state must not move.
+    assert_eq!(told.next_state.state_version, state.state_version);
+    assert_eq!(
+        told.next_state.nodes[&nid("a")].placement_version,
+        PLACEMENT_VERSION
+    );
+}
+
+#[test]
+fn replicas_that_knew_different_versions_of_a_node_agree_after_the_switch() {
+    let knowing = join(&join(&empty(), "a"), "b");
+    // The other replica read a snapshot of a 1.0.0 leader.
+    let mut nodes = (*knowing.nodes).clone();
+    for entry in nodes.values_mut() {
+        std::sync::Arc::make_mut(entry).placement_version = 0;
+    }
+    let forgot = ClusterState {
+        nodes: std::sync::Arc::new(nodes),
+        ..knowing.clone()
+    };
+    let again = |state: &ClusterState| {
+        let marked = step(state, set_placement(state));
+        marked
+            .apply_delta_pure(ClusterStateDelta::NodeJoined {
+                node: node("a", true),
+            })
+            .expect("joins again")
+            .next_state
+    };
+    let (one, other) = (again(&knowing), again(&forgot));
+    assert_eq!(one.state_version, other.state_version);
+    assert_eq!(one.nodes, other.nodes);
+    assert_eq!(one.indices, other.indices);
+    assert_eq!(one.data_order, other.data_order);
+    assert_eq!(one.placement_version, other.placement_version);
+}
+
+#[test]
+fn a_restarted_node_gets_new_terms_for_its_primaries_only() {
+    let state = create(&create(&nodes_up(&["a", "b", "c"]), 1, 1), 2, 1);
+    // The switch dropped the process ids; every node announces its id once.
+    let announce = |state: &ClusterState, node: ClusterNode| {
+        state
+            .apply_delta_pure(ClusterStateDelta::NodeJoined { node })
+            .expect("joins again")
+    };
+    let state = ["a", "b", "c"].into_iter().fold(state, |state, name| {
+        announce(&state, node(name, true)).next_state
+    });
+    let again = announce(&state, node("a", true));
+    assert!(!again.mutated, "the same process raises nothing");
+
+    let mut relived = node("a", true);
+    relived.process_id = "a-2".to_owned();
+    let after = announce(&state, relived).next_state;
+    let mut raised = 0;
+    for (uuid, meta) in state.indices.iter() {
+        let (before, now) = (&meta.allocation, &after.indices[uuid].allocation);
+        assert_eq!(now.primary, before.primary);
+        let mine = before.primary == Some(nid("a"));
+        assert_eq!(now.primary_term, before.primary_term + u64::from(mine));
+        raised += usize::from(mine);
+    }
+    assert!(raised > 0, "the node holds a primary");
+}
+
+#[test]
+fn without_the_placement_version_a_restart_changes_no_term_and_no_version() {
+    let state = create(&join(&join(&empty(), "a"), "b"), 1, 1);
+    let mut relived = node("a", true);
+    relived.process_id = "a-2".to_owned();
+    let after = state
+        .apply_delta_pure(ClusterStateDelta::NodeJoined { node: relived })
+        .expect("joins again")
+        .next_state;
+    assert_eq!(after.state_version, state.state_version);
+    assert_eq!(after.indices, state.indices);
+    assert_eq!(after.nodes[&nid("a")].process_id, "a-2");
+}
+
+/// Time of one delta with many indices. A measurement, not a test: run it with
+/// `cargo test --release -p quorix-common --lib -- --ignored --nocapture replanning`.
+#[test]
+#[ignore = "a measurement"]
+fn replanning_5000_indices_on_5_nodes() {
+    let uuid = |i: u32| {
+        let mut bytes = [0u8; 16];
+        bytes[..4].copy_from_slice(&i.to_le_bytes());
+        bytes[15] = 1;
+        IndexUuid::from_bytes(bytes)
+    };
+    let new_index = |i: u32| ClusterStateDelta::CreateIndex {
+        uuid: uuid(i),
+        name: format!("bench-{i}"),
+        settings: IndexSettings::new(1, 1),
+        mapping: IndexMapping::default(),
+        shards: Vec::new(),
+    };
+    let mut state = ["a", "b", "c", "d"]
+        .into_iter()
+        .fold(empty(), |state, name| join(&state, name));
+    for i in 0..5000 {
+        state = step(&state, new_index(i));
+    }
+    // A node without copies, so that the switch starts moves.
+    state = join(&state, "e");
+    let time = |what: &str, state: &ClusterState, delta: &ClusterStateDelta| {
+        let mut spent = Vec::new();
+        let mut next = None;
+        for _ in 0..21 {
+            let delta = delta.clone();
+            let began = std::time::Instant::now();
+            let transition = state.apply_delta_pure(delta);
+            spent.push(began.elapsed());
+            next = Some(transition.expect("applies").next_state);
+        }
+        spent.sort();
+        println!("{what}: median {:?}, max {:?}", spent[10], spent[20]);
+        next.expect("ran")
+    };
+    let switch = set_placement(&state);
+    let state = time("switch", &state, &switch);
+    let state = time("create", &state, &new_index(5000));
+    time(
+        "delete",
+        &state,
+        &ClusterStateDelta::DeleteIndex {
+            index_uuid: uuid(17),
+        },
+    );
+    let moving = state
+        .indices
+        .values()
+        .find(|meta| !meta.allocation.recovering.is_empty())
+        .expect("a running move");
+    let started = ClusterStateDelta::CopyStarted {
+        index_uuid: moving.uuid,
+        node_id: moving.allocation.recovering[0].clone(),
+        primary_term: moving.allocation.primary_term,
+        recovery_id: moving
+            .allocation
+            .recovery_ids
+            .get(&moving.allocation.recovering[0])
+            .copied(),
+    };
+    time("copy started", &state, &started);
+}
+
+#[test]
+fn deleting_a_data_stream_with_a_recovering_backing_index_triggers_rebalance() {
+    let mut state = ["a", "b"].into_iter().fold(empty(), |s, n| join(&s, n));
+    state = step(&state, set_placement(&state));
+    // Place two indices on node `a` by pinning them there first.
+    let idx1 = IndexUuid::from_bytes([1; 16]);
+    let idx2 = IndexUuid::from_bytes([2; 16]);
+    let mut settings_a = IndexSettings::new(1, 0);
+    settings_a.extra.insert(
+        "index.routing.allocation.require._name".to_owned(),
+        "a".to_owned(),
+    );
+    for (uuid, name) in [(idx1, "index-1"), (idx2, "index-2")] {
+        state = step(
+            &state,
+            ClusterStateDelta::CreateIndex {
+                uuid,
+                name: name.to_owned(),
+                settings: settings_a.clone(),
+                mapping: IndexMapping::default(),
+                shards: Vec::new(),
+            },
+        );
+    }
+    // Add a data stream whose backing index has a recovering replica on `b`, which blocks
+    // rebalancing when the pins on `index-1` and `index-2` are cleared.
+    let ds_uuid = IndexUuid::from_bytes([0xD5; 16]);
+    let ds = super::DataStreamMetadata {
+        name: "logs".to_owned(),
+        timestamp_field: "@timestamp".to_owned(),
+        generation: 1,
+        backing_indices: vec![".ds-logs-000001".to_owned()],
+        template: "logs".to_owned(),
+        hidden: false,
+        allow_custom_routing: false,
+        created_at_ms: 0,
+    };
+    state = step(
+        &state,
+        ClusterStateDelta::CreateDataStream {
+            data_stream: ds,
+            backing_uuid: ds_uuid,
+            settings: IndexSettings::new(1, 1),
+            mapping: IndexMapping::default(),
+            shards: Vec::new(),
+        },
+    );
+    let mut clear = IndexSettingsUpdate::default();
+    clear
+        .extra
+        .insert("index.routing.allocation.require._name".to_owned(), None);
+    for uuid in [idx1, idx2] {
+        state = step(
+            &state,
+            ClusterStateDelta::UpdateSettings {
+                index_uuid: uuid,
+                update: clear.clone(),
+            },
+        );
+    }
+    let count_on = |s: &ClusterState, name: &str| {
+        s.indices
+            .values()
+            .filter(|m| m.allocation.wanted.contains(&nid(name)))
+            .count()
+    };
+    assert!(
+        state
+            .indices
+            .get(&ds_uuid)
+            .is_some_and(|m| !m.allocation.recovering.is_empty()),
+        "backing index must be recovering before delete"
+    );
+    assert_eq!(count_on(&state, "a"), 3);
+    assert_eq!(count_on(&state, "b"), 1);
+    state = step(
+        &state,
+        ClusterStateDelta::DeleteDataStream {
+            name: "logs".to_owned(),
+        },
+    );
+    assert_eq!(count_on(&state, "a"), 2);
+    assert_eq!(count_on(&state, "b"), 0);
+    assert!(
+        state
+            .indices
+            .values()
+            .any(|m| !m.allocation.moves.is_empty()),
+        "deleting the data stream must trigger rebalance"
+    );
+}
+
+#[test]
+fn move_finished_repeat_succeeds_only_when_the_state_already_shows_that_move() {
+    assert!(!finished(1, "a", "c").is_repeat_safe());
+
+    // Primary move: term rises 1 -> 2, `a` leaves, `c` holds primary.
+    let moving_primary = started(&move_copy(&two_copies_and_a_spare(), "a", "c"), 1, "c");
+    let done_primary = step(&moving_primary, finished(1, "a", "c"));
+    let repeated_primary = done_primary
+        .apply_delta_pure(finished(1, "a", "c"))
+        .expect("repeat matches completed primary move");
+    assert!(!repeated_primary.mutated);
+
+    // A further term bump makes the state ambiguous -> conflict.
+    let later = join(&done_primary, "a");
+    let mut bumped = later.clone();
+    {
+        let indices = std::sync::Arc::make_mut(&mut bumped.indices);
+        let meta = std::sync::Arc::make_mut(indices.get_mut(&index(1)).expect("index"));
+        meta.allocation.primary_term += 1;
+    }
+    assert!(matches!(
+        bumped.apply_delta_pure(finished(1, "a", "c")),
+        Err(QuorixError::VersionConflict { .. })
+    ));
+
+    // Replica move: term stays 1, `b` leaves, `c` is in sync.
+    let moving_replica = started(&move_copy(&two_copies_and_a_spare(), "b", "c"), 1, "c");
+    let done_replica = step(&moving_replica, finished(1, "b", "c"));
+    let repeated_replica = done_replica
+        .apply_delta_pure(finished(1, "b", "c"))
+        .expect("repeat matches completed replica move");
+    assert!(!repeated_replica.mutated);
+    // If `b` is still in `wanted`, it cannot be distinguished from a cancelled move -> conflict.
+    let mut still_wanted = done_replica.clone();
+    {
+        let indices = std::sync::Arc::make_mut(&mut still_wanted.indices);
+        let meta = std::sync::Arc::make_mut(indices.get_mut(&index(1)).expect("index"));
+        meta.allocation.wanted.push(nid("b"));
+    }
+    assert!(matches!(
+        still_wanted.apply_delta_pure(finished(1, "b", "c")),
+        Err(QuorixError::VersionConflict { .. })
+    ));
 }

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use quorix_common::{BoxFuture, QuorixError, SecurityContext};
 
 use super::json::{LtrJson, parse_json_body};
-use super::models::ModelType;
+use super::models::{FeatureNorm, ModelType, parse_feature_normalizers};
 use super::store::{DEFAULT_STORE_NAME, FeatureDef, FeatureSetDef, LtrEngine, store_index_name};
 use crate::router::{
     OPENSEARCH_COMPAT_VERSION, PluginKind, PluginMetadata, PluginRequest, PluginResponse,
@@ -459,7 +459,11 @@ impl LtrPluginRouter {
             Ok(v) => v,
             Err(e) => return error_response(400, "parsing_exception", &e),
         };
-        let model_name = match body.get_str("name") {
+        let envelope = body
+            .get("model")
+            .filter(|m| m.get("model").is_some())
+            .unwrap_or(&body);
+        let model_name = match envelope.get_str("name") {
             Some(n) if !n.trim().is_empty() => n.to_owned(),
             _ => {
                 return error_response(
@@ -469,17 +473,18 @@ impl LtrPluginRouter {
                 );
             }
         };
-        let (model_type, def_raw) = match extract_model_spec(&body) {
+        let (model_type, def_raw, normalizers) = match extract_model_spec(envelope) {
             Ok(v) => v,
             Err(e) => return error_response(400, "parsing_exception", &e),
         };
-        match self.engine.put_model(
+        match self.engine.put_model_with_normalizers(
             store,
             &model_name,
             model_type,
             &def_raw,
             Some(set_name.to_owned()),
             None,
+            normalizers,
         ) {
             Ok(stored) => {
                 let mut resp = LtrJson::object();
@@ -532,7 +537,7 @@ impl LtrPluginRouter {
             Ok(v) => v,
             Err(e) => return error_response(400, "parsing_exception", &e),
         };
-        let (model_type, def_raw) = match extract_model_spec(&body) {
+        let (model_type, def_raw, normalizers) = match extract_model_spec(&body) {
             Ok(v) => v,
             Err(e) => return error_response(400, "parsing_exception", &e),
         };
@@ -546,10 +551,15 @@ impl LtrPluginRouter {
                     .map(ToOwned::to_owned)
                     .collect()
             });
-        match self
-            .engine
-            .put_model(store, id, model_type, &def_raw, fs_name, explicit_names)
-        {
+        match self.engine.put_model_with_normalizers(
+            store,
+            id,
+            model_type,
+            &def_raw,
+            fs_name,
+            explicit_names,
+            normalizers,
+        ) {
             Ok(stored) => {
                 let mut resp = LtrJson::object();
                 resp.insert("_id", LtrJson::string(&stored.name));
@@ -599,7 +609,16 @@ impl LtrPluginRouter {
     }
 }
 
-fn extract_model_spec(body: &LtrJson) -> Result<(ModelType, String), String> {
+fn extract_model_spec(
+    body: &LtrJson,
+) -> Result<
+    (
+        ModelType,
+        String,
+        std::collections::BTreeMap<String, FeatureNorm>,
+    ),
+    String,
+> {
     let model_obj = body
         .get("model")
         .ok_or_else(|| "missing 'model' object".to_owned())?;
@@ -612,7 +631,11 @@ fn extract_model_spec(body: &LtrJson) -> Result<(ModelType, String), String> {
         Some(other) => other.to_json_string(),
         None => return Err("missing 'model.definition'".to_owned()),
     };
-    Ok((model_type, def_raw))
+    let normalizers = match model_obj.get("feature_normalizers") {
+        Some(v) => parse_feature_normalizers(v)?,
+        None => std::collections::BTreeMap::new(),
+    };
+    Ok((model_type, def_raw, normalizers))
 }
 
 enum LtrOp {

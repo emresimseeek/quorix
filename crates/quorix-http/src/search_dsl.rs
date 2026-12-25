@@ -80,6 +80,10 @@ pub struct ParsedSearch {
     pub suggest_only: bool,
     /// The `range` clauses of the query, for the strict check of date bounds.
     pub(crate) range_checks: Vec<crate::range_strict::RangeCheck>,
+    /// Parsed `ext.ltr_log.log_specs` entries.
+    pub(crate) ltr_log_specs: Vec<crate::ltr_sltr::HttpLtrLogSpec>,
+    /// Resolved `sltr` queries parsed for this request.
+    pub(crate) sltr_queries: Vec<quorix_query::sltr::SltrQuery>,
 }
 
 /// Top-level `collapse` clause.
@@ -1455,6 +1459,7 @@ pub fn parse_search_request_with_limit(
     let mut indices_boost: Vec<(String, f32)> = Vec::new();
     let mut fetch_fields: Vec<crate::fetch_fields::FieldAndFormat> = Vec::new();
     let mut terminate_after: Option<u64> = None;
+    let mut ltr_log_specs: Vec<crate::ltr_sltr::HttpLtrLogSpec> = Vec::new();
     let mut suggest: Option<quorix_search::SuggestRequest> = None;
     let mut total_in_body = false;
     let mut timeout_in_body = false;
@@ -1480,6 +1485,7 @@ pub fn parse_search_request_with_limit(
             &mut indices_boost,
             &mut fetch_fields,
             &mut terminate_after,
+            &mut ltr_log_specs,
         )?;
         // `search_after` needs final `sort` specs; reparse its slot with the resolved sort.
         if let Some(ArenaValue::Array(items)) = doc.root.get("search_after") {
@@ -1663,6 +1669,8 @@ pub fn parse_search_request_with_limit(
         suggest,
         suggest_only,
         range_checks,
+        ltr_log_specs,
+        sltr_queries: quorix_query::sltr::parsed(),
     })
 }
 
@@ -1683,6 +1691,7 @@ fn apply_body(
     indices_boost: &mut Vec<(String, f32)>,
     fetch_fields: &mut Vec<crate::fetch_fields::FieldAndFormat>,
     terminate_after: &mut Option<u64>,
+    ltr_log_specs: &mut Vec<crate::ltr_sltr::HttpLtrLogSpec>,
 ) -> QuorixResult<()> {
     for field in root.iter() {
         let key = field.key;
@@ -1770,11 +1779,15 @@ fn apply_body(
                 let ArenaValue::Object(obj) = value else {
                     return Err(parse_err("[ext] must be an object"));
                 };
-                if let Some(first) = obj.iter().next() {
-                    return Err(parse_err(format!(
-                        "Unknown search_ext_builder name [{}]",
-                        first.key
-                    )));
+                for entry in obj.iter() {
+                    if entry.key == "ltr_log" {
+                        *ltr_log_specs = crate::ltr_sltr::parse_ltr_log_ext(&entry.value)?;
+                    } else {
+                        return Err(parse_err(format!(
+                            "Unknown search_ext_builder name [{}]",
+                            entry.key
+                        )));
+                    }
                 }
             }
             "terminate_after" => {
@@ -2535,17 +2548,29 @@ where
 // Response formatting
 // ---------------------------------------------------------------------------------------------
 
-fn write_shards(
+pub(crate) fn write_shards(
     out: &mut Vec<u8>,
     total: u32,
     skipped: u32,
     failures: &[quorix_common::ShardSearchFailure],
 ) {
+    write_shards_without(out, total, skipped, failures, 0);
+}
+
+/// [`write_shards`] when `unavailable` shards of `total` neither ran nor failed.
+fn write_shards_without(
+    out: &mut Vec<u8>,
+    total: u32,
+    skipped: u32,
+    failures: &[quorix_common::ShardSearchFailure],
+    unavailable: u32,
+) {
     let failed = u32::try_from(failures.len()).unwrap_or(u32::MAX);
     out.extend_from_slice(b"\"_shards\":{\"total\":");
     write_u64(out, u64::from(total));
     out.extend_from_slice(b",\"successful\":");
-    write_u64(out, u64::from(total.saturating_sub(failed)));
+    let successful = total.saturating_sub(failed).saturating_sub(unavailable);
+    write_u64(out, u64::from(successful));
     out.extend_from_slice(b",\"skipped\":");
     write_u64(out, u64::from(skipped));
     out.extend_from_slice(b",\"failed\":");
@@ -2587,7 +2612,8 @@ fn agg_typed_keys_prefix(kind: &AggKind) -> &'static str {
         AggKind::MultiTerms(_) => "multi_terms",
         AggKind::RareTerms(_) => "rare_terms",
         AggKind::SignificantTerms(_) => "sigsterms",
-        AggKind::SignificantText(_) => "sigstext",
+        // OpenSearch names both by the result they share.
+        AggKind::SignificantText(_) => "sigsterms",
         AggKind::AdjacencyMatrix(_) => "adjacency_matrix",
         AggKind::Histogram(_) => "histogram",
         AggKind::DateHistogram(_) => "date_histogram",
@@ -3129,93 +3155,116 @@ const EXTRAS_BEFORE_SOURCE: [&str; 2] = ["_ignored", "_routing"];
 /// Extra members that name the shard; they open the hit.
 const EXTRAS_OF_SHARD: [&str; 2] = ["_shard", "_node"];
 
-/// Writes the `hits` object of a search response.
-pub(crate) fn write_hits(out: &mut Vec<u8>, result: &EngineSearchResult, omit_total: bool) {
-    let resp = &result.response;
+/// Writes the `hits` object up to the opening bracket of the hits.
+pub(crate) fn write_hits_head(
+    out: &mut Vec<u8>,
+    total: Option<quorix_query::TotalHits>,
+    max_score: Option<f32>,
+    shards_total: u32,
+) {
     out.push(b'{');
-    if !omit_total {
+    if let Some(total) = total {
         out.extend_from_slice(b"\"total\":{\"value\":");
-        write_u64(out, resp.total_hits.value);
+        write_u64(out, total.value);
         out.extend_from_slice(b",\"relation\":\"");
-        out.extend_from_slice(match resp.total_hits.relation {
+        out.extend_from_slice(match total.relation {
             TotalHitsRelation::Eq => b"eq",
             TotalHitsRelation::Gte => b"gte",
         });
         out.extend_from_slice(b"\"},");
     }
     out.extend_from_slice(b"\"max_score\":");
-    match resp.max_score {
+    match max_score {
         Some(s) => write_f32(out, s),
-        None if result.shards_total == 0 => out.extend_from_slice(b"0.0"),
+        None if shards_total == 0 => out.extend_from_slice(b"0.0"),
         None => out.extend_from_slice(b"null"),
     }
     out.extend_from_slice(b",\"hits\":[");
-    for (i, hit) in resp.hits.iter().enumerate() {
+}
+
+/// Writes hit `i` of a result.
+pub(crate) fn write_hit(out: &mut Vec<u8>, result: &EngineSearchResult, i: usize) {
+    let Some(hit) = result.response.hits.get(i) else {
+        return;
+    };
+    let extras = result.hit_extras.get(i).and_then(Option::as_ref);
+    out.push(b'{');
+    if let Some(extras) = extras {
+        for name in EXTRAS_OF_SHARD {
+            if let Some(value) = extras.get(name) {
+                write_key(out, name);
+                write_extra(out, value);
+                out.push(b',');
+            }
+        }
+    }
+    out.extend_from_slice(b"\"_index\":");
+    write_json_str(
+        out,
+        result
+            .hit_indices
+            .get(i)
+            .map_or(hit.index.as_str(), String::as_str),
+    );
+    if !result.omit_hit_id {
+        out.extend_from_slice(b",\"_id\":");
+        write_json_str(out, &hit.id);
+    }
+    write_named_extras(out, extras, &EXTRAS_BEFORE_SCORE);
+    out.extend_from_slice(b",\"_score\":");
+    match hit.score {
+        Some(s) => write_f32(out, s),
+        None => out.extend_from_slice(b"null"),
+    }
+    write_named_extras(out, extras, &EXTRAS_BEFORE_SOURCE);
+    if let Some(source) = &hit.source {
+        out.extend_from_slice(b",\"_source\":");
+        out.extend_from_slice(source);
+    }
+    if !hit.fields.is_empty() {
+        out.extend_from_slice(b",\"fields\":");
+        write_fragment(out, &hit.fields);
+    }
+    write_named_extras(out, extras, &["highlight"]);
+    if !hit.sort.is_empty() {
+        out.extend_from_slice(b",\"sort\":");
+        write_fragment(out, &hit.sort);
+    }
+    write_named_extras(out, extras, &["matched_queries"]);
+    if let Some(explanation) = &hit.explanation {
+        out.extend_from_slice(b",\"_explanation\":");
+        write_fragment(out, explanation);
+    }
+    for (key, value) in extras.into_iter().flatten() {
+        let written = EXTRAS_OF_SHARD
+            .iter()
+            .chain(&EXTRAS_BEFORE_SCORE)
+            .chain(&EXTRAS_BEFORE_SOURCE)
+            .chain(&["highlight", "matched_queries"])
+            .any(|name| name == key);
+        if !written {
+            out.push(b',');
+            write_key(out, key);
+            write_extra(out, value);
+        }
+    }
+    out.push(b'}');
+}
+
+/// Writes the `hits` object of a search response.
+pub(crate) fn write_hits(out: &mut Vec<u8>, result: &EngineSearchResult, omit_total: bool) {
+    let resp = &result.response;
+    write_hits_head(
+        out,
+        (!omit_total).then_some(resp.total_hits),
+        resp.max_score,
+        result.shards_total,
+    );
+    for i in 0..resp.hits.len() {
         if i > 0 {
             out.push(b',');
         }
-        let extras = result.hit_extras.get(i).and_then(Option::as_ref);
-        out.push(b'{');
-        if let Some(extras) = extras {
-            for name in EXTRAS_OF_SHARD {
-                if let Some(value) = extras.get(name) {
-                    write_key(out, name);
-                    write_extra(out, value);
-                    out.push(b',');
-                }
-            }
-        }
-        out.extend_from_slice(b"\"_index\":");
-        write_json_str(
-            out,
-            result
-                .hit_indices
-                .get(i)
-                .map_or(hit.index.as_str(), String::as_str),
-        );
-        if !result.omit_hit_id {
-            out.extend_from_slice(b",\"_id\":");
-            write_json_str(out, &hit.id);
-        }
-        write_named_extras(out, extras, &EXTRAS_BEFORE_SCORE);
-        out.extend_from_slice(b",\"_score\":");
-        match hit.score {
-            Some(s) => write_f32(out, s),
-            None => out.extend_from_slice(b"null"),
-        }
-        write_named_extras(out, extras, &EXTRAS_BEFORE_SOURCE);
-        if let Some(source) = &hit.source {
-            out.extend_from_slice(b",\"_source\":");
-            out.extend_from_slice(source);
-        }
-        if !hit.fields.is_empty() {
-            out.extend_from_slice(b",\"fields\":");
-            write_fragment(out, &hit.fields);
-        }
-        write_named_extras(out, extras, &["highlight"]);
-        if !hit.sort.is_empty() {
-            out.extend_from_slice(b",\"sort\":");
-            write_fragment(out, &hit.sort);
-        }
-        write_named_extras(out, extras, &["matched_queries"]);
-        if let Some(explanation) = &hit.explanation {
-            out.extend_from_slice(b",\"_explanation\":");
-            write_fragment(out, explanation);
-        }
-        for (key, value) in extras.into_iter().flatten() {
-            let written = EXTRAS_OF_SHARD
-                .iter()
-                .chain(&EXTRAS_BEFORE_SCORE)
-                .chain(&EXTRAS_BEFORE_SOURCE)
-                .chain(&["highlight", "matched_queries"])
-                .any(|name| name == key);
-            if !written {
-                out.push(b',');
-                write_key(out, key);
-                write_extra(out, value);
-            }
-        }
-        out.push(b'}');
+        write_hit(out, result, i);
     }
     out.extend_from_slice(b"]}");
 }
@@ -3248,11 +3297,12 @@ pub fn write_search_response(
         write_u64(out, u64::from(result.num_reduce_phases));
     }
     out.push(b',');
-    write_shards(
+    write_shards_without(
         out,
         result.shards_total,
         result.shards_skipped,
         &result.failures,
+        result.shards_unavailable,
     );
     out.extend_from_slice(b",\"hits\":");
     write_hits(out, result, omit_total);
@@ -3297,15 +3347,16 @@ pub fn write_search_response(
     out.push(b'}');
 }
 
-/// Serializes a `_count` response body.
-pub fn write_count_response(out: &mut Vec<u8>, result: &EngineCountResult) {
+/// Serializes a `_count` response body. `unassigned` shards are counted and did not answer.
+pub fn write_count_response(out: &mut Vec<u8>, result: &EngineCountResult, unassigned: u32) {
     out.extend_from_slice(b"{\"count\":");
     write_u64(out, result.response.count);
     if result.terminated_early {
         out.extend_from_slice(b",\"terminated_early\":true");
     }
     out.push(b',');
-    write_shards(out, result.shards_total, 0, &result.failures);
+    let total = result.shards_total.saturating_add(unassigned);
+    write_shards_without(out, total, 0, &result.failures, unassigned);
     out.push(b'}');
 }
 
@@ -3615,11 +3666,11 @@ mod tests {
                         "k".to_owned(),
                         vec![quorix_search::FieldValue::Keyword("v".to_owned())],
                     )]),
-                    explanation: Some(quorix_search::ScoreExplanation {
-                        value: 1.0,
-                        description: "match".to_owned(),
-                        details: Vec::new(),
-                    }),
+                    explanation: Some(quorix_search::ScoreExplanation::new(
+                        1.0,
+                        "match",
+                        Vec::new(),
+                    )),
                 }],
                 rag_answer: None,
             },
@@ -3635,6 +3686,7 @@ mod tests {
             failures: Vec::new(),
             shards_skipped: 0,
             num_reduce_phases: 1,
+            shards_unavailable: 0,
         };
 
         let mut out = Vec::new();

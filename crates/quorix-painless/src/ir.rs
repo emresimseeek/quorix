@@ -192,7 +192,12 @@ pub struct ResolvedMethod {
     pub return_type: PainlessType,
     /// Whether the selected signature is static.
     pub is_static: bool,
+    /// Whether only the interpreter has the method.
+    pub extended: bool,
 }
+
+/// Owner of a method that the doc values of no field have.
+pub(crate) const UNKNOWN_DOC_METHOD: &str = "unknown doc values";
 
 /// A resolved allowlist field.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,6 +212,8 @@ pub struct ResolvedField {
     pub is_static: bool,
     /// Whether scripts may assign to this field.
     pub writable: bool,
+    /// Whether only the interpreter has the field.
+    pub extended: bool,
 }
 
 /// A resolved allowlist constructor.
@@ -218,6 +225,8 @@ pub struct ResolvedConstructor {
     pub arity: usize,
     /// Constructed type.
     pub return_type: PainlessType,
+    /// Whether only the interpreter has the class.
+    pub extended: bool,
 }
 
 /// A type-checked script ready for tiered bytecode/JIT lowering.
@@ -229,6 +238,8 @@ pub struct TypedScript {
     pub context: ScriptContext,
     /// Inferred script result type (for implicit or explicit returns).
     pub result_type: Option<PainlessType>,
+    /// Whether the script uses members that only the interpreter has.
+    pub extended: bool,
     /// Span covering the source script.
     pub span: Span,
 }

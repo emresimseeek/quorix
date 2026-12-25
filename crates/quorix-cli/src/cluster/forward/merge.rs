@@ -687,6 +687,9 @@ fn number_value(x: f64) -> Value {
     serde_json::Number::from_f64(x).map_or(Value::Null, Value::Number)
 }
 
+/// Merges finished aggregations, which only works for some kinds. Nodes of one version send
+/// partial results with the query step instead; this can go once no supported upgrade starts
+/// from 1.0.2 and every search that has aggregations runs in steps.
 fn merge_aggs(spec: &Value, answers: &[&Value]) -> Result<(Value, BucketOrder), String> {
     let mut out = Map::new();
     let mut order = BucketOrder::default();

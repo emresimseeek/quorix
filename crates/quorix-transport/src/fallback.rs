@@ -255,6 +255,14 @@ impl AdaptiveTransport {
         self.clear_selection(&peer);
     }
 
+    /// Closes the data connections to a peer that restarted. TCP learns that from the system,
+    /// so only QUIC has to be told.
+    pub async fn drop_data_connections(&self, peer: &NodeId) {
+        if let Some(quic) = &self.quic {
+            quic.drop_data_connections(peer).await;
+        }
+    }
+
     /// Forgets a peer on both transports.
     pub fn remove_peer(&self, peer: &NodeId) {
         if let Some(quic) = &self.quic {

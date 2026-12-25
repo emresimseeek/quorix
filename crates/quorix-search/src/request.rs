@@ -502,6 +502,15 @@ impl RescoreClause {
 }
 
 impl SearchRequest {
+    /// The `max_score` an answer shows for `best`: only when hits are ordered or tracked by score.
+    #[must_use]
+    pub fn shown_max_score(&self, best: Option<f32>) -> Option<f32> {
+        let by_score = self.sort.is_empty()
+            || self.track_scores
+            || (self.sort[0].field == SortField::Score && self.sort[0].order == SortOrder::Desc);
+        best.filter(|_| self.size > 0 && by_score)
+    }
+
     /// Creates a [`SearchRequest`] with OpenSearch-compatible defaults.
     #[must_use]
     pub fn new(index_name: impl Into<String>, query: Query) -> Self {

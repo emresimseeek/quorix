@@ -24,7 +24,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use quorix_common::{
-    IndexAllocation, IndexUuid, MetadataStore, NodeId, QuorixError, QuorixResult, ReplicationFault,
+    ClusterStateDelta, IndexAllocation, IndexUuid, MetadataStore, NodeId, QuorixError,
+    QuorixResult, ReplicationFault,
 };
 use quorix_http::{ReplicatedOp, SingleNodeEngine};
 use tokio::runtime::Handle;
@@ -133,6 +134,7 @@ impl Promoter {
                     }
                     self.replicator.spawn_stale_failures(&tracker);
                     self.replicator.spawn_checkpoint_sync(&tracker);
+                    self.replicator.spawn_move_finish(&tracker);
                 }
                 StateEffect::Unchanged => {}
             }
@@ -177,6 +179,13 @@ impl Promoter {
     async fn run(&self, tracker: &Arc<ShardTracker>, term: u64) {
         let mut pause = RETRY_FIRST;
         while self.still_wanted(tracker, term) {
+            // Before the cluster knows this process the term is the one of the former life; the
+            // join raises it and starts this again.
+            if !self.joined() {
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(RETRY_LONGEST);
+                continue;
+            }
             match self.promote(tracker, term).await {
                 Ok(outcome) => {
                     self.core.logger.info(
@@ -208,6 +217,14 @@ impl Promoter {
             }
         }
         self.forget(&tracker.uuid(), term);
+    }
+
+    fn joined(&self) -> bool {
+        let state = self.core.state();
+        state.placement_version == 0
+            || state
+                .node(&self.core.node_id)
+                .is_some_and(|node| node.process_id == self.core.describe().process_id)
     }
 
     fn still_wanted(&self, tracker: &ShardTracker, term: u64) -> bool {
@@ -277,7 +294,10 @@ impl Promoter {
             .await?;
         failed.extend(lagging);
 
-        // 4. Failures are committed before the copy list is read for the activation.
+        // 4. Failures are committed before the copy list is read for the activation. Recoveries
+        // that began before are refused from now on: this node may have forgotten that it
+        // proposed their `CopyStarted` (a restart in the same term).
+        self.renew_recoveries(tracker, term).await?;
         let failed_nodes = self.commit_failures(&uuid, term, &failed).await?;
         let copy_locals: Vec<i64> = reached.iter().map(|copy| copy.local).collect();
         let global = promoted_checkpoint(started_from, mine.local, &copy_locals);
@@ -285,6 +305,7 @@ impl Promoter {
             .await?;
         self.replicator.raise_engine_global(tracker).await;
         self.replicator.spawn_checkpoint_sync(tracker);
+        self.replicator.spawn_move_finish(tracker);
         Ok(PromotionOutcome {
             term,
             failed_copies: failed_nodes,
@@ -514,6 +535,31 @@ impl Promoter {
         Ok((reached, resent, failed))
     }
 
+    /// Lists the recovering copies of the index anew and waits until this node sees it.
+    async fn renew_recoveries(&self, tracker: &ShardTracker, term: u64) -> QuorixResult<()> {
+        let uuid = tracker.uuid();
+        // Also when this state lists no recovering copy: it may lag behind, and the answer
+        // brings it at least up to the change.
+        if self.core.state().placement_version == 0 {
+            return Ok(());
+        }
+        let delta = ClusterStateDelta::RenewRecoveries {
+            index_uuid: uuid,
+            primary_term: term,
+        };
+        let outcome = self
+            .core
+            .raft
+            .apply_delta_at_leader(delta, &self.core.forwarder, self.settings.write_timeout)
+            .await?;
+        self.core
+            .raft
+            .wait_for_state_version(outcome.state_version, self.settings.write_timeout)
+            .await?;
+        tracker.forget_joining();
+        Ok(())
+    }
+
     /// Commits `CopyFailed` for every copy of `failed` and waits until this node sees the
     /// result. Returns the nodes.
     async fn commit_failures(
@@ -566,6 +612,11 @@ impl Promoter {
             let (mut alloc, version) = self.allocation(&tracker.uuid(), term)?;
             // A failure that the state does not show yet must not bring the copy back.
             alloc.in_sync.retain(|node| !failed.contains(node));
+            // A copy that became in sync between step 1 and `renew_recoveries` was never checked
+            // or resent missing operations; restart promotion so it is handled.
+            if has_unchecked_copy(&alloc, &self.core.node_id, reached, failed) {
+                return Err(superseded(tracker.name()));
+            }
             match tracker.activate(term, &alloc, version, primary_local, global) {
                 Ok(()) => {
                     tracker.record_primary_checkpoint(primary_local);
@@ -583,6 +634,17 @@ impl Promoter {
         }
         Err(superseded(tracker.name()))
     }
+}
+
+fn has_unchecked_copy(
+    alloc: &IndexAllocation,
+    me: &NodeId,
+    reached: &[Survivor],
+    failed: &[NodeId],
+) -> bool {
+    alloc.in_sync.iter().any(|node| {
+        node != me && !failed.contains(node) && !reached.iter().any(|copy| copy.node == *node)
+    })
 }
 
 fn join_error(err: JoinError) -> QuorixError {
@@ -605,5 +667,42 @@ fn copy_error(err: &CopyCallError) -> QuorixError {
     match err {
         CopyCallError::Fault(fault) => fault.clone().into_error(),
         CopyCallError::Transport(call) => super::wire::call_error(call),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(name: &str) -> NodeId {
+        NodeId::new(name).expect("node id")
+    }
+
+    #[test]
+    fn a_copy_that_joined_during_promotion_is_not_activated_unchecked() {
+        let me = node("a");
+        let reached = [Survivor {
+            node: node("b"),
+            local: 10,
+        }];
+        let alloc = IndexAllocation {
+            primary_term: 2,
+            primary: Some(me.clone()),
+            in_sync: vec![me.clone(), node("b"), node("c")],
+            ..IndexAllocation::default()
+        };
+        assert!(has_unchecked_copy(&alloc, &me, &reached, &[]));
+        assert!(!has_unchecked_copy(&alloc, &me, &reached, &[node("c")]));
+        let both = [
+            Survivor {
+                node: node("b"),
+                local: 10,
+            },
+            Survivor {
+                node: node("c"),
+                local: 10,
+            },
+        ];
+        assert!(!has_unchecked_copy(&alloc, &me, &both, &[]));
     }
 }

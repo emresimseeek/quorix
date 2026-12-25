@@ -359,9 +359,10 @@ fn matches_any_pattern(name: &str, filter: Option<&str>) -> bool {
 /// `_shards` of an index level answer: every copy of the indices counts, copies without a node
 /// are not successful (as in OpenSearch).
 fn write_shards_header(out: &mut Vec<u8>, engine: &SingleNodeEngine, names: &[String]) {
-    let counts = crate::cluster_view::ClusterView::of(engine)
-        .health(Some(names))
-        .counts;
+    let view = crate::cluster_view::ClusterView::of(engine);
+    let mut counted = names.to_vec();
+    view.retain_counted(&mut counted);
+    let counts = view.health(Some(&counted)).counts;
     out.extend_from_slice(b"\"_shards\":{\"total\":");
     write_u64(out, counts.active + counts.initializing + counts.unassigned);
     out.extend_from_slice(b",\"successful\":");
@@ -1510,11 +1511,12 @@ impl<F> AdminHttpHandler<F> {
             crate::index_expr::options_of(ctx, quorix_index::IndicesOptions::strict_expand_open())?;
         let engine = Arc::clone(&self.engine);
         let names = blocking(move || {
-            let targets = quorix_index::resolve_indices_with(
+            let mut targets = quorix_index::resolve_indices_with(
                 &engine.metadata_store().current_state(),
                 expr.as_deref(),
                 &opts,
             )?;
+            crate::cluster_view::ClusterView::of(&engine).retain_held(&mut targets);
             for name in &targets {
                 engine.refresh_index(name)?;
             }
@@ -1542,11 +1544,12 @@ impl<F> AdminHttpHandler<F> {
             crate::index_expr::options_of(ctx, quorix_index::IndicesOptions::strict_expand_open())?;
         let engine = Arc::clone(&self.engine);
         let names = blocking(move || {
-            let targets = quorix_index::resolve_indices_with(
+            let mut targets = quorix_index::resolve_indices_with(
                 &engine.metadata_store().current_state(),
                 expr.as_deref(),
                 &opts,
             )?;
+            crate::cluster_view::ClusterView::of(&engine).retain_held(&mut targets);
             for name in &targets {
                 engine.flush_index(name)?;
             }
@@ -1780,6 +1783,10 @@ impl<F> AdminHttpHandler<F> {
             })?;
         let engine = Arc::clone(&self.engine);
         let resp = blocking(move || {
+            if let Some(name) = index.as_deref() {
+                engine
+                    .check_primaries_of(name, |name| format!("analyze [{name}]: routing [null]"))?;
+            }
             let extra = match index.as_deref() {
                 Some(name) => engine.get_index_metadata(name)?.settings.extra.clone(),
                 None => std::collections::BTreeMap::new(),
@@ -2417,6 +2424,14 @@ impl<F> AdminHttpHandler<F> {
         };
         for (_, d) in &per_index {
             total.add(d);
+        }
+        if self
+            .engine
+            .cluster_setting("search.request_stats_enabled")
+            .as_deref()
+            != Some("false")
+        {
+            total.request = Some(self.engine.request_stats().snapshot());
         }
         let indices = NodeIndexStats {
             total,

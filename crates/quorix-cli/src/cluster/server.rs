@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use quorix_common::{BoxFuture, ClusterStateDelta, QuorixError, QuorixResult};
 use quorix_http::cluster_service::NodeHttpRequest;
+use quorix_http::remote_search::PEER_HEADER;
 use quorix_raft::{MAX_RPC_BYTES, RaftDeltaReply, RaftRpcKind};
 use quorix_transport::{
     BulkWalBatch, NodeCallContext, NodeCallError, QuicServerHandler, SearchHitBlock,
@@ -268,6 +269,14 @@ fn is_transient(err: &QuorixError) -> bool {
 
 async fn apply_delta(core: &Arc<ClusterCore>, call: NodeCallContext) -> Result<(), NodeCallError> {
     let NodeCallContext { body, respond, .. } = call;
+    if let Err(fatal) = core.metrics().running_state {
+        return Err(NodeCallError::new(
+            503,
+            "node_not_connected_exception",
+            format!("raft state machine stopped: {fatal}"),
+            false,
+        ));
+    }
     if !core.is_leader() {
         return Err(not_leader(core));
     }
@@ -289,9 +298,15 @@ async fn run_http(core: &Arc<ClusterCore>, call: NodeCallContext) -> Result<(), 
         body,
         respond,
         deadline,
+        peer,
         ..
     } = call;
-    let head: HttpCallHead = decode(&header)?;
+    let mut head: HttpCallHead = decode(&header)?;
+    // Who asks is taken from the connection, not from what the sender wrote.
+    head.headers
+        .retain(|(name, _)| !name.eq_ignore_ascii_case(PEER_HEADER));
+    head.headers
+        .push((PEER_HEADER.to_owned(), peer.node_id.as_str().to_owned()));
     let Some(local) = core.local_http.get() else {
         return Err(NodeCallError::new(
             503,
@@ -300,6 +315,14 @@ async fn run_http(core: &Arc<ClusterCore>, call: NodeCallContext) -> Result<(), 
             false,
         ));
     };
+    if let Err(fatal) = core.metrics().running_state {
+        return Err(NodeCallError::new(
+            503,
+            "node_not_connected_exception",
+            format!("raft state machine stopped: {fatal}"),
+            false,
+        ));
+    }
     let limit = usize::try_from(core.settings.max_request_body).unwrap_or(usize::MAX);
     let body = body.collect(limit).await?;
     // The sender chose this node by a state that may not have arrived here yet.

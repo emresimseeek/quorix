@@ -2389,6 +2389,8 @@ mod tests {
             version: String::new(),
             attributes: std::collections::BTreeMap::new(),
             present: true,
+            placement_version: 0,
+            process_id: String::new(),
         };
         let registry = registry_of(Some(&node));
         assert_eq!(registry.node_id(), "n-1f3a");

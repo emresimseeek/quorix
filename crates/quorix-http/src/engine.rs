@@ -57,8 +57,9 @@ use quorix_index::{
 };
 use quorix_query::{BoolQuery, Query, TotalHits, TotalHitsRelation, parse_query_dsl};
 use quorix_search::{
-    CountRequest, CountResponse, CreatePitResponse, LocalSearchCoordinator, PitListEntry,
-    SearchRequest, SearchResponse, SnapshotContextRegistry, SnapshotRegistryConfig,
+    Candidate, CountRequest, CountResponse, CreatePitResponse, LocalSearchCoordinator,
+    PitListEntry, QueryAnswer, SearchHitDocument, SearchRequest, SearchResponse,
+    SnapshotContextRegistry, SnapshotRegistryConfig,
 };
 
 use crate::ingest_update::dropped_update_outcome;
@@ -71,6 +72,8 @@ use crate::sax::{ArenaValue, DedupObject, DocArenaPool, SourceCodecPath, parse_d
 use crate::segment_sink::{SearchSegmentSink, SegmentFileStore};
 
 mod index_field;
+mod partial_aggs;
+pub(crate) use partial_aggs::PartialAggsRun;
 mod recovery;
 mod replica;
 #[cfg(test)]
@@ -906,6 +909,23 @@ pub struct EngineSearchResult {
     pub shards_skipped: u32,
     /// Reduce phases that the coordinating node ran, the final one included.
     pub num_reduce_phases: u32,
+    /// Shards of `shards_total` that have no allocated copy: neither successful nor failed.
+    pub shards_unavailable: u32,
+}
+
+/// What [`SingleNodeEngine::query_step`] found, and what its fetch step needs.
+pub(crate) struct QueryStepRun {
+    /// The scope the fetch step reads, which holds the segments.
+    pub(crate) scope: Arc<SearchScope>,
+    pub(crate) context: QueryContext,
+    /// The hits for the fetch step, aligned with `hits`.
+    pub(crate) candidates: Vec<Candidate>,
+    pub(crate) hits: Vec<crate::remote_search::WireHit>,
+    pub(crate) total_hits: TotalHits,
+    pub(crate) max_score: Option<f32>,
+    pub(crate) timed_out: bool,
+    /// For a scroll, what the page after each candidate continues from.
+    pub(crate) positions: Vec<Vec<quorix_search::SortValue>>,
 }
 
 /// Result of [`SingleNodeEngine::count`].
@@ -1711,6 +1731,15 @@ pub struct SearchScope {
     pub(crate) counted: Vec<Arc<dyn SegmentReader>>,
 }
 
+/// What a query step keeps for its fetch step: the request of every index and the state of the
+/// coordinator. It is dropped with the search; the segments belong to the [`SearchScope`].
+pub(crate) struct QueryContext {
+    groups: Vec<quorix_search::SearchGroup>,
+    analyzers: Arc<AnalyzerRegistry>,
+    state: quorix_search::QueryState,
+    force_shard_doc: bool,
+}
+
 impl std::ops::Deref for SearchScope {
     type Target = ResolvedTarget;
 
@@ -1774,6 +1803,7 @@ impl SearchScope {
                 indices,
                 index_filters,
                 index_shards,
+                unassigned_shards: self.resolved.unassigned_shards,
             },
             snapshot: Arc::new(snapshot),
             request_derived: Arc::clone(&self.request_derived),
@@ -2242,7 +2272,7 @@ fn returned_bucket_count(result: &quorix_agg::AggResult) -> u64 {
     }
 }
 
-fn enforce_returned_bucket_limit(
+pub(crate) fn enforce_returned_bucket_limit(
     results: &BTreeMap<String, quorix_agg::AggResult>,
     limit: u64,
 ) -> QuorixResult<()> {
@@ -3008,6 +3038,12 @@ pub struct SingleNodeEngine {
     /// Sends the operations of this node's primaries to the other copies; unset on a node
     /// that runs alone.
     pub(crate) replication_hook: std::sync::OnceLock<Arc<dyn ReplicationHook>>,
+    /// Query steps of searches that another node received, waiting for their fetch step.
+    pub(crate) node_steps: crate::remote_search::Contexts<Box<crate::core_handler::HeldSearch>>,
+    /// Time that the searches this node received spent in their phases.
+    request_stats: crate::request_phases::RequestStats,
+    /// Set on a node of a cluster, which answers the steps of a search.
+    node_steps_enabled: std::sync::atomic::AtomicBool,
     /// Sends a write that this node may not run as non-primary to the primary.
     pub(crate) remote_writer: std::sync::OnceLock<Arc<dyn crate::remote_write::RemoteWriter>>,
     /// No-ops of failed writes that no replication took along yet.
@@ -3042,6 +3078,8 @@ pub struct SingleNodeEngine {
     pub(crate) ism_engine: Arc<quorix_plugins::IsmEngine>,
     #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
     job_hooks: Arc<crate::alerting_jobs::JobHooks>,
+    #[cfg(any(feature = "all-plugins", feature = "plugin-ltr"))]
+    pub(crate) ltr_engine: Arc<quorix_plugins::LtrEngine>,
     #[cfg(any(feature = "all-plugins", feature = "plugin-relevance"))]
     pub(crate) top_queries_tracker: Arc<quorix_plugins::TopQueriesTracker>,
     pub(crate) snapshot_engine: Arc<quorix_plugins::SnapshotEngine>,
@@ -3463,6 +3501,8 @@ impl SingleNodeEngine {
         indexing_buffer_bytes: usize,
         persistence: Option<Arc<dyn NodePersistence>>,
     ) -> QuorixResult<Arc<Self>> {
+        #[cfg(any(feature = "all-plugins", feature = "plugin-ltr"))]
+        let ltr_engine = Arc::new(quorix_plugins::LtrEngine::new_in_memory());
         #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
         let (ism_clock, clock, ism_backend, ism_engine, plugin_registry, job_hooks) = {
             let ism_clock = Arc::new(crate::ism_live_backend::SingleNodeIsmClock::new());
@@ -3493,6 +3533,8 @@ impl SingleNodeEngine {
                 ism_router,
                 &ism_backend,
                 sm_engine,
+                #[cfg(any(feature = "all-plugins", feature = "plugin-ltr"))]
+                Arc::clone(&ltr_engine),
             ));
             let job_hooks = crate::alerting_jobs::JobHooks::new();
             job_hooks.register(&plugin_registry, &ism_backend);
@@ -3540,6 +3582,9 @@ impl SingleNodeEngine {
             neural_provider: RwLock::new(None),
             dangling_indices: Arc::new(quorix_cluster::DanglingIndicesManager::new()),
             replication_hook: std::sync::OnceLock::new(),
+            node_steps: crate::remote_search::Contexts::default(),
+            request_stats: crate::request_phases::RequestStats::default(),
+            node_steps_enabled: std::sync::atomic::AtomicBool::new(false),
             remote_writer: std::sync::OnceLock::new(),
             recoveries: Mutex::new(HashMap::new()),
             pending_noops: AtomicUsize::new(0),
@@ -3577,6 +3622,8 @@ impl SingleNodeEngine {
             ism_engine,
             #[cfg(any(feature = "all-plugins", feature = "plugin-ism"))]
             job_hooks: Arc::clone(&job_hooks),
+            #[cfg(any(feature = "all-plugins", feature = "plugin-ltr"))]
+            ltr_engine,
             #[cfg(any(feature = "all-plugins", feature = "plugin-relevance"))]
             top_queries_tracker: Arc::new(quorix_plugins::TopQueriesTracker::default()),
             snapshot_engine: Arc::new(quorix_plugins::SnapshotEngine::default()),
@@ -3791,7 +3838,11 @@ impl SingleNodeEngine {
         Ok(())
     }
 
-    fn rewrite_neural_for_search(&self, query: &Query, record_stats: bool) -> QuorixResult<Query> {
+    pub(crate) fn rewrite_neural_for_search(
+        &self,
+        query: &Query,
+        record_stats: bool,
+    ) -> QuorixResult<Query> {
         if record_stats {
             self.neural_stats.record_query_presence(query);
         }
@@ -9206,6 +9257,38 @@ impl SingleNodeEngine {
     ///
     /// The source of the result holds only what the user may see. When a rule limits the index, a
     /// document can be read after the next refresh only: rules are applied to segments.
+    /// Refuses a request on one document or one index, `what` of it, when none of the primaries
+    /// of `index` is allocated.
+    pub(crate) fn check_primaries_of(
+        &self,
+        index: &str,
+        what: impl FnOnce(&str) -> String,
+    ) -> QuorixResult<()> {
+        let state = self.store.current_state();
+        let meta = state.index_by_name(index).or_else(|| {
+            let options = TargetOptions {
+                ignore_unavailable: true,
+                allow_no_indices: true,
+            };
+            match resolve_targets(&state, Some(index), options)
+                .ok()?
+                .indices
+                .as_slice()
+            {
+                [only] => state.index_by_name(only),
+                _ => None,
+            }
+        });
+        match meta {
+            Some(meta) if self.placement().none_active(meta.uuid) => {
+                Err(QuorixError::NoShardAvailable {
+                    reason: format!("No shard available for [{}]", what(&meta.name)),
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub fn get_doc_with_security(
         &self,
         index: &str,
@@ -9427,6 +9510,9 @@ impl SingleNodeEngine {
                     }
                     Err(err @ QuorixError::SearchPhase { .. }) => {
                         resolved.index_filters.remove(&name);
+                        resolved.unassigned_shards = resolved
+                            .unassigned_shards
+                            .saturating_add(meta.settings.number_of_shards.max(1));
                         unassigned.get_or_insert(err);
                     }
                     Err(err) => return Err(err),
@@ -10015,28 +10101,35 @@ impl SingleNodeEngine {
         for shard in &scope.snapshot.shards {
             shard.search_total.fetch_add(1, Ordering::Relaxed);
         }
-        let analyzers = self.analyzers_for_targets(&scope.indices);
-        let mut groups = Vec::with_capacity(scope.indices.len().max(1));
-        for position in 0..scope.indices.len().max(1) {
-            let mut req = self.request_for_target(scope, position, request, &analyzers, sec)?;
-            req.query = self.rewrite_neural_for_search(&req.query, position == 0)?;
-            req.counted_segments = quorix_search::CountedSegments(scope.counted.clone());
-            for clause in &mut req.rescore {
-                clause.query = self.rewrite_neural_for_search(&clause.query, false)?;
-            }
-            groups.push(quorix_search::SearchGroup {
-                segments: scope.segment_range(position),
-                request: req,
-            });
-        }
-        let mut response = self.coordinator.search_groups(
-            &scope.snapshot.segments,
-            &groups,
-            &analyzers,
-            sec,
-            CancellationToken::new(),
-            force_shard_doc,
+        let started = std::time::Instant::now();
+        let (mut answer, context) = crate::request_phases::run(
+            &self.request_stats,
+            crate::request_phases::Phase::Query,
+            || self.query_scope(scope, request, sec, force_shard_doc),
         )?;
+        // Every group carries the same window.
+        let (from, size) = context
+            .groups
+            .first()
+            .map_or((0, 0), |g| (g.request.from, g.request.size));
+        let page: Vec<Candidate> = answer.hits.drain(..).skip(from).take(size).collect();
+        let hits = crate::request_phases::run(
+            &self.request_stats,
+            crate::request_phases::Phase::Fetch,
+            || self.fetch_scope(scope, &context, page, sec),
+        )?;
+        let max_score = context
+            .groups
+            .first()
+            .and_then(|g| g.request.shown_max_score(answer.max_score));
+        let mut response = SearchResponse {
+            took_ms: started.elapsed().as_millis() as u64,
+            timed_out: answer.timed_out,
+            total_hits: answer.total_hits,
+            max_score,
+            hits,
+            rag_answer: None,
+        };
         let mut hit_indices = Vec::with_capacity(response.hits.len());
         for hit in &mut response.hits {
             let name = scope.index_of_segment(hit.segment_index);
@@ -10057,6 +10150,235 @@ impl SingleNodeEngine {
             failures: Vec::new(),
             shards_skipped: 0,
             num_reduce_phases: 1,
+            shards_unavailable: 0,
+        })
+    }
+
+    /// The query step over the segments of `scope`: the best hits without reading them. Whoever
+    /// runs the fetch step keeps `scope` alive until then, which keeps its segments.
+    fn query_scope(
+        &self,
+        scope: &SearchScope,
+        request: &SearchRequest,
+        sec: &SecurityContext,
+        force_shard_doc: bool,
+    ) -> QuorixResult<(QueryAnswer, QueryContext)> {
+        let analyzers = self.analyzers_for_targets(&scope.indices);
+        let mut groups = Vec::with_capacity(scope.indices.len().max(1));
+        for position in 0..scope.indices.len().max(1) {
+            let mut req = self.request_for_target(scope, position, request, &analyzers, sec)?;
+            req.query = self.rewrite_neural_for_search(&req.query, position == 0)?;
+            req.counted_segments = quorix_search::CountedSegments(scope.counted.clone());
+            for clause in &mut req.rescore {
+                clause.query = self.rewrite_neural_for_search(&clause.query, false)?;
+            }
+            groups.push(quorix_search::SearchGroup {
+                segments: scope.segment_range(position),
+                request: req,
+            });
+        }
+        let (answer, state) = self.coordinator.query(
+            &scope.snapshot.segments,
+            &groups,
+            &analyzers,
+            sec,
+            CancellationToken::new(),
+            force_shard_doc,
+        )?;
+        let context = QueryContext {
+            groups,
+            analyzers,
+            state,
+            force_shard_doc,
+        };
+        Ok((answer, context))
+    }
+
+    /// The fetch step: reads `hits` of [`Self::query_scope`] over the same `scope`.
+    fn fetch_scope(
+        &self,
+        scope: &SearchScope,
+        context: &QueryContext,
+        hits: Vec<Candidate>,
+        sec: &SecurityContext,
+    ) -> QuorixResult<Vec<SearchHitDocument>> {
+        self.coordinator.fetch(
+            &scope.snapshot.segments,
+            &context.groups,
+            &context.state,
+            hits,
+            &context.analyzers,
+            sec,
+            context.force_shard_doc,
+        )
+    }
+
+    /// The phase times of the searches this node received.
+    pub fn request_stats(&self) -> &crate::request_phases::RequestStats {
+        &self.request_stats
+    }
+
+    /// Whether a search tells the time of its phases when the request does not say.
+    pub(crate) fn default_phase_took(&self) -> bool {
+        self.cluster_setting("search.phase_took_enabled").as_deref() == Some("true")
+    }
+
+    /// Makes this node answer the query and fetch steps of searches of other nodes.
+    pub fn enable_search_steps(&self) {
+        self.node_steps_enabled.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn search_steps_enabled(&self) -> bool {
+        self.node_steps_enabled.load(Ordering::Acquire)
+    }
+
+    /// Frees the search contexts whose fetch step never came.
+    pub fn sweep_search_steps(&self) {
+        self.node_steps.sweep(std::time::Instant::now());
+    }
+
+    /// How long the context of a query step waits for its fetch step.
+    pub(crate) fn search_step_keep_alive(&self) -> std::time::Duration {
+        let millis = self
+            .cluster_setting("search.default_keep_alive")
+            .and_then(|raw| parse_time_value_ms("search.default_keep_alive", &raw).ok())
+            .filter(|&millis| millis > 0)
+            .unwrap_or(300_000);
+        std::time::Duration::from_millis(millis)
+    }
+
+    /// The query step of a search that another node received: like
+    /// [`Self::search_scope_with_aggs`] without aggregations and without reading the hits.
+    pub(crate) fn query_step(
+        &self,
+        scope: &SearchScope,
+        request: &SearchRequest,
+        post_filter: Option<&Query>,
+        sec: &SecurityContext,
+        several: bool,
+        scroll: bool,
+    ) -> QuorixResult<QueryStepRun> {
+        let mut request = request.clone();
+        let mut scope = Arc::new(scope.clone());
+        if !request.derived.is_empty() {
+            scope = self.with_derived_overlays(scope, &request.derived);
+            request.derived.clear();
+        }
+        if let Some(pf) = post_filter {
+            request.query = Query::Bool(BoolQuery {
+                must: vec![request.query.clone()],
+                filter: vec![pf.clone()],
+                should: Vec::new(),
+                must_not: Vec::new(),
+                minimum_should_match: None,
+                boost: 1.0,
+            });
+        }
+        for shard in &scope.snapshot.shards {
+            shard.search_total.fetch_add(1, Ordering::Relaxed);
+        }
+        let started = std::time::Instant::now();
+        let result = self.query_scope(&scope, &request, sec, scroll);
+        let took = started.elapsed();
+        for shard in &scope.snapshot.shards {
+            shard
+                .stats
+                .on_search(took, result.is_err(), false, &scope.stats_groups);
+        }
+        let search_pool = self.pools().pool(PoolKind::Search);
+        for _ in &scope.snapshot.shards {
+            search_pool.note_inline();
+        }
+        let (mut answer, context) = result?;
+        // Taken before the values are changed for showing: the segments compare these.
+        let positions = if scroll {
+            answer.hits.iter().map(|h| h.sort_keys.clone()).collect()
+        } else {
+            Vec::new()
+        };
+        // With one index here the query step does not know that the search has several.
+        if several && let [group] = context.groups.as_slice() {
+            quorix_search::unscale_candidates(&mut answer.hits, &group.request);
+        }
+        let mut hits = Vec::with_capacity(answer.hits.len());
+        for hit in &answer.hits {
+            let group = hit.doc.group as usize;
+            let field = context
+                .groups
+                .get(group)
+                .and_then(|g| g.request.collapse.as_deref());
+            let value = match field {
+                Some(field) => Some(quorix_search::collapse_group(
+                    &scope.snapshot.segments,
+                    &hit.doc,
+                    field,
+                    sec,
+                )?),
+                None => None,
+            };
+            hits.push(crate::remote_search::WireHit {
+                index: scope.indices.get(group).cloned().unwrap_or_default(),
+                score: hit.score.to_bits(),
+                sort: hit.sort_keys.iter().map(Into::into).collect(),
+                group: value,
+            });
+        }
+        let max_score = context
+            .groups
+            .first()
+            .and_then(|g| g.request.shown_max_score(answer.max_score));
+        Ok(QueryStepRun {
+            scope,
+            context,
+            candidates: answer.hits,
+            hits,
+            total_hits: answer.total_hits,
+            max_score,
+            timed_out: answer.timed_out,
+            positions,
+        })
+    }
+
+    /// Reads hits of a [`Self::query_step`], in the order given.
+    pub(crate) fn fetch_step(
+        &self,
+        scope: &SearchScope,
+        context: &QueryContext,
+        page: Vec<Candidate>,
+        sec: &SecurityContext,
+    ) -> QuorixResult<EngineSearchResult> {
+        let mut hits = self.fetch_scope(scope, context, page, sec)?;
+        let mut hit_indices = Vec::with_capacity(hits.len());
+        for hit in &mut hits {
+            let name = scope.index_of_segment(hit.segment_index);
+            name.clone_into(&mut hit.index);
+            hit_indices.push(name.to_owned());
+        }
+        Ok(EngineSearchResult {
+            response: SearchResponse {
+                took_ms: 0,
+                timed_out: false,
+                total_hits: TotalHits {
+                    value: 0,
+                    relation: TotalHitsRelation::Eq,
+                },
+                max_score: None,
+                hits,
+                rag_answer: None,
+            },
+            hit_indices,
+            shards_total: self.shard_total_of(&scope.resolved),
+            aggregations_json: None,
+            pipeline_telemetry: None,
+            profile: None,
+            hit_extras: Vec::new(),
+            terminated_early: false,
+            omit_hit_id: false,
+            suggest_json: None,
+            failures: Vec::new(),
+            shards_skipped: 0,
+            num_reduce_phases: 1,
+            shards_unavailable: 0,
         })
     }
 
@@ -10114,52 +10436,11 @@ impl SingleNodeEngine {
         {
             let started = Instant::now();
             let breakers = self.breaker_registry();
-            let mut scaled_tree = match shards.first() {
-                Some(shard) => Some(rewrite_agg_tree_scaled(
-                    tree,
-                    &shard.mapping_snapshot.load(),
-                )?),
-                None => None,
-            };
-            if let Some(scaled) = scaled_tree.as_mut() {
-                self.rewrite_index_field_in_aggs(scope, scaled, sec)?;
-            }
-            let tree = scaled_tree.as_ref().unwrap_or(tree);
-            for shard in shards {
-                check_aggs_against_mapping(
-                    tree,
-                    &shard.mapping_snapshot.load(),
-                    &request.derived,
-                    sec,
-                )?;
-            }
+            let tree = &self.agg_tree_of_scope(scope, tree, &request.derived, sec)?;
             let needs_scores = agg_tree_needs_scores(tree);
 
-            let mut per_target_queries: Vec<Query> = Vec::with_capacity(resolved.indices.len());
-            let mut all_match_all = true;
-            for (idx_pos, idx_name) in resolved.indices.iter().enumerate() {
-                let filters = resolved.filters_for(idx_name);
-                let mut q = if filters.is_empty() {
-                    request.query.clone()
-                } else {
-                    wrap_query_with_alias_filters(&request.query, filters)?
-                };
-                if let Some(shard) = shards.get(idx_pos) {
-                    let mapping = shard.mapping_snapshot.load();
-                    q = self.resolve_terms_lookups(&q, sec)?;
-                    q = rewrite_query_for_index(&q, &mapping)?;
-                    self.rewrite_index_field(scope, idx_pos, &mut q, sec)?;
-                    if scope.segment_range(idx_pos).is_empty() {
-                        check_values_against_mapping(&q, &mapping, sec)?;
-                    }
-                }
-                q = self.rewrite_neural_for_search(&q, false)?;
-                if !matches!(&q, Query::MatchAll(m) if !needs_scores || m.boost.to_bits() == 1.0_f32.to_bits())
-                {
-                    all_match_all = false;
-                }
-                per_target_queries.push(q);
-            }
+            let (per_target_queries, all_match_all) =
+                self.queries_of_scope(scope, &request.query, needs_scores, sec)?;
 
             let mut total_matched = 0u64;
             let agg_results = if segments.is_empty() {
@@ -10285,6 +10566,7 @@ impl SingleNodeEngine {
                 failures: Vec::new(),
                 shards_skipped: 0,
                 num_reduce_phases: 1,
+                shards_unavailable: 0,
             });
         }
 
@@ -10305,25 +10587,7 @@ impl SingleNodeEngine {
             && !tree.is_empty()
         {
             let breakers = self.breaker_registry();
-            let mut scaled_tree = match shards.first() {
-                Some(shard) => Some(rewrite_agg_tree_scaled(
-                    tree,
-                    &shard.mapping_snapshot.load(),
-                )?),
-                None => None,
-            };
-            if let Some(scaled) = scaled_tree.as_mut() {
-                self.rewrite_index_field_in_aggs(scope, scaled, sec)?;
-            }
-            let tree = scaled_tree.as_ref().unwrap_or(tree);
-            for shard in shards {
-                check_aggs_against_mapping(
-                    tree,
-                    &shard.mapping_snapshot.load(),
-                    &request.derived,
-                    sec,
-                )?;
-            }
+            let tree = &self.agg_tree_of_scope(scope, tree, &request.derived, sec)?;
             let needs_scores = agg_tree_needs_scores(tree);
 
             // Merge request-level and mapped `derived` fields for aggregation evaluation.
@@ -10792,6 +11056,169 @@ impl SingleNodeEngine {
             })
     }
 
+    /// Runs the `suggest` section of a search over the segments of `scope` and returns the
+    /// structured response, any pre-projected completion `_source` documents (keyed by
+    /// `index\0id`), and shard failures.
+    pub fn suggest_step(
+        &self,
+        scope: &SearchScope,
+        request: &quorix_search::SuggestRequest,
+        source: &quorix_search::SourceFilter,
+        sec: &SecurityContext,
+    ) -> QuorixResult<(
+        crate::remote_search::SuggestStepReply,
+        Vec<ShardSearchFailure>,
+    )> {
+        let labels: Vec<String> = (0..scope.snapshot.segments.len())
+            .map(|segment| scope.index_of_segment(segment).to_owned())
+            .collect();
+        let targets = &scope.indices;
+        let analyzers = self.analyzers_for_targets(targets);
+        let is_masked = |field: &str| {
+            scope
+                .snapshot
+                .rules
+                .iter()
+                .any(|rules| rules.masking_rule_for(field).is_some())
+        };
+        let response = quorix_search::execute_search_suggest(
+            request,
+            &scope.snapshot.segments,
+            &labels,
+            &analyzers,
+            sec,
+            &|field| self.field_type_for_targets(targets, field).is_some() && !is_masked(field),
+            &|index, field| self.completion_field_of_index(index, field),
+            &|field| self.search_analyzer_for_targets(targets, field),
+        )
+        .map_err(|e| self.suggest_shard_failure(targets, e))?;
+        let mut sources = std::collections::BTreeMap::new();
+        if !matches!(source, quorix_search::SourceFilter::None) {
+            for (name, entries) in &response.suggest {
+                let is_completion = request
+                    .suggest
+                    .get(name)
+                    .and_then(quorix_search::suggester_kind)
+                    == Some("completion");
+                if !is_completion {
+                    continue;
+                }
+                for entry in entries {
+                    for option in &entry.options {
+                        if let (Some(index), Some(id)) = (&option.index, &option.id) {
+                            let key = format!("{index}\0{id}");
+                            if !sources.contains_key(&key)
+                                && let Some(bytes) =
+                                    self.projected_suggest_source(index, id, source, sec)
+                                && let Ok(text) = String::from_utf8(bytes)
+                            {
+                                sources.insert(key, text);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let failures = response
+            .shard_failures
+            .into_iter()
+            .map(|(index, cause)| self.shard_failure(&index, cause))
+            .collect();
+        Ok((
+            crate::remote_search::SuggestStepReply {
+                suggest: response.suggest,
+                cutoffs: response.phrase_cutoffs,
+                sources,
+            },
+            failures,
+        ))
+    }
+
+    /// Renders a merged [`quorix_search::SuggestResponse`] using pre-projected completion
+    /// `_source` JSON objects produced by the data nodes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the output is not valid UTF-8.
+    pub fn render_suggest_json(
+        request: &quorix_search::SuggestRequest,
+        response: &quorix_search::SuggestResponse,
+        typed_keys: bool,
+        sources: &std::collections::BTreeMap<String, String>,
+    ) -> QuorixResult<String> {
+        let mut out = Vec::with_capacity(256);
+        out.push(b'{');
+        for (i, (name, entries)) in response.suggest.iter().enumerate() {
+            let kind = request
+                .suggest
+                .get(name)
+                .and_then(quorix_search::suggester_kind)
+                .unwrap_or("term");
+            if i > 0 {
+                out.push(b',');
+            }
+            let key = if typed_keys {
+                format!("{kind}#{name}")
+            } else {
+                name.clone()
+            };
+            crate::json_out::write_json_str(&mut out, &key);
+            out.extend_from_slice(b":[");
+            for (j, entry) in entries.iter().enumerate() {
+                if j > 0 {
+                    out.push(b',');
+                }
+                out.extend_from_slice(b"{\"text\":");
+                crate::json_out::write_json_str(&mut out, &entry.text);
+                out.extend_from_slice(b",\"offset\":");
+                crate::json_out::write_u64(&mut out, entry.offset as u64);
+                out.extend_from_slice(b",\"length\":");
+                crate::json_out::write_u64(&mut out, entry.length as u64);
+                out.extend_from_slice(b",\"options\":[");
+                for (k, option) in entry.options.iter().enumerate() {
+                    if k > 0 {
+                        out.push(b',');
+                    }
+                    let pre = match (&option.index, &option.id) {
+                        (Some(index), Some(id)) => {
+                            sources.get(&format!("{index}\0{id}")).map(String::as_bytes)
+                        }
+                        _ => None,
+                    };
+                    Self::write_suggest_option_raw(&mut out, kind, option, pre);
+                }
+                out.extend_from_slice(b"]}");
+            }
+            out.push(b']');
+        }
+        out.push(b'}');
+        String::from_utf8(out).map_err(|e| QuorixError::Internal {
+            reason: format!("suggest response is not valid UTF-8: {e}"),
+            caused_by: None,
+        })
+    }
+
+    fn projected_suggest_source(
+        &self,
+        index: &str,
+        id: &str,
+        source: &quorix_search::SourceFilter,
+        sec: &SecurityContext,
+    ) -> Option<Vec<u8>> {
+        let doc = self
+            .get_doc_with_security(index, id, false, false, sec)
+            .ok()??;
+        let projected = match source {
+            quorix_search::SourceFilter::Filtered { .. } => {
+                quorix_search::SourceProjector::compile(source, &SecurityContext::unrestricted())
+                    .ok()
+                    .and_then(|p| p.project(&doc.source).ok().flatten())
+            }
+            _ => Some(doc.source.clone()),
+        };
+        projected.map(|bytes| bytes.to_vec())
+    }
+
     /// Runs the `suggest` section of a search over the segments of `scope` and renders it as the
     /// JSON object of the response `suggest` member (`typed_keys` prefixes every name with its
     /// suggester type).
@@ -10907,6 +11334,25 @@ impl SingleNodeEngine {
         source: &quorix_search::SourceFilter,
         sec: &SecurityContext,
     ) {
+        let projected = if kind == "completion"
+            && !matches!(source, quorix_search::SourceFilter::None)
+            && let (Some(index), Some(id)) = (&option.index, &option.id)
+        {
+            self.projected_suggest_source(index, id, source, sec)
+        } else {
+            None
+        };
+        Self::write_suggest_option_raw(out, kind, option, projected.as_deref());
+    }
+
+    /// Writes one suggestion option in the member order OpenSearch uses for its suggester kind,
+    /// using pre-projected `_source` bytes when present.
+    fn write_suggest_option_raw(
+        out: &mut Vec<u8>,
+        kind: &str,
+        option: &quorix_search::SuggestOption,
+        source_bytes: Option<&[u8]>,
+    ) {
         use crate::json_out::{write_bool, write_f32, write_json_str, write_u64};
         out.extend_from_slice(b"{\"text\":");
         write_json_str(out, &option.text);
@@ -10921,25 +11367,9 @@ impl SingleNodeEngine {
             }
             out.extend_from_slice(b",\"_score\":");
             write_f32(out, option.score);
-            if !matches!(source, quorix_search::SourceFilter::None)
-                && let (Some(index), Some(id)) = (&option.index, &option.id)
-                && let Ok(Some(doc)) = self.get_doc_with_security(index, id, false, false, sec)
-            {
-                let projected = match source {
-                    quorix_search::SourceFilter::Filtered { .. } => {
-                        quorix_search::SourceProjector::compile(
-                            source,
-                            &SecurityContext::unrestricted(),
-                        )
-                        .ok()
-                        .and_then(|p| p.project(&doc.source).ok().flatten())
-                    }
-                    _ => Some(doc.source.clone()),
-                };
-                if let Some(bytes) = projected {
-                    out.extend_from_slice(b",\"_source\":");
-                    out.extend_from_slice(&bytes);
-                }
+            if let Some(bytes) = source_bytes {
+                out.extend_from_slice(b",\"_source\":");
+                out.extend_from_slice(bytes);
             }
             if let Some(contexts) = &option.contexts {
                 out.extend_from_slice(b",\"contexts\":{");
@@ -13771,6 +14201,9 @@ fn rewrite_scaled_and_root_nested_inner(
             )?);
             Ok(Query::ScriptScore(out))
         }
+        Query::Sltr(q) => Ok(Query::Sltr(q.try_map_queries(|inner| {
+            rewrite_scaled_and_root_nested(inner, mapping, in_nested)
+        })?)),
         Query::Pinned(q) => {
             let mut out = q.clone();
             out.organic = Box::new(rewrite_scaled_and_root_nested(
@@ -14466,6 +14899,9 @@ fn rewrite_query_aliases(
             let mut out = q.clone();
             out.query = Box::new(rewrite_query_aliases(&q.query, mapping)?);
             Query::ScriptScore(out)
+        }
+        Query::Sltr(q) => {
+            Query::Sltr(q.try_map_queries(|inner| rewrite_query_aliases(inner, mapping))?)
         }
         Query::Term(q) => {
             let mut out = q.clone();

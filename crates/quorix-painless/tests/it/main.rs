@@ -1,5 +1,6 @@
 //! Integration tests of `quorix-painless`: one program, one module per topic.
 
+mod java_tables;
 mod painless_arena_abi;
 mod painless_codeslab;
 mod painless_date_doc_values;

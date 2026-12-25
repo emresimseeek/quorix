@@ -120,6 +120,10 @@ impl<'a> Parser<'a> {
                 let span = self.advance().span;
                 Ok((keyword.as_str().to_owned(), span))
             }
+            TokenKind::Int(index) => {
+                let span = self.advance().span;
+                Ok((index.to_string(), span))
+            }
             _ => {
                 let found = self.current().kind.describe();
                 Err(self.error_here(format!("expected member name, found {found}")))
@@ -1302,7 +1306,7 @@ impl<'a> Parser<'a> {
 
     fn parse_new_expression(&mut self) -> Result<Expr, CompileError> {
         let new_token = self.advance(); // 'new'
-        let base_type = self.parse_type_base()?;
+        let mut base_type = self.parse_type_base()?;
         if matches!(self.current().kind, TokenKind::LBracket) {
             self.advance();
             let size = if matches!(self.current().kind, TokenKind::RBracket) {
@@ -1313,6 +1317,15 @@ impl<'a> Parser<'a> {
             };
             let close = self.expect_token(TokenKind::RBracket, "']'")?;
             let mut last_span = close.span;
+            let mut more_sizes = Vec::new();
+            while matches!(self.current().kind, TokenKind::LBracket) {
+                self.advance();
+                if size.is_some() {
+                    more_sizes.push(self.parse_expression()?);
+                }
+                last_span = self.expect_token(TokenKind::RBracket, "']'")?.span;
+                base_type.array_dimensions += 1;
+            }
             let initializer = if matches!(self.current().kind, TokenKind::LBrace) {
                 self.advance();
                 let mut elements = Vec::new();
@@ -1344,6 +1357,7 @@ impl<'a> Parser<'a> {
             return Ok(Expr::NewArray {
                 element_type: base_type,
                 size,
+                more_sizes,
                 initializer,
                 span: new_token.span.merge(last_span),
             });

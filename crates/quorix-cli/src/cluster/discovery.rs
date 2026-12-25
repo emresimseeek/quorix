@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use quorix_common::{ClusterNode, ClusterStateDelta, NodeId};
+use quorix_common::{ClusterNode, ClusterState, ClusterStateDelta, NodeId};
 use quorix_raft::QuorixRaftNode;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -402,6 +402,7 @@ async fn keep_membership(core: &Arc<ClusterCore>, shutdown: &mut watch::Receiver
         }
         if core.is_leader() {
             name_cluster(core).await;
+            raise_placement_version(core).await;
         }
         let mine = core.describe();
         let state = core.state();
@@ -459,6 +460,43 @@ async fn keep_membership(core: &Arc<ClusterCore>, shutdown: &mut watch::Receiver
     }
 }
 
+/// The placement version the cluster can be raised to: the highest one that every node it
+/// knows, also the ones that are down, has said it supports, when that is above the current one.
+fn next_placement_version(state: &ClusterState) -> Option<u32> {
+    state
+        .nodes
+        .values()
+        .map(|node| node.placement_version)
+        .min()
+        .filter(|lowest| *lowest > state.placement_version)
+}
+
+/// Raises the placement version of the cluster once every node supports a higher one.
+async fn raise_placement_version(core: &ClusterCore) {
+    // Joins hold this lock, so no node enters between the look at the nodes and the change.
+    let _guard = core.membership_lock.lock().await;
+    let state = core.state();
+    let Some(version) = next_placement_version(&state) else {
+        return;
+    };
+    let delta = ClusterStateDelta::SetPlacementVersion {
+        version,
+        nodes: state.nodes.keys().cloned().collect(),
+    };
+    match commit_delta(core, delta).await {
+        Ok(_) => core.logger.info(
+            "cluster",
+            "placement_version_set",
+            &[("version", &version.to_string())],
+        ),
+        Err(err) => core.logger.warn(
+            "cluster",
+            "placement_version_failed",
+            &[("error", &err.to_string())],
+        ),
+    }
+}
+
 /// `true` when this node is the founder, still holds standalone metadata, and a leader exists
 /// that can commit it.
 fn adoption_due(core: &ClusterCore) -> bool {
@@ -482,11 +520,42 @@ pub fn same_description(a: &ClusterNode, b: &ClusterNode) -> bool {
         && a.roles == b.roles
         && a.version == b.version
         && a.attributes == b.attributes
+        && a.placement_version == b.placement_version
+        && a.process_id == b.process_id
 }
 
 #[cfg(test)]
 mod tests {
+    use quorix_common::IndexUuid;
+
     use super::*;
+
+    #[test]
+    fn the_placement_version_follows_the_node_that_knows_the_lowest_one() {
+        let mut state = ClusterState::empty(IndexUuid::from_bytes([1; 16]), "c");
+        assert_eq!(next_placement_version(&state), None);
+        for (name, version) in [("a", 2), ("b", 1)] {
+            let node = ClusterNode {
+                id: NodeId::new(name).expect("id"),
+                raft_id: u64::from(version),
+                name: name.to_owned(),
+                control_addr: format!("{name}:9301"),
+                data_addr: format!("{name}:9300"),
+                http_addr: format!("{name}:9200"),
+                roles: vec!["cluster_manager".to_owned()],
+                version: "1".to_owned(),
+                attributes: Default::default(),
+                present: true,
+                placement_version: version,
+                process_id: String::new(),
+            };
+            let delta = ClusterStateDelta::NodeJoined { node };
+            state = state.apply_delta_pure(delta).expect("joins").next_state;
+        }
+        assert_eq!(next_placement_version(&state), Some(1));
+        state.placement_version = 1;
+        assert_eq!(next_placement_version(&state), None);
+    }
 
     #[test]
     fn founder_is_the_smallest_initial_name() {

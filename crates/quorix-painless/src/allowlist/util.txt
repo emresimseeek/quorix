@@ -1,0 +1,1215 @@
+Members of java.util and java.text that the compiled tables do not have, see ext.rs for the form.
+
+class java.text.DateFormat : Format
+  static int AM_PM_FIELD
+  static int DATE_FIELD
+  static int DAY_OF_WEEK_FIELD
+  static int DAY_OF_WEEK_IN_MONTH_FIELD
+  static int DAY_OF_YEAR_FIELD
+  static int DEFAULT
+  static int ERA_FIELD
+  static int FULL
+  static int HOUR_OF_DAY0_FIELD
+  static int HOUR_OF_DAY1_FIELD
+  static int HOUR0_FIELD
+  static int HOUR1_FIELD
+  static int LONG
+  static int MEDIUM
+  static int MILLISECOND_FIELD
+  static int MINUTE_FIELD
+  static int MONTH_FIELD
+  static int SECOND_FIELD
+  static int SHORT
+  static int TIMEZONE_FIELD
+  static int WEEK_OF_MONTH_FIELD
+  static int WEEK_OF_YEAR_FIELD
+  static int YEAR_FIELD
+  static DateFormat getDateInstance()
+  static DateFormat getDateInstance(int)
+  static DateFormat getDateInstance(int, Locale)
+  static DateFormat getDateTimeInstance()
+  static DateFormat getDateTimeInstance(int, int)
+  static DateFormat getDateTimeInstance(int, int, Locale)
+  static DateFormat getInstance()
+  static DateFormat getTimeInstance()
+  static DateFormat getTimeInstance(int)
+  static DateFormat getTimeInstance(int, Locale)
+  TimeZone getTimeZone()
+  boolean isLenient()
+  Date parse(String)
+  Date parse(String, ParsePosition)
+  void setLenient(boolean)
+  void setTimeZone(TimeZone)
+
+class java.text.DecimalFormat : NumberFormat
+  new()
+  new(String)
+  new(String, DecimalFormatSymbols)
+  void applyLocalizedPattern(String)
+  void applyPattern(String)
+  DecimalFormatSymbols getDecimalFormatSymbols()
+  int getGroupingSize()
+  int getMultiplier()
+  String getNegativePrefix()
+  String getNegativeSuffix()
+  String getPositivePrefix()
+  String getPositiveSuffix()
+  boolean isDecimalSeparatorAlwaysShown()
+  boolean isParseBigDecimal()
+  void setDecimalFormatSymbols(DecimalFormatSymbols)
+  void setDecimalSeparatorAlwaysShown(boolean)
+  void setGroupingSize(int)
+  void setMultiplier(int)
+  void setNegativePrefix(String)
+  void setNegativeSuffix(String)
+  void setPositivePrefix(String)
+  void setPositiveSuffix(String)
+  void setParseBigDecimal(boolean)
+  String toLocalizedPattern()
+  String toPattern()
+
+class java.text.DecimalFormatSymbols
+  new()
+  new(Locale)
+  def clone()
+  String getCurrencySymbol()
+  char getDecimalSeparator()
+  char getDigit()
+  String getExponentSeparator()
+  char getGroupingSeparator()
+  String getInfinity()
+  static DecimalFormatSymbols getInstance()
+  static DecimalFormatSymbols getInstance(Locale)
+  String getInternationalCurrencySymbol()
+  char getMinusSign()
+  char getMonetaryDecimalSeparator()
+  String getNaN()
+  char getPatternSeparator()
+  char getPercent()
+  char getPerMill()
+  char getZeroDigit()
+  void setCurrencySymbol(String)
+  void setDecimalSeparator(char)
+  void setDigit(char)
+  void setExponentSeparator(String)
+  void setGroupingSeparator(char)
+  void setInfinity(String)
+  void setInternationalCurrencySymbol(String)
+  void setMinusSign(char)
+  void setMonetaryDecimalSeparator(char)
+  void setNaN(String)
+  void setPatternSeparator(char)
+  void setPercent(char)
+  void setPerMill(char)
+  void setZeroDigit(char)
+
+class java.text.Format
+  def clone()
+  String format(Object)
+  StringBuffer format(Object, StringBuffer, FieldPosition)
+  Object parseObject(String)
+  Object parseObject(String, ParsePosition)
+
+class java.text.NumberFormat : Format
+  static int FRACTION_FIELD
+  static int INTEGER_FIELD
+  static NumberFormat getCurrencyInstance()
+  static NumberFormat getCurrencyInstance(Locale)
+  static NumberFormat getInstance()
+  static NumberFormat getInstance(Locale)
+  static NumberFormat getIntegerInstance()
+  static NumberFormat getIntegerInstance(Locale)
+  int getMaximumFractionDigits()
+  int getMaximumIntegerDigits()
+  int getMinimumFractionDigits()
+  int getMinimumIntegerDigits()
+  static NumberFormat getNumberInstance()
+  static NumberFormat getNumberInstance(Locale)
+  static NumberFormat getPercentInstance()
+  static NumberFormat getPercentInstance(Locale)
+  RoundingMode getRoundingMode()
+  boolean isGroupingUsed()
+  boolean isParseIntegerOnly()
+  Number parse(String)
+  Number parse(String, ParsePosition)
+  void setGroupingUsed(boolean)
+  void setMaximumFractionDigits(int)
+  void setMaximumIntegerDigits(int)
+  void setMinimumFractionDigits(int)
+  void setMinimumIntegerDigits(int)
+  void setParseIntegerOnly(boolean)
+  void setRoundingMode(RoundingMode)
+
+class java.text.SimpleDateFormat : DateFormat
+  new()
+  new(String)
+  new(String, Locale)
+  void applyLocalizedPattern(String)
+  void applyPattern(String)
+  String toLocalizedPattern()
+  String toPattern()
+
+class java.text.ParseException : Exception
+  new(String, int)
+  int getErrorOffset()
+
+class java.util.function.BiConsumer
+  void accept(def, def)
+  BiConsumer andThen(BiConsumer)
+
+class java.util.function.BiFunction
+  BiFunction andThen(Function)
+  def apply(def, def)
+
+class java.util.function.BinaryOperator : BiFunction
+  static BinaryOperator maxBy(Comparator)
+  static BinaryOperator minBy(Comparator)
+
+class java.util.function.BiPredicate
+  BiPredicate and(BiPredicate)
+  BiPredicate negate()
+  BiPredicate or(BiPredicate)
+  boolean test(def, def)
+
+class java.util.function.BooleanSupplier
+  boolean getAsBoolean()
+
+class java.util.function.Consumer
+  void accept(def)
+  Consumer andThen(Consumer)
+
+class java.util.function.DoubleBinaryOperator
+  double applyAsDouble(double, double)
+
+class java.util.function.DoubleConsumer
+  void accept(double)
+  DoubleConsumer andThen(DoubleConsumer)
+
+class java.util.function.DoubleFunction
+  def apply(double)
+
+class java.util.function.DoublePredicate
+  DoublePredicate and(DoublePredicate)
+  DoublePredicate negate()
+  DoublePredicate or(DoublePredicate)
+  boolean test(double)
+
+class java.util.function.DoubleSupplier
+  double getAsDouble()
+
+class java.util.function.DoubleToIntFunction
+  int applyAsInt(double)
+
+class java.util.function.DoubleToLongFunction
+  long applyAsLong(double)
+
+class java.util.function.DoubleUnaryOperator
+  DoubleUnaryOperator andThen(DoubleUnaryOperator)
+  double applyAsDouble(double)
+  DoubleUnaryOperator compose(DoubleUnaryOperator)
+  static DoubleUnaryOperator identity()
+
+class java.util.function.Function
+  Function andThen(Function)
+  Function compose(Function)
+  static Function identity()
+
+class java.util.function.IntBinaryOperator
+  int applyAsInt(int, int)
+
+class java.util.function.IntConsumer
+  void accept(int)
+  IntConsumer andThen(IntConsumer)
+
+class java.util.function.IntFunction
+  def apply(int)
+
+class java.util.function.IntPredicate
+  IntPredicate and(IntPredicate)
+  IntPredicate negate()
+  IntPredicate or(IntPredicate)
+  boolean test(int)
+
+class java.util.function.IntSupplier
+  int getAsInt()
+
+class java.util.function.IntToDoubleFunction
+  double applyAsDouble(int)
+
+class java.util.function.IntToLongFunction
+  long applyAsLong(int)
+
+class java.util.function.IntUnaryOperator
+  IntUnaryOperator andThen(IntUnaryOperator)
+  int applyAsInt(int)
+  IntUnaryOperator compose(IntUnaryOperator)
+  static IntUnaryOperator identity()
+
+class java.util.function.LongBinaryOperator
+  long applyAsLong(long, long)
+
+class java.util.function.LongConsumer
+  void accept(long)
+  LongConsumer andThen(LongConsumer)
+
+class java.util.function.LongFunction
+  def apply(long)
+
+class java.util.function.LongPredicate
+  LongPredicate and(LongPredicate)
+  LongPredicate negate()
+  LongPredicate or(LongPredicate)
+  boolean test(long)
+
+class java.util.function.LongSupplier
+  long getAsLong()
+
+class java.util.function.LongToDoubleFunction
+  double applyAsDouble(long)
+
+class java.util.function.LongToIntFunction
+  int applyAsInt(long)
+
+class java.util.function.LongUnaryOperator
+  LongUnaryOperator andThen(LongUnaryOperator)
+  long applyAsLong(long)
+  LongUnaryOperator compose(LongUnaryOperator)
+  static LongUnaryOperator identity()
+
+class java.util.function.ObjDoubleConsumer
+  void accept(def, double)
+
+class java.util.function.ObjIntConsumer
+  void accept(def, int)
+
+class java.util.function.ObjLongConsumer
+  void accept(def, long)
+
+class java.util.function.Predicate
+  Predicate and(Predicate)
+  static Predicate isEqual(def)
+  Predicate negate()
+  Predicate or(Predicate)
+  boolean test(def)
+
+class java.util.function.Supplier
+  def get()
+
+class java.util.function.ToDoubleBiFunction
+  double applyAsDouble(def, def)
+
+class java.util.function.ToDoubleFunction
+  double applyAsDouble(def)
+
+class java.util.function.ToIntBiFunction
+  int applyAsInt(def, def)
+
+class java.util.function.ToIntFunction
+  int applyAsInt(def)
+
+class java.util.function.ToLongBiFunction
+  long applyAsLong(def, def)
+
+class java.util.function.ToLongFunction
+  long applyAsLong(def)
+
+class java.util.function.UnaryOperator : Function
+  static UnaryOperator identity()
+
+class java.util.regex.Pattern
+  Matcher matcher(int, CharSequence)
+  String[] split(int, CharSequence, int)
+  Stream splitAsStream(CharSequence)
+
+class java.util.regex.Matcher
+  boolean hasAnchoringBounds()
+  boolean hasTransparentBounds()
+  static String quoteReplacement(String)
+  Matcher useAnchoringBounds(boolean)
+  Matcher useTransparentBounds(boolean)
+
+class java.util.stream.BaseStream
+  void close()
+  boolean isParallel()
+  Iterator iterator()
+  BaseStream sequential()
+  BaseStream unordered()
+
+class java.util.stream.Collector
+  static Collector of(Supplier, BiConsumer, BinaryOperator, Function, Collector.Characteristics[])
+  static Collector of(Supplier, BiConsumer, BinaryOperator, Collector.Characteristics[])
+
+class java.util.stream.DoubleStream : BaseStream, Stream
+  boolean allMatch(DoublePredicate)
+  boolean anyMatch(DoublePredicate)
+  OptionalDouble average()
+  Stream boxed()
+  static DoubleStream.Builder builder()
+  def collect(Supplier, ObjDoubleConsumer, BiConsumer)
+  static DoubleStream concat(DoubleStream, DoubleStream)
+  long count()
+  DoubleStream distinct()
+  static DoubleStream empty()
+  DoubleStream filter(DoublePredicate)
+  OptionalDouble findAny()
+  OptionalDouble findFirst()
+  DoubleStream flatMap(DoubleFunction)
+  void forEach(DoubleConsumer)
+  void forEachOrdered(DoubleConsumer)
+  PrimitiveIterator.OfDouble iterator()
+  DoubleStream limit(long)
+  DoubleStream map(DoubleUnaryOperator)
+  IntStream mapToInt(DoubleToIntFunction)
+  LongStream mapToLong(DoubleToLongFunction)
+  Stream mapToObj(DoubleFunction)
+  OptionalDouble max()
+  OptionalDouble min()
+  boolean noneMatch(DoublePredicate)
+  static DoubleStream of(double[])
+  DoubleStream peek(DoubleConsumer)
+  OptionalDouble reduce(DoubleBinaryOperator)
+  double reduce(double, DoubleBinaryOperator)
+  DoubleStream sequential()
+  DoubleStream skip(long)
+  DoubleStream sorted()
+  double sum()
+  DoubleSummaryStatistics summaryStatistics()
+  double[] toArray()
+
+class java.util.stream.DoubleStream.Builder : Stream.Builder, DoubleConsumer
+  DoubleStream.Builder add(double)
+  DoubleStream build()
+
+class java.util.stream.IntStream : BaseStream, Stream
+  boolean allMatch(IntPredicate)
+  boolean anyMatch(IntPredicate)
+  DoubleStream asDoubleStream()
+  LongStream asLongStream()
+  OptionalDouble average()
+  Stream boxed()
+  static IntStream.Builder builder()
+  def collect(Supplier, ObjIntConsumer, BiConsumer)
+  static IntStream concat(IntStream, IntStream)
+  long count()
+  IntStream distinct()
+  static IntStream empty()
+  IntStream filter(IntPredicate)
+  OptionalInt findAny()
+  OptionalInt findFirst()
+  IntStream flatMap(IntFunction)
+  void forEach(IntConsumer)
+  void forEachOrdered(IntConsumer)
+  PrimitiveIterator.OfInt iterator()
+  IntStream limit(long)
+  IntStream map(IntUnaryOperator)
+  DoubleStream mapToDouble(IntToDoubleFunction)
+  LongStream mapToLong(IntToLongFunction)
+  Stream mapToObj(IntFunction)
+  OptionalInt max()
+  OptionalInt min()
+  boolean noneMatch(IntPredicate)
+  static IntStream of(int[])
+  IntStream peek(IntConsumer)
+  static IntStream range(int, int)
+  static IntStream rangeClosed(int, int)
+  OptionalInt reduce(IntBinaryOperator)
+  int reduce(int, IntBinaryOperator)
+  IntStream sequential()
+  IntStream skip(long)
+  IntStream sorted()
+  int sum()
+  IntSummaryStatistics summaryStatistics()
+  int[] toArray()
+
+class java.util.stream.IntStream.Builder : Stream.Builder, IntConsumer
+  IntStream.Builder add(int)
+  IntStream build()
+
+class java.util.stream.LongStream : BaseStream, Stream
+  boolean allMatch(LongPredicate)
+  boolean anyMatch(LongPredicate)
+  DoubleStream asDoubleStream()
+  OptionalDouble average()
+  Stream boxed()
+  static LongStream.Builder builder()
+  def collect(Supplier, ObjLongConsumer, BiConsumer)
+  static LongStream concat(LongStream, LongStream)
+  long count()
+  LongStream distinct()
+  static LongStream empty()
+  LongStream filter(LongPredicate)
+  OptionalLong findAny()
+  OptionalLong findFirst()
+  LongStream flatMap(LongFunction)
+  void forEach(LongConsumer)
+  void forEachOrdered(LongConsumer)
+  PrimitiveIterator.OfLong iterator()
+  LongStream limit(long)
+  LongStream map(LongUnaryOperator)
+  DoubleStream mapToDouble(LongToDoubleFunction)
+  IntStream mapToInt(LongToIntFunction)
+  Stream mapToObj(LongFunction)
+  OptionalLong max()
+  OptionalLong min()
+  boolean noneMatch(LongPredicate)
+  static LongStream of(long[])
+  LongStream peek(LongConsumer)
+  static LongStream range(long, long)
+  static LongStream rangeClosed(long, long)
+  OptionalLong reduce(LongBinaryOperator)
+  long reduce(long, LongBinaryOperator)
+  LongStream sequential()
+  LongStream skip(long)
+  LongStream sorted()
+  long sum()
+  LongSummaryStatistics summaryStatistics()
+  long[] toArray()
+
+class java.util.stream.LongStream.Builder : Stream.Builder, LongConsumer
+  LongStream.Builder add(long)
+  LongStream build()
+
+class java.util.stream.Stream : BaseStream
+  static Stream.Builder builder()
+  static Stream concat(Stream, Stream)
+  static Stream empty()
+  DoubleStream flatMapToDouble(Function)
+  IntStream flatMapToInt(Function)
+  LongStream flatMapToLong(Function)
+  Optional max(Comparator)
+  Optional min(Comparator)
+  static Stream of(def[])
+  def[] toArray(IntFunction)
+
+class java.util.stream.Stream.Builder : Consumer
+  Stream.Builder add(def)
+  Stream build()
+
+class java.util.stream.Collectors
+  static Collector averagingDouble(ToDoubleFunction)
+  static Collector averagingInt(ToIntFunction)
+  static Collector averagingLong(ToLongFunction)
+  static Collector collectingAndThen(Collector, Function)
+  static Collector groupingBy(Function, Supplier, Collector)
+  static Collector mapping(Function, Collector)
+  static Collector maxBy(Comparator)
+  static Collector minBy(Comparator)
+  static Collector partitioningBy(Predicate)
+  static Collector partitioningBy(Predicate, Collector)
+  static Collector reducing(BinaryOperator)
+  static Collector reducing(def, BinaryOperator)
+  static Collector reducing(def, Function, BinaryOperator)
+  static Collector summarizingDouble(ToDoubleFunction)
+  static Collector summarizingInt(ToIntFunction)
+  static Collector summarizingLong(ToLongFunction)
+  static Collector toCollection(Supplier)
+  static Collector toMap(Function, Function)
+  static Collector toMap(Function, Function, BinaryOperator)
+  static Collector toMap(Function, Function, BinaryOperator, Supplier)
+
+class java.util.stream.Collector.Characteristics
+  static Collector.Characteristics CONCURRENT
+  static Collector.Characteristics IDENTITY_FINISH
+  static Collector.Characteristics UNORDERED
+  Collector.Characteristics valueOf(String)
+  Collector.Characteristics[] values()
+
+class java.util.Collection : Iterable
+  List collect(Function)
+  def collect(Collection, Function)
+  def find(Predicate)
+  List findAll(Predicate)
+  def findResult(Function)
+  def findResult(def, Function)
+  List split(Predicate)
+
+class java.util.Comparator
+  static Comparator comparing(Function, Comparator)
+  boolean equals(Object)
+  static Comparator nullsFirst(Comparator)
+  static Comparator nullsLast(Comparator)
+  Comparator thenComparing(Function, Comparator)
+
+class java.util.Deque : Queue
+  void addFirst(def)
+  void addLast(def)
+  Iterator descendingIterator()
+  def getFirst()
+  def getLast()
+  boolean offerFirst(def)
+  boolean offerLast(def)
+  def peekFirst()
+  def peekLast()
+  def pollFirst()
+  def pollLast()
+  def pop()
+  void push(def)
+  boolean remove(def)
+  def removeFirst()
+  boolean removeFirstOccurrence(def)
+  def removeLast()
+  boolean removeLastOccurrence(def)
+
+class java.util.Enumeration : Iterator
+  boolean hasMoreElements()
+  def nextElement()
+
+class java.util.Iterator
+  void forEachRemaining(Consumer)
+
+class java.util.List : Collection
+  ListIterator listIterator()
+  ListIterator listIterator(int)
+  int getLength()
+  Object getByPath(String)
+  Object getByPath(String, Object)
+
+class java.util.ListIterator : Iterator
+  void add(def)
+  boolean hasPrevious()
+  int nextIndex()
+  int previousIndex()
+  void set(def)
+
+class java.util.Map
+  boolean replace(def, def, def)
+  Object getByPath(String)
+  Object getByPath(String, Object)
+  List collect(BiFunction)
+  def collect(Collection, BiFunction)
+  int count(BiPredicate)
+  def each(BiConsumer)
+  boolean every(BiPredicate)
+  Map.Entry find(BiPredicate)
+  Map findAll(BiPredicate)
+  def findResult(BiFunction)
+  def findResult(def, BiFunction)
+  List findResults(BiFunction)
+  Map groupBy(BiFunction)
+
+class java.util.Map.Entry
+  static Comparator comparingByKey()
+  static Comparator comparingByKey(Comparator)
+  static Comparator comparingByValue()
+  static Comparator comparingByValue(Comparator)
+  boolean equals(Object)
+  int hashCode()
+  def setValue(def)
+
+class java.util.NavigableMap : SortedMap
+  Map.Entry ceilingEntry(def)
+  def ceilingKey(def)
+  NavigableSet descendingKeySet()
+  NavigableMap descendingMap()
+  Map.Entry firstEntry()
+  Map.Entry floorEntry(def)
+  def floorKey(def)
+  NavigableMap headMap(def, boolean)
+  Map.Entry higherEntry(def)
+  def higherKey(def)
+  Map.Entry lastEntry()
+  Map.Entry lowerEntry(def)
+  NavigableSet navigableKeySet()
+  Map.Entry pollFirstEntry()
+  Map.Entry pollLastEntry()
+  NavigableMap subMap(def, boolean, def, boolean)
+  NavigableMap tailMap(def, boolean)
+
+class java.util.NavigableSet : SortedSet
+  def ceiling(def)
+  Iterator descendingIterator()
+  NavigableSet descendingSet()
+  def floor(def)
+  NavigableSet headSet(def, boolean)
+  def higher(def)
+  def lower(def)
+  def pollFirst()
+  def pollLast()
+  NavigableSet subSet(def, boolean, def, boolean)
+  NavigableSet tailSet(def, boolean)
+
+class java.util.PrimitiveIterator : Iterator
+  void forEachRemaining(def)
+
+class java.util.PrimitiveIterator.OfDouble : PrimitiveIterator
+  Double next()
+  double nextDouble()
+
+class java.util.PrimitiveIterator.OfInt : PrimitiveIterator
+  Integer next()
+  int nextInt()
+
+class java.util.PrimitiveIterator.OfLong : PrimitiveIterator
+  Long next()
+  long nextLong()
+
+class java.util.Queue : Collection
+  def element()
+  boolean offer(def)
+  def peek()
+  def poll()
+  def remove()
+
+class java.util.Set : Collection
+
+class java.util.SortedMap : Map
+  Comparator comparator()
+  def firstKey()
+  SortedMap headMap(def)
+  def lastKey()
+  SortedMap subMap(def, def)
+  SortedMap tailMap(def)
+
+class java.util.SortedSet : Set
+  Comparator comparator()
+  def first()
+  SortedSet headSet(def)
+  def last()
+  SortedSet subSet(def, def)
+  SortedSet tailSet(def)
+
+class java.util.AbstractCollection : Collection
+
+class java.util.AbstractList : List
+
+class java.util.AbstractMap : Map
+
+class java.util.AbstractMap.SimpleEntry : Map.Entry
+  new(def, def)
+  new(Map.Entry)
+
+class java.util.AbstractMap.SimpleImmutableEntry : Map.Entry
+  new(def, def)
+  new(Map.Entry)
+
+class java.util.AbstractQueue : Queue
+
+class java.util.AbstractSequentialList : List
+
+class java.util.AbstractSet : Set
+
+class java.util.ArrayDeque : Deque
+  new()
+  new(Collection)
+  ArrayDeque clone()
+
+class java.util.ArrayList : List
+  def clone()
+  void trimToSize()
+
+class java.util.Arrays
+  static int deepHashCode(Object[])
+
+class java.util.Base64
+  static Base64.Decoder getDecoder()
+  static Base64.Encoder getEncoder()
+  static Base64.Decoder getMimeDecoder()
+  static Base64.Encoder getMimeEncoder()
+  static Base64.Encoder getMimeEncoder(int, byte[])
+  static Base64.Decoder getUrlDecoder()
+  static Base64.Encoder getUrlEncoder()
+
+class java.util.Base64.Decoder
+  int decode(byte[], byte[])
+  byte[] decode(String)
+
+class java.util.Base64.Encoder
+  int encode(byte[], byte[])
+  String encodeToString(byte[])
+  Base64.Encoder withoutPadding()
+
+class java.util.BitSet
+  new()
+  new(int)
+  void and(BitSet)
+  void andNot(BitSet)
+  int cardinality()
+  void clear()
+  void clear(int)
+  void clear(int, int)
+  def clone()
+  void flip(int)
+  void flip(int, int)
+  boolean intersects(BitSet)
+  boolean isEmpty()
+  int length()
+  int nextClearBit(int)
+  int nextSetBit(int)
+  void or(BitSet)
+  int previousClearBit(int)
+  int previousSetBit(int)
+  void set(int)
+  void set(int, int)
+  void set(int, int, boolean)
+  int size()
+  byte[] toByteArray()
+  long[] toLongArray()
+  static BitSet valueOf(long[])
+  void xor(BitSet)
+
+class java.util.Calendar
+  static int ALL_STYLES
+  static int AM
+  static int AM_PM
+  static int APRIL
+  static int AUGUST
+  static int DATE
+  static int DAY_OF_MONTH
+  static int DAY_OF_WEEK
+  static int DAY_OF_WEEK_IN_MONTH
+  static int DAY_OF_YEAR
+  static int DECEMBER
+  static int DST_OFFSET
+  static int ERA
+  static int FEBRUARY
+  static int FIELD_COUNT
+  static int FRIDAY
+  static int HOUR
+  static int HOUR_OF_DAY
+  static int JANUARY
+  static int JULY
+  static int JUNE
+  static int LONG
+  static int LONG_FORMAT
+  static int LONG_STANDALONE
+  static int MARCH
+  static int MAY
+  static int MILLISECOND
+  static int MINUTE
+  static int MONDAY
+  static int MONTH
+  static int NARROW_FORMAT
+  static int NARROW_STANDALONE
+  static int NOVEMBER
+  static int OCTOBER
+  static int PM
+  static int SATURDAY
+  static int SECOND
+  static int SEPTEMBER
+  static int SHORT
+  static int SHORT_FORMAT
+  static int SHORT_STANDALONE
+  static int SUNDAY
+  static int THURSDAY
+  static int TUESDAY
+  static int UNDECIMBER
+  static int WEDNESDAY
+  static int WEEK_OF_MONTH
+  static int WEEK_OF_YEAR
+  static int YEAR
+  static int ZONE_OFFSET
+  void add(int, int)
+  boolean after(Object)
+  boolean before(Object)
+  void clear()
+  void clear(int)
+  def clone()
+  int compareTo(Calendar)
+  int get(int)
+  int getActualMaximum(int)
+  int getActualMinimum(int)
+  static Set getAvailableCalendarTypes()
+  String getCalendarType()
+  String getDisplayName(int, int, Locale)
+  int getFirstDayOfWeek()
+  int getGreatestMinimum(int)
+  static Calendar getInstance()
+  static Calendar getInstance(TimeZone)
+  static Calendar getInstance(TimeZone, Locale)
+  int getLeastMaximum(int)
+  int getMaximum(int)
+  int getMinimalDaysInFirstWeek()
+  int getMinimum(int)
+  Date getTime()
+  long getTimeInMillis()
+  TimeZone getTimeZone()
+  int getWeeksInWeekYear()
+  int getWeekYear()
+  boolean isLenient()
+  boolean isSet(int)
+  boolean isWeekDateSupported()
+  void roll(int, int)
+  void set(int, int)
+  void set(int, int, int)
+  void set(int, int, int, int, int)
+  void set(int, int, int, int, int, int)
+  void setFirstDayOfWeek(int)
+  void setLenient(boolean)
+  void setMinimalDaysInFirstWeek(int)
+  void setTime(Date)
+  void setTimeInMillis(long)
+  void setTimeZone(TimeZone)
+  void setWeekDate(int, int, int)
+  Instant toInstant()
+
+class java.util.Collections
+  static List EMPTY_LIST
+  static Map EMPTY_MAP
+  static Set EMPTY_SET
+  static boolean addAll(Collection, def[])
+  static Queue asLifoQueue(Deque)
+  static int binarySearch(List, def, Comparator)
+  static boolean disjoint(Collection, Collection)
+  static Enumeration emptyEnumeration()
+  static Iterator emptyIterator()
+  static ListIterator emptyListIterator()
+  static NavigableMap emptyNavigableMap()
+  static NavigableSet emptyNavigableSet()
+  static SortedMap emptySortedMap()
+  static SortedSet emptySortedSet()
+  static Enumeration enumeration(Collection)
+  static int indexOfSubList(List, List)
+  static int lastIndexOfSubList(List, List)
+  static ArrayList list(Enumeration)
+  static def max(Collection, Comparator)
+  static def min(Collection, Comparator)
+  static List nCopies(int, def)
+  static Set newSetFromMap(Map)
+  static boolean replaceAll(List, def, def)
+  static Comparator reverseOrder()
+  static Comparator reverseOrder(Comparator)
+  static void rotate(List, int)
+  static void shuffle(List, Random)
+  static Set singleton(def)
+  static Collection unmodifiableCollection(Collection)
+  static NavigableMap unmodifiableNavigableMap(NavigableMap)
+  static NavigableSet unmodifiableNavigableSet(NavigableSet)
+  static SortedMap unmodifiableSortedMap(SortedMap)
+  static SortedSet unmodifiableSortedSet(SortedSet)
+
+class java.util.Date : Comparable
+  new()
+  new(long)
+  boolean after(Date)
+  boolean before(Date)
+  def clone()
+  int compareTo(Date)
+  static Date from(Instant)
+  long getTime()
+  void setTime(long)
+
+class java.util.DoubleSummaryStatistics : DoubleConsumer
+  new()
+  void combine(DoubleSummaryStatistics)
+  double getAverage()
+  long getCount()
+  double getMax()
+  double getMin()
+  double getSum()
+
+class java.util.GregorianCalendar : Calendar
+  new()
+  new(int, int, int)
+  new(int, int, int, int, int)
+  new(int, int, int, int, int, int)
+  new(TimeZone)
+  new(TimeZone, Locale)
+  static int AD
+  static int BC
+  GregorianCalendar from(ZonedDateTime)
+  boolean isLeapYear(int)
+  ZonedDateTime toZonedDateTime()
+
+class java.util.HashMap : Map, AbstractMap
+  def clone()
+
+class java.util.HashSet : Set
+  def clone()
+
+class java.util.Hashtable : Map
+  new()
+  new(Map)
+  def clone()
+
+class java.util.IdentityHashMap : Map
+  new()
+  new(Map)
+  def clone()
+
+class java.util.IntSummaryStatistics : IntConsumer
+  new()
+  void combine(IntSummaryStatistics)
+  double getAverage()
+  long getCount()
+  int getMax()
+  int getMin()
+  long getSum()
+
+class java.util.LinkedHashMap : HashMap, Map
+  new()
+  new(Map)
+
+class java.util.LinkedHashSet : HashSet, Set
+  new()
+  new(Collection)
+
+class java.util.LinkedList : List, Deque
+  new()
+  new(Collection)
+  def clone()
+
+class java.util.Locale
+  new(String)
+  new(String, String)
+  new(String, String, String)
+  static Locale CANADA
+  static Locale CANADA_FRENCH
+  static Locale CHINA
+  static Locale CHINESE
+  static Locale ENGLISH
+  static Locale FRANCE
+  static Locale FRENCH
+  static Locale GERMAN
+  static Locale GERMANY
+  static Locale ITALIAN
+  static Locale ITALY
+  static Locale JAPAN
+  static Locale JAPANESE
+  static Locale KOREA
+  static Locale KOREAN
+  static Locale PRC
+  static char PRIVATE_USE_EXTENSION
+  static Locale ROOT
+  static Locale SIMPLIFIED_CHINESE
+  static Locale TAIWAN
+  static Locale TRADITIONAL_CHINESE
+  static Locale UK
+  static char UNICODE_LOCALE_EXTENSION
+  static Locale US
+  def clone()
+  static List filter(List, Collection)
+  static Locale forLanguageTag(String)
+  String getCountry()
+  static Locale getDefault()
+  static Locale getDefault(Locale.Category)
+  String getDisplayName()
+  String getDisplayName(Locale)
+  String getISO3Country()
+  String getISO3Language()
+  String getLanguage()
+  String getScript()
+  String getVariant()
+  boolean hasExtensions()
+  Locale stripExtensions()
+  String toLanguageTag()
+
+class java.util.LongSummaryStatistics : LongConsumer, IntConsumer
+  new()
+  void combine(LongSummaryStatistics)
+  double getAverage()
+  long getCount()
+  long getMax()
+  long getMin()
+  long getSum()
+
+class java.util.Optional
+  static Optional empty()
+  Optional flatMap(Function)
+  static Optional of(def)
+  static Optional ofNullable(def)
+  def orElseThrow(Supplier)
+
+class java.util.OptionalDouble
+  static OptionalDouble empty()
+  double getAsDouble()
+  void ifPresent(DoubleConsumer)
+  boolean isPresent()
+  static OptionalDouble of(double)
+  double orElse(double)
+  double orElseGet(DoubleSupplier)
+  double orElseThrow(Supplier)
+
+class java.util.OptionalInt
+  static OptionalInt empty()
+  int getAsInt()
+  void ifPresent(IntConsumer)
+  boolean isPresent()
+  static OptionalInt of(int)
+  int orElse(int)
+  int orElseGet(IntSupplier)
+  int orElseThrow(Supplier)
+
+class java.util.OptionalLong
+  static OptionalLong empty()
+  long getAsLong()
+  void ifPresent(LongConsumer)
+  boolean isPresent()
+  static OptionalLong of(long)
+  long orElse(long)
+  long orElseGet(LongSupplier)
+  long orElseThrow(Supplier)
+
+class java.util.PriorityQueue : Queue
+  new()
+  new(Comparator)
+
+class java.util.Random
+  new()
+  new(long)
+  DoubleStream doubles(long)
+  DoubleStream doubles(long, double, double)
+  IntStream ints(long)
+  IntStream ints(long, int, int)
+  LongStream longs(long)
+  LongStream longs(long, long, long)
+  boolean nextBoolean()
+  void nextBytes(byte[])
+  double nextDouble()
+  float nextFloat()
+  double nextGaussian()
+  int nextInt()
+  int nextInt(int)
+  long nextLong()
+  void setSeed(long)
+
+class java.util.Stack : Vector
+  new()
+  def push(def)
+  def pop()
+  def peek()
+  boolean empty()
+  int search(def)
+
+class java.util.StringJoiner
+  new(CharSequence)
+  new(CharSequence, CharSequence, CharSequence)
+  StringJoiner add(CharSequence)
+  int length()
+  StringJoiner merge(StringJoiner)
+  StringJoiner setEmptyValue(CharSequence)
+
+class java.util.StringTokenizer
+  new(String)
+  new(String, String)
+  new(String, String, boolean)
+  int countTokens()
+  boolean hasMoreTokens()
+  String nextToken()
+  String nextToken(String)
+
+class java.util.TimeZone
+  static int LONG
+  static int SHORT
+  def clone()
+  static String[] getAvailableIDs()
+  static String[] getAvailableIDs(int)
+  static TimeZone getDefault()
+  String getDisplayName()
+  String getDisplayName(boolean, int)
+  String getDisplayName(boolean, int, Locale)
+  String getDisplayName(Locale)
+  int getDSTSavings()
+  String getID()
+  int getOffset(int, int, int, int, int, int)
+  int getOffset(long)
+  int getRawOffset()
+  static TimeZone getTimeZone(String)
+  boolean hasSameRules(TimeZone)
+  boolean inDaylightTime(Date)
+  boolean observesDaylightTime()
+  ZoneId toZoneId()
+  boolean useDaylightTime()
+
+class java.util.TreeMap : NavigableMap
+  new()
+  new(Comparator)
+  def clone()
+
+class java.util.TreeSet : NavigableSet
+  new()
+  new(Comparator)
+  def clone()
+
+class java.util.UUID : Comparable
+  new(long, long)
+  int compareTo(UUID)
+  int clockSequence()
+  static UUID fromString(String)
+  long getLeastSignificantBits()
+  long getMostSignificantBits()
+  static UUID randomUUID()
+  long node()
+  long timestamp()
+  int variant()
+  int version()
+
+class java.util.Vector : List
+  new()
+  new(Collection)
+  void addElement(def)
+  def elementAt(int)
+  Enumeration elements()
+  def firstElement()
+  void insertElementAt(def, int)
+  def lastElement()
+  int lastIndexOf(def, int)
+  void removeAllElements()
+  boolean removeElement(def)
+  void removeElementAt(int)
+  void setElementAt(def, int)
+  def clone()
+
+class java.util.ConcurrentModificationException : RuntimeException
+  new()
+  new(String)
+
+class java.util.DuplicateFormatFlagsException : RuntimeException
+  new(String)
+
+class java.util.EmptyStackException : RuntimeException
+  new()
+
+class java.util.FormatFlagsConversionMismatchException : RuntimeException
+  new(String, char)
+
+class java.util.FormatterClosedException : RuntimeException
+  new()
+
+class java.util.IllegalFormatCodePointException : RuntimeException
+  new(int)
+
+class java.util.IllegalFormatConversionException : RuntimeException
+
+class java.util.IllegalFormatException : IllegalArgumentException
+
+class java.util.IllegalFormatFlagsException : RuntimeException
+  new(String)
+
+class java.util.IllegalFormatPrecisionException : RuntimeException
+  new(int)
+
+class java.util.IllegalFormatWidthException : RuntimeException
+  new(int)
+
+class java.util.IllformedLocaleException : RuntimeException
+  new()
+  new(String)
+  new(String, int)
+
+class java.util.InputMismatchException : NoSuchElementException
+  new()
+  new(String)
+
+class java.util.MissingFormatArgumentException : RuntimeException
+  new(String)
+
+class java.util.MissingFormatWidthException : RuntimeException
+  new(String)
+
+class java.util.MissingResourceException : RuntimeException
+  new(String, String, String)
+  String getKey()
+
+class java.util.NoSuchElementException : RuntimeException
+  new()
+  new(String)
+
+class java.util.TooManyListenersException : Exception
+  new()
+  new(String)
+
+class java.util.UnknownFormatConversionException : RuntimeException
+  new(String)
+
+class java.util.UnknownFormatFlagsException : RuntimeException
+  new(String)

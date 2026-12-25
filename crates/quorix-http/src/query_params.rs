@@ -2,10 +2,12 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::sync::LazyLock;
 
 use quorix_common::{QuorixError, QuorixResult};
 
 use crate::query_params_table::{COMMON_PARAMS, PARAM_SETS, ROUTE_PARAM_SET, UNCHECKED};
+use crate::router::OPENAPI_ROUTES;
 
 /// Rejects query parameters not accepted by the matched route.
 ///
@@ -46,6 +48,17 @@ pub(crate) fn validate(
     Err(QuorixError::IllegalArgument {
         reason: format_unrecognized(path, &invalid, allowed, param_names),
     })
+}
+
+/// Whether `/{index}/_search` takes all of `extra`.
+pub(crate) fn known_in_search(extra: &BTreeMap<String, String>) -> bool {
+    static ROUTE: LazyLock<Option<u16>> = LazyLock::new(|| {
+        OPENAPI_ROUTES
+            .iter()
+            .find(|route| route.path_template == "/{index}/_search")
+            .map(|route| route.id)
+    });
+    ROUTE.is_none_or(|id| validate(id, "/_search", &[], extra).is_ok())
 }
 
 fn format_unrecognized(

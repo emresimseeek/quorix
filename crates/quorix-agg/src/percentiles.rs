@@ -10,6 +10,7 @@
 //!   associative `merge`.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 
 use quorix_common::{QuorixError, QuorixResult, SecurityContext};
 use quorix_index::{ColumnKind, ScopedDocValues, SegmentReader};
@@ -26,12 +27,17 @@ pub use crate::tdigest::{Centroid, TDigest};
 
 /// Median absolute deviation as OpenSearch computes it: a digest of the values, then a digest
 /// of the distances of its centroids to the approximate median.
-#[must_use]
+#[cfg(test)]
 pub(crate) fn median_absolute_deviation(values: &[f64], compression: f64) -> Option<f64> {
     let mut shard = TDigest::new(compression);
     for &v in values {
         shard.push(v);
     }
+    digest_absolute_deviation(&mut shard, compression)
+}
+
+/// [`median_absolute_deviation`] of the values in a digest.
+pub(crate) fn digest_absolute_deviation(shard: &mut TDigest, compression: f64) -> Option<f64> {
     if shard.is_empty() {
         return None;
     }
@@ -47,6 +53,19 @@ pub(crate) fn median_absolute_deviation(values: &[f64], compression: f64) -> Opt
         }
     }
     deviations.quantile(50.0)
+}
+
+/// The deviation from the median in a digest merged from several shards. A centroid counts with
+/// its weight in one step: the weights come from other nodes and must not decide how long this
+/// runs.
+pub(crate) fn merged_absolute_deviation(mut merged: TDigest, compression: f64) -> Option<f64> {
+    let median = merged.quantile(50.0)?;
+    let (deviations, weights) = merged
+        .centroids()
+        .into_iter()
+        .map(|c| ((median - c.mean).abs(), c.weight))
+        .unzip();
+    TDigest::from_centroids(deviations, weights, compression).quantile(50.0)
 }
 
 /// Computes the number of IEEE-754 mantissa sub-bucket bits for HDR `sig_digits ∈ 1..=5`.
@@ -379,6 +398,73 @@ impl HdrHistogram {
         Some((100.0 * (below as f64) / (self.total_count as f64)).clamp(0.0, 100.0))
     }
 
+    /// The buckets that hold a count.
+    pub(crate) fn counts(&self) -> HdrCounts {
+        let used = |octaves: &BTreeMap<i32, Vec<u64>>| {
+            octaves
+                .iter()
+                .flat_map(|(&exp, sub)| {
+                    sub.iter()
+                        .enumerate()
+                        .filter(|&(_, &n)| n > 0)
+                        .map(move |(at, &n)| ((exp, at as u32), n))
+                })
+                .collect()
+        };
+        HdrCounts {
+            min: self.min,
+            max: self.max,
+            zero: self.zero_count,
+            positive: used(&self.pos_octaves),
+            negative: used(&self.neg_octaves),
+        }
+    }
+
+    /// The histogram with the buckets `counts`; `None` when they are not buckets of a histogram
+    /// with `sig_digits`. Its memory is reserved with `tracker` first, because a few counts can
+    /// ask for many octaves.
+    pub(crate) fn from_counts(
+        sig_digits: u8,
+        counts: &HdrCounts,
+        tracker: &mut AggMemoryTracker<'_>,
+    ) -> QuorixResult<Option<Self>> {
+        let mut out = Self::new(sig_digits);
+        out.min = counts.min;
+        out.max = counts.max;
+        out.zero_count = counts.zero;
+        out.total_count = counts.zero;
+        let filled = counts.zero > 0 || !counts.positive.is_empty() || !counts.negative.is_empty();
+        // Also refuses bounds that are not a number.
+        let ordered = counts
+            .min
+            .partial_cmp(&counts.max)
+            .is_some_and(|o| o.is_le());
+        if filled && !ordered {
+            return Ok(None);
+        }
+        let octave_bytes = (out.sub_len as u64).saturating_mul(8);
+        for (source, octaves) in [
+            (&counts.positive, &mut out.pos_octaves),
+            (&counts.negative, &mut out.neg_octaves),
+        ] {
+            for (&(exp, at), &n) in source {
+                if !(-1022..=1023).contains(&exp) || at as usize >= out.sub_len {
+                    return Ok(None);
+                }
+                let octave = match octaves.entry(exp) {
+                    Entry::Occupied(octave) => octave.into_mut(),
+                    Entry::Vacant(place) => {
+                        tracker.reserve(octave_bytes)?;
+                        place.insert(vec![0_u64; out.sub_len])
+                    }
+                };
+                octave[at as usize] = n;
+                out.total_count = out.total_count.saturating_add(n);
+            }
+        }
+        Ok(Some(out))
+    }
+
     /// Returns the estimated heap footprint of this histogram in bytes.
     #[must_use]
     pub fn estimated_bytes(&self) -> u64 {
@@ -386,6 +472,38 @@ impl HdrHistogram {
         let octave_count = self.pos_octaves.len() + self.neg_octaves.len();
         let octave_bytes = octave_count.saturating_mul(self.sub_len.saturating_mul(8) + 64) as u64;
         base.saturating_add(octave_bytes)
+    }
+}
+
+/// The filled buckets of an [`HdrHistogram`], by exponent and sub-bucket.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct HdrCounts {
+    pub(crate) min: f64,
+    pub(crate) max: f64,
+    pub(crate) zero: u64,
+    pub(crate) positive: BTreeMap<(i32, u32), u64>,
+    pub(crate) negative: BTreeMap<(i32, u32), u64>,
+}
+
+impl HdrCounts {
+    /// Adds the counts of a histogram with the same number of digits.
+    pub(crate) fn merge(&mut self, other: Self) {
+        if other.min < self.min {
+            self.min = other.min;
+        }
+        if other.max > self.max {
+            self.max = other.max;
+        }
+        self.zero = self.zero.saturating_add(other.zero);
+        for (own, theirs) in [
+            (&mut self.positive, other.positive),
+            (&mut self.negative, other.negative),
+        ] {
+            for (bucket, n) in theirs {
+                let slot = own.entry(bucket).or_default();
+                *slot = slot.saturating_add(n);
+            }
+        }
     }
 }
 
@@ -718,11 +836,26 @@ impl MetricAccumulator for PercentilesAccumulator {
     }
 
     fn finalize(&self) -> Self::Output {
-        let mut sketch = if self.shards.is_empty() {
+        self.read(if self.shards.is_empty() {
             self.sketch.reduced()
         } else {
             PercentileSketch::reduced_shards(&self.shards, &self.sketch)
-        };
+        })
+    }
+
+    fn estimated_bytes(&self) -> u64 {
+        self.sketch.estimated_bytes()
+    }
+}
+
+impl PercentilesAccumulator {
+    /// The sketches of the shards, the running one last.
+    pub(crate) fn shard_sketches(&self) -> impl Iterator<Item = &PercentileSketch> {
+        self.shards.iter().chain(std::iter::once(&self.sketch))
+    }
+
+    /// The result that a reduced sketch gives.
+    pub(crate) fn read(&self, mut sketch: PercentileSketch) -> MetricResult {
         let result = if self.spec.keyed {
             let mut map = BTreeMap::new();
             for &p in &self.spec.percents {
@@ -743,10 +876,6 @@ impl MetricAccumulator for PercentilesAccumulator {
             PercentilesResult::Unkeyed { values }
         };
         MetricResult::Percentiles(result)
-    }
-
-    fn estimated_bytes(&self) -> u64 {
-        self.sketch.estimated_bytes()
     }
 }
 
@@ -839,11 +968,26 @@ impl MetricAccumulator for PercentileRanksAccumulator {
     }
 
     fn finalize(&self) -> Self::Output {
-        let mut sketch = if self.shards.is_empty() {
+        self.read(if self.shards.is_empty() {
             self.sketch.reduced()
         } else {
             PercentileSketch::reduced_shards(&self.shards, &self.sketch)
-        };
+        })
+    }
+
+    fn estimated_bytes(&self) -> u64 {
+        self.sketch.estimated_bytes()
+    }
+}
+
+impl PercentileRanksAccumulator {
+    /// The sketches of the shards, the running one last.
+    pub(crate) fn shard_sketches(&self) -> impl Iterator<Item = &PercentileSketch> {
+        self.shards.iter().chain(std::iter::once(&self.sketch))
+    }
+
+    /// The result that a reduced sketch gives.
+    pub(crate) fn read(&self, mut sketch: PercentileSketch) -> MetricResult {
         let result = if self.spec.keyed {
             let mut map = BTreeMap::new();
             for &v in &self.spec.values {
@@ -864,10 +1008,6 @@ impl MetricAccumulator for PercentileRanksAccumulator {
             PercentilesResult::Unkeyed { values }
         };
         MetricResult::Percentiles(result)
-    }
-
-    fn estimated_bytes(&self) -> u64 {
-        self.sketch.estimated_bytes()
     }
 }
 

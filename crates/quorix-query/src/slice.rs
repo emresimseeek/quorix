@@ -250,13 +250,13 @@ fn any_value<T>(values: &[T], matches: impl Fn(&T) -> bool) -> Option<bool> {
 }
 
 /// Lucene `NumericUtils.floatToSortableInt`.
-fn float_to_sortable(value: f64) -> i64 {
+pub(crate) fn float_to_sortable(value: f64) -> i64 {
     let bits = (value as f32).to_bits() as i32;
     i64::from(bits ^ ((bits >> 31) & i32::MAX))
 }
 
 /// Lucene `HalfFloatPoint.halfFloatToSortableShort` of a value that has half precision already.
-fn half_float_to_sortable(value: f64) -> i64 {
+pub(crate) fn half_float_to_sortable(value: f64) -> i64 {
     let magnitude = value.abs();
     let bits: u16 = if value.is_nan() {
         0x7e00
@@ -280,7 +280,7 @@ fn half_float_to_sortable(value: f64) -> i64 {
 
 /// Writes the term under which OpenSearch indexes the document id: numbers with two digits per
 /// byte, URL-safe Base64 decoded, everything else as UTF-8.
-fn encode_id_term(id: &str, out: &mut Vec<u8>) {
+pub(crate) fn encode_id_term(id: &str, out: &mut Vec<u8>) {
     const UTF8: u8 = 0xff;
     const NUMERIC: u8 = 0xfe;
     const BASE64_ESCAPE: u8 = 0xfd;

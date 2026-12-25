@@ -102,6 +102,7 @@ impl ClusterView {
                     primary: Some(local.id.clone()),
                     in_sync: vec![local.id.clone()],
                     recovering: Vec::new(),
+                    ..IndexAllocation::default()
                 };
                 (
                     implied_routing(
@@ -161,6 +162,36 @@ impl ClusterView {
     }
 
     /// Number of connected nodes that hold data.
+    /// Whether this node reports on the copy of `index`: it holds one, or it is the only data
+    /// node and answers for every index.
+    pub(crate) fn holds_copy(&self, index: &str) -> bool {
+        self.data_node_count() < 2
+            || self.index(index).is_none_or(|known| {
+                known
+                    .routing
+                    .iter()
+                    .any(|routing| routing.node_id.as_ref() == Some(&self.local.id))
+            })
+    }
+
+    /// Drops the indices this node holds no copy of, for a report or a maintenance request
+    /// that every holder of a copy gets: the others answer for those.
+    pub(crate) fn retain_held(&self, indices: &mut Vec<String>) {
+        indices.retain(|index| self.holds_copy(index));
+    }
+
+    /// Keeps the indices whose shard counts this node adds to an answer that several nodes give
+    /// parts of: the node of the primary counts an index, so no copy is counted twice.
+    pub(crate) fn retain_counted(&self, indices: &mut Vec<String>) {
+        if self.data_node_count() < 2 {
+            return;
+        }
+        indices.retain(|name| {
+            self.index(name)
+                .is_none_or(|i| i.allocation.primary.as_ref() == Some(&self.local.id))
+        });
+    }
+
     pub(crate) fn data_node_count(&self) -> usize {
         self.nodes.iter().filter(|node| node.is_data()).count()
     }
@@ -394,6 +425,8 @@ pub(crate) mod tests {
             version: "3.10.1".to_owned(),
             attributes: BTreeMap::from([("zone".to_owned(), format!("z{port}"))]),
             present: true,
+            placement_version: 0,
+            process_id: String::new(),
         }
     }
 
