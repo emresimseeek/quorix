@@ -7,6 +7,7 @@
 //! and empty `wal/` directories. A single atomic `SPLIT_COMPLETE` marker commits the switch;
 //! [`finish_or_undo_split`] safely rolls back before the marker or completes renames after it.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -18,7 +19,8 @@ use quorix_common::{
 use quorix_index::qseg::{QsegReader, SectionKind};
 use quorix_index::{
     BlockJoinReader, DocValuesError, DocValuesSectionReader, IdPrimaryIndexReader, LiveDocs,
-    MAX_DEL_FILE_BYTES, SortedKeywordColumnReader, del_filename, parse_del_filename,
+    MAX_DEL_FILE_BYTES, SortedKeywordColumnReader, decode_doc_values_bytes, del_filename,
+    parse_del_filename,
 };
 use quorix_storage::{
     CommitMeta, SegmentFileRef, WalOpType, WalReplayOptions, WalReplayReader, commit_meta_filename,
@@ -587,7 +589,8 @@ fn split_one_segment(
         let id_reader = IdPrimaryIndexReader::open(id_bytes)
             .map_err(|err| corruption(format!("invalid IdPrimaryIndex in [{ulid}]: {err}")))?;
 
-        let dv_reader = open_doc_values_reader(&qseg, ulid)?;
+        let dv_bytes = read_doc_values_bytes(&qseg, ulid)?;
+        let dv_reader = open_doc_values_reader(dv_bytes.as_deref(), qseg.doc_count(), ulid)?;
         let routing_col = open_routing_column(&qseg, dv_reader.as_ref(), ulid)?;
         let mut ords = Vec::new();
         let mut term_buf = Vec::new();
@@ -972,15 +975,34 @@ fn load_source_live_docs(
     Ok(live)
 }
 
+fn read_doc_values_bytes(
+    qseg: &QsegReader,
+    ulid: SegmentUlid,
+) -> QuorixResult<Option<Cow<'_, [u8]>>> {
+    let Some(raw) = qseg.section_bytes(SectionKind::DocValues) else {
+        return Ok(None);
+    };
+    decode_doc_values_bytes(raw)
+        .map(Some)
+        .map_err(|err| corruption(format!("invalid DocValues section in [{ulid}]: {err}")))
+}
+
 fn open_doc_values_reader<'a>(
-    qseg: &'a QsegReader,
+    bytes: Option<&'a [u8]>,
+    doc_count: u32,
     ulid: SegmentUlid,
 ) -> QuorixResult<Option<DocValuesSectionReader<'a>>> {
-    if qseg.section_entry(SectionKind::DocValues).is_none() {
+    let Some(bytes) = bytes else {
         return Ok(None);
-    }
-    let dv = DocValuesSectionReader::open_from_qseg(qseg)
+    };
+    let dv = DocValuesSectionReader::open(bytes)
         .map_err(|err| corruption(format!("invalid DocValues section in [{ulid}]: {err}")))?;
+    if dv.doc_count() != doc_count {
+        return Err(corruption(format!(
+            "invalid DocValues section in [{ulid}]: doc_count mismatch ({} != {doc_count})",
+            dv.doc_count()
+        )));
+    }
     Ok(Some(dv))
 }
 

@@ -515,7 +515,13 @@ async fn collect_scroll(target: &QuorixNode) -> Vec<String> {
         page = ok(target, None, "POST", "/_search/scroll", &next).await;
     }
     let close = json!({"scroll_id": [scroll_id]}).to_string();
-    let _ = ok(target, None, "DELETE", "/_search/scroll", &close).await;
+    let (status, closed) = send(target, None, "DELETE", "/_search/scroll", &close, &[]).await;
+    assert_eq!(
+        status,
+        200,
+        "{scroll_id} after {} documents: {closed}",
+        ids.len()
+    );
     ids
 }
 

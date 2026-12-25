@@ -1616,6 +1616,42 @@ fn replicas_that_knew_different_versions_of_a_node_agree_after_the_switch() {
 }
 
 #[test]
+fn replicas_with_different_node_versions_before_v1_agree_after_v1() {
+    let mut replica_high = empty();
+    for (name, ver) in [("a", SHARD_PLACEMENT_VERSION), ("b", PLACEMENT_VERSION)] {
+        replica_high = step(
+            &replica_high,
+            ClusterStateDelta::NodeJoined {
+                node: node_v(name, true, ver),
+            },
+        );
+    }
+    let mut replica_low = empty();
+    for name in ["a", "b"] {
+        let mut old = node_v(name, true, 0);
+        old.process_id.clear();
+        replica_low = step(&replica_low, ClusterStateDelta::NodeJoined { node: old });
+    }
+    let switch = set_placement(&replica_high);
+    let high_v1 = step(&replica_high, switch.clone());
+    let low_v1 = step(&replica_low, switch);
+    assert_eq!(high_v1.placement_version, PLACEMENT_VERSION);
+    assert_eq!(high_v1, low_v1);
+    assert_eq!(
+        high_v1.nodes[&nid("a")].placement_version,
+        PLACEMENT_VERSION
+    );
+    assert!(high_v1.nodes[&nid("a")].process_id.is_empty());
+    // Both replicas now refuse a jump to version 2 until nodes announce again.
+    let v2 = ClusterStateDelta::SetPlacementVersion {
+        version: SHARD_PLACEMENT_VERSION,
+        nodes: vec![nid("a"), nid("b")],
+    };
+    assert!(high_v1.apply_delta_pure(v2.clone()).is_err());
+    assert!(low_v1.apply_delta_pure(v2).is_err());
+}
+
+#[test]
 fn a_restarted_node_gets_new_terms_for_its_primaries_only() {
     let state = create(&create(&nodes_up(&["a", "b", "c"]), 1, 1), 2, 1);
     // The switch dropped the process ids; every node announces its id once.
@@ -2214,6 +2250,10 @@ fn permutations<T: Copy>(items: &[T], out: &mut Vec<Vec<T>>) {
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "thousands of steps of safe code, minutes under the interpreter"
+)]
 fn all_orders_of_join_leave_started_failed_move_for_two_units_on_three_nodes() {
     #[derive(Clone, Copy, Debug)]
     enum Op {
@@ -2397,6 +2437,10 @@ fn all_orders_of_join_leave_started_failed_move_for_two_units_on_three_nodes() {
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "thousands of steps of safe code, minutes under the interpreter"
+)]
 fn replanned_cost_in_steps_for_5000_units() {
     let nodes = ["a", "b", "c", "d", "e"];
     let mut state = nodes_up_v2(&nodes);
@@ -2673,16 +2717,8 @@ fn should_split_gate_and_create_split_deltas_keep_apply_pure() {
         SHARD_PLACEMENT_VERSION
     ));
 
-    let five = IndexSettings {
-        number_of_shards: 5,
-        number_of_replicas: 0,
-        ..IndexSettings::default()
-    };
-    let three = IndexSettings {
-        number_of_shards: 3,
-        number_of_replicas: 0,
-        ..IndexSettings::default()
-    };
+    let five = IndexSettings::new(5, 0);
+    let three = IndexSettings::new(3, 0);
 
     // Replaying a 1.0.x CreateIndex (5 shards) always produces a whole index even when the
     // proposer switch is on.

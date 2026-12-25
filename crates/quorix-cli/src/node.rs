@@ -1185,23 +1185,22 @@ mod bind_tests {
             IndexUuid::from_bytes([1; 16]),
             "conv-wal",
         ));
+        let make_node = || ClusterNode {
+            id: node_id.clone(),
+            raft_id: ClusterNode::raft_id_for(&node_id),
+            name: "a".to_owned(),
+            control_addr: "127.0.0.1:9301".to_owned(),
+            data_addr: "127.0.0.1:9300".to_owned(),
+            http_addr: "127.0.0.1:9200".to_owned(),
+            roles: vec!["data".to_owned()],
+            version: "1.0.0".to_owned(),
+            attributes: std::collections::BTreeMap::new(),
+            present: true,
+            placement_version: SHARD_PLACEMENT_VERSION,
+            process_id: "a-1".to_owned(),
+        };
         store
-            .apply_delta_sync(ClusterStateDelta::NodeJoined {
-                node: ClusterNode {
-                    id: node_id.clone(),
-                    raft_id: ClusterNode::raft_id_for(&node_id),
-                    name: "a".to_owned(),
-                    control_addr: "127.0.0.1:9301".to_owned(),
-                    data_addr: "127.0.0.1:9300".to_owned(),
-                    http_addr: "127.0.0.1:9200".to_owned(),
-                    roles: vec!["data".to_owned()],
-                    version: "1.0.0".to_owned(),
-                    attributes: std::collections::BTreeMap::new(),
-                    present: true,
-                    placement_version: SHARD_PLACEMENT_VERSION,
-                    process_id: "a-1".to_owned(),
-                },
-            })
+            .apply_delta_sync(ClusterStateDelta::NodeJoined { node: make_node() })
             .expect("join");
         store
             .apply_delta_sync(ClusterStateDelta::SetPlacementVersion {
@@ -1209,6 +1208,9 @@ mod bind_tests {
                 nodes: vec![node_id.clone()],
             })
             .expect("v1");
+        store
+            .apply_delta_sync(ClusterStateDelta::NodeJoined { node: make_node() })
+            .expect("rejoin");
         store
             .apply_delta_sync(ClusterStateDelta::SetPlacementVersion {
                 version: SHARD_PLACEMENT_VERSION,

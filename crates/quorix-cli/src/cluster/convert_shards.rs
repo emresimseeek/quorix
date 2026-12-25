@@ -1216,23 +1216,24 @@ mod tests {
         use crate::split_files::DiskShardLayout;
 
         let mut state = ClusterState::empty(IndexUuid::from_bytes([1; 16]), "c");
+        let make_node = |name: &str| quorix_common::ClusterNode {
+            id: nid(name),
+            raft_id: quorix_common::ClusterNode::raft_id_for(&nid(name)),
+            name: name.to_owned(),
+            control_addr: "127.0.0.1:9301".to_owned(),
+            data_addr: "127.0.0.1:9300".to_owned(),
+            http_addr: "127.0.0.1:9200".to_owned(),
+            roles: vec!["data".to_owned()],
+            version: "1.0.0".to_owned(),
+            attributes: std::collections::BTreeMap::new(),
+            present: true,
+            placement_version: SHARD_PLACEMENT_VERSION,
+            process_id: format!("{name}-1"),
+        };
         for name in ["a", "b"] {
             state = state
                 .apply_delta_pure(ClusterStateDelta::NodeJoined {
-                    node: quorix_common::ClusterNode {
-                        id: nid(name),
-                        raft_id: quorix_common::ClusterNode::raft_id_for(&nid(name)),
-                        name: name.to_owned(),
-                        control_addr: "127.0.0.1:9301".to_owned(),
-                        data_addr: "127.0.0.1:9300".to_owned(),
-                        http_addr: "127.0.0.1:9200".to_owned(),
-                        roles: vec!["data".to_owned()],
-                        version: "1.0.0".to_owned(),
-                        attributes: std::collections::BTreeMap::new(),
-                        present: true,
-                        placement_version: SHARD_PLACEMENT_VERSION,
-                        process_id: format!("{name}-1"),
-                    },
+                    node: make_node(name),
                 })
                 .expect("join")
                 .next_state;
@@ -1244,6 +1245,14 @@ mod tests {
             })
             .expect("v1")
             .next_state;
+        for name in ["a", "b"] {
+            state = state
+                .apply_delta_pure(ClusterStateDelta::NodeJoined {
+                    node: make_node(name),
+                })
+                .expect("rejoin")
+                .next_state;
+        }
         state = state
             .apply_delta_pure(ClusterStateDelta::SetPlacementVersion {
                 version: SHARD_PLACEMENT_VERSION,

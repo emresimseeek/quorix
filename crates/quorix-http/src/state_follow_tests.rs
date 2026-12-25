@@ -443,12 +443,17 @@ fn converting_layout_does_not_create_empty_units_or_start_recoveries() {
     let store = Arc::new(LocalWalMetadataStore::in_memory(fresh_uuid(), "conv"));
     let id_a: NodeId = "node-a".parse().expect("node id");
     let id_b: NodeId = "node-b".parse().expect("node id");
-    for id in [&id_a, &id_b] {
+    let make_node = |id: &NodeId| {
         let mut node = (*unknown_node(id.clone())).clone();
         node.placement_version = quorix_common::SHARD_PLACEMENT_VERSION;
         node.process_id = format!("{id}-1");
+        node
+    };
+    for id in [&id_a, &id_b] {
         store
-            .apply_delta_sync(ClusterStateDelta::NodeJoined { node })
+            .apply_delta_sync(ClusterStateDelta::NodeJoined {
+                node: make_node(id),
+            })
             .expect("join");
     }
     store
@@ -457,6 +462,13 @@ fn converting_layout_does_not_create_empty_units_or_start_recoveries() {
             nodes: vec![id_a.clone(), id_b.clone()],
         })
         .expect("v1");
+    for id in [&id_a, &id_b] {
+        store
+            .apply_delta_sync(ClusterStateDelta::NodeJoined {
+                node: make_node(id),
+            })
+            .expect("rejoin");
+    }
     store
         .apply_delta_sync(ClusterStateDelta::SetPlacementVersion {
             version: quorix_common::SHARD_PLACEMENT_VERSION,

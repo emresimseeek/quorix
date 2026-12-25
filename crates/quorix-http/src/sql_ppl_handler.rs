@@ -885,7 +885,14 @@ async fn op_ppl_query(
                     &table.resolved.indices[0],
                     &ctx.security_context,
                 )?;
-                executor.register_index(&table.name, segments, security, BTreeSet::new());
+                executor.register_provider(
+                    &table.name,
+                    Arc::new(QuorixTableProvider::new(
+                        segments,
+                        security,
+                        mv_fields.clone(),
+                    )),
+                );
             } else {
                 let mut members = Vec::with_capacity(table.resolved.indices.len());
                 for idx_name in &table.resolved.indices {

@@ -2092,6 +2092,28 @@ async fn sql_ppl_multi_index_names_aliases_streams_and_index_col() {
     for query in [
         "SELECT id, val, extra FROM `logs-*` ORDER BY id ASC",
         "SELECT id, val, extra FROM \"logs-*\" ORDER BY id ASC",
+    ] {
+        let res = send_json_ok(
+            &client,
+            "POST",
+            "/_plugins/_sql",
+            Some(&json!({"query": query})),
+        )
+        .await;
+        assert_eq!(
+            jdbc_rows(&res),
+            &vec![
+                json!([1, 1.0, Value::Null]),
+                json!([2, 2.0, Value::Null]),
+                json!([3, 3.0, Value::Null]),
+                json!([4, 1.6, "only-b"]),
+                json!([99, Value::Null, Value::Null]),
+            ],
+            "{query}"
+        );
+    }
+
+    for query in [
         "SELECT id, val, extra FROM logs-*,-logs-old ORDER BY id ASC",
         "SELECT id, val, extra FROM logs-a,logs-b ORDER BY id ASC",
     ] {

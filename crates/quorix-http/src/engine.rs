@@ -1359,6 +1359,8 @@ pub(crate) struct ShardState {
     /// Set while the in-memory segment set may be ahead of the durable manifest (a merge
     /// swapped its segments but its commit did not complete); the next refresh writes a commit.
     pub(crate) commit_pending: bool,
+    /// Coverage sequence number written by the last successful manifest commit on this shard.
+    pub(crate) last_committed_seq_no: Option<i64>,
     /// When a commit last persisted live docs (or the shard was created).
     pub(crate) last_live_docs_commit: Instant,
 }
@@ -4987,6 +4989,7 @@ impl SingleNodeEngine {
                 last_refresh_at: Instant::now(),
                 durable_seq_floor: -1,
                 commit_pending: false,
+                last_committed_seq_no: None,
                 last_live_docs_commit: Instant::now(),
             }),
             readers,
@@ -6334,9 +6337,18 @@ impl SingleNodeEngine {
         let needs_compaction = {
             let mut state = Self::lock(shard);
             crate::indices_ops::check_not_closed(&state.metadata)?;
-            // Write a commit even when no segment or live-docs file changed, so empty indices,
-            // no-ops, and deletes of missing documents advance the manifest before conversion.
-            state.commit_pending = true;
+            // Write a commit when the manifest was never written or seq_no advanced without a
+            // new segment or dirty live-docs file (for example, a delete of a missing document),
+            // while skipping redundant commits on unchanged repeated flushes.
+            let max_seq_no = shard.pool.live_version_map().max_seq_no().as_i64();
+            if self
+                .persistence
+                .as_ref()
+                .is_some_and(|p| p.persists_live_docs())
+                && state.last_committed_seq_no != Some(max_seq_no)
+            {
+                state.commit_pending = true;
+            }
             Self::refresh_locked_with(shard, &mut state, self.persistence.as_deref(), true)?;
             shard.flush_total.fetch_add(1, Ordering::Relaxed);
             shard.stats.on_flush(flush_started.elapsed());
@@ -6825,6 +6837,7 @@ impl SingleNodeEngine {
                 covered_seq_no,
                 shard.repl.term(),
             )?;
+            state.last_committed_seq_no = Some(covered_seq_no);
             Self::mark_live_docs_persisted(state, &persisted_live_docs);
         }
 
@@ -6848,6 +6861,7 @@ impl SingleNodeEngine {
                 covered_seq_no,
                 shard.repl.term(),
             )?;
+            state.last_committed_seq_no = Some(covered_seq_no);
             Self::mark_live_docs_persisted(state, &persisted_live_docs);
             // Release heap Arc<[u8]> immediately after disk durability and swap to OS mmap.
             drop(seg_slices);

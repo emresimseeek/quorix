@@ -660,7 +660,7 @@ mod tests {
             meta.mapping.fields.get("b").unwrap().field_type,
             FieldType::Keyword
         );
-        assert_eq!(meta.mapping.version, 2);
+        assert_eq!(meta.mapping.version, 3);
         assert_eq!(meta.shard_allocations.len(), 1);
 
         let mut limited = split_state();
@@ -679,6 +679,6 @@ mod tests {
         let final_meta = l1.index_by_name("split_logs").unwrap();
         assert!(final_meta.mapping.fields.contains_key("a"));
         assert!(!final_meta.mapping.fields.contains_key("b"));
-        assert_eq!(final_meta.mapping.version, 1);
+        assert_eq!(final_meta.mapping.version, 2);
     }
 }

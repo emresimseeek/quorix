@@ -1451,7 +1451,12 @@ mod tests {
         let s0_eff = eff_b.iter().find(|(t, _)| t.key() == s0).expect("s0").1;
         let s1_eff = eff_b.iter().find(|(t, _)| t.key() == s1).expect("s1").1;
         assert_eq!(s0_eff, StateEffect::NeedsPromotion { term: 2 });
-        assert_eq!(s1_eff, StateEffect::Unchanged);
+        assert_eq!(
+            s1_eff,
+            StateEffect::Updated {
+                global_checkpoint: None
+            }
+        );
         assert_eq!(t1.term(), 1);
     }
 

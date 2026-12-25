@@ -3068,7 +3068,7 @@ mod tests {
         let target = open(&dst_dir, Some(3));
         for (idx_name, raw_id, restored) in [
             ("split-restored", 32u8, true),
-            ("split-recovered", 33u8, false),
+            ("split-recovered", 31u8, false),
         ] {
             let uuid = IndexUuid::from_bytes([raw_id; 16]);
             let key = ShardKey::whole(uuid);

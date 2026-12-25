@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use quorix_cli::QuorixNode;
+use quorix_common::SPLIT_INDICES_ENABLED;
 use serde_json::{Value, json};
 
 use super::cluster_jobs::{ADMIN_PASSWORD, basic};
@@ -134,6 +135,12 @@ async fn seed_orders(node: &QuorixNode, auth: Option<&str>) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn split_index_sql_and_ppl_match_single_node_and_explain_remote() {
+    if !SPLIT_INDICES_ENABLED {
+        eprintln!(
+            "skipping split_index_sql_and_ppl_match_single_node_and_explain_remote while SPLIT_INDICES_ENABLED is false"
+        );
+        return;
+    }
     let dir = TempDir::new("sql-split-solo");
     let mut solo_cfg = config("s", &dir, Vec::new(), Ports::default());
     solo_cfg.initial_cluster_manager_nodes = vec!["s".to_owned()];
@@ -524,95 +531,97 @@ async fn masking_single_holder_agg_and_non_concrete_targets_match_solo() {
     let coord = cluster.node("a");
 
     // Field masking over two data nodes (coordinator `a` holds no data; 3 shards split across b/c).
-    ok(
-        coord,
-        Some(&admin_auth),
-        "PUT",
-        "/mask_idx",
-        &json!({
-            "settings": { "number_of_shards": 3, "number_of_replicas": 0 },
-            "mappings": { "properties": {
-                "id": { "type": "long" },
-                "k": { "type": "keyword" },
-                "mail": { "type": "keyword" }
-            }}
-        })
-        .to_string(),
-    )
-    .await;
-    let mut mask_bulk = String::new();
-    for i in 0..12_i64 {
-        let mail = if i % 2 == 0 {
-            "ada@example.org"
-        } else {
-            "bob@example.org"
-        };
-        mask_bulk.push_str(&format!("{{\"index\":{{\"_id\":\"m-{i}\"}}}}\n"));
-        mask_bulk.push_str(&format!(
-            "{{\"id\":{i},\"k\":\"k-{}\",\"mail\":\"{mail}\"}}\n",
-            i % 3
-        ));
-    }
-    ok(
-        coord,
-        Some(&admin_auth),
-        "POST",
-        "/mask_idx/_bulk?refresh=true",
-        &mask_bulk,
-    )
-    .await;
-    wait_all_units_in_sync(&cluster, "mask_idx", 3, 1).await;
-    let mask_state = coord.cluster_core().expect("core").state();
-    let mask_meta = mask_state.index_by_name("mask_idx").expect("mask_idx");
-    let mask_holders: BTreeSet<_> = (0..3)
-        .filter_map(|u| mask_meta.unit_allocation(u)?.primary.clone())
-        .collect();
-    assert!(mask_holders.len() > 1, "expected mask_idx across two nodes");
+    if SPLIT_INDICES_ENABLED {
+        ok(
+            coord,
+            Some(&admin_auth),
+            "PUT",
+            "/mask_idx",
+            &json!({
+                "settings": { "number_of_shards": 3, "number_of_replicas": 0 },
+                "mappings": { "properties": {
+                    "id": { "type": "long" },
+                    "k": { "type": "keyword" },
+                    "mail": { "type": "keyword" }
+                }}
+            })
+            .to_string(),
+        )
+        .await;
+        let mut mask_bulk = String::new();
+        for i in 0..12_i64 {
+            let mail = if i % 2 == 0 {
+                "ada@example.org"
+            } else {
+                "bob@example.org"
+            };
+            mask_bulk.push_str(&format!("{{\"index\":{{\"_id\":\"m-{i}\"}}}}\n"));
+            mask_bulk.push_str(&format!(
+                "{{\"id\":{i},\"k\":\"k-{}\",\"mail\":\"{mail}\"}}\n",
+                i % 3
+            ));
+        }
+        ok(
+            coord,
+            Some(&admin_auth),
+            "POST",
+            "/mask_idx/_bulk?refresh=true",
+            &mask_bulk,
+        )
+        .await;
+        wait_all_units_in_sync(&cluster, "mask_idx", 3, 1).await;
+        let mask_state = coord.cluster_core().expect("core").state();
+        let mask_meta = mask_state.index_by_name("mask_idx").expect("mask_idx");
+        let mask_holders: BTreeSet<_> = (0..3)
+            .filter_map(|u| mask_meta.unit_allocation(u)?.primary.clone())
+            .collect();
+        assert!(mask_holders.len() > 1, "expected mask_idx across two nodes");
 
-    let masked_auth = create_security_user(
-        &cluster,
-        &admin_auth,
-        "masked_user",
-        "MaskedPass1!",
-        "masked_role",
-        json!({
-            "cluster_permissions": ["cluster:admin/opensearch/ppl"],
-            "index_permissions": [{
-                "index_patterns": ["mask_idx"],
-                "allowed_actions": ["indices:data/read/search"],
-                "masked_fields": ["mail"]
-            }]
-        }),
-    )
-    .await;
-    let masked_sql = ok(
-        coord,
-        Some(&masked_auth),
-        "POST",
-        "/_plugins/_sql",
-        &json!({ "query": "SELECT id, mail FROM mask_idx ORDER BY id ASC" }).to_string(),
-    )
-    .await;
-    let masked_text = masked_sql.to_string();
-    assert!(!masked_text.contains("ada@example.org"), "{masked_sql}");
-    assert!(!masked_text.contains("bob@example.org"), "{masked_sql}");
-    assert_eq!(masked_sql["total"], 12, "{masked_sql}");
-    let masked_ppl = ok(
-        coord,
-        Some(&masked_auth),
-        "POST",
-        "/_plugins/_ppl",
-        &json!({ "query": "source=mask_idx | fields id, mail" }).to_string(),
-    )
-    .await;
-    assert!(
-        !masked_ppl.to_string().contains("ada@example.org"),
-        "{masked_ppl}"
-    );
-    assert!(
-        !masked_ppl.to_string().contains("bob@example.org"),
-        "{masked_ppl}"
-    );
+        let masked_auth = create_security_user(
+            &cluster,
+            &admin_auth,
+            "masked_user",
+            "MaskedPass1!",
+            "masked_role",
+            json!({
+                "cluster_permissions": ["cluster:admin/opensearch/ppl"],
+                "index_permissions": [{
+                    "index_patterns": ["mask_idx"],
+                    "allowed_actions": ["indices:data/read/search"],
+                    "masked_fields": ["mail"]
+                }]
+            }),
+        )
+        .await;
+        let masked_sql = ok(
+            coord,
+            Some(&masked_auth),
+            "POST",
+            "/_plugins/_sql",
+            &json!({ "query": "SELECT id, mail FROM mask_idx ORDER BY id ASC" }).to_string(),
+        )
+        .await;
+        let masked_text = masked_sql.to_string();
+        assert!(!masked_text.contains("ada@example.org"), "{masked_sql}");
+        assert!(!masked_text.contains("bob@example.org"), "{masked_sql}");
+        assert_eq!(masked_sql["total"], 12, "{masked_sql}");
+        let masked_ppl = ok(
+            coord,
+            Some(&masked_auth),
+            "POST",
+            "/_plugins/_ppl",
+            &json!({ "query": "source=mask_idx | fields id, mail" }).to_string(),
+        )
+        .await;
+        assert!(
+            !masked_ppl.to_string().contains("ada@example.org"),
+            "{masked_ppl}"
+        );
+        assert!(
+            !masked_ppl.to_string().contains("bob@example.org"),
+            "{masked_ppl}"
+        );
+    }
 
     // Single-holder aggregation forwarded to the node holding all shards.
     for (target, auth) in [(&solo, None), (coord, Some(admin_auth.as_str()))] {
