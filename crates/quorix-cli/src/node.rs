@@ -303,15 +303,13 @@ impl QuorixNode {
                 crate::split_files::LayoutAction::Absent
                 | crate::split_files::LayoutAction::Open => {}
                 crate::split_files::LayoutAction::ConvertLocal => {
-                    let opts = crate::split_files::SplitOptions {
-                        number_of_shards: meta.settings.number_of_shards,
-                        math: meta.shard_math(),
-                        source_closed: true,
-                        expected_uuid: Some(*uuid),
-                    };
-                    if let Err(err) =
-                        crate::split_files::split_shard_files(&index_dir.join("0"), opts)
-                    {
+                    if let Err(err) = flush_and_split_whole_copy(
+                        &engine,
+                        &persistence,
+                        meta,
+                        &node_id,
+                        &index_dir,
+                    ) {
                         logger.error(
                             "quorix-cli",
                             "index_layout_mismatch",
@@ -775,6 +773,47 @@ impl QuorixNode {
     }
 }
 
+/// Opens unit `0`, replays any WAL records above the last commit, flushes a commit covering
+/// them, closes the unit and its WAL handle, and splits `<uuid>/0` in place.
+fn flush_and_split_whole_copy(
+    engine: &SingleNodeEngine,
+    persistence: &DiskNodePersistence,
+    meta: &quorix_common::IndexMetadata,
+    node_id: &NodeId,
+    index_dir: &std::path::Path,
+) -> QuorixResult<()> {
+    let whole = ShardKey::whole(meta.uuid);
+    let complete_holes = without_other_copies(&meta.allocation, node_id);
+    let _ = restore_local_index(engine, persistence, &meta.name, whole, complete_holes)?;
+    let flush_res = (|| -> QuorixResult<()> {
+        // `open_recovery_source_of` sets `commit_pending` and flushes even if the index is closed.
+        let source = engine.open_recovery_source_of(whole)?;
+        let local = source.local_checkpoint;
+        let max = source.max_seq_no;
+        drop(source);
+        if local != max {
+            return Err(QuorixError::IllegalState {
+                reason: format!(
+                    "source copy of [{}] has sequence gaps (local_checkpoint={local}, max_seq_no={max})",
+                    meta.name
+                ),
+            });
+        }
+        Ok(())
+    })();
+    let _ = engine.detach_unit_zero(meta.uuid);
+    persistence.close_shard_handle(whole)?;
+    flush_res?;
+    let opts = crate::split_files::SplitOptions {
+        number_of_shards: meta.settings.number_of_shards,
+        math: meta.shard_math(),
+        source_closed: true,
+        expected_uuid: Some(meta.uuid),
+    };
+    let _ = crate::split_files::split_shard_files(&index_dir.join("0"), opts)?;
+    Ok(())
+}
+
 pub(crate) fn with_configured_http_tls(
     mut server: QuorixHttpServer,
     config: &NodeConfig,
@@ -1124,5 +1163,159 @@ mod bind_tests {
         assert_eq!(shown(None, "[fd00::7]:9200"), "[fd00::7]:9300");
         assert_eq!(shown(Some("db.local"), "10.0.0.7:9200"), "db.local:9300");
         assert_eq!(shown(Some("fd00::8"), "10.0.0.7:9200"), "[fd00::8]:9300");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn startup_convert_local_replays_and_flushes_wal_before_splitting() {
+        use super::*;
+        use quorix_common::{MetadataStore, SHARD_PLACEMENT_VERSION, ShardMath};
+        use quorix_http::{RefreshPolicy, WriteOptions};
+
+        let base = std::env::temp_dir().join(format!(
+            "quorix-convert-wal-replay-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("base dir");
+        let node_id = NodeId::new("a").expect("node id");
+        let store = Arc::new(LocalWalMetadataStore::in_memory(
+            IndexUuid::from_bytes([1; 16]),
+            "conv-wal",
+        ));
+        store
+            .apply_delta_sync(ClusterStateDelta::NodeJoined {
+                node: ClusterNode {
+                    id: node_id.clone(),
+                    raft_id: ClusterNode::raft_id_for(&node_id),
+                    name: "a".to_owned(),
+                    control_addr: "127.0.0.1:9301".to_owned(),
+                    data_addr: "127.0.0.1:9300".to_owned(),
+                    http_addr: "127.0.0.1:9200".to_owned(),
+                    roles: vec!["data".to_owned()],
+                    version: "1.0.0".to_owned(),
+                    attributes: std::collections::BTreeMap::new(),
+                    present: true,
+                    placement_version: SHARD_PLACEMENT_VERSION,
+                    process_id: "a-1".to_owned(),
+                },
+            })
+            .expect("join");
+        store
+            .apply_delta_sync(ClusterStateDelta::SetPlacementVersion {
+                version: 1,
+                nodes: vec![node_id.clone()],
+            })
+            .expect("v1");
+        store
+            .apply_delta_sync(ClusterStateDelta::SetPlacementVersion {
+                version: SHARD_PLACEMENT_VERSION,
+                nodes: vec![node_id.clone()],
+            })
+            .expect("v2");
+        let io = Arc::new(NativeStorageIo::default_new().expect("io"));
+        let buf_pool = AlignedBufPool::new();
+        let persistence = Arc::new(DiskNodePersistence::new(
+            io,
+            buf_pool,
+            tokio::runtime::Handle::current(),
+            vec![base.clone()],
+            1024 * 1024,
+        ));
+        let engine_store = EngineMetadataStore::from_local(Arc::clone(&store));
+        let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
+        let engine = SingleNodeEngine::with_engine_store_and_persistence(
+            engine_store,
+            pools,
+            8 * 1024 * 1024,
+            Some(Arc::clone(&persistence) as Arc<dyn NodePersistence>),
+        )
+        .expect("engine");
+        engine
+            .create_index(
+                "conv",
+                br#"{"settings":{"number_of_shards":2,"number_of_replicas":0}}"#,
+            )
+            .expect("create");
+        let whole_meta = engine.get_index_metadata("conv").expect("meta");
+        let uuid = whole_meta.uuid;
+        let math = ShardMath {
+            routing_num_shards: whole_meta.settings.routing_num_shards,
+            routing_factor: whole_meta.settings.routing_factor,
+            partition_size: 1,
+        };
+        let id0 = (0..10_000)
+            .map(|i| format!("d0-{i}"))
+            .find(|s| math.doc_shard(s, None) == 0)
+            .expect("id0");
+        let id1 = (0..10_000)
+            .map(|i| format!("d1-{i}"))
+            .find(|s| math.doc_shard(s, None) == 1)
+            .expect("id1");
+        engine
+            .index_doc(
+                "conv",
+                Some(&id0),
+                br#"{"v":0}"#,
+                &WriteOptions {
+                    refresh: RefreshPolicy::Immediate,
+                    ..WriteOptions::default()
+                },
+            )
+            .expect("index flushed doc");
+        engine
+            .index_doc("conv", Some(&id1), br#"{"v":1}"#, &WriteOptions::default())
+            .expect("index wal-only doc");
+        let _ = engine.detach_unit_zero(uuid).expect("detach");
+        persistence
+            .close_shard_handle(ShardKey::whole(uuid))
+            .expect("close handle");
+        store
+            .apply_delta_sync(ClusterStateDelta::ConvertLayout {
+                index_uuid: uuid,
+                primary_term: whole_meta.allocation.primary_term,
+            })
+            .expect("convert layout");
+        let meta = store
+            .current_state()
+            .index_by_uuid(&uuid)
+            .cloned()
+            .expect("split meta");
+        let index_dir = persistence.index_dir_for(&meta.name, uuid);
+        flush_and_split_whole_copy(&engine, &persistence, &meta, &node_id, &index_dir)
+            .expect("replay, flush, and split");
+        assert!(matches!(
+            crate::split_files::inspect_index_layout(&index_dir).expect("layout"),
+            crate::split_files::DiskShardLayout::Split {
+                recorded_shards: Some(2),
+                highest_shard: 1
+            }
+        ));
+        for unit in 0..2 {
+            let _ = restore_local_index(
+                &engine,
+                &persistence,
+                &meta.name,
+                ShardKey::new(uuid, unit),
+                true,
+            )
+            .expect("reopen split unit");
+        }
+        assert!(
+            engine
+                .get_doc("conv", &id0, true, false)
+                .expect("get id0")
+                .is_some()
+        );
+        assert!(
+            engine
+                .get_doc("conv", &id1, true, false)
+                .expect("get id1")
+                .is_some()
+        );
+        persistence.shutdown_all_wals().expect("shutdown");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

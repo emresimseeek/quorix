@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use quorix_common::{
-    ClusterStateDelta, LocalWalMetadataStore, NodeId, QuorixError, ThreadPoolRegistry,
+    ClusterStateDelta, LocalWalMetadataStore, MetadataStore, NodeId, QuorixError,
+    ThreadPoolRegistry,
 };
 use serde_json::json;
 
@@ -435,4 +436,111 @@ fn k_nn_models_follow_the_state() {
     p.b.delete_knn_model("m1").expect("delete");
     p.a.apply_cluster_state().expect("follow");
     assert!(p.a.get_knn_model("m1").is_err());
+}
+
+#[test]
+fn converting_layout_does_not_create_empty_units_or_start_recoveries() {
+    let store = Arc::new(LocalWalMetadataStore::in_memory(fresh_uuid(), "conv"));
+    let id_a: NodeId = "node-a".parse().expect("node id");
+    let id_b: NodeId = "node-b".parse().expect("node id");
+    for id in [&id_a, &id_b] {
+        let mut node = (*unknown_node(id.clone())).clone();
+        node.placement_version = quorix_common::SHARD_PLACEMENT_VERSION;
+        node.process_id = format!("{id}-1");
+        store
+            .apply_delta_sync(ClusterStateDelta::NodeJoined { node })
+            .expect("join");
+    }
+    store
+        .apply_delta_sync(ClusterStateDelta::SetPlacementVersion {
+            version: 1,
+            nodes: vec![id_a.clone(), id_b.clone()],
+        })
+        .expect("v1");
+    store
+        .apply_delta_sync(ClusterStateDelta::SetPlacementVersion {
+            version: quorix_common::SHARD_PLACEMENT_VERSION,
+            nodes: vec![id_a.clone(), id_b.clone()],
+        })
+        .expect("v2");
+    let a = engine_on(&store, &id_a);
+    let b = engine_on(&store, &id_b);
+
+    // Case 1: single-copy term-1 index (replicas=0).
+    let uuid1 = fresh_uuid();
+    store
+        .apply_delta_sync(ClusterStateDelta::CreateIndex {
+            uuid: uuid1,
+            name: "solo".to_owned(),
+            settings: quorix_common::IndexSettings::new(2, 0),
+            mapping: quorix_common::IndexMapping::default(),
+            shards: Vec::new(),
+        })
+        .expect("create solo");
+    let solo_meta = store
+        .current_state()
+        .index_by_uuid(&uuid1)
+        .cloned()
+        .expect("solo");
+    let solo_primary = solo_meta.allocation.primary.clone().expect("primary");
+    let solo_engine = if solo_primary == id_a { &a } else { &b };
+    solo_engine.apply_cluster_state().expect("open unit 0");
+    assert!(solo_engine.has_local_shard(quorix_common::ShardKey::new(uuid1, 0)));
+    store
+        .apply_delta_sync(ClusterStateDelta::ConvertLayout {
+            index_uuid: uuid1,
+            primary_term: solo_meta.allocation.primary_term,
+        })
+        .expect("convert solo");
+    solo_engine.apply_cluster_state().expect("follow convert");
+    assert!(solo_engine.has_local_shard(quorix_common::ShardKey::new(uuid1, 0)));
+    assert!(!solo_engine.has_local_shard(quorix_common::ShardKey::new(uuid1, 1)));
+    assert!(solo_engine.pending_shard_recoveries().is_empty());
+
+    // Case 2: two-copy index (replicas=1); neither primary nor replica queues recoveries while converting.
+    let uuid2 = fresh_uuid();
+    store
+        .apply_delta_sync(ClusterStateDelta::CreateIndex {
+            uuid: uuid2,
+            name: "pair".to_owned(),
+            settings: quorix_common::IndexSettings::new(2, 1),
+            mapping: quorix_common::IndexMapping::default(),
+            shards: Vec::new(),
+        })
+        .expect("create pair");
+    let pair_meta = store
+        .current_state()
+        .index_by_uuid(&uuid2)
+        .cloned()
+        .expect("pair");
+    let pair_primary = pair_meta.allocation.primary.clone().expect("primary");
+    let replica = if pair_primary == id_a {
+        id_b.clone()
+    } else {
+        id_a.clone()
+    };
+    let rec_id = pair_meta.allocation.recovery_ids.get(&replica).copied();
+    store
+        .apply_delta_sync(ClusterStateDelta::CopyStarted {
+            index_uuid: uuid2,
+            shard: 0,
+            node_id: replica.clone(),
+            primary_term: pair_meta.allocation.primary_term,
+            recovery_id: rec_id,
+        })
+        .expect("copy started");
+    a.apply_cluster_state().expect("follow a");
+    b.apply_cluster_state().expect("follow b");
+    store
+        .apply_delta_sync(ClusterStateDelta::ConvertLayout {
+            index_uuid: uuid2,
+            primary_term: pair_meta.allocation.primary_term,
+        })
+        .expect("convert pair");
+    a.apply_cluster_state().expect("follow a convert");
+    b.apply_cluster_state().expect("follow b convert");
+    for engine in [&a, &b] {
+        assert!(!engine.has_local_shard(quorix_common::ShardKey::new(uuid2, 1)));
+        assert!(engine.pending_shard_recoveries().is_empty());
+    }
 }

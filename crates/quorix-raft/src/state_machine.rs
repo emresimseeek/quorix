@@ -106,9 +106,11 @@ fn check_placement_version(version: u32, max_known: u32) -> io::Result<()> {
 fn required_delta_placement_version(delta: &ClusterStateDelta) -> Option<u32> {
     match delta {
         ClusterStateDelta::SetPlacementVersion { version, .. } => Some(*version),
-        ClusterStateDelta::ConvertLayout { .. } | ClusterStateDelta::ConversionReady { .. } => {
-            Some(SHARD_PLACEMENT_VERSION)
-        }
+        ClusterStateDelta::ConvertLayout { .. }
+        | ClusterStateDelta::ConversionReady { .. }
+        | ClusterStateDelta::CreateSplitIndex { .. }
+        | ClusterStateDelta::CreateSplitDataStream { .. }
+        | ClusterStateDelta::RolloverSplitDataStream { .. } => Some(SHARD_PLACEMENT_VERSION),
         _ => None,
     }
 }
@@ -930,6 +932,35 @@ mod tests {
             ClusterStateDelta::ConversionReady {
                 index_uuid: uuid,
                 node_id: node_a,
+            },
+            ClusterStateDelta::CreateSplitIndex {
+                uuid,
+                name: "split-idx".to_owned(),
+                settings: quorix_common::IndexSettings::new(2, 0),
+                mapping: quorix_common::IndexMapping::default(),
+            },
+            ClusterStateDelta::CreateSplitDataStream {
+                data_stream: quorix_common::DataStreamMetadata {
+                    name: "logs".to_owned(),
+                    timestamp_field: "@timestamp".to_owned(),
+                    generation: 1,
+                    backing_indices: vec![".ds-logs-000001".to_owned()],
+                    template: "logs-tpl".to_owned(),
+                    hidden: false,
+                    allow_custom_routing: false,
+                    created_at_ms: 0,
+                },
+                backing_uuid: uuid,
+                settings: quorix_common::IndexSettings::new(2, 0),
+                mapping: quorix_common::IndexMapping::default(),
+            },
+            ClusterStateDelta::RolloverSplitDataStream {
+                name: "logs".to_owned(),
+                expected_generation: 1,
+                new_backing_index: ".ds-logs-000002".to_owned(),
+                new_backing_uuid: uuid,
+                settings: quorix_common::IndexSettings::new(2, 0),
+                mapping: quorix_common::IndexMapping::default(),
             },
         ] {
             let storage = Arc::new(SimStorageIo::new());

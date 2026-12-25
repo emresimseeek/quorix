@@ -3167,6 +3167,14 @@ fn copy_failed_cannot_remove_last_ready_copy_during_conversion_and_late_ready_ig
             primary_term: term,
         },
     );
+    // While `b` is removed from shard 0 only, a late ConversionReady must not clear shard 1.
+    assert!(matches!(
+        b_failed.apply_delta_pure(ClusterStateDelta::ConversionReady {
+            index_uuid: index(9),
+            node_id: nid("b"),
+        }),
+        Err(QuorixError::VersionConflict { .. })
+    ));
     let b_failed = step(
         &b_failed,
         ClusterStateDelta::CopyFailed {

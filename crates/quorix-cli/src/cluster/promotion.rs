@@ -686,7 +686,10 @@ fn has_unchecked_copy(
     failed: &[NodeId],
 ) -> bool {
     alloc.in_sync.iter().any(|node| {
-        node != me && !failed.contains(node) && !reached.iter().any(|copy| copy.node == *node)
+        node != me
+            && !alloc.converting.contains(node)
+            && !failed.contains(node)
+            && !reached.iter().any(|copy| copy.node == *node)
     })
 }
 
@@ -747,5 +750,11 @@ mod tests {
             },
         ];
         assert!(!has_unchecked_copy(&alloc, &me, &both, &[]));
+
+        let converting = IndexAllocation {
+            converting: vec![node("c")],
+            ..alloc
+        };
+        assert!(!has_unchecked_copy(&converting, &me, &reached, &[]));
     }
 }

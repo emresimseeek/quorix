@@ -2445,6 +2445,19 @@ impl ClusterState {
         if !any_converting {
             return Ok(self.unchanged_transition(delta));
         }
+        // Refuse partial completion when `node_id` was removed from another unit (for example,
+        // `CopyFailed` succeeded on unit 0 only while unit 1 is still converting).
+        if let Some((missing_unit, _)) = meta.unit_allocations().find(|(_, alloc)| {
+            !alloc.in_sync.contains(&node_id) || !alloc.converting.contains(&node_id)
+        }) {
+            return Err(conflicting_unit(
+                meta,
+                missing_unit,
+                format!(
+                    "node [{node_id}] is no longer converting in sync on shard [{missing_unit}]"
+                ),
+            ));
+        }
         let mut all = meta.clone_unit_allocations();
         let mut any_left = false;
         for alloc in &mut all {
@@ -2588,7 +2601,7 @@ fn conflicting_unit(meta: &IndexMetadata, shard: u32, reason: String) -> QuorixE
     QuorixError::VersionConflict {
         index: meta.name.clone(),
         index_uuid: Some(meta.uuid.to_string()),
-        shard: meta.is_split().then_some(shard),
+        shard: meta.is_split().then(|| ShardId::new(shard)),
         reason,
     }
 }

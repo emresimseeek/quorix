@@ -420,7 +420,7 @@ impl Replicator {
         Err(QuorixError::UnavailableShards {
             index: index.to_owned(),
             index_uuid: Some(key.uuid.to_string()),
-            shard: Some(key.shard),
+            shard: Some(quorix_common::ShardId::new(key.shard)),
             reason: format!(
                 "[{index}][{}] Not enough active copies to meet shard count of [{}] (have {}, needed {}). Timeout: [{:?}]",
                 key.shard,

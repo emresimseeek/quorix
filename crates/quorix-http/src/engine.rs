@@ -289,8 +289,9 @@ pub(crate) struct WriteBatch {
 /// Outcome of the replication of the operations of each shard unit.
 pub(crate) type BatchAcks = BTreeMap<ShardKey, QuorixResult<ShardAck>>;
 
-/// Outcome of flushing a `_bulk` batch: replication answers for durable units and per-unit WAL
-/// errors for units whose records were not made durable (and therefore were not replicated).
+/// Outcome of flushing a `_bulk` batch: replication answers for every unit (including units whose
+/// WAL append failed, so copies stay equal to the primary's in-memory state) and per-unit WAL
+/// errors used only to report those units' items as failed.
 #[derive(Default)]
 pub(crate) struct FlushOutcome {
     pub(crate) acks: BatchAcks,
@@ -713,6 +714,8 @@ impl WriteResult {
 pub struct WriteOutcome {
     /// Target index name.
     pub index: String,
+    /// Physical shard unit that executed the write (`0` for whole indices or dropped no-ops).
+    pub shard: u32,
     /// Document `_id`.
     pub id: String,
     /// Resulting `_version`.
@@ -1621,6 +1624,7 @@ fn run_bulk_worker(
                 out.push(BulkIndexOutcome::Indexed {
                     outcome: WriteOutcome {
                         index: shard.name.clone(),
+                        shard: shard.key.shard,
                         id: res.id,
                         version: res.version,
                         result: match res.result {
@@ -6357,8 +6361,9 @@ impl SingleNodeEngine {
         let needs_compaction = {
             let mut state = Self::lock(shard);
             crate::indices_ops::check_not_closed(&state.metadata)?;
-            // An explicit flush also makes the deletes durable, so the WAL does not have to
-            // replay them.
+            // Write a commit even when no segment or live-docs file changed, so empty indices,
+            // no-ops, and deletes of missing documents advance the manifest before conversion.
+            state.commit_pending = true;
             Self::refresh_locked_with(shard, &mut state, self.persistence.as_deref(), true)?;
             shard.flush_total.fetch_add(1, Ordering::Relaxed);
             shard.stats.on_flush(flush_started.elapsed());
@@ -8444,9 +8449,10 @@ impl SingleNodeEngine {
     }
 
     /// Group-commits the WAL records that a `_bulk` request queued (one call per shard unit) and
-    /// then replicates durable units. A unit whose WAL append failed is removed from replication
-    /// and recorded in [`FlushOutcome::wal_errors`] so every non-durable item answers with an
-    /// error while durable units are acknowledged and replicated.
+    /// then replicates every unit, including units whose WAL append failed. Because a bulk writes
+    /// into memory before the WAL append, the primary keeps those documents and must send them to
+    /// replicas so all copies stay equal without sequence gaps; [`FlushOutcome::wal_errors`] only
+    /// turns that unit's items into errors while sibling units answer normally.
     pub(crate) fn flush_wal_batch(&self, mut batch: WriteBatch) -> QuorixResult<FlushOutcome> {
         let wal = std::mem::take(&mut batch.wal);
         let mut wal_errors = BTreeMap::new();
@@ -8469,7 +8475,6 @@ impl SingleNodeEngine {
                     p.on_wal_records_batch(&index, key, primary_term, records)
                 };
                 if let Err(err) = appended {
-                    batch.ops.remove(&key);
                     wal_errors.insert(key, err);
                 }
             }
@@ -8607,6 +8612,7 @@ impl SingleNodeEngine {
                     if dropped {
                         return Ok(WriteOutcome {
                             index: ingest_doc.index,
+                            shard: 0,
                             id: ingest_doc.id.unwrap_or_default(),
                             version: 0,
                             result: WriteResult::Noop,
@@ -8793,6 +8799,7 @@ impl SingleNodeEngine {
                         if dropped {
                             return Ok(WriteOutcome {
                                 index: backing_index.clone(),
+                                shard: 0,
                                 id: ingest_doc.id.unwrap_or_default(),
                                 version: 0,
                                 result: WriteResult::Noop,
@@ -9287,6 +9294,7 @@ impl SingleNodeEngine {
             drop(prepared);
             return Ok(WriteStep::Done(WriteOutcome {
                 index: shard.name.clone(),
+                shard: shard.key.shard,
                 id: res.id,
                 version: res.version,
                 result: WriteResult::Noop,
@@ -9319,6 +9327,7 @@ impl SingleNodeEngine {
             .on_index(started.elapsed(), canonical.len() as u64);
         Ok(WriteStep::Done(WriteOutcome {
             index: shard.name.clone(),
+            shard: shard.key.shard,
             id: res.id,
             version: res.version,
             result: match res.result {
@@ -9464,6 +9473,7 @@ impl SingleNodeEngine {
             // The delete reaches a shard that does not hold the document.
             return Ok(WriteOutcome {
                 index: shard.name.clone(),
+                shard: shard.key.shard,
                 id: id.to_owned(),
                 version: 1,
                 result: WriteResult::NotFound,
@@ -9565,6 +9575,7 @@ impl SingleNodeEngine {
         Ok((
             WriteOutcome {
                 index: shard.name.clone(),
+                shard: shard.key.shard,
                 id: id.to_owned(),
                 version: res.version,
                 result: match res.result {
@@ -9714,6 +9725,7 @@ impl SingleNodeEngine {
                         quorix_query::CtxOp::Noop | quorix_query::CtxOp::Delete => {
                             let noop_out = WriteOutcome {
                                 index: shard.name.clone(),
+                                shard: shard.key.shard,
                                 id: id.to_owned(),
                                 version: 0,
                                 result: WriteResult::Noop,
@@ -9850,6 +9862,7 @@ impl SingleNodeEngine {
                             (
                                 WriteOutcome {
                                     index: shard.name.clone(),
+                                    shard: shard.key.shard,
                                     id: id.to_owned(),
                                     version: current.version,
                                     result: WriteResult::Noop,
@@ -9876,6 +9889,7 @@ impl SingleNodeEngine {
                                 (
                                     WriteOutcome {
                                         index: shard.name.clone(),
+                                        shard: shard.key.shard,
                                         id: id.to_owned(),
                                         version: current.version,
                                         result: WriteResult::Noop,
@@ -9945,6 +9959,7 @@ impl SingleNodeEngine {
                         (
                             WriteOutcome {
                                 index: shard.name.clone(),
+                                shard: shard.key.shard,
                                 id: id.to_owned(),
                                 version: current.version,
                                 result: WriteResult::Noop,
@@ -17926,6 +17941,41 @@ mod tests {
             "a delete at seq 0 leaves nothing to claim"
         );
         assert_eq!(SingleNodeEngine::covered_seq_no(-1, []), NO_SEQ_NO_COVERAGE);
+    }
+
+    #[test]
+    fn explicit_flush_commits_manifest_without_new_segments_or_dirty_live_docs() {
+        let recorder = CoverageRecorder::new(true);
+        let engine = coverage_engine(&recorder);
+        engine.create_index("empty-flush", b"{}").expect("create");
+        engine.flush_index("empty-flush").expect("flush empty");
+        assert!(
+            !recorder
+                .replaced
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_empty(),
+            "explicit flush on an empty index must write a commit manifest"
+        );
+        recorder
+            .replaced
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        let _ = engine
+            .delete_doc("empty-flush", "missing", &WriteOptions::default())
+            .expect("delete missing");
+        engine
+            .flush_index("empty-flush")
+            .expect("flush after missing delete");
+        assert!(
+            !recorder
+                .replaced
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_empty(),
+            "explicit flush after a missing delete must write a commit manifest"
+        );
     }
 
     #[test]

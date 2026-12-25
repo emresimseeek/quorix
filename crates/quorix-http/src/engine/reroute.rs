@@ -131,6 +131,7 @@ impl SingleNodeEngine {
         if dropped {
             return Ok(Some(Rerouted::Dropped(Box::new(WriteOutcome {
                 index: doc.index,
+                shard: 0,
                 id: doc.id.unwrap_or_default(),
                 version: 0,
                 result: WriteResult::Noop,

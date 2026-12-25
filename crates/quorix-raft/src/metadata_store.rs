@@ -729,7 +729,12 @@ impl<S: StorageIo> MetadataStore for OpenRaftMetadataStore<S> {
             let required = match &delta {
                 ClusterStateDelta::SetPlacementVersion { version, .. } => Some(*version),
                 ClusterStateDelta::ConvertLayout { .. }
-                | ClusterStateDelta::ConversionReady { .. } => Some(SHARD_PLACEMENT_VERSION),
+                | ClusterStateDelta::ConversionReady { .. }
+                | ClusterStateDelta::CreateSplitIndex { .. }
+                | ClusterStateDelta::CreateSplitDataStream { .. }
+                | ClusterStateDelta::RolloverSplitDataStream { .. } => {
+                    Some(SHARD_PLACEMENT_VERSION)
+                }
                 _ => None,
             };
             if let Some(version) = required

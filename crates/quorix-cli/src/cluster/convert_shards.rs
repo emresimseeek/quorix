@@ -448,7 +448,36 @@ impl ConversionCoordinator {
             }
         }
 
-        // 3. Commit `ConvertLayout` through the leader. On an unclear outcome, check state.
+        // Re-check cluster state after draining and flushing so a replica that became in sync
+        // after step 0 (or a changed term) never enters `ConvertLayout` unchecked.
+        let pre_commit_state = self.core.state();
+        let pre_commit_meta = validate_for_convert(&pre_commit_state, &name, &self.core.node_id)?;
+        if pre_commit_meta.allocation.primary_term != term {
+            return Err(QuorixError::VersionConflict {
+                index: name,
+                index_uuid: Some(uuid.to_string()),
+                shard: Some(quorix_common::ShardId::new(0)),
+                reason: format!(
+                    "primary term changed from [{term}] to [{}] before ConvertLayout",
+                    pre_commit_meta.allocation.primary_term
+                ),
+            });
+        }
+        if !replicas_match_flushed(
+            &pre_commit_meta.allocation.in_sync,
+            &self.core.node_id,
+            &replicas,
+        ) {
+            return Err(QuorixError::IllegalState {
+                reason: format!(
+                    "in-sync copies of [{name}] changed during flush before conversion"
+                ),
+            });
+        }
+
+        // 3. Commit `ConvertLayout` through the leader. On an unclear outcome, check state and
+        // suspend the tracker before dropping `block` so no write slips through while the commit
+        // may still be in flight or waiting to be applied.
         progress("committing_layout", 0, total_units);
         let delta = ClusterStateDelta::ConvertLayout {
             index_uuid: uuid,
@@ -457,38 +486,55 @@ impl ConversionCoordinator {
         let timeout = limit
             .saturating_duration_since(Instant::now())
             .max(CALL_TIMEOUT);
-        let target_version = match self
+        match self
             .core
             .raft
             .apply_delta_at_leader(delta, &self.core.forwarder, timeout)
             .await
         {
-            Ok(outcome) => outcome.state_version,
+            Ok(_) => {}
             Err(err) => {
                 let latest = self.core.state();
-                if latest.index_by_uuid(&uuid).is_some_and(|m| m.is_split()) {
-                    latest.state_version
-                } else {
+                if !latest.index_by_uuid(&uuid).is_some_and(|m| m.is_split()) {
+                    if !is_definitive_convert_rejection(&err) {
+                        tracker.suspend();
+                    }
                     return Err(err);
                 }
             }
-        };
+        }
 
-        // Keep `block` held until the local tracker observes the converting state so no write
-        // can sneak through between Raft commit and `state_applied`.
+        // Keep `block` held until the local tracker observes the converting state (or conversion
+        // has finished / the index was removed) using a fresh timeout instead of the possibly
+        // expired drain deadline.
+        let apply_deadline = Instant::now() + CALL_TIMEOUT;
         let mut versions = self.core.raft.subscribe();
-        while self.core.state().state_version < target_version
-            && !tracker.is_converting()
-            && !self.core.state().index_by_uuid(&uuid).is_some_and(|m| {
-                m.is_split() && m.unit_allocations().all(|(_, a)| !a.is_converting())
+        let mut tracker_changes = tracker.subscribe();
+        let tracker_ready = |core: &ClusterCore, tracker: &super::tracker::ShardTracker| {
+            tracker.is_converting()
+                || core.state().index_by_uuid(&uuid).is_none_or(|m| {
+                    m.is_split() && m.unit_allocations().all(|(_, a)| !a.is_converting())
+                })
+        };
+        while !tracker_ready(&self.core, &tracker) {
+            let woke = tokio::time::timeout_at(apply_deadline, async {
+                tokio::select! {
+                    r = versions.changed() => r.is_ok(),
+                    r = tracker_changes.changed() => r.is_ok(),
+                }
             })
-        {
-            if !matches!(
-                tokio::time::timeout_at(limit, versions.changed()).await,
-                Ok(Ok(()))
-            ) {
+            .await;
+            if !matches!(woke, Ok(true)) {
                 break;
             }
+        }
+        if !tracker_ready(&self.core, &tracker) {
+            tracker.suspend();
+            return Err(QuorixError::Timeout {
+                reason: format!(
+                    "timed out waiting for local tracker to apply ConvertLayout for [{name}]"
+                ),
+            });
         }
         // Wait for our own local conversion (if not already started by StateListener).
         progress("converting_files", 0, total_units);
@@ -628,6 +674,24 @@ impl ConversionCoordinator {
     }
 }
 
+fn is_definitive_convert_rejection(err: &QuorixError) -> bool {
+    matches!(
+        err,
+        QuorixError::IllegalArgument { .. }
+            | QuorixError::VersionConflict { .. }
+            | QuorixError::IndexNotFound { .. }
+            | QuorixError::IndexClosed { .. }
+    )
+}
+
+fn replicas_match_flushed(in_sync: &[NodeId], me: &NodeId, flushed: &[NodeId]) -> bool {
+    let mut current: Vec<&NodeId> = in_sync.iter().filter(|n| *n != me).collect();
+    let mut expected: Vec<&NodeId> = flushed.iter().collect();
+    current.sort();
+    expected.sort();
+    current == expected
+}
+
 fn still_converting_member(core: &ClusterCore, uuid: IndexUuid, me: &NodeId) -> bool {
     core.state().index_by_uuid(&uuid).is_some_and(|meta| {
         meta.is_split()
@@ -656,7 +720,7 @@ fn convert_local_blocking(
                 engine.shard_flush(whole, name)?;
             }
             let _ = engine.detach_unit_zero(uuid)?;
-            persistence.close_shard_handle(whole);
+            persistence.close_shard_handle(whole)?;
             let opts = SplitOptions {
                 number_of_shards: meta.settings.number_of_shards,
                 math: meta.shard_math(),
@@ -685,7 +749,7 @@ fn convert_local_blocking(
         }
         LayoutAction::DiscardAndRecover => {
             let _ = engine.detach_unit_zero(uuid)?;
-            persistence.close_shard_handle(whole);
+            persistence.close_shard_handle(whole)?;
             discard_whole_dir(&index_dir)?;
             Ok(false)
         }
@@ -1308,5 +1372,42 @@ mod tests {
         assert!(!outcome.shards_acknowledged);
         assert!(driver.failed.is_empty());
         assert!(!driver.blocked);
+    }
+
+    #[test]
+    fn ambiguous_convert_errors_and_in_sync_drift_are_detected() {
+        assert!(is_definitive_convert_rejection(
+            &QuorixError::IllegalArgument {
+                reason: "already split".to_owned(),
+            }
+        ));
+        assert!(is_definitive_convert_rejection(
+            &QuorixError::VersionConflict {
+                index: "logs".to_owned(),
+                index_uuid: None,
+                shard: Some(quorix_common::ShardId::new(0)),
+                reason: "stale term".to_owned(),
+            }
+        ));
+        assert!(!is_definitive_convert_rejection(&QuorixError::Timeout {
+            reason: "leader reply lost".to_owned(),
+        }));
+        assert!(!is_definitive_convert_rejection(
+            &QuorixError::ServiceUnavailable {
+                reason: "unreachable".to_owned(),
+            }
+        ));
+
+        assert!(replicas_match_flushed(
+            &[nid("a"), nid("c"), nid("b")],
+            &nid("a"),
+            &[nid("b"), nid("c")],
+        ));
+        assert!(!replicas_match_flushed(
+            &[nid("a"), nid("b"), nid("c")],
+            &nid("a"),
+            &[nid("b")],
+        ));
+        assert!(!replicas_match_flushed(&[nid("a")], &nid("a"), &[nid("b")],));
     }
 }

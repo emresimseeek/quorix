@@ -474,7 +474,7 @@ impl SingleNodeEngine {
     pub(crate) fn replicate_batch_excluding(
         &self,
         batch: WriteBatch,
-        wal_errors: &BTreeMap<ShardKey, QuorixError>,
+        _wal_errors: &BTreeMap<ShardKey, QuorixError>,
     ) -> BatchAcks {
         let Some(hook) = self.replication_hook.get() else {
             return BatchAcks::new();
@@ -496,9 +496,6 @@ impl SingleNodeEngine {
                 .cloned()
                 .collect();
             for shard in shards {
-                if wal_errors.contains_key(&shard.key) {
-                    continue;
-                }
                 let noops = std::mem::take(&mut *shard.repl.lock_noops());
                 if noops.is_empty() {
                     continue;
@@ -512,13 +509,10 @@ impl SingleNodeEngine {
         }
         // A write that made no operation (a delete of a missing document, a conflict) answered
         // from this node's own view. The copies still get to refuse it: one that knows a newer
-        // primary term shows that this node is deposed. Fence each permitted unit individually so
-        // a WAL error on one unit never suppresses fencing on sibling units.
+        // primary term shows that this node is deposed. Every unit (including one whose WAL
+        // append failed) is still sent so in-sync replicas match the primary's in-memory state.
         let mut fences = std::collections::BTreeSet::<ShardKey>::new();
         for &key in permits.keys() {
-            if wal_errors.contains_key(&key) {
-                continue;
-            }
             if !ops.get(&key).is_some_and(|(_, list)| !list.is_empty())
                 && let Ok(shard) = self.shard_by_key(key)
             {
@@ -528,9 +522,6 @@ impl SingleNodeEngine {
         }
         let mut acks = BatchAcks::new();
         for (key, (index, mut list)) in ops {
-            if wal_errors.contains_key(&key) {
-                continue;
-            }
             if list.is_empty() && !fences.contains(&key) {
                 continue;
             }

@@ -429,21 +429,37 @@ impl DiskNodePersistence {
     /// Shuts down the WAL writer for `key` and removes its open handle without deleting the
     /// directory or marking `key` deleted, so an in-place layout conversion can run safely and
     /// later reopen the shard directory.
-    pub fn close_shard_handle(&self, key: ShardKey) {
+    ///
+    /// Fails without removing the handle when another operation still holds a clone of the WAL.
+    pub fn close_shard_handle(&self, key: ShardKey) -> QuorixResult<()> {
+        let wal = {
+            let mut shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(handle) = shards.get(&key)
+                && Arc::strong_count(&handle.wal) > 1
+            {
+                return Err(QuorixError::IllegalState {
+                    reason: format!(
+                        "cannot close shard handle [{}:{}]: WAL handle is still in use",
+                        key.uuid, key.shard
+                    ),
+                });
+            }
+            shards.remove(&key).map(|h| h.wal)
+        };
         self.async_wal
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .retain(|batch| batch.key != key);
-        let removed = self
-            .shards
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&key);
-        if let Some(handle) = removed
-            && let Ok(wal) = Arc::try_unwrap(handle.wal)
-        {
+        if let Some(wal) = wal {
+            let wal = Arc::try_unwrap(wal).map_err(|_| QuorixError::IllegalState {
+                reason: format!(
+                    "cannot close shard handle [{}:{}]: WAL handle remained in use",
+                    key.uuid, key.shard
+                ),
+            })?;
             let _ = self.block_on(wal.shutdown());
         }
+        Ok(())
     }
 
     /// Returns `true` when this node has files of the shard (after a swap of directories that a
@@ -469,6 +485,44 @@ impl DiskNodePersistence {
         let shard_dir = self.shard_dir_for(index_name, key);
         // A swap of directories that a crash interrupted is completed first.
         complete_swap(&shard_dir)?;
+        // Never silently recreate a missing directory for a split index unit; report it as a
+        // lost copy so it cannot reopen as an empty or unsplit shard without `SPLIT_UNIT`.
+        if self.split_shard_count(key.uuid).is_some() {
+            match std::fs::symlink_metadata(&shard_dir) {
+                Ok(meta) if meta.file_type().is_dir() => {}
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(QuorixError::StorageCorruption {
+                        reason: format!(
+                            "data directory [{}] for split index [{index_name}] shard [{}] must not be a symbolic link",
+                            shard_dir.display(),
+                            key.shard
+                        ),
+                        caused_by: None,
+                    });
+                }
+                Ok(_) => {
+                    return Err(QuorixError::StorageCorruption {
+                        reason: format!(
+                            "data path [{}] for split index [{index_name}] shard [{}] must be a directory",
+                            shard_dir.display(),
+                            key.shard
+                        ),
+                        caused_by: None,
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(QuorixError::StorageCorruption {
+                        reason: format!(
+                            "data directory [{}] for split index [{index_name}] shard [{}] is missing (lost copy)",
+                            shard_dir.display(),
+                            key.shard
+                        ),
+                        caused_by: None,
+                    });
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
         let wal_dir = shard_dir.join("wal");
         std::fs::create_dir_all(&shard_dir)?;
         std::fs::create_dir_all(&wal_dir)?;
@@ -3102,5 +3156,99 @@ mod tests {
         let _ = std::fs::remove_dir_all(&src_dir);
         let _ = std::fs::remove_dir_all(&dst_dir);
         let _ = std::fs::remove_dir_all(&whole_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn close_shard_handle_refuses_while_wal_clone_is_held() {
+        let dir = std::env::temp_dir().join(format!(
+            "quorix-close-wal-busy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let io = Arc::new(NativeStorageIo::default_new().expect("native io"));
+        let buf_pool = AlignedBufPool::new();
+        let persistence = DiskNodePersistence::new(
+            io,
+            buf_pool,
+            tokio::runtime::Handle::current(),
+            vec![dir.clone()],
+            1024 * 1024,
+        );
+        let key = ShardKey::whole(IndexUuid::from_bytes([0x55; 16]));
+        persistence
+            .on_index_created("busy", key)
+            .expect("create shard");
+        let held = {
+            let shards = persistence.shards.lock().unwrap_or_else(|p| p.into_inner());
+            Arc::clone(&shards.get(&key).expect("handle").wal)
+        };
+        assert!(matches!(
+            persistence.close_shard_handle(key),
+            Err(QuorixError::IllegalState { .. })
+        ));
+        assert!(
+            persistence
+                .shards
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains_key(&key)
+        );
+        drop(held);
+        persistence
+            .close_shard_handle(key)
+            .expect("close succeeds once WAL clone drops");
+        assert!(
+            !persistence
+                .shards
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains_key(&key)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recover_index_reports_missing_split_unit_dir_as_lost_copy() {
+        let dir = std::env::temp_dir().join(format!(
+            "quorix-recover-lost-split-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let io = Arc::new(NativeStorageIo::default_new().expect("native io"));
+        let buf_pool = AlignedBufPool::new();
+        let persistence = DiskNodePersistence::new(
+            io,
+            buf_pool,
+            tokio::runtime::Handle::current(),
+            vec![dir.clone()],
+            1024 * 1024,
+        );
+        let split_uuid = IndexUuid::from_bytes([0x66; 16]);
+        persistence.set_split_lookup(Arc::new(move |uuid| (uuid == split_uuid).then_some(2)));
+        let missing_key = ShardKey::new(split_uuid, 0);
+        let shard_dir = persistence.shard_dir_for("split-lost", missing_key);
+        let err = persistence
+            .recover_index("split-lost", missing_key)
+            .expect_err("missing split unit dir must fail");
+        assert!(matches!(err, QuorixError::StorageCorruption { .. }));
+        assert!(err.to_string().contains("lost copy"));
+        assert!(!shard_dir.exists());
+
+        persistence
+            .on_index_created("split-lost", missing_key)
+            .expect("create split unit dir");
+        assert!(shard_dir.join(SPLIT_UNIT_MARKER).is_file());
+        persistence.close_shard_handle(missing_key).expect("close");
+        let _ = persistence
+            .recover_index("split-lost", missing_key)
+            .expect("existing split unit dir recovers");
+        persistence.shutdown_all_wals().expect("shutdown");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

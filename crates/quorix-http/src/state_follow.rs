@@ -296,6 +296,11 @@ impl SingleNodeEngine {
         key: ShardKey,
         me: &NodeId,
     ) -> CopyRole {
+        // Units of a converting node come from splitting its local unit 0, never as empty new
+        // shards or network recoveries.
+        if allocation.converting.contains(me) {
+            return CopyRole::Absent;
+        }
         let unclustered = state.data_order.is_empty()
             && allocation.in_sync.is_empty()
             && allocation.primary.is_none();

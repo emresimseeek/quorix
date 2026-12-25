@@ -269,7 +269,13 @@ fn copies_of(state: &quorix_common::ClusterState, index: &str) -> u64 {
 
 /// Writes the `_shards` object of a write answer from the copies that took part. `copies` is
 /// the configured number: copies that are not assigned count in the total.
-fn write_shards(out: &mut Vec<u8>, index: &str, ack: &crate::replication::ShardAck, copies: u64) {
+fn write_shards(
+    out: &mut Vec<u8>,
+    index: &str,
+    shard: u32,
+    ack: &crate::replication::ShardAck,
+    copies: u64,
+) {
     out.extend_from_slice(b"\"_shards\":{\"total\":");
     write_u64(out, u64::from(ack.total).max(copies));
     out.extend_from_slice(b",\"successful\":");
@@ -285,7 +291,9 @@ fn write_shards(out: &mut Vec<u8>, index: &str, ack: &crate::replication::ShardA
             out.push(b'{');
             write_key(out, "_index");
             write_json_str(out, index);
-            out.extend_from_slice(b",\"_shard\":0,");
+            out.extend_from_slice(b",\"_shard\":");
+            write_u64(out, u64::from(shard));
+            out.push(b',');
             write_key(out, "_node");
             write_json_str(out, &failure.node);
             out.extend_from_slice(b",\"reason\":");
@@ -316,7 +324,13 @@ fn write_write_outcome(out: &mut Vec<u8>, outcome: &WriteOutcome, total_copies: 
     if outcome.result == WriteResult::Noop {
         out.extend_from_slice(b"\"_shards\":{\"total\":0,\"successful\":0,\"failed\":0}");
     } else {
-        write_shards(out, &outcome.index, &outcome.shards, total_copies);
+        write_shards(
+            out,
+            &outcome.index,
+            outcome.shard,
+            &outcome.shards,
+            total_copies,
+        );
     }
     if outcome.forced_refresh {
         out.extend_from_slice(b",\"forced_refresh\":true");
@@ -3914,7 +3928,13 @@ fn with_shard_answers(
             }
             Some(Ok(ack)) => {
                 out.extend_from_slice(&results[cursor..mark.shards_at]);
-                write_shards(&mut out, &mark.index, ack, copies_of(state, &mark.index));
+                write_shards(
+                    &mut out,
+                    &mark.index,
+                    mark.key.map_or(0, |k| k.shard),
+                    ack,
+                    copies_of(state, &mark.index),
+                );
                 out.extend_from_slice(&results[mark.shards_at..mark.end]);
             }
             None => {
@@ -3922,6 +3942,7 @@ fn with_shard_answers(
                 write_shards(
                     &mut out,
                     &mark.index,
+                    mark.key.map_or(0, |k| k.shard),
                     &mark.ack,
                     copies_of(state, &mark.index),
                 );
@@ -4468,6 +4489,7 @@ fn execute_bulk(
                             Err(e) => Err(e),
                             Ok((eff_index, eff_id, _, _, true)) => Ok(WriteOutcome {
                                 index: eff_index,
+                                shard: 0,
                                 id: eff_id.unwrap_or_default(),
                                 version: 0,
                                 result: WriteResult::Noop,
@@ -4805,5 +4827,235 @@ impl<F: HttpHandler> HttpHandler for CoreHttpHandler<F> {
                 None => self.fallback.handle(ctx).await,
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod shard_answer_tests {
+    use super::*;
+
+    #[test]
+    fn write_shards_reports_actual_shard_unit_on_failure() {
+        let ack = crate::replication::ShardAck {
+            total: 2,
+            successful: 1,
+            failed: vec![crate::replication::CopyFailure {
+                node: "node-b".to_owned(),
+                error: QuorixError::Timeout {
+                    reason: "replica timed out".to_owned(),
+                },
+                primary: false,
+            }],
+        };
+        let mut out = Vec::new();
+        write_shards(&mut out, "logs", 2, &ack, 2);
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("\"_shard\":2,"));
+        assert!(text.contains("\"_node\":\"node-b\""));
+    }
+
+    #[test]
+    fn write_write_outcome_reports_actual_shard_unit_on_failure() {
+        let outcome = WriteOutcome {
+            index: "logs".to_owned(),
+            shard: 3,
+            id: "doc-1".to_owned(),
+            version: 1,
+            result: WriteResult::Created,
+            seq_no: 0,
+            primary_term: 1,
+            forced_refresh: false,
+            shards: crate::replication::ShardAck {
+                total: 2,
+                successful: 1,
+                failed: vec![crate::replication::CopyFailure {
+                    node: "node-c".to_owned(),
+                    error: QuorixError::Timeout {
+                        reason: "replica timed out".to_owned(),
+                    },
+                    primary: false,
+                }],
+            },
+        };
+        let mut out = Vec::new();
+        write_write_outcome(&mut out, &outcome, 2);
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("\"_shard\":3,"));
+        assert!(text.contains("\"_node\":\"node-c\""));
+    }
+
+    #[test]
+    fn bulk_wal_failure_on_unit_one_errors_only_its_items_and_still_replicates_both_units() {
+        use std::sync::Mutex;
+
+        use quorix_common::{
+            IndexUuid, LocalWalMetadataStore, SegmentUlid, ShardKey, ShardMath, ThreadPoolRegistry,
+        };
+
+        struct FailUnitOneWal;
+        impl crate::engine::NodePersistence for FailUnitOneWal {
+            fn on_index_created(&self, _index: &str, _key: ShardKey) -> QuorixResult<()> {
+                Ok(())
+            }
+
+            fn on_index_deleted(&self, _index: &str, _key: ShardKey) -> QuorixResult<()> {
+                Ok(())
+            }
+
+            fn on_wal_record(
+                &self,
+                _index: &str,
+                key: ShardKey,
+                _op: &crate::engine::WalOp<'_>,
+            ) -> QuorixResult<()> {
+                if key.shard == 1 {
+                    return Err(QuorixError::Io {
+                        reason: "wal append failed for unit 1".to_owned(),
+                        caused_by: None,
+                    });
+                }
+                Ok(())
+            }
+
+            fn on_wal_records_batch(
+                &self,
+                _index: &str,
+                key: ShardKey,
+                _primary_term: u64,
+                _records: Vec<crate::engine::WalBatchEntry>,
+            ) -> QuorixResult<()> {
+                if key.shard == 1 {
+                    return Err(QuorixError::Io {
+                        reason: "wal append failed for unit 1".to_owned(),
+                        caused_by: None,
+                    });
+                }
+                Ok(())
+            }
+
+            fn on_segment_flushed(
+                &self,
+                _index: &str,
+                _key: ShardKey,
+                _ulid: SegmentUlid,
+                _doc_count: u32,
+                _qseg_bytes: &[u8],
+                _file_xxh3_128: u128,
+                _active_segments: &[(SegmentUlid, u32, u64, u128)],
+                _max_seq_no: u64,
+                _primary_term: u64,
+            ) -> QuorixResult<()> {
+                Ok(())
+            }
+        }
+
+        #[derive(Default)]
+        struct RecordingHook(Mutex<Vec<(ShardKey, Vec<String>)>>);
+        impl crate::replication::ReplicationHook for RecordingHook {
+            fn begin_write(
+                &self,
+                _uuid: &IndexUuid,
+                _index: &str,
+                _wait_for_active_shards: Option<&str>,
+            ) -> QuorixResult<crate::replication::WritePermit> {
+                Ok(crate::replication::WritePermit {
+                    term: 1,
+                    guard: Box::new(()),
+                })
+            }
+
+            fn replicate(
+                &self,
+                batch: crate::replication::OpBatch,
+            ) -> QuorixResult<crate::replication::ShardAck> {
+                let ids = batch.ops.iter().map(|op| op.id.clone()).collect();
+                self.0
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push((batch.key, ids));
+                Ok(crate::replication::ShardAck::single())
+            }
+        }
+
+        let store = Arc::new(LocalWalMetadataStore::in_memory(
+            crate::engine::fresh_uuid(),
+            "wal-repl-test",
+        ));
+        let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
+        let engine = SingleNodeEngine::with_store_and_persistence(
+            store,
+            pools,
+            8 * 1024 * 1024,
+            Some(Arc::new(FailUnitOneWal)),
+        )
+        .expect("engine");
+        let hook = Arc::new(RecordingHook::default());
+        engine
+            .set_replication_hook(Arc::clone(&hook) as Arc<dyn crate::replication::ReplicationHook>)
+            .expect("hook");
+        engine.enable_multi_shard_for_test("split_wal");
+        engine
+            .create_index(
+                "split_wal",
+                br#"{"settings":{"number_of_shards":2,"number_of_replicas":0}}"#,
+            )
+            .expect("create");
+        let meta = engine.get_index_metadata("split_wal").expect("meta");
+        let math = ShardMath {
+            routing_num_shards: meta.settings.routing_num_shards,
+            routing_factor: meta.settings.routing_factor,
+            partition_size: 1,
+        };
+        let id0 = (0..10_000)
+            .map(|i| format!("u0-{i}"))
+            .find(|s| math.doc_shard(s, None) == 0)
+            .expect("id for unit 0");
+        let id1 = (0..10_000)
+            .map(|i| format!("u1-{i}"))
+            .find(|s| math.doc_shard(s, None) == 1)
+            .expect("id for unit 1");
+        let body = format!(
+            "{{\"index\":{{\"_id\":\"{id0}\"}}}}\n{{\"v\":0}}\n{{\"index\":{{\"_id\":\"{id1}\"}}}}\n{{\"v\":1}}\n"
+        );
+        let raw = execute_bulk(
+            &engine,
+            &Bytes::from(body),
+            Some("split_wal"),
+            None,
+            None,
+            RefreshPolicy::None,
+            false,
+            None,
+            None,
+            &SecurityContext::unrestricted(),
+            &SourceFilter::None,
+            false,
+            false,
+            &BTreeSet::new(),
+        )
+        .expect("bulk answer");
+        let json: serde_json::Value = serde_json::from_slice(&raw).expect("parse answer");
+        assert_eq!(json["errors"], true);
+        let items = json["items"].as_array().expect("items");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["index"]["status"], 201);
+        assert!(items[0]["index"]["error"].is_null());
+        assert_eq!(items[1]["index"]["status"], 500);
+        assert!(!items[1]["index"]["error"].is_null());
+
+        let seen = hook.0.lock().unwrap_or_else(|p| p.into_inner());
+        let key0 = ShardKey::new(meta.uuid, 0);
+        let key1 = ShardKey::new(meta.uuid, 1);
+        assert!(
+            seen.iter()
+                .any(|(k, ids)| *k == key0 && ids.iter().any(|id| id == &id0))
+        );
+        assert!(
+            seen.iter()
+                .any(|(k, ids)| *k == key1 && ids.iter().any(|id| id == &id1))
+        );
+        drop(seen);
+        let retained1 = engine.ops_above_of(key1, -1).expect("retained unit 1");
+        assert!(retained1.iter().any(|op| op.id == id1));
     }
 }

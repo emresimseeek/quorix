@@ -83,7 +83,7 @@ impl RemoteWrites {
                 let request =
                     request_of_with_ref(write, id_for_wire, generated, index_ref, remaining, split);
                 match here.write_ops(request, deadline).await {
-                    Ok(reply) => return outcome_of(&reply, &index),
+                    Ok(reply) => return outcome_of(&reply, &index, key.shard),
                     Err(err) if refused_here(&err) => err,
                     Err(err) => return Err(err),
                 }
@@ -91,7 +91,7 @@ impl RemoteWrites {
                 let request =
                     request_of_with_ref(write, id_for_wire, generated, index_ref, remaining, split);
                 match call_write_ops(&self.core.network, &node, &request, remaining).await {
-                    Ok(reply) => return outcome_of(&reply, &index),
+                    Ok(reply) => return outcome_of(&reply, &index, key.shard),
                     Err(err) if not_executed(&err) => err.into_error(),
                     Err(err) => return Err(err.into_error()),
                 }
@@ -263,9 +263,10 @@ fn request_of(
     )
 }
 
-fn outcome_of(reply: &WriteOpsReply, index: &str) -> QuorixResult<WriteOutcome> {
+fn outcome_of(reply: &WriteOpsReply, index: &str, shard: u32) -> QuorixResult<WriteOutcome> {
     Ok(WriteOutcome {
         index: index.to_owned(),
+        shard,
         id: reply.id.clone(),
         version: reply.version,
         result: result_of(&reply.result)?,
@@ -358,7 +359,8 @@ mod tests {
             shards_successful: 2,
             ..WriteOpsReply::default()
         };
-        let outcome = outcome_of(&reply, "logs").unwrap();
+        let outcome = outcome_of(&reply, "logs", 2).unwrap();
+        assert_eq!(outcome.shard, 2);
         assert_eq!(outcome.result, WriteResult::Created);
         assert_eq!((outcome.seq_no, outcome.primary_term), (4, 2));
         assert_eq!(outcome.shards.successful, 2);
@@ -366,6 +368,6 @@ mod tests {
             result: "lost".to_owned(),
             ..reply
         };
-        assert!(outcome_of(&bad, "logs").is_err());
+        assert!(outcome_of(&bad, "logs", 0).is_err());
     }
 }
