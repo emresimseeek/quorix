@@ -1169,3 +1169,234 @@ async fn multi_node_scoped_role_requests() {
 
     cluster.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn doc_level_monitor_and_continuous_transform_respect_filtered_alias_across_nodes() {
+    let cluster = Cluster::start_with("fa-jobs", &["cluster_manager"], false).await;
+    let manager = "a";
+    for (idx, node) in [("fa_j1", "b"), ("fa_j2", "c")] {
+        ok_as(
+            &cluster,
+            None,
+            manager,
+            "PUT",
+            &format!("/{idx}"),
+            Some(&json!({
+                "settings": {
+                    "number_of_shards": 1,
+                    "number_of_replicas": 0,
+                    "index.routing.allocation.include._name": node,
+                },
+                "mappings": {
+                    "properties": {
+                        "tenant": {"type": "keyword"},
+                        "k": {"type": "keyword"},
+                        "level": {"type": "keyword"},
+                        "v": {"type": "integer"},
+                    }
+                }
+            })),
+        )
+        .await;
+        cluster.wait_in_sync(idx, 1).await;
+    }
+    ok_as(
+        &cluster,
+        None,
+        manager,
+        "POST",
+        "/_aliases",
+        Some(&json!({
+            "actions": [
+                {"add": {"index": "fa_j1", "alias": "fa_jobs_alias", "filter": {"term": {"tenant": "t1"}}}},
+                {"add": {"index": "fa_j2", "alias": "fa_jobs_alias", "filter": {"term": {"tenant": "t1"}}}},
+            ]
+        })),
+    )
+    .await;
+
+    // Seed both indices with matching (t1) and excluded (t2) documents.
+    for (idx, prefix) in [("fa_j1", "j1"), ("fa_j2", "j2")] {
+        ok_as(
+            &cluster,
+            None,
+            manager,
+            "PUT",
+            &format!("/{idx}/_doc/{prefix}_init_t1?refresh=true"),
+            Some(&json!({"tenant": "t1", "k": "alpha", "level": "info", "v": 10})),
+        )
+        .await;
+        ok_as(
+            &cluster,
+            None,
+            manager,
+            "PUT",
+            &format!("/{idx}/_doc/{prefix}_init_t2?refresh=true"),
+            Some(&json!({"tenant": "t2", "k": "hidden", "level": "info", "v": 100})),
+        )
+        .await;
+    }
+
+    // Create and run a doc-level monitor over the filtered alias.
+    let created = ok_as(
+        &cluster,
+        None,
+        "b",
+        "POST",
+        "/_plugins/_alerting/monitors",
+        Some(&json!({
+            "type": "monitor",
+            "monitor_type": "doc_level_monitor",
+            "name": "fa-dlm",
+            "enabled": true,
+            "schedule": {"period": {"interval": 1, "unit": "MINUTES"}},
+            "inputs": [{"doc_level_input": {
+                "description": "errors",
+                "indices": ["fa_jobs_alias"],
+                "queries": [{"id": "q_err", "name": "errors", "query": "level:error", "tags": ["err"]}],
+            }}],
+            "triggers": [{"document_level_trigger": {
+                "name": "err-trig",
+                "severity": "1",
+                "condition": {"script": {"source": "query[name=errors]", "lang": "painless"}},
+                "actions": [],
+            }}],
+        })),
+    )
+    .await;
+    let enabled = created["monitor"]["enabled_time"]
+        .as_u64()
+        .expect("enabled_time");
+
+    // Create and start a continuous transform over the filtered alias.
+    ok_as(
+        &cluster,
+        None,
+        "c",
+        "PUT",
+        "/_plugins/_transform/fa_tx",
+        Some(&json!({
+            "transform": {
+                "description": "fa continuous",
+                "source_index": "fa_jobs_alias",
+                "target_index": "fa_tx_out",
+                "schedule": {"interval": {"period": 1, "unit": "Minutes"}},
+                "enabled": true,
+                "continuous": true,
+                "page_size": 100,
+                "data_selection_query": {"match_all": {}},
+                "groups": [{"terms": {"source_field": "k", "target_field": "k"}}],
+                "aggregations": [{"sum": {"source_field": "v", "target_field": "total"}}],
+            }
+        })),
+    )
+    .await;
+
+    let run_round = |at: u64| {
+        let engine = std::sync::Arc::clone(cluster.node(manager).engine().expect("engine"));
+        async move {
+            tokio::task::spawn_blocking(move || {
+                quorix_http::job_runner::run_jobs_once(&engine, at)
+            })
+            .await
+            .expect("job round");
+        }
+    };
+
+    // Initial round sets doc-level checkpoints and runs initial transform pass.
+    let mut at = enabled + 60_000;
+    run_round(at).await;
+    wait_for("initial transform output", || async {
+        let (st, val) = send(&cluster, manager, "GET", "/fa_tx_out/_search?size=20", None).await;
+        st == 200 && val["hits"]["total"]["value"] == 1
+    })
+    .await;
+
+    // Now append t1 and t2 error/metric documents to BOTH indices across nodes b and c.
+    for (idx, prefix) in [("fa_j1", "j1"), ("fa_j2", "j2")] {
+        ok_as(
+            &cluster,
+            None,
+            manager,
+            "PUT",
+            &format!("/{idx}/_doc/{prefix}_new_t1?refresh=true"),
+            Some(&json!({"tenant": "t1", "k": "alpha", "level": "error", "v": 5})),
+        )
+        .await;
+        ok_as(
+            &cluster,
+            None,
+            manager,
+            "PUT",
+            &format!("/{idx}/_doc/{prefix}_new_t2?refresh=true"),
+            Some(&json!({"tenant": "t2", "k": "hidden_new", "level": "error", "v": 999})),
+        )
+        .await;
+    }
+
+    at += 60_000;
+    run_round(at).await;
+    at += 60_000;
+    run_round(at).await;
+
+    wait_for("findings from both indices for t1 only", || async {
+        let (st, val) = send(
+            &cluster,
+            manager,
+            "GET",
+            "/_plugins/_alerting/findings/_search",
+            None,
+        )
+        .await;
+        st == 200
+            && val["findings"]
+                .as_array()
+                .is_some_and(|items| items.len() == 2)
+    })
+    .await;
+    let findings = ok_as(
+        &cluster,
+        None,
+        manager,
+        "GET",
+        "/_plugins/_alerting/findings/_search",
+        None,
+    )
+    .await;
+    let mut doc_ids: BTreeSet<String> = BTreeSet::new();
+    for f in findings["findings"].as_array().expect("findings") {
+        let id = f["finding"]["related_doc_ids"][0]
+            .as_str()
+            .unwrap_or_default();
+        doc_ids.insert(id.to_owned());
+    }
+    assert_eq!(
+        doc_ids,
+        BTreeSet::from(["j1_new_t1".to_owned(), "j2_new_t1".to_owned()]),
+        "{findings}"
+    );
+
+    // Transform output must only contain `alpha` with updated sum 30 (10+10+5+5), no `hidden*`.
+    wait_for("transform reflects only t1 updates", || async {
+        let (st, val) = send(&cluster, manager, "GET", "/fa_tx_out/_search?size=20", None).await;
+        st == 200
+            && val["hits"]["total"]["value"] == 1
+            && val["hits"]["hits"][0]["_source"]["total"].as_f64() == Some(30.0)
+    })
+    .await;
+    let tx_out = ok_as(
+        &cluster,
+        None,
+        manager,
+        "GET",
+        "/fa_tx_out/_search?size=20",
+        None,
+    )
+    .await;
+    assert_eq!(
+        tx_out["hits"]["hits"][0]["_source"]["k"], "alpha",
+        "{tx_out}"
+    );
+
+    cluster.shutdown().await;
+}

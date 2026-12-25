@@ -2335,6 +2335,9 @@ impl<'de> QueryParser<'de> {
             }
             "boost" => {
                 boost = this.parse_boost_value()?;
+                if boost != 1.0 {
+                    return Err(this.error("[hybrid] query does not support [boost]"));
+                }
                 Ok(())
             }
             "_name" => {
@@ -4198,9 +4201,12 @@ impl<'de> QueryParser<'de> {
                     "phrase_prefix" => MultiMatchType::PhrasePrefix,
                     "bool_prefix" => MultiMatchType::BoolPrefix,
                     other => {
-                        return Err(
-                            this.error_at_prev(format!("unsupported [multi_match] type [{other}]"))
-                        );
+                        return Err(QuorixError::ParseException {
+                            reason: format!(
+                                "failed to parse [multi_match] query type [{other}]. unknown type."
+                            ),
+                            caused_by: None,
+                        });
                     }
                 };
                 Ok(())
@@ -7910,6 +7916,21 @@ mod partial_date_range_tests {
             ),
         ] {
             assert!(parse_query_dsl(query).is_err(), "{name}: {query}");
+        }
+    }
+
+    #[test]
+    fn multi_match_unknown_type_returns_parse_exception() {
+        let err = parse_query_dsl(r#"{"multi_match":{"query":"x","type":"bogus"}}"#)
+            .expect_err("bogus type must fail");
+        match err {
+            QuorixError::ParseException { reason, .. } => {
+                assert_eq!(
+                    reason,
+                    "failed to parse [multi_match] query type [bogus]. unknown type."
+                );
+            }
+            other => panic!("expected ParseException, got {other:?}"),
         }
     }
 }

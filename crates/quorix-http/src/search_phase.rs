@@ -23,8 +23,24 @@ pub(crate) fn is_shard_error(err: &QuorixError) -> bool {
         return false;
     }
     // A shape that a query refers to is fetched before the shards run.
-    if let QuorixError::Typed { reason, .. } = err
-        && reason.starts_with("Shape with ")
+    if let QuorixError::Typed {
+        error_type, reason, ..
+    } = err
+        && (reason.starts_with("Shape with ")
+            || reason.starts_with("Failed to find model with the provided model id:")
+            || reason.starts_with("Failed to fetch model [")
+            || reason.starts_with("Error from remote service:")
+            || reason.starts_with("Fail to execute PREDICT")
+            || reason.starts_with("remote connector [")
+            || error_type == "m_l_exception"
+            || (error_type == "null_pointer_exception" && reason.contains("tensorsList")))
+    {
+        return false;
+    }
+    // Coordinator-level neural query validation and provider checks run before shards execute.
+    if let QuorixError::IllegalArgument { reason } = err
+        && (reason.starts_with("Invalid neural query:")
+            || reason.starts_with("[neural] query requires a configured EmbeddingProvider"))
     {
         return false;
     }

@@ -264,6 +264,12 @@ impl ClusterCore {
         let control_port = transport.control_addr().port();
         let data_port = transport.data_addr().port();
         let advertised_host = advertised_host(&settings).await;
+        let mut attributes = std::collections::BTreeMap::new();
+        attributes.insert(
+            quorix_common::ML_ENCRYPTED_CREDENTIALS_ATTR.to_owned(),
+            "true".to_owned(),
+        );
+        attributes.insert(quorix_common::COMPAT_108_ATTR.to_owned(), "true".to_owned());
         let base_node = ClusterNode {
             id: node_id.clone(),
             raft_id,
@@ -273,7 +279,7 @@ impl ClusterCore {
             http_addr: String::new(),
             roles,
             version,
-            attributes: std::collections::BTreeMap::new(),
+            attributes,
             present: true,
             placement_version: quorix_common::reported_placement_version(
                 quorix_common::SPLIT_INDICES_ENABLED,

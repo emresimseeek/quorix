@@ -324,22 +324,31 @@ pub(crate) fn parse_semantic_params(
         None => "text".to_owned(),
         Some(Value::String(s)) if SUPPORTED_RAW_FIELD_TYPES.contains(&s.as_str()) => s.clone(),
         Some(Value::String(s)) => {
-            return Err(illegal(format!(
-                "raw_field_type {s} is not supported. It should be one of [{}]",
-                SUPPORTED_RAW_FIELD_TYPES.join(", ")
-            )));
+            return Err(mapper_err(
+                index_name,
+                format!(
+                    "raw_field_type {s} is not supported. It should be one of [{}]",
+                    SUPPORTED_RAW_FIELD_TYPES.join(", ")
+                ),
+            ));
         }
         Some(Value::Null) => {
-            return Err(illegal(format!(
-                "raw_field_type null is not supported. It should be one of [{}]",
-                SUPPORTED_RAW_FIELD_TYPES.join(", ")
-            )));
+            return Err(mapper_err(
+                index_name,
+                format!(
+                    "raw_field_type null is not supported. It should be one of [{}]",
+                    SUPPORTED_RAW_FIELD_TYPES.join(", ")
+                ),
+            ));
         }
         Some(other) => {
-            return Err(illegal(format!(
-                "raw_field_type {other} is not supported. It should be one of [{}]",
-                SUPPORTED_RAW_FIELD_TYPES.join(", ")
-            )));
+            return Err(mapper_err(
+                index_name,
+                format!(
+                    "raw_field_type {other} is not supported. It should be one of [{}]",
+                    SUPPORTED_RAW_FIELD_TYPES.join(", ")
+                ),
+            ));
         }
     };
 
@@ -708,6 +717,12 @@ pub(crate) fn apply_semantic_params(
             return Err(illegal(format!(
                 "Mapper for [{full_path}] conflicts with existing mapper:\n\tCannot update parameter [chunking] from [{}] to [{new_chunking}]",
                 old_chunking.unwrap_or("false")
+            )));
+        }
+        if semantic_chunking_enabled(ex) && parsed.chunking_json.is_none() {
+            return Err(illegal(format!(
+                "Mapper for [{full_path}] conflicts with existing mapper:\n\tCannot update parameter [chunking] from [{}] to [null]",
+                old_chunking.unwrap_or("true")
             )));
         }
         let old_dense = semantic_dense_config_json(ex);

@@ -7,7 +7,7 @@
 //! fallback handler (the admin handler wraps this handler and supplies `indices` / `_cat` / `_cluster` /
 //! `_nodes`); the default fallback answers `501 not_implemented_exception`.
 
-mod steps;
+pub(crate) mod steps;
 
 pub(crate) use steps::HeldSearch;
 pub use steps::{InnerSearch, Plan, Rendered, apply_response_pipeline, plan};
@@ -46,8 +46,8 @@ use crate::search_dsl::{
     ParsedSearch, TopHitKey, TopHitsExtras, apply_typed_keys_to_aggregations,
     enrich_top_hits_in_aggregations, inject_top_hits_index_in_aggregations,
     parse_count_request_with_limit, parse_msearch_items, parse_search_request_with_limit,
-    rewrite_stored_scripts_in_body, source_filter_from_params, write_count_response, write_hits,
-    write_msearch_error, write_search_response,
+    source_filter_from_params, write_count_response, write_hits, write_msearch_error,
+    write_search_response,
 };
 use crate::server::{
     FullBytesBody, HttpHandler, HttpRequestContext, error_envelope_response, error_response,
@@ -617,13 +617,11 @@ impl<F> CoreHttpHandler<F> {
         let index = required_param(ctx, "index")?;
         crate::remote_clusters::refuse_remote_write(&index)?;
         let id = required_param(ctx, "id")?;
-        let opts = write_options(&ctx.query.extra, false)?;
+        let mut opts = write_options(&ctx.query.extra, false)?;
+        opts.user = Some(ctx.security_context.clone());
         crate::doc_checks::require_alias(&self.engine, &ctx.query.extra, &index)?;
-        let rewritten = rewrite_stored_scripts_in_body(&ctx.effective_body, &|id| {
-            self.engine
-                .get_stored_script(id)
-                .map(|record| (record.lang, record.source))
-        })?;
+        let rewritten =
+            crate::search_dsl::rewrite_stored_scripts(&self.engine, &ctx.effective_body)?;
         let update_body = rewritten.as_deref().unwrap_or(&ctx.effective_body);
         let (request, body_filter) = parse_update_body(update_body)?;
         let mut request = request;
@@ -778,8 +776,45 @@ impl<F> CoreHttpHandler<F> {
         } else {
             None
         };
-        let result = if step.is_none() && crate::remote_clusters::has_remote_target(expr.as_deref())
+        let result = if step.is_none()
+            && let Some(pit_id) = crate::remote_clusters::extract_cross_pit_id(&payload)
+            && let Some(cursor) =
+                crate::remote_clusters::decode_cross_pit_for_access(&engine, &pit_id)
         {
+            let eng = Arc::clone(&engine);
+            let sec_for_local = sec.clone();
+            crate::remote_clusters::execute_pit_search_with_local(
+                &engine,
+                &pit_id,
+                &cursor,
+                expr.as_deref(),
+                &payload,
+                &params,
+                &sec,
+                None,
+                move |fwd_body, fwd_params| {
+                    let eng = Arc::clone(&eng);
+                    let sec_for_local = sec_for_local.clone();
+                    async move {
+                        blocking(move || {
+                            let mut out = Vec::with_capacity(1024);
+                            run_search(
+                                &eng,
+                                None,
+                                &fwd_body,
+                                &fwd_params,
+                                &sec_for_local,
+                                &mut out,
+                                None,
+                            )?;
+                            Ok(out)
+                        })
+                        .await
+                    }
+                },
+            )
+            .await
+        } else if step.is_none() && crate::remote_clusters::has_remote_target(expr.as_deref()) {
             let ignore = param_bool(&params, "ignore_unavailable", false)?;
             let allow = param_bool(&params, "allow_no_indices", true)?;
             let split = crate::remote_clusters::split_targets(
@@ -790,29 +825,36 @@ impl<F> CoreHttpHandler<F> {
             )?;
             let eng = Arc::clone(&engine);
             let sec_for_local = sec.clone();
-            crate::remote_clusters::execute_search_with_local(
+            crate::remote_clusters::execute_search_with_options(
                 &engine,
                 &split,
+                expr.as_deref(),
                 &payload,
                 &params,
                 &sec,
                 None,
-                move |local_expr, fwd_body, fwd_params| async move {
-                    blocking(move || {
-                        let mut out = Vec::with_capacity(1024);
-                        run_search(
-                            &eng,
-                            local_expr.as_deref(),
-                            &fwd_body,
-                            &fwd_params,
-                            &sec_for_local,
-                            &mut out,
-                            None,
-                        )?;
-                        Ok(out)
-                    })
-                    .await
+                None,
+                move |local_expr, fwd_body, fwd_params| {
+                    let eng = Arc::clone(&eng);
+                    let sec_for_local = sec_for_local.clone();
+                    async move {
+                        blocking(move || {
+                            let mut out = Vec::with_capacity(1024);
+                            run_search(
+                                &eng,
+                                local_expr.as_deref(),
+                                &fwd_body,
+                                &fwd_params,
+                                &sec_for_local,
+                                &mut out,
+                                None,
+                            )?;
+                            Ok(out)
+                        })
+                        .await
+                    }
                 },
+                None,
             )
             .await
         } else {
@@ -1037,7 +1079,45 @@ impl<F> CoreHttpHandler<F> {
                     merged.insert(k.clone(), v.clone());
                 }
                 let expr = item.index.clone().or_else(|| default_expr.clone());
-                let item_res = if crate::remote_clusters::has_remote_target(expr.as_deref()) {
+                let item_res = if let Some(pit_id) =
+                    crate::remote_clusters::extract_cross_pit_id(&item.body)
+                    && let Some(cursor) =
+                        crate::remote_clusters::decode_cross_pit_for_access(&engine, &pit_id)
+                {
+                    let eng = Arc::clone(&engine);
+                    let sec_for_local = sec.clone();
+                    crate::remote_clusters::execute_pit_search_with_local(
+                        &engine,
+                        &pit_id,
+                        &cursor,
+                        expr.as_deref(),
+                        &item.body,
+                        &merged,
+                        &sec,
+                        Some(200),
+                        move |fwd_body, fwd_params| {
+                            let eng = Arc::clone(&eng);
+                            let sec_for_local = sec_for_local.clone();
+                            async move {
+                                blocking(move || {
+                                    let mut item_out = Vec::with_capacity(512);
+                                    run_search(
+                                        &eng,
+                                        None,
+                                        &fwd_body,
+                                        &fwd_params,
+                                        &sec_for_local,
+                                        &mut item_out,
+                                        Some(200),
+                                    )?;
+                                    Ok(item_out)
+                                })
+                                .await
+                            }
+                        },
+                    )
+                    .await
+                } else if crate::remote_clusters::has_remote_target(expr.as_deref()) {
                     let split_res = (|| {
                         let ignore = param_bool(&merged, "ignore_unavailable", false)?;
                         let allow = param_bool(&merged, "allow_no_indices", true)?;
@@ -1052,29 +1132,36 @@ impl<F> CoreHttpHandler<F> {
                         Ok(split) => {
                             let eng = Arc::clone(&engine);
                             let sec_for_local = sec.clone();
-                            crate::remote_clusters::execute_search_with_local(
+                            crate::remote_clusters::execute_search_with_options(
                                 &engine,
                                 &split,
+                                expr.as_deref(),
                                 &item.body,
                                 &merged,
                                 &sec,
                                 Some(200),
-                                move |local_expr, fwd_body, fwd_params| async move {
-                                    blocking(move || {
-                                        let mut item_out = Vec::with_capacity(512);
-                                        run_search(
-                                            &eng,
-                                            local_expr.as_deref(),
-                                            &fwd_body,
-                                            &fwd_params,
-                                            &sec_for_local,
-                                            &mut item_out,
-                                            Some(200),
-                                        )?;
-                                        Ok(item_out)
-                                    })
-                                    .await
+                                None,
+                                move |local_expr, fwd_body, fwd_params| {
+                                    let eng = Arc::clone(&eng);
+                                    let sec_for_local = sec_for_local.clone();
+                                    async move {
+                                        blocking(move || {
+                                            let mut item_out = Vec::with_capacity(512);
+                                            run_search(
+                                                &eng,
+                                                local_expr.as_deref(),
+                                                &fwd_body,
+                                                &fwd_params,
+                                                &sec_for_local,
+                                                &mut item_out,
+                                                Some(200),
+                                            )?;
+                                            Ok(item_out)
+                                        })
+                                        .await
+                                    }
                                 },
+                                None,
                             )
                             .await
                         }
@@ -1542,7 +1629,7 @@ fn search_exception(reason: &str) -> QuorixError {
 }
 
 /// Rejects option combinations that point in time and scroll searches do not allow.
-fn validate_search_options(
+pub(crate) fn validate_search_options(
     parsed: &ParsedSearch,
     expr: Option<&str>,
     params: &BTreeMap<String, String>,
@@ -1967,7 +2054,7 @@ pub(super) fn active_search_pipeline(
     match id {
         Some(id) if id != "_none" => {
             engine
-                .get_search_pipeline(&id)
+                .try_get_search_pipeline(&id)?
                 .map(Some)
                 .ok_or_else(|| QuorixError::IllegalArgument {
                     reason: format!("Pipeline {id} is not defined"),
@@ -2178,25 +2265,36 @@ impl SearchRun<'_> {
             .map_err(|err| self.fetch_failed(err))?;
             expanding = started.elapsed();
         }
+        if let Some(percolate) = &parsed.percolate {
+            for hit in &mut result.response.hits {
+                percolate.apply_fields(hit);
+            }
+        }
         if let Some(highlight) = &parsed.highlight {
-            let highlight_fields: Vec<String> = highlight.fields.keys().cloned().collect();
-            let derived_sources = crate::derived_overlay::highlight_sources(
-                scope,
-                &highlight_fields,
-                &request.derived,
-                &result.response.hits,
-                sec,
-            )
-            .map_err(|err| self.fetch_failed(err))?;
-            let highlights = compute_highlights(
-                engine,
-                highlight,
-                &request.query,
-                &result.response.hits,
-                &derived_sources,
-                sec,
-            )
-            .map_err(|err| self.fetch_failed(err))?;
+            let highlights = if let Some(percolate) = &parsed.percolate {
+                percolate
+                    .compute_highlights(engine, highlight, &result.response.hits, sec)
+                    .map_err(|err| self.fetch_failed(err))?
+            } else {
+                let highlight_fields: Vec<String> = highlight.fields.keys().cloned().collect();
+                let derived_sources = crate::derived_overlay::highlight_sources(
+                    scope,
+                    &highlight_fields,
+                    &request.derived,
+                    &result.response.hits,
+                    sec,
+                )
+                .map_err(|err| self.fetch_failed(err))?;
+                compute_highlights(
+                    engine,
+                    highlight,
+                    &request.query,
+                    &result.response.hits,
+                    &derived_sources,
+                    sec,
+                )
+                .map_err(|err| self.fetch_failed(err))?
+            };
             for (slot, extra) in result.hit_extras.iter_mut().zip(highlights) {
                 if let Some(extra) = extra {
                     slot.get_or_insert_with(serde_json::Map::new).extend(extra);
@@ -2810,7 +2908,20 @@ pub(crate) fn run_scroll(
             page.last_sort_values.or(cursor.last_sort_values),
             exhausted,
         );
-        page.result
+        let mut page_result = page.result;
+        if let Some(sem) = crate::semantic_highlight::resolve_plan(
+            state.parsed.highlight.as_ref(),
+            &request.query,
+            state.parsed.semantic_highlighting_batch,
+        ) {
+            crate::semantic_highlight::apply_to_engine_result(
+                engine,
+                &sem,
+                &mut page_result,
+                &sec,
+            )?;
+        }
+        page_result
     };
     if let Some(total) = cursor.total_hits {
         result.response.total_hits = total;
@@ -2912,11 +3023,7 @@ pub(crate) fn precheck_search(
     body: &[u8],
     params: &BTreeMap<String, String>,
 ) -> QuorixResult<bool> {
-    let rewritten_body = rewrite_stored_scripts_in_body(body, &|id| {
-        engine
-            .get_stored_script(id)
-            .map(|record| (record.lang, record.source))
-    })?;
+    let rewritten_body = crate::search_dsl::rewrite_stored_scripts(engine, body)?;
     let effective_body = rewritten_body.as_deref().unwrap_or(body);
     let parsed =
         parse_search_request_with_limit(effective_body, params, engine.bool_max_clause_count())?;
@@ -2991,17 +3098,19 @@ pub(crate) fn run_search_with_filters(
     let (result, spent) = crate::request_phases::collect(|| {
         // The whole search sees one `now`.
         moment::at(Some(moment::now_millis()), || {
-            run_search_as_with_filters(
-                engine,
-                expr,
-                body,
-                params,
-                sec,
-                explicit_filters,
-                out,
-                status,
-                None,
-            )
+            crate::ml_handler::with_ml_caller_security(sec, || {
+                run_search_as_with_filters(
+                    engine,
+                    expr,
+                    body,
+                    params,
+                    sec,
+                    explicit_filters,
+                    out,
+                    status,
+                    None,
+                )
+            })
         })
     });
     result?;
@@ -3053,11 +3162,7 @@ fn run_search_as_with_filters(
         _ => None,
     };
     let expr = dated.as_deref().or(expr);
-    let rewritten_body = rewrite_stored_scripts_in_body(body, &|id| {
-        engine
-            .get_stored_script(id)
-            .map(|record| (record.lang, record.source))
-    })?;
+    let rewritten_body = crate::search_dsl::rewrite_stored_scripts(engine, body)?;
     let rollup = if step.is_none() {
         crate::rollup_search::prepare(
             engine,
@@ -3077,15 +3182,19 @@ fn run_search_as_with_filters(
         .unwrap_or(body);
     let resolved_body = engine.resolve_terms_lookups_in_body(effective_body, sec)?;
     let effective_body = resolved_body.as_deref().unwrap_or(effective_body);
-    let percolated = if effective_body.windows(11).any(|w| w == b"\"percolate\"") {
-        let targets = match step {
-            Some(asked) => asked.indices().to_vec(),
-            None => engine.resolve_search_targets(expr, ignore, allow)?.indices,
+    let (percolated, percolate_matches) =
+        if effective_body.windows(11).any(|w| w == b"\"percolate\"") {
+            let targets = match step {
+                Some(asked) => asked.indices().to_vec(),
+                None => engine.resolve_search_targets(expr, ignore, allow)?.indices,
+            };
+            match engine.resolve_percolate_in_body(&targets, effective_body, sec)? {
+                Some((bytes, matches)) => (Some(bytes), Some(Arc::new(matches))),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
         };
-        engine.resolve_percolate_in_body(&targets, effective_body, sec)?
-    } else {
-        None
-    };
     let effective_body = percolated.as_deref().unwrap_or(effective_body);
     // Like any other shard failure, a script nobody stored is reported once the indices are known.
     let missing_script = crate::search_dsl::missing_stored_script(effective_body);
@@ -3115,6 +3224,7 @@ fn run_search_as_with_filters(
             ),
             Err(err) => return Err(err),
         };
+    parsed.percolate = percolate_matches;
     // A search option that a shard refuses fails on the shards, after the indices are known.
     let options_error = match validate_search_options(&parsed, expr, params) {
         _ if shard_parse_error.is_some() => shard_parse_error,
@@ -3534,6 +3644,13 @@ fn run_search_as_with_filters(
         result.pipeline_telemetry = telemetry.take();
         Ok(())
     })?;
+    if let Some(sem) = crate::semantic_highlight::resolve_plan(
+        parsed.highlight.as_ref(),
+        &request.query,
+        parsed.semantic_highlighting_batch,
+    ) {
+        crate::semantic_highlight::apply_to_engine_result(engine, &sem, &mut result, sec)?;
+    }
     // What the rest of the request reads is what did not fail.
     let open_scope = if kept_after.len() == exec_scope.indices.len() {
         open_scope
@@ -3582,13 +3699,15 @@ fn run_search_as_with_filters(
                 engine.field_or_flat_leaf_type_for_targets(&scope.indices, field)
             })?;
         }
-        // OpenSearch does not collect the hits of a non-nested index when only aggregations are asked for.
+        // OpenSearch only emits `terminated_early: true` on `size: 0` agg queries whose count
+        // can terminate early (e.g. `match_all`, `term`, `match`, `exists`, not `range`).
         if result.terminated_early.is_none()
             && request.size == 0
             && parsed.post_filter.is_none()
             && !scope.snapshot.segments.is_empty()
             && !engine.scope_has_nested_fields(&scope)
             && !steps::aggs_skip_early_termination(tree)
+            && steps::query_supports_early_termination(&request.query)
         {
             result.terminated_early = Some(true);
         }
@@ -4422,25 +4541,32 @@ fn execute_bulk(
                 if docs.is_empty() {
                     continue;
                 }
-                let mut errs: Vec<Option<QuorixError>> = if initial.is_some() || final_p.is_some() {
-                    match crate::ingest::PipelineExecutor::execute_batch_chain_with_neural(
-                        &state,
-                        initial.as_deref(),
-                        final_p.as_deref(),
-                        &mut docs,
-                        neural.as_deref(),
-                    ) {
-                        Ok(errs) => errs,
-                        Err(batch_err) => {
-                            for idx in valid_idxs {
-                                preprocessed[idx] = Some(Err(batch_err.clone()));
+                let mut errs: Vec<Option<QuorixError>> =
+                    crate::ml_handler::with_ml_caller_security(sec, || {
+                        if initial.is_some() || final_p.is_some() {
+                            match crate::ingest::PipelineExecutor::execute_batch_chain_with_neural(
+                                &state,
+                                initial.as_deref(),
+                                final_p.as_deref(),
+                                &mut docs,
+                                neural.as_deref(),
+                            ) {
+                                Ok(errs) => Ok(errs),
+                                Err(batch_err) => Err(batch_err),
                             }
-                            continue;
+                        } else {
+                            Ok(vec![None; docs.len()])
                         }
-                    }
-                } else {
-                    vec![None; docs.len()]
-                };
+                    })
+                    .unwrap_or_else(|batch_err| {
+                        for idx in &valid_idxs {
+                            preprocessed[*idx] = Some(Err(batch_err.clone()));
+                        }
+                        Vec::new()
+                    });
+                if errs.is_empty() && !docs.is_empty() {
+                    continue;
+                }
                 // Apply automatic semantic field ingestion grouped by effective target index
                 // (a user pipeline may have rewritten `_index`).
                 let mut by_target: BTreeMap<String, Vec<usize>> = BTreeMap::new();
@@ -4462,19 +4588,21 @@ fn execute_bulk(
                             .push(pos);
                     }
                 }
-                for (target_idx, positions) in by_target {
-                    let Some(meta) = state.index_by_name(&target_idx) else {
-                        continue;
-                    };
-                    crate::semantic::apply_semantic_fields_subset(
-                        &meta.mapping,
-                        engine.ml_state(),
-                        &mut docs,
-                        &mut errs,
-                        &positions,
-                        neural.as_deref(),
-                    );
-                }
+                crate::ml_handler::with_ml_caller_security(sec, || {
+                    for (target_idx, positions) in by_target {
+                        let Some(meta) = state.index_by_name(&target_idx) else {
+                            continue;
+                        };
+                        crate::semantic::apply_semantic_fields_subset(
+                            &meta.mapping,
+                            engine.ml_state(),
+                            &mut docs,
+                            &mut errs,
+                            &positions,
+                            neural.as_deref(),
+                        );
+                    }
+                });
                 for ((idx, doc), err_opt) in valid_idxs.into_iter().zip(docs).zip(errs) {
                     // A pipeline may send the document to another index.
                     let err_opt = err_opt.or_else(|| permissions.check(&doc.index, items[idx].op));
@@ -4520,17 +4648,19 @@ fn execute_bulk(
         > = hashbrown::HashMap::new();
         let mut candidate = vec![false; items.len()];
         let mut sequential_ids: hashbrown::HashSet<&str> = hashbrown::HashSet::new();
+        let alias_state = items
+            .iter()
+            .any(|item| item.require_alias.unwrap_or(require_alias))
+            .then(|| engine.metadata_store().current_state());
         // Pass A: identify fast-path candidates and collect `_id`s touched by sequential ops so
         // per-id ordering is always preserved.
         for (idx, item) in items.iter().enumerate() {
             let item_index = item.index.as_deref().or(default_index);
             let missing_required_alias = item.require_alias.unwrap_or(require_alias)
                 && item_index.is_some_and(|name| {
-                    engine
-                        .metadata_store()
-                        .current_state()
-                        .alias(name)
-                        .is_none()
+                    alias_state
+                        .as_ref()
+                        .is_some_and(|state| state.alias(name).is_none())
                 });
             let eligible = item.parse_error.is_none()
                 && !missing_required_alias
@@ -4553,7 +4683,7 @@ fn execute_bulk(
             }
         }
         // Pass B: group candidates by resolved shard unit, generating auto ids before routing.
-        let mut auto_ids: Vec<Option<quorix_index::id_index::FlakeId>> = vec![None; items.len()];
+        let mut auto_ids: Vec<Option<quorix_index::id_index::FlakeId>> = Vec::new();
         let mut fast_groups: BTreeMap<
             quorix_common::ShardKey,
             (Arc<crate::engine::BulkIndexTarget>, Vec<usize>),
@@ -4593,6 +4723,9 @@ fn execute_bulk(
                 let picked = if let Some(id) = item.id.as_deref() {
                     crate::engine::SingleNodeEngine::pick_bulk_target(targets, id, None)
                 } else {
+                    if auto_ids.is_empty() {
+                        auto_ids.resize(items.len(), None);
+                    }
                     let flake = targets[0].shard.pool.next_auto_id();
                     auto_ids[idx] = Some(flake);
                     let id_str = flake.to_base64_url_string();
@@ -4612,18 +4745,40 @@ fn execute_bulk(
                 .1
                 .push(idx);
         }
+        let mut ready_groups: Vec<(Vec<usize>, crate::engine::BulkGroup<'_>)> =
+            Vec::with_capacity(fast_groups.len());
+        let mut total_fast_docs = 0usize;
         for (_, (target, group_indices)) in fast_groups {
-            let mut seen_ids: hashbrown::HashSet<&str> =
-                hashbrown::HashSet::with_capacity(group_indices.len());
-            let mut duplicate_id = false;
-            for &idx in &group_indices {
-                if let Some(id) = items[idx].id.as_deref()
-                    && !seen_ids.insert(id)
-                {
-                    duplicate_id = true;
-                    break;
+            let duplicate_id = if group_indices.len() <= 1 {
+                false
+            } else if group_indices.len() <= 16 {
+                let mut dup = false;
+                'dup: for (a, &idx_a) in group_indices.iter().enumerate() {
+                    let Some(id_a) = items[idx_a].id.as_deref() else {
+                        continue;
+                    };
+                    for &idx_b in &group_indices[a + 1..] {
+                        if items[idx_b].id.as_deref() == Some(id_a) {
+                            dup = true;
+                            break 'dup;
+                        }
+                    }
                 }
-            }
+                dup
+            } else {
+                let mut seen_ids: hashbrown::HashSet<&str> =
+                    hashbrown::HashSet::with_capacity(group_indices.len());
+                let mut dup = false;
+                for &idx in &group_indices {
+                    if let Some(id) = items[idx].id.as_deref()
+                        && !seen_ids.insert(id)
+                    {
+                        dup = true;
+                        break;
+                    }
+                }
+                dup
+            };
             if duplicate_id {
                 continue;
             }
@@ -4636,7 +4791,7 @@ fn execute_bulk(
                 inputs.push(crate::engine::BulkIndexInput {
                     source: item.source_loc.slice(payload, &extra_sources),
                     id: item.id.as_deref().map(std::borrow::Cow::Borrowed),
-                    auto_id: auto_ids[idx],
+                    auto_id: auto_ids.get(idx).copied().flatten(),
                     generated_id: generated_ids.contains(&idx),
                     create_only: item.op == BulkOp::Create,
                     if_seq_no: item.if_seq_no,
@@ -4649,20 +4804,50 @@ fn execute_bulk(
             if inputs.len() != group_indices.len() {
                 continue;
             }
-            let outcomes = engine.bulk_index_documents(&target, &inputs, Some(&mut wal_batch));
-            for (&idx, (outcome, flush_gen)) in group_indices.iter().zip(outcomes) {
-                let result = match outcome {
-                    crate::engine::BulkIndexOutcome::Indexed { outcome, .. }
-                    | crate::engine::BulkIndexOutcome::Done(outcome) => Ok(outcome),
-                    crate::engine::BulkIndexOutcome::Failed(err) => Err(err),
-                    crate::engine::BulkIndexOutcome::NeedsSequential => {
-                        Err(QuorixError::Internal {
-                            reason: "bulk fast path left unresolved sequential item".to_owned(),
-                            caused_by: None,
-                        })
-                    }
-                };
-                precomputed[idx] = Some((result, Some(target.shard.key), flush_gen));
+            total_fast_docs += inputs.len();
+            ready_groups.push((group_indices, crate::engine::BulkGroup { target, inputs }));
+        }
+        let store_outcomes =
+            |precomputed: &mut [Option<PrecomputedItem>],
+             group_indices: &[usize],
+             key: quorix_common::ShardKey,
+             outcomes: Vec<(crate::engine::BulkIndexOutcome, usize)>| {
+                for (&idx, (outcome, flush_gen)) in group_indices.iter().zip(outcomes) {
+                    let result = match outcome {
+                        crate::engine::BulkIndexOutcome::Indexed { outcome, .. }
+                        | crate::engine::BulkIndexOutcome::Done(outcome) => Ok(outcome),
+                        crate::engine::BulkIndexOutcome::Failed(err) => Err(err),
+                        crate::engine::BulkIndexOutcome::NeedsSequential => {
+                            Err(QuorixError::Internal {
+                                reason: "bulk fast path left unresolved sequential item".to_owned(),
+                                caused_by: None,
+                            })
+                        }
+                    };
+                    precomputed[idx] = Some((result, Some(key), flush_gen));
+                }
+            };
+        if ready_groups.len() > 1 && total_fast_docs >= 64 {
+            let mut indices_per_group = Vec::with_capacity(ready_groups.len());
+            let mut keys = Vec::with_capacity(ready_groups.len());
+            let mut groups = Vec::with_capacity(ready_groups.len());
+            for (group_indices, group) in ready_groups {
+                indices_per_group.push(group_indices);
+                keys.push(group.target.shard.key);
+                groups.push(group);
+            }
+            let group_outcomes = engine.bulk_index_groups(groups, &mut wal_batch);
+            for ((group_indices, key), outcomes) in
+                indices_per_group.into_iter().zip(keys).zip(group_outcomes)
+            {
+                store_outcomes(&mut precomputed, &group_indices, key, outcomes);
+            }
+        } else {
+            for (group_indices, group) in ready_groups {
+                let key = group.target.shard.key;
+                let outcomes =
+                    engine.bulk_index_documents(&group.target, &group.inputs, Some(&mut wal_batch));
+                store_outcomes(&mut precomputed, &group_indices, key, outcomes);
             }
         }
     }
@@ -4715,6 +4900,11 @@ fn execute_bulk(
             write_json_str(&mut results, parse_reason);
             results.extend_from_slice(b"}}}}");
             continue;
+        } else if let Some((result, key, flush_gen)) = precomputed[i].take() {
+            item_key = key;
+            item_wrote_wal = result.is_ok();
+            item_flush_gen = flush_gen;
+            result
         } else if item.require_alias.unwrap_or(require_alias)
             && let Some(idx_name) = index
             && engine
@@ -4745,11 +4935,6 @@ fn execute_bulk(
             results.extend_from_slice(b"}}");
             results.push(b'}');
             continue;
-        } else if let Some((result, key, flush_gen)) = precomputed[i].take() {
-            item_key = key;
-            item_wrote_wal = result.is_ok();
-            item_flush_gen = flush_gen;
-            result
         } else {
             wal_batch.last_key = None;
             wal_batch.last_wal_key = None;
@@ -4818,14 +5003,19 @@ fn execute_bulk(
                                         match policy {
                                             // OpenSearch `TransportBulkAction` skips `shouldAutoCreate`
                                             // when `needToCheck()` is false (global `false`), so bulk
-                                            // items report plain `no such index [x]`.
+                                            // items report plain `no such index [x]` with
+                                            // `resource.type: index_expression`.
                                             Ok(policy) if policy.need_to_check() => {
                                                 policy.check(index).err()
                                             }
-                                            Ok(_) => Some(QuorixError::IndexNotFound {
-                                                index: index.to_owned(),
-                                                index_uuid: None,
-                                            }),
+                                            Ok(_) => {
+                                                Some(crate::doc_checks::missing_index_expression(
+                                                    QuorixError::IndexNotFound {
+                                                        index: index.to_owned(),
+                                                        index_uuid: None,
+                                                    },
+                                                ))
+                                            }
                                             Err(err) => Some(err.clone()),
                                         }
                                     } else {
@@ -4870,12 +5060,14 @@ fn execute_bulk(
                                         Some(&mut wal_batch),
                                     ),
                                 BulkOp::Delete => match item.id.as_deref() {
-                                    Some(id) => engine.delete_doc_with_wal_batch(
-                                        index,
-                                        id,
-                                        &opts,
-                                        Some(&mut wal_batch),
-                                    ),
+                                    Some(id) => engine
+                                        .delete_doc_with_wal_batch(
+                                            index,
+                                            id,
+                                            &opts,
+                                            Some(&mut wal_batch),
+                                        )
+                                        .map_err(crate::doc_checks::missing_index_expression),
                                     None => Err(QuorixError::ActionRequestValidation {
                                         reason: "Validation Failed: 1: id is missing;".to_owned(),
                                     }),
@@ -5038,8 +5230,13 @@ fn execute_bulk(
                 write_u64(&mut results, u64::from(status));
                 results.extend_from_slice(b",\"error\":");
                 if error_trace {
+                    let is_expr = matches!(
+                        &err,
+                        QuorixError::ResourceNotFound { resource_type, .. }
+                            if resource_type == "index_expression"
+                    );
                     results.extend_from_slice(&crate::doc_reads::item_error_json(
-                        &err, &err_index, true, true, false,
+                        &err, &err_index, true, true, is_expr,
                     ));
                 } else {
                     results.extend_from_slice(&err_json);
@@ -5056,33 +5253,25 @@ fn execute_bulk(
     let touched_units = std::mem::take(&mut wal_batch.touched);
     wal_batch.refresh = refresh.refreshes();
     flushes.push(engine.flush_wal_batch(wal_batch)?);
-    let (results, replication_failed) = with_shard_answers(
-        results,
-        &marks,
-        &flushes,
-        &engine.metadata_store().current_state(),
-    );
+    let state_after_flush = engine.metadata_store().current_state();
+    let (results, replication_failed) =
+        with_shard_answers(results, &marks, &flushes, &state_after_flush);
     errors |= replication_failed;
 
     if refresh.refreshes() {
-        for (index, unit) in &touched_units {
-            if flushes.iter().any(|flushed| {
-                flushed.wal_errors.keys().any(|k| {
-                    engine
-                        .metadata_store()
-                        .current_state()
-                        .index_by_uuid(&k.uuid)
-                        .is_some_and(|m| m.name == *index)
-                        && k.shard == *unit
-                })
-            }) {
-                continue;
-            }
-            match engine.refresh_unit_number(index, *unit) {
-                Ok(()) | Err(QuorixError::IndexNotFound { .. }) => {}
-                Err(err) => return Err(err),
+        let mut failed_units: hashbrown::HashSet<(String, u32)> = hashbrown::HashSet::new();
+        for flushed in &flushes {
+            for key in flushed.wal_errors.keys() {
+                if let Some(meta) = state_after_flush.index_by_uuid(&key.uuid) {
+                    failed_units.insert((meta.name.clone(), key.shard));
+                }
             }
         }
+        let to_refresh: Vec<(String, u32)> = touched_units
+            .into_iter()
+            .filter(|unit| !failed_units.contains(unit))
+            .collect();
+        engine.refresh_units_parallel(&to_refresh)?;
     }
 
     let took = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);

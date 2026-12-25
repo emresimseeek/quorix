@@ -1485,7 +1485,11 @@ pub(crate) fn chunk_fixed_tokens(text: &str, token_limit: usize, overlap_rate: f
     let mut start = 0;
     while start < tokens.len() {
         let end = (start + limit).min(tokens.len());
-        chunks.push(tokens[start..end].join(" "));
+        let mut chunk = tokens[start..end].join(" ");
+        if end < tokens.len() {
+            chunk.push(' ');
+        }
+        chunks.push(chunk);
         if end == tokens.len() {
             break;
         }
@@ -1620,35 +1624,88 @@ fn exec_batch_text_embedding(
         return Ok(());
     }
 
-    let all_vecs = provider.embed_dense(model_id, &texts)?;
-    if all_vecs.len() != texts.len() {
-        return Err(illegal(format!(
-            "[text_embedding] provider returned {} embeddings for {} inputs",
-            all_vecs.len(),
-            texts.len()
-        )));
-    }
-    let mut opt_vecs: Vec<Option<Vec<f32>>> = all_vecs.into_iter().map(Some).collect();
+    let all_vecs = match provider.embed_dense(model_id, &texts) {
+        Ok(vecs) if vecs.len() == texts.len() => vecs.into_iter().map(Ok).collect::<Vec<_>>(),
+        Ok(vecs) => {
+            return Err(illegal(format!(
+                "[text_embedding] provider returned {} embeddings for {} inputs",
+                vecs.len(),
+                texts.len()
+            )));
+        }
+        Err(batch_err) => {
+            if matches!(
+                batch_err,
+                QuorixError::CircuitBreaking { .. }
+                    | QuorixError::Timeout { .. }
+                    | QuorixError::Io { .. }
+                    | QuorixError::Forbidden { .. }
+            ) || slots.len() <= 1
+            {
+                return Err(batch_err);
+            }
+            let mut per_item = Vec::with_capacity(texts.len());
+            let mut cursor = 0usize;
+            for slot in &slots {
+                let slice = &texts[slot.start..slot.start + slot.count];
+                debug_assert_eq!(cursor, slot.start);
+                match provider.embed_dense(model_id, slice) {
+                    Ok(v) if v.len() == slice.len() => per_item.extend(v.into_iter().map(Ok)),
+                    Ok(v) => {
+                        let e = illegal(format!(
+                            "[text_embedding] provider returned {} embeddings for {} inputs",
+                            v.len(),
+                            slice.len()
+                        ));
+                        per_item.extend((0..slice.len()).map(|_| Err(e.clone())));
+                    }
+                    Err(e) => per_item.extend((0..slice.len()).map(|_| Err(e.clone()))),
+                }
+                cursor += slot.count;
+            }
+            per_item
+        }
+    };
+    let mut opt_vecs: Vec<Option<QuorixResult<Vec<f32>>>> =
+        all_vecs.into_iter().map(Some).collect();
 
     for slot in slots {
-        let doc = &mut docs[slot.doc_idx];
         if slot.is_array {
             let mut arr = Vec::with_capacity(slot.count);
+            let mut slot_err = None;
             for slot_vec in opt_vecs.iter_mut().skip(slot.start).take(slot.count) {
-                if let Some(v) = slot_vec.take() {
-                    arr.push(float_vec_to_ingest(v));
+                match slot_vec.take() {
+                    Some(Ok(v)) => arr.push(float_vec_to_ingest(v)),
+                    Some(Err(err)) => {
+                        slot_err = Some(err);
+                        break;
+                    }
+                    None => {}
                 }
             }
-            if let Err(err) = doc.set_field(&slot.dst_field, IngestValue::Array(arr))
+            if let Some(err) = slot_err {
+                if !cfg.ignore_failure {
+                    errors[slot.doc_idx] = Some(err);
+                }
+            } else if let Err(err) =
+                docs[slot.doc_idx].set_field(&slot.dst_field, IngestValue::Array(arr))
                 && !cfg.ignore_failure
             {
                 errors[slot.doc_idx] = Some(err);
             }
-        } else if let Some(v) = opt_vecs[slot.start].take()
-            && let Err(err) = doc.set_field(&slot.dst_field, float_vec_to_ingest(v))
-            && !cfg.ignore_failure
-        {
-            errors[slot.doc_idx] = Some(err);
+        } else if let Some(res) = opt_vecs[slot.start].take() {
+            match res {
+                Ok(v) => {
+                    if let Err(err) =
+                        docs[slot.doc_idx].set_field(&slot.dst_field, float_vec_to_ingest(v))
+                        && !cfg.ignore_failure
+                    {
+                        errors[slot.doc_idx] = Some(err);
+                    }
+                }
+                Err(err) if !cfg.ignore_failure => errors[slot.doc_idx] = Some(err),
+                Err(_) => {}
+            }
         }
     }
     Ok(())
@@ -1822,41 +1879,89 @@ fn exec_batch_sparse_encoding(
         return Ok(());
     }
 
-    let all_maps = provider.encode_sparse(model_id, &texts)?;
-    if all_maps.len() != texts.len() {
-        return Err(illegal(format!(
-            "[sparse_encoding] provider returned {} sparse maps for {} inputs",
-            all_maps.len(),
-            texts.len()
-        )));
-    }
-    let mut opt_maps: Vec<Option<std::collections::HashMap<String, f32>>> =
+    let all_maps = match provider.encode_sparse(model_id, &texts) {
+        Ok(maps) if maps.len() == texts.len() => maps.into_iter().map(Ok).collect::<Vec<_>>(),
+        Ok(maps) => {
+            return Err(illegal(format!(
+                "[sparse_encoding] provider returned {} sparse maps for {} inputs",
+                maps.len(),
+                texts.len()
+            )));
+        }
+        Err(batch_err) => {
+            if matches!(
+                batch_err,
+                QuorixError::CircuitBreaking { .. }
+                    | QuorixError::Timeout { .. }
+                    | QuorixError::Io { .. }
+                    | QuorixError::Forbidden { .. }
+            ) || slots.len() <= 1
+            {
+                return Err(batch_err);
+            }
+            let mut per_item = Vec::with_capacity(texts.len());
+            for slot in &slots {
+                let slice = &texts[slot.start..slot.start + slot.count];
+                match provider.encode_sparse(model_id, slice) {
+                    Ok(m) if m.len() == slice.len() => per_item.extend(m.into_iter().map(Ok)),
+                    Ok(m) => {
+                        let e = illegal(format!(
+                            "[sparse_encoding] provider returned {} sparse maps for {} inputs",
+                            m.len(),
+                            slice.len()
+                        ));
+                        per_item.extend((0..slice.len()).map(|_| Err(e.clone())));
+                    }
+                    Err(e) => per_item.extend((0..slice.len()).map(|_| Err(e.clone()))),
+                }
+            }
+            per_item
+        }
+    };
+    let mut opt_maps: Vec<Option<QuorixResult<std::collections::HashMap<String, f32>>>> =
         all_maps.into_iter().map(Some).collect();
 
     for slot in slots {
-        let doc = &mut docs[slot.doc_idx];
         if slot.is_array {
             let mut arr = Vec::with_capacity(slot.count);
+            let mut slot_err = None;
             for slot_map in opt_maps.iter_mut().skip(slot.start).take(slot.count) {
-                if let Some(m) = slot_map.take() {
-                    arr.push(sparse_map_to_ingest(prune_sparse_map(
+                match slot_map.take() {
+                    Some(Ok(m)) => arr.push(sparse_map_to_ingest(prune_sparse_map(
                         m,
                         prune_type,
                         prune_ratio,
-                    )));
+                    ))),
+                    Some(Err(err)) => {
+                        slot_err = Some(err);
+                        break;
+                    }
+                    None => {}
                 }
             }
-            if let Err(err) = doc.set_field(&slot.dst_field, IngestValue::Array(arr))
+            if let Some(err) = slot_err {
+                if !cfg.ignore_failure {
+                    errors[slot.doc_idx] = Some(err);
+                }
+            } else if let Err(err) =
+                docs[slot.doc_idx].set_field(&slot.dst_field, IngestValue::Array(arr))
                 && !cfg.ignore_failure
             {
                 errors[slot.doc_idx] = Some(err);
             }
-        } else if let Some(m) = opt_maps[slot.start].take() {
-            let pruned = prune_sparse_map(m, prune_type, prune_ratio);
-            if let Err(err) = doc.set_field(&slot.dst_field, sparse_map_to_ingest(pruned))
-                && !cfg.ignore_failure
-            {
-                errors[slot.doc_idx] = Some(err);
+        } else if let Some(res) = opt_maps[slot.start].take() {
+            match res {
+                Ok(m) => {
+                    let pruned = prune_sparse_map(m, prune_type, prune_ratio);
+                    if let Err(err) =
+                        docs[slot.doc_idx].set_field(&slot.dst_field, sparse_map_to_ingest(pruned))
+                        && !cfg.ignore_failure
+                    {
+                        errors[slot.doc_idx] = Some(err);
+                    }
+                }
+                Err(err) if !cfg.ignore_failure => errors[slot.doc_idx] = Some(err),
+                Err(_) => {}
             }
         }
     }
@@ -1925,7 +2030,7 @@ pub(crate) fn prune_sparse_map(
             let mut acc = 0.0_f32;
             let mut kept = std::collections::HashMap::new();
             for (k, v) in entries {
-                if acc >= target && !kept.is_empty() {
+                if acc + v > target && !kept.is_empty() {
                     break;
                 }
                 acc += v;

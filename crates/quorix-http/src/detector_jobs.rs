@@ -258,12 +258,10 @@ fn process_window(
     } else {
         Value::Object(aggs)
     };
-    let sec = detector
-        .creator
-        .as_ref()
-        .map_or_else(quorix_common::SecurityContext::unrestricted, |creator| {
-            crate::alerting_jobs::job_security(engine, creator)
-        });
+    let sec = match detector.creator.as_ref() {
+        Some(creator) => crate::alerting_jobs::job_security(engine, creator),
+        None => crate::alerting_jobs::missing_creator_security(engine),
+    };
     let response = crate::alerting_jobs::search_value(
         engine,
         &detector.indices.join(","),
@@ -371,26 +369,9 @@ impl quorix_plugins::AdResultStore for IndexResultStore {
     ) -> Option<Result<String, (u16, String)>> {
         let engine = self.hooks.upgrade().and_then(|hooks| hooks.engine())?;
         let sec = crate::alerting_jobs::job_security(&engine, sec);
-        let mut out = Vec::with_capacity(4096);
-        let outcome = crate::core_handler::run_search(
-            &engine,
-            Some(expression),
-            body.as_bytes(),
-            &std::collections::BTreeMap::new(),
-            &sec,
-            &mut out,
-            None,
-        );
-        Some(match outcome {
-            Ok(_) => String::from_utf8(out).map_err(|_| (500, "invalid response".to_owned())),
-            Err(err) => {
-                let response = crate::server::error_response(&err);
-                Err((
-                    response.status().as_u16(),
-                    String::from_utf8_lossy(response.body().as_bytes()).into_owned(),
-                ))
-            }
-        })
+        Some(crate::job_access::search_raw(
+            &engine, expression, body, &sec,
+        ))
     }
 
     fn search(

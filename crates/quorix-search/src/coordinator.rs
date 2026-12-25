@@ -20,7 +20,8 @@ use quorix_query::{
     AnalyzerRegistry, BoolQuery, HybridDocHit, HybridFusionConfig, HybridQuery, MICRO_BATCH_DOCS,
     MICRO_BATCH_WORDS, PARALLEL_MIN_SEGMENT_DOCS, PreparedShardPlan, Query, QueryExecOptions,
     TopKSearchOptions, TotalHits, TotalHitsRelation, TrackTotalHits, WindowGate,
-    execute_top_k_on_shard, fuse_subquery_hits, parallel_map_indices, parallel_worker_count,
+    execute_query_to_bitset, execute_top_k_on_shard, fuse_subquery_hits, parallel_map_indices,
+    parallel_worker_count,
 };
 
 use crate::collapse::{GroupedHits, group_key, keep_first_of_group};
@@ -111,6 +112,15 @@ pub struct HybridSubqueryHit {
 #[derive(Default)]
 pub struct QueryState {
     explain_plans: Vec<Option<Arc<PreparedShardPlan>>>,
+    hybrid_total_hits: Option<TotalHits>,
+}
+
+impl QueryState {
+    /// True union match count computed during [`LocalSearchCoordinator::query_hybrid`].
+    #[must_use]
+    pub const fn hybrid_total_hits(&self) -> Option<TotalHits> {
+        self.hybrid_total_hits
+    }
 }
 
 /// Best candidates of one index, before the hits are read.
@@ -770,6 +780,7 @@ impl LocalSearchCoordinator {
             },
             QueryState {
                 explain_plans: phase.explain_plans,
+                hybrid_total_hits: None,
             },
         ))
     }
@@ -1611,12 +1622,13 @@ impl LocalSearchCoordinator {
                 parts.push((range.clone(), *request, hybrid, shared_filter));
             }
         }
-        let Some(&(_, first_request, _, _)) = parts.first() else {
+        let Some(&(_, first_request, first_hybrid, _)) = parts.first() else {
             return Err(QuorixError::Internal {
                 reason: "a hybrid search needs a hybrid query for every index".to_owned(),
                 caused_by: None,
             });
         };
+        validate_hybrid_request(first_request, first_hybrid)?;
         let num_queries = parts
             .iter()
             .map(|(_, _, h, _)| h.queries.len())
@@ -1624,9 +1636,26 @@ impl LocalSearchCoordinator {
             .unwrap_or(0);
         let depth = fetch_depth.max(1);
         let has_sort = !first_request.sort.is_empty();
+        let is_score_primary = first_request.sort.is_empty()
+            || matches!(first_request.sort[0].field, SortField::Score);
+        let use_field_sort = has_sort && !is_score_primary;
+        let priv_token =
+            InternalSystemPrivilege::acquire_audited_internal("quorix-search::doc_offsets");
+        let mut offsets = Vec::with_capacity(segments.len());
+        if use_field_sort {
+            let mut total_docs = 0_u32;
+            for seg in segments {
+                offsets.push(total_docs);
+                total_docs = total_docs.saturating_add(seg.doc_count_internal(&priv_token));
+            }
+        }
         let mut candidates: Vec<Candidate> = Vec::new();
         let mut cand_map: hashbrown::HashMap<(usize, u32), u32> = hashbrown::HashMap::new();
         let mut subqueries: Vec<Vec<HybridSubqueryHit>> = Vec::with_capacity(num_queries);
+        let mut shard_needs_exact = vec![false; parts.len()];
+        let mut shard_doc_sets: Vec<hashbrown::HashSet<(usize, u32)>> = (0..parts.len())
+            .map(|_| hashbrown::HashSet::new())
+            .collect();
 
         for position in 0..num_queries {
             let mut hits: Vec<HybridSubqueryHit> = Vec::new();
@@ -1635,47 +1664,110 @@ impl LocalSearchCoordinator {
                 let Some(sub_query) = hybrid.queries.get(position) else {
                     continue;
                 };
-                let seg_refs: Vec<&dyn SegmentReader> =
-                    segments[range.clone()].iter().map(Arc::as_ref).collect();
                 let pushed = push_down_hybrid_filter(sub_query, shared_filter.as_ref());
-                let mut opts = TopKSearchOptions::new(analyzers, sec);
-                opts.from = 0;
-                opts.size = depth;
-                opts.track_total_hits = TrackTotalHits::Count(depth as u64);
-                opts.bm25 = request.bm25;
-                opts.enable_cbo = request.enable_cbo;
-                opts.cancel = Some(&cancel);
-                let res = execute_top_k_on_shard(&pushed, &seg_refs, opts)?;
-                for h in res.hits {
-                    let global_seg = h.segment_index + range.start;
-                    let key = (global_seg, h.doc_id);
-                    let candidate = match cand_map.get(&key) {
-                        Some(&id) => id,
-                        None => {
-                            let id = u32::try_from(candidates.len()).unwrap_or(u32::MAX);
-                            candidates.push(Candidate {
-                                doc: DocRef {
-                                    group: u32::try_from(group_idx).unwrap_or(u32::MAX),
-                                    segment: segments[global_seg].segment_ulid(),
-                                    doc_id: h.doc_id,
-                                },
-                                score: h.score,
-                                sort_keys: if has_sort {
-                                    vec![SortValue::Score(h.score)]
-                                } else {
-                                    Vec::new()
-                                },
-                                rescore_trace: None,
-                            });
-                            cand_map.insert(key, id);
-                            id
-                        }
-                    };
-                    hits.push(HybridSubqueryHit {
-                        group: u32::try_from(group_idx).unwrap_or(u32::MAX),
-                        candidate,
-                        score: f64::from(h.score),
-                    });
+                if use_field_sort {
+                    let mut sub_req = (*request).clone();
+                    sub_req.query = pushed;
+                    sub_req.from = 0;
+                    sub_req.size = depth;
+                    sub_req.track_scores = true;
+                    sub_req.min_score = None;
+                    sub_req.track_total_hits = TrackTotalHits::Count(depth as u64);
+                    let mut phase = self.query_phase(
+                        &segments[range.clone()],
+                        &offsets[range.clone()],
+                        &sub_req,
+                        None,
+                        depth,
+                        analyzers,
+                        sec,
+                        &cancel,
+                        false,
+                    )?;
+                    if parts.len() > 1 {
+                        unscale_sort_keys(&mut phase.winners, &sub_req);
+                    }
+                    if phase.total_hits.relation == TotalHitsRelation::Gte
+                        || phase.total_hits.value > phase.winners.len() as u64
+                    {
+                        shard_needs_exact[group_idx] = true;
+                    }
+                    for w in phase.winners {
+                        let global_seg = w.segment_index + range.start;
+                        let key = (global_seg, w.doc_id);
+                        shard_doc_sets[group_idx].insert(key);
+                        let candidate = match cand_map.get(&key) {
+                            Some(&id) => id,
+                            None => {
+                                let id = u32::try_from(candidates.len()).unwrap_or(u32::MAX);
+                                candidates.push(Candidate {
+                                    doc: DocRef {
+                                        group: u32::try_from(group_idx).unwrap_or(u32::MAX),
+                                        segment: segments[global_seg].segment_ulid(),
+                                        doc_id: w.doc_id,
+                                    },
+                                    score: w.score,
+                                    sort_keys: w.sort_keys,
+                                    rescore_trace: None,
+                                });
+                                cand_map.insert(key, id);
+                                id
+                            }
+                        };
+                        hits.push(HybridSubqueryHit {
+                            group: u32::try_from(group_idx).unwrap_or(u32::MAX),
+                            candidate,
+                            score: f64::from(w.score),
+                        });
+                    }
+                } else {
+                    let seg_refs: Vec<&dyn SegmentReader> =
+                        segments[range.clone()].iter().map(Arc::as_ref).collect();
+                    let mut opts = TopKSearchOptions::new(analyzers, sec);
+                    opts.from = 0;
+                    opts.size = depth;
+                    opts.track_total_hits = TrackTotalHits::Count(depth as u64);
+                    opts.bm25 = request.bm25;
+                    opts.enable_cbo = request.enable_cbo;
+                    opts.cancel = Some(&cancel);
+                    let res = execute_top_k_on_shard(&pushed, &seg_refs, opts)?;
+                    if res.total_hits.relation == TotalHitsRelation::Gte
+                        || res.total_hits.value > res.hits.len() as u64
+                    {
+                        shard_needs_exact[group_idx] = true;
+                    }
+                    for h in res.hits {
+                        let global_seg = h.segment_index + range.start;
+                        let key = (global_seg, h.doc_id);
+                        shard_doc_sets[group_idx].insert(key);
+                        let candidate = match cand_map.get(&key) {
+                            Some(&id) => id,
+                            None => {
+                                let id = u32::try_from(candidates.len()).unwrap_or(u32::MAX);
+                                candidates.push(Candidate {
+                                    doc: DocRef {
+                                        group: u32::try_from(group_idx).unwrap_or(u32::MAX),
+                                        segment: segments[global_seg].segment_ulid(),
+                                        doc_id: h.doc_id,
+                                    },
+                                    score: h.score,
+                                    sort_keys: if has_sort {
+                                        vec![SortValue::Score(h.score)]
+                                    } else {
+                                        Vec::new()
+                                    },
+                                    rescore_trace: None,
+                                });
+                                cand_map.insert(key, id);
+                                id
+                            }
+                        };
+                        hits.push(HybridSubqueryHit {
+                            group: u32::try_from(group_idx).unwrap_or(u32::MAX),
+                            candidate,
+                            score: f64::from(h.score),
+                        });
+                    }
                 }
             }
             hits.sort_by(|a, b| {
@@ -1684,9 +1776,71 @@ impl LocalSearchCoordinator {
                     .then_with(|| a.group.cmp(&b.group))
                     .then_with(|| a.candidate.cmp(&b.candidate))
             });
-            hits.truncate(depth);
+            // Keep per-shard top-`depth` hits so local co-located shards are not truncated before
+            // the coordinator fuses all shards together.
             subqueries.push(hits);
         }
+
+        // Populate full sort keys (including tie-breakers) when sorting by `_score` with extras.
+        if has_sort && !use_field_sort && first_request.sort.len() > 1 {
+            let mut by_group: Vec<Vec<(usize, InnerDoc)>> = vec![Vec::new(); parts.len()];
+            for (cand_idx, cand) in candidates.iter().enumerate() {
+                let g = cand.doc.group as usize;
+                let range = &parts[g].0;
+                if let Some(rel_seg) = segments[range.clone()]
+                    .iter()
+                    .position(|s| s.segment_ulid() == cand.doc.segment)
+                {
+                    by_group[g].push((
+                        cand_idx,
+                        InnerDoc {
+                            segment_index: rel_seg,
+                            doc_id: cand.doc.doc_id,
+                            score: cand.score,
+                        },
+                    ));
+                }
+            }
+            for (g, entries) in by_group.into_iter().enumerate() {
+                if entries.is_empty() {
+                    continue;
+                }
+                let range = &parts[g].0;
+                let request = parts[g].1;
+                let docs: Vec<InnerDoc> = entries.iter().map(|&(_, d)| d).collect();
+                let ranked =
+                    rank_inner_docs(&segments[range.clone()], request, &docs, analyzers, sec)?;
+                let mut key_map: hashbrown::HashMap<(usize, u32), Vec<SortValue>> =
+                    hashbrown::HashMap::with_capacity(ranked.len());
+                for r in ranked {
+                    key_map.insert((r.segment_index, r.doc_id), r.sort_keys);
+                }
+                for (cand_idx, doc) in entries {
+                    if let Some(keys) = key_map.remove(&(doc.segment_index, doc.doc_id)) {
+                        candidates[cand_idx].sort_keys = keys;
+                    }
+                }
+            }
+        }
+
+        let mut total_count = 0_u64;
+        for (group_idx, (range, _request, hybrid, shared_filter)) in parts.iter().enumerate() {
+            if shard_needs_exact[group_idx] {
+                total_count = total_count.saturating_add(count_hybrid_shard_matches(
+                    &segments[range.clone()],
+                    hybrid,
+                    shared_filter.as_ref(),
+                    analyzers,
+                    sec,
+                )?);
+            } else {
+                total_count = total_count.saturating_add(shard_doc_sets[group_idx].len() as u64);
+            }
+        }
+        let total_hits = TotalHits {
+            value: total_count,
+            relation: TotalHitsRelation::Eq,
+        };
 
         let mut explain_plans = Vec::with_capacity(shards.len());
         for (range, request) in &shards {
@@ -1705,7 +1859,14 @@ impl LocalSearchCoordinator {
                 None
             });
         }
-        Ok((candidates, subqueries, QueryState { explain_plans }))
+        Ok((
+            candidates,
+            subqueries,
+            QueryState {
+                explain_plans,
+                hybrid_total_hits: Some(total_hits),
+            },
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1733,76 +1894,168 @@ impl LocalSearchCoordinator {
             });
         };
         let hybrid = *hybrid;
+        validate_hybrid_request(request, hybrid)?;
         let fusion_cfg = request.hybrid_fusion.clone().unwrap_or_default();
-        let base_window = request.from.saturating_add(request.size);
-        let mut fetch_depth = hybrid
-            .pagination_depth
-            .unwrap_or(base_window)
-            .max(base_window)
-            .max(1);
+        let mut fetch_depth = hybrid.pagination_depth.unwrap_or(request.size).max(1);
         if let HybridFusionConfig::Rrf(ref rrf) = fusion_cfg
             && let Some(ws) = rrf.window_size
         {
             fetch_depth = fetch_depth.max(ws);
         }
 
+        let is_score_primary =
+            request.sort.is_empty() || matches!(request.sort[0].field, SortField::Score);
+        let use_field_sort = !request.sort.is_empty() && !is_score_primary;
+        let priv_token =
+            InternalSystemPrivilege::acquire_audited_internal("quorix-search::doc_offsets");
+        let mut offsets = Vec::with_capacity(segments.len());
+        if use_field_sort {
+            let mut total_docs = 0_u32;
+            for seg in segments {
+                offsets.push(total_docs);
+                total_docs = total_docs.saturating_add(seg.doc_count_internal(&priv_token));
+            }
+        }
+
         // Every sub-query runs on its own, with the shared filter pushed down into lexical and k-NN
         // sub-queries. The hits of all indices are ranked together before the fusion.
         let mut subquery_hits: Vec<Vec<HybridDocHit>> = Vec::with_capacity(hybrid.queries.len());
+        let mut shard_needs_exact = vec![false; parts.len()];
+        let mut shard_doc_sets: Vec<hashbrown::HashSet<(usize, u32)>> = (0..parts.len())
+            .map(|_| hashbrown::HashSet::new())
+            .collect();
+
         for position in 0..hybrid.queries.len() {
             let mut hits: Vec<HybridDocHit> = Vec::new();
-            for (range, hybrid, shared_filter) in &parts {
+            for (part_idx, (range, hybrid, shared_filter)) in parts.iter().enumerate() {
                 eff_cancel.check()?;
                 let Some(sub_query) = hybrid.queries.get(position) else {
                     continue;
                 };
-                let seg_refs: Vec<&dyn SegmentReader> =
-                    segments[range.clone()].iter().map(Arc::as_ref).collect();
                 let pushed = push_down_hybrid_filter(sub_query, shared_filter.as_ref());
-                let mut opts = TopKSearchOptions::new(analyzers, sec);
-                opts.from = 0;
-                opts.size = fetch_depth;
-                opts.track_total_hits = TrackTotalHits::Count(fetch_depth as u64);
-                opts.bm25 = request.bm25;
-                opts.enable_cbo = request.enable_cbo;
-                opts.cancel = Some(eff_cancel);
-                let res = execute_top_k_on_shard(&pushed, &seg_refs, opts)?;
-                hits.extend(res.hits.into_iter().map(|h| HybridDocHit {
-                    segment_index: h.segment_index + range.start,
-                    doc_id: h.doc_id,
-                    score: f64::from(h.score),
-                }));
+                if use_field_sort {
+                    let mut sub_req = shards[part_idx].1.clone();
+                    sub_req.query = pushed;
+                    sub_req.from = 0;
+                    sub_req.size = fetch_depth;
+                    sub_req.track_scores = true;
+                    sub_req.min_score = None;
+                    sub_req.track_total_hits = TrackTotalHits::Count(fetch_depth as u64);
+                    let phase = self.query_phase(
+                        &segments[range.clone()],
+                        &offsets[range.clone()],
+                        &sub_req,
+                        None,
+                        fetch_depth,
+                        analyzers,
+                        sec,
+                        eff_cancel,
+                        false,
+                    )?;
+                    if phase.total_hits.relation == TotalHitsRelation::Gte
+                        || phase.total_hits.value > phase.winners.len() as u64
+                    {
+                        shard_needs_exact[part_idx] = true;
+                    }
+                    for w in phase.winners {
+                        let global_seg = w.segment_index + range.start;
+                        shard_doc_sets[part_idx].insert((global_seg, w.doc_id));
+                        hits.push(HybridDocHit {
+                            segment_index: global_seg,
+                            doc_id: w.doc_id,
+                            score: f64::from(w.score),
+                        });
+                    }
+                } else {
+                    let seg_refs: Vec<&dyn SegmentReader> =
+                        segments[range.clone()].iter().map(Arc::as_ref).collect();
+                    let mut opts = TopKSearchOptions::new(analyzers, sec);
+                    opts.from = 0;
+                    opts.size = fetch_depth;
+                    opts.track_total_hits = TrackTotalHits::Count(fetch_depth as u64);
+                    opts.bm25 = request.bm25;
+                    opts.enable_cbo = request.enable_cbo;
+                    opts.cancel = Some(eff_cancel);
+                    let res = execute_top_k_on_shard(&pushed, &seg_refs, opts)?;
+                    if res.total_hits.relation == TotalHitsRelation::Gte
+                        || res.total_hits.value > res.hits.len() as u64
+                    {
+                        shard_needs_exact[part_idx] = true;
+                    }
+                    for h in res.hits {
+                        let global_seg = h.segment_index + range.start;
+                        shard_doc_sets[part_idx].insert((global_seg, h.doc_id));
+                        hits.push(HybridDocHit {
+                            segment_index: global_seg,
+                            doc_id: h.doc_id,
+                            score: f64::from(h.score),
+                        });
+                    }
+                }
             }
             if parts.len() > 1 {
                 hits.sort_by(|a, b| b.score.total_cmp(&a.score));
-                hits.truncate(fetch_depth);
             }
             subquery_hits.push(hits);
         }
 
         let mut fused = fuse_subquery_hits(&subquery_hits, &fusion_cfg, hybrid.boost)?;
-        if let Some(min_score) = request.min_score {
-            let threshold = f64::from(min_score);
-            fused.retain(|h| h.score >= threshold);
+        let original_len = fused.len();
+        if request.from > original_len {
+            return Err(QuorixError::IllegalArgument {
+                reason: "Reached end of search result, increase pagination_depth value to see more results".to_owned(),
+            });
+        }
+        let use_min_score = request.min_score.is_some() && is_score_primary;
+        if let Some(min_score) = request.min_score
+            && is_score_primary
+        {
+            fused.retain(|h| (h.score as f32) >= min_score);
         }
 
-        let matched_count = fused.len() as u64;
-        let raw_max_score = fused.first().map(|h| h.score as f32);
-        let total_hits = match request.track_total_hits {
-            TrackTotalHits::Accurate => TotalHits {
-                value: matched_count,
+        let mut union_count = 0_u64;
+        for (part_idx, (range, hybrid, shared_filter)) in parts.iter().enumerate() {
+            if shard_needs_exact[part_idx] {
+                union_count = union_count.saturating_add(count_hybrid_shard_matches(
+                    &segments[range.clone()],
+                    hybrid,
+                    shared_filter.as_ref(),
+                    analyzers,
+                    sec,
+                )?);
+            } else {
+                union_count = union_count.saturating_add(shard_doc_sets[part_idx].len() as u64);
+            }
+        }
+        let raw_max_score = if use_field_sort {
+            None
+        } else if fused.is_empty() {
+            Some(0.0_f32)
+        } else {
+            fused.first().map(|h| h.score as f32)
+        };
+        let total_hits = if use_min_score {
+            TotalHits {
+                value: fused.len() as u64,
                 relation: TotalHitsRelation::Eq,
-            },
-            TrackTotalHits::Count(cap) => {
-                if matched_count > cap {
-                    TotalHits {
-                        value: cap,
-                        relation: TotalHitsRelation::Gte,
-                    }
-                } else {
-                    TotalHits {
-                        value: matched_count,
-                        relation: TotalHitsRelation::Eq,
+            }
+        } else {
+            match request.track_total_hits {
+                TrackTotalHits::Accurate => TotalHits {
+                    value: union_count,
+                    relation: TotalHitsRelation::Eq,
+                },
+                TrackTotalHits::Count(cap) => {
+                    if union_count > cap {
+                        TotalHits {
+                            value: cap,
+                            relation: TotalHitsRelation::Gte,
+                        }
+                    } else {
+                        TotalHits {
+                            value: union_count,
+                            relation: TotalHitsRelation::Eq,
+                        }
                     }
                 }
             }
@@ -1826,23 +2079,28 @@ impl LocalSearchCoordinator {
             });
         }
         let has_sort = !request.sort.is_empty();
-        let winners = fused
-            .into_iter()
-            .map(|h| {
-                let score = h.score as f32;
-                SortCandidate {
+        let winners = if has_sort {
+            let docs: Vec<InnerDoc> = fused
+                .into_iter()
+                .map(|h| InnerDoc {
                     segment_index: h.segment_index,
                     doc_id: h.doc_id,
-                    score,
-                    sort_keys: if has_sort {
-                        vec![SortValue::Score(score)]
-                    } else {
-                        Vec::new()
-                    },
+                    score: h.score as f32,
+                })
+                .collect();
+            rank_inner_docs(segments, request, &docs, analyzers, sec)?
+        } else {
+            fused
+                .into_iter()
+                .map(|h| SortCandidate {
+                    segment_index: h.segment_index,
+                    doc_id: h.doc_id,
+                    score: h.score as f32,
+                    sort_keys: Vec::new(),
                     rescore_trace: None,
-                }
-            })
-            .collect();
+                })
+                .collect()
+        };
         Ok(MergedPhase {
             winners,
             total_hits,
@@ -2320,6 +2578,61 @@ fn merge_query_phases(
         explain_plans,
         timed_out,
     }
+}
+
+fn validate_hybrid_request(request: &SearchRequest, hybrid: &HybridQuery) -> QuorixResult<()> {
+    if request.from > 0 && hybrid.pagination_depth.is_none() {
+        return Err(QuorixError::IllegalArgument {
+            reason: "pagination_depth param is missing in the search request".to_owned(),
+        });
+    }
+    if request.sort.len() > 1
+        && request
+            .sort
+            .iter()
+            .any(|s| matches!(s.field, SortField::Score))
+        && !(request.collapse.is_some()
+            && matches!(request.sort[0].field, SortField::Score)
+            && request.sort[0].order == SortOrder::Desc)
+    {
+        return Err(QuorixError::IllegalArgument {
+            reason: "_score sort criteria cannot be applied with any other criteria unless the query uses collapse with _score as the primary, descending key. Please select one sort criteria out of them.".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn count_hybrid_shard_matches(
+    segments: &[Arc<dyn SegmentReader>],
+    hybrid: &HybridQuery,
+    shared_filter: Option<&Query>,
+    analyzers: &AnalyzerRegistry,
+    sec: &SecurityContext,
+) -> QuorixResult<u64> {
+    let pushed_queries: Vec<Query> = hybrid
+        .queries
+        .iter()
+        .map(|sub| push_down_hybrid_filter(sub, shared_filter))
+        .collect();
+    let union_query = Query::Hybrid(HybridQuery {
+        queries: pushed_queries,
+        pagination_depth: None,
+        filter: None,
+        boost: 1.0,
+        name: None,
+    });
+    let mut total = 0_u64;
+    for seg in segments {
+        let (bits, _) = execute_query_to_bitset(
+            &union_query,
+            seg.as_ref(),
+            sec,
+            analyzers,
+            QueryExecOptions::default(),
+        )?;
+        total = total.saturating_add(bits.count_ones() as u64);
+    }
+    Ok(total)
 }
 
 /// Extracts a `HybridQuery` directly or when wrapped in a simple `bool.must` + `bool.filter`

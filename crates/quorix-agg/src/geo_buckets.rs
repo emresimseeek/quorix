@@ -178,44 +178,9 @@ pub fn encode_geotile(lat: f64, lon: f64, precision: u8) -> QuorixResult<String>
     Ok(format!("{precision}/{x}/{y}"))
 }
 
-/// Encodes `(lat, lon)` into a deterministic 15-hex-digit H3-format cell index (`mode=1`,
-/// `resolution=precision` in `0..=15`, `base_cell` in `0..122`) compatible with
-/// [`quorix_query::decode_geohex_bbox`].
-pub fn encode_geohex(lat: f64, lon: f64, precision: u8) -> QuorixResult<String> {
-    if precision > 15 {
-        return Err(QuorixError::IllegalArgument {
-            reason: format!("geohex precision must be in 0..=15, got {precision}"),
-        });
-    }
-    // Map (lat, lon) deterministically onto the 122 base cells via latitude bands & longitude.
-    let lat_norm = ((lat - MIN_LATITUDE) / (MAX_LATITUDE - MIN_LATITUDE)).clamp(0.0, 0.999_999);
-    let lon_norm = ((lon - MIN_LONGITUDE) / (MAX_LONGITUDE - MIN_LONGITUDE)).clamp(0.0, 0.999_999);
-    let base_cell = ((lat_norm * 121.999).floor() as u64).min(121);
-
-    // Pack hierarchical digit sequence (3 bits each for resolutions 1..=precision; unused = 7).
-    let mut digits = 0_u64;
-    let mut u = lon_norm;
-    let mut v = lat_norm;
-    for r in 0..15_u8 {
-        let d = if r < precision {
-            // Subdivide into 7-like Morton cell buckets deterministically per resolution.
-            let bx = (u * 2.0).floor() as u64;
-            let by = (v * 3.0).floor() as u64;
-            u = (u * 2.0).fract();
-            v = (v * 3.0).fract();
-            ((by * 2 + bx) % 7) & 0x7
-        } else {
-            7_u64
-        };
-        digits |= d << ((14 - r) * 3);
-    }
-
-    let mode = 1_u64 << 59;
-    let res = (u64::from(precision) & 0x0f) << 52;
-    let bc = (base_cell & 0x7f) << 45;
-    let h3_index = mode | res | bc | digits;
-    Ok(format!("{h3_index:015x}"))
-}
+/// Encodes `(lat, lon)` into its 15-hex-digit H3 cell index (`mode=1`, `resolution=precision`
+/// in `0..=15`) matching OpenSearch `geohex_grid`.
+pub use quorix_query::encode_geohex;
 
 fn format_geo_distance_key(from: Option<f64>, to: Option<f64>, custom: Option<&str>) -> String {
     if let Some(k) = custom {
@@ -611,6 +576,20 @@ mod tests {
         assert_eq!(
             compare_cells(("xcz8u", 1), ("81b2g", 1)),
             std::cmp::Ordering::Less
+        );
+    }
+
+    #[test]
+    fn encode_geohex_matches_opensearch_h3_cells() {
+        let mut cells = vec![
+            encode_geohex(10.0, 10.0, 1).expect("h3"),
+            encode_geohex(0.0, 10.0, 1).expect("h3"),
+            encode_geohex(-20.0, -30.0, 1).expect("h3"),
+        ];
+        cells.sort();
+        assert_eq!(
+            cells,
+            vec!["8158fffffffffff", "8182fffffffffff", "81a43ffffffffff"]
         );
     }
 }

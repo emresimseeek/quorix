@@ -153,11 +153,11 @@ fn simple_policy_json(default_state: &str, states_json: &str, template_json: &st
 
 #[test]
 fn ism_operations_cover_exactly_38_routes_and_all_dispatch() {
-    assert_eq!(ISM_API_OPERATIONS.len(), 38);
+    assert_eq!(ISM_API_OPERATIONS.len(), 39);
     let unique: BTreeSet<(&str, &str)> = ISM_API_OPERATIONS.iter().copied().collect();
     assert_eq!(
         unique.len(),
-        38,
+        39,
         "ISM operation table must not contain duplicates"
     );
 
@@ -176,7 +176,7 @@ fn ism_operations_cover_exactly_38_routes_and_all_dispatch() {
                 || route.path_pattern.contains("/_refresh_search_analyzers")
         })
         .count();
-    assert_eq!(ism_route_count, 38);
+    assert_eq!(ism_route_count, 39);
 
     let clock: Arc<dyn QuorixClock> = Arc::new(SimClock::new(1_700_000_000_000));
     let cluster = InMemoryIsmCluster::new(Arc::clone(&clock));
@@ -539,6 +539,7 @@ fn official_ism_stories_policy_crud_concurrency_add_explain_change_retry_remove_
     assert_eq!(
         created
             .get("policy")
+            .and_then(|p| p.get("policy"))
             .and_then(|p| p.get_str("default_state")),
         Some("hot")
     );

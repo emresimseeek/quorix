@@ -1,5 +1,6 @@
 //! Integration tests of `quorix-ml`: one program, one module per topic.
 
+mod connector_client_config;
 mod local_inference;
 mod microbatch_scheduler;
 mod ml_service_routing;

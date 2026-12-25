@@ -215,11 +215,22 @@ async fn all_8_sm_routes_work_over_http() {
     let body = br#"{"description":"nightly","enabled":true,"creation":{"schedule":{"interval":"1h"}},"deletion":{"condition":{"max_count":5,"min_count":1,"max_age":"7d"}},"snapshot_config":{"repository":"myrepo","indices":"*"}}"#;
 
     // 1. POST /_plugins/_sm/policies/{name}
-    let (st, _) = send(addr, Method::POST, "/_plugins/_sm/policies/nightly", body).await;
+    let (st, created_body) = send(addr, Method::POST, "/_plugins/_sm/policies/nightly", body).await;
     assert_eq!(st, StatusCode::CREATED);
+    let created: Value = serde_json::from_slice(&created_body).expect("json");
+    let seq_no = created["_seq_no"].as_u64().expect("seq_no");
+    let primary_term = created["_primary_term"].as_u64().expect("primary_term");
 
     // 2. PUT /_plugins/_sm/policies/{name}
-    let (st, _) = send(addr, Method::PUT, "/_plugins/_sm/policies/nightly", body).await;
+    let (st, _) = send(
+        addr,
+        Method::PUT,
+        &format!(
+            "/_plugins/_sm/policies/nightly?if_seq_no={seq_no}&if_primary_term={primary_term}"
+        ),
+        body,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
 
     // 3. GET /_plugins/_sm/policies

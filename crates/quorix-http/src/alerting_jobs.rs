@@ -154,21 +154,18 @@ pub(crate) fn is_leader(engine: &SingleNodeEngine) -> bool {
         .is_some_and(|manager| manager == cluster.local_node_id())
 }
 
-/// The permissions a job runs with: those that the roles of its creator give now. The handle that
-/// the creator carries shows the permissions at the time the job was made, and a creator restored
-/// from durable state has none, so it is built anew for every run.
+/// Permissions used when a stored detector has no creator recorded.
+pub(crate) fn missing_creator_security(engine: &SingleNodeEngine) -> SecurityContext {
+    crate::job_user::missing_creator_security(engine)
+}
+
+/// The permissions a job runs with: resolved from the current security configuration using the
+/// creator's identity, backend roles, and attributes.
 pub(crate) fn job_security(
     engine: &SingleNodeEngine,
     creator: &SecurityContext,
 ) -> SecurityContext {
-    if creator.principal.username.is_empty() {
-        return creator.clone();
-    }
-    let identity = quorix_security::UserIdentity::new(creator.principal.username.clone());
-    let access = engine
-        .security_config_store()
-        .access_for(identity, &creator.principal.roles);
-    creator.clone().with_access(access)
+    crate::job_user::resolve_security(engine, creator)
 }
 
 /// Runs a search for a job and returns the response: in process when this node holds the
@@ -868,5 +865,106 @@ fn json_to_def(
             }
             Ok(target)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quorix_common::{Principal, Tenant};
+    use serde_json::json;
+
+    #[test]
+    fn job_security_resolves_current_identity() {
+        let engine = SingleNodeEngine::new().expect("engine");
+        let store = engine.security_config_store();
+        store
+            .upsert_resource(
+                "roles",
+                "team_reader",
+                json!({
+                    "cluster_permissions": [],
+                    "index_permissions": [{
+                        "index_patterns": ["logs-*"],
+                        "allowed_actions": ["indices:data/read/*"],
+                        "dls": "{\"term\":{\"dept\":\"${attr.dept}\"}}",
+                    }],
+                }),
+                "system",
+            )
+            .expect("role");
+        store
+            .upsert_resource(
+                "rolesmapping",
+                "team_reader",
+                json!({"backend_roles": ["team_a"]}),
+                "system",
+            )
+            .expect("mapping");
+        store
+            .upsert_resource(
+                "internalusers",
+                "alice",
+                json!({
+                    "password": "Pass-word-123!",
+                    "backend_roles": ["team_a"],
+                    "attributes": {"dept": "sales"},
+                }),
+                "system",
+            )
+            .expect("user");
+
+        // Stored creator with only username resolves current backend roles and attributes.
+        let stored = SecurityContext::new(Principal::new("alice"), Tenant::Global, 1);
+        let resolved = job_security(&engine, &stored);
+        assert_eq!(resolved.principal.roles, vec!["team_reader"]);
+        assert_eq!(resolved.principal.backend_roles, vec!["team_a"]);
+        assert_eq!(
+            resolved
+                .principal
+                .attributes
+                .get("dept")
+                .map(String::as_str),
+            Some("sales")
+        );
+        let narrowed = resolved.for_index(&["logs-1"]);
+        let dls = format!("{:?}", narrowed.dls);
+        assert!(dls.contains("sales"), "dls={dls}");
+
+        // Stored record without username does not gain access when users exist.
+        let empty = SecurityContext::new(Principal::anonymous(), Tenant::Global, 0);
+        let denied_empty = job_security(&engine, &empty);
+        assert!(denied_empty.principal.roles.is_empty());
+        assert!(!denied_empty.allows_index("indices:data/read/search", &["logs-1"]));
+        assert!(
+            !missing_creator_security(&engine)
+                .allows_index("indices:data/read/search", &["logs-1"])
+        );
+
+        // Removing the backend role drops access even when the stored context had the role.
+        let with_old_role = SecurityContext::new(
+            Principal::new("alice").with_roles(vec!["team_reader".to_owned()]),
+            Tenant::Global,
+            1,
+        );
+        store
+            .upsert_resource(
+                "internalusers",
+                "alice",
+                json!({"password": "Pass-word-123!", "backend_roles": []}),
+                "system",
+            )
+            .expect("update user");
+        let updated = job_security(&engine, &with_old_role);
+        assert!(updated.principal.roles.is_empty());
+        assert!(!updated.allows_index("indices:data/read/search", &["logs-1"]));
+
+        // Removing the user drops access.
+        store
+            .delete_resource("internalusers", "alice", "system")
+            .expect("delete user");
+        let deleted = job_security(&engine, &with_old_role);
+        assert!(deleted.principal.roles.is_empty());
+        assert!(!deleted.allows_index("indices:data/read/search", &["logs-1"]));
     }
 }

@@ -312,14 +312,13 @@ pub(crate) fn compile_template(
 ) -> Result<CompiledTemplate, TemplateError> {
     let (source, content_type) = match script_type {
         ScriptType::Stored => {
-            let record =
-                engine
-                    .get_stored_script(script)
-                    .ok_or_else(|| QuorixError::ResourceNotFound {
-                        resource_type: "script".to_owned(),
-                        resource_id: script.to_owned(),
-                        reason: format!("unable to find script [{script}] in cluster state"),
-                    })?;
+            let record = engine.try_get_stored_script(script)?.ok_or_else(|| {
+                QuorixError::ResourceNotFound {
+                    resource_type: "script".to_owned(),
+                    resource_id: script.to_owned(),
+                    reason: format!("unable to find script [{script}] in cluster state"),
+                }
+            })?;
             if record.lang != MUSTACHE {
                 return Err(QuorixError::IllegalArgument {
                     reason: "script context [template] not supported".to_owned(),

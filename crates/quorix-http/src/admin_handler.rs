@@ -3167,7 +3167,7 @@ impl<F: HttpHandler> HttpHandler for AdminHttpHandler<F> {
                         };
                     }
                     if let Some(res) =
-                        crate::ml_handler::dispatch_ml(&self.engine, &self.info, &ctx)
+                        crate::ml_handler::dispatch_ml_async(&self.engine, &self.info, &ctx).await
                     {
                         return match res {
                             Ok(resp) => resp,
@@ -3328,6 +3328,10 @@ impl UnifiedHttpHandler {
 }
 
 impl HttpHandler for UnifiedHttpHandler {
+    fn bind_http_security(&self, state: Arc<crate::security_gate::HttpSecurityState>) {
+        self.engine().set_http_security_state(state);
+    }
+
     fn handle(&self, mut ctx: HttpRequestContext) -> BoxFuture<'_, Resp> {
         Box::pin(async move {
             if let Err(denied) = crate::access::authorize(self.engine(), &mut ctx) {

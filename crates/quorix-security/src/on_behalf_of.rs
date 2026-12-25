@@ -207,6 +207,8 @@ pub struct VerifiedToken {
     pub roles: Vec<String>,
     /// The subject was an internal user when the token was issued.
     pub internal_user: bool,
+    /// Expiration timestamp (seconds since the epoch).
+    pub exp: u64,
 }
 
 /// Checks signature, validity window, issuer, subject, audience and roles of `token`.
@@ -238,7 +240,8 @@ pub fn verify(
     .ok()?;
     let claims: Value = serde_json::from_slice(&base64url_decode(payload).ok()?).ok()?;
     let seconds = |name: &str| claims.get(name).and_then(Value::as_u64);
-    if now_secs >= seconds("exp")? || seconds("nbf").is_some_and(|nbf| now_secs < nbf) {
+    let exp = seconds("exp")?;
+    if now_secs >= exp || seconds("nbf").is_some_and(|nbf| now_secs < nbf) {
         return None;
     }
     if claims.get("iss").and_then(Value::as_str) != Some(issuer) {
@@ -270,6 +273,7 @@ pub fn verify(
         subject: subject.to_owned(),
         roles,
         internal_user: claims.get(INTERNAL_USER_CLAIM) == Some(&Value::Bool(true)),
+        exp,
     })
 }
 

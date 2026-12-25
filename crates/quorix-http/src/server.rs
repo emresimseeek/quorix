@@ -454,11 +454,18 @@ impl HttpRequestContext {
 
 /// Application handler invoked for every routed HTTP request.
 pub trait HttpHandler: Send + Sync + 'static {
+    /// Attaches the live HTTP security state to this handler when the server starts.
+    fn bind_http_security(&self, _state: Arc<crate::security_gate::HttpSecurityState>) {}
+
     /// Processes a routed request and returns an HTTP response.
     fn handle(&self, ctx: HttpRequestContext) -> BoxFuture<'_, Response<FullBytesBody>>;
 }
 
 impl<H: HttpHandler + ?Sized> HttpHandler for Arc<H> {
+    fn bind_http_security(&self, state: Arc<crate::security_gate::HttpSecurityState>) {
+        (**self).bind_http_security(state);
+    }
+
     fn handle(&self, ctx: HttpRequestContext) -> BoxFuture<'_, Response<FullBytesBody>> {
         (**self).handle(ctx)
     }
@@ -1521,6 +1528,7 @@ impl QuorixHttpServer {
         let ssl_state = self.ssl_state;
         let tls_handshake_timeout = config.tls_handshake_timeout;
         let security = self.security;
+        handler.bind_http_security(Arc::new(security.clone()));
         let security_freshness_guard = self.security_freshness_guard;
         let observability = self.observability;
 

@@ -148,6 +148,7 @@ fn tokens_round_trip_with_and_without_encrypted_roles() {
                 subject: "alice".to_owned(),
                 roles: vec!["readall".to_owned(), "logstash".to_owned()],
                 internal_user: false,
+                exp: 1_300,
             }
         );
     }

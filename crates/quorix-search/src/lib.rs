@@ -76,7 +76,7 @@ pub use percolator::{
 };
 pub use pipeline::{
     PhaseResultsProcessor, PipelineExecutionTelemetry, PipelineStage, ProcessorCommon,
-    ProcessorTelemetry, RequestProcessor, ResponseProcessor, SearchPipelineDefinition,
+    ProcessorTelemetry, RequestProcessor, RerankKind, ResponseProcessor, SearchPipelineDefinition,
 };
 pub use pit::{
     CreatePitResponse, DeletePitEntry, DeletePitRequest, DeletePitResponse, ListAllPitsResponse,

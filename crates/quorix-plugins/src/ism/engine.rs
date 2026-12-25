@@ -1060,6 +1060,8 @@ pub struct PutPolicyResult {
 pub struct FailedIndex {
     /// Index name.
     pub index_name: String,
+    /// Stable index UUID when available.
+    pub index_uuid: Option<String>,
     /// Failure reason.
     pub reason: String,
 }
@@ -1077,9 +1079,19 @@ pub struct BatchResult {
 
 impl BatchResult {
     fn push_failure(&mut self, index_name: impl Into<String>, reason: impl Into<String>) {
+        self.push_failure_with_uuid(index_name, None, reason);
+    }
+
+    fn push_failure_with_uuid(
+        &mut self,
+        index_name: impl Into<String>,
+        index_uuid: Option<String>,
+        reason: impl Into<String>,
+    ) {
         self.failures = true;
         self.failed_indices.push(FailedIndex {
             index_name: index_name.into(),
+            index_uuid: index_uuid.filter(|u| !u.is_empty()),
             reason: reason.into(),
         });
     }
@@ -1101,6 +1113,9 @@ impl BatchResult {
                     .map(|failure| {
                         let mut item = JsonValue::object();
                         item.insert("index_name", JsonValue::string(&failure.index_name));
+                        if let Some(uuid) = &failure.index_uuid {
+                            item.insert("index_uuid", JsonValue::string(uuid));
+                        }
                         item.insert("reason", JsonValue::string(&failure.reason));
                         item
                     })
@@ -1295,6 +1310,9 @@ impl ManagedIndex {
 #[derive(Default)]
 struct EngineState {
     policies: BTreeMap<String, IsmPolicy>,
+    /// Raw entries for policies that could not be parsed by this version; kept unchanged for
+    /// replication and re-export.
+    unreadable_policies: BTreeMap<String, (JsonValue, String)>,
     /// The user who created or last changed each policy.
     policy_users: BTreeMap<String, JobUser>,
     managed: BTreeMap<String, ManagedIndex>,
@@ -1439,7 +1457,8 @@ impl IsmEngine {
     #[must_use]
     pub fn export_state(&self) -> String {
         let state = self.lock_state();
-        let mut policies = Vec::with_capacity(state.policies.len());
+        let mut policies =
+            Vec::with_capacity(state.policies.len() + state.unreadable_policies.len());
         for policy in state.policies.values() {
             let mut entry = JsonValue::object();
             entry.insert("seq_no", JsonValue::u64(policy.seq_no));
@@ -1450,6 +1469,9 @@ impl IsmEngine {
             }
             policies.push(entry);
         }
+        for (raw_entry, _) in state.unreadable_policies.values() {
+            policies.push(raw_entry.clone());
+        }
         let managed: Vec<JsonValue> = state.managed.values().map(ManagedIndex::to_json).collect();
         let mut root = JsonValue::object();
         root.insert("policies", JsonValue::Array(policies));
@@ -1458,24 +1480,40 @@ impl IsmEngine {
     }
 
     /// Replaces all policies and managed indices with state produced by
-    /// [`Self::export_state`]. Nothing is changed when the input is invalid.
+    /// [`Self::export_state`]. Nothing is changed when the input envelope itself is invalid;
+    /// individual unreadable policy entries are kept raw and logged as warnings.
     pub fn import_state(&self, raw: &str) -> Result<(), String> {
         let root = parse_json(raw)?;
         let mut policies = BTreeMap::new();
+        let mut unreadable_policies = BTreeMap::new();
         let mut policy_users = BTreeMap::new();
-        for entry in root
+        for (idx, entry) in root
             .get("policies")
             .and_then(JsonValue::as_array)
             .ok_or("missing [policies]")?
+            .iter()
+            .enumerate()
         {
             let doc = entry.get("policy").ok_or("policy entry without [policy]")?;
-            let mut policy = IsmPolicy::from_json_with_id(doc, None, 0)?;
-            policy.seq_no = entry.get_u64("seq_no").unwrap_or(0);
-            policy.primary_term = entry.get_u64("primary_term").unwrap_or(1);
-            if let Some(user) = entry.get_str("user").and_then(JobUser::from_text) {
-                policy_users.insert(policy.policy_id.clone(), user);
+            match IsmPolicy::from_json_with_id(doc, None, 0) {
+                Ok(mut policy) => {
+                    policy.seq_no = entry.get_u64("seq_no").unwrap_or(0);
+                    policy.primary_term = entry.get_u64("primary_term").unwrap_or(1);
+                    if let Some(user) = entry.get_str("user").and_then(JobUser::from_text) {
+                        policy_users.insert(policy.policy_id.clone(), user);
+                    }
+                    policies.insert(policy.policy_id.clone(), policy);
+                }
+                Err(err) => {
+                    let id = doc
+                        .get_str("policy_id")
+                        .map_or_else(|| format!("__unreadable_{idx}"), str::to_owned);
+                    eprintln!(
+                        "quorix: warning: ISM policy [{id}] cannot be read by this version and was kept raw: {err}"
+                    );
+                    unreadable_policies.insert(id, (entry.clone(), err));
+                }
             }
-            policies.insert(policy.policy_id.clone(), policy);
         }
         let mut managed = BTreeMap::new();
         for entry in root
@@ -1488,9 +1526,28 @@ impl IsmEngine {
         }
         let mut state = self.lock_state();
         state.policies = policies;
+        state.unreadable_policies = unreadable_policies;
         state.policy_users = policy_users;
         state.managed = managed;
         Ok(())
+    }
+
+    /// Returns the parse error if `policy_id` was preserved raw because this version cannot read it.
+    #[must_use]
+    pub fn unreadable_policy_error(&self, policy_id: &str) -> Option<String> {
+        self.lock_state()
+            .unreadable_policies
+            .get(policy_id)
+            .map(|(_, err)| err.clone())
+    }
+
+    /// Removes an unreadable raw policy entry if present.
+    #[must_use]
+    pub fn remove_unreadable_policy(&self, policy_id: &str) -> bool {
+        self.lock_state()
+            .unreadable_policies
+            .remove(policy_id)
+            .is_some()
     }
 
     /// Returns all policies sorted by policy id.
@@ -1589,29 +1646,18 @@ impl IsmEngine {
         let existing = state.policies.get(id).cloned();
         let created = existing.is_none();
         if let Some(existing) = &existing {
-            if let Some(seq) = if_seq_no
-                && seq != existing.seq_no
-            {
+            let conflict_seq = if_seq_no.is_some_and(|seq| seq != existing.seq_no);
+            let conflict_term = if_primary_term.is_some_and(|term| term != existing.primary_term);
+            if conflict_seq || conflict_term {
+                let req_seq = if_seq_no.unwrap_or(existing.seq_no);
+                let req_term = if_primary_term.unwrap_or(existing.primary_term);
                 return Err(QuorixError::VersionConflict {
                     index: ".opendistro-ism-config".to_owned(),
-                    index_uuid: None,
-                    shard: None,
+                    index_uuid: Some("_na_".to_owned()),
+                    shard: Some(quorix_common::ShardId::new(0)),
                     reason: format!(
-                        "policy [{id}]: version conflict, required seqNo [{seq}], current seqNo [{}]",
-                        existing.seq_no
-                    ),
-                });
-            }
-            if let Some(term) = if_primary_term
-                && term != existing.primary_term
-            {
-                return Err(QuorixError::VersionConflict {
-                    index: ".opendistro-ism-config".to_owned(),
-                    index_uuid: None,
-                    shard: None,
-                    reason: format!(
-                        "policy [{id}]: version conflict, required primary term [{term}], current primary term [{}]",
-                        existing.primary_term
+                        "[{id}]: version conflict, required seqNo [{req_seq}], primary term [{req_term}]. current document has seqNo [{}] and primary term [{}]",
+                        existing.seq_no, existing.primary_term
                     ),
                 });
             }
@@ -1622,6 +1668,7 @@ impl IsmEngine {
             policy.primary_term = 1;
         }
         policy.last_updated_time_ms = now;
+        state.unreadable_policies.remove(id);
         state.policies.insert(id.to_owned(), policy.clone());
         match user {
             Some(user) => {
@@ -1727,6 +1774,7 @@ impl IsmEngine {
             }
             return result;
         };
+        let native = self.is_native();
         let now = self.clock.now_unix_ms();
         for index in indices {
             if let Some(sec) = requester
@@ -1735,21 +1783,23 @@ impl IsmEngine {
                 continue;
             }
             let Some(metrics) = self.backend.metrics(index) else {
-                result.push_failure(index.clone(), "index not found");
+                if !native {
+                    result.push_failure(index.clone(), "index not found");
+                }
                 continue;
             };
+            let uuid = (!metrics.index_uuid.is_empty()).then(|| metrics.index_uuid.clone());
             if metrics.deleted {
-                result.push_failure(index.clone(), "index is deleted");
+                if !native {
+                    result.push_failure_with_uuid(index.clone(), uuid, "index is deleted");
+                }
                 continue;
             }
             if state.managed.contains_key(index) {
-                let existing_policy = state
-                    .managed
-                    .get(index)
-                    .map_or("unknown", |managed| managed.policy_id.as_str());
-                result.push_failure(
+                result.push_failure_with_uuid(
                     index.clone(),
-                    format!("index is already managed by policy [{existing_policy}]"),
+                    uuid,
+                    "This index already has a policy, use the update policy API to update index policies",
                 );
                 continue;
             }
@@ -1762,8 +1812,9 @@ impl IsmEngine {
                 .values()
                 .any(|managed| managed.target_index == target)
             {
-                result.push_failure(
+                result.push_failure_with_uuid(
                     index.clone(),
+                    uuid,
                     format!("index target [{target}] is already managed by another entry"),
                 );
                 continue;
@@ -1791,7 +1842,16 @@ impl IsmEngine {
             if state.managed.remove(index).is_some() {
                 result.updated_indices += 1;
             } else {
-                result.push_failure(index.clone(), "index is not managed by a policy");
+                let uuid = self
+                    .backend
+                    .metrics(index)
+                    .map(|m| m.index_uuid)
+                    .filter(|u| !u.is_empty());
+                result.push_failure_with_uuid(
+                    index.clone(),
+                    uuid,
+                    "This index does not have a policy to remove",
+                );
             }
         }
         result
@@ -1842,7 +1902,16 @@ impl IsmEngine {
             }
             for index in indices {
                 let Some(managed) = state.managed.get(index).cloned() else {
-                    result.push_failure(index.clone(), "index is not managed by a policy");
+                    let uuid = self
+                        .backend
+                        .metrics(index)
+                        .map(|m| m.index_uuid)
+                        .filter(|u| !u.is_empty());
+                    result.push_failure_with_uuid(
+                        index.clone(),
+                        uuid,
+                        "This index is not being managed",
+                    );
                     continue;
                 };
                 if !request.include.is_empty()
@@ -1894,20 +1963,37 @@ impl IsmEngine {
         let mut state = self.lock_state();
         let mut result = BatchResult::default();
         for index in indices {
+            let uuid = self
+                .backend
+                .metrics(index)
+                .map(|m| m.index_uuid)
+                .filter(|u| !u.is_empty());
             let Some(managed) = state.managed.get_mut(index) else {
-                result.push_failure(index.clone(), "index is not managed by a policy");
+                result.push_failure_with_uuid(
+                    index.clone(),
+                    uuid,
+                    "This index is not being managed.",
+                );
                 continue;
             };
             if native {
                 if managed.rt.retry() {
                     result.updated_indices += 1;
                 } else {
-                    result.push_failure(index.clone(), "index is not in a failed state");
+                    result.push_failure_with_uuid(
+                        index.clone(),
+                        uuid,
+                        "This index has no metadata information",
+                    );
                 }
                 continue;
             }
             if !managed.failed {
-                result.push_failure(index.clone(), "index is not in a failed state");
+                result.push_failure_with_uuid(
+                    index.clone(),
+                    uuid,
+                    "index is not in a failed state",
+                );
                 continue;
             }
             managed.failed = false;

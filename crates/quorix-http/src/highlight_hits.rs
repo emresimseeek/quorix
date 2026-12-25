@@ -278,6 +278,11 @@ pub(crate) fn compute_highlights(
         let copied = meta.as_deref().map(copy_to_sources).unwrap_or_default();
         let mut loaded: BTreeMap<&str, Vec<String>> = BTreeMap::new();
         for field in expanded.fields.keys() {
+            if expanded.resolve_for_field(field).highlight_type
+                == quorix_query::HighlightType::Semantic
+            {
+                continue;
+            }
             let located = mapped(field);
             let in_source = is_derived(field);
             if !source_enabled && !in_source && !located.as_ref().is_some_and(|l| l.mapping.stored)
@@ -325,6 +330,9 @@ pub(crate) fn compute_highlights(
         for (field, values) in &loaded {
             let cfg = expanded.resolve_for_field(field);
             let kind = cfg.highlight_type;
+            if kind == quorix_query::HighlightType::Semantic {
+                continue;
+            }
             let analyzes = matches!(
                 kind,
                 quorix_query::HighlightType::Plain | quorix_query::HighlightType::Unified

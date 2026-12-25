@@ -14,7 +14,7 @@
   <img alt="Rust 1.100.1" src="https://img.shields.io/badge/rust-1.100.1-orange">
 </p>
 
-> **Latest release: [1.0.7](CHANGELOG.md).** Quorix runs alone or as a [cluster](deploy/README.md) of several nodes. Read the
+> **Latest release: [1.0.8](CHANGELOG.md).** Quorix runs alone or as a [cluster](deploy/README.md) of several nodes. Read the
 > [known differences](CHANGELOG.md#known-differences) from OpenSearch before you move an application to it.
 
 Quorix is a from-scratch Rust implementation of the OpenSearch 3.10.1 REST API. It runs as one native binary
@@ -32,7 +32,7 @@ without a JVM, stores data in its own segment format, and aims to work with exis
 ## Quickstart
 
 ```bash
-docker run -d --name quorix -p 127.0.0.1:9200:9200 -v quorix-data:/var/lib/quorix/data ghcr.io/emresimseeek/quorix:1.0.7
+docker run -d --name quorix -p 127.0.0.1:9200:9200 -v quorix-data:/var/lib/quorix/data ghcr.io/emresimseeek/quorix:1.0.8
 
 curl -s localhost:9200/
 curl -s -XPOST 'localhost:9200/books/_doc/1?refresh=true' -H 'Content-Type: application/json' -d '{"title":"Rust search"}'
@@ -40,7 +40,7 @@ curl -s localhost:9200/books/_search -H 'Content-Type: application/json' -d '{"q
 ```
 
 The image is for x86_64 and arm64. Each [release](https://github.com/emresimseeek/quorix/releases) also has Linux
-binaries with checksums. To build the image yourself: `docker build -f docker/Dockerfile -t quorix:1.0.7 .`
+binaries with checksums. To build the image yourself: `docker build -f docker/Dockerfile -t quorix:1.0.8 .`
 
 Security is off by default: publish on `127.0.0.1` only. To require login add `-e plugins.security.disabled=false
 -e QUORIX_INITIAL_ADMIN_PASSWORD=<password>` plus TLS (`http.tls.cert`, `http.tls.key`); the first user is `admin`.
@@ -76,8 +76,8 @@ Answers are compared with a real OpenSearch 3.10.1 node before each release. The
   `ChoiceFormat`, `MessageFormat`, `Currency`, `Formatter`, `DateTimeFormatterBuilder`, `ZoneRules`, `Spliterator`,
   `Character.UnicodeBlock`, `Character.UnicodeScript`, `StackTraceElement`, and calendars other than ISO; texts of dates and
   numbers know the English names and the signs of common locales
-- remote models are registered but not called yet, so `semantic` fields, embedding processors and `neural` queries do not work with a real model; `knn` with your own vectors does
-- searches over remote clusters (`remote:index`) do not support `scroll`, a point in time and `collapse`
+- machine learning models are called over remote connectors; models on the node itself, training, tools and agents are not supported; `neural_sparse` needs such a model or `query_tokens`
+- searches over remote clusters (`remote:index`) support `scroll`, point in time (with `search_after`) and `collapse` (including `inner_hits`) over HTTP(S) against Quorix 1.0.4+ and OpenSearch 3.10.1; `_shard_doc` sort is refused across more than one cluster, `GET/DELETE /_search/point_in_time/_all` operates on local contexts only, and an idle remote scroll context can expire if one cluster dominates consecutive pages longer than the `scroll` keep-alive
 
 Please report differences with the [compatibility label](https://github.com/emresimseeek/quorix/issues?q=label%3Acompatibility).
 

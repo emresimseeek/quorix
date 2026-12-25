@@ -63,14 +63,14 @@ pub async fn dispatch_core_extra(
         "asynchronous_search.stats" => Some(crate::async_search::stats(engine, cluster_name)),
 
         // Scroll API (6 ops)
-        "scroll" => Some(op_scroll(engine, ctx)),
-        "clear_scroll" => Some(op_clear_scroll(engine, ctx)),
+        "scroll" => Some(op_scroll(engine, ctx).await),
+        "clear_scroll" => Some(op_clear_scroll(engine, ctx).await),
 
         // Point-in-Time API (4 ops)
-        "create_pit" => Some(op_create_pit(engine, ctx)),
-        "delete_pit" => Some(op_delete_pit(engine, ctx)),
+        "create_pit" => Some(op_create_pit(engine, ctx).await),
+        "delete_pit" => Some(op_delete_pit(engine, ctx).await),
         "get_all_pits" => Some(op_get_all_pits(engine)),
-        "delete_all_pits" => Some(op_delete_all_pits(engine)),
+        "delete_all_pits" => Some(op_delete_all_pits(engine, ctx).await),
 
         // Search Shards API (4 ops)
         "search_shards" => Some(op_search_shards(engine, ctx)),
@@ -212,7 +212,7 @@ fn validation_failed(what: &str) -> QuorixError {
     }
 }
 
-fn op_scroll(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
+async fn op_scroll(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
     let body = context_body(ctx, "scroll_id", true)?;
     // A body value replaces the one of the URL.
     let scroll_id = body
@@ -224,6 +224,44 @@ fn op_scroll(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> Quorix
         .keep_alive
         .or_else(|| ctx.query.extra.get("scroll").cloned());
     let sec = ctx.security_context.clone();
+    if crate::cross_cursor::is_cross(&scroll_id)
+        && let Some(cursor) =
+            crate::remote_clusters::decode_cross_pit_for_access(engine, &scroll_id)
+    {
+        let eng = Arc::clone(engine);
+        let sec_for_local = sec.clone();
+        let out = crate::remote_clusters::execute_scroll_page_with_local(
+            engine,
+            &scroll_id,
+            &cursor,
+            keep_alive.as_deref(),
+            &sec,
+            move |local_id, ka| {
+                let eng = Arc::clone(&eng);
+                let sec_for_local = sec_for_local.clone();
+                async move {
+                    blocking(move || {
+                        let mut out = Vec::with_capacity(4096);
+                        crate::core_handler::run_scroll(
+                            &eng,
+                            &local_id,
+                            ka.as_deref(),
+                            &sec_for_local,
+                            &mut out,
+                        )?;
+                        if ka.is_none() {
+                            eng.clear_scroll_ids(std::slice::from_ref(&local_id), &sec_for_local)?;
+                        }
+                        Ok(out)
+                    })
+                    .await
+                }
+            },
+            None,
+        )
+        .await?;
+        return Ok(json_response(StatusCode::OK, out));
+    }
     let mut out = Vec::with_capacity(4096);
     match crate::core_handler::run_scroll(engine, &scroll_id, keep_alive.as_deref(), &sec, &mut out)
     {
@@ -245,7 +283,10 @@ fn op_scroll(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> Quorix
     }
 }
 
-fn op_clear_scroll(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
+async fn op_clear_scroll(
+    engine: &Arc<SingleNodeEngine>,
+    ctx: &HttpRequestContext,
+) -> QuorixResult<Resp> {
     let sec = ctx.security_context.clone();
     // A body replaces the id of the URL.
     let ids = context_body(ctx, "scroll_id", false)?
@@ -261,11 +302,89 @@ fn op_clear_scroll(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> 
     if ids.is_empty() {
         return Err(validation_failed("no scroll ids specified"));
     }
-    let out = if ids.iter().any(|id| id == "_all") {
-        engine.clear_all_scroll_ids()
-    } else {
-        engine.clear_scroll_ids(&ids, &sec)?
-    };
+    if ids.iter().any(|id| id == "_all") {
+        let drained = if engine.is_security_enforced() {
+            let allow_all = sec.allows_cluster("*");
+            let owner = crate::remote_search::ContextOwner {
+                user: &sec.principal.username,
+                tenant: &sec.tenant,
+                security_epoch: sec.security_epoch,
+                node: "",
+            };
+            engine.remote_scroll_contexts().take_all_authorized(
+                owner,
+                allow_all,
+                std::time::Instant::now(),
+                "scroll",
+            )?
+        } else {
+            engine.remote_scroll_contexts().take_all()
+        };
+        let (remote_ok, remote_freed) =
+            crate::remote_clusters::close_drained_scroll_states(engine, drained).await;
+        let out = engine.clear_all_scroll_ids();
+        let num_freed = (out.num_freed as u64).saturating_add(remote_freed);
+        let status = if num_freed > 0 {
+            StatusCode::OK
+        } else {
+            StatusCode::NOT_FOUND
+        };
+        return json_ok(
+            status,
+            json!({ "succeeded": out.succeeded && remote_ok, "num_freed": num_freed }),
+        );
+    }
+    let has_remote = ids.iter().any(|id| {
+        crate::cross_cursor::is_cross(id)
+            && crate::remote_clusters::decode_cross_pit_for_access(engine, id).is_some()
+    });
+    if has_remote {
+        let mut succeeded = true;
+        let mut num_freed = 0u64;
+        let mut saw_missing = false;
+        for id in &ids {
+            if crate::cross_cursor::is_cross(id)
+                && let Some(cursor) =
+                    crate::remote_clusters::decode_cross_pit_for_access(engine, id)
+            {
+                let eng = Arc::clone(engine);
+                let sec_for_local = sec.clone();
+                let (ok, n, miss) = crate::remote_clusters::clear_remote_scroll_with_local(
+                    engine,
+                    id,
+                    &cursor,
+                    &sec,
+                    move |local_id| async move {
+                        match eng.clear_scroll_ids(&[local_id], &sec_for_local) {
+                            Ok(out) => (out.succeeded, out.num_freed as u64, out.num_freed == 0),
+                            Err(_) => (false, 0, false),
+                        }
+                    },
+                )
+                .await?;
+                succeeded &= ok;
+                num_freed = num_freed.saturating_add(n);
+                saw_missing |= miss;
+            } else {
+                let out = engine.clear_scroll_ids(std::slice::from_ref(id), &sec)?;
+                succeeded &= out.succeeded;
+                num_freed = num_freed.saturating_add(out.num_freed as u64);
+                saw_missing |= out.num_freed == 0;
+            }
+        }
+        let status = if num_freed == 0 && saw_missing {
+            StatusCode::NOT_FOUND
+        } else if num_freed > 0 {
+            StatusCode::OK
+        } else {
+            StatusCode::NOT_FOUND
+        };
+        return json_ok(
+            status,
+            json!({ "succeeded": succeeded, "num_freed": num_freed }),
+        );
+    }
+    let out = engine.clear_scroll_ids(&ids, &sec)?;
     // Nothing freed answers 404, like OpenSearch.
     let status = if out.num_freed > 0 {
         StatusCode::OK
@@ -278,7 +397,10 @@ fn op_clear_scroll(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> 
     )
 }
 
-fn op_create_pit(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
+async fn op_create_pit(
+    engine: &Arc<SingleNodeEngine>,
+    ctx: &HttpRequestContext,
+) -> QuorixResult<Resp> {
     let body = parse_body_json(ctx);
     let keep_alive = ctx
         .query
@@ -296,9 +418,56 @@ fn op_create_pit(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> Qu
     crate::keep_alive_limit::check_pit_keep_alive(engine, &keep_alive)?;
     let index = ctx.matched.param("index").map(str::to_owned);
     if crate::remote_clusters::has_remote_target(index.as_deref()) {
-        return Err(QuorixError::IllegalArgument {
-            reason: "[pit] is not supported over remote clusters".to_owned(),
-        });
+        let ignore = ctx
+            .query
+            .extra
+            .get("ignore_unavailable")
+            .is_some_and(|v| v != "false");
+        let allow = ctx
+            .query
+            .extra
+            .get("allow_no_indices")
+            .is_none_or(|v| v != "false");
+        let split = crate::remote_clusters::split_targets(
+            engine.remote_clusters(),
+            index.as_deref(),
+            ignore,
+            allow,
+        )?;
+        let eng = Arc::clone(engine);
+        let sec = ctx.security_context.clone();
+        let sec_for_local = sec.clone();
+        let keep_for_local = keep_alive.clone();
+        let out = crate::remote_clusters::execute_create_pit_with_local(
+            engine,
+            &split,
+            &ctx.effective_body,
+            &ctx.query.extra,
+            &sec,
+            move |local_expr, _body, _params| async move {
+                let resolved = eng.resolve_search_targets(local_expr.as_deref(), false, false)?;
+                if resolved.indices.is_empty() {
+                    return Err(QuorixError::IndexNotFound {
+                        index: local_expr.unwrap_or_else(|| "_all".to_owned()),
+                        index_uuid: Some("_na_".to_owned()),
+                    });
+                }
+                let total = u64::from(eng.shard_total_of(&resolved));
+                let out = eng.create_pit_snapshot(resolved, &keep_for_local, &sec_for_local)?;
+                serde_json::to_vec(&json!({
+                    "pit_id": out.pit_id,
+                    "_shards": { "total": total, "successful": total, "skipped": 0, "failed": 0 },
+                    "creation_time": out.creation_time
+                }))
+                .map_err(|err| QuorixError::Internal {
+                    reason: format!("failed to serialize local create_pit response: {err}"),
+                    caused_by: None,
+                })
+            },
+            None,
+        )
+        .await?;
+        return Ok(json_response(StatusCode::OK, out));
     }
     let mut resolved = engine.resolve_search_targets(index.as_deref(), false, false)?;
     if let Some(filters) = crate::core_handler::decode_header_filters(engine, &ctx.headers)? {
@@ -346,17 +515,49 @@ fn op_create_pit(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> Qu
     )
 }
 
-fn op_delete_pit(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
+async fn op_delete_pit(
+    engine: &Arc<SingleNodeEngine>,
+    ctx: &HttpRequestContext,
+) -> QuorixResult<Resp> {
     let ids = pit_ids_of(ctx)?;
     if ids.is_empty() {
         return Err(validation_failed("no pit ids specified"));
     }
-    if ids.is_empty() {
-        return Err(QuorixError::IllegalArgument {
-            reason: "Validation Failed: 1: pit ids are missing;".to_owned(),
-        });
-    }
     let sec = ctx.security_context.clone();
+    let has_remote = ids.iter().any(|id| {
+        crate::cross_cursor::is_cross(id)
+            && crate::remote_clusters::decode_cross_pit_for_access(engine, id).is_some()
+    });
+    if has_remote {
+        let mut pits = Vec::with_capacity(ids.len());
+        for id in &ids {
+            if crate::cross_cursor::is_cross(id)
+                && let Some(cursor) =
+                    crate::remote_clusters::decode_cross_pit_for_access(engine, id)
+            {
+                let eng = Arc::clone(engine);
+                let sec_for_local = sec.clone();
+                let ok = crate::remote_clusters::delete_remote_pit_with_local(
+                    engine,
+                    id,
+                    &cursor,
+                    &sec,
+                    move |local_id| async move {
+                        eng.delete_pit_ids(&[local_id], &sec_for_local)
+                            .is_ok_and(|out| out.pits.iter().all(|p| p.successful))
+                    },
+                )
+                .await?;
+                pits.push(json!({ "pit_id": id, "successful": ok }));
+            } else {
+                let out = engine.delete_pit_ids(std::slice::from_ref(id), &sec)?;
+                for p in out.pits {
+                    pits.push(json!({ "pit_id": p.pit_id, "successful": p.successful }));
+                }
+            }
+        }
+        return json_ok(StatusCode::OK, json!({ "pits": pits }));
+    }
     let out = engine.delete_pit_ids(&ids, &sec)?;
     let pits: Vec<Value> = out
         .pits
@@ -381,13 +582,33 @@ fn op_get_all_pits(engine: &Arc<SingleNodeEngine>) -> QuorixResult<Resp> {
     json_ok(StatusCode::OK, json!({ "pits": pits }))
 }
 
-fn op_delete_all_pits(engine: &Arc<SingleNodeEngine>) -> QuorixResult<Resp> {
+async fn op_delete_all_pits(
+    engine: &Arc<SingleNodeEngine>,
+    ctx: &HttpRequestContext,
+) -> QuorixResult<Resp> {
+    let sec = &ctx.security_context;
+    let drained = if engine.is_security_enforced() {
+        let allow_all = sec.allows_cluster("*");
+        let owner = crate::remote_search::ContextOwner {
+            user: &sec.principal.username,
+            tenant: &sec.tenant,
+            security_epoch: sec.security_epoch,
+            node: "",
+        };
+        engine.remote_pit_contexts().take_all_authorized(
+            owner,
+            allow_all,
+            std::time::Instant::now(),
+            "pit",
+        )?
+    } else {
+        engine.remote_pit_contexts().take_all()
+    };
+    let mut pits = crate::remote_clusters::close_drained_pit_states(engine, drained).await;
     let out = engine.delete_all_pit_ids();
-    let pits: Vec<Value> = out
-        .pits
-        .iter()
-        .map(|p| json!({ "pit_id": p.pit_id, "successful": p.successful }))
-        .collect();
+    for p in &out.pits {
+        pits.push(json!({ "pit_id": p.pit_id, "successful": p.successful }));
+    }
     json_ok(StatusCode::OK, json!({ "pits": pits }))
 }
 

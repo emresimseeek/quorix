@@ -370,6 +370,7 @@ impl ForwardingHandler {
         base: &NodeHttpRequest,
         search: &Search,
         copies: &[IndexCopies],
+        sec: Option<&quorix_common::SecurityContext>,
     ) -> Option<Result<Rendered, Failed>> {
         let param = |name: &str, default: bool| match search.params.get(name) {
             Some(value) => value != "false",
@@ -391,7 +392,7 @@ impl ForwardingHandler {
             return Some(Err(error_body(
                 err.status_code(),
                 err.error_type(),
-                &err.to_string(),
+                &err.formatted_reason(),
             )));
         }
         let unassigned = u64::from(targets.unassigned_shards);
@@ -426,6 +427,7 @@ impl ForwardingHandler {
             &index_filters,
             unassigned,
             false,
+            sec,
         ))
         .await;
         if let Some(Ok(found)) = &mut found {
@@ -444,6 +446,7 @@ impl ForwardingHandler {
         search: &Search,
         copies: &[IndexCopies],
         targets: &quorix_index::ResolvedTarget,
+        sec: Option<&quorix_common::SecurityContext>,
     ) -> Option<Result<Rendered, Failed>> {
         let unassigned = u64::from(targets.unassigned_shards);
         let names = &targets.indices;
@@ -475,6 +478,7 @@ impl ForwardingHandler {
             &targets.index_filters,
             unassigned,
             false,
+            sec,
         ))
         .await;
         if let Some(Ok(found)) = &mut found {
@@ -491,6 +495,7 @@ impl ForwardingHandler {
         base: &NodeHttpRequest,
         mut search: Search,
         copies: &[IndexCopies],
+        sec: Option<&quorix_common::SecurityContext>,
     ) -> Option<Result<Vec<u8>, Failed>> {
         let mut body = if search.body.trim_ascii().is_empty() {
             serde_json::Map::new()
@@ -507,7 +512,7 @@ impl ForwardingHandler {
             body.insert("min_score".to_owned(), json!(score.parse::<f32>().ok()?));
         }
         search.body = serde_json::to_vec(&body).ok()?;
-        let found = match self.search_in_steps(base, &search, copies).await? {
+        let found = match self.search_in_steps(base, &search, copies, sec).await? {
             Ok(found) => found,
             Err(error) => return Some(Err(error)),
         };
@@ -539,6 +544,7 @@ impl ForwardingHandler {
         unassigned: u64,
         // A search for the hits of a group belongs to the expand phase of its search.
         nested: bool,
+        sec: Option<&quorix_common::SecurityContext>,
     ) -> Option<Result<Rendered, Failed>> {
         let started = Instant::now();
         let stats = self.engine.request_stats();
@@ -680,7 +686,10 @@ impl ForwardingHandler {
         } else {
             search
         };
-        let resolved_body = match self.resolve_doc_refs(base, names, raw_body, deadline).await {
+        let resolved_body = match self
+            .resolve_doc_refs(base, names, raw_body, deadline, sec)
+            .await
+        {
             Ok(resolved) => resolved,
             Err(error) => return Some(Err(error)),
         };
@@ -889,14 +898,15 @@ impl ForwardingHandler {
         };
         spent[Phase::Fetch as usize] = fetching.map_or(0, Running::finish);
         out.hits = hits;
+        fill(&mut out, plan, &merged);
         if let Err(err) =
-            quorix_http::core_handler::apply_response_pipeline(&self.engine, plan, &mut out)
+            quorix_http::core_handler::apply_response_pipeline(&self.engine, plan, &mut out, sec)
         {
             self.close_scrolls(base, &answered).await;
             return Some(Err(error_body(
                 err.status_code(),
                 err.error_type(),
-                &err.to_string(),
+                &err.formatted_reason(),
             )));
         }
         if !plan.inner.is_empty() {
@@ -911,6 +921,7 @@ impl ForwardingHandler {
                     index_filters,
                     &groups,
                     &mut out.hits,
+                    sec,
                 )
                 .await
             {
@@ -920,7 +931,6 @@ impl ForwardingHandler {
             spent[Phase::Expand as usize] = expanding.map_or(0, Running::finish);
         }
         out.phase_took = plan.phase_took.then_some(spent);
-        fill(&mut out, plan, &merged);
         let profile: Vec<Value> = answered
             .iter_mut()
             .filter_map(|a| a.reply.profile.take())
@@ -1658,6 +1668,7 @@ impl ForwardingHandler {
         index_filters: &BTreeMap<String, Vec<String>>,
         groups: &[Value],
         hits: &mut [String],
+        sec: Option<&quorix_common::SecurityContext>,
     ) -> Result<(), Failed> {
         let params: BTreeMap<String, String> = search
             .params
@@ -1710,6 +1721,7 @@ impl ForwardingHandler {
                     &inner_targets.index_filters,
                     0,
                     true,
+                    sec,
                 ))
                 .await
                 .ok_or_else(unsupported)??;

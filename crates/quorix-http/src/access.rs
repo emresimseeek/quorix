@@ -223,7 +223,88 @@ fn need(group: &str) -> Need {
         "geospatial.geojson_upload_post" | "geospatial.geojson_upload_put" => {
             cluster("cluster:admin/upload_geojson_action")
         }
+        _ if group.starts_with("ml.") => Need::Cluster(Cow::Borrowed(ml_action(group))),
         _ => Need::Cluster(Cow::Owned(plugin_action(group))),
+    }
+}
+
+/// Maps `ml.*` operation groups to OpenSearch 3.10.1 `cluster:admin/opensearch/ml/*` permissions.
+fn ml_action(group: &str) -> &'static str {
+    match group {
+        "ml.create_connector" => "cluster:admin/opensearch/ml/connectors/create",
+        "ml.get_connector" => "cluster:admin/opensearch/ml/connectors/get",
+        "ml.search_connectors" => "cluster:admin/opensearch/ml/connectors/search",
+        "ml.update_connector" => "cluster:admin/opensearch/ml/connectors/update",
+        "ml.delete_connector" => "cluster:admin/opensearch/ml/connectors/delete",
+        "ml.register_model_group" => "cluster:admin/opensearch/ml/model_groups/register",
+        "ml.get_model_group" => "cluster:admin/opensearch/ml/model_groups/get",
+        "ml.search_model_group" => "cluster:admin/opensearch/ml/model_groups/search",
+        "ml.update_model_group" => "cluster:admin/opensearch/ml/model_groups/update",
+        "ml.delete_model_group" => "cluster:admin/opensearch/ml/model_groups/delete",
+        "ml.register_model" | "ml.register_model_meta" | "ml.create_model_meta" => {
+            "cluster:admin/opensearch/ml/models/register"
+        }
+        "ml.upload_model" | "ml.chunk_model" | "ml.upload_chunk" => {
+            "cluster:admin/opensearch/ml/models/upload"
+        }
+        "ml.get_model" => "cluster:admin/opensearch/ml/models/get",
+        "ml.search_models" => "cluster:admin/opensearch/ml/models/search",
+        "ml.update_model" => "cluster:admin/opensearch/ml/models/update",
+        "ml.delete_model" => "cluster:admin/opensearch/ml/models/delete",
+        "ml.deploy_model" | "ml.load_model" => "cluster:admin/opensearch/ml/models/deploy",
+        "ml.undeploy_model" | "ml.unload_model" => "cluster:admin/opensearch/ml/models/undeploy",
+        "ml.predict" | "ml.predict_model" | "ml.predict_model_stream" => {
+            "cluster:admin/opensearch/ml/predict"
+        }
+        "ml.execute_algorithm" => "cluster:admin/opensearch/ml/execute",
+        "ml.train" => "cluster:admin/opensearch/ml/train",
+        "ml.train_predict" => "cluster:admin/opensearch/ml/train_predict",
+        "ml.create_controller" => "cluster:admin/opensearch/ml/controllers/create",
+        "ml.get_controller" => "cluster:admin/opensearch/ml/controllers/get",
+        "ml.update_controller" => "cluster:admin/opensearch/ml/controllers/update",
+        "ml.delete_controller" => "cluster:admin/opensearch/ml/controllers/delete",
+        "ml.get_task" => "cluster:admin/opensearch/ml/tasks/get",
+        "ml.search_tasks" => "cluster:admin/opensearch/ml/tasks/search",
+        "ml.delete_task" => "cluster:admin/opensearch/ml/tasks/delete",
+        "ml.get_all_tools" | "ml.get_tool" => "cluster:admin/opensearch/ml/tools/get",
+        "ml.execute_tool" => "cluster:admin/opensearch/ml/tools/execute",
+        "ml.register_agents" => "cluster:admin/opensearch/ml/agents/register",
+        "ml.get_agent" => "cluster:admin/opensearch/ml/agents/get",
+        "ml.search_agents" => "cluster:admin/opensearch/ml/agents/search",
+        "ml.delete_agent" => "cluster:admin/opensearch/ml/agents/delete",
+        "ml.execute_agent" | "ml.execute_agent_stream" => {
+            "cluster:admin/opensearch/ml/agents/execute"
+        }
+        "ml.get_profile" | "ml.get_profile_models" | "ml.get_profile_tasks" => {
+            "cluster:admin/opensearch/ml/profile"
+        }
+        "ml.get_stats" => "cluster:admin/opensearch/ml/stats",
+        "ml.create_memory" | "ml.create_message" => "cluster:admin/opensearch/ml/memory/create",
+        "ml.get_all_memories"
+        | "ml.get_memory"
+        | "ml.search_memory"
+        | "ml.get_all_messages"
+        | "ml.get_message"
+        | "ml.search_message"
+        | "ml.get_message_traces" => "cluster:admin/opensearch/ml/memory/get",
+        "ml.update_memory" | "ml.update_message" => "cluster:admin/opensearch/ml/memory/update",
+        "ml.delete_memory" => "cluster:admin/opensearch/ml/memory/delete",
+        "ml.create_memory_container"
+        | "ml.create_memory_container_session"
+        | "ml.add_agentic_memory" => "cluster:admin/opensearch/ml/memory_containers/create",
+        "ml.get_memory_container"
+        | "ml.search_memory_container"
+        | "ml.get_agentic_memory"
+        | "ml.search_agentic_memory" => "cluster:admin/opensearch/ml/memory_containers/get",
+        "ml.update_memory_container" | "ml.update_agentic_memory" => {
+            "cluster:admin/opensearch/ml/memory_containers/update"
+        }
+        "ml.delete_memory_container"
+        | "ml.delete_agentic_memory"
+        | "ml.delete_agentic_memory_query" => {
+            "cluster:admin/opensearch/ml/memory_containers/delete"
+        }
+        _ => "cluster:admin/opensearch/ml/execute",
     }
 }
 
@@ -575,6 +656,11 @@ fn authorize_body(
         "delete_pit" => {
             let body = body()?;
             for id in strings(body.get("pit_id")) {
+                let remote_targets = crate::remote_clusters::pit_remote_access_targets(engine, id);
+                if !remote_targets.is_empty() {
+                    let names: Vec<&str> = remote_targets.iter().map(String::as_str).collect();
+                    sec.check_index("indices:data/read/point_in_time/delete", &names)?;
+                }
                 for names in engine.pit_access_targets(id) {
                     let names: Vec<&str> = names.iter().map(String::as_str).collect();
                     sec.check_index("indices:data/read/point_in_time/delete", &names)?;

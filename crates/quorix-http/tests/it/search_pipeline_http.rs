@@ -163,7 +163,7 @@ async fn search_pipeline_crud_four_ops_and_errors() {
         .send(
             Method::PUT,
             "/_search/pipeline/p-beta",
-            r#"{"description":"beta","phase_results_processors":[{"score-ranker-processor":{"combination":{"technique":"rrf","parameters":{"rank_constant":60}}}}]}"#,
+            r#"{"description":"beta","phase_results_processors":[{"score-ranker-processor":{"combination":{"technique":"rrf","rank_constant":60}}}]}"#,
         )
         .await;
     assert_eq!(st, StatusCode::OK);
@@ -348,16 +348,18 @@ async fn search_hybrid_with_normalization_l2_rrf_default_and_telemetry() {
     assert_eq!(proc_results[0]["tag"], "mm");
     assert_eq!(proc_results[0]["status"], "success");
 
-    // Compute exact expected Min-Max weighted arithmetic mean
+    // Compute exact expected Min-Max weighted arithmetic mean (OpenSearch 3.10.1 MIN_SCORE = 0.001f)
     let mm_norm = |hits: &[(String, f64)]| {
-        let min = hits.iter().map(|(_, s)| *s).fold(f64::INFINITY, f64::min);
+        let min = hits.iter().map(|(_, s)| *s as f32).fold(f32::MAX, f32::min);
         let max = hits
             .iter()
-            .map(|(_, s)| *s)
-            .fold(f64::NEG_INFINITY, f64::max);
+            .map(|(_, s)| *s as f32)
+            .fold(f32::NEG_INFINITY, f32::max);
         let mut map = std::collections::BTreeMap::new();
         for (id, s) in hits {
-            map.insert(id.clone(), (s - min) / (max - min));
+            let norm = (*s as f32 - min) / (max - min);
+            let floored = if norm == 0.0_f32 { 0.001_f32 } else { norm };
+            map.insert(id.clone(), f64::from(floored));
         }
         map
     };
@@ -430,8 +432,8 @@ async fn search_hybrid_with_normalization_l2_rrf_default_and_telemetry() {
                         "score-ranker-processor": {
                             "combination": {
                                 "technique": "rrf",
+                                "rank_constant": 60,
                                 "parameters": {
-                                    "rank_constant": 60,
                                     "weights": [0.6, 0.4]
                                 }
                             }
@@ -545,6 +547,348 @@ async fn search_hybrid_with_normalization_l2_rrf_default_and_telemetry() {
     assert_eq!(
         err["error"]["reason"],
         "Pipeline does-not-exist is not defined"
+    );
+
+    node.shutdown().await;
+}
+
+struct RecordingRerankProvider {
+    queries: std::sync::Mutex<Vec<(String, Vec<String>)>>,
+}
+
+impl quorix_search::NeuralInferenceProvider for RecordingRerankProvider {
+    fn embed_dense(
+        &self,
+        _model_id: &str,
+        _texts: &[String],
+    ) -> quorix_common::QuorixResult<Vec<Vec<f32>>> {
+        unimplemented!()
+    }
+    fn embed_text_image(
+        &self,
+        _model_id: &str,
+        _text: Option<&str>,
+        _image_b64: Option<&str>,
+    ) -> quorix_common::QuorixResult<Vec<f32>> {
+        unimplemented!()
+    }
+    fn encode_sparse(
+        &self,
+        _model_id: &str,
+        _texts: &[String],
+    ) -> quorix_common::QuorixResult<Vec<std::collections::HashMap<String, f32>>> {
+        unimplemented!()
+    }
+    fn rerank(
+        &self,
+        _model_id: &str,
+        query: &str,
+        documents: &[String],
+    ) -> quorix_common::QuorixResult<Vec<f32>> {
+        self.queries
+            .lock()
+            .unwrap()
+            .push((query.to_owned(), documents.to_vec()));
+        Ok(documents
+            .iter()
+            .enumerate()
+            .map(|(i, _)| 0.1 + 0.3 * (i as f32))
+            .collect())
+    }
+    fn generate_rag(
+        &self,
+        _model_id: &str,
+        _prompt: &str,
+        _context_docs: &[String],
+    ) -> quorix_common::QuorixResult<String> {
+        unimplemented!()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rerank_ext_by_field_msearch_scroll_and_pit() {
+    let provider = Arc::new(RecordingRerankProvider {
+        queries: std::sync::Mutex::new(Vec::new()),
+    });
+    let engine = SingleNodeEngine::new().expect("engine");
+    engine.set_neural_provider(provider.clone());
+    let config = HttpServerConfig::default()
+        .with_bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .with_header_read_timeout(Duration::from_secs(5));
+    let info = config.handshake.clone();
+    let server = QuorixHttpServer::bind(config, breakers())
+        .await
+        .expect("bind");
+    let addr = server.local_addr();
+    let handle = server.start(Arc::new(UnifiedHttpHandler::new(engine, info)));
+    let node = Node {
+        addr,
+        handle: Some(handle),
+    };
+
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/rr",
+            r#"{"settings":{"number_of_shards":1,"number_of_replicas":0}}"#,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    for (id, body) in [
+        ("1", r#"{"title":"alpha","rank":2.0}"#),
+        ("2", r#"{"title":"beta","rank":9.0}"#),
+        ("3", r#"{"title":"gamma","rank":"5.0"}"#),
+    ] {
+        let path = if id == "3" {
+            "/rr/_doc/3?refresh=true".to_owned()
+        } else {
+            format!("/rr/_doc/{id}")
+        };
+        let (st, _) = node.send(Method::PUT, &path, body).await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/_search/pipeline/rr_bf",
+            r#"{"response_processors":[{"rerank":{"by_field":{"target_field":"rank","remove_target_field":true,"keep_previous_score":true}}}]}"#,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/_search/pipeline/rr_ml",
+            r#"{"response_processors":[{"rerank":{"ml_opensearch":{"model_id":"m1"},"context":{"document_fields":["title"]}}}]}"#,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // by_field reorders, updates max_score, keeps previous_score, removes target_field.
+    let (st, bf) = node
+        .send(
+            Method::POST,
+            "/rr/_search?search_pipeline=rr_bf",
+            r#"{"query":{"match_all":{}}}"#,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{bf}");
+    assert_eq!(bf["hits"]["max_score"], 9.0);
+    assert_eq!(bf["hits"]["hits"][0]["_id"], "2");
+    assert_eq!(bf["hits"]["hits"][1]["_id"], "3");
+    assert_eq!(bf["hits"]["hits"][2]["_id"], "1");
+    assert_eq!(bf["hits"]["hits"][0]["_source"]["previous_score"], 1.0);
+    assert!(bf["hits"]["hits"][0]["_source"].get("rank").is_none());
+
+    // Non-object ext.rerank refused at 400 parsing_exception.
+    let (st, bad_ext) = node
+        .send(
+            Method::POST,
+            "/rr/_search?search_pipeline=rr_ml",
+            r#"{"query":{"match_all":{}},"ext":{"rerank":"nope"}}"#,
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_ext}");
+    assert_eq!(bad_ext["error"]["type"], "parsing_exception");
+
+    // Missing ext returns 500 null_pointer_exception.
+    let (st, missing_ext) = node
+        .send(
+            Method::POST,
+            "/rr/_search?search_pipeline=rr_ml",
+            r#"{"query":{"match":{"title":"alpha"}}}"#,
+        )
+        .await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{missing_ext}");
+    assert_eq!(missing_ext["error"]["type"], "null_pointer_exception");
+
+    // query_text_path works with shorthand match query.
+    let (st, qp) = node
+        .send(
+            Method::POST,
+            "/rr/_search?search_pipeline=rr_ml",
+            r#"{"query":{"match":{"title":"alpha"}},"ext":{"rerank":{"query_context":{"query_text_path":"query.match.title.query"}}}}"#,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{qp}");
+    assert_eq!(provider.queries.lock().unwrap().last().unwrap().0, "alpha");
+
+    // _msearch with ext.rerank.
+    let ndjson = "{\"index\":\"rr\"}\n{\"search_pipeline\":\"rr_ml\",\"query\":{\"match_all\":{}},\"ext\":{\"rerank\":{\"query_context\":{\"query_text\":\"ms\"}}}}\n";
+    let stream = TcpStream::connect(node.addr).await.expect("connect");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/_msearch")
+        .header("host", "127.0.0.1")
+        .header(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/x-ndjson"),
+        )
+        .body(FullBytesBody::new(Bytes::from_static(ndjson.as_bytes())))
+        .expect("msearch req");
+    let resp = sender.send_request(req).await.expect("msearch send");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let ms_bytes = read_response_bytes(resp.into_body()).await;
+    let ms: Value = serde_json::from_slice(&ms_bytes).expect("msearch json");
+    assert_eq!(ms["responses"][0]["hits"]["hits"][0]["_id"], "3", "{ms}");
+    assert_eq!(provider.queries.lock().unwrap().last().unwrap().0, "ms");
+
+    // scroll page 1 reranks (1 call); page 2 does not re-run rerank (0 extra calls).
+    provider.queries.lock().unwrap().clear();
+    let (st, sc1) = node
+        .send(
+            Method::POST,
+            "/rr/_search?scroll=1m&search_pipeline=rr_ml",
+            r#"{"size":2,"query":{"match_all":{}},"ext":{"rerank":{"query_context":{"query_text":"sc"}}}}"#,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{sc1}");
+    assert_eq!(provider.queries.lock().unwrap().len(), 1);
+    let scroll_id = sc1["_scroll_id"].as_str().expect("scroll_id");
+    let (st, sc2) = node
+        .send(
+            Method::POST,
+            "/_search/scroll",
+            &serde_json::json!({"scroll": "1m", "scroll_id": scroll_id}).to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{sc2}");
+    assert_eq!(provider.queries.lock().unwrap().len(), 1);
+    assert_eq!(sc2["hits"]["hits"][0]["_score"], 1.0);
+
+    // PIT search with ext.rerank.
+    let (st, pit) = node
+        .send(Method::POST, "/rr/_search/point_in_time?keep_alive=1m", "")
+        .await;
+    assert_eq!(st, StatusCode::OK, "{pit}");
+    let pit_id = pit["pit_id"].as_str().expect("pit_id");
+    let (st, pr) = node
+        .send(
+            Method::POST,
+            "/_search?search_pipeline=rr_ml",
+            &serde_json::json!({
+                "pit": { "id": pit_id, "keep_alive": "1m" },
+                "query": { "match_all": {} },
+                "ext": { "rerank": { "query_context": { "query_text": "pitq" } } }
+            })
+            .to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{pr}");
+    assert_eq!(provider.queries.lock().unwrap().last().unwrap().0, "pitq");
+    assert_eq!(pr["hits"]["hits"][0]["_id"], "3");
+
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compat_108_gate_and_107_canonicalization_for_search_pipelines() {
+    use quorix_common::{ClusterNode, ClusterStateDelta, HISTORY_PLACEMENT_VERSION, NodeId};
+
+    let engine = SingleNodeEngine::new().expect("engine");
+    // Simulate a rolling update with a 1.0.7 node lacking `compat_108`.
+    engine
+        .metadata_store()
+        .apply_delta_sync(ClusterStateDelta::NodeJoined {
+            node: ClusterNode {
+                id: NodeId::new("node-107").expect("id"),
+                raft_id: 2,
+                name: "node-107".to_owned(),
+                control_addr: "127.0.0.1:9301".to_owned(),
+                data_addr: "127.0.0.1:9300".to_owned(),
+                http_addr: "127.0.0.1:9200".to_owned(),
+                roles: vec!["cluster_manager".to_owned(), "data".to_owned()],
+                version: "3.10.1".to_owned(),
+                attributes: std::collections::BTreeMap::new(),
+                present: true,
+                placement_version: HISTORY_PLACEMENT_VERSION,
+                process_id: String::new(),
+            },
+        })
+        .expect("join 1.0.7 node");
+    let config = HttpServerConfig::default()
+        .with_bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .with_header_read_timeout(Duration::from_secs(5));
+    let info = config.handshake.clone();
+    let server = QuorixHttpServer::bind(config, breakers())
+        .await
+        .expect("bind");
+    let addr = server.local_addr();
+    let handle = server.start(Arc::new(UnifiedHttpHandler::new(engine, info)));
+    let node = Node {
+        addr,
+        handle: Some(handle),
+    };
+
+    for (name, body) in [
+        (
+            "rr-by-field",
+            r#"{"response_processors":[{"rerank":{"by_field":{"target_field":"n","keep_previous_score":true}}}]}"#,
+        ),
+        (
+            "rr-empty-model",
+            r#"{"response_processors":[{"rerank":{"ml_opensearch":{"model_id":"   "},"context":{"document_fields":["t"]}}}]}"#,
+        ),
+        (
+            "norm-rrf",
+            r#"{"phase_results_processors":[{"normalization-processor":{"normalization":{"technique":"rrf"},"combination":{"technique":"arithmetic_mean"}}}]}"#,
+        ),
+        (
+            "z-bad-lb",
+            r#"{"phase_results_processors":[{"normalization-processor":{"normalization":{"technique":"z_score","parameters":{"lower_bounds":"nope"}}}}]}"#,
+        ),
+    ] {
+        let (st, resp) = node
+            .send(Method::PUT, &format!("/_search/pipeline/{name}"), body)
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{name}: {resp}");
+        assert!(
+            resp.to_string().contains(quorix_common::COMPAT_108_ATTR),
+            "{name}: {resp}"
+        );
+    }
+
+    // Forms that 1.0.7 reads cleanly (or after safe canonicalization) are accepted.
+    let (st, resp) = node
+        .send(
+            Method::PUT,
+            "/_search/pipeline/norm-defaults",
+            r#"{"phase_results_processors":[{"normalization-processor":{"normalization":{"parameters":{"lower_bounds":[{"mode":"clip","min_score":"0.2"}]}},"combination":{}}}]}"#,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    let (st, got) = node
+        .send(Method::GET, "/_search/pipeline/norm-defaults", "")
+        .await;
+    assert_eq!(st, StatusCode::OK, "{got}");
+    let norm = &got["norm-defaults"]["phase_results_processors"][0]["normalization-processor"];
+    assert_eq!(norm["normalization"]["technique"], "min_max");
+    assert_eq!(norm["combination"]["technique"], "arithmetic_mean");
+    assert!(norm["normalization"]["parameters"]["lower_bounds"][0]["min_score"].is_number());
+
+    let (st, resp) = node
+        .send(
+            Method::PUT,
+            "/_search/pipeline/rrf-defaults",
+            r#"{"phase_results_processors":[{"score-ranker-processor":{}}]}"#,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    let (st, got) = node
+        .send(Method::GET, "/_search/pipeline/rrf-defaults", "")
+        .await;
+    assert_eq!(st, StatusCode::OK, "{got}");
+    assert_eq!(
+        got["rrf-defaults"]["phase_results_processors"][0]["score-ranker-processor"]["combination"]
+            ["technique"],
+        "rrf"
     );
 
     node.shutdown().await;

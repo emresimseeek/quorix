@@ -3,7 +3,16 @@
 //! live `/_remote/info` probes, and response merging for `_search`, `_msearch`, `_count`,
 //! `_field_caps`, and `_resolve/index`.
 
+pub mod cursors;
 pub mod merge;
+
+pub use self::cursors::{
+    LocalClearFn, RemotePitState, RemoteScrollState, clear_remote_scroll_with_local,
+    close_drained_pit_states, close_drained_scroll_states, decode_cross_pit_for_access,
+    delete_remote_pit_with_local, execute_create_pit_with_local, execute_create_pit_with_options,
+    execute_pit_search_with_local, execute_scroll_page_with_local, extract_cross_pit_id,
+    pit_remote_access_targets,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -20,9 +29,8 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use self::merge::{
-    merge_count, merge_field_caps, merge_resolve_index, merge_search, prefix_field_caps_response,
-    prefix_resolve_index_response, prefix_search_response, prepare_aggs_for_merge,
-    validate_aggs_mergeable, window_of,
+    merge_count, merge_field_caps, merge_resolve_index, prefix_field_caps_response,
+    prefix_resolve_index_response,
 };
 use crate::cluster_settings::stored_text;
 use crate::engine::{ClusterSettings, SingleNodeEngine};
@@ -715,28 +723,6 @@ pub fn refuse_minimize_roundtrips_false(params: &BTreeMap<String, String>) -> Qu
     Ok(())
 }
 
-/// Refuses `collapse` when searching more than one cluster, since merging independently
-/// collapsed results without cross-cluster deduplication returns duplicate group values.
-pub fn refuse_collapse_multi_cluster(body: &Value) -> QuorixResult<()> {
-    if body.get("collapse").is_some_and(|v| !v.is_null()) {
-        return Err(illegal(
-            "[collapse] is not supported across multiple clusters",
-        ));
-    }
-    Ok(())
-}
-
-/// Refuses `scroll` and `pit` on requests that touch remote clusters.
-pub fn refuse_scroll_or_pit(params: &BTreeMap<String, String>, body: &Value) -> QuorixResult<()> {
-    if params.contains_key("scroll") {
-        return Err(illegal("[scroll] is not supported over remote clusters"));
-    }
-    if body.get("pit").is_some_and(|v| !v.is_null()) {
-        return Err(illegal("[pit] is not supported over remote clusters"));
-    }
-    Ok(())
-}
-
 /// Authorizes every resolved remote target pattern (`alias:pattern`) against the caller's
 /// `SecurityContext`, failing closed when document, field, or masking rules apply or overlap.
 pub fn authorize_remote_targets(
@@ -800,6 +786,10 @@ impl RemoteHttpError {
 
     fn is_unavailable(&self) -> bool {
         matches!(self, Self::Unavailable(_))
+    }
+
+    fn is_not_found(&self) -> bool {
+        matches!(self, Self::Failed(err) if err.status_code() == 404)
     }
 }
 
@@ -1008,6 +998,20 @@ fn map_status_error(alias: &str, status: u16) -> (RemoteHttpError, &'static str)
     }
 }
 
+fn map_cursor_status_error(alias: &str, status: u16) -> (RemoteHttpError, &'static str) {
+    if status == 404 {
+        return (
+            RemoteHttpError::Failed(typed(
+                404,
+                "search_context_missing_exception",
+                format!("remote cluster [{alias}] reported search context not found"),
+            )),
+            "context not found",
+        );
+    }
+    map_status_error(alias, status)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn call_remote_json(
     registry: &RemoteClusterRegistry,
@@ -1019,6 +1023,61 @@ async fn call_remote_json(
     connect_timeout: Duration,
     socket_timeout: Duration,
     byte_budget: &AtomicUsize,
+) -> Result<Value, RemoteHttpError> {
+    call_remote_json_inner(
+        registry,
+        runtime,
+        cfg,
+        method,
+        path,
+        body,
+        connect_timeout,
+        socket_timeout,
+        byte_budget,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn call_remote_json_for_cursor(
+    registry: &RemoteClusterRegistry,
+    runtime: &RemoteClusterRuntime,
+    cfg: &RemoteClusterConfig,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    connect_timeout: Duration,
+    socket_timeout: Duration,
+    byte_budget: &AtomicUsize,
+) -> Result<Value, RemoteHttpError> {
+    call_remote_json_inner(
+        registry,
+        runtime,
+        cfg,
+        method,
+        path,
+        body,
+        connect_timeout,
+        socket_timeout,
+        byte_budget,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn call_remote_json_inner(
+    registry: &RemoteClusterRegistry,
+    runtime: &RemoteClusterRuntime,
+    cfg: &RemoteClusterConfig,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    connect_timeout: Duration,
+    socket_timeout: Duration,
+    byte_budget: &AtomicUsize,
+    is_cursor: bool,
 ) -> Result<Value, RemoteHttpError> {
     let seeds = validate_and_select_seeds(runtime, cfg)?;
     let creds = runtime.credentials_for(&cfg.alias);
@@ -1138,7 +1197,11 @@ async fn call_remote_json(
                 return Ok(parsed);
             }
             Ok((status, _)) => {
-                let (err, msg) = map_status_error(&cfg.alias, status);
+                let (err, msg) = if is_cursor {
+                    map_cursor_status_error(&cfg.alias, status)
+                } else {
+                    map_status_error(&cfg.alias, status)
+                };
                 let retryable = err.is_unavailable();
                 last_status_msg = msg;
                 last_err = Some(err);
@@ -1242,7 +1305,8 @@ fn empty_search_response(
 /// Runs a cross-cluster `_search` side by side with `local_fn`.
 ///
 /// `local_fn` receives `(local_expr, prepared_body_bytes, prepared_params)` and returns the raw
-/// local search JSON response.
+/// local search JSON response. Supports `scroll`, `collapse` (with `inner_hits`), and
+/// `ccs_minimize_roundtrips`.
 pub async fn execute_search_with_local<F, Fut>(
     engine: &Arc<SingleNodeEngine>,
     split: &SplitTargets,
@@ -1253,175 +1317,48 @@ pub async fn execute_search_with_local<F, Fut>(
     local_fn: F,
 ) -> QuorixResult<Vec<u8>>
 where
-    F: FnOnce(Option<String>, Vec<u8>, BTreeMap<String, String>) -> Fut,
-    Fut: std::future::Future<Output = QuorixResult<Vec<u8>>>,
+    F: Fn(Option<String>, Vec<u8>, BTreeMap<String, String>) -> Fut + Clone + Send + Sync + 'static,
+    Fut: std::future::Future<Output = QuorixResult<Vec<u8>>> + Send + 'static,
 {
-    authorize_remote_targets(sec, crate::access::SEARCH, &split.remotes)?;
-    refuse_minimize_roundtrips_false(params)?;
-    let parsed_body: Value = if body.trim_ascii().is_empty() {
-        json!({})
-    } else {
-        serde_json::from_slice(body).map_err(|err| QuorixError::Parsing {
-            reason: format!("failed to parse search request body: {err}"),
-            line: None,
-            col: None,
-            caused_by: None,
-        })?
-    };
-    refuse_scroll_or_pit(params, &parsed_body)?;
+    cursors::execute_search_body(
+        engine, split, None, body, params, sec, status, None, local_fn, None,
+    )
+    .await
+}
 
-    let total_clusters = split.remotes.len() + usize::from(split.has_local);
-    if total_clusters == 0 {
-        return Ok(serde_json::to_vec(&empty_search_response(0, 0, status)).unwrap_or_default());
-    }
-
-    let original_query = encode_query_params(params, &[]);
-    let merge_spec = parsed_body.clone();
-    let mut forward_body = parsed_body;
-    let mut forward_params = params.clone();
-    for drop in STRIPPED_FORWARD_PARAMS {
-        forward_params.remove(*drop);
-    }
-
-    if total_clusters > 1 {
-        refuse_collapse_multi_cluster(&merge_spec)?;
-        if let Some(spec) = merge_spec
-            .get("aggs")
-            .or_else(|| merge_spec.get("aggregations"))
-        {
-            validate_aggs_mergeable(spec, "remote clusters").map_err(illegal)?;
-        }
-        let window = window_of(&original_query, &merge_spec);
-        forward_params.remove("from");
-        forward_params.remove("size");
-        if let Some(obj) = forward_body.as_object_mut() {
-            obj.remove("from");
-            obj.insert(
-                "size".to_owned(),
-                json!(window.from.saturating_add(window.size)),
-            );
-            for key in ["aggs", "aggregations"] {
-                if let Some(spec) = obj.get_mut(key) {
-                    prepare_aggs_for_merge(spec);
-                }
-            }
-        }
-    }
-
-    let forward_bytes = serde_json::to_vec(&forward_body).map_err(|err| QuorixError::Internal {
-        reason: format!("failed to serialize search request: {err}"),
-        caused_by: None,
-    })?;
-    let forward_query = encode_query_params(&forward_params, &[]);
-
-    let byte_budget = Arc::new(AtomicUsize::new(
-        engine.remote_cluster_runtime().max_response_bytes(),
-    ));
-    let mut remote_set = JoinSet::new();
-    for target in split.remotes.clone() {
-        let eng = Arc::clone(engine);
-        let req_bytes = forward_bytes.clone();
-        let req_query = forward_query.clone();
-        let req_params = forward_params.clone();
-        let req_body_ref = forward_body.clone();
-        let budget = Arc::clone(&byte_budget);
-        remote_set.spawn(async move {
-            let (connect_timeout, socket_timeout) =
-                resolve_timeouts(&eng, &req_params, Some(&req_body_ref), &target.config);
-            let mut path = format!("/{}/_search", encode_remote_patterns(&target.patterns));
-            if !req_query.is_empty() {
-                path.push('?');
-                path.push_str(&req_query);
-            }
-            let res = call_remote_json(
-                eng.remote_clusters(),
-                eng.remote_cluster_runtime(),
-                &target.config,
-                "POST",
-                &path,
-                Some(&req_bytes),
-                connect_timeout,
-                socket_timeout,
-                &budget,
-            )
-            .await;
-            (target.config.alias, target.config.skip_unavailable, res)
-        });
-    }
-
-    let local_res = if split.has_local {
-        Some(local_fn(split.local_expr.clone(), forward_bytes, forward_params).await)
-    } else {
-        None
-    };
-
-    let mut answers: Vec<Value> = Vec::with_capacity(total_clusters);
-    let mut skipped_clusters = 0usize;
-
-    if let Some(res) = local_res {
-        let bytes = res?;
-        let val: Value = serde_json::from_slice(&bytes).map_err(|err| QuorixError::Internal {
-            reason: format!("failed to parse local search response: {err}"),
-            caused_by: None,
-        })?;
-        answers.push(val);
-    }
-
-    while let Some(joined) = remote_set.join_next().await {
-        let (alias, skip_unavailable, res) = joined.map_err(|err| QuorixError::Internal {
-            reason: format!("remote search task failed: {err}"),
-            caused_by: None,
-        })?;
-        match res {
-            Ok(mut val) => {
-                prefix_search_response(&alias, &mut val);
-                answers.push(val);
-            }
-            Err(err) if skip_unavailable && err.is_unavailable() => {
-                skipped_clusters += 1;
-            }
-            Err(err) => return Err(err.into_error()),
-        }
-    }
-
-    if answers.is_empty() {
-        return Ok(serde_json::to_vec(&empty_search_response(
-            total_clusters,
-            skipped_clusters,
-            status,
-        ))
-        .unwrap_or_default());
-    }
-
-    let clusters = clusters_json(
-        total_clusters,
-        total_clusters.saturating_sub(skipped_clusters),
-        skipped_clusters,
-    );
-
-    if total_clusters == 1 {
-        let mut single = answers.swap_remove(0);
-        if let Some(obj) = single.as_object_mut() {
-            obj.insert("_clusters".to_owned(), clusters);
-            if let Some(code) = status {
-                obj.insert("status".to_owned(), json!(code));
-            }
-        }
-        return serde_json::to_vec(&single).map_err(|err| QuorixError::Internal {
-            reason: format!("failed to serialize remote search response: {err}"),
-            caused_by: None,
-        });
-    }
-
-    let (mut merged, order) =
-        merge_search(&answers, &merge_spec, &original_query, &[], 0).map_err(illegal)?;
-    if let Some(obj) = merged.as_object_mut() {
-        obj.insert("_clusters".to_owned(), clusters);
-        if let Some(code) = status {
-            obj.insert("status".to_owned(), json!(code));
-        }
-    }
-    Ok(order.to_json_bytes(&merged))
+/// Same as [`execute_search_with_local`] with explicit index expression (for validating
+/// `[indices] cannot be used with point in time`), coordinator node ID (for multi-node scroll
+/// buffer routing), and local cursor cleanup callback.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_search_with_options<F, Fut>(
+    engine: &Arc<SingleNodeEngine>,
+    split: &SplitTargets,
+    expr: Option<&str>,
+    body: &[u8],
+    params: &BTreeMap<String, String>,
+    sec: &SecurityContext,
+    status: Option<u16>,
+    coordinator_node: Option<&str>,
+    local_fn: F,
+    local_clear: Option<LocalClearFn>,
+) -> QuorixResult<Vec<u8>>
+where
+    F: Fn(Option<String>, Vec<u8>, BTreeMap<String, String>) -> Fut + Clone + Send + Sync + 'static,
+    Fut: std::future::Future<Output = QuorixResult<Vec<u8>>> + Send + 'static,
+{
+    cursors::execute_search_body(
+        engine,
+        split,
+        expr,
+        body,
+        params,
+        sec,
+        status,
+        coordinator_node,
+        local_fn,
+        local_clear,
+    )
+    .await
 }
 
 /// Runs a cross-cluster `_count` side by side with `local_fn`.
@@ -2208,12 +2145,5 @@ mod tests {
         let cfg = RemoteClusterConfig::new("east", vec!["127.0.0.1:9200".to_owned()]);
         let (_, req_timeout) = resolve_timeouts(&eng, &params, None, &cfg);
         assert_eq!(req_timeout, MAX_REMOTE_SEARCH_TIMEOUT);
-    }
-
-    #[test]
-    fn refuse_collapse_multi_cluster_rejects_non_null_collapse() {
-        assert!(refuse_collapse_multi_cluster(&json!({})).is_ok());
-        assert!(refuse_collapse_multi_cluster(&json!({"collapse": null})).is_ok());
-        assert!(refuse_collapse_multi_cluster(&json!({"collapse": {"field": "user"}})).is_err());
     }
 }

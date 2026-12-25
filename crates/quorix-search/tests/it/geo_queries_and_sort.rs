@@ -608,3 +608,137 @@ fn geo_distance_sort_units_modes_and_ignore_unmapped() {
         .unwrap();
     assert_eq!(res.hits.len(), 3);
 }
+
+#[test]
+fn geo_distance_sort_plane_single_point_asc_meters_matches_opensearch_arc() {
+    let pts = vec![(0, 10.0, 10.0), (1, -20.0, -30.0), (2, 0.0, 10.0)];
+    let seg = build_geo_segment(5, &pts, &[], &[], &[], None);
+    let coord = LocalSearchCoordinator::new(make_pools());
+    let analyzers = AnalyzerRegistry::default();
+    let sec = SecurityContext::unrestricted();
+    let origin = GeoPoint::new(0.0, 0.0);
+
+    let sort_arc = SortSpec::geo_distance(
+        GeoDistanceSortSpec::new("location", origin)
+            .with_unit(GeoDistanceUnit::Meters)
+            .with_distance_type(GeoDistanceType::Arc),
+    );
+    let sort_plane_asc_m = SortSpec::geo_distance(
+        GeoDistanceSortSpec::new("location", origin)
+            .with_unit(GeoDistanceUnit::Meters)
+            .with_distance_type(GeoDistanceType::Plane),
+    );
+    let mut req_arc = SearchRequest::new("nyc_taxis", Query::match_all());
+    req_arc.sort = vec![sort_arc];
+    let mut req_plane = SearchRequest::new("nyc_taxis", Query::match_all());
+    req_plane.sort = vec![sort_plane_asc_m];
+
+    let arc_res = coord
+        .search(
+            std::slice::from_ref(&seg),
+            &req_arc,
+            &analyzers,
+            &sec,
+            CancellationToken::new(),
+        )
+        .unwrap();
+    let plane_res = coord
+        .search(
+            std::slice::from_ref(&seg),
+            &req_plane,
+            &analyzers,
+            &sec,
+            CancellationToken::new(),
+        )
+        .unwrap();
+    assert_eq!(arc_res.hits[0].sort[0], plane_res.hits[0].sort[0]);
+    assert_eq!(arc_res.hits[1].sort[0], plane_res.hits[1].sort[0]);
+    assert_eq!(arc_res.hits[2].sort[0], plane_res.hits[2].sort[0]);
+
+    // DESC continues to use planar distance (differs from arc across long distances).
+    let mut req_arc_desc = SearchRequest::new("nyc_taxis", Query::match_all());
+    req_arc_desc.sort = vec![
+        SortSpec::geo_distance(
+            GeoDistanceSortSpec::new("location", origin)
+                .with_unit(GeoDistanceUnit::Meters)
+                .with_distance_type(GeoDistanceType::Arc),
+        )
+        .with_order(SortOrder::Desc),
+    ];
+    let mut req_plane_desc = SearchRequest::new("nyc_taxis", Query::match_all());
+    req_plane_desc.sort = vec![
+        SortSpec::geo_distance(
+            GeoDistanceSortSpec::new("location", origin)
+                .with_unit(GeoDistanceUnit::Meters)
+                .with_distance_type(GeoDistanceType::Plane),
+        )
+        .with_order(SortOrder::Desc),
+    ];
+    let arc_desc = coord
+        .search(
+            std::slice::from_ref(&seg),
+            &req_arc_desc,
+            &analyzers,
+            &sec,
+            CancellationToken::new(),
+        )
+        .unwrap();
+    let plane_desc = coord
+        .search(
+            std::slice::from_ref(&seg),
+            &req_plane_desc,
+            &analyzers,
+            &sec,
+            CancellationToken::new(),
+        )
+        .unwrap();
+    assert_ne!(arc_desc.hits[0].sort[0], plane_desc.hits[0].sort[0]);
+}
+
+#[test]
+fn geohex_grid_query_filters_exact_h3_cell_membership() {
+    let center = (40.7580, -73.9855);
+    let precision = 5;
+    let cell = quorix_query::encode_geohex(center.0, center.1, precision).unwrap();
+    let bbox = quorix_query::decode_geohex_bbox(&cell).unwrap();
+    let corners = [
+        (bbox.min_lat, bbox.min_lon),
+        (bbox.min_lat, bbox.max_lon),
+        (bbox.max_lat, bbox.min_lon),
+        (bbox.max_lat, bbox.max_lon),
+    ];
+    let outside_in_bbox = corners
+        .into_iter()
+        .find(|&(lat, lon)| quorix_query::encode_geohex(lat, lon, precision).unwrap() != cell)
+        .expect("bbox corner outside hexagon");
+    assert!(bbox.contains_point(outside_in_bbox.0, outside_in_bbox.1));
+
+    let seg = build_geo_segment(
+        99,
+        &[
+            (0, center.0, center.1),
+            (1, outside_in_bbox.0, outside_in_bbox.1),
+        ],
+        &[],
+        &[],
+        &[],
+        None,
+    );
+    let coord = LocalSearchCoordinator::new(make_pools());
+    let analyzers = AnalyzerRegistry::default();
+    let sec = SecurityContext::unrestricted();
+    let query = Query::GeoGrid(GeoGridQuery {
+        ignore_unmapped: false,
+        field: "location".to_owned(),
+        grid: GeoGridKind::Geohex(cell),
+        boost: 1.0,
+    });
+    let ids = search_ids(
+        &coord,
+        &seg,
+        SearchRequest::new("hex_test", query),
+        &analyzers,
+        &sec,
+    );
+    assert_eq!(ids, vec!["d0"]);
+}

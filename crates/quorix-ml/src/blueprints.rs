@@ -36,6 +36,7 @@ pub fn openai_embeddings(base_url: Option<&str>) -> ConnectorConfig {
         version: "1".to_owned(),
         protocol: ConnectorProtocol::Http,
         parameters,
+        client_config: None,
         actions: vec![ConnectorAction {
             action_type: ActionType::Predict,
             method: HttpMethod::Post,
@@ -78,6 +79,7 @@ pub fn openai_chat_completions(base_url: Option<&str>) -> ConnectorConfig {
         version: "1".to_owned(),
         protocol: ConnectorProtocol::Http,
         parameters,
+        client_config: None,
         actions: vec![ConnectorAction {
             action_type: ActionType::Predict,
             method: HttpMethod::Post,
@@ -119,6 +121,7 @@ pub fn bedrock_titan_embeddings(region: &str, base_url: Option<&str>) -> Connect
             region: region.to_owned(),
         },
         parameters,
+        client_config: None,
         actions: vec![ConnectorAction {
             action_type: ActionType::Predict,
             method: HttpMethod::Post,
@@ -157,6 +160,7 @@ pub fn sagemaker_invoke(region: &str, base_url: Option<&str>) -> ConnectorConfig
             region: region.to_owned(),
         },
         parameters,
+        client_config: None,
         actions: vec![ConnectorAction {
             action_type: ActionType::Predict,
             method: HttpMethod::Post,
@@ -198,6 +202,7 @@ pub fn cohere_embed(base_url: Option<&str>) -> ConnectorConfig {
         version: "1".to_owned(),
         protocol: ConnectorProtocol::Http,
         parameters,
+        client_config: None,
         actions: vec![ConnectorAction {
             action_type: ActionType::Predict,
             method: HttpMethod::Post,
@@ -240,6 +245,7 @@ pub fn cohere_rerank(base_url: Option<&str>) -> ConnectorConfig {
         version: "1".to_owned(),
         protocol: ConnectorProtocol::Http,
         parameters,
+        client_config: None,
         actions: vec![ConnectorAction {
             action_type: ActionType::Predict,
             method: HttpMethod::Post,
@@ -271,6 +277,7 @@ pub fn custom_http_predict(
         version: "1".to_owned(),
         protocol: ConnectorProtocol::Http,
         parameters,
+        client_config: None,
         actions: vec![ConnectorAction {
             action_type: ActionType::Predict,
             method,

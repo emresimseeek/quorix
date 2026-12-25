@@ -181,9 +181,11 @@ fn detector_from_json(value: &AdJson) -> Result<AnomalyDetector, String> {
             .unwrap_or(false),
         filter_query: value.get("filter_query").cloned(),
         enabled_time_ms: value.get("enabled_time_ms").and_then(AdJson::as_u64),
-        creator: value
-            .get_str("creator")
-            .and_then(|text| crate::creator_state::creator_from_text(text).ok()),
+        creator: match value.get("creator") {
+            None | Some(AdJson::Null) => None,
+            Some(AdJson::String(text)) => Some(crate::creator_state::creator_from_text(text)?),
+            Some(_) => return Err("invalid [creator]".to_owned()),
+        },
     })
 }
 

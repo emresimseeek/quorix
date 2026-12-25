@@ -268,7 +268,14 @@ pub async fn dispatch_snapshot(
                             format!("{{\"{}\":{}}}", escape_json(&repo.name), repo.to_json());
                         json_resp(200, body)
                     }
-                    Err(e) => snap_err_resp(&SnapshotError::Repository(e)),
+                    Err(e) => {
+                        if let Some(reason) = engine.unreadable_snapshot_repo_error(repo_name) {
+                            return Some(Ok(snap_err_resp(&SnapshotError::Invalid(format!(
+                                "snapshot repository [{repo_name}] cannot be used by this version: {reason}"
+                            )))));
+                        }
+                        snap_err_resp(&SnapshotError::Repository(e))
+                    }
                 }
             } else {
                 let repos = snap_engine.repositories().list();
@@ -344,7 +351,23 @@ pub async fn dispatch_snapshot(
                     }
                     json_resp(200, "{\"acknowledged\":true}".to_owned())
                 }
-                Err(e) => snap_err_resp(&SnapshotError::Repository(e)),
+                Err(e) => {
+                    if engine.unreadable_snapshot_repo_error(repo_name).is_some() {
+                        engine
+                            .unreadable_snapshot_repos
+                            .write()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .remove(repo_name);
+                        if let Err(err) = engine.remove_own_custom(
+                            crate::durable_state::KIND_SNAPSHOT_REPOSITORY,
+                            repo_name,
+                        ) {
+                            return Some(Err(err));
+                        }
+                        return Some(Ok(json_resp(200, "{\"acknowledged\":true}".to_owned())));
+                    }
+                    snap_err_resp(&SnapshotError::Repository(e))
+                }
             }
         }
         "snapshot.verify_repository" => {

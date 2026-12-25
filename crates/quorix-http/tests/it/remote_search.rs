@@ -354,12 +354,16 @@ fn hybrid_merge_normalizes_globally_in_every_reply_order() {
             shard: 0,
             score: 10.0_f64.to_bits(),
             candidate: 0,
+            sort: Vec::new(),
+            group: None,
         }],
         vec![HybridSubHit {
             index: "a".to_owned(),
             shard: 0,
             score: 2.0_f64.to_bits(),
             candidate: 0,
+            sort: Vec::new(),
+            group: None,
         }],
     ]);
     let mut node_b = reply(Vec::new(), 0);
@@ -369,12 +373,16 @@ fn hybrid_merge_normalizes_globally_in_every_reply_order() {
             shard: 0,
             score: 0.0_f64.to_bits(),
             candidate: 0,
+            sort: Vec::new(),
+            group: None,
         }],
         vec![HybridSubHit {
             index: "b".to_owned(),
             shard: 0,
             score: 10.0_f64.to_bits(),
             candidate: 0,
+            sort: Vec::new(),
+            group: None,
         }],
     ]);
     let spec = HybridMergeSpec {
@@ -387,10 +395,14 @@ fn hybrid_merge_normalizes_globally_in_every_reply_order() {
             combination: CombinationTechnique::ArithmeticMean {
                 weights: Some(vec![0.5, 0.5]),
             },
-            lower_bound: None,
+            lower_bounds: None,
+            upper_bounds: None,
+            rrf_rank_constant: None,
         },
         boost: 1.0,
         min_score: None,
+        sort: Vec::new(),
+        track_scores: false,
         track_total_hits: TrackTotalHits::Accurate,
         terminate_after: None,
     };
@@ -412,11 +424,11 @@ fn hybrid_merge_normalizes_globally_in_every_reply_order() {
             .collect()
     };
     assert_eq!(key(&ab, &[&node_a, &node_b]), key(&ba, &[&node_b, &node_a]));
-    // Both docs score 0.5 after global min-max (a: 1.0 and 0.0, b: 0.0 and 1.0); index "a" wins tie.
+    // Both docs score 0.5005 after global min-max (a: 1.0 and 0.001, b: 0.001 and 1.0); index "a" wins tie.
     assert_eq!(key(&ab, &[&node_a, &node_b])[0].0, "a");
     assert_eq!(key(&ab, &[&node_a, &node_b])[1].0, "b");
-    assert_eq!(f32::from_bits(ab.scores[0]), 0.5);
-    assert_eq!(f32::from_bits(ab.scores[1]), 0.5);
+    assert_eq!(f32::from_bits(ab.scores[0]), 0.5005);
+    assert_eq!(f32::from_bits(ab.scores[1]), 0.5005);
     assert_eq!(ab.merged.total.value, 2);
 }
 
@@ -495,6 +507,8 @@ fn hybrid_merge_keeps_split_units_with_same_candidate_separate() {
         shard: 0,
         score: 5.0_f64.to_bits(),
         candidate: 0,
+        sort: Vec::new(),
+        group: None,
     }]]);
     let mut node_b = reply(Vec::new(), 0);
     node_b.hybrid_subqueries = Some(vec![vec![HybridSubHit {
@@ -502,6 +516,8 @@ fn hybrid_merge_keeps_split_units_with_same_candidate_separate() {
         shard: 1,
         score: 5.0_f64.to_bits(),
         candidate: 0,
+        sort: Vec::new(),
+        group: None,
     }]]);
     let spec = HybridMergeSpec {
         from: 0,
@@ -513,10 +529,14 @@ fn hybrid_merge_keeps_split_units_with_same_candidate_separate() {
             combination: CombinationTechnique::ArithmeticMean {
                 weights: Some(vec![1.0]),
             },
-            lower_bound: None,
+            lower_bounds: None,
+            upper_bounds: None,
+            rrf_rank_constant: None,
         },
         boost: 1.0,
         min_score: None,
+        sort: Vec::new(),
+        track_scores: false,
         track_total_hits: TrackTotalHits::Accurate,
         terminate_after: None,
     };

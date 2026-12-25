@@ -4617,7 +4617,7 @@ impl<'a, 'i> Executor<'a, 'i> {
                     .len()
                     .checked_mul(count as usize)
                     .ok_or(ScriptError::StringTooLong)?;
-                if total > crate::arena::SCRIPT_ARENA_MAX_STRING_BYTES {
+                if total > self.arena.max_string_bytes() {
                     return Err(ScriptError::StringTooLong);
                 }
                 let out = text.repeat(count as usize);

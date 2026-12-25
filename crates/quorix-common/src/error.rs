@@ -814,7 +814,7 @@ impl QuorixError {
 
     /// Returns the canonical OpenSearch `error.type` string for this error variant.
     #[must_use]
-    pub const fn error_type(&self) -> &'static str {
+    pub fn error_type(&self) -> &str {
         match self {
             Self::IllegalArgument { .. } => "illegal_argument_exception",
             Self::Parsing { .. } => "parsing_exception",
@@ -857,7 +857,7 @@ impl QuorixError {
             Self::UnsupportedOperation { .. } => "unsupported_operation_exception",
             Self::TaskCancelled { .. } => "task_cancelled_exception",
             Self::Timeout { .. } => "timeout_exception",
-            Self::Typed { .. } => "exception",
+            Self::Typed { error_type, .. } => error_type.as_str(),
             Self::AggregationExecution { .. } => "aggregation_execution_exception",
             Self::TooComplexToDeterminize { .. } => "too_complex_to_determinize_exception",
             Self::StaleWriteIndex { .. } => "stale_write_index_exception",

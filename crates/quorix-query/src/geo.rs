@@ -4,6 +4,8 @@
 //!
 //! Strictly 100% safe Rust (`#![deny(unsafe_code)]`, zero external dependencies).
 
+use std::str::FromStr;
+
 use quorix_common::{BitsetView as _, FixedBitset, QuorixError, QuorixResult, SecurityContext};
 use quorix_index::lucene_shape::{
     CellRelation, Coder, Part, Relation, ShapeSpec, Tri, decode_triangle, parts_of_stored,
@@ -654,47 +656,164 @@ pub fn decode_geotile_bbox(zoom: u8, x: u32, y: u32) -> QuorixResult<GeoBounding
     .map_err(|e| parsing_err(e.to_string()))
 }
 
-/// Decodes an H3 hex cell string (e.g. `"85283473fffffff"`) into a conservative
-/// [`GeoBoundingBox`] derived from its resolution and base cell index.
-pub fn decode_geohex_bbox(h3: &str) -> QuorixResult<GeoBoundingBox> {
-    let trimmed = h3.trim();
-    let idx = u64::from_str_radix(trimmed, 16)
-        .map_err(|_| parsing_err(format!("invalid H3 geohex index [{h3}]")))?;
-    let mode = (idx >> 59) & 0x0f;
-    let res = ((idx >> 52) & 0x0f) as u32;
-    let base_cell = ((idx >> 45) & 0x7f) as usize;
-    if mode != 1 || res > 15 || base_cell >= 122 {
-        return Err(parsing_err(format!(
-            "invalid H3 cell [{h3}] (mode={mode}, resolution={res}, base_cell={base_cell})"
-        )));
+/// Encodes `(lat, lon)` into its 15-hex-digit H3 cell index (`mode=1`, `resolution=precision`
+/// in `0..=15`) matching OpenSearch `geohex_grid`.
+pub fn encode_geohex(lat: f64, lon: f64, precision: u8) -> QuorixResult<String> {
+    if precision > 15 {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!("geohex precision must be in 0..=15, got {precision}"),
+        });
     }
-    // Approximate WGS-84 base-cell center using Fibonacci-sphere layout indexed by `base_cell`
-    // and conservative resolution-scaled radius (`res 0 ~ 12 deg`, each step / sqrt(7)).
-    let (center_lat, center_lon) = h3_base_cell_approx_center(base_cell);
-    let half_deg = (12.0 / 7.0_f64.powf(f64::from(res) * 0.5)).max(1e-5);
-    let min_lat = (center_lat - half_deg).max(MIN_LATITUDE);
-    let max_lat = (center_lat + half_deg).min(MAX_LATITUDE);
-    let lon_span = (half_deg / center_lat.to_radians().cos().abs().max(0.1)).min(180.0);
-    let mut min_lon = center_lon - lon_span;
-    let mut max_lon = center_lon + lon_span;
-    if min_lon < MIN_LONGITUDE {
-        min_lon += 360.0;
-    }
-    if max_lon > MAX_LONGITUDE {
-        max_lon -= 360.0;
-    }
-    GeoBoundingBox::new(min_lat, max_lat, min_lon, max_lon).map_err(|e| parsing_err(e.to_string()))
+    let resolution =
+        h3o::Resolution::try_from(precision).map_err(|err| QuorixError::IllegalArgument {
+            reason: format!("geohex precision must be in 0..=15, got {precision}: {err}"),
+        })?;
+    let lat_lng = h3o::LatLng::new(lat, lon).map_err(|err| QuorixError::IllegalArgument {
+        reason: format!("invalid geo_point ({lat}, {lon}): {err}"),
+    })?;
+    Ok(lat_lng.to_cell(resolution).to_string())
 }
 
-fn h3_base_cell_approx_center(base_cell: usize) -> (f64, f64) {
-    // Deterministic spread across the sphere matching H3's 122 base cells.
-    let n = 122.0_f64;
-    let k = base_cell as f64 + 0.5;
-    let z = 1.0 - 2.0 * k / n;
-    let lat = z.clamp(-1.0, 1.0).asin().to_degrees();
-    let golden_angle = std::f64::consts::PI * (3.0 - 5.0_f64.sqrt());
-    let lon = ((k * golden_angle).to_degrees() % 360.0 + 360.0) % 360.0 - 180.0;
-    (lat, lon)
+fn parse_h3_cell(h3: &str) -> QuorixResult<h3o::CellIndex> {
+    h3o::CellIndex::from_str(h3.trim())
+        .map_err(|err| parsing_err(format!("invalid H3 geohex index [{h3}]: {err}")))
+}
+
+fn unit_vec(lat_deg: f64, lon_deg: f64) -> [f64; 3] {
+    let lat = lat_deg.to_radians();
+    let lon = lon_deg.to_radians();
+    let cos_lat = lat.cos();
+    [cos_lat * lon.cos(), cos_lat * lon.sin(), lat.sin()]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Expands `[min_lat, max_lat]` if the great-circle minor arc `(a, b)` reaches a latitude
+/// extremum strictly between its endpoints.
+fn expand_arc_lat_bounds(a: (f64, f64), b: (f64, f64), min_lat: &mut f64, max_lat: &mut f64) {
+    let u = unit_vec(a.0, a.1);
+    let v = unit_vec(b.0, b.1);
+    let n = cross(u, v);
+    let n_len_sq = dot(n, n);
+    if n_len_sq < 1e-24 {
+        return;
+    }
+    let horiz = n[0] * n[0] + n[1] * n[1];
+    if horiz < 1e-24 {
+        return;
+    }
+    let north = [-n[0] * n[2], -n[1] * n[2], horiz];
+    let norm = dot(north, north).sqrt();
+    for cand in [north, [-north[0], -north[1], -north[2]]] {
+        if dot(cross(u, cand), n) > 0.0 && dot(cross(cand, v), n) > 0.0 {
+            let lat = (cand[2] / norm).clamp(-1.0, 1.0).asin().to_degrees();
+            if lat < *min_lat {
+                *min_lat = lat;
+            }
+            if lat > *max_lat {
+                *max_lat = lat;
+            }
+        }
+    }
+}
+
+fn geohex_cell_bbox(cell: h3o::CellIndex) -> QuorixResult<GeoBoundingBox> {
+    const PAD: f64 = 1e-6;
+    let boundary = cell.boundary();
+    let res = cell.resolution();
+    let mut min_lat = f64::INFINITY;
+    let mut max_lat = f64::NEG_INFINITY;
+    let mut min_lon = f64::INFINITY;
+    let mut max_lon = f64::NEG_INFINITY;
+    let mut min_lon_shifted = f64::INFINITY;
+    let mut max_lon_shifted = f64::NEG_INFINITY;
+
+    let verts: &[h3o::LatLng] = &boundary;
+    for (idx, v) in verts.iter().enumerate() {
+        let lat = v.lat();
+        let lon = v.lng();
+        if lat < min_lat {
+            min_lat = lat;
+        }
+        if lat > max_lat {
+            max_lat = lat;
+        }
+        if lon < min_lon {
+            min_lon = lon;
+        }
+        if lon > max_lon {
+            max_lon = lon;
+        }
+        let shifted = if lon < 0.0 { lon + 360.0 } else { lon };
+        if shifted < min_lon_shifted {
+            min_lon_shifted = shifted;
+        }
+        if shifted > max_lon_shifted {
+            max_lon_shifted = shifted;
+        }
+        let next = verts[(idx + 1) % verts.len()];
+        expand_arc_lat_bounds(
+            (lat, lon),
+            (next.lat(), next.lng()),
+            &mut min_lat,
+            &mut max_lat,
+        );
+    }
+
+    let contains_north =
+        h3o::LatLng::new(MAX_LATITUDE, 0.0).is_ok_and(|pole| pole.to_cell(res) == cell);
+    let contains_south =
+        h3o::LatLng::new(MIN_LATITUDE, 0.0).is_ok_and(|pole| pole.to_cell(res) == cell);
+    if contains_north {
+        max_lat = MAX_LATITUDE;
+    }
+    if contains_south {
+        min_lat = MIN_LATITUDE;
+    }
+    min_lat = (min_lat - PAD).max(MIN_LATITUDE);
+    max_lat = (max_lat + PAD).min(MAX_LATITUDE);
+
+    let (bbox_min_lon, bbox_max_lon) = if contains_north || contains_south {
+        (MIN_LONGITUDE, MAX_LONGITUDE)
+    } else if max_lon_shifted - min_lon_shifted < max_lon - min_lon {
+        let wrap = |lon: f64| {
+            if lon > MAX_LONGITUDE {
+                lon - 360.0
+            } else {
+                lon
+            }
+        };
+        let w_min = (wrap(min_lon_shifted) - PAD).max(MIN_LONGITUDE);
+        let w_max = (wrap(max_lon_shifted) + PAD).min(MAX_LONGITUDE);
+        if w_min <= w_max {
+            (MIN_LONGITUDE, MAX_LONGITUDE)
+        } else {
+            (w_min, w_max)
+        }
+    } else {
+        (
+            (min_lon - PAD).max(MIN_LONGITUDE),
+            (max_lon + PAD).min(MAX_LONGITUDE),
+        )
+    };
+    GeoBoundingBox::new(min_lat, max_lat, bbox_min_lon, bbox_max_lon)
+        .map_err(|e| parsing_err(e.to_string()))
+}
+
+/// Decodes an H3 hex cell string (e.g. `"85283473fffffff"`) into a conservative
+/// [`GeoBoundingBox`] enclosing the cell's boundary.
+pub fn decode_geohex_bbox(h3: &str) -> QuorixResult<GeoBoundingBox> {
+    geohex_cell_bbox(parse_h3_cell(h3)?)
 }
 
 /// Computes a conservative geographic bounding box enclosing a circle `(center, radius_meters)`.
@@ -794,8 +913,55 @@ pub fn eval_geo_grid_window(
     if nd.key_kind() != BkdNdKeyKind::GeoPoint {
         return Ok(());
     }
-    let bbox = query.grid.to_bounding_box()?;
-    eval_geo_bbox_on_reader(&nd, &bbox, base_doc, out_mask)
+    match &query.grid {
+        GeoGridKind::Geohex(h3) => {
+            let cell = parse_h3_cell(h3)?;
+            let res = cell.resolution();
+            let bbox = geohex_cell_bbox(cell)?;
+            let mut raw = [0u64; MICRO_BATCH_WORDS];
+            for part in bbox.split_dateline() {
+                let (q_min, q_max) = part
+                    .to_quantized_bounds()
+                    .map_err(|e| parsing_err(format_bkd_coord_error(e)))?;
+                nd.intersect_query_window_1024(
+                    base_doc,
+                    |min_b, max_b| {
+                        let c_min0 = read_u32_be(min_b, 0);
+                        let c_min1 = read_u32_be(min_b, 4);
+                        let c_max0 = read_u32_be(max_b, 0);
+                        let c_max1 = read_u32_be(max_b, 4);
+                        if c_max0 < q_min[0]
+                            || c_min0 > q_max[0]
+                            || c_max1 < q_min[1]
+                            || c_min1 > q_max[1]
+                        {
+                            PointRelation::CellOutsideQuery
+                        } else {
+                            PointRelation::CellCrossesQuery
+                        }
+                    },
+                    |key| {
+                        let lat = dequantize_lat(read_u32_be(key, 0));
+                        let lon = dequantize_lon(read_u32_be(key, 4));
+                        h3o::LatLng::new(lat, lon)
+                            .map(|ll| ll.to_cell(res) == cell)
+                            .unwrap_or(false)
+                    },
+                    &mut raw,
+                )
+                .map_err(|e| QuorixError::StorageCorruption {
+                    reason: e.to_string(),
+                    caused_by: None,
+                })?;
+            }
+            or_raw_into_mask(&raw, out_mask);
+            Ok(())
+        }
+        other => {
+            let bbox = other.to_bounding_box()?;
+            eval_geo_bbox_on_reader(&nd, &bbox, base_doc, out_mask)
+        }
+    }
 }
 
 fn eval_geo_bbox_on_reader(
@@ -1846,9 +2012,22 @@ mod tests {
         assert!(tile0.contains_point(40.7580, -73.9855));
         assert!(tile0.contains_point(-33.8688, 151.2093));
 
-        // Valid H3 cell header (mode=1, res=5, base_cell=20)
-        let h3 = decode_geohex_bbox("85283473fffffff").unwrap();
-        assert!(h3.min_lat <= h3.max_lat);
+        // H3 cell round-trip with Times Square coordinates and edge cases
+        let h3_key = encode_geohex(40.7580, -73.9855, 5).unwrap();
+        let h3 = decode_geohex_bbox(&h3_key).unwrap();
+        assert!(h3.contains_point(40.7580, -73.9855));
+        assert!(!h3.contains_point(37.7749, -122.4194));
+        let fixed_h3 = decode_geohex_bbox("85283473fffffff").unwrap();
+        assert!(fixed_h3.min_lat <= fixed_h3.max_lat);
+        // Dateline cell encloses points on both sides of +/-180.
+        let dl_pos = encode_geohex(0.0, 179.99, 3).unwrap();
+        let dl_bbox = decode_geohex_bbox(&dl_pos).unwrap();
+        assert!(dl_bbox.contains_point(0.0, 179.99));
+        // Polar cell spans full longitude and includes the pole.
+        let np_key = encode_geohex(89.99, 10.0, 2).unwrap();
+        let np_bbox = decode_geohex_bbox(&np_key).unwrap();
+        assert!(np_bbox.contains_point(89.99, 10.0));
+        assert_eq!(np_bbox.max_lat, MAX_LATITUDE);
         assert!(decode_geohex_bbox("not-hex").is_err());
         assert!(decode_geohash_bbox("").is_err());
     }

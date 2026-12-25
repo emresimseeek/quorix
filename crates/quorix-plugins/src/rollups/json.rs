@@ -14,6 +14,8 @@ pub enum JsonValue {
     Bool(bool),
     /// JSON number (`f64` preserves integers up to 2^53 exactly).
     Number(f64),
+    /// JSON floating-point number that always serializes with a decimal point (e.g. `1.0`).
+    Float(f64),
     /// JSON string.
     String(String),
     /// JSON array.
@@ -99,7 +101,9 @@ impl JsonValue {
     #[must_use]
     pub fn as_i64(&self) -> Option<i64> {
         match self {
-            Self::Number(n) if n.is_finite() && n.fract() == 0.0 => Some(*n as i64),
+            Self::Number(n) | Self::Float(n) if n.is_finite() && n.fract() == 0.0 => {
+                Some(*n as i64)
+            }
             _ => None,
         }
     }
@@ -108,7 +112,9 @@ impl JsonValue {
     #[must_use]
     pub fn as_u64(&self) -> Option<u64> {
         match self {
-            Self::Number(n) if n.is_finite() && n.fract() == 0.0 && *n >= 0.0 => Some(*n as u64),
+            Self::Number(n) | Self::Float(n) if n.is_finite() && n.fract() == 0.0 && *n >= 0.0 => {
+                Some(*n as u64)
+            }
             _ => None,
         }
     }
@@ -117,7 +123,7 @@ impl JsonValue {
     #[must_use]
     pub fn as_f64(&self) -> Option<f64> {
         match self {
-            Self::Number(n) => Some(*n),
+            Self::Number(n) | Self::Float(n) => Some(*n),
             _ => None,
         }
     }
@@ -180,6 +186,15 @@ impl JsonValue {
             Self::Number(n) => {
                 if n.is_finite() && n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0 {
                     let _ = write!(out, "{}", *n as i64);
+                } else if n.is_finite() {
+                    let _ = write!(out, "{n}");
+                } else {
+                    out.push_str("null");
+                }
+            }
+            Self::Float(n) => {
+                if n.is_finite() && n.fract() == 0.0 {
+                    let _ = write!(out, "{n:.1}");
                 } else if n.is_finite() {
                     let _ = write!(out, "{n}");
                 } else {

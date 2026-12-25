@@ -20,7 +20,7 @@ fn parse_valid_hybrid_queries_1_to_5() {
                 ],
                 "pagination_depth": 50,
                 "filter": { "term": { "category": "tech" } },
-                "boost": 2.0,
+                "boost": 1.0,
                 "_name": "main_hybrid"
             }
         }"#,
@@ -31,7 +31,7 @@ fn parse_valid_hybrid_queries_1_to_5() {
             assert_eq!(h.queries.len(), 1);
             assert_eq!(h.pagination_depth, Some(50));
             assert!(h.filter.is_some());
-            assert_eq!(h.boost, 2.0);
+            assert_eq!(h.boost, 1.0);
             assert_eq!(h.name.as_deref(), Some("main_hybrid"));
             assert!(contains_hybrid(&q1));
         }
@@ -129,6 +129,16 @@ fn reject_invalid_hybrid_queries() {
     .unwrap_err();
     assert!(matches!(err, QuorixError::IllegalArgument { .. }));
 
+    // Non-default boost is rejected by OpenSearch 3.10.1 HybridQueryBuilder
+    let err =
+        parse_query_dsl(r#"{ "hybrid": { "queries": [{ "match_all": {} }], "boost": 2.0 } }"#)
+            .unwrap_err();
+    assert!(matches!(err, QuorixError::Parsing { .. }));
+    assert!(
+        err.to_string()
+            .contains("[hybrid] query does not support [boost]")
+    );
+
     // Unknown parameter
     assert!(
         parse_query_dsl(r#"{ "hybrid": { "queries": [{ "match_all": {} }], "bogus": true } }"#)
@@ -139,17 +149,17 @@ fn reject_invalid_hybrid_queries() {
 #[test]
 fn hybrid_canonical_eq_and_boost_multiply() {
     let a = parse_query_dsl(
-        r#"{ "hybrid": { "queries": [{ "term": { "tag": "x" } }], "boost": 1.5 } }"#,
+        r#"{ "hybrid": { "queries": [{ "term": { "tag": "x" } }], "boost": 1.0 } }"#,
     )
     .expect("a");
     let b = parse_query_dsl(
-        r#"{ "hybrid": { "queries": [{ "term": { "tag": "x" } }], "boost": 1.5 } }"#,
+        r#"{ "hybrid": { "queries": [{ "term": { "tag": "x" } }], "boost": 1.0 } }"#,
     )
     .expect("b");
     assert!(a.canonical_eq(&b));
 
     let boosted = a.with_boost_multiplied(2.0);
-    assert_eq!(boosted.boost(), 3.0);
+    assert_eq!(boosted.boost(), 2.0);
 }
 
 #[test]

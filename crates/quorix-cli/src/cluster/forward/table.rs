@@ -121,7 +121,6 @@ const LOCAL_ONLY: &[&str] = &[
     "security.authinfo",
     "cluster.allocation_explain",
     "search_shards",
-    "delete_all_pits",
     "get_all_pits",
     "indices.get_field_mapping",
 ];
@@ -179,7 +178,7 @@ pub fn decide(view: &RequestView<'_>) -> Plan {
                 kind: IdKind::Scroll,
             };
         }
-        "delete_pit" => return Plan::Cursor { kind: IdKind::Pit },
+        "delete_pit" | "delete_all_pits" => return Plan::Cursor { kind: IdKind::Pit },
         "asynchronous_search.get" | "asynchronous_search.delete" => {
             return Plan::Cursor {
                 kind: IdKind::Async,
@@ -329,6 +328,10 @@ mod tests {
         assert_eq!(
             decide(&view("security.reload_http_certificates", "PUT", None)),
             Plan::Local
+        );
+        assert_eq!(
+            decide(&view("delete_all_pits", "DELETE", None)),
+            Plan::Cursor { kind: IdKind::Pit }
         );
         assert_eq!(
             decide(&view("create_pit", "POST", Some("a"))),

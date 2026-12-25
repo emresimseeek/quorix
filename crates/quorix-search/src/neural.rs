@@ -63,9 +63,16 @@ pub trait NeuralInferenceProvider: Send + Sync {
 #[derive(Clone)]
 pub struct NeuralEmbeddingAdapter(pub Arc<dyn NeuralInferenceProvider>);
 
+/// The model of a `neural` query; without one the request is refused as in OpenSearch.
+fn required_model_id(model_id: Option<&str>) -> QuorixResult<&str> {
+    model_id.ok_or_else(|| QuorixError::IllegalArgument {
+        reason: "Invalid neural query: model_id must be provided.".to_owned(),
+    })
+}
+
 impl EmbeddingProvider for NeuralEmbeddingAdapter {
     fn embed_text(&self, model_id: Option<&str>, text: &str) -> QuorixResult<Vec<f32>> {
-        let mid = model_id.unwrap_or("default");
+        let mid = required_model_id(model_id)?;
         let mut out = self.0.embed_dense(mid, &[text.to_owned()])?;
         out.pop().ok_or_else(|| QuorixError::Internal {
             reason: "neural provider returned empty dense embedding batch".to_owned(),
@@ -74,7 +81,7 @@ impl EmbeddingProvider for NeuralEmbeddingAdapter {
     }
 
     fn embed_image(&self, model_id: Option<&str>, image: &str) -> QuorixResult<Vec<f32>> {
-        let mid = model_id.unwrap_or("default");
+        let mid = required_model_id(model_id)?;
         self.0.embed_text_image(mid, None, Some(image))
     }
 
@@ -84,7 +91,7 @@ impl EmbeddingProvider for NeuralEmbeddingAdapter {
         text: Option<&str>,
         image: Option<&str>,
     ) -> QuorixResult<Vec<f32>> {
-        let mid = model_id.unwrap_or("default");
+        let mid = required_model_id(model_id)?;
         self.0.embed_text_image(mid, text, image)
     }
 }
@@ -148,7 +155,12 @@ pub fn rewrite_neural_sparse_queries(
     match query {
         Query::NeuralSparse(q) if q.query_text.is_some() && q.query_tokens.is_empty() => {
             let text = q.query_text.as_deref().unwrap_or_default();
-            let model_id = q.model_id.as_deref().unwrap_or("default");
+            let model_id = q
+                .model_id
+                .as_deref()
+                .ok_or_else(|| QuorixError::IllegalArgument {
+                    reason: "Invalid neural_sparse query: model_id must be provided.".to_owned(),
+                })?;
             let mut batch = provider.encode_sparse(model_id, &[text.to_owned()])?;
             let weights = batch.pop().ok_or_else(|| QuorixError::Internal {
                 reason: "neural provider returned empty sparse encoding batch".to_owned(),

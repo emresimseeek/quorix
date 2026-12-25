@@ -298,7 +298,7 @@ async fn candle_local_bridge_dense_sparse_rerank_and_pipeline() {
         SearchPipelineDefinition::parse("candle_pipe", pipeline_json.to_string().as_bytes())
             .expect("parse pipeline");
 
-    let req = SearchRequest::new(
+    let mut req = SearchRequest::new(
         "docs",
         Query::Match(MatchQuery {
             fuzzy: None,
@@ -313,6 +313,8 @@ async fn candle_local_bridge_dense_sparse_rerank_and_pipeline() {
             auto_generate_synonyms_phrase_query: true,
         }),
     );
+    req.pipeline_source.rerank_ext_json =
+        Some(r#"{"query_context":{"query_text":"rust search engine"}}"#.to_owned());
     let mut resp = make_search_response(vec![
         make_hit("1", 0.5, r#"{"title":"cooking pasta recipe"}"#),
         make_hit("2", 0.4, r#"{"title":"rust search engine vector"}"#),
@@ -348,12 +350,18 @@ async fn remote_http_connector_bridge_e2e_pipeline() {
     let roles = NodeRoleSet::ml_only();
 
     let make_connector = |id: &str, path: &str, body_tmpl: &str, post_path: &str| {
+        let pre = if path == "/rerank" {
+            Some("connector.pre_process.cohere.rerank".to_owned())
+        } else {
+            None
+        };
         let cfg = ConnectorConfig {
             name: id.to_owned(),
             description: None,
             version: "1".to_owned(),
             protocol: ConnectorProtocol::Http,
             parameters: BTreeMap::new(),
+            client_config: None,
             actions: vec![ConnectorAction {
                 action_type: ActionType::Predict,
                 method: HttpMethod::Post,
@@ -363,7 +371,7 @@ async fn remote_http_connector_bridge_e2e_pipeline() {
                     "application/json".to_owned(),
                 )]),
                 request_body: Some(body_tmpl.to_owned()),
-                pre_process_function: None,
+                pre_process_function: pre,
                 post_process_function: Some(post_path.to_owned()),
             }],
         };
@@ -456,7 +464,7 @@ async fn remote_http_connector_bridge_e2e_pipeline() {
         SearchPipelineDefinition::parse("remote_pipe", pipeline_json.to_string().as_bytes())
             .expect("parse remote pipeline");
 
-    let req = SearchRequest::new(
+    let mut req = SearchRequest::new(
         "docs",
         Query::Match(MatchQuery {
             fuzzy: None,
@@ -471,6 +479,8 @@ async fn remote_http_connector_bridge_e2e_pipeline() {
             auto_generate_synonyms_phrase_query: true,
         }),
     );
+    req.pipeline_source.rerank_ext_json =
+        Some(r#"{"query_context":{"query_text":"rust search"}}"#.to_owned());
     // Hit "pasta" starts higher than hit "rust"; remote reranker must invert them!
     let mut resp = make_search_response(vec![
         make_hit("pasta", 0.9, r#"{"title":"cooking pasta"}"#),

@@ -57,7 +57,7 @@ curl -s 'http://127.0.0.1:9200/_cluster/health?wait_for_status=green&timeout=120
 reachable from this machine only, on `127.0.0.1:9200`, `9201` and `9202`. Each has its own volume and a
 2 GiB memory limit. `docker compose -f docker/compose.cluster.yml down` keeps the volumes, `down -v`
 deletes the data. The nodes run the released image
-`ghcr.io/emresimseeek/quorix:1.0.7`; to use another one, set `QUORIX_IMAGE`.
+`ghcr.io/emresimseeek/quorix:1.0.8`; to use another one, set `QUORIX_IMAGE`.
 
 ### Plain processes
 
@@ -173,6 +173,24 @@ helm install quorix deploy/helm/quorix --set replicaCount=3 --set security.enabl
   --set security.transportTlsSecretName=quorix-transport-tls
 ```
 
+## Key for the credentials of model connectors
+
+The credentials of a connector to a remote model are stored encrypted. A single node makes its own key file
+(`ml.keystore`) with the first credential. In a cluster every node needs the same key; without it a connector
+with a credential is refused. Make one key and keep a copy in a safe place, because the credentials cannot be
+read without it:
+
+```bash
+openssl rand -base64 32
+```
+
+- Docker Compose: set `QUORIX_ML_MASTER_KEY` in the shell that runs `docker compose`; all three nodes get it.
+- Plain processes: set `QUORIX_ML_MASTER_KEY` on every node.
+- Helm: `kubectl create secret generic quorix-ml-key --from-literal=key='<the key>'`, then install or upgrade
+  with `--set ml.masterKeySecret.name=quorix-ml-key`.
+
+To use another key, change it on all nodes and enter the credentials of the connectors again.
+
 ## Check the cluster
 
 ```bash
@@ -268,6 +286,43 @@ let it retry or use several nodes. For an upgrade replace the binary or image be
 A node never gets index files from a node of a newer version. If a node that still runs the old version crashes or
 gets a new copy during the upgrade, that copy waits and the cluster stays `yellow`. `_cat/shards` then shows only
 replicas on nodes with the old version as not started: go on and upgrade one of these nodes next.
+
+### From 1.0.7
+
+Upgrade node by node as above. Until every node runs 1.0.8 (a stopped node counts until it is removed from the
+cluster), what 1.0.7 cannot read is refused with an error:
+
+- search pipelines with `rerank` and `by_field`, with an empty `ml_opensearch.model_id`, with the normalization
+  technique `rrf`, or with `z_score` and `lower_bounds` that are not numbers;
+- connectors with a credential.
+
+### Back to 1.0.7
+
+A cluster can go back to 1.0.7 without a snapshot. Take one anyway before you start.
+
+1. Delete the search pipelines of the kinds above. 1.0.7 does not start while one of them exists; its log then names
+   the pipeline (`replicated search pipeline [<id>] is corrupt`).
+
+   ```bash
+   curl -s 'localhost:9200/_search/pipeline?pretty'
+   curl -XDELETE 'localhost:9200/_search/pipeline/<id>'
+   ```
+
+2. Change the version node by node. A node with 1.0.7 does not take index files from a node with 1.0.8, so its copies
+   wait and the cluster stays `yellow` until the last node is back. Until then an index can have a single usable copy:
+   do not stop a second node, and expect a short break of reads and writes while the last node restarts.
+3. Wait for `green`.
+
+What is different on 1.0.7 afterwards:
+
+- Connectors with a credential are kept, but remote models cannot be called. Do not change a credential on 1.0.7; enter
+  the credentials again after the next upgrade.
+- `rank_constant` of the `score-ranker-processor` (always `60`), and `mode` and `upper_bounds` of `min_max` are ignored.
+- Chunks of a `semantic` field without a `token_limit` hold 100 tokens instead of 384.
+
+From 1.0.8 on, a node starts although it cannot read a search pipeline, stored script, k-NN model, data source, snapshot
+repository or policy of a newer version. It writes a warning, keeps the definition, and only its use is an error.
+Security definitions have to be readable.
 
 ### From 1.0.3 or older
 

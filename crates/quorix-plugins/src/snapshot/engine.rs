@@ -1566,6 +1566,15 @@ impl SnapshotEngine {
         };
 
         let metas = backend.select_indices(&req.indices);
+        let data_streams: Vec<SnapshotDataStream> = backend
+            .select_data_streams(&req.indices)
+            .into_iter()
+            .filter(|d| {
+                d.backing_indices
+                    .iter()
+                    .all(|b| metas.iter().any(|m| &m.name == b))
+            })
+            .collect();
         if !req.ignore_unavailable {
             for pat in &req.indices {
                 let p = pat.trim();
@@ -1577,20 +1586,11 @@ impl SnapshotEngine {
                 {
                     continue;
                 }
-                if !metas.iter().any(|i| i.name == p) {
+                if !metas.iter().any(|i| i.name == p) && !data_streams.iter().any(|d| d.name == p) {
                     return Err(SnapshotError::IndexNotFound(p.to_owned()));
                 }
             }
         }
-        let data_streams: Vec<SnapshotDataStream> = backend
-            .select_data_streams(&req.indices)
-            .into_iter()
-            .filter(|d| {
-                d.backing_indices
-                    .iter()
-                    .all(|b| metas.iter().any(|m| &m.name == b))
-            })
-            .collect();
         let shard_total: usize = metas.iter().map(|m| m.shard_count).sum();
         if let Some(m) = self
             .manifests
@@ -2093,40 +2093,48 @@ impl SnapshotEngine {
             )));
         }
 
+        // Follow OpenSearch 3.10.1 RestoreService + IndexUtils.filterIndices:
+        // match data streams first (ignoring unavailable), replace matched stream names with
+        // their backing index names, then filter snapshot indices.
         let mut selected: Vec<&SnapshotIndexRecord> = Vec::new();
         let mut chosen: Vec<&SnapshotDataStream> = Vec::new();
         if req.indices.is_empty() {
             selected.extend(manifest.indices.iter());
             chosen.extend(manifest.data_streams.iter());
         } else {
-            for pat in &req.indices {
-                let mut found = false;
-                for idx in &manifest.indices {
-                    if glob_match(pat, &idx.name) {
-                        if !selected.iter().any(|m| m.name == idx.name) {
-                            selected.push(idx);
-                        }
-                        found = true;
+            let ds_names: Vec<&str> = manifest
+                .data_streams
+                .iter()
+                .map(|d| d.name.as_str())
+                .collect();
+            let requested_ds = filter_snapshot_names(&ds_names, &req.indices, true)?;
+            let mut ds_backing: BTreeSet<&str> = BTreeSet::new();
+            for ds_name in &requested_ds {
+                if let Some(ds) = manifest.data_streams.iter().find(|d| &d.name == ds_name) {
+                    chosen.push(ds);
+                    for backing in &ds.backing_indices {
+                        ds_backing.insert(backing.as_str());
                     }
                 }
-                // A data stream that is named brings its backing indices along.
-                for ds in &manifest.data_streams {
-                    if glob_match(pat, &ds.name) {
-                        found = true;
-                        if !chosen.iter().any(|c| c.name == ds.name) {
-                            chosen.push(ds);
-                        }
-                        for backing in &ds.backing_indices {
-                            if let Some(idx) = manifest.indices.iter().find(|i| &i.name == backing)
-                                && !selected.iter().any(|m| m.name == idx.name)
-                            {
-                                selected.push(idx);
-                            }
-                        }
-                    }
-                }
-                if !found && !req.ignore_unavailable {
-                    return Err(SnapshotError::IndexMissing(pat.clone()));
+            }
+            let mut request_indices: Vec<String> = req
+                .indices
+                .iter()
+                .filter(|pat| {
+                    let clean = pat.trim().strip_prefix('+').unwrap_or(pat.trim());
+                    !chosen.iter().any(|ds| ds.name == clean)
+                })
+                .cloned()
+                .collect();
+            for backing in &ds_backing {
+                request_indices.push((*backing).to_owned());
+            }
+            let index_names: Vec<&str> = manifest.indices.iter().map(|i| i.name.as_str()).collect();
+            let matched_indices =
+                filter_snapshot_names(&index_names, &request_indices, req.ignore_unavailable)?;
+            for idx in &manifest.indices {
+                if matched_indices.iter().any(|name| name == &idx.name) {
+                    selected.push(idx);
                 }
             }
         }
@@ -2175,8 +2183,8 @@ impl SnapshotEngine {
             let (target, stream_target) = match stream {
                 Some(ds) => {
                     let stream_target = req.apply_rename(&ds.name);
-                    let target = match idx.name.strip_prefix(&format!(".ds-{}", ds.name)) {
-                        Some(suffix) => format!(".ds-{stream_target}{suffix}"),
+                    let target = match idx.name.strip_prefix(".ds-") {
+                        Some(rest) => format!(".ds-{}", req.apply_rename(rest)),
                         None => req.apply_rename(&idx.name),
                     };
                     (target, Some(stream_target))
@@ -2356,6 +2364,91 @@ impl SnapshotEngine {
     }
 }
 
+/// Filters `available` names against `patterns` matching OpenSearch 3.10.1
+/// `IndexUtils.filterIndices` (with `allowNoIndices = true`).
+fn filter_snapshot_names(
+    available: &[&str],
+    patterns: &[String],
+    ignore_unavailable: bool,
+) -> Result<Vec<String>, SnapshotError> {
+    if patterns.is_empty() || patterns.iter().all(|p| matches!(p.trim(), "_all" | "*")) {
+        return Ok(available.iter().map(|s| (*s).to_owned()).collect());
+    }
+    let trimmed: Vec<&str> = patterns
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if trimmed.is_empty() {
+        return Ok(available.iter().map(|s| (*s).to_owned()).collect());
+    }
+    // Move exclusions to the end so they apply after inclusions, matching IndexUtils.filterIndices.
+    let mut ordered: Vec<&str> = Vec::with_capacity(trimmed.len());
+    ordered.extend(trimmed.iter().copied().filter(|s| !s.starts_with('-')));
+    ordered.extend(trimmed.iter().copied().filter(|s| s.starts_with('-')));
+
+    let mut result: Option<BTreeSet<String>> = None;
+    for (i, &raw) in ordered.iter().enumerate() {
+        if matches!(raw, "_all" | "*") {
+            let set = result.get_or_insert_with(BTreeSet::new);
+            for &candidate in available {
+                set.insert(candidate.to_owned());
+            }
+            continue;
+        }
+        if available.contains(&raw) {
+            result
+                .get_or_insert_with(BTreeSet::new)
+                .insert(raw.to_owned());
+            continue;
+        }
+        let (add, pat) = if let Some(rest) = raw.strip_prefix('+') {
+            if i == 0 {
+                result = Some(BTreeSet::new());
+            }
+            (true, rest)
+        } else if let Some(rest) = raw.strip_prefix('-') {
+            if i == 0 {
+                result = Some(available.iter().map(|s| (*s).to_owned()).collect());
+            }
+            (false, rest)
+        } else {
+            (true, raw)
+        };
+        if pat.is_empty() || (!pat.contains('*') && !pat.contains('?')) {
+            if !available.contains(&pat) {
+                if !ignore_unavailable {
+                    return Err(SnapshotError::IndexMissing(pat.to_owned()));
+                }
+                if result.is_none() {
+                    result = Some(BTreeSet::new());
+                }
+            } else if let Some(set) = &mut result {
+                if add {
+                    set.insert(pat.to_owned());
+                } else {
+                    set.remove(pat);
+                }
+            }
+            continue;
+        }
+        let set = result.get_or_insert_with(BTreeSet::new);
+        for &candidate in available {
+            if glob_match(pat, candidate) {
+                if add {
+                    set.insert(candidate.to_owned());
+                } else {
+                    set.remove(candidate);
+                }
+            }
+        }
+    }
+    match result {
+        Some(set) => Ok(set.into_iter().collect()),
+        None => Ok(ordered.into_iter().map(str::to_owned).collect()),
+    }
+}
+
 #[cfg(test)]
 mod restore_option_tests {
     use super::*;
@@ -2406,5 +2499,39 @@ mod restore_name_tests {
         let err = RestoreRequest::from_json(br#"{"rename_pattern":"(","rename_replacement":"x"}"#)
             .expect_err("bad pattern");
         assert!(err.to_string().contains("rename_pattern"));
+    }
+
+    #[test]
+    fn filter_snapshot_names_follows_index_utils_rules() {
+        let avail = ["idx1", "idx2", ".ds-logs-000001"];
+        assert_eq!(
+            filter_snapshot_names(&avail, &["_all".to_owned()], false).unwrap(),
+            vec!["idx1", "idx2", ".ds-logs-000001"]
+        );
+        assert_eq!(
+            filter_snapshot_names(&avail, &["-idx2".to_owned()], false).unwrap(),
+            vec![".ds-logs-000001", "idx1"]
+        );
+        assert_eq!(
+            filter_snapshot_names(&avail, &["-idx2".to_owned(), "idx*".to_owned()], false).unwrap(),
+            vec!["idx1"]
+        );
+        assert_eq!(
+            filter_snapshot_names(&avail, &["_all".to_owned(), "-idx2".to_owned()], false).unwrap(),
+            vec![".ds-logs-000001", "idx1"]
+        );
+        assert_eq!(
+            filter_snapshot_names(&avail, &["+idx1".to_owned()], false).unwrap(),
+            vec!["idx1"]
+        );
+        assert!(matches!(
+            filter_snapshot_names(&avail, &["missing".to_owned()], false),
+            Err(SnapshotError::IndexMissing(name)) if name == "missing"
+        ));
+        assert!(
+            filter_snapshot_names(&avail, &["missing".to_owned()], true)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

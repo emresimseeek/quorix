@@ -524,6 +524,94 @@ impl ReplicationHook for Replicator {
         let key = batch.key;
         self.replicate_shard(key, batch)
     }
+
+    fn replicate_batches(
+        &self,
+        batches: Vec<(OpBatch, Option<WritePermit>)>,
+    ) -> std::collections::BTreeMap<ShardKey, QuorixResult<ShardAck>> {
+        let mut acks = std::collections::BTreeMap::new();
+        if batches.is_empty() {
+            return acks;
+        }
+        let Some(this) = self.this.upgrade() else {
+            for (batch, permit) in batches {
+                let key = batch.key;
+                let res = self.replicate_shard(key, batch);
+                drop(permit);
+                acks.insert(key, res);
+            }
+            return acks;
+        };
+        let results = block_on(&self.runtime, async move {
+            let mut set = JoinSet::new();
+            let mut in_flight: HashMap<tokio::task::Id, (ShardKey, String)> =
+                HashMap::with_capacity(batches.len());
+            let mut immediate = Vec::new();
+            for (batch, permit) in batches {
+                let key = batch.key;
+                let Some(tracker) = this.trackers.get(&key) else {
+                    drop(permit);
+                    immediate.push((
+                        key,
+                        Err(unconfirmed(
+                            &batch.index,
+                            "this node has no tracker for the shard",
+                        )),
+                    ));
+                    continue;
+                };
+                if tracker.phase() == super::tracker::Phase::Active
+                    && let Ok(checkpoints) = this.engine.shard_checkpoints(key)
+                {
+                    tracker.record_primary_checkpoint(checkpoints.local);
+                }
+                let index = batch.index.clone();
+                let repl = Arc::clone(&this);
+                let abort = set.spawn_on(
+                    async move {
+                        let res = repl.replicate_to_copies(&tracker, batch).await;
+                        repl.after_replication(&tracker);
+                        // Release this shard's write permit as soon as its own replication settles.
+                        drop(permit);
+                        (key, res)
+                    },
+                    &self.runtime,
+                );
+                in_flight.insert(abort.id(), (key, index));
+            }
+            while let Some(joined) = set.join_next().await {
+                match joined {
+                    Ok(entry) => {
+                        immediate.push(entry);
+                    }
+                    Err(err) => {
+                        if let Some(entry) = join_error_entry(&mut in_flight, err) {
+                            immediate.push(entry);
+                        }
+                    }
+                }
+            }
+            immediate
+        });
+        for (key, res) in results {
+            acks.insert(key, res);
+        }
+        acks
+    }
+}
+
+fn join_error_entry(
+    in_flight: &mut HashMap<tokio::task::Id, (ShardKey, String)>,
+    err: tokio::task::JoinError,
+) -> Option<(ShardKey, QuorixResult<ShardAck>)> {
+    let (key, index) = in_flight.remove(&err.id())?;
+    Some((
+        key,
+        Err(unconfirmed(
+            &index,
+            &format!("replication task failed: {err}"),
+        )),
+    ))
 }
 
 enum WaitActive {
@@ -891,5 +979,25 @@ mod tests {
             matches!(err, QuorixError::ServiceUnavailable { ref reason } if reason.contains("outcome is unknown")),
             "unexpected error: {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn join_error_entry_reports_unconfirmed_for_panicked_shard_task() {
+        let key = ShardKey::new(IndexUuid::from_bytes([21u8; 16]), 2);
+        let mut set = JoinSet::new();
+        let mut in_flight = HashMap::new();
+        let abort = set.spawn(async move {
+            panic!("simulated replication task panic");
+        });
+        in_flight.insert(abort.id(), (key, "logs".to_owned()));
+        let joined = set.join_next().await.expect("task joined");
+        let err = joined.expect_err("task must report join error");
+        let (got_key, res) = join_error_entry(&mut in_flight, err).expect("entry returned");
+        assert_eq!(got_key, key);
+        assert!(matches!(
+            res,
+            Err(QuorixError::ServiceUnavailable { ref reason })
+                if reason.contains("replication task failed")
+        ));
     }
 }

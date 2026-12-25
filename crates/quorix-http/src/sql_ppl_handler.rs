@@ -229,12 +229,14 @@ pub(crate) async fn dispatch_sql_ppl(
     engine: &Arc<SingleNodeEngine>,
     ctx: &HttpRequestContext,
 ) -> Option<QuorixResult<Resp>> {
-    if ctx.matched.route.path_template.starts_with("/_opendistro/") {
+    let template = ctx.matched.route.path_template;
+    if template == "/_opendistro/_sql"
+        || template.starts_with("/_opendistro/_sql/")
+        || template == "/_opendistro/_ppl"
+        || template.starts_with("/_opendistro/_ppl/")
+    {
         let method = ctx.matched.route.method.as_str();
-        let reason = format!(
-            "no handler found for uri [{}] and method [{method}]",
-            ctx.matched.route.path_template
-        );
+        let reason = format!("no handler found for uri [{template}] and method [{method}]");
         return Some(Ok(json_val_response(
             StatusCode::BAD_REQUEST,
             json!({ "error": reason }),
@@ -1106,6 +1108,17 @@ fn datasource_name_param(ctx: &HttpRequestContext) -> QuorixResult<&str> {
 
 fn op_datasource_get(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
     let name = datasource_name_param(ctx)?;
+    if let Some((_, err)) = engine
+        .unreadable_datasources
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(name)
+    {
+        return Err(QuorixError::StorageCorruption {
+            reason: format!("query datasource [{name}] cannot be read by this version: {err}"),
+            caused_by: None,
+        });
+    }
     let Some(record) = engine.sql_ppl_service.datasources.get(name) else {
         return Err(QuorixError::ResourceNotFound {
             resource_type: "datasource".to_owned(),
@@ -1144,7 +1157,13 @@ fn op_datasource_update(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> 
 
 fn op_datasource_delete(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
     let name = datasource_name_param(ctx)?;
-    if !engine.sql_ppl_service.datasources.delete(name) {
+    let removed_unreadable = engine
+        .unreadable_datasources
+        .write()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(name)
+        .is_some();
+    if !engine.sql_ppl_service.datasources.delete(name) && !removed_unreadable {
         return Err(QuorixError::ResourceNotFound {
             resource_type: "datasource".to_owned(),
             resource_id: name.to_owned(),

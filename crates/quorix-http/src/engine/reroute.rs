@@ -57,6 +57,7 @@ impl SingleNodeEngine {
         routing: Option<&str>,
         source: &[u8],
         override_pipeline: Option<&str>,
+        sec: Option<&SecurityContext>,
     ) -> QuorixResult<Option<RoutedPipelineOutput>> {
         let (initial, final_p) = self.resolve_ingest_pipelines(index, override_pipeline);
         let state = self.store.current_state();
@@ -64,6 +65,7 @@ impl SingleNodeEngine {
         if initial.is_none() && final_p.is_none() && !initial_has_semantic {
             return Ok(None);
         }
+        let caller = crate::ml_handler::resolve_ml_caller_security(self, sec)?;
         let mut doc = crate::ingest::IngestDoc::from_json_source(
             index.to_owned(),
             id.map(str::to_owned),
@@ -71,37 +73,40 @@ impl SingleNodeEngine {
             source,
         )?;
         let neural = self.neural_provider();
-        let dropped = if initial.is_some() || final_p.is_some() {
-            crate::ingest::PipelineExecutor::execute_chain_with_neural(
-                &state,
-                initial.as_deref(),
-                final_p.as_deref(),
-                &mut doc,
-                neural.as_deref(),
-            )?
-        } else {
-            false
-        };
-        if !dropped
-            && let Some(target_idx) =
-                crate::semantic::resolve_semantic_target_index(&state, &doc.index)
-            && let Some(meta) = state.index_by_name(target_idx)
-            && quorix_index::mapping_has_semantic_fields(&meta.mapping)
-        {
-            let mut docs = [doc];
-            let mut errs = [None];
-            crate::semantic::apply_semantic_fields_batch(
-                &meta.mapping,
-                self.ml_state(),
-                &mut docs,
-                &mut errs,
-                neural.as_deref(),
-            );
-            if let Some(err) = errs[0].take() {
-                return Err(err);
+        let (dropped, doc) = crate::ml_handler::with_optional_ml_caller_security(caller, || {
+            let dropped = if initial.is_some() || final_p.is_some() {
+                crate::ingest::PipelineExecutor::execute_chain_with_neural(
+                    &state,
+                    initial.as_deref(),
+                    final_p.as_deref(),
+                    &mut doc,
+                    neural.as_deref(),
+                )?
+            } else {
+                false
+            };
+            if !dropped
+                && let Some(target_idx) =
+                    crate::semantic::resolve_semantic_target_index(&state, &doc.index)
+                && let Some(meta) = state.index_by_name(target_idx)
+                && quorix_index::mapping_has_semantic_fields(&meta.mapping)
+            {
+                let mut docs = [doc];
+                let mut errs = [None];
+                crate::semantic::apply_semantic_fields_batch(
+                    &meta.mapping,
+                    self.ml_state(),
+                    &mut docs,
+                    &mut errs,
+                    neural.as_deref(),
+                );
+                if let Some(err) = errs[0].take() {
+                    return Err(err);
+                }
+                doc = docs.into_iter().next().expect("single semantic doc");
             }
-            doc = docs.into_iter().next().expect("single semantic doc");
-        }
+            Ok((dropped, doc))
+        })?;
         Ok(Some(RoutedPipelineOutput {
             index: doc.index.clone(),
             id: doc.id.clone(),
@@ -116,6 +121,7 @@ impl SingleNodeEngine {
     pub fn run_ingest_pipeline_batch(
         &self,
         jobs: &[RoutedPipelineJob<'_>],
+        sec: Option<&SecurityContext>,
     ) -> Vec<QuorixResult<Option<RoutedPipelineOutput>>> {
         let mut results: Vec<QuorixResult<Option<RoutedPipelineOutput>>> =
             (0..jobs.len()).map(|_| Ok(None)).collect();
@@ -149,6 +155,17 @@ impl SingleNodeEngine {
         if groups.is_empty() {
             return results;
         }
+        let caller = match crate::ml_handler::resolve_ml_caller_security(self, sec) {
+            Ok(caller) => caller,
+            Err(err) => {
+                for idxs in groups.into_values() {
+                    for job_idx in idxs {
+                        results[job_idx] = Err(err.clone());
+                    }
+                }
+                return results;
+            }
+        };
         let neural = self.neural_provider();
         for ((initial, final_p, _sem_hint), idxs) in groups {
             let mut docs: Vec<crate::ingest::IngestDoc> = Vec::with_capacity(idxs.len());
@@ -173,25 +190,29 @@ impl SingleNodeEngine {
             if docs.is_empty() {
                 continue;
             }
-            let mut errs: Vec<Option<QuorixError>> = if initial.is_some() || final_p.is_some() {
-                match crate::ingest::PipelineExecutor::execute_batch_chain_with_neural(
-                    &state,
-                    initial.as_deref(),
-                    final_p.as_deref(),
-                    &mut docs,
-                    neural.as_deref(),
-                ) {
-                    Ok(errs) => errs,
-                    Err(batch_err) => {
-                        for job_idx in valid_idxs {
-                            results[job_idx] = Err(batch_err.clone());
-                        }
-                        continue;
+            let mut errs: Vec<Option<QuorixError>> =
+                crate::ml_handler::with_optional_ml_caller_security(caller, || {
+                    if initial.is_some() || final_p.is_some() {
+                        crate::ingest::PipelineExecutor::execute_batch_chain_with_neural(
+                            &state,
+                            initial.as_deref(),
+                            final_p.as_deref(),
+                            &mut docs,
+                            neural.as_deref(),
+                        )
+                    } else {
+                        Ok(vec![None; docs.len()])
                     }
-                }
-            } else {
-                vec![None; docs.len()]
-            };
+                })
+                .unwrap_or_else(|batch_err| {
+                    for job_idx in &valid_idxs {
+                        results[*job_idx] = Err(batch_err.clone());
+                    }
+                    Vec::new()
+                });
+            if errs.is_empty() && !docs.is_empty() {
+                continue;
+            }
             let mut by_target: BTreeMap<String, Vec<usize>> = BTreeMap::new();
             for (pos, doc) in docs.iter().enumerate() {
                 if doc.dropped || errs[pos].is_some() {
@@ -211,19 +232,21 @@ impl SingleNodeEngine {
                         .push(pos);
                 }
             }
-            for (target_idx, positions) in by_target {
-                let Some(meta) = state.index_by_name(&target_idx) else {
-                    continue;
-                };
-                crate::semantic::apply_semantic_fields_subset(
-                    &meta.mapping,
-                    self.ml_state(),
-                    &mut docs,
-                    &mut errs,
-                    &positions,
-                    neural.as_deref(),
-                );
-            }
+            crate::ml_handler::with_optional_ml_caller_security(caller, || {
+                for (target_idx, positions) in by_target {
+                    let Some(meta) = state.index_by_name(&target_idx) else {
+                        continue;
+                    };
+                    crate::semantic::apply_semantic_fields_subset(
+                        &meta.mapping,
+                        self.ml_state(),
+                        &mut docs,
+                        &mut errs,
+                        &positions,
+                        neural.as_deref(),
+                    );
+                }
+            });
             for ((job_idx, doc), err_opt) in valid_idxs.into_iter().zip(docs).zip(errs) {
                 results[job_idx] = match err_opt {
                     Some(err) => Err(err),
@@ -290,13 +313,16 @@ impl SingleNodeEngine {
         )?;
         doc.seed_write_options(opts);
         let neural = self.neural_provider();
-        let dropped = crate::ingest::PipelineExecutor::execute_chain_with_neural(
-            &state,
-            initial.as_deref(),
-            final_p.as_deref(),
-            &mut doc,
-            neural.as_deref(),
-        )?;
+        let dropped =
+            crate::ml_handler::with_optional_ml_caller_security(opts.user.as_ref(), || {
+                crate::ingest::PipelineExecutor::execute_chain_with_neural(
+                    &state,
+                    initial.as_deref(),
+                    final_p.as_deref(),
+                    &mut doc,
+                    neural.as_deref(),
+                )
+            })?;
         if dropped {
             return Ok(Some(Rerouted::Dropped(Box::new(WriteOutcome {
                 index: doc.index,

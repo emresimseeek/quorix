@@ -773,7 +773,7 @@ async fn routed_pipeline_batch_coalesces_semantic_calls() {
         .collect();
 
     provider.reset_stats();
-    let results = node.engine.run_ingest_pipeline_batch(&jobs);
+    let results = node.engine.run_ingest_pipeline_batch(&jobs, None);
     assert_eq!(results.len(), 12);
     for res in results {
         let out = res.expect("pipeline ok").expect("pipeline output");
@@ -1057,6 +1057,515 @@ async fn semantic_bulk_update_flushes_and_releases_write_permit_before_model_cal
         vec![vec!["f1".to_owned()], vec!["1".to_owned()]]
     );
     provider.clear_gate();
+
+    node.shutdown().await;
+}
+
+struct LiveParityProvider;
+
+impl LiveParityProvider {
+    fn vec_for(text: &str) -> Vec<f32> {
+        let lower = text.to_lowercase();
+        if lower.contains("pasta") {
+            // cos([0.6, 0.8, 0, 0], [1, 0, 0, 0]) = 0.6 -> OpenSearch score = 0.8
+            vec![0.6, 0.8, 0.0, 0.0]
+        } else if lower.contains("cat") {
+            // cos([0.0, 1.0, 0, 0], [1, 0, 0, 0]) = 0.0 -> OpenSearch score = 0.5
+            vec![0.0, 1.0, 0.0, 0.0]
+        } else if lower.contains("alpha") {
+            // cos([0.8, 0.6, 0, 0], [1, 0, 0, 0]) = 0.8 -> OpenSearch score = 0.9
+            vec![0.8, 0.6, 0.0, 0.0]
+        } else {
+            vec![1.0, 0.0, 0.0, 0.0]
+        }
+    }
+}
+
+impl NeuralInferenceProvider for LiveParityProvider {
+    fn embed_dense(&self, model_id: &str, texts: &[String]) -> QuorixResult<Vec<Vec<f32>>> {
+        if model_id == "missing_mid" {
+            return Err(QuorixError::Typed {
+                status: 404,
+                error_type: "status_exception".to_owned(),
+                reason: format!("Failed to find model with the provided model id: {model_id}"),
+                caused_by: None,
+            });
+        }
+        Ok(texts.iter().map(|t| Self::vec_for(t)).collect())
+    }
+
+    fn embed_text_image(
+        &self,
+        _model_id: &str,
+        _text: Option<&str>,
+        _image_b64: Option<&str>,
+    ) -> QuorixResult<Vec<f32>> {
+        Ok(vec![1.0, 0.0, 0.0, 0.0])
+    }
+
+    fn encode_sparse(
+        &self,
+        _model_id: &str,
+        texts: &[String],
+    ) -> QuorixResult<Vec<HashMap<String, f32>>> {
+        Ok(texts
+            .iter()
+            .map(|t| {
+                if t.contains("prune_check") {
+                    HashMap::from([
+                        ("a".to_owned(), 0.4_f32),
+                        ("b".to_owned(), 0.3_f32),
+                        ("c".to_owned(), 0.3_f32),
+                    ])
+                } else {
+                    HashMap::from([("rust".to_owned(), 1.5_f32), ("engine".to_owned(), 0.5_f32)])
+                }
+            })
+            .collect())
+    }
+
+    fn rerank(
+        &self,
+        _model_id: &str,
+        _query: &str,
+        documents: &[String],
+    ) -> QuorixResult<Vec<f32>> {
+        Ok(vec![0.5; documents.len()])
+    }
+
+    fn generate_rag(
+        &self,
+        _model_id: &str,
+        _prompt: &str,
+        _contexts: &[String],
+    ) -> QuorixResult<String> {
+        Ok("ok".to_owned())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn semantic_live_comparison_parity_fixes() {
+    let node = Node::start().await;
+    node.engine
+        .set_neural_provider(Arc::new(LiveParityProvider));
+
+    // 1. Lowercase `function_name: "remote"` normalizes to `REMOTE` and auto-deploys unless deploy=false.
+    let (st, reg_remote) = node
+        .send(
+            Method::POST,
+            "/_plugins/_ml/models/_register",
+            Some(
+                &json!({
+                    "name": "remote-dense",
+                    "function_name": "remote",
+                    "model_config": {
+                        "model_type": "TEXT_EMBEDDING",
+                        "embedding_dimension": 4,
+                        "additional_config": { "space_type": "cosinesimil" }
+                    }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{reg_remote}");
+    let dense_id = reg_remote["model_id"].as_str().unwrap().to_owned();
+    let (_, m_get) = node
+        .send(
+            Method::GET,
+            &format!("/_plugins/_ml/models/{dense_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(m_get["algorithm"], "REMOTE");
+    assert_eq!(m_get["model_state"], "DEPLOYED");
+
+    let (st, reg_no_deploy) = node
+        .send(
+            Method::POST,
+            "/_plugins/_ml/models/_register?deploy=false",
+            Some(
+                &json!({
+                    "name": "remote-no-deploy",
+                    "function_name": "remote",
+                    "model_config": {
+                        "model_type": "TEXT_EMBEDDING",
+                        "embedding_dimension": 4,
+                        "additional_config": { "space_type": "cosinesimil" }
+                    }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{reg_no_deploy}");
+    let no_dep_id = reg_no_deploy["model_id"].as_str().unwrap().to_owned();
+    let (_, m_nd) = node
+        .send(
+            Method::GET,
+            &format!("/_plugins/_ml/models/{no_dep_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(m_nd["model_state"], "REGISTERED");
+
+    let (st, reg_sparse) = node
+        .send(
+            Method::POST,
+            "/_plugins/_ml/models/_register",
+            Some(
+                &json!({
+                    "name": "remote-sparse",
+                    "function_name": "remote",
+                    "model_config": { "model_type": "SPARSE_ENCODING" }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{reg_sparse}");
+    let sparse_id = reg_sparse["model_id"].as_str().unwrap().to_owned();
+
+    // 2. Mapping error type (`mapper_parsing_exception`) and missing model message.
+    let (st, bad_raw) = node
+        .send(
+            Method::PUT,
+            "/sem_bad_raw",
+            Some(
+                &json!({
+                    "settings": { "index": { "knn": true } },
+                    "mappings": { "properties": { "p": { "type": "semantic", "model_id": dense_id, "raw_field_type": "integer" } } }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_raw}");
+    assert_eq!(bad_raw["error"]["type"], "mapper_parsing_exception");
+
+    let (st, miss_m) = node
+        .send(
+            Method::PUT,
+            "/sem_miss_m",
+            Some(
+                &json!({
+                    "settings": { "index": { "knn": true } },
+                    "mappings": { "properties": { "p": { "type": "semantic", "model_id": "no_such_model" } } }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{miss_m}");
+    assert!(
+        miss_m["error"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Failed to find model with the provided model id: no_such_model"),
+        "{miss_m}"
+    );
+
+    // 3. Dense index across multiple segments: `k` truncates merged hits, `_explain` works,
+    //    and coordinator-level neural errors are not wrapped in `search_phase_execution_exception`.
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/sem_d",
+            Some(
+                &json!({
+                    "settings": { "index": { "knn": true, "number_of_shards": 1, "number_of_replicas": 0 } },
+                    "mappings": { "properties": { "passage": { "type": "semantic", "model_id": dense_id } } }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    for (id, text) in [("1", "rust"), ("2", "alpha"), ("3", "pasta")] {
+        let (st, _) = node
+            .send(
+                Method::PUT,
+                &format!("/sem_d/_doc/{id}?refresh=true"),
+                Some(&json!({ "passage": text }).to_string()),
+            )
+            .await;
+        assert!(st == StatusCode::CREATED || st == StatusCode::OK);
+    }
+
+    let (st, k2) = node
+        .send(
+            Method::POST,
+            "/sem_d/_search",
+            Some(r#"{"query":{"neural":{"passage":{"query_text":"rust","k":2}}}}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{k2}");
+    assert_eq!(k2["hits"]["total"]["value"], 2);
+    assert_eq!(k2["hits"]["hits"].as_array().unwrap().len(), 2);
+
+    let (st, expl_d) = node
+        .send(
+            Method::POST,
+            "/sem_d/_explain/1",
+            Some(r#"{"query":{"neural":{"passage":{"query_text":"rust","k":2}}}}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{expl_d}");
+    assert_eq!(expl_d["matched"], true, "{expl_d}");
+
+    let (st, empty_q) = node
+        .send(
+            Method::POST,
+            "/sem_d/_search",
+            Some(r#"{"query":{"neural":{"passage":{"query_text":"","k":2}}}}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{empty_q}");
+    assert_eq!(empty_q["error"]["type"], "illegal_argument_exception");
+
+    let (st, wrong_q) = node
+        .send(
+            Method::POST,
+            "/sem_d/_search",
+            Some(r#"{"query":{"neural":{"passage":{"query_text":"rust","model_id":"missing_mid","k":2}}}}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{wrong_q}");
+    assert_eq!(wrong_q["error"]["type"], "status_exception");
+
+    // 4. Chunked defaults (384), trailing space, trailing delimiter, empty docs error,
+    //    omitting `chunking` on PUT _mapping, cosine score translation, and `_explain`.
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/sem_ct",
+            Some(
+                &json!({
+                    "settings": { "index": { "knn": true } },
+                    "mappings": { "properties": { "passage": { "type": "semantic", "model_id": dense_id, "chunking": true } } }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let words_150: Vec<String> = (1..=150).map(|i| format!("w{i}")).collect();
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/sem_ct/_doc/1?refresh=true",
+            Some(&json!({ "passage": words_150.join(" ") }).to_string()),
+        )
+        .await;
+    assert!(st == StatusCode::CREATED || st == StatusCode::OK);
+    let (_, ct_doc) = node.send(Method::GET, "/sem_ct/_doc/1", None).await;
+    assert_eq!(
+        ct_doc["_source"]["passage_semantic_info"]["chunks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let (st, omit_c) = node
+        .send(
+            Method::PUT,
+            "/sem_ct/_mapping",
+            Some(
+                &json!({ "properties": { "passage": { "type": "semantic", "model_id": no_dep_id } } })
+                    .to_string(),
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{omit_c}");
+    assert!(
+        omit_c["error"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Cannot update parameter [chunking] from [true] to [null]"),
+        "{omit_c}"
+    );
+
+    let (st, empty_c) = node
+        .send(
+            Method::PUT,
+            "/sem_ct/_doc/empty",
+            Some(r#"{"passage":"   "}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{empty_c}");
+    assert_eq!(empty_c["error"]["reason"], "empty docs");
+
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/sem_cd",
+            Some(
+                &json!({
+                    "settings": { "index": { "knn": true } },
+                    "mappings": { "properties": { "passage": { "type": "semantic", "model_id": dense_id, "chunking": [{ "algorithm": "delimiter", "parameters": { "delimiter": "\n\n" } }] } } }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/sem_cd/_doc/1?refresh=true",
+            Some(&json!({ "passage": "alpha\n\npasta" }).to_string()),
+        )
+        .await;
+    assert!(st == StatusCode::CREATED || st == StatusCode::OK);
+    let (_, cd_doc) = node.send(Method::GET, "/sem_cd/_doc/1", None).await;
+    assert_eq!(
+        cd_doc["_source"]["passage_semantic_info"]["chunks"][0]["text"],
+        "alpha\n\n"
+    );
+    let (st, cd_search) = node
+        .send(
+            Method::POST,
+            "/sem_cd/_search",
+            Some(r#"{"query":{"neural":{"passage":{"query_text":"rust","k":1}}}}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{cd_search}");
+    let cd_score = cd_search["hits"]["hits"][0]["_score"].as_f64().unwrap();
+    // cos([0.8, 0.6], [1, 0]) = 0.8 -> (1 + 0.8) / 2 = 0.9
+    assert!((cd_score - 0.9).abs() < 1e-5, "got {cd_score}");
+
+    let (st, expl_cd) = node
+        .send(
+            Method::POST,
+            "/sem_cd/_explain/1",
+            Some(r#"{"query":{"neural":{"passage":{"query_text":"rust","k":1}}}}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{expl_cd}");
+    assert_eq!(expl_cd["matched"], true, "{expl_cd}");
+
+    // 5. Fixed token chunk keeps trailing space on non-final chunks.
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/sem_ft",
+            Some(
+                &json!({
+                    "settings": { "index": { "knn": true } },
+                    "mappings": { "properties": { "passage": { "type": "semantic", "model_id": dense_id, "chunking": [{ "algorithm": "fixed_token_length", "parameters": { "token_limit": 2, "overlap_rate": 0.0 } }] } } }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/sem_ft/_doc/1?refresh=true",
+            Some(r#"{"passage":"a b c"}"#),
+        )
+        .await;
+    assert!(st == StatusCode::CREATED || st == StatusCode::OK);
+    let (_, ft_doc) = node.send(Method::GET, "/sem_ft/_doc/1", None).await;
+    let chunks = ft_doc["_source"]["passage_semantic_info"]["chunks"]
+        .as_array()
+        .unwrap();
+    assert_eq!(chunks[0]["text"], "a b ");
+    assert_eq!(chunks[1]["text"], "c");
+
+    // 6. Nested `knn` with default `score_mode: avg` picks best child and translates cosine score.
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/sem_nested",
+            Some(
+                &json!({
+                    "settings": { "index": { "knn": true } },
+                    "mappings": { "properties": { "items": { "type": "nested", "properties": { "note": { "type": "semantic", "model_id": dense_id } } } } }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/sem_nested/_doc/1?refresh=true",
+            Some(r#"{"items":[{"note":"cat"},{"note":"alpha"}]}"#),
+        )
+        .await;
+    assert!(st == StatusCode::CREATED || st == StatusCode::OK);
+    let (st, n_search) = node
+        .send(
+            Method::POST,
+            "/sem_nested/_search",
+            Some(r#"{"query":{"nested":{"path":"items","query":{"neural":{"items.note":{"query_text":"rust","k":2}}}}}}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{n_search}");
+    let n_score = n_search["hits"]["hits"][0]["_score"].as_f64().unwrap();
+    assert!((n_score - 0.9).abs() < 1e-5, "got {n_score}");
+
+    // 7. Sparse `alpha_mass` stops before exceeding target, `_explain` works on sparse semantic,
+    //    and sparse coordinator-level validation errors are unwrapped.
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/sem_s",
+            Some(
+                &json!({
+                    "mappings": { "properties": { "passage": { "type": "semantic", "model_id": sparse_id, "sparse_encoding_config": { "prune_type": "alpha_mass", "prune_ratio": 0.5 } } } }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/sem_s/_doc/1?refresh=true",
+            Some(r#"{"passage":"prune_check"}"#),
+        )
+        .await;
+    assert!(st == StatusCode::CREATED || st == StatusCode::OK);
+    let (_, s_doc) = node.send(Method::GET, "/sem_s/_doc/1", None).await;
+    let emb = s_doc["_source"]["passage_semantic_info"]["embedding"]
+        .as_object()
+        .unwrap();
+    assert_eq!(emb.len(), 1, "{s_doc}");
+    assert!(emb.contains_key("a"), "{s_doc}");
+
+    let (st, _) = node
+        .send(
+            Method::PUT,
+            "/sem_s/_doc/2?refresh=true",
+            Some(r#"{"passage":"rust engine"}"#),
+        )
+        .await;
+    assert!(st == StatusCode::CREATED || st == StatusCode::OK);
+    let (st, expl_s) = node
+        .send(
+            Method::POST,
+            "/sem_s/_explain/2",
+            Some(r#"{"query":{"neural":{"passage":{"query_text":"rust"}}}}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{expl_s}");
+    assert_eq!(expl_s["matched"], true, "{expl_s}");
+
+    let (st, s_bad_k) = node
+        .send(
+            Method::POST,
+            "/sem_s/_search",
+            Some(r#"{"query":{"neural":{"passage":{"query_text":"rust","k":2}}}}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{s_bad_k}");
+    assert_eq!(s_bad_k["error"]["type"], "illegal_argument_exception");
 
     node.shutdown().await;
 }

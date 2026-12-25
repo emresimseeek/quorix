@@ -113,6 +113,7 @@ pub fn select_passages(
             build_unified_passages(text, spans, &boundaries, target_len)
         }
         HighlightType::Plain => build_plain_passages(text, spans, &boundaries, target_len),
+        HighlightType::Semantic => return Vec::new(),
     };
 
     if candidates.is_empty() {

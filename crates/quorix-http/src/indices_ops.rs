@@ -2186,6 +2186,8 @@ impl SingleNodeEngine {
         // The query a search of this index runs.
         self.rewrite_index_field(&scope, 0, &mut query, sec)?;
         let query = crate::engine::rewrite_query_for_index(&query, &meta.mapping)?;
+        let query =
+            self.rewrite_neural_for_search_with_mapping(&query, Some(&meta.mapping), false)?;
         let plan = quorix_query::PreparedShardPlan::prepare_unfolded(
             &query,
             &seg_refs,

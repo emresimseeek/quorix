@@ -27,7 +27,8 @@ pub use config::{
     BoundaryScanner, DEFAULT_FRAGMENT_SIZE, DEFAULT_NO_MATCH_SIZE, DEFAULT_NUMBER_OF_FRAGMENTS,
     DEFAULT_POST_TAG, DEFAULT_PRE_TAG, Fragmenter, FvhOptions, HighlightFieldConfig,
     HighlightOrder, HighlightRequest, HighlightResult, HighlightType, ResolvedHighlightConfig,
-    STYLED_POST_TAGS, STYLED_PRE_TAGS, parse_highlight_request, parse_highlight_request_bytes,
+    STYLED_POST_TAGS, STYLED_PRE_TAGS, SemanticHighlightOptions, SemanticModelId,
+    parse_highlight_request, parse_highlight_request_bytes,
 };
 pub use extract::{
     ExtractedQueryTerms, HighlightSpan, extract_query_terms, extract_spans_by_reanalysis,
@@ -132,6 +133,11 @@ pub fn highlight_field(
     }
 
     let cfg = request.resolve_for_field(field);
+
+    // Semantic highlighting runs out-of-band after FLS/DLS filtering and shard locks are released.
+    if cfg.highlight_type == HighlightType::Semantic {
+        return Ok(Vec::new());
+    }
 
     if cfg.highlight_type == HighlightType::Fvh {
         return fvh_field(field, &[text], query, &cfg, ctx);
@@ -382,6 +388,9 @@ pub fn highlight_document_values<'a>(
             continue;
         };
         let fvh = request.resolve_for_field(field);
+        if fvh.highlight_type == HighlightType::Semantic {
+            continue;
+        }
         let frags = if fvh.highlight_type == HighlightType::Fvh {
             fvh_field(field, &values, query, &fvh, ctx)?
         } else if let [text] = values.as_slice() {
@@ -465,8 +474,8 @@ fn no_match_fallback(
                     .unwrap_or(text.len())
             }
         }
-        // `fvh` cuts its excerpt itself.
-        HighlightType::Fvh => 0,
+        // `fvh` cuts its excerpt itself; `semantic` handles its own `no_match_size`.
+        HighlightType::Fvh | HighlightType::Semantic => 0,
     };
     let slice = if cfg.highlight_type == HighlightType::Unified {
         text[..end].trim_end()

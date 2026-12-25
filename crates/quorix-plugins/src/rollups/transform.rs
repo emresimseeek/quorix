@@ -635,9 +635,14 @@ impl TransformJob {
         let mut query = self.data_selection_query.clone();
         if let JsonValue::Object(map) = &mut query
             && let Some(JsonValue::Object(inner)) = map.get_mut("match_all")
-            && inner.is_empty()
         {
-            inner.insert("boost".to_owned(), JsonValue::Number(1.0));
+            if inner.is_empty() {
+                inner.insert("boost".to_owned(), JsonValue::Float(1.0));
+            } else if let Some(boost @ JsonValue::Number(_)) = inner.get_mut("boost")
+                && let Some(value) = boost.as_f64()
+            {
+                *boost = JsonValue::Float(value);
+            }
         }
         query
     }

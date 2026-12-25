@@ -52,6 +52,7 @@ rustls = { workspace = true, default-features = false, features = ["ring", "std"
 serde = { workspace = true }
 serde_json = { workspace = true }
 xxhash-rust = { workspace = true, features = ["xxh3"] }
+zeroize.workspace = true
 tokio = { workspace = true, features = [
     "rt-multi-thread",
     "net",

@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use quorix_analysis::AnalyzerRegistry;
 use quorix_common::{BitsetView, QuorixError, QuorixResult, SecurityContext};
 use quorix_index::{ColumnKind, NO_MORE_DOCS, ScopedIdIndex, SegmentReader};
-use quorix_vector::{FilteredSearchParams, RadialConstraint};
+use quorix_vector::FilteredSearchParams;
 use roaring::RoaringBitmap;
 use sonic_rs::{
     Read,
@@ -980,18 +980,17 @@ fn nested_match_groups_mode(
         }
         let inner_hits_per_parent = if let Some(spec) = &q.inner_hits {
             spec.from.saturating_add(spec.size).max(1)
-        } else if matches!(
-            q.score_mode,
-            NestedScoreMode::Avg | NestedScoreMode::Sum | NestedScoreMode::Min
-        ) {
-            64
         } else {
             1
         };
-        let radial = knn
-            .min_score
-            .map(RadialConstraint::MinScore)
-            .or_else(|| knn.max_distance.map(RadialConstraint::MaxDistance));
+        let metric = scoped_vec.metric();
+        let has_score_transform = scoped_vec.score_transform().is_some();
+        let radial = crate::exec::compile_knn_radial(
+            metric,
+            has_score_transform,
+            knn.min_score,
+            knn.max_distance,
+        )?;
         let mut params = match (knn.k, radial) {
             (Some(k), Some(r)) => FilteredSearchParams::new(k).with_radial(r),
             (Some(k), None) => FilteredSearchParams::new(k),
@@ -1015,7 +1014,14 @@ fn nested_match_groups_mode(
                 let children = hit
                     .matched_children
                     .into_iter()
-                    .map(|(_, child_doc, score)| (child_doc, score * knn.boost))
+                    .map(|(_, child_doc, score)| {
+                        let final_score = if has_score_transform {
+                            score
+                        } else {
+                            crate::exec::to_opensearch_knn_score(metric, score)
+                        };
+                        (child_doc, final_score * knn.boost)
+                    })
                     .collect();
                 (hit.parent_doc_id, children)
             })

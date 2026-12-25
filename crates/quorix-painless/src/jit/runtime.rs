@@ -2911,7 +2911,7 @@ fn invoke_string_method(
                 .len()
                 .checked_mul(count)
                 .ok_or(ScriptError::StringTooLong)?;
-            if bytes > crate::arena::SCRIPT_ARENA_MAX_STRING_BYTES {
+            if bytes > arena.max_string_bytes() {
                 return Err(ScriptError::StringTooLong);
             }
             let value = text.repeat(count);

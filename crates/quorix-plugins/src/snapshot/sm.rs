@@ -177,6 +177,10 @@ pub struct SmExtra {
     pub deletion: Option<SmSchedule>,
     /// Whether the policy has a `deletion` section.
     pub has_deletion: bool,
+    /// Optional `creation.time_limit` string (e.g. `"1h"`).
+    pub creation_time_limit: Option<String>,
+    /// Optional `deletion.time_limit` string (e.g. `"1h"`).
+    pub deletion_time_limit: Option<String>,
     /// Java date pattern of the snapshot name.
     pub date_format: Option<String>,
     /// Time zone of the date in the snapshot name.
@@ -278,6 +282,16 @@ impl SmPolicy {
             creation: creation_schedule,
             deletion: deletion_schedule,
             has_deletion: val.get("deletion").is_some(),
+            creation_time_limit: val
+                .get("creation")
+                .and_then(|c| c.get("time_limit"))
+                .and_then(SnapJson::as_str)
+                .map(str::to_owned),
+            deletion_time_limit: val
+                .get("deletion")
+                .and_then(|d| d.get("time_limit"))
+                .and_then(SnapJson::as_str)
+                .map(str::to_owned),
             date_format: snap_cfg
                 .and_then(|c| c.get("date_format"))
                 .and_then(SnapJson::as_str)
@@ -339,6 +353,17 @@ impl SmPolicy {
     /// Serializes this policy into the OpenSearch `GET /_plugins/_sm/policies/{name}` shape.
     #[must_use]
     pub fn to_json(&self) -> String {
+        self.render_envelope(true)
+    }
+
+    /// Serializes this policy into the OpenSearch `GET /_plugins/_sm/policies` list entry shape
+    /// (without `_version`).
+    #[must_use]
+    pub fn to_list_json(&self) -> String {
+        self.render_envelope(false)
+    }
+
+    fn render_envelope(&self, include_version: bool) -> String {
         let creation = self.extra.creation.clone().unwrap_or(SmSchedule {
             cron: None,
             interval_ms: Some(self.interval_ms),
@@ -346,21 +371,29 @@ impl SmPolicy {
         });
         let mut out = String::new();
         out.push_str(&format!(
-            "{{\"_id\":\"{}-sm-policy\",\"_version\":{},\"_seq_no\":{},\"_primary_term\":{},\"sm_policy\":{{",
-            escape_json(&self.name),
-            self.seq_no.saturating_add(1),
-            self.seq_no,
-            self.primary_term
+            "{{\"_id\":\"{}-sm-policy\",",
+            escape_json(&self.name)
+        ));
+        if include_version {
+            out.push_str(&format!("\"_version\":{},", self.seq_no.saturating_add(1)));
+        }
+        out.push_str(&format!(
+            "\"_seq_no\":{},\"_primary_term\":{},\"sm_policy\":{{",
+            self.seq_no, self.primary_term
         ));
         out.push_str(&format!(
-            "\"name\":\"{}\",\"description\":\"{}\",\"schema_version\":18,",
+            "\"name\":\"{}\",\"description\":\"{}\",\"schema_version\":31,",
             escape_json(&self.name),
             escape_json(&self.description)
         ));
         out.push_str(&format!(
-            "\"creation\":{{\"schedule\":{}}},",
+            "\"creation\":{{\"schedule\":{}",
             creation.render()
         ));
+        if let Some(limit) = &self.extra.creation_time_limit {
+            out.push_str(&format!(",\"time_limit\":\"{}\"", escape_json(limit)));
+        }
+        out.push_str("},");
         if self.extra.has_deletion {
             let deletion = self.extra.deletion.clone().unwrap_or(creation);
             out.push_str(&format!(
@@ -383,7 +416,11 @@ impl SmPolicy {
                 self.deletion.min_count.unwrap_or(1)
             ));
             out.push_str(&parts.join(","));
-            out.push_str("}},");
+            out.push('}');
+            if let Some(limit) = &self.extra.deletion_time_limit {
+                out.push_str(&format!(",\"time_limit\":\"{}\"", escape_json(limit)));
+            }
+            out.push_str("},");
         }
         out.push_str("\"snapshot_config\":{");
         if let Some(format) = &self.extra.date_format {
@@ -410,6 +447,8 @@ impl SmPolicy {
         ));
         if self.enabled && self.extra.enabled_time_ms > 0 {
             out.push_str(&format!(",\"enabled_time\":{}", self.extra.enabled_time_ms));
+        } else {
+            out.push_str(",\"enabled_time\":null");
         }
         out.push_str("}}");
         out
@@ -499,6 +538,21 @@ pub enum SmError {
     AlreadyExists(String),
     /// Invalid policy payload (`400`).
     Invalid(String),
+    /// Request validation failure (`400 action_request_validation_exception`).
+    Validation(String),
+    /// Sequence number / primary term conflict (`409 version_conflict_engine_exception`).
+    VersionConflict {
+        /// Document ID (`{name}-sm-policy`).
+        id: String,
+        /// Required sequence number from the request.
+        req_seq_no: u64,
+        /// Required primary term from the request.
+        req_primary_term: u64,
+        /// Current stored sequence number.
+        cur_seq_no: u64,
+        /// Current stored primary term.
+        cur_primary_term: u64,
+    },
     /// Underlying snapshot engine error.
     Snapshot(SnapshotError),
 }
@@ -509,8 +563,8 @@ impl SmError {
     pub const fn status_code(&self) -> u16 {
         match self {
             Self::NotFound(_) => 404,
-            Self::AlreadyExists(_) => 409,
-            Self::Invalid(_) => 400,
+            Self::AlreadyExists(_) | Self::VersionConflict { .. } => 409,
+            Self::Invalid(_) | Self::Validation(_) => 400,
             Self::Snapshot(e) => e.status_code(),
         }
     }
@@ -522,6 +576,8 @@ impl SmError {
             Self::NotFound(_) => "status_exception",
             Self::AlreadyExists(_) => "resource_already_exists_exception",
             Self::Invalid(_) => "illegal_argument_exception",
+            Self::Validation(_) => "action_request_validation_exception",
+            Self::VersionConflict { .. } => "version_conflict_engine_exception",
             Self::Snapshot(e) => e.error_type(),
         }
     }
@@ -534,7 +590,17 @@ impl fmt::Display for SmError {
             Self::AlreadyExists(name) => {
                 write!(f, "Snapshot management policy [{name}] already exists")
             }
-            Self::Invalid(msg) => f.write_str(msg),
+            Self::Invalid(msg) | Self::Validation(msg) => f.write_str(msg),
+            Self::VersionConflict {
+                id,
+                req_seq_no,
+                req_primary_term,
+                cur_seq_no,
+                cur_primary_term,
+            } => write!(
+                f,
+                "[{id}]: version conflict, required seqNo [{req_seq_no}], primary term [{req_primary_term}]. current document has seqNo [{cur_seq_no}] and primary term [{cur_primary_term}]"
+            ),
             Self::Snapshot(e) => fmt::Display::fmt(e, f),
         }
     }
@@ -555,6 +621,7 @@ pub struct SmEngine {
     lock_store: Arc<dyn JobLockStore>,
     node_id: NodeId,
     policies: RwLock<BTreeMap<String, ManagedSmRecord>>,
+    unreadable_policies: RwLock<BTreeMap<String, (serde_json::Value, String)>>,
 }
 
 impl fmt::Debug for SmEngine {
@@ -594,6 +661,7 @@ impl SmEngine {
             lock_store,
             node_id,
             policies: RwLock::new(BTreeMap::new()),
+            unreadable_policies: RwLock::new(BTreeMap::new()),
         }
     }
 
@@ -603,6 +671,18 @@ impl SmEngine {
     ///
     /// Returns [`SmError::AlreadyExists`] if a policy with the same name exists.
     pub fn create_policy(&self, policy: SmPolicy) -> Result<SmPolicy, SmError> {
+        if let Some(err) = self
+            .unreadable_policies
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&policy.name)
+            .map(|(_, e)| e.clone())
+        {
+            return Err(SmError::Invalid(format!(
+                "snapshot management policy [{}] exists but cannot be read by this version: {err}; delete it first",
+                policy.name
+            )));
+        }
         let mut guard = self
             .policies
             .write()
@@ -666,6 +746,16 @@ impl SmEngine {
     ///
     /// Returns [`SmError::NotFound`] if not present.
     pub fn get_policy(&self, name: &str) -> Result<SmPolicy, SmError> {
+        if let Some((_, err)) = self
+            .unreadable_policies
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(name)
+        {
+            return Err(SmError::Invalid(format!(
+                "snapshot management policy [{name}] cannot be read by this version: {err}"
+            )));
+        }
         self.policies
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -685,18 +775,55 @@ impl SmEngine {
             .collect()
     }
 
-    /// Deletes a policy by name.
+    /// Deletes a policy by name, returning its last state.
     ///
     /// # Errors
     ///
     /// Returns [`SmError::NotFound`] if not present.
-    pub fn delete_policy(&self, name: &str) -> Result<(), SmError> {
+    pub fn delete_policy(&self, name: &str) -> Result<SmPolicy, SmError> {
         self.policies
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(name)
-            .map(|_| ())
+            .map(|rec| rec.policy)
             .ok_or_else(|| SmError::NotFound(name.to_owned()))
+    }
+
+    /// Updates an existing SM policy with optimistic concurrency verification.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SmError::NotFound`] or [`SmError::VersionConflict`].
+    pub fn put_policy_checked(
+        &self,
+        mut policy: SmPolicy,
+        if_seq_no: u64,
+        if_primary_term: u64,
+    ) -> Result<SmPolicy, SmError> {
+        let mut guard = self
+            .policies
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(existing) = guard.get_mut(&policy.name) else {
+            return Err(SmError::NotFound(policy.name));
+        };
+        if existing.policy.seq_no != if_seq_no || existing.policy.primary_term != if_primary_term {
+            return Err(SmError::VersionConflict {
+                id: format!("{}-sm-policy", policy.name),
+                req_seq_no: if_seq_no,
+                req_primary_term: if_primary_term,
+                cur_seq_no: existing.policy.seq_no,
+                cur_primary_term: existing.policy.primary_term,
+            });
+        }
+        let status = if policy.enabled { "IDLE" } else { "STOPPED" };
+        policy.seq_no = existing.policy.seq_no.saturating_add(1);
+        policy.primary_term = existing.policy.primary_term;
+        existing.policy = policy.clone();
+        existing.last_creation_status = status.to_owned();
+        existing.last_deletion_status = status.to_owned();
+        existing.rt = run::SmRuntime::default();
+        Ok(policy)
     }
 
     /// Enables a policy (`POST /_plugins/_sm/policies/{policy_name}/_start`).
@@ -907,7 +1034,7 @@ impl SmEngine {
                 if i > 0 {
                     out.push(',');
                 }
-                out.push_str(&p.to_json());
+                out.push_str(&p.to_list_json());
             }
             out.push_str("],\"total_policies\":");
             out.push_str(&policies.len().to_string());
@@ -926,26 +1053,14 @@ impl SmEngine {
             } else if let Some(name) = rest.strip_suffix("/_start") {
                 if method == "POST" {
                     return match self.start_policy(name) {
-                        Ok(p) => {
-                            let body = format!(
-                                "{{\"message\":\"Started policy {} successfully.\"}}",
-                                escape_json(&p.name)
-                            );
-                            PluginResponse::json(200, body.into_bytes())
-                        }
+                        Ok(_) => PluginResponse::json(200, br#"{"acknowledged":true}"#.to_vec()),
                         Err(e) => sm_error_response(&e),
                     };
                 }
             } else if let Some(name) = rest.strip_suffix("/_stop") {
                 if method == "POST" {
                     return match self.stop_policy(name) {
-                        Ok(p) => {
-                            let body = format!(
-                                "{{\"message\":\"Stopped policy {} successfully.\"}}",
-                                escape_json(&p.name)
-                            );
-                            PluginResponse::json(200, body.into_bytes())
-                        }
+                        Ok(_) => PluginResponse::json(200, br#"{"acknowledged":true}"#.to_vec()),
                         Err(e) => sm_error_response(&e),
                     };
                 }
@@ -968,19 +1083,55 @@ impl SmEngine {
                         },
                         Err(msg) => sm_error_response(&SmError::Invalid(msg)),
                     },
-                    "PUT" => match SmPolicy::from_json(name, &req.body, now) {
-                        Ok(mut policy) => {
-                            policy.extra.user = user;
-                            let updated = self.put_policy(policy);
-                            PluginResponse::json(200, updated.to_json().into_bytes())
+                    "PUT" => {
+                        let seq = req
+                            .query
+                            .get("if_seq_no")
+                            .and_then(|v| v.parse::<u64>().ok());
+                        let term = req
+                            .query
+                            .get("if_primary_term")
+                            .and_then(|v| v.parse::<u64>().ok());
+                        let (Some(if_seq_no), Some(if_primary_term)) = (seq, term) else {
+                            return sm_error_response(&SmError::Validation(
+                                "Validation Failed: 1: Sequence number and primary term must be provided when updating a snapshot management policy;".to_owned(),
+                            ));
+                        };
+                        match SmPolicy::from_json(name, &req.body, now) {
+                            Ok(mut policy) => {
+                                policy.extra.user = user;
+                                match self.put_policy_checked(policy, if_seq_no, if_primary_term) {
+                                    Ok(updated) => {
+                                        PluginResponse::json(200, updated.to_json().into_bytes())
+                                    }
+                                    Err(e) => sm_error_response(&e),
+                                }
+                            }
+                            Err(msg) => sm_error_response(&SmError::Invalid(msg)),
                         }
-                        Err(msg) => sm_error_response(&SmError::Invalid(msg)),
-                    },
+                    }
                     "DELETE" => match self.delete_policy(name) {
-                        Ok(()) => {
+                        Ok(policy) => {
                             let body = format!(
-                                "{{\"_id\":\"{}\",\"result\":\"deleted\"}}",
-                                escape_json(name)
+                                "{{\"_index\":\".opendistro-ism-config\",\"_id\":\"{}-sm-policy\",\"_version\":{},\"result\":\"deleted\",\"forced_refresh\":true,\"_shards\":{{\"total\":2,\"successful\":1,\"failed\":0}},\"_seq_no\":{},\"_primary_term\":{}}}",
+                                escape_json(&policy.name),
+                                policy.seq_no.saturating_add(2),
+                                policy.seq_no.saturating_add(1),
+                                policy.primary_term
+                            );
+                            PluginResponse::json(200, body.into_bytes())
+                        }
+                        Err(SmError::NotFound(_))
+                            if self
+                                .unreadable_policies
+                                .write()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .remove(name)
+                                .is_some() =>
+                        {
+                            let body = format!(
+                                "{{\"_index\":\".opendistro-ism-config\",\"_id\":\"{}-sm-policy\",\"result\":\"deleted\",\"forced_refresh\":true}}",
+                                escape_json(name),
                             );
                             PluginResponse::json(200, body.into_bytes())
                         }
@@ -1001,8 +1152,14 @@ fn sm_error_response(err: &SmError) -> PluginResponse {
     let status = err.status_code();
     let ty = err.error_type();
     let reason = escape_json(&err.to_string());
-    let body = format!(
-        "{{\"error\":{{\"root_cause\":[{{\"type\":\"{ty}\",\"reason\":\"{reason}\"}}],\"type\":\"{ty}\",\"reason\":\"{reason}\"}},\"status\":{status}}}"
-    );
+    let body = if matches!(err, SmError::VersionConflict { .. }) {
+        format!(
+            "{{\"error\":{{\"root_cause\":[{{\"type\":\"{ty}\",\"reason\":\"{reason}\",\"index\":\".opendistro-ism-config\",\"shard\":\"0\",\"index_uuid\":\"_na_\"}}],\"type\":\"{ty}\",\"reason\":\"{reason}\",\"index\":\".opendistro-ism-config\",\"shard\":\"0\",\"index_uuid\":\"_na_\"}},\"status\":{status}}}"
+        )
+    } else {
+        format!(
+            "{{\"error\":{{\"root_cause\":[{{\"type\":\"{ty}\",\"reason\":\"{reason}\"}}],\"type\":\"{ty}\",\"reason\":\"{reason}\"}},\"status\":{status}}}"
+        )
+    };
     PluginResponse::json(status, body.into_bytes())
 }

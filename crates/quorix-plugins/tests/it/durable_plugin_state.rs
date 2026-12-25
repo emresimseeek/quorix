@@ -359,3 +359,24 @@ fn invalid_state_of_a_plugin_changes_nothing() {
         assert!(job.contains("logs-rollup"));
     });
 }
+
+#[test]
+fn unreadable_ism_and_sm_policies_are_kept_raw_and_fail_only_on_use() {
+    block_on(async {
+        let ism = quorix_plugins::ism::IsmEngine::in_memory_default();
+        let raw_ism = r#"{"policies":[{"seq_no":0,"primary_term":1,"policy":{"policy_id":"future-ism","description":"d","default_state":"a","states":[{"name":"a","actions":[{"future_action":{}}],"transitions":[]}]}}],"managed":[]}"#;
+        ism.import_state(raw_ism).expect("keep unreadable ism raw");
+        assert!(ism.get_policy("future-ism").is_none());
+        assert!(ism.unreadable_policy_error("future-ism").is_some());
+        assert!(ism.export_state().contains("future_action"));
+        assert!(ism.remove_unreadable_policy("future-ism"));
+        assert!(!ism.export_state().contains("future_action"));
+
+        let sm = quorix_plugins::snapshot::sm::SmEngine::default();
+        let raw_sm = r#"{"policies":[{"name":"future-sm","seq_no":0,"primary_term":1,"last_updated":1,"enabled_time":0,"prefix":"future-sm","body":"{\"description\":\"missing repo\"}","history":[],"deleted_count":0}]}"#;
+        sm.import_state(raw_sm).expect("keep unreadable sm raw");
+        assert!(sm.get_policy("future-sm").is_err());
+        assert!(sm.export_state().contains("future-sm"));
+        assert!(sm.export_state().contains("missing repo"));
+    });
+}

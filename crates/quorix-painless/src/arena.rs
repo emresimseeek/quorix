@@ -28,6 +28,10 @@ pub const SCRIPT_ARENA_MAX_CAPTURES: usize =
 
 /// String header byte count (`len: u32` + `is_ascii: u8`).
 const STRING_HEADER_BYTES: usize = 5;
+/// Sentinel `len` marking a large string stored outside fixed 64 KiB chunks (counted against
+/// the arena's byte limit). Header layout: `[marker: u32][is_ascii: u8][index: u32]`.
+const LARGE_STRING_MARKER: u32 = u32::MAX;
+const LARGE_STRING_HEADER_BYTES: usize = 9;
 /// Maximum UTF-8 payload bytes that fit in one chunk-backed string object.
 pub const SCRIPT_ARENA_MAX_STRING_BYTES: usize = SCRIPT_ARENA_CHUNK_BYTES - STRING_HEADER_BYTES;
 
@@ -134,6 +138,10 @@ pub struct ScriptArena {
     pub(crate) natives: Vec<crate::vm::ext::Native>,
     /// Lists and maps that are more than an `ArrayList` or a `HashMap`.
     pub(crate) kinds: std::collections::HashMap<u64, crate::vm::ext::Kind>,
+    /// Opt-in overflow strings larger than [`SCRIPT_ARENA_MAX_STRING_BYTES`], strictly accounted
+    /// against `limit_bytes()`. Disabled by default for ordinary scripts.
+    large_strings_enabled: bool,
+    large_strings: Vec<(String, bool)>,
 }
 
 impl fmt::Debug for ScriptArena {
@@ -162,6 +170,8 @@ impl Default for ScriptArena {
             scratch: None,
             natives: Vec::new(),
             kinds: std::collections::HashMap::new(),
+            large_strings_enabled: false,
+            large_strings: Vec::new(),
         }
     }
 }
@@ -187,6 +197,8 @@ impl ScriptArena {
             scratch: None,
             natives: Vec::new(),
             kinds: std::collections::HashMap::new(),
+            large_strings_enabled: false,
+            large_strings: Vec::new(),
         })
     }
 
@@ -194,6 +206,30 @@ impl ScriptArena {
     #[must_use]
     pub fn with_default_limits() -> Self {
         Self::default()
+    }
+
+    /// Allows strings larger than [`SCRIPT_ARENA_MAX_STRING_BYTES`] to be stored in an overflow
+    /// table while still counting every byte against [`Self::limit_bytes`].
+    #[must_use]
+    pub const fn with_large_strings(mut self) -> Self {
+        self.large_strings_enabled = true;
+        self
+    }
+
+    /// Returns whether overflow large strings are enabled on this arena.
+    #[must_use]
+    pub const fn allows_large_strings(&self) -> bool {
+        self.large_strings_enabled
+    }
+
+    /// Maximum single-string byte length accepted by this arena.
+    #[must_use]
+    pub fn max_string_bytes(&self) -> usize {
+        if self.large_strings_enabled {
+            self.limit_bytes()
+        } else {
+            SCRIPT_ARENA_MAX_STRING_BYTES
+        }
     }
 
     /// Bytes currently allocated in the active document.
@@ -245,6 +281,9 @@ impl ScriptArena {
         if !self.kinds.is_empty() {
             self.kinds.clear();
         }
+        if !self.large_strings.is_empty() {
+            self.large_strings.clear();
+        }
     }
 
     pub(crate) fn native(&self, value: DefValue) -> Option<&crate::vm::ext::Native> {
@@ -256,7 +295,11 @@ impl ScriptArena {
     #[must_use]
     pub fn image(&self, max_bytes: usize) -> Option<ArenaImage> {
         let len = self.used_bytes;
-        if self.active_chunks != 1 || len > max_bytes || self.offsets[0] as usize != len {
+        if self.active_chunks != 1
+            || !self.large_strings.is_empty()
+            || len > max_bytes
+            || self.offsets[0] as usize != len
+        {
             return None;
         }
         Some(ArenaImage(self.chunks.first()?.get(..len)?.into()))
@@ -295,6 +338,8 @@ impl ScriptArena {
         self.frozen_maps.clear();
         self.chunks.clear();
         self.chunks.shrink_to_fit();
+        self.large_strings.clear();
+        self.large_strings.shrink_to_fit();
         self.active_chunks = 0;
         self.used_bytes = 0;
     }
@@ -400,7 +445,39 @@ impl ScriptArena {
     pub fn alloc_str(&mut self, value: &str) -> Result<DefValue, ScriptError> {
         let len = value.len();
         if len > SCRIPT_ARENA_MAX_STRING_BYTES {
-            return Err(ScriptError::StringTooLong);
+            if !self.large_strings_enabled {
+                return Err(ScriptError::StringTooLong);
+            }
+            let limit = self.limit_bytes();
+            let total_charge = LARGE_STRING_HEADER_BYTES
+                .checked_add(len)
+                .ok_or(ScriptError::StringTooLong)?;
+            if self
+                .used_bytes
+                .checked_add(total_charge)
+                .is_none_or(|next| next > limit)
+            {
+                return Err(ScriptError::MemoryLimitExceeded {
+                    requested: total_charge,
+                    limit,
+                    used: self.used_bytes,
+                });
+            }
+            let index =
+                u32::try_from(self.large_strings.len()).map_err(|_| ScriptError::StringTooLong)?;
+            let handle = self.bump_alloc(LARGE_STRING_HEADER_BYTES)?;
+            let is_ascii = value.is_ascii();
+            let mut header = [0_u8; LARGE_STRING_HEADER_BYTES];
+            header[..4].copy_from_slice(&LARGE_STRING_MARKER.to_le_bytes());
+            header[4] = u8::from(is_ascii);
+            header[5..9].copy_from_slice(&index.to_le_bytes());
+            let Some(buf) = self.slice_mut(handle, LARGE_STRING_HEADER_BYTES) else {
+                return Err(ScriptError::IllegalState);
+            };
+            buf.copy_from_slice(&header);
+            self.large_strings.push((value.to_owned(), is_ascii));
+            self.used_bytes += len;
+            return Ok(DefValue::from_chunk_ref(ValueTag::Str, handle));
         }
         let total = STRING_HEADER_BYTES + len;
         let handle = self.bump_alloc(total)?;
@@ -417,19 +494,40 @@ impl ScriptArena {
         Ok(DefValue::from_chunk_ref(ValueTag::Str, handle))
     }
 
+    fn large_str_index(&self, handle: ChunkHandle) -> Option<usize> {
+        let header = self.slice(handle, LARGE_STRING_HEADER_BYTES)?;
+        let idx = u32::from_le_bytes(header[5..9].try_into().ok()?) as usize;
+        (idx < self.large_strings.len()).then_some(idx)
+    }
+
     fn str_header(&self, handle: ChunkHandle) -> Option<(usize, bool)> {
         let header = self.slice(handle, STRING_HEADER_BYTES)?;
-        let len = u32::from_le_bytes(header[0..4].try_into().ok()?) as usize;
+        let raw_len = u32::from_le_bytes(header[0..4].try_into().ok()?);
+        if raw_len == LARGE_STRING_MARKER {
+            let idx = self.large_str_index(handle)?;
+            let (s, is_ascii) = self.large_strings.get(idx)?;
+            return Some((s.len(), *is_ascii));
+        }
+        let len = raw_len as usize;
         if len > SCRIPT_ARENA_MAX_STRING_BYTES {
             return None;
         }
         Some((len, header[4] != 0))
     }
 
-    /// Reads a chunk-backed string as a borrowed `&str`.
+    /// Reads a chunk-backed or overflow-backed string as a borrowed `&str`.
     #[must_use]
     pub fn get_str(&self, handle: ChunkHandle) -> Option<&str> {
-        let (len, _) = self.str_header(handle)?;
+        let header = self.slice(handle, STRING_HEADER_BYTES)?;
+        let raw_len = u32::from_le_bytes(header[0..4].try_into().ok()?);
+        if raw_len == LARGE_STRING_MARKER {
+            let idx = self.large_str_index(handle)?;
+            return self.large_strings.get(idx).map(|(s, _)| s.as_str());
+        }
+        let len = raw_len as usize;
+        if len > SCRIPT_ARENA_MAX_STRING_BYTES {
+            return None;
+        }
         let bytes = self.slice(handle, STRING_HEADER_BYTES + len)?;
         std::str::from_utf8(bytes.get(STRING_HEADER_BYTES..)?).ok()
     }
@@ -1277,6 +1375,33 @@ mod tests {
         assert_eq!(SCRIPT_ARENA_MAX_STRING_BYTES, 65_531);
         assert_eq!(LIST_MAX_SEG_CAP, 4095);
         assert_eq!(MAP_MAX_SEG_CAP, 2047);
+    }
+
+    #[test]
+    fn large_strings_are_opt_in_and_counted_against_limit() {
+        let big = "a".repeat(350_000);
+        let mut default_arena = ScriptArena::with_default_limits();
+        assert_eq!(
+            default_arena.alloc_str(&big),
+            Err(ScriptError::StringTooLong)
+        );
+
+        let mut arena = ScriptArena::new(8)
+            .expect("8-chunk arena")
+            .with_large_strings();
+        let dv = arena.alloc_str(&big).expect("fits in 512 KiB arena");
+        let handle = dv.as_chunk_ref().expect("handle");
+        assert_eq!(arena.get_str(handle), Some(big.as_str()));
+        assert_eq!(arena.str_byte_len(handle), Some(350_000));
+        assert_eq!(arena.str_is_ascii(handle), Some(true));
+        assert!(arena.used_bytes() >= 350_000 + LARGE_STRING_HEADER_BYTES);
+        assert!(matches!(
+            arena.alloc_str(&big),
+            Err(ScriptError::MemoryLimitExceeded { .. })
+        ));
+        arena.reset();
+        assert_eq!(arena.used_bytes(), 0);
+        assert!(arena.alloc_str(&big).is_ok());
     }
 
     #[test]

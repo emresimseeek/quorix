@@ -37,6 +37,8 @@ pub fn spawn(
         let mut saved_uuid = String::new();
         let sealed_version = Arc::new(AtomicU32::new(0));
         let sealing = Arc::new(AtomicBool::new(false));
+        let mut saw_legacy_ml = false;
+        let sealed_ml_scrub = Arc::new(AtomicBool::new(false));
         loop {
             if let Err(fatal) = core.metrics().running_state {
                 core.logger
@@ -60,6 +62,48 @@ pub fn spawn(
                     state.placement_version,
                     Arc::clone(&sealed_version),
                     Arc::clone(&sealing),
+                );
+            }
+            // Scrub legacy plaintext ML connector credentials from Raft state once leader, then
+            // snapshot and purge the local Raft log once the clean state is committed.
+            let legacy_ml_sanitized = state
+                .custom_value("ml_state", "all")
+                .and_then(quorix_http::ml_handler::strip_legacy_ml_credentials_json);
+            if let Some(sanitized) = legacy_ml_sanitized {
+                saw_legacy_ml = true;
+                sealed_ml_scrub.store(false, Ordering::Release);
+                if core.is_leader() {
+                    let raft = Arc::clone(&core.raft);
+                    let logger = core.logger.clone();
+                    tokio::spawn(async move {
+                        if let Err(err) = raft
+                            .apply_delta(quorix_common::ClusterStateDelta::PutCustom {
+                                kind: "ml_state".to_owned(),
+                                id: "all".to_owned(),
+                                value: sanitized,
+                            })
+                            .await
+                        {
+                            logger.warn(
+                                "cluster",
+                                "ml_state_scrub_failed",
+                                &[("error", &err.to_string())],
+                            );
+                        }
+                    });
+                }
+            } else if saw_legacy_ml
+                && !sealed_ml_scrub.load(Ordering::Acquire)
+                && sealing
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                seal_with_flag(
+                    &core,
+                    state.placement_version,
+                    Arc::clone(&sealed_version),
+                    Arc::clone(&sealing),
+                    Some(Arc::clone(&sealed_ml_scrub)),
                 );
             }
             core.peers
@@ -149,11 +193,24 @@ fn seal(
     sealed_version: Arc<AtomicU32>,
     sealing: Arc<AtomicBool>,
 ) {
+    seal_with_flag(core, version, sealed_version, sealing, None);
+}
+
+fn seal_with_flag(
+    core: &Arc<ClusterCore>,
+    version: u32,
+    sealed_version: Arc<AtomicU32>,
+    sealing: Arc<AtomicBool>,
+    done_flag: Option<Arc<AtomicBool>>,
+) {
     let core = Arc::clone(core);
     tokio::spawn(async move {
         match core.raft.seal_applied_state().await {
             Ok(()) => {
                 sealed_version.fetch_max(version, Ordering::Release);
+                if let Some(flag) = done_flag {
+                    flag.store(true, Ordering::Release);
+                }
             }
             Err(err) => {
                 core.logger

@@ -1218,6 +1218,7 @@ const PENDING_RETAINED_CAPACITY: usize = 4_096;
 const LIVE_DOCS_COMMIT_INTERVAL: Duration = Duration::from_secs(30);
 
 pub(crate) struct PendingDoc {
+    pub(crate) seq_no: i64,
     pub(crate) source: Bytes,
     pub(crate) routing: Option<String>,
 }
@@ -1476,11 +1477,15 @@ pub(crate) struct IndexShard {
     )]
     pub(crate) created_at_ms: u64,
     pub(crate) mapping_snapshot: quorix_index::arc_swap::ArcSwap<IndexMapping>,
+    pub(crate) metadata_snapshot: quorix_index::arc_swap::ArcSwap<IndexMetadata>,
     /// Thread-safe shard DWPT pool with per-slot locks; accessed outside `state` for concurrent
     /// multi-core `_bulk` indexing.
     pub(crate) pool: Arc<DwptPool>,
     /// Concurrency-safe `FieldIdRegistry` shared across parallel indexers.
     pub(crate) registry: RwLock<FieldIdRegistry>,
+    /// Serializes refreshes on this shard so `pool.refresh_with_cut()` can run without holding
+    /// `state`. Always acquire before `state`, never after.
+    pub(crate) refresh_lock: Mutex<()>,
     pub(crate) state: Mutex<ShardState>,
     pub(crate) readers: Arc<PublishedReaders>,
     pub(crate) has_unrefreshed_writes: std::sync::atomic::AtomicBool,
@@ -1558,10 +1563,17 @@ impl IndexShard {
 /// Hoisted per-index `_bulk` target state (resolved once per index per bulk request).
 pub(crate) struct BulkIndexTarget {
     pub(crate) shard: Arc<IndexShard>,
+    pub(crate) metadata: Arc<IndexMetadata>,
     pub(crate) settings: IndexSettings,
     pub(crate) mapping: Arc<IndexMapping>,
     pub(crate) registry: FieldIdRegistry,
     pub(crate) unit_count: u32,
+}
+
+/// One shard unit's eligible `_bulk` items grouped for parallel indexing.
+pub(crate) struct BulkGroup<'a> {
+    pub(crate) target: Arc<BulkIndexTarget>,
+    pub(crate) inputs: Vec<BulkIndexInput<'a>>,
 }
 
 /// One `index`/`create` item handed to the concurrent bulk fast path.
@@ -3026,11 +3038,31 @@ fn merge_objects(out: &mut Vec<u8>, base: &DedupObject<'_>, patch: &DedupObject<
 pub trait SyncMetadataStore: MetadataStore {
     /// Synchronously validates, commits, and returns the deterministic apply outcome.
     fn apply_delta_sync(&self, delta: ClusterStateDelta) -> QuorixResult<ApplyOutcome>;
+
+    /// Atomically rewrites matching `PutCustom` records in a local metadata WAL file.
+    /// Non-local stores return `Ok(0)`.
+    fn scrub_custom_records(
+        &self,
+        _target_kind: &str,
+        _target_id: &str,
+        _transform: &mut dyn FnMut(&str) -> Option<String>,
+    ) -> QuorixResult<usize> {
+        Ok(0)
+    }
 }
 
 impl SyncMetadataStore for LocalWalMetadataStore {
     fn apply_delta_sync(&self, delta: ClusterStateDelta) -> QuorixResult<ApplyOutcome> {
         LocalWalMetadataStore::apply_delta_sync(self, delta)
+    }
+
+    fn scrub_custom_records(
+        &self,
+        target_kind: &str,
+        target_id: &str,
+        transform: &mut dyn FnMut(&str) -> Option<String>,
+    ) -> QuorixResult<usize> {
+        LocalWalMetadataStore::scrub_custom_records(self, target_kind, target_id, transform)
     }
 }
 
@@ -3069,6 +3101,17 @@ impl EngineMetadataStore {
     /// Applies a metadata delta synchronously.
     pub fn apply_delta_sync(&self, delta: ClusterStateDelta) -> QuorixResult<ApplyOutcome> {
         self.inner.apply_delta_sync(delta)
+    }
+
+    /// Atomically scrubs matching `PutCustom` records in a local metadata WAL file.
+    pub fn scrub_custom_records(
+        &self,
+        target_kind: &str,
+        target_id: &str,
+        transform: &mut dyn FnMut(&str) -> Option<String>,
+    ) -> QuorixResult<usize> {
+        self.inner
+            .scrub_custom_records(target_kind, target_id, transform)
     }
 }
 
@@ -3354,11 +3397,16 @@ pub struct SingleNodeEngine {
     pub(crate) index_analyzers: RwLock<BTreeMap<String, Arc<AnalyzerRegistry>>>,
     pub(crate) knn_cache: Arc<quorix_index::KnnGraphCache>,
     pub(crate) knn_models: RwLock<BTreeMap<String, crate::knn_handler::KnnModelRecord>>,
+    pub(crate) unreadable_knn_models: RwLock<BTreeMap<String, (String, String)>>,
     pub(crate) search_pipelines:
         RwLock<BTreeMap<String, Arc<quorix_search::SearchPipelineDefinition>>>,
+    pub(crate) unreadable_search_pipelines: RwLock<BTreeMap<String, (String, String)>>,
     pub(crate) search_contexts: Arc<SnapshotContextRegistry>,
     pub(crate) script_cache: Arc<quorix_search::quorix_painless::ScriptCache>,
     pub(crate) stored_scripts: RwLock<BTreeMap<String, crate::scripts_handler::StoredScriptRecord>>,
+    pub(crate) unreadable_stored_scripts: RwLock<BTreeMap<String, (String, String)>>,
+    pub(crate) unreadable_datasources: RwLock<BTreeMap<String, (String, String)>>,
+    pub(crate) unreadable_snapshot_repos: RwLock<BTreeMap<String, (String, String)>>,
     pub(crate) neural_stats: Arc<crate::neural_handler::NeuralStats>,
     pub(crate) embedding_provider: RwLock<Option<Arc<dyn quorix_query::EmbeddingProvider>>>,
     pub(crate) neural_provider: RwLock<Option<Arc<dyn quorix_search::NeuralInferenceProvider>>>,
@@ -3368,6 +3416,12 @@ pub struct SingleNodeEngine {
     pub(crate) replication_hook: std::sync::OnceLock<Arc<dyn ReplicationHook>>,
     /// Query steps of searches that another node received, waiting for their fetch step.
     pub(crate) node_steps: crate::remote_search::Contexts<Box<crate::core_handler::HeldSearch>>,
+    /// Coordinator-held lookahead buffers for multi-cluster HTTP scroll searches.
+    pub(crate) remote_scroll_contexts: crate::remote_search::Contexts<
+        Arc<tokio::sync::Mutex<crate::remote_clusters::RemoteScrollState>>,
+    >,
+    pub(crate) remote_pit_contexts:
+        crate::remote_search::Contexts<crate::remote_clusters::RemotePitState>,
     /// Open point-in-time SQL/PPL remote scan contexts waiting for page or close steps.
     pub(crate) sql_scan_steps: crate::remote_search::Contexts<crate::sql_remote::SqlScanContext>,
     /// Time that the searches this node received spent in their phases.
@@ -3396,8 +3450,10 @@ pub struct SingleNodeEngine {
     pub(crate) security_freshness_guard:
         RwLock<Option<Arc<quorix_security::CoordinatorFreshnessGuard>>>,
     pub(crate) security_config_store: Arc<quorix_security::SecurityConfigStore>,
+    http_security: RwLock<Option<Arc<crate::security_gate::HttpSecurityState>>>,
     breakers: RwLock<CircuitBreakerRegistry>,
     pub(crate) ml_state: Arc<crate::ml_handler::MlHttpState>,
+    pub(crate) ml_runtime: Arc<crate::ml_runtime::MlRuntime>,
     pub(crate) sql_ppl_service: Arc<quorix_plugins::quorix_sql_ppl::SqlPplService>,
     pub(crate) plugin_registry: Arc<quorix_plugins::PluginRegistry>,
     pub(crate) clock: Arc<dyn QuorixClock>,
@@ -3722,6 +3778,30 @@ impl SingleNodeEngine {
         &self.security_config_store
     }
 
+    /// Attaches the HTTP security state so background tasks can validate live credentials.
+    pub fn set_http_security_state(&self, state: Arc<crate::security_gate::HttpSecurityState>) {
+        *self
+            .http_security
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(state);
+    }
+
+    /// Returns whether HTTP authentication/RBAC is currently enforced on this engine.
+    pub(crate) fn is_security_enforced(&self) -> bool {
+        self.http_security_state()
+            .is_some_and(|state| state.mode() == crate::security_gate::HttpSecurityMode::Enforced)
+    }
+
+    /// Returns the attached HTTP security state, when one has been bound.
+    pub(crate) fn http_security_state(
+        &self,
+    ) -> Option<Arc<crate::security_gate::HttpSecurityState>> {
+        self.http_security
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// Shares an external [`CircuitBreakerRegistry`] with the engine for aggregation accounting.
     pub fn set_breakers(&self, breakers: CircuitBreakerRegistry) {
         *self.breakers.write().unwrap_or_else(|e| e.into_inner()) = breakers;
@@ -3751,6 +3831,41 @@ impl SingleNodeEngine {
         &self.ml_state
     }
 
+    /// Returns the shared ML connector runtime backing outbound remote model calls.
+    #[must_use]
+    pub const fn ml_runtime(&self) -> &Arc<crate::ml_runtime::MlRuntime> {
+        &self.ml_runtime
+    }
+
+    /// Configures the envelope-encryption KMS provider used for ML connector credentials.
+    pub fn set_ml_kms(&self, kms: Arc<dyn quorix_plugins::quorix_ml::KeyEncryptionProvider>) {
+        self.ml_runtime.set_kms(kms);
+    }
+
+    /// Configures the local node roles enforced when decrypting ML connector credentials.
+    pub fn set_ml_node_roles(&self, roles: quorix_plugins::quorix_ml::NodeRoleSet) {
+        self.ml_runtime.set_node_roles(roles);
+    }
+
+    /// Applies node-level `plugins.ml_commons.*` defaults from `quorix.yml`, letting committed
+    /// cluster settings override them.
+    pub fn apply_ml_node_defaults(
+        &self,
+        defaults: crate::ml_runtime::MlNodeDefaults,
+    ) -> QuorixResult<()> {
+        let settings = self
+            .cluster_settings
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        self.ml_runtime.apply_node_defaults(defaults, &settings)
+    }
+
+    /// Attaches a Tokio runtime handle for synchronous ML connector call sites.
+    pub fn set_ml_runtime_handle(&self, handle: tokio::runtime::Handle) {
+        self.ml_runtime.set_runtime_handle(handle);
+    }
+
     /// Returns `true` when `index` currently carries an auto-applied flood-stage block.
     #[must_use]
     pub fn is_flood_stage_blocked(&self, index: &str) -> bool {
@@ -3773,6 +3888,7 @@ impl SingleNodeEngine {
                     "index.blocks.read_only_allow_delete".to_owned(),
                     "true".to_owned(),
                 );
+                shard.metadata_snapshot.store(Arc::clone(&guard.metadata));
             } else if self
                 .flood_stage_blocked_indices
                 .read()
@@ -3783,6 +3899,7 @@ impl SingleNodeEngine {
                     .settings
                     .extra
                     .remove("index.blocks.read_only_allow_delete");
+                shard.metadata_snapshot.store(Arc::clone(&guard.metadata));
             }
         }
         let mut set = self
@@ -3944,25 +4061,32 @@ impl SingleNodeEngine {
             allocation: crate::allocation::Ledger::new(),
             async_searches: crate::async_search::AsyncSearchStore::default(),
             coordinator: LocalSearchCoordinator::new(Arc::clone(&pools)),
-            pools,
+            pools: Arc::clone(&pools),
             analyzers: Arc::new(AnalyzerRegistry::with_builtins()),
             index_analyzers: RwLock::new(BTreeMap::new()),
             knn_cache: Arc::new(quorix_index::KnnGraphCache::from_profile(
                 quorix_common::MemoryProfile::Balanced,
             )),
             knn_models: RwLock::new(BTreeMap::new()),
+            unreadable_knn_models: RwLock::new(BTreeMap::new()),
             search_pipelines: RwLock::new(BTreeMap::new()),
+            unreadable_search_pipelines: RwLock::new(BTreeMap::new()),
             search_contexts: Arc::new(SnapshotContextRegistry::new(
                 SnapshotRegistryConfig::default(),
             )),
             script_cache: Arc::new(quorix_search::quorix_painless::ScriptCache::new()),
             stored_scripts: RwLock::new(BTreeMap::new()),
+            unreadable_stored_scripts: RwLock::new(BTreeMap::new()),
+            unreadable_datasources: RwLock::new(BTreeMap::new()),
+            unreadable_snapshot_repos: RwLock::new(BTreeMap::new()),
             neural_stats: Arc::new(crate::neural_handler::NeuralStats::default()),
             embedding_provider: RwLock::new(None),
             neural_provider: RwLock::new(None),
             dangling_indices: Arc::new(quorix_cluster::DanglingIndicesManager::new()),
             replication_hook: std::sync::OnceLock::new(),
             node_steps: crate::remote_search::Contexts::default(),
+            remote_scroll_contexts: crate::remote_search::Contexts::default(),
+            remote_pit_contexts: crate::remote_search::Contexts::default(),
             sql_scan_steps: crate::remote_search::Contexts::default(),
             request_stats: crate::request_phases::RequestStats::default(),
             node_steps_enabled: std::sync::atomic::AtomicBool::new(false),
@@ -3986,6 +4110,7 @@ impl SingleNodeEngine {
             flood_stage_blocked_indices: RwLock::new(std::collections::BTreeSet::new()),
             security_freshness_guard: RwLock::new(None),
             security_config_store: Arc::new(quorix_security::SecurityConfigStore::new()),
+            http_security: RwLock::new(None),
             breakers: RwLock::new(CircuitBreakerRegistry::from_budget(
                 &MemoryBudget::from_total_bytes(
                     quorix_common::detect_memory_limit_bytes(),
@@ -3993,6 +4118,13 @@ impl SingleNodeEngine {
                 ),
             )),
             ml_state: Arc::new(crate::ml_handler::MlHttpState::new()),
+            ml_runtime: {
+                let runtime = crate::ml_runtime::MlRuntime::new();
+                runtime.set_max_sync_waiters(crate::ml_runtime::default_sync_waiters_for_pools(
+                    &pools,
+                ));
+                Arc::new(runtime)
+            },
             sql_ppl_service: Arc::new(quorix_plugins::quorix_sql_ppl::SqlPplService::new()),
             plugin_registry,
             clock,
@@ -5203,8 +5335,10 @@ impl SingleNodeEngine {
             key,
             created_at_ms: self.clock.now_unix_ms(),
             mapping_snapshot,
+            metadata_snapshot: quorix_index::arc_swap::ArcSwap::from(Arc::clone(&metadata)),
             pool,
             registry: RwLock::new(registry),
+            refresh_lock: Mutex::new(()),
             state: Mutex::new(ShardState {
                 metadata,
                 scratch: MappingScratch::new(),
@@ -6567,6 +6701,7 @@ impl SingleNodeEngine {
                 &metadata.mapping,
                 &metadata.settings.extra,
             ));
+        shard.metadata_snapshot.store(Arc::clone(&metadata));
         state.metadata = metadata;
         Ok(())
     }
@@ -6813,12 +6948,7 @@ impl SingleNodeEngine {
     }
 
     pub(crate) fn refresh_shard(&self, shard: &Arc<IndexShard>) -> QuorixResult<()> {
-        let needs_compaction = {
-            let mut state = Self::lock(shard);
-            crate::indices_ops::check_not_closed(&state.metadata)?;
-            Self::refresh_locked(shard, &mut state, self.persistence.as_deref())?;
-            Self::background_merge_wanted(&state)
-        };
+        let needs_compaction = self.refresh_shard_unlocked(shard, false, |_state| Ok(true))?;
         if needs_compaction {
             self.maybe_spawn_background_compaction(shard);
         }
@@ -6873,27 +7003,23 @@ impl SingleNodeEngine {
 
     pub(crate) fn flush_shard(&self, shard: &Arc<IndexShard>) -> QuorixResult<()> {
         let flush_started = Instant::now();
-        let needs_compaction = {
-            let mut state = Self::lock(shard);
-            crate::indices_ops::check_not_closed(&state.metadata)?;
+        let persists_live_docs = self
+            .persistence
+            .as_ref()
+            .is_some_and(|p| p.persists_live_docs());
+        let needs_compaction = self.refresh_shard_unlocked(shard, true, |state| {
             // Write a commit when the manifest was never written or seq_no advanced without a
             // new segment or dirty live-docs file (for example, a delete of a missing document),
             // while skipping redundant commits on unchanged repeated flushes.
             let max_seq_no = shard.pool.live_version_map().max_seq_no().as_i64();
             let full_coverage = Self::covered_seq_no(max_seq_no, []);
-            if self
-                .persistence
-                .as_ref()
-                .is_some_and(|p| p.persists_live_docs())
-                && state.last_committed_seq_no != Some(full_coverage)
-            {
+            if persists_live_docs && state.last_committed_seq_no != Some(full_coverage) {
                 state.commit_pending = true;
             }
-            Self::refresh_locked_with(shard, &mut state, self.persistence.as_deref(), true)?;
-            shard.flush_total.fetch_add(1, Ordering::Relaxed);
-            shard.stats.on_flush(flush_started.elapsed());
-            Self::background_merge_wanted(&state)
-        };
+            Ok(true)
+        })?;
+        shard.flush_total.fetch_add(1, Ordering::Relaxed);
+        shard.stats.on_flush(flush_started.elapsed());
         if needs_compaction {
             self.maybe_spawn_background_compaction(shard);
         }
@@ -6976,56 +7102,67 @@ impl SingleNodeEngine {
             if !shard.has_unrefreshed_writes.load(Ordering::Acquire) {
                 continue;
             }
-            let needs_compaction = {
-                let mut state = Self::lock(&shard);
-                let interval_ms = state.metadata.settings.refresh_interval_ms;
-                if interval_ms == 0 || interval_ms == u64::MAX {
-                    continue;
-                }
-                if state.last_refresh_at.elapsed() < Duration::from_millis(interval_ms) {
-                    continue;
-                }
-                if crate::indices_ops::check_not_closed(&state.metadata).is_err() {
-                    continue;
-                }
-                let now = monotonic_ms();
-                if is_search_idle(
-                    now,
-                    shard.last_search_ms.load(Ordering::Acquire),
-                    shard.search_idle_after_ms.load(Ordering::Acquire),
-                ) {
-                    // Nobody searches this shard: the writes stay buffered until the next search
-                    // refreshes them (see `prepare_shard_for_search`), as long as the unrefreshed
-                    // state is small and writes keep arriving.
-                    let writes = shard
-                        .index_total
-                        .load(Ordering::Relaxed)
-                        .wrapping_add(shard.delete_total.load(Ordering::Relaxed));
-                    if shard.idle_writes_seen.swap(writes, Ordering::AcqRel) != writes {
-                        shard.idle_quiet_since_ms.store(now, Ordering::Release);
-                    }
-                    let quiet_ms =
-                        now.saturating_sub(shard.idle_quiet_since_ms.load(Ordering::Acquire));
-                    let unrefreshed_deletes = shard
-                        .delete_total
-                        .load(Ordering::Relaxed)
-                        .wrapping_sub(shard.deletes_at_last_refresh.load(Ordering::Relaxed));
-                    let pending_bytes: usize =
-                        state.pending.values().map(|doc| doc.source.len()).sum();
-                    if defer_idle_refresh(
-                        state.pending.len(),
-                        pending_bytes,
-                        usize::try_from(unrefreshed_deletes).unwrap_or(usize::MAX),
-                        quiet_ms,
-                    ) {
-                        shard.idle_refresh_pending.store(true, Ordering::Release);
-                        continue;
-                    }
-                }
-                Self::refresh_locked(&shard, &mut state, self.persistence.as_deref())?;
-                refreshed += 1;
-                Self::background_merge_wanted(&state)
+            let Ok(_refresh_guard) = shard.refresh_lock.try_lock() else {
+                // Another refresh is already running on this shard; skip so sibling shards do
+                // not stall behind it.
+                continue;
             };
+            let should_refresh = {
+                let state = Self::lock(&shard);
+                let interval_ms = state.metadata.settings.refresh_interval_ms;
+                if interval_ms == 0
+                    || interval_ms == u64::MAX
+                    || state.last_refresh_at.elapsed() < Duration::from_millis(interval_ms)
+                    || crate::indices_ops::check_not_closed(&state.metadata).is_err()
+                {
+                    false
+                } else {
+                    let now = monotonic_ms();
+                    if is_search_idle(
+                        now,
+                        shard.last_search_ms.load(Ordering::Acquire),
+                        shard.search_idle_after_ms.load(Ordering::Acquire),
+                    ) {
+                        // Nobody searches this shard: the writes stay buffered until the next search
+                        // refreshes them (see `prepare_shard_for_search`), as long as the unrefreshed
+                        // state is small and writes keep arriving.
+                        let writes = shard
+                            .index_total
+                            .load(Ordering::Relaxed)
+                            .wrapping_add(shard.delete_total.load(Ordering::Relaxed));
+                        if shard.idle_writes_seen.swap(writes, Ordering::AcqRel) != writes {
+                            shard.idle_quiet_since_ms.store(now, Ordering::Release);
+                        }
+                        let quiet_ms =
+                            now.saturating_sub(shard.idle_quiet_since_ms.load(Ordering::Acquire));
+                        let unrefreshed_deletes = shard
+                            .delete_total
+                            .load(Ordering::Relaxed)
+                            .wrapping_sub(shard.deletes_at_last_refresh.load(Ordering::Relaxed));
+                        let pending_bytes: usize =
+                            state.pending.values().map(|doc| doc.source.len()).sum();
+                        if defer_idle_refresh(
+                            state.pending.len(),
+                            pending_bytes,
+                            usize::try_from(unrefreshed_deletes).unwrap_or(usize::MAX),
+                            quiet_ms,
+                        ) {
+                            shard.idle_refresh_pending.store(true, Ordering::Release);
+                            false
+                        } else {
+                            true
+                        }
+                    } else {
+                        true
+                    }
+                }
+            };
+            if !should_refresh {
+                continue;
+            }
+            let needs_compaction =
+                Self::run_refresh_with_guard(&shard, self.persistence.as_deref(), false)?;
+            refreshed += 1;
             if needs_compaction {
                 self.maybe_spawn_background_compaction(&shard);
             }
@@ -7056,16 +7193,24 @@ impl SingleNodeEngine {
         }
         shard.idle_refresh_pending.store(true, Ordering::Release);
         let needs_compaction = {
-            let mut state = Self::lock(shard);
-            let mut needs_compaction = false;
-            if shard.has_unrefreshed_writes.load(Ordering::Acquire)
-                && crate::indices_ops::check_not_closed(&state.metadata).is_ok()
-            {
-                Self::refresh_locked(shard, &mut state, self.persistence.as_deref())?;
-                needs_compaction = Self::background_merge_wanted(&state);
+            let _refresh_guard = shard.refresh_lock.lock().unwrap_or_else(|p| p.into_inner());
+            let should_refresh = {
+                let state = Self::lock(shard);
+                let run = shard.has_unrefreshed_writes.load(Ordering::Acquire)
+                    && crate::indices_ops::check_not_closed(&state.metadata).is_ok();
+                if !run {
+                    shard.idle_refresh_pending.store(false, Ordering::Release);
+                }
+                run
+            };
+            if should_refresh {
+                let needs =
+                    Self::run_refresh_with_guard(shard, self.persistence.as_deref(), false)?;
+                shard.idle_refresh_pending.store(false, Ordering::Release);
+                needs
+            } else {
+                false
             }
-            shard.idle_refresh_pending.store(false, Ordering::Release);
-            needs_compaction
         };
         if needs_compaction {
             self.maybe_spawn_background_compaction(shard);
@@ -7192,6 +7337,83 @@ impl SingleNodeEngine {
         }
     }
 
+    /// Refreshes a shard while holding `refresh_lock` instead of `state` across
+    /// `pool.refresh_with_cut()`, preventing segment flushes and disk syncs from stalling
+    /// concurrent writes, `prepare_bulk_targets`, and `begin_primary_write`.
+    fn refresh_shard_unlocked(
+        &self,
+        shard: &IndexShard,
+        commit_live_docs: bool,
+        prepare: impl FnOnce(&mut ShardState) -> QuorixResult<bool>,
+    ) -> QuorixResult<bool> {
+        let _refresh_guard = shard.refresh_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let should_run = {
+            let mut state = Self::lock(shard);
+            crate::indices_ops::check_not_closed(&state.metadata)?;
+            prepare(&mut state)?
+        };
+        if !should_run {
+            return Ok(false);
+        }
+        Self::run_refresh_with_guard(shard, self.persistence.as_deref(), commit_live_docs)
+    }
+
+    /// Executes one refresh cut with `shard.refresh_lock` already held and `shard.state` NOT held.
+    fn run_refresh_with_guard(
+        shard: &IndexShard,
+        persistence: Option<&dyn NodePersistence>,
+        commit_live_docs: bool,
+    ) -> QuorixResult<bool> {
+        let refresh_started = std::time::Instant::now();
+        let had_unrefreshed_writes = shard.has_unrefreshed_writes.swap(false, Ordering::AcqRel);
+        let had_idle_refresh_pending = shard.idle_refresh_pending.swap(false, Ordering::AcqRel);
+        let deletes_before_cut = shard.delete_total.load(Ordering::Relaxed);
+        let cut = shard.pool.refresh_with_cut();
+        let (infos, cut_generation) = match cut {
+            Ok(pair) => pair,
+            Err(err) => {
+                if had_unrefreshed_writes {
+                    shard.has_unrefreshed_writes.store(true, Ordering::Release);
+                }
+                if had_idle_refresh_pending {
+                    shard.idle_refresh_pending.store(true, Ordering::Release);
+                }
+                return Err(err);
+            }
+        };
+        let mut state = Self::lock(shard);
+        match Self::finish_refresh_at_cut(
+            shard,
+            &mut state,
+            persistence,
+            commit_live_docs,
+            infos,
+            cut_generation,
+            false,
+        ) {
+            Ok(work_left) => {
+                shard
+                    .deletes_at_last_refresh
+                    .store(deletes_before_cut, Ordering::Relaxed);
+                if work_left {
+                    shard.has_unrefreshed_writes.store(true, Ordering::Release);
+                }
+                shard.refresh_total.fetch_add(1, Ordering::Relaxed);
+                shard.stats.on_refresh(refresh_started.elapsed());
+                Ok(Self::background_merge_wanted(&state))
+            }
+            Err(err) => {
+                if had_unrefreshed_writes {
+                    shard.has_unrefreshed_writes.store(true, Ordering::Release);
+                }
+                if had_idle_refresh_pending {
+                    shard.idle_refresh_pending.store(true, Ordering::Release);
+                }
+                Err(err)
+            }
+        }
+    }
+
     /// The refresh itself: publishes everything up to the pool's cut. Returns `true` when work
     /// is left for the next refresh: segments flushed or buffered after the cut, or tombstones
     /// of operations after it.
@@ -7202,6 +7424,26 @@ impl SingleNodeEngine {
         commit_live_docs: bool,
     ) -> QuorixResult<bool> {
         let (infos, cut_generation) = shard.pool.refresh_with_cut()?;
+        Self::finish_refresh_at_cut(
+            shard,
+            state,
+            persistence,
+            commit_live_docs,
+            infos,
+            cut_generation,
+            true,
+        )
+    }
+
+    fn finish_refresh_at_cut(
+        shard: &IndexShard,
+        state: &mut ShardState,
+        persistence: Option<&dyn NodePersistence>,
+        commit_live_docs: bool,
+        infos: Vec<quorix_index::FlushedSegmentInfo>,
+        cut_generation: u64,
+        clear_all_pending: bool,
+    ) -> QuorixResult<bool> {
         for info in &infos {
             state.store_size_bytes += info.qseg_bytes_len;
         }
@@ -7433,7 +7675,19 @@ impl SingleNodeEngine {
         shard
             .pool
             .prune_deleted(shard.gc_deletes_ms.load(Ordering::Acquire));
-        state.pending.clear();
+        if clear_all_pending {
+            state.pending.clear();
+        } else {
+            // Preserve unrefreshed writes that landed after `cut()` while `state` was released,
+            // but drop any pending source superseded by a newer sequence number in `vmap`.
+            state.pending.retain(|id, doc| {
+                vmap.get(id).is_some_and(|entry| {
+                    !entry.deleted
+                        && entry.segment_ulid.is_none()
+                        && entry.seq_no.as_i64() == doc.seq_no
+                })
+            });
+        }
         if state.pending.capacity() > PENDING_RETAINED_CAPACITY {
             state.pending.shrink_to(PENDING_RETAINED_CAPACITY);
         }
@@ -8387,11 +8641,8 @@ impl SingleNodeEngine {
         if units.is_empty() {
             return Ok(None);
         }
-        let metadata = {
-            let state = Self::lock(&units[0]);
-            self.check_write_allowed(&state.metadata)?;
-            Arc::clone(&state.metadata)
-        };
+        let metadata = units[0].metadata_snapshot.load_full();
+        self.check_write_allowed(&metadata)?;
         let mapping = units[0].mapping_snapshot.load_full();
         // These indices answer to rules the sequential path checks per item.
         if crate::join_field::join_field(&mapping).is_some()
@@ -8415,6 +8666,7 @@ impl SingleNodeEngine {
                 .clone();
             out.push(Arc::new(BulkIndexTarget {
                 shard,
+                metadata: Arc::clone(&metadata),
                 settings: metadata.settings.clone(),
                 mapping: unit_mapping,
                 registry,
@@ -8444,8 +8696,7 @@ impl SingleNodeEngine {
                 .cloned()
                 .ok_or_else(|| Self::no_local_shard_error(&first.shard.name, 0));
         }
-        let meta = Self::lock(&first.shard).metadata.clone();
-        let wanted = Self::unit_of(&meta, unit_count, id, routing);
+        let wanted = Self::unit_of(&first.metadata, unit_count, id, routing);
         targets
             .iter()
             .find(|t| t.shard.key.shard == wanted)
@@ -8453,53 +8704,15 @@ impl SingleNodeEngine {
             .ok_or_else(|| Self::no_local_shard_error(&first.shard.name, wanted))
     }
 
-    /// Indexes a `_bulk` group against one hoisted target: prepares documents and runs
-    /// `DwptPool::index_document` concurrently across the long-lived `write` pool workers (no
-    /// `ShardState` lock held), then commits state/pending/WAL metadata in item order. Documents
-    /// that discover new dynamic mapping fields fall back to the sequential path.
-    /// Each outcome is paired with the flush generation in `wal_batch.flushes` that will report
-    /// its WAL error and replication ack.
-    pub(crate) fn bulk_index_documents(
+    /// Commits a finished shard batch's stats and pending sources under one short `shard.state`
+    /// lock and triggers background compaction when an auto-flush occurred.
+    fn commit_bulk_outcomes(
         &self,
-        target: &Arc<BulkIndexTarget>,
+        target: &BulkIndexTarget,
         inputs: &[BulkIndexInput<'_>],
-        mut wal_batch: Option<&mut WriteBatch>,
-    ) -> Vec<(BulkIndexOutcome, usize)> {
-        // Each worker needs enough documents to amortize the hand-off, and concurrent bulk
-        // requests already saturate the shard's DWPT slots: fanning every small request out to
-        // all cores only oversubscribes threads that then queue on DWPT checkout.
-        const MIN_DOCS_PER_WORKER: usize = 128;
-        struct InFlight;
-        impl Drop for InFlight {
-            fn drop(&mut self) {
-                BULK_REQUESTS_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
-            }
-        }
-        if inputs.is_empty() {
-            return Vec::new();
-        }
-        let batch_started = Instant::now();
-        if let Some(batch) = wal_batch.as_deref_mut()
-            && let Err(err) =
-                self.begin_primary_write(batch, &target.shard, &WriteOptions::default())
-        {
-            return inputs
-                .iter()
-                .map(|_| (BulkIndexOutcome::Failed(err.clone()), 0))
-                .collect();
-        }
-        let in_flight = BULK_REQUESTS_IN_FLIGHT.fetch_add(1, Ordering::AcqRel) + 1;
-        let _in_flight = InFlight;
-        let cores = quorix_query::parallel::available_cores().clamp(2, 8);
-        let workers = (cores / in_flight)
-            .min(inputs.len() / MIN_DOCS_PER_WORKER)
-            .max(1);
-        let mut outcomes: Vec<BulkIndexOutcome> = if workers <= 1 {
-            let _write = target.shard.pool.begin_write();
-            run_bulk_worker(target, inputs, true)
-        } else {
-            self.run_bulk_chunks(target, inputs, workers)
-        };
+        batch_started: Instant,
+        outcomes: &mut Vec<BulkIndexOutcome>,
+    ) {
         // Numbers that failed writes consumed become no-ops.
         self.record_burned_seq_nos(&target.shard);
         // Join failure safety: ensure outcomes align 1:1 with inputs.
@@ -8508,8 +8721,6 @@ impl SingleNodeEngine {
                 BulkIndexOutcome::Failed(internal("bulk indexing worker produced no outcome"))
             });
         }
-
-        // Commit per-batch shard state under one short lock.
         let needs_compaction = {
             let mut state = Self::lock(&target.shard);
             let vmap = target.shard.pool.live_version_map();
@@ -8572,6 +8783,7 @@ impl SingleNodeEngine {
                         state.pending.insert(
                             out.id.clone(),
                             PendingDoc {
+                                seq_no: out.seq_no,
                                 source: shared.slice(range),
                                 routing: None,
                             },
@@ -8596,9 +8808,15 @@ impl SingleNodeEngine {
         if needs_compaction {
             self.maybe_spawn_background_compaction(&target.shard);
         }
+    }
 
-        // Fallback sequential writes for dynamic-mapping documents, then WAL batch queuing /
-        // response outcomes in original item order.
+    fn resolve_bulk_outcomes(
+        &self,
+        target: &BulkIndexTarget,
+        inputs: &[BulkIndexInput<'_>],
+        outcomes: Vec<BulkIndexOutcome>,
+        mut wal_batch: Option<&mut WriteBatch>,
+    ) -> Vec<(BulkIndexOutcome, usize)> {
         let mut resolved: Vec<(BulkIndexOutcome, usize)> = Vec::with_capacity(outcomes.len());
         for (input, outcome) in inputs.iter().zip(outcomes) {
             match outcome {
@@ -8672,6 +8890,370 @@ impl SingleNodeEngine {
             }
         }
         resolved
+    }
+
+    /// Runs `task(idx)` for every `idx` in `0..count` across at most `max_workers` workers
+    /// sharing the bounded `Write` pool (including the calling thread), never spawning threads
+    /// per shard and never touching the `Search` pool.
+    fn run_indexed_on_write_pool<F>(&self, count: usize, max_workers: usize, task: F)
+    where
+        F: Fn(usize) + Send + Sync + 'static,
+    {
+        if count == 0 {
+            return;
+        }
+        let task = Arc::new(task);
+        let pool = self.pools.pool(PoolKind::Write);
+        let extra = max_workers
+            .min(pool.config().threads)
+            .min(count)
+            .saturating_sub(1);
+        if extra == 0 {
+            for idx in 0..count {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| task(idx)));
+            }
+            return;
+        }
+        let next = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::with_capacity(extra);
+        for _ in 0..extra {
+            let next = Arc::clone(&next);
+            let task = Arc::clone(&task);
+            if let Ok(handle) = pool.try_execute(move || {
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= count {
+                        break;
+                    }
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| task(idx)));
+                }
+            }) {
+                handles.push(handle);
+            }
+        }
+        loop {
+            let idx = next.fetch_add(1, Ordering::Relaxed);
+            if idx >= count {
+                break;
+            }
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| task(idx)));
+        }
+        for handle in handles {
+            let _ = handle.wait();
+        }
+    }
+
+    /// Indexes multiple shard groups of one `_bulk` request concurrently on the bounded `Write`
+    /// pool. Permits are acquired in waves on the coordinator thread so a wait on one shard
+    /// always flushes and releases previously held permits first (never blocking a drain).
+    pub(crate) fn bulk_index_groups(
+        &self,
+        groups: Vec<BulkGroup<'_>>,
+        wal_batch: &mut WriteBatch,
+    ) -> Vec<Vec<(BulkIndexOutcome, usize)>> {
+        struct InFlight;
+        impl Drop for InFlight {
+            fn drop(&mut self) {
+                BULK_REQUESTS_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let mut results: Vec<Option<Vec<(BulkIndexOutcome, usize)>>> =
+            (0..groups.len()).map(|_| None).collect();
+        let mut next_group = 0usize;
+        while next_group < groups.len() {
+            let mut wave: Vec<usize> = Vec::new();
+            let mut need_flush_before_wait = false;
+            while next_group < groups.len() {
+                let idx = next_group;
+                let shard = &groups[idx].target.shard;
+                if wal_batch.permits.is_empty() && wave.is_empty() {
+                    match self.begin_primary_write(wal_batch, shard, &WriteOptions::default()) {
+                        Ok(()) => {
+                            wave.push(idx);
+                            next_group += 1;
+                        }
+                        Err(err) => {
+                            results[idx] = Some(
+                                groups[idx]
+                                    .inputs
+                                    .iter()
+                                    .map(|_| (BulkIndexOutcome::Failed(err.clone()), 0))
+                                    .collect(),
+                            );
+                            next_group += 1;
+                        }
+                    }
+                } else {
+                    match self.try_begin_primary_write_now(wal_batch, shard) {
+                        Ok(()) => {
+                            wave.push(idx);
+                            next_group += 1;
+                        }
+                        Err(QuorixError::UnavailableShards { .. }) => {
+                            // Never wait for this shard while holding permits for earlier shards.
+                            need_flush_before_wait = true;
+                            break;
+                        }
+                        Err(err) => {
+                            results[idx] = Some(
+                                groups[idx]
+                                    .inputs
+                                    .iter()
+                                    .map(|_| (BulkIndexOutcome::Failed(err.clone()), 0))
+                                    .collect(),
+                            );
+                            next_group += 1;
+                        }
+                    }
+                }
+            }
+            if !wave.is_empty() {
+                let in_flight = BULK_REQUESTS_IN_FLIGHT.fetch_add(1, Ordering::AcqRel) + 1;
+                let _in_flight = InFlight;
+                let cores = quorix_query::parallel::available_cores().clamp(2, 8);
+                let workers = (cores / in_flight).min(wave.len()).max(1);
+                let wave_outcomes: Vec<Vec<BulkIndexOutcome>> = if workers <= 1 {
+                    wave.iter()
+                        .map(|&idx| {
+                            let group = &groups[idx];
+                            let started = Instant::now();
+                            let _write = group.target.shard.pool.begin_write();
+                            let mut out = run_bulk_worker(&group.target, &group.inputs, true);
+                            self.commit_bulk_outcomes(
+                                &group.target,
+                                &group.inputs,
+                                started,
+                                &mut out,
+                            );
+                            out
+                        })
+                        .collect()
+                } else {
+                    let jobs: Arc<Vec<(Arc<BulkIndexTarget>, Vec<BulkIndexInput<'static>>)>> =
+                        Arc::new(
+                            wave.iter()
+                                .map(|&idx| {
+                                    let g = &groups[idx];
+                                    (
+                                        Arc::clone(&g.target),
+                                        g.inputs.iter().map(BulkIndexInput::to_static).collect(),
+                                    )
+                                })
+                                .collect(),
+                        );
+                    type WaveOutcomeSlot = Mutex<Option<(Instant, Vec<BulkIndexOutcome>)>>;
+                    let slots: Arc<Vec<WaveOutcomeSlot>> =
+                        Arc::new((0..wave.len()).map(|_| Mutex::new(None)).collect());
+                    let job_ref = Arc::clone(&jobs);
+                    let slot_ref = Arc::clone(&slots);
+                    self.run_indexed_on_write_pool(wave.len(), workers, move |pos| {
+                        let started = Instant::now();
+                        let (target, inputs) = &job_ref[pos];
+                        let _write = target.shard.pool.begin_write();
+                        let out = run_bulk_worker(target, inputs, true);
+                        *slot_ref[pos].lock().unwrap_or_else(|p| p.into_inner()) =
+                            Some((started, out));
+                    });
+                    wave.iter()
+                        .enumerate()
+                        .map(|(pos, &idx)| {
+                            let group = &groups[idx];
+                            let (started, mut out) = slots[pos]
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .take()
+                                .unwrap_or_else(|| {
+                                    (
+                                        Instant::now(),
+                                        group
+                                            .inputs
+                                            .iter()
+                                            .map(|_| {
+                                                BulkIndexOutcome::Failed(internal(
+                                                    "bulk indexing worker panicked",
+                                                ))
+                                            })
+                                            .collect(),
+                                    )
+                                });
+                            self.commit_bulk_outcomes(
+                                &group.target,
+                                &group.inputs,
+                                started,
+                                &mut out,
+                            );
+                            out
+                        })
+                        .collect()
+                };
+                for (&idx, out) in wave.iter().zip(wave_outcomes) {
+                    let group = &groups[idx];
+                    results[idx] = Some(self.resolve_bulk_outcomes(
+                        &group.target,
+                        &group.inputs,
+                        out,
+                        Some(wal_batch),
+                    ));
+                }
+            }
+            if need_flush_before_wait && let Err(err) = self.flush_partial_batch(wal_batch) {
+                for rem in next_group..groups.len() {
+                    if results[rem].is_none() {
+                        results[rem] = Some(
+                            groups[rem]
+                                .inputs
+                                .iter()
+                                .map(|_| (BulkIndexOutcome::Failed(err.clone()), 0))
+                                .collect(),
+                        );
+                    }
+                }
+                break;
+            }
+        }
+        results
+            .into_iter()
+            .zip(&groups)
+            .map(|(res, g)| {
+                res.unwrap_or_else(|| {
+                    g.inputs
+                        .iter()
+                        .map(|_| (BulkIndexOutcome::Failed(internal("bulk group missing")), 0))
+                        .collect()
+                })
+            })
+            .collect()
+    }
+
+    /// Refreshes multiple touched shard units on the shared bounded `Write` pool.
+    pub(crate) fn refresh_units_parallel(&self, units: &[(String, u32)]) -> QuorixResult<()> {
+        if units.len() <= 1 {
+            for (index, unit) in units {
+                match self.refresh_unit_number(index, *unit) {
+                    Ok(()) | Err(QuorixError::IndexNotFound { .. }) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            return Ok(());
+        }
+        let mut shards = Vec::with_capacity(units.len());
+        for (index, unit) in units {
+            match self.shard_unit(index, *unit) {
+                Ok(shard) => shards.push(shard),
+                Err(QuorixError::IndexNotFound { .. }) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        if shards.len() <= 1 {
+            for shard in &shards {
+                match self.refresh_shard(shard) {
+                    Ok(()) | Err(QuorixError::IndexNotFound { .. }) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            return Ok(());
+        }
+        let cores = quorix_query::parallel::available_cores().clamp(2, 8);
+        let first_err: Arc<Mutex<Option<QuorixError>>> = Arc::new(Mutex::new(None));
+        let compact_shards: Arc<Mutex<Vec<Arc<IndexShard>>>> = Arc::new(Mutex::new(Vec::new()));
+        let persistence = self.persistence.clone();
+        let shards_arc = Arc::new(shards);
+        let err_ref = Arc::clone(&first_err);
+        let compact_ref = Arc::clone(&compact_shards);
+        let count = shards_arc.len();
+        self.run_indexed_on_write_pool(count, cores.min(count), move |idx| {
+            let shard = &shards_arc[idx];
+            let res = {
+                let _refresh_guard = shard.refresh_lock.lock().unwrap_or_else(|p| p.into_inner());
+                let closed = {
+                    let state = Self::lock(shard);
+                    crate::indices_ops::check_not_closed(&state.metadata)
+                };
+                match closed {
+                    Ok(()) => Self::run_refresh_with_guard(shard, persistence.as_deref(), false),
+                    Err(err) => Err(err),
+                }
+            };
+            match res {
+                Ok(needs_compaction) => {
+                    if needs_compaction {
+                        compact_ref
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(Arc::clone(shard));
+                    }
+                }
+                Err(QuorixError::IndexNotFound { .. }) => {}
+                Err(err) => {
+                    let mut slot = err_ref.lock().unwrap_or_else(|p| p.into_inner());
+                    if slot.is_none() {
+                        *slot = Some(err);
+                    }
+                }
+            }
+        });
+        for shard in compact_shards
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .drain(..)
+        {
+            self.maybe_spawn_background_compaction(&shard);
+        }
+        if let Some(err) = first_err.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Indexes a `_bulk` group against one hoisted target: prepares documents and runs
+    /// `DwptPool::index_document` concurrently across the long-lived `write` pool workers (no
+    /// `ShardState` lock held), then commits state/pending/WAL metadata in item order. Documents
+    /// that discover new dynamic mapping fields fall back to the sequential path.
+    /// Each outcome is paired with the flush generation in `wal_batch.flushes` that will report
+    /// its WAL error and replication ack.
+    pub(crate) fn bulk_index_documents(
+        &self,
+        target: &Arc<BulkIndexTarget>,
+        inputs: &[BulkIndexInput<'_>],
+        mut wal_batch: Option<&mut WriteBatch>,
+    ) -> Vec<(BulkIndexOutcome, usize)> {
+        // Each worker needs enough documents to amortize the hand-off, and concurrent bulk
+        // requests already saturate the shard's DWPT slots: fanning every small request out to
+        // all cores only oversubscribes threads that then queue on DWPT checkout.
+        const MIN_DOCS_PER_WORKER: usize = 128;
+        struct InFlight;
+        impl Drop for InFlight {
+            fn drop(&mut self) {
+                BULK_REQUESTS_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        if inputs.is_empty() {
+            return Vec::new();
+        }
+        let batch_started = Instant::now();
+        if let Some(batch) = wal_batch.as_deref_mut()
+            && let Err(err) =
+                self.begin_primary_write(batch, &target.shard, &WriteOptions::default())
+        {
+            return inputs
+                .iter()
+                .map(|_| (BulkIndexOutcome::Failed(err.clone()), 0))
+                .collect();
+        }
+        let in_flight = BULK_REQUESTS_IN_FLIGHT.fetch_add(1, Ordering::AcqRel) + 1;
+        let _in_flight = InFlight;
+        let cores = quorix_query::parallel::available_cores().clamp(2, 8);
+        let workers = (cores / in_flight)
+            .min(inputs.len() / MIN_DOCS_PER_WORKER)
+            .max(1);
+        let mut outcomes: Vec<BulkIndexOutcome> = if workers <= 1 {
+            let _write = target.shard.pool.begin_write();
+            run_bulk_worker(target, inputs, true)
+        } else {
+            self.run_bulk_chunks(target, inputs, workers)
+        };
+        self.commit_bulk_outcomes(target, inputs, batch_started, &mut outcomes);
+        self.resolve_bulk_outcomes(target, inputs, outcomes, wal_batch)
     }
 
     /// Splits `inputs` into `workers` contiguous chunks and runs them concurrently: all chunks
@@ -9217,12 +9799,17 @@ impl SingleNodeEngine {
                     ingest_doc.seed_write_options(opts);
                     let neural = self.neural_provider();
                     let dropped = if initial.is_some() || final_p.is_some() {
-                        crate::ingest::PipelineExecutor::execute_chain_with_neural(
-                            &state_snapshot,
-                            initial,
-                            final_p,
-                            &mut ingest_doc,
-                            neural.as_deref(),
+                        crate::ml_handler::with_optional_ml_caller_security(
+                            opts.user.as_ref(),
+                            || {
+                                crate::ingest::PipelineExecutor::execute_chain_with_neural(
+                                    &state_snapshot,
+                                    initial,
+                                    final_p,
+                                    &mut ingest_doc,
+                                    neural.as_deref(),
+                                )
+                            },
                         )?
                     } else {
                         false
@@ -9251,12 +9838,17 @@ impl SingleNodeEngine {
                     {
                         let mut docs = [ingest_doc];
                         let mut errs = [None];
-                        crate::semantic::apply_semantic_fields_batch(
-                            &meta.mapping,
-                            self.ml_state(),
-                            &mut docs,
-                            &mut errs,
-                            neural.as_deref(),
+                        crate::ml_handler::with_optional_ml_caller_security(
+                            opts.user.as_ref(),
+                            || {
+                                crate::semantic::apply_semantic_fields_batch(
+                                    &meta.mapping,
+                                    self.ml_state(),
+                                    &mut docs,
+                                    &mut errs,
+                                    neural.as_deref(),
+                                );
+                            },
                         );
                         if let Some(err) = errs[0].take() {
                             return Err(err);
@@ -9368,11 +9960,6 @@ impl SingleNodeEngine {
                 backing_index,
                 expected_generation,
             } => {
-                if self.replication_hook.get().is_some()
-                    && let Ok(backing) = self.shard_to_write(backing_index)
-                {
-                    self.begin_primary_write(batch, &backing, opts)?;
-                }
                 let current_state = self.store.current_state();
                 let Some(ds) = current_state.data_stream(data_stream) else {
                     return Err(QuorixError::ResourceNotFound {
@@ -9434,12 +10021,17 @@ impl SingleNodeEngine {
                         )?;
                         let neural = self.neural_provider();
                         let dropped = if initial.is_some() || final_p.is_some() {
-                            crate::ingest::PipelineExecutor::execute_chain_with_neural(
-                                &current_state,
-                                initial,
-                                final_p,
-                                &mut ingest_doc,
-                                neural.as_deref(),
+                            crate::ml_handler::with_optional_ml_caller_security(
+                                opts.user.as_ref(),
+                                || {
+                                    crate::ingest::PipelineExecutor::execute_chain_with_neural(
+                                        &current_state,
+                                        initial,
+                                        final_p,
+                                        &mut ingest_doc,
+                                        neural.as_deref(),
+                                    )
+                                },
                             )?
                         } else {
                             false
@@ -9463,12 +10055,17 @@ impl SingleNodeEngine {
                         {
                             let mut docs = [ingest_doc];
                             let mut errs = [None];
-                            crate::semantic::apply_semantic_fields_batch(
-                                &meta.mapping,
-                                self.ml_state(),
-                                &mut docs,
-                                &mut errs,
-                                neural.as_deref(),
+                            crate::ml_handler::with_optional_ml_caller_security(
+                                opts.user.as_ref(),
+                                || {
+                                    crate::semantic::apply_semantic_fields_batch(
+                                        &meta.mapping,
+                                        self.ml_state(),
+                                        &mut docs,
+                                        &mut errs,
+                                        neural.as_deref(),
+                                    );
+                                },
                             );
                             if let Some(err) = errs[0].take() {
                                 return Err(err);
@@ -9494,6 +10091,7 @@ impl SingleNodeEngine {
                     opts.routing.as_deref(),
                     false,
                 )?;
+                self.begin_primary_write(batch, &target_shard, opts)?;
                 let (mut guard, outcome) = self.write_releasing_for_mapping(
                     &target_shard,
                     false,
@@ -9997,6 +10595,7 @@ impl SingleNodeEngine {
         state.pending.insert(
             res.id.clone(),
             PendingDoc {
+                seq_no: res.seq_no.as_i64(),
                 source: stored_buf.unwrap_or_else(|| Bytes::copy_from_slice(canonical)),
                 routing: routing.map(str::to_owned),
             },
@@ -10296,7 +10895,10 @@ impl SingleNodeEngine {
         let mut local = WriteBatch::default();
         let own = shared.is_none();
         let batch = shared.unwrap_or(&mut local);
-        let result = self.update_doc_into(index, id, request, opts, batch);
+        let result =
+            crate::ml_handler::with_optional_ml_caller_security(opts.user.as_ref(), || {
+                self.update_doc_into(index, id, request, opts, batch)
+            });
         if !own {
             return result;
         }
@@ -11135,12 +11737,17 @@ impl SingleNodeEngine {
             if run_user_pipes && let Some(p) = pipes {
                 ran_user_pipeline = true;
                 let state_snap = self.store.current_state();
-                let dropped = crate::ingest::PipelineExecutor::execute_chain_with_neural(
-                    &state_snap,
-                    p.0.as_deref(),
-                    p.1.as_deref(),
-                    &mut candidate_doc,
-                    neural.as_deref(),
+                let dropped = crate::ml_handler::with_optional_ml_caller_security(
+                    opts.user.as_ref(),
+                    || {
+                        crate::ingest::PipelineExecutor::execute_chain_with_neural(
+                            &state_snap,
+                            p.0.as_deref(),
+                            p.1.as_deref(),
+                            &mut candidate_doc,
+                            neural.as_deref(),
+                        )
+                    },
                 )?;
                 if dropped {
                     if self.semantic_drop_matches(shard, id, expected) {
@@ -11168,14 +11775,17 @@ impl SingleNodeEngine {
                 }
                 Ok(())
             };
-            let sem_modified = crate::semantic::apply_semantic_fields_update(
-                &meta.mapping,
-                self.ml_state(),
-                &mut candidate_doc,
-                prev_doc.as_ref().map(|d| &d.source),
-                neural.as_deref(),
-                Some(&mut before_model),
-            )?;
+            let sem_modified =
+                crate::ml_handler::with_optional_ml_caller_security(opts.user.as_ref(), || {
+                    crate::semantic::apply_semantic_fields_update(
+                        &meta.mapping,
+                        self.ml_state(),
+                        &mut candidate_doc,
+                        prev_doc.as_ref().map(|d| &d.source),
+                        neural.as_deref(),
+                        Some(&mut before_model),
+                    )
+                })?;
             let final_source = if ran_user_pipeline || sem_modified {
                 candidate_doc.source_to_json_bytes()
             } else {
@@ -11417,7 +12027,9 @@ impl SingleNodeEngine {
                 source,
                 routing,
             };
-            if let Some(pending) = state.pending.get(id) {
+            if let Some(pending) = state.pending.get(id)
+                && pending.seq_no == entry.seq_no.as_i64()
+            {
                 return Ok(
                     realtime.then(|| snapshot(pending.source.clone(), pending.routing.clone()))
                 );
@@ -12651,7 +13263,37 @@ impl SingleNodeEngine {
     pub fn sweep_search_steps(&self) {
         let now = std::time::Instant::now();
         self.node_steps.sweep(now);
+        self.remote_scroll_contexts.sweep(now);
+        self.remote_pit_contexts.sweep(now);
         self.sql_scan_steps.sweep(now);
+    }
+
+    /// Returns the coordinator-held multi-cluster scroll context table.
+    pub(crate) fn remote_scroll_contexts(
+        &self,
+    ) -> &crate::remote_search::Contexts<
+        Arc<tokio::sync::Mutex<crate::remote_clusters::RemoteScrollState>>,
+    > {
+        &self.remote_scroll_contexts
+    }
+
+    /// Returns the number of open coordinator-held multi-cluster scroll buffers.
+    #[must_use]
+    pub fn remote_scroll_context_count(&self) -> usize {
+        self.remote_scroll_contexts.len()
+    }
+
+    /// Returns the coordinator-held remote PIT owner record table.
+    pub(crate) fn remote_pit_contexts(
+        &self,
+    ) -> &crate::remote_search::Contexts<crate::remote_clusters::RemotePitState> {
+        &self.remote_pit_contexts
+    }
+
+    /// Returns the number of open coordinator-held remote PIT owner records.
+    #[must_use]
+    pub fn remote_pit_context_count(&self) -> usize {
+        self.remote_pit_contexts.len()
     }
 
     /// How long the context of a query step waits for its fetch step.
@@ -12847,26 +13489,66 @@ impl SingleNodeEngine {
                     .on_search(took, result.is_err(), false, &scope.stats_groups);
                 search_pool.note_inline();
             });
-            let (candidates, subqueries, state) = result?;
+            let (mut candidates, subqueries, state) = result?;
+            if several && let [group] = groups.as_slice() {
+                quorix_search::unscale_candidates(&mut candidates, &group.request);
+            }
+            let mut candidate_groups: Vec<Option<Vec<u8>>> = vec![None; candidates.len()];
+            for (idx, cand) in candidates.iter().enumerate() {
+                let g = cand.doc.group as usize;
+                let field = groups
+                    .get(g)
+                    .and_then(|grp| grp.request.collapse.as_deref());
+                if let Some(field) = field {
+                    candidate_groups[idx] = Some(quorix_search::collapse_group(
+                        &scope.snapshot.segments,
+                        &cand.doc,
+                        field,
+                        sec,
+                    )?);
+                }
+            }
+            let mut seen_meta: hashbrown::HashSet<u32> =
+                hashbrown::HashSet::with_capacity(candidates.len());
             let hybrid_subqueries = subqueries
                 .into_iter()
                 .map(|list| {
                     list.into_iter()
-                        .map(|h| crate::remote_search::HybridSubHit {
-                            index: scope
-                                .indices
-                                .get(scope.group_target(h.group as usize))
-                                .cloned()
-                                .unwrap_or_default(),
-                            shard: scope
-                                .group_shard(h.group as usize)
-                                .map_or(0, |s| s.key.shard),
-                            score: h.score.to_bits(),
-                            candidate: h.candidate,
+                        .map(|h| {
+                            let (sort, group) = if seen_meta.insert(h.candidate) {
+                                let cand = candidates.get(h.candidate as usize);
+                                (
+                                    cand.map(|c| c.sort_keys.iter().map(Into::into).collect())
+                                        .unwrap_or_default(),
+                                    candidate_groups
+                                        .get(h.candidate as usize)
+                                        .and_then(Clone::clone),
+                                )
+                            } else {
+                                (Vec::new(), None)
+                            };
+                            crate::remote_search::HybridSubHit {
+                                index: scope
+                                    .indices
+                                    .get(scope.group_target(h.group as usize))
+                                    .cloned()
+                                    .unwrap_or_default(),
+                                shard: scope
+                                    .group_shard(h.group as usize)
+                                    .map_or(0, |s| s.key.shard),
+                                score: h.score.to_bits(),
+                                candidate: h.candidate,
+                                sort,
+                                group,
+                            }
                         })
                         .collect()
                 })
                 .collect();
+            let hybrid_total_hits = state.hybrid_total_hits().unwrap_or(TotalHits {
+                value: 0,
+                relation: TotalHitsRelation::Eq,
+            });
             let context = QueryContext {
                 groups,
                 analyzers,
@@ -12878,10 +13560,7 @@ impl SingleNodeEngine {
                 context,
                 candidates,
                 hits: Vec::new(),
-                total_hits: TotalHits {
-                    value: 0,
-                    relation: TotalHitsRelation::Eq,
-                },
+                total_hits: hybrid_total_hits,
                 max_score: None,
                 timed_out: false,
                 positions: Vec::new(),
@@ -15320,6 +15999,17 @@ impl SingleNodeEngine {
         &self,
         model_id: &str,
     ) -> QuorixResult<crate::knn_handler::KnnModelRecord> {
+        if let Some((_, err)) = self
+            .unreadable_knn_models
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(model_id)
+        {
+            return Err(QuorixError::StorageCorruption {
+                reason: format!("k-NN model [{model_id}] cannot be read by this version: {err}"),
+                caused_by: None,
+            });
+        }
         let models = self.knn_models.read().unwrap_or_else(|p| p.into_inner());
         models
             .get(model_id)
@@ -15431,6 +16121,69 @@ impl SingleNodeEngine {
             .unwrap_or_else(|p| p.into_inner())
             .get(id)
             .cloned()
+    }
+
+    /// Returns a stored script by ID, failing if the stored definition cannot be read by this
+    /// version.
+    pub fn try_get_stored_script(
+        &self,
+        id: &str,
+    ) -> QuorixResult<Option<crate::scripts_handler::StoredScriptRecord>> {
+        if let Some((_, err)) = self
+            .unreadable_stored_scripts
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(id)
+        {
+            return Err(QuorixError::StorageCorruption {
+                reason: format!("stored script [{id}] cannot be read by this version: {err}"),
+                caused_by: None,
+            });
+        }
+        Ok(self.get_stored_script(id))
+    }
+
+    /// Returns a search pipeline by ID, failing if the stored definition cannot be read by this
+    /// version.
+    pub fn try_get_search_pipeline(
+        &self,
+        id: &str,
+    ) -> QuorixResult<Option<Arc<quorix_search::SearchPipelineDefinition>>> {
+        if let Some((_, err)) = self
+            .unreadable_search_pipelines
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(id)
+        {
+            return Err(QuorixError::StorageCorruption {
+                reason: format!("search pipeline [{id}] cannot be read by this version: {err}"),
+                caused_by: None,
+            });
+        }
+        Ok(self.get_search_pipeline(id))
+    }
+
+    /// Lists `(id, raw_json)` pairs of search pipelines kept raw because this version cannot parse
+    /// them.
+    #[must_use]
+    pub fn list_unreadable_search_pipelines(&self) -> Vec<(String, String)> {
+        self.unreadable_search_pipelines
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|(id, (raw, _))| (id.clone(), raw.clone()))
+            .collect()
+    }
+
+    /// Returns the parse error for a snapshot repository that was kept raw because this version
+    /// could not register it.
+    #[must_use]
+    pub fn unreadable_snapshot_repo_error(&self, name: &str) -> Option<String> {
+        self.unreadable_snapshot_repos
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(name)
+            .map(|(_, err)| err.clone())
     }
 
     /// Lists all registered search pipelines in deterministic ID order.
@@ -19595,6 +20348,171 @@ mod tests {
                 .unwrap_or_else(|p| p.into_inner())
                 .is_empty(),
             "explicit flush after a missing delete must write a commit manifest"
+        );
+    }
+
+    #[test]
+    fn unlocked_refresh_drops_stale_pending_source_and_preserves_matching_post_cut_doc() {
+        let engine = SingleNodeEngine::new().expect("engine");
+        engine
+            .index_doc(
+                "pending-cut",
+                Some("a"),
+                br#"{"v":1}"#,
+                &WriteOptions::default(),
+            )
+            .expect("index a v1");
+        let shard = engine.shard("pending-cut").expect("shard");
+        // Split refresh_with_cut() from finish_refresh_at_cut() to reproduce the unlocked gap.
+        let (infos, cut_generation) = shard.pool.refresh_with_cut().expect("cut");
+
+        let v2_res = shard
+            .pool
+            .index_document(&DwptDocument {
+                id: DocumentId::user_provided("a").expect("id a"),
+                op_type: DocOpType::Index,
+                concurrency: ConcurrencyCheck::None,
+                primary_term: PrimaryTerm::new(1),
+                fields: &[],
+                raw_source: br#"{"v":2}"#,
+            })
+            .expect("index a v2 into pool");
+        let b_res = shard
+            .pool
+            .index_document(&DwptDocument {
+                id: DocumentId::user_provided("b").expect("id b"),
+                op_type: DocOpType::Index,
+                concurrency: ConcurrencyCheck::None,
+                primary_term: PrimaryTerm::new(1),
+                fields: &[],
+                raw_source: br#"{"v":10}"#,
+            })
+            .expect("index b into pool");
+        {
+            let mut state = SingleNodeEngine::lock(&shard);
+            // Simulate writer "b" finishing its state.pending update before finish_refresh_at_cut,
+            // while writer "a" v2 has not updated state.pending yet (still holds v1 source).
+            state.pending.insert(
+                "b".to_owned(),
+                PendingDoc {
+                    seq_no: b_res.seq_no.as_i64(),
+                    source: Bytes::from_static(br#"{"v":10}"#),
+                    routing: None,
+                },
+            );
+            SingleNodeEngine::finish_refresh_at_cut(
+                &shard,
+                &mut state,
+                engine.persistence.as_deref(),
+                false,
+                infos,
+                cut_generation,
+                false,
+            )
+            .expect("finish refresh");
+            assert!(
+                !state.pending.contains_key("a"),
+                "stale v1 source must not be retained for v2 seq_no {}",
+                v2_res.seq_no.as_i64()
+            );
+            assert!(
+                state.pending.contains_key("b"),
+                "matching post-cut pending doc must be preserved"
+            );
+            let read_a = SingleNodeEngine::read_locked(
+                &shard,
+                &mut state,
+                "a",
+                true,
+                &SecurityContext::unrestricted(),
+            )
+            .expect("read a");
+            assert!(
+                read_a.is_none(),
+                "realtime GET must never pair v2 metadata with stale v1 source"
+            );
+            let read_b = SingleNodeEngine::read_locked(
+                &shard,
+                &mut state,
+                "b",
+                true,
+                &SecurityContext::unrestricted(),
+            )
+            .expect("read b")
+            .expect("doc b visible");
+            assert_eq!(read_b.source.as_ref(), br#"{"v":10}"#);
+        }
+    }
+
+    #[test]
+    fn set_flood_stage_block_updates_metadata_snapshot_for_bulk_fast_path() {
+        let engine = SingleNodeEngine::new().expect("engine");
+        engine.create_index("flood-bulk", b"{}").expect("create");
+        engine
+            .set_flood_stage_block("flood-bulk", true)
+            .expect("block");
+        let err = match engine.prepare_bulk_targets("flood-bulk") {
+            Ok(_) => panic!("blocked index must reject prepare_bulk_targets"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, QuorixError::ClusterBlock { .. }), "{err:?}");
+        engine
+            .set_flood_stage_block("flood-bulk", false)
+            .expect("unblock");
+        assert!(
+            engine
+                .prepare_bulk_targets("flood-bulk")
+                .expect("unblocked prepare")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn refresh_units_parallel_rejects_closed_shard_after_poisoned_refresh_lock() {
+        let engine = SingleNodeEngine::new().expect("engine");
+        engine.enable_multi_shard_for_test("poison-closed");
+        engine
+            .create_index("poison-closed", br#"{"settings":{"number_of_shards":2}}"#)
+            .expect("create");
+        let shard0 = engine.shard_unit("poison-closed", 0).expect("shard 0");
+        let _ = std::thread::spawn(move || {
+            let _guard = shard0.refresh_lock.lock().expect("lock");
+            panic!("poison refresh_lock");
+        })
+        .join();
+        engine.close_index("poison-closed").expect("close");
+        let err = engine
+            .refresh_units_parallel(&[
+                ("poison-closed".to_owned(), 0),
+                ("poison-closed".to_owned(), 1),
+            ])
+            .expect_err("closed shard must still be rejected");
+        assert!(matches!(err, QuorixError::IndexClosed { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn prepare_shard_for_search_keeps_idle_refresh_pending_on_error() {
+        let recorder = CoverageRecorder::new(false);
+        let engine = coverage_engine(&recorder);
+        engine
+            .index_doc(
+                "idle-err",
+                Some("a"),
+                br#"{"n":1}"#,
+                &WriteOptions::default(),
+            )
+            .expect("index a");
+        let shard = engine.shard("idle-err").expect("shard");
+        shard.search_idle_after_ms.store(0, Ordering::Release);
+        shard.has_unrefreshed_writes.store(true, Ordering::Release);
+        shard.idle_refresh_pending.store(true, Ordering::Release);
+        recorder
+            .fail_flushed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(engine.prepare_shard_for_search(&shard).is_err());
+        assert!(
+            shard.idle_refresh_pending.load(Ordering::Acquire),
+            "failed refresh must leave idle_refresh_pending set"
         );
     }
 

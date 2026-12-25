@@ -534,6 +534,10 @@ fn check_value(key: &str, kind: Kind, text: &str) -> QuorixResult<()> {
 
 /// Validates one value of a setting update and returns it as it is kept.
 fn validated(key: &str, known: Known, raw: &str) -> QuorixResult<String> {
+    if key.starts_with("plugins.ml_commons.") {
+        crate::ml_runtime::validate_ml_cluster_setting(key, raw)?;
+        return Ok(given(raw).canonical());
+    }
     let value = given(raw);
     let kind = match known {
         Known::Core(spec) => spec.kind,
@@ -971,6 +975,9 @@ impl SingleNodeEngine {
                 &self.remote_cluster_runtime,
                 after,
             );
+        }
+        if crate::ml_runtime::ml_settings_changed(before, after) {
+            self.ml_runtime.sync_from_cluster_settings(after);
         }
     }
 

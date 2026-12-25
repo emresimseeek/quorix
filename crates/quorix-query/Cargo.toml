@@ -11,6 +11,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+h3o.workspace = true
 hashbrown.workspace = true
 icu_segmenter.workspace = true
 pulp.workspace = true

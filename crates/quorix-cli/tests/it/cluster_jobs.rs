@@ -1106,3 +1106,301 @@ async fn every_node_gives_matching_answers_when_copies_live_elsewhere() {
 
     s.cluster.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn detector_result_search_works_from_manager() {
+    let s = setup("job-ad-search").await;
+    let created = s
+        .ok(
+            s.holder,
+            "POST",
+            "/_plugins/_anomaly_detection/detectors",
+            json!({
+                "name": "bytes-search", "description": "", "time_field": "ts", "indices": [s.index],
+                "feature_attributes": [{"feature_name": "total", "feature_enabled": true,
+                    "aggregation_query": {"total_bytes": {"sum": {"field": "bytes"}}}}],
+                "filter_query": {"match_all": {}},
+                "detection_interval": {"period": {"interval": 1, "unit": "Minutes"}},
+                "window_delay": {"period": {"interval": 0, "unit": "Minutes"}},
+            }),
+        )
+        .await;
+    let id = created["_id"].as_str().expect("id").to_owned();
+    s.ok(
+        s.holder,
+        "POST",
+        &format!("/_plugins/_anomaly_detection/detectors/{id}/_start"),
+        json!({}),
+    )
+    .await;
+    let started = wall_ms();
+    s.fill(
+        &s.index,
+        &[
+            json!({"ts": started, "bytes": 10}),
+            json!({"ts": started, "bytes": 32}),
+        ],
+    )
+    .await;
+    let profile = format!("/_plugins/_anomaly_detection/detectors/{id}/_profile?_all=true");
+    s.drive_until(
+        "a result on every node",
+        started + MINUTE,
+        1000,
+        &[profile.as_str()],
+        || async {
+            s.everywhere(
+                "POST",
+                "/.opendistro-anomaly-results/_refresh",
+                &Value::Null,
+            )
+            .await;
+            s.count_everywhere(".opendistro-anomaly-results").await == vec![1, 1, 1]
+        },
+    )
+    .await;
+
+    let (st, body) = s
+        .call(
+            s.manager,
+            "POST",
+            "/_plugins/_anomaly_detection/detectors/results/_search",
+            &json!({"query": {"match_phrase": {"detector_id": id}}}),
+        )
+        .await;
+    assert_eq!(st, 200, "ad results search on manager: {body}");
+    assert_eq!(body["hits"]["total"]["value"], 1, "{body}");
+
+    s.cluster.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn monitor_uses_current_user_roles_and_attributes() {
+    let s = setup_with("job-user-ctx", true).await;
+    let admin = s.auth.as_deref();
+    let alice_pw = "Al1ce-Pass-4711!";
+    let alice = basic("alice", alice_pw);
+
+    let put_ok = |via: &'static str, path: String, body: Value| {
+        let s = &s;
+        async move {
+            let (st, val) = s.call_as(admin, via, "PUT", &path, &body).await;
+            assert!((200..300).contains(&st), "PUT {path}: {st} {val}");
+        }
+    };
+    // Create role without document filter so monitor creation is permitted; apply `${attr.dept}`
+    // afterwards to verify attribute resolution during execution across nodes.
+    put_ok(
+        s.manager,
+        "/_plugins/_security/api/roles/dept_reader".to_owned(),
+        json!({
+            "cluster_permissions": ["cluster:admin/opendistro/alerting/*"],
+            "index_permissions": [{
+                "index_patterns": ["data0"],
+                "allowed_actions": ["indices:data/read/*"],
+            }],
+        }),
+    )
+    .await;
+    put_ok(
+        s.manager,
+        "/_plugins/_security/api/rolesmapping/dept_reader".to_owned(),
+        json!({"backend_roles": ["dept_grp"]}),
+    )
+    .await;
+    put_ok(
+        s.manager,
+        "/_plugins/_security/api/internalusers/alice".to_owned(),
+        json!({
+            "password": alice_pw,
+            "backend_roles": ["dept_grp"],
+            "attributes": {"dept": "eng"},
+        }),
+    )
+    .await;
+    wait_for("alice replicated to holder", || async {
+        let (st, _) = s
+            .call_as(Some(&alice), s.holder, "GET", "/data0/_count", &Value::Null)
+            .await;
+        st == 200
+    })
+    .await;
+
+    s.fill(
+        &s.index,
+        &[
+            json!({"dept": "eng", "n": 1}),
+            json!({"dept": "hr", "n": 2}),
+        ],
+    )
+    .await;
+
+    let (st, created) = s
+        .call_as(
+            Some(&alice),
+            s.holder,
+            "POST",
+            "/_plugins/_alerting/monitors",
+            &json!({
+                "type": "monitor", "monitor_type": "query_level_monitor", "name": "dept-m", "enabled": true,
+                "schedule": {"period": {"interval": 1, "unit": "MINUTES"}},
+                "inputs": [{"search": {"indices": [s.index], "query": {"size": 0, "query": {"match_all": {}}}}}],
+                "triggers": [{"query_level_trigger": {
+                    "name": "sees-one", "severity": "1",
+                    "condition": {"script": {"source": "ctx.results[0].hits.total.value == 1", "lang": "painless"}},
+                    "actions": [],
+                }}],
+            }),
+        )
+        .await;
+    assert!((200..300).contains(&st), "create monitor: {st} {created}");
+    let monitor_id = created["_id"].as_str().expect("id").to_owned();
+    let enabled = created["monitor"]["enabled_time"]
+        .as_u64()
+        .expect("enabled_time");
+
+    // Apply attribute-based document filter to the role and wait for replication.
+    put_ok(
+        s.manager,
+        "/_plugins/_security/api/roles/dept_reader".to_owned(),
+        json!({
+            "cluster_permissions": ["cluster:admin/opendistro/alerting/*"],
+            "index_permissions": [{
+                "index_patterns": ["data0"],
+                "allowed_actions": ["indices:data/read/*"],
+                "dls": "{\"term\":{\"dept\":\"${attr.dept}\"}}",
+            }],
+        }),
+    )
+    .await;
+    wait_for("attribute filter replicated to holder", || async {
+        let (st, val) = s
+            .call_as(Some(&alice), s.holder, "GET", "/data0/_count", &Value::Null)
+            .await;
+        st == 200 && val["count"] == 1
+    })
+    .await;
+
+    // Backend role grants access and attribute filter limits results to dept=eng (1 doc of 2).
+    let mut at = enabled + MINUTE;
+    s.round(at).await;
+    wait_for("initial alert visible on manager", || async {
+        let (_, alerts) = s
+            .call_as(
+                admin,
+                s.manager,
+                "GET",
+                "/_plugins/_alerting/monitors/alerts",
+                &Value::Null,
+            )
+            .await;
+        alerts["alerts"]
+            .as_array()
+            .is_some_and(|list| list.iter().filter(|a| a["state"] == "ACTIVE").count() == 1)
+    })
+    .await;
+
+    let count_alerts = || async {
+        let (_, alerts) = s
+            .call_as(
+                admin,
+                s.manager,
+                "GET",
+                "/_plugins/_alerting/monitors/alerts",
+                &Value::Null,
+            )
+            .await;
+        alerts["alerts"].as_array().map_or(0, |list| {
+            list.iter().filter(|a| a["state"] == "ACTIVE").count()
+        })
+    };
+    assert_eq!(count_alerts().await, 1);
+
+    let (st, _) = s
+        .call_as(
+            admin,
+            s.manager,
+            "PUT",
+            "/_plugins/_security/api/internalusers/alice",
+            &json!({"password": alice_pw, "backend_roles": [], "attributes": {"dept": "eng"}}),
+        )
+        .await;
+    assert_eq!(st, 200);
+    wait_for("alice update on holder", || async {
+        let (st, _) = s
+            .call_as(Some(&alice), s.holder, "GET", "/data0/_count", &Value::Null)
+            .await;
+        st == 403
+    })
+    .await;
+
+    at += MINUTE;
+    s.round(at).await;
+    let (_, explain) = s
+        .call_as(
+            admin,
+            s.manager,
+            "GET",
+            "/_plugins/_alerting/monitors/alerts",
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(count_alerts().await, 0, "{explain}");
+    let alert_state = explain["alerts"][0]["state"].as_str().unwrap_or_default();
+    let alert_err = explain["alerts"][0]["error_message"]
+        .as_str()
+        .unwrap_or_default();
+    assert_eq!(alert_state, "ERROR", "{explain}");
+    assert!(alert_err.contains("no permissions"), "{explain}");
+    let (st, exec) = s
+        .call_as(
+            admin,
+            s.manager,
+            "POST",
+            &format!("/_plugins/_alerting/monitors/{monitor_id}/_execute"),
+            &json!({}),
+        )
+        .await;
+    assert_eq!(st, 200, "{exec}");
+    let err_text = exec["input_results"]["error"].to_string();
+    assert!(
+        err_text.contains("no permissions") || err_text.contains("security_exception"),
+        "expected refusal after role update: {exec}"
+    );
+
+    // Deleting the user also refuses execution.
+    let (st, _) = s
+        .call_as(
+            admin,
+            s.manager,
+            "DELETE",
+            "/_plugins/_security/api/internalusers/alice",
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(st, 200);
+    wait_for("alice deleted on holder", || async {
+        let (st, _) = s
+            .call_as(Some(&alice), s.holder, "GET", "/data0/_count", &Value::Null)
+            .await;
+        st == 401
+    })
+    .await;
+    let (st, exec_del) = s
+        .call_as(
+            admin,
+            s.manager,
+            "POST",
+            &format!("/_plugins/_alerting/monitors/{monitor_id}/_execute"),
+            &json!({}),
+        )
+        .await;
+    assert_eq!(st, 200, "{exec_del}");
+    let err_del = exec_del["input_results"]["error"].to_string();
+    assert!(
+        err_del.contains("no permissions") || err_del.contains("security_exception"),
+        "expected refusal after user delete: {exec_del}"
+    );
+
+    s.cluster.shutdown().await;
+}

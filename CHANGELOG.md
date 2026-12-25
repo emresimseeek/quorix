@@ -7,6 +7,81 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.8] - 2026-12-26
+
+Nodes can be updated one after the other, and a cluster can go back to 1.0.7. Before going back, search pipelines of a kind
+that 1.0.7 does not know have to be deleted; [deploy/README.md](deploy/README.md) names them under "Back to 1.0.7". A node
+with 1.0.8 starts although it cannot read a pipeline, script, model or policy of a newer version.
+
+### Added
+
+- Support the `semantic` highlighter ([#127](https://github.com/emresimseeek/quorix/issues/127)): `"type": "semantic"` sends
+  the extracted query text and field values to the remote model given in `options.model_id` in batched `inputs` calls
+  (chunked by `options.max_inference_batch_size`, default 100), validates and applies returned UTF-16 sentence spans with
+  custom tags, `encoder: "html"`, and `no_match_size`, supports `nested.inner_hits` with
+  `ext.semantic_highlighting_batch`, checks `cluster.search.enabled_system_generated_factories` when batch mode is
+  requested explicitly, runs after DLS/FLS filtering outside shard locks, and executes once on the coordinating node in a
+  cluster.
+- A node calls remote models ([#126](https://github.com/emresimseeek/quorix/issues/126)): `semantic` fields, the processors
+  `text_embedding`, `sparse_encoding`, `text_image_embedding` and `rerank`, `neural` and `neural_sparse` queries and
+  `_plugins/_ml/models/{id}/_predict` send the text to the endpoint of the connector and work with its answer. The built-in
+  `connector.pre_process.*` and `connector.post_process.*` functions and Painless scripts are supported.
+  - The credentials of a connector are stored encrypted. A single node makes its key file by itself. In a cluster every node
+    needs the same key (`plugins.ml_commons.keystore_path`, `QUORIX_ML_MASTER_KEY` or `ml.masterKeySecret` of the Helm
+    chart), and every node has to run 1.0.8;
+    before that, a connector with a credential is refused. A credential that was entered in an older version has to be
+    entered again.
+  - `plugins.ml_commons.trusted_connector_endpoints_regex` and `plugins.ml_commons.connector.private_ip_enabled` have the
+    defaults of OpenSearch 3.10.1. Addresses for the metadata of cloud servers stay blocked unless they are named in the list
+    of private endpoints.
+  - Users need the permissions `cluster:admin/opensearch/ml/*` as in OpenSearch, and the access settings of model groups also
+    hold for `neural` queries and for writing.
+  - When too many requests wait for a model, further ones get HTTP 429; searches and writes without a model go on.
+- Cross-cluster searches (`remote:index`, including mixed local and remote indices) now support `scroll`, point in time (with `search_after`, `slice`, and `allow_partial_pit_creation`), and `collapse` (including `inner_hits` and validated positive `max_concurrent_group_searches`) over HTTP(S) against Quorix 1.0.4+ and OpenSearch 3.10.1, sharing the `CrossId` (`m.<...>`) cursor format and `Contexts` storage with multi-node searches ([#125](https://github.com/emresimseeek/quorix/issues/125)).
+  - Multi-cluster `scroll` maintains a bounded k-way merge buffer on the coordinator node (enforcing `search.max_open_scroll_context`), honors `skip_unavailable` when a remote stops between pages, and cleans up remote and local contexts on completion, failure, delete, or cancellation; `_shard_doc` sort is refused across more than one cluster.
+  - Validation matches OpenSearch 3.10.1 for invalid `scroll`, `pit`, and `collapse` combinations (such as `scroll` + `collapse`, `scroll` + `pit`, `scroll` + `from > 0`, `pit` + indices in path, and non-positive `max_concurrent_group_searches`).
+- `POST /_plugins/_ism/simulate` now returns OpenSearch 3.10.1 simulation results for `policy_id` and inline `policy` payloads.
+
+### Changed
+
+- Multi-shard `_bulk` requests now index eligible shard groups concurrently on the bounded `write` pool, replicate touched shards concurrently while releasing each shard's write permit as soon as it finishes, and refresh touched shards concurrently when `refresh` is requested ([#119](https://github.com/emresimseeek/quorix/issues/119)).
+- Shard refreshes now release the shard state lock across `DwptPool::refresh_with_cut()`, metadata snapshots and bulk target routing avoid per-item shard locking, WAL batch submission looks up open shard handles under a single lock, and `ShardSegmentFiles` relies on one directory sync per commit instead of one per flushed segment ([#119](https://github.com/emresimseeek/quorix/issues/119)).
+
+### Fixed
+
+- ML connectors now parse, validate, store, return, and apply `client_config` (`max_connection`, `connection_timeout`, `read_timeout`, `retry_backoff_millis`, `retry_timeout_seconds`, `max_retry_times`, `retry_backoff_policy`, and per-connector `skip_ssl_verification`), including inline connectors on `models/_register`; unsupported `mutual_tls_enabled: true` and `keystore_type` are rejected with HTTP 400 ([#130](https://github.com/emresimseeek/quorix/issues/130)).
+- ISM, Snapshot Management, Rollup, Transform, and Notifications REST responses now match OpenSearch 3.10.1 shapes and errors:
+  - `PUT /_plugins/_ism/policies/{id}` returns the double-nested `"policy": {"policy": ...}` envelope and echoes the requested `schema_version` (defaulting to `1` on `PUT` and `31` on `GET`/list), empty `ism_template` serializes as `null`, `7d`/`14d` durations no longer collapse to weeks, list entries omit `_version` and support `size`/`from`/`sortField`/`sortOrder`/`queryString`, `DELETE` rejects unrecognized query parameters and returns the full config-index delete envelope, policy validation/JSON/conflict errors match OpenSearch types and messages, and `/_plugins/_ism/{add,remove,change_policy,retry,explain}` match missing-parameter/missing-policy/missing-index errors, `index_uuid` on failures, and `validate_action`/`show_policy` options.
+  - Legacy `/_opendistro/_ism/*` and `/_opendistro/_rollup/*` routes now reach plugin handlers instead of being intercepted by the SQL/PPL legacy check.
+  - Snapshot Management policies return `schema_version: 31`, `enabled_time: null` when disabled, optional `time_limit`, `acknowledged: true` on `_start`/`_stop`, full delete envelopes, list entries without `_version`, `{"policies": []}` on missing `_explain`, and require matching `if_seq_no`/`if_primary_term` on `PUT`.
+  - Transform responses serialize `data_selection_query.match_all.boost` as float `1.0`, and Notifications responses include `total_hit_relation: "eq"`, `plugin_features.tooltip_support`, OpenSearch `allowed_config_type_list` ordering, and `delete_response_list` on single-config `DELETE`.
+- `_bulk` writes (`index`, `create`, `update`, `delete`) to missing indices with `action.auto_create_index: false` now include `resource.id` and `resource.type: "index_expression"` on each item error.
+- `rerank` search response processor now matches OpenSearch 3.10.1 (`ext.rerank.query_context` without query-text fallback, `ml_opensearch` and `by_field`, pipeline validation errors, `ml-commons` `TEXT_SIMILARITY` built-in pre/post-process functions, `max_score` propagation on forwarded searches, and caller security binding in forwarded search steps).
+- Search, aggregation, and error parity fixes matching OpenSearch 3.10.1 ([#129](https://github.com/emresimseeek/quorix/issues/129)):
+  - `percolate` hits now include `fields._percolator_document_slot` (or `_percolator_document_slot_<name|field>` with multiple clauses), including with `stored_fields: "_none_"`, and compute highlights against the percolated documents (unprefixed for a single document, `<slot>_<field>` when multiple documents are provided).
+  - `geohex_grid` now computes real H3 cell indices using `h3o` (shared with `geo_grid` `geohex` queries, which decode H3 cell boundaries and filter exact cell membership), and `size: 0` searches with `geohex_grid` omit `terminated_early`.
+  - `percentile_ranks` with `hdr` now includes the full matching bucket count to match HDR `getPercentileAtOrBelowValue`.
+  - Single-point ascending `min` `_geo_distance` sorts in meters now match OpenSearch 3.10.1 arc distance even when `distance_type: "plane"` is specified.
+  - Unsupported `multi_match` `type` values now return `parse_exception` with `failed to parse [multi_match] query type [<type>]. unknown type.`.
+  - `terminated_early: true` on `size: 0` aggregation searches is now emitted only for queries whose hit count terminates early on OpenSearch 3.10.1 (omitted for `range`, `terms`, `prefix`, `match_none`, and `bool` queries containing them).
+  - `hybrid` query execution no longer truncates sub-query hits across co-located shards on a single node before global fusion.
+- `hybrid` fusion, search pipeline validation, and execution parity with OpenSearch 3.10.1 (`neural-search` 3.10.1.0):
+  - `min_max` normalization now uses `f32` arithmetic with the `0.001` floor (`MinMaxScoreNormalizer.MIN_SCORE`), returns `1.0` for single/equal scores, and supports per-sub-query `lower_bounds` / `upper_bounds` with `apply`, `clip`, and `ignore` modes.
+  - `l2`, `z_score` (Apache Commons `DescriptiveStatistics` sample standard deviation, `score == mean -> max`, `std_dev == 0 -> min`, `z <= 0 -> 0.001`), `rrf` (HALF_UP 10-decimal `f32` quantization, `rank_constant` in `1..=10000`, `normalization-processor` `rrf` support), and `arithmetic_mean` / `geometric_mean` / `harmonic_mean` combination now match OpenSearch `f32` semantics (including missing sub-queries treated as `0.0` in `arithmetic_mean`).
+  - Search pipeline parsing now matches OpenSearch 3.10.1.0 validation and error messages for normalization/combination techniques, compatibility (`z_score` allows only `arithmetic_mean`), weight bounds (`[0.0, 1.0]`, sum within `0.01` of `1.0`), `score-ranker-processor` `combination.rank_constant`, and `min_max` bounds parameters.
+  - `hybrid` queries now reject `boost != 1.0`, require `pagination_depth` when `from > 0`, honor `pagination_depth` without expanding to `from + size`, reject `from >` collected count, reject mixed `_score` + field sorts without `collapse`, run field-sorted sub-query collection and re-sorting via `rank_inner_docs`, compute exact union `hits.total`, return `max_score: 0.0` for empty score-sorted results, and compare `min_score` in `f32`.
+- Anomaly detection `search_raw` now searches result indices across the cluster instead of only the local node.
+- Snapshot create and restore now accept data stream names directly in `indices` and filter `_all`, `*`, `+`, and `-` expressions following OpenSearch 3.10.1 `RestoreService` and `IndexUtils.filterIndices` (including stripping `.ds-` before applying `rename_pattern`).
+- Semantic fields and `neural` queries match OpenSearch 3.10.1 across live comparison checks:
+  - `_explain` now rewrites `neural` queries targeting dense, sparse, and chunked `semantic` fields.
+  - Coordinator-level `neural` validation and missing-model errors return direct `illegal_argument_exception` / `status_exception` responses instead of `search_phase_execution_exception`.
+  - Default `chunking: true` / `fixed_token_length` `token_limit` is `384`, non-final `fixed_token_length` chunks keep their trailing space, `delimiter` chunking keeps delimiters (including delimiter-only segments), and empty/whitespace input on a chunked semantic field returns HTTP 400 `empty docs`.
+  - Sparse `alpha_mass` pruning stops before exceeding the target mass sum instead of after.
+  - Top-level `knn`/`neural` queries truncate merged multi-segment hits to `k` to match `hits.total.value`.
+  - Nested `knn` (including chunked and nested `semantic` fields) translates internal distances to OpenSearch scores (for example `(1 + cos) / 2` for `cosinesimil`), compiles radial constraints with the same `score_transform` rules as top-level `knn`, and picks the best matching child per parent when `inner_hits` is absent.
+  - `PUT /{index}/_mapping` rejects omitting `chunking` on an existing chunked `semantic` field, invalid `raw_field_type` returns `mapper_parsing_exception`, and missing-model errors include the model ID.
+  - `POST /_plugins/_ml/models/_register` normalizes `function_name`/`algorithm` to uppercase, auto-deploys `REMOTE` models unless `?deploy=false`, and honors `?deploy=true`.
+
 ## [1.0.7] - 2026-12-25
 
 Once every node of a cluster runs 1.0.7, the cluster switches to placement version 4. **After that switch, there is no way back to 1.0.6 or older** except restoring a snapshot taken before the upgrade, so take a snapshot first. A cluster with at least one node of 1.0.6 stays on version 3 and can still go back.
@@ -590,9 +665,10 @@ First release of Quorix, a Rust server compatible with the OpenSearch 3.10.1 RES
 
 Answers are compared with OpenSearch 3.10.1 before each release. What still differs:
 
-- Remote models can be registered, but a node does not call them
-  ([#126](https://github.com/emresimseeek/quorix/issues/126)): `semantic` fields, the embedding processors and `neural`
-  queries do not work with a real model. Vectors that the client computes work (`knn_vector`, `knn`, `rank_features`).
+- Models that run on the node itself, the training of models, and the execution of tools and agents over
+  `_plugins/_ml` are refused; remote models work.
+- A `neural_sparse` query needs a remote model or `query_tokens`; the analyzers `bert-uncased` and `mbert-uncased` do not exist
+  ([#131](https://github.com/emresimseeek/quorix/issues/131)).
 - Index files are Quorix segments: data directories and snapshots of OpenSearch are not read, and JVM plugins do not load.
   `quorix migrate` copies the data of a running cluster.
 - Indices created before 1.0.6 stay unsplit until `POST /{index}/_convert_shards` is run in a cluster.
@@ -601,16 +677,17 @@ Answers are compared with OpenSearch 3.10.1 before each release. What still diff
 - Fields of the type `semantic`: `model_selection`, `skip_existing_embedding: true`, `fixed_char_length` chunking and
   `semantic_field_search_analyzer` are refused. A field that is set to `null`, emptied or removed also loses its
   `*_semantic_info`, which OpenSearch keeps.
-- The highlighter type `semantic` is refused ([#127](https://github.com/emresimseeek/quorix/issues/127)).
-- Searches over remote clusters do not support `scroll`, a point in time and `collapse`
-  ([#125](https://github.com/emresimseeek/quorix/issues/125)).
+- Searches over remote clusters (`remote:index`) support `scroll`, point in time (with `search_after`) and `collapse` (including `inner_hits`) over HTTP(S) against Quorix 1.0.4+ and OpenSearch 3.10.1 ([#125](https://github.com/emresimseeek/quorix/issues/125)); `_shard_doc` sort is refused across more than one cluster, `GET/DELETE /_search/point_in_time/_all` operates on local contexts only, and an idle remote scroll context can expire if one cluster dominates consecutive pages longer than the `scroll` keep-alive.
 - If `_split`, `_shrink` or `_clone` is interrupted before it finishes, the target index stays blocked for reads and writes;
   delete it and run the operation again.
 - Error texts differ in places while status and error type are the same. Some faulty requests that OpenSearch answers with
   HTTP 500 get HTTP 400.
 - Scores, distances and the text of `explain` can differ in the last digit.
+- A `hybrid` query without a search pipeline is fused with `min_max` and `arithmetic_mean`, while OpenSearch 3.10.1 returns raw delimiter-framed marker scores.
+- A `hybrid` query with `explain: true` keeps the unmutated fused scores, while OpenSearch 3.10.1 alters scores during normalization because `MinMaxScoreNormalizationTechnique.explain()` mutates hit scores before `normalizeScores()` runs.
 
-[Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.0.7...HEAD
+[Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.0.8...HEAD
+[1.0.8]: https://github.com/emresimseeek/quorix/compare/v1.0.7...v1.0.8
 [1.0.7]: https://github.com/emresimseeek/quorix/compare/v1.0.6...v1.0.7
 [1.0.6]: https://github.com/emresimseeek/quorix/compare/v1.0.5...v1.0.6
 [1.0.5]: https://github.com/emresimseeek/quorix/compare/v1.0.4...v1.0.5
