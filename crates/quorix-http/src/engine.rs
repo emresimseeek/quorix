@@ -1360,7 +1360,7 @@ pub(crate) struct ShardState {
     /// swapped its segments but its commit did not complete); the next refresh writes a commit.
     pub(crate) commit_pending: bool,
     /// Coverage sequence number written by the last successful manifest commit on this shard.
-    pub(crate) last_committed_seq_no: Option<i64>,
+    pub(crate) last_committed_seq_no: Option<u64>,
     /// When a commit last persisted live docs (or the shard was created).
     pub(crate) last_live_docs_commit: Instant,
 }
@@ -6341,11 +6341,12 @@ impl SingleNodeEngine {
             // new segment or dirty live-docs file (for example, a delete of a missing document),
             // while skipping redundant commits on unchanged repeated flushes.
             let max_seq_no = shard.pool.live_version_map().max_seq_no().as_i64();
+            let full_coverage = Self::covered_seq_no(max_seq_no, []);
             if self
                 .persistence
                 .as_ref()
                 .is_some_and(|p| p.persists_live_docs())
-                && state.last_committed_seq_no != Some(max_seq_no)
+                && state.last_committed_seq_no != Some(full_coverage)
             {
                 state.commit_pending = true;
             }
