@@ -972,7 +972,7 @@ impl ForwardingHandler {
                 format!("/{}/_mtermvectors?{query}", names.join(","))
             };
             request.headers = json_headers(&base, "application/json");
-            request.body = ctx.body.clone().into();
+            request.body = ctx.body.clone();
             requests.push((part.node.clone(), request));
         }
         let results = call_all(&self.core, requests).await;

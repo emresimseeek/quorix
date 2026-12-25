@@ -1021,6 +1021,7 @@ enum ResolvedRef {
     },
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_doc_from_core(
     core: &Arc<ClusterCore>,
     me: &NodeId,
@@ -1280,7 +1281,7 @@ impl ForwardingHandler {
                 grouped.push((clause_path, clauses));
             }
         }
-        grouped.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        grouped.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
         for (clause_path, excludes) in grouped {
             if let Some(Value::Object(map)) = value_at_mut(&mut doc, &clause_path) {
                 let inner = Value::Object(std::mem::take(map));

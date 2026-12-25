@@ -1280,9 +1280,7 @@ impl ForwardingHandler {
                     String::from_utf8_lossy(&found.hits_object())
                 ));
             }
-            if let Err(err) = merge_collapse_inner_hits(hit, &members) {
-                return Err(err);
-            }
+            merge_collapse_inner_hits(hit, &members)?;
         }
         Ok(())
     }
@@ -1368,62 +1366,6 @@ fn merge_collapse_inner_hits(hit: &mut String, members: &[String]) -> Result<(),
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn merge_collapse_inner_hits_merges_with_query_inner_hits() {
-        let mut hit = r#"{"_id":"1","inner_hits":{"nested_items":{"hits":{"total":{"value":1}}}}}"#
-            .to_owned();
-        let members = vec![r#""top_group":{"hits":{"total":{"value":2}}}"#.to_owned()];
-        merge_collapse_inner_hits(&mut hit, &members).expect("merge ok");
-        let parsed: Value = serde_json::from_str(&hit).expect("valid json");
-        assert_eq!(
-            parsed["inner_hits"]["nested_items"]["hits"]["total"]["value"],
-            1
-        );
-        assert_eq!(
-            parsed["inner_hits"]["top_group"]["hits"]["total"]["value"],
-            2
-        );
-        assert_eq!(hit.matches("\"inner_hits\"").count(), 1);
-
-        let mut spaced =
-            r#"{"_id":"2","_source":{"big":1e400},"inner_hits" : {"q":{"hits":{"total":{"value":1}}}}}"#
-                .to_owned();
-        merge_collapse_inner_hits(&mut spaced, &members).expect("spaced merge ok");
-        assert!(spaced.contains("1e400"), "{spaced}");
-        assert!(spaced.contains("\"q\":"), "{spaced}");
-        assert!(spaced.contains("\"top_group\":"), "{spaced}");
-        assert_eq!(spaced.matches("\"inner_hits\"").count(), 1);
-
-        let mut in_source =
-            r#"{"_id":"3","_source":{"note":"x \"inner_hits\": y","n":1.0}}"#.to_owned();
-        merge_collapse_inner_hits(&mut in_source, &members).expect("in-source append ok");
-        assert!(in_source.contains(r#""n":1.0"#), "{in_source}");
-        assert!(
-            in_source.contains(r#","inner_hits":{"top_group":"#),
-            "{in_source}"
-        );
-    }
-
-    #[test]
-    fn body_with_pit_sets_node_pit_id() {
-        let pit = json!({"id": "m.cross", "keep_alive": "1m"});
-        let by_node = BTreeMap::from([("n1".to_owned(), "node-pit-1".to_owned())]);
-        let node = NodeId::new("n1").expect("id");
-        let updated = body_with_pit(
-            r#"{"query":{"match_all":{}}}"#,
-            &node,
-            Some((&pit, &by_node)),
-        );
-        let parsed: Value = serde_json::from_str(&updated).expect("valid json");
-        assert_eq!(parsed["pit"]["id"], "node-pit-1");
-        assert_eq!(parsed["pit"]["keep_alive"], "1m");
-    }
-}
-
 /// Whether the aggregations of the request need more buckets than they may, on any copy.
 fn has_too_many_buckets(answer: &NodeHttpResponse) -> bool {
     String::from_utf8_lossy(&answer.body).contains("\"too_many_buckets_exception\"")
@@ -1480,4 +1422,60 @@ pub(super) fn fill(out: &mut Rendered, plan: &Plan, merged: &Merged) {
     // The collection of hits stops when only aggregations are asked for and there are hits.
     out.terminated_early = merged.terminated_early
         || (merged.total.value > 0 && plan.aggs.as_ref().is_some_and(AggsPlan::no_hits));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_collapse_inner_hits_merges_with_query_inner_hits() {
+        let mut hit = r#"{"_id":"1","inner_hits":{"nested_items":{"hits":{"total":{"value":1}}}}}"#
+            .to_owned();
+        let members = vec![r#""top_group":{"hits":{"total":{"value":2}}}"#.to_owned()];
+        merge_collapse_inner_hits(&mut hit, &members).expect("merge ok");
+        let parsed: Value = serde_json::from_str(&hit).expect("valid json");
+        assert_eq!(
+            parsed["inner_hits"]["nested_items"]["hits"]["total"]["value"],
+            1
+        );
+        assert_eq!(
+            parsed["inner_hits"]["top_group"]["hits"]["total"]["value"],
+            2
+        );
+        assert_eq!(hit.matches("\"inner_hits\"").count(), 1);
+
+        let mut spaced =
+            r#"{"_id":"2","_source":{"big":1e400},"inner_hits" : {"q":{"hits":{"total":{"value":1}}}}}"#
+                .to_owned();
+        merge_collapse_inner_hits(&mut spaced, &members).expect("spaced merge ok");
+        assert!(spaced.contains("1e400"), "{spaced}");
+        assert!(spaced.contains("\"q\":"), "{spaced}");
+        assert!(spaced.contains("\"top_group\":"), "{spaced}");
+        assert_eq!(spaced.matches("\"inner_hits\"").count(), 1);
+
+        let mut in_source =
+            r#"{"_id":"3","_source":{"note":"x \"inner_hits\": y","n":1.0}}"#.to_owned();
+        merge_collapse_inner_hits(&mut in_source, &members).expect("in-source append ok");
+        assert!(in_source.contains(r#""n":1.0"#), "{in_source}");
+        assert!(
+            in_source.contains(r#","inner_hits":{"top_group":"#),
+            "{in_source}"
+        );
+    }
+
+    #[test]
+    fn body_with_pit_sets_node_pit_id() {
+        let pit = json!({"id": "m.cross", "keep_alive": "1m"});
+        let by_node = BTreeMap::from([("n1".to_owned(), "node-pit-1".to_owned())]);
+        let node = NodeId::new("n1").expect("id");
+        let updated = body_with_pit(
+            r#"{"query":{"match_all":{}}}"#,
+            &node,
+            Some((&pit, &by_node)),
+        );
+        let parsed: Value = serde_json::from_str(&updated).expect("valid json");
+        assert_eq!(parsed["pit"]["id"], "node-pit-1");
+        assert_eq!(parsed["pit"]["keep_alive"], "1m");
+    }
 }
