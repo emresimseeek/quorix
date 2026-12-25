@@ -37,6 +37,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Growing a standalone node into a cluster now initializes Raft with only the founder and holds peer joins until its
+  standalone metadata is taken over, refuses takeover if another data node would receive an index primary, and rejects
+  unadoptable data streams before founding ([#110](https://github.com/emresimseeek/quorix/issues/110)).
 - `_update_by_query` with `ctx.op = "delete"` now sends `if_seq_no` and `if_primary_term` on single-node deletes so a
   document modified between read and delete fails with a version conflict instead of being lost.
 - `_reindex` now resolves a destination multi-index write alias or data stream to its active write index before

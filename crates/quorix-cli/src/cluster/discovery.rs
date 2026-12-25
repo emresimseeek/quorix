@@ -57,6 +57,22 @@ pub fn missing_initial<'a>(initial: &'a [String], known: &BTreeSet<&str>) -> Vec
         .collect()
 }
 
+/// Initial Raft members for founding: while standalone metadata is still untaken, only the
+/// founder enters Raft so empty peers cannot join and take primary placement before adoption.
+fn founding_members(
+    me: &ClusterNode,
+    discovered: BTreeMap<u64, QuorixRaftNode>,
+    adopt_first: bool,
+) -> BTreeMap<u64, QuorixRaftNode> {
+    if adopt_first {
+        return BTreeMap::from([(
+            me.raft_id,
+            QuorixRaftNode::new(me.raft_id, me.data_addr.clone(), me.control_addr.clone()),
+        )]);
+    }
+    discovered
+}
+
 /// Starts discovery; the task ends with shutdown. It first brings the node into a cluster, then
 /// keeps its entry in the state current.
 pub fn spawn(core: Arc<ClusterCore>, shutdown: watch::Receiver<bool>) -> JoinHandle<()> {
@@ -203,6 +219,11 @@ async fn founding(core: &Arc<ClusterCore>, probe: &Probe, round: u64) -> Step {
         );
         return Step::Retry;
     }
+    let members = founding_members(
+        &me,
+        members,
+        takeover::has_untaken_metadata(&core.state_dir),
+    );
     if let Err(err) = core.raft.raft().initialize(members).await {
         // Another start of the same founder may have won; a cluster that exists is fine.
         if !core.has_cluster() {
@@ -573,5 +594,32 @@ mod tests {
         let names = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
         let known: BTreeSet<&str> = ["a", "c"].into_iter().collect();
         assert_eq!(missing_initial(&names, &known), vec!["b"]);
+    }
+
+    #[test]
+    fn founding_members_keeps_only_founder_when_adopting_metadata() {
+        let me = ClusterNode {
+            id: NodeId::new("a").expect("id"),
+            raft_id: 1,
+            name: "a".to_owned(),
+            control_addr: "a:9301".to_owned(),
+            data_addr: "a:9300".to_owned(),
+            http_addr: "a:9200".to_owned(),
+            roles: vec!["cluster_manager".to_owned(), "data".to_owned()],
+            version: "1".to_owned(),
+            attributes: Default::default(),
+            present: true,
+            placement_version: 1,
+            process_id: String::new(),
+        };
+        let discovered = BTreeMap::from([
+            (1, QuorixRaftNode::new(1, "a:9300", "a:9301")),
+            (2, QuorixRaftNode::new(2, "b:9300", "b:9301")),
+            (3, QuorixRaftNode::new(3, "c:9300", "c:9301")),
+        ]);
+        let solo = founding_members(&me, discovered.clone(), true);
+        assert_eq!(solo.keys().copied().collect::<Vec<_>>(), vec![1]);
+        let all = founding_members(&me, discovered, false);
+        assert_eq!(all.keys().copied().collect::<Vec<_>>(), vec![1, 2, 3]);
     }
 }
