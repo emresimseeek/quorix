@@ -100,12 +100,13 @@ pub use ad::{
 
 #[cfg(feature = "plugin-ltr")]
 pub use ltr::{
-    CompiledFeatureSet, DEFAULT_CACHE_CAPACITY, DEFAULT_STORE_NAME, FeatureDef, FeatureSetDef,
-    LTR_API_OPERATIONS, LgbmDecision, LgbmNode, LgbmTree, LightGbmModel, LinearModel,
-    LtrCacheStats, LtrEngine, LtrHit, LtrJson, LtrLogSpec, LtrModel, LtrPluginRouter,
-    ModelObjective, ModelType, RankLibModel, RankLibNode, RankLibTree, RescoreRequest,
-    RescoreScoreMode, SltrQuery, StoredModel, TemplateLanguage, XgbNode, XgboostModel,
-    canonical_store_name, execute_sltr_rescore, store_index_name,
+    CompiledDerivedExpr, CompiledFeatureSet, CompiledLtrEvaluator, DEFAULT_CACHE_CAPACITY,
+    DEFAULT_STORE_NAME, FeatureDef, FeatureNorm, FeatureSetDef, LTR_API_OPERATIONS, LgbmDecision,
+    LgbmNode, LgbmTree, LightGbmModel, LinearModel, LtrCacheStats, LtrEngine, LtrHit, LtrJson,
+    LtrLogSpec, LtrModel, LtrPluginRouter, MAX_FEATURES, ModelObjective, ModelType, RankLibModel,
+    RankLibNode, RankLibTree, RescoreRequest, RescoreScoreMode, SltrQuery, StoredModel,
+    TemplateLanguage, XgbNode, XgboostModel, canonical_store_name, execute_sltr_rescore,
+    parse_feature_normalizers, render_mustache_checked, store_index_name,
 };
 
 #[cfg(feature = "plugin-rollups")]

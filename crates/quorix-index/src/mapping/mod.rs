@@ -8,9 +8,6 @@
 
 pub mod codecs;
 pub mod completion;
-pub mod date;
-pub mod date_format_check;
-mod date_pattern;
 pub mod derived;
 pub mod engine;
 pub mod geo_point;
@@ -20,6 +17,9 @@ pub mod schema;
 mod shape_field;
 pub mod text_params;
 mod value_error;
+
+use quorix_common::dates::date_pattern;
+pub use quorix_common::dates::{date, date_format_check};
 
 pub use codecs::{
     RangeBoundsSpec, SearchAsYouTypeTokens, SemVer, compare_semver, decode_base64_rfc4648,

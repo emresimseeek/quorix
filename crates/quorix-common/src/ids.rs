@@ -21,6 +21,31 @@ const CROCKFORD_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct IndexUuid([u8; 16]);
 
+/// One shard of an index: the unit that has its own engine, log and place in the cluster.
+///
+/// An index that is kept in one piece uses shard 0 for all of its documents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ShardKey {
+    /// The index.
+    pub uuid: IndexUuid,
+    /// Number of the shard, from 0.
+    pub shard: u32,
+}
+
+impl ShardKey {
+    /// The key of shard `shard` of the index `uuid`.
+    #[must_use]
+    pub const fn new(uuid: IndexUuid, shard: u32) -> Self {
+        Self { uuid, shard }
+    }
+
+    /// The key of an index that is kept in one piece.
+    #[must_use]
+    pub const fn whole(uuid: IndexUuid) -> Self {
+        Self { uuid, shard: 0 }
+    }
+}
+
 impl IndexUuid {
     /// The value that stands for "no identifier yet".
     pub const NIL: Self = Self::from_bytes([0; 16]);

@@ -607,6 +607,7 @@ mod tests {
                     index_uuid: uuid,
                     node_id: recovering,
                     primary_term: term,
+                    recovery_id: None,
                 })
                 .unwrap()
                 .next_state,

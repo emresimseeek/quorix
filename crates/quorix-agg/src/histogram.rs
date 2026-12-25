@@ -1327,6 +1327,99 @@ pub(crate) fn date_histogram_key_string(
     ))
 }
 
+/// The keys of the empty buckets that a `date_histogram` with `min_doc_count` 0 shows, when `seen`
+/// are its first and last bucket with documents.
+pub(crate) fn date_keys_to_fill(
+    spec: &DateHistogramSpec,
+    seen: Option<(i64, i64)>,
+    ctx: &AggContext<'_>,
+) -> QuorixResult<Vec<i64>> {
+    let now_ms = quorix_query::moment::now_millis();
+    let tz = resolve_time_zone(spec.time_zone.as_deref())?;
+    let offset_ms = parse_offset_ms(spec.offset.as_deref())?;
+    let step = spec
+        .fixed_interval
+        .map(|f| Step::Fixed(f.millis))
+        .or(spec.calendar_interval.map(Step::Calendar))
+        .ok_or_else(|| QuorixError::IllegalArgument {
+            reason: "Invalid interval specified, must be non-null and non-empty".to_owned(),
+        })?;
+    let (mut first, mut last) = seen.unzip();
+    if let Some(bounds) = &spec.extended_bounds {
+        let key_of = |bound: &DateBound| -> QuorixResult<i64> {
+            let ms = parse_date_bound_ms_with_format(bound, &tz, now_ms, spec.format.as_deref())?;
+            Ok(step.floor(ms, &tz)?.saturating_add(offset_ms))
+        };
+        if !matches!(bounds.min, DateBound::Unbounded) {
+            let key = key_of(&bounds.min)?;
+            first = Some(first.map_or(key, |own| own.min(key)));
+        }
+        if !matches!(bounds.max, DateBound::Unbounded) {
+            let key = key_of(&bounds.max)?;
+            last = Some(last.map_or(key, |own| own.max(key)));
+        }
+    }
+    let (Some(mut key), Some(last)) = (first, last) else {
+        return Ok(Vec::new());
+    };
+    let limit = ctx.max_buckets();
+    let mut keys = Vec::new();
+    while key <= last {
+        if keys.len() as u64 >= limit {
+            return Err(crate::traits::too_many_buckets_error(
+                limit,
+                limit.saturating_add(1),
+            ));
+        }
+        keys.push(key);
+        let next = step
+            .next(key.wrapping_sub(offset_ms), &tz)?
+            .saturating_add(offset_ms);
+        if next <= key {
+            break;
+        }
+        key = next;
+    }
+    Ok(keys)
+}
+
+/// The number of the numeric `histogram` bucket with `key`, which is a key and no value.
+pub(crate) fn bucket_number(spec: &HistogramSpec, key: f64) -> i64 {
+    ((key - spec.offset) / spec.interval).round() as i64
+}
+
+/// The key of a numeric `histogram` bucket.
+pub(crate) fn bucket_key(spec: &HistogramSpec, number: i64) -> f64 {
+    numeric_bucket_key(number, spec.interval, spec.offset)
+}
+
+/// The numbers of the buckets that a `histogram` with `min_doc_count` 0 shows, when `seen` are
+/// its first and last bucket with documents.
+pub(crate) fn numbers_to_fill(
+    spec: &HistogramSpec,
+    seen: Option<(i64, i64)>,
+    ctx: &AggContext<'_>,
+) -> QuorixResult<std::ops::RangeInclusive<i64>> {
+    let (mut first, mut last) = seen.unzip();
+    if let Some(bounds) = &spec.extended_bounds {
+        let number = |value: f64| numeric_bucket_index(value, spec.interval, spec.offset);
+        if bounds.min.is_finite() {
+            let own = number(bounds.min);
+            first = Some(first.map_or(own, |n| n.min(own)));
+        }
+        if bounds.max.is_finite() {
+            let own = number(bounds.max);
+            last = Some(last.map_or(own, |n| n.max(own)));
+        }
+    }
+    let (Some(first), Some(last)) = (first, last) else {
+        #[allow(clippy::reversed_empty_ranges)]
+        return Ok(1..=0);
+    };
+    check_empty_bucket_span(0, i128::from(last) - i128::from(first) + 1, ctx)?;
+    Ok(first..=last)
+}
+
 /// Fails when zero-filling a range of `span` buckets would pass `search.max_buckets`.
 fn check_empty_bucket_span(
     min_doc_count: u64,
@@ -1582,8 +1675,12 @@ pub fn execute_histogram_agg(
         });
     }
     order.sort(&mut out_buckets);
+    Ok(histogram_result(out_buckets, spec.keyed))
+}
 
-    if spec.keyed {
+/// The buckets of a `histogram` in their order, as a list or by key.
+pub(crate) fn histogram_result(out_buckets: Vec<HistogramBucket>, keyed: bool) -> HistogramResult {
+    if keyed {
         let mut keyed_map = IndexMap::new();
         for bucket in out_buckets {
             let map_key = bucket
@@ -1592,11 +1689,11 @@ pub fn execute_histogram_agg(
                 .unwrap_or_else(|| format_percentile_key(bucket.key));
             keyed_map.insert(map_key, bucket);
         }
-        Ok(HistogramResult::Keyed { buckets: keyed_map })
+        HistogramResult::Keyed { buckets: keyed_map }
     } else {
-        Ok(HistogramResult::Unkeyed {
+        HistogramResult::Unkeyed {
             buckets: out_buckets,
-        })
+        }
     }
 }
 
@@ -2314,17 +2411,24 @@ pub(crate) fn execute_date_histogram_agg_matched(
         });
     }
     order.sort(&mut out_buckets);
+    Ok(date_histogram_result(out_buckets, spec.keyed))
+}
 
-    if spec.keyed {
+/// The buckets of a `date_histogram` in their order, as a list or by key.
+pub(crate) fn date_histogram_result(
+    out_buckets: Vec<DateHistogramBucket>,
+    keyed: bool,
+) -> DateHistogramResult {
+    if keyed {
         let mut keyed_map = IndexMap::new();
         for bucket in out_buckets {
             keyed_map.insert(bucket.key_as_string.clone(), bucket);
         }
-        Ok(DateHistogramResult::Keyed { buckets: keyed_map })
+        DateHistogramResult::Keyed { buckets: keyed_map }
     } else {
-        Ok(DateHistogramResult::Unkeyed {
+        DateHistogramResult::Unkeyed {
             buckets: out_buckets,
-        })
+        }
     }
 }
 
@@ -2919,6 +3023,103 @@ const AUTO_UNITS: [(&str, i64, &[i64], CalendarInterval); 6] = [
     ),
 ];
 
+/// The unit whose buckets an `auto_date_histogram` over `lo..=hi` is made of.
+pub(crate) fn auto_unit(
+    spec: &AutoDateHistogramSpec,
+    lo: i64,
+    hi: i64,
+    tz: &TimeZone,
+) -> QuorixResult<usize> {
+    let target = i64::try_from(spec.buckets.max(1)).unwrap_or(i64::MAX);
+    let span = hi.saturating_sub(lo);
+    let mut idx = match spec.minimum_interval {
+        None | Some(CalendarInterval::Second) => 0,
+        Some(CalendarInterval::Minute) => 1,
+        Some(CalendarInterval::Hour) => 2,
+        Some(CalendarInterval::Day | CalendarInterval::Week) => 3,
+        Some(CalendarInterval::Month | CalendarInterval::Quarter) => 4,
+        Some(CalendarInterval::Year) => 5,
+    };
+    // The coarsest inner interval of a unit must keep both the covered time and the number of
+    // buckets within the target before that unit is used.
+    let max_inner = |i: usize| *AUTO_UNITS[i].2.last().unwrap_or(&1);
+    while idx < AUTO_UNITS.len() - 1 {
+        let cap = target.saturating_mul(max_inner(idx));
+        let rough_ok = span <= cap.saturating_mul(AUTO_UNITS[idx].1);
+        let cal = AUTO_UNITS[idx].3;
+        let mut steps = 0_i64;
+        if rough_ok {
+            let mut cur = floor_calendar_ms(lo, cal, tz)?;
+            let last = floor_calendar_ms(hi, cal, tz)?;
+            while cur < last && steps <= cap {
+                steps += 1;
+                cur = next_calendar_ms(cur, cal, tz)?;
+            }
+        }
+        if rough_ok && steps <= cap {
+            break;
+        }
+        idx += 1;
+    }
+    Ok(idx)
+}
+
+/// The first bucket keys of an `auto_date_histogram` over the times `lo..=hi`, and how many
+/// buckets of the unit each one holds. Without `fold` it is always one.
+pub(crate) fn auto_starts(
+    spec: &AutoDateHistogramSpec,
+    idx: usize,
+    (lo, hi): (i64, i64),
+    tz: &TimeZone,
+    limit: u64,
+    fold: bool,
+) -> QuorixResult<(Vec<i64>, usize)> {
+    let (_, _, inner, cal) = AUTO_UNITS[idx];
+    let target = i64::try_from(spec.buckets.max(1)).unwrap_or(i64::MAX);
+
+    let mut keys = Vec::new();
+    let mut cur = floor_calendar_ms(lo, cal, tz)?;
+    let last = floor_calendar_ms(hi, cal, tz)?;
+    loop {
+        if keys.len() as u64 >= limit {
+            return Err(crate::traits::too_many_buckets_error(
+                limit,
+                limit.saturating_add(1),
+            ));
+        }
+        keys.push(cur);
+        if cur >= last {
+            break;
+        }
+        let next = next_calendar_ms(cur, cal, tz)?;
+        if next <= cur {
+            break;
+        }
+        cur = next;
+    }
+    // Consecutive buckets are folded together, counted from the first one.
+    let mut merge = 1_usize;
+    if fold && keys.len() as i64 > target {
+        for &candidate in inner {
+            let groups = keys.len().div_ceil(candidate as usize);
+            if groups as i64 <= target {
+                merge = candidate as usize;
+                break;
+            }
+        }
+    }
+    Ok((keys.into_iter().step_by(merge).collect(), merge))
+}
+
+/// The bucket of `unit` that `key` belongs to.
+pub(crate) fn auto_floor(unit: usize, key: i64, tz: &TimeZone) -> QuorixResult<i64> {
+    floor_calendar_ms(key, AUTO_UNITS[unit].3, tz)
+}
+
+pub(crate) fn auto_interval(unit: usize, merge: usize) -> String {
+    format!("{merge}{}", AUTO_UNITS[unit].0)
+}
+
 /// Executes an `auto_date_histogram` aggregation, picking the finest interval that keeps the
 /// bucket count within `spec.buckets` (respecting `spec.minimum_interval`).
 #[allow(clippy::too_many_arguments)]
@@ -2932,6 +3133,24 @@ pub fn execute_auto_date_histogram_agg(
     fill_mask: &mut dyn FnMut(usize, u32, &mut SelectionMask),
     now_ms: i64,
 ) -> QuorixResult<AutoDateHistogramResult> {
+    auto_date_histogram_with_times(
+        spec, sub_aggs, segments, sec, ctx, tracker, fill_mask, now_ms,
+    )
+    .map(|(result, _)| result)
+}
+
+/// The result of an `auto_date_histogram` with the first and the last time it has seen.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn auto_date_histogram_with_times(
+    spec: &AutoDateHistogramSpec,
+    sub_aggs: &AggTree,
+    segments: &[Arc<dyn SegmentReader>],
+    sec: &SecurityContext,
+    ctx: AggContext<'_>,
+    tracker: &mut AggMemoryTracker<'_>,
+    fill_mask: &mut dyn FnMut(usize, u32, &mut SelectionMask),
+    now_ms: i64,
+) -> QuorixResult<(AutoDateHistogramResult, Option<(i64, i64)>)> {
     let tz = resolve_time_zone(spec.time_zone.as_deref())?;
     let missing_ms = spec
         .missing
@@ -2964,78 +3183,17 @@ pub fn execute_auto_date_histogram_agg(
             Some(cal) => cal.as_short_string(),
             None => "1s",
         };
-        return Ok(AutoDateHistogramResult {
+        let result = AutoDateHistogramResult {
             buckets: Vec::new(),
             interval: label.to_owned(),
-        });
+        };
+        return Ok((result, None));
     };
 
-    let target = i64::try_from(spec.buckets.max(1)).unwrap_or(i64::MAX);
-    let span = hi.saturating_sub(lo);
-    let mut idx = match spec.minimum_interval {
-        None | Some(CalendarInterval::Second) => 0,
-        Some(CalendarInterval::Minute) => 1,
-        Some(CalendarInterval::Hour) => 2,
-        Some(CalendarInterval::Day | CalendarInterval::Week) => 3,
-        Some(CalendarInterval::Month | CalendarInterval::Quarter) => 4,
-        Some(CalendarInterval::Year) => 5,
-    };
-    // The coarsest inner interval of a unit must keep both the covered time and the number of
-    // buckets within the target before that unit is used.
-    let max_inner = |i: usize| *AUTO_UNITS[i].2.last().unwrap_or(&1);
-    while idx < AUTO_UNITS.len() - 1 {
-        let cap = target.saturating_mul(max_inner(idx));
-        let rough_ok = span <= cap.saturating_mul(AUTO_UNITS[idx].1);
-        let cal = AUTO_UNITS[idx].3;
-        let mut steps = 0_i64;
-        if rough_ok {
-            let mut cur = floor_calendar_ms(lo, cal, &tz)?;
-            let last = floor_calendar_ms(hi, cal, &tz)?;
-            while cur < last && steps <= cap {
-                steps += 1;
-                cur = next_calendar_ms(cur, cal, &tz)?;
-            }
-        }
-        if rough_ok && steps <= cap {
-            break;
-        }
-        idx += 1;
-    }
-    let (suffix, _, inner, cal) = AUTO_UNITS[idx];
-
-    let mut keys = Vec::new();
-    let mut cur = floor_calendar_ms(lo, cal, &tz)?;
-    let last = floor_calendar_ms(hi, cal, &tz)?;
-    let limit = ctx.max_buckets();
-    loop {
-        if keys.len() as u64 >= limit {
-            return Err(crate::traits::too_many_buckets_error(
-                limit,
-                limit.saturating_add(1),
-            ));
-        }
-        keys.push(cur);
-        if cur >= last {
-            break;
-        }
-        let next = next_calendar_ms(cur, cal, &tz)?;
-        if next <= cur {
-            break;
-        }
-        cur = next;
-    }
-    // Consecutive buckets are folded together, counted from the first one.
-    let mut merge = 1_usize;
-    if keys.len() as i64 > target {
-        for &candidate in inner {
-            let groups = keys.len().div_ceil(candidate as usize);
-            if groups as i64 <= target {
-                merge = candidate as usize;
-                break;
-            }
-        }
-    }
-    let starts: Vec<i64> = keys.iter().copied().step_by(merge).collect();
+    let unit = auto_unit(spec, lo, hi, &tz)?;
+    // Parts of a result are merged by the plain unit, before buckets are folded.
+    let fold = ctx.partial().is_none();
+    let (starts, merge) = auto_starts(spec, unit, (lo, hi), &tz, ctx.max_buckets(), fold)?;
     tracker.reserve((starts.len() as u64).saturating_mul(16))?;
 
     let has_sub_aggs = !sub_aggs.is_empty();
@@ -3074,6 +3232,9 @@ pub fn execute_auto_date_histogram_agg(
     let fmt = fmt_owned.as_deref();
     let mut buckets = Vec::with_capacity(starts.len());
     for (g, &key_ms) in starts.iter().enumerate() {
+        if counts[g] == 0 && ctx.partial().is_some() {
+            continue;
+        }
         let sub_res = if has_sub_aggs {
             run_sub_aggs_for_bucket(sub_aggs, segments, &bucket_docs[g], sec, ctx)?
         } else {
@@ -3086,10 +3247,11 @@ pub fn execute_auto_date_histogram_agg(
             sub_aggs: sub_res,
         });
     }
-    Ok(AutoDateHistogramResult {
+    let result = AutoDateHistogramResult {
         buckets,
-        interval: format!("{merge}{suffix}"),
-    })
+        interval: auto_interval(unit, merge),
+    };
+    Ok((result, Some((lo, hi))))
 }
 
 #[cfg(test)]

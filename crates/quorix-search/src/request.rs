@@ -407,6 +407,8 @@ pub struct SearchRequest {
     /// Segments that only their statistics take part with when `dfs_statistics` is set: shards
     /// that failed after they had given them.
     pub counted_segments: CountedSegments,
+    /// Pre-collected cluster-wide statistics for `dfs_query_then_fetch` across nodes.
+    pub global_stats: Option<std::sync::Arc<quorix_query::GlobalDfsStats>>,
     /// `_source` filtering policy.
     pub source_filter: SourceFilter,
     /// Whether the request has a `_source` clause, as opposed to the default filter.
@@ -502,6 +504,15 @@ impl RescoreClause {
 }
 
 impl SearchRequest {
+    /// The `max_score` an answer shows for `best`: only when hits are ordered or tracked by score.
+    #[must_use]
+    pub fn shown_max_score(&self, best: Option<f32>) -> Option<f32> {
+        let by_score = self.sort.is_empty()
+            || self.track_scores
+            || (self.sort[0].field == SortField::Score && self.sort[0].order == SortOrder::Desc);
+        best.filter(|_| self.size > 0 && by_score)
+    }
+
     /// Creates a [`SearchRequest`] with OpenSearch-compatible defaults.
     #[must_use]
     pub fn new(index_name: impl Into<String>, query: Query) -> Self {
@@ -517,6 +528,7 @@ impl SearchRequest {
             track_scores: false,
             dfs_statistics: false,
             counted_segments: CountedSegments::default(),
+            global_stats: None,
             source_filter: SourceFilter::All,
             source_requested: false,
             stored_fields: None,

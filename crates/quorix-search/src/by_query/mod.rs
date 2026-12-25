@@ -25,5 +25,6 @@ pub use remote::{
 };
 pub use slice::{DEFAULT_MAX_AUTO_SLICES, doc_in_slice, plan_slices, resolve_slice_count};
 pub use throttle::{
-    RethrottleRegistry, RethrottleResponse, ThrottleHandle, UNLIMITED_RPS, normalize_rps,
+    MAX_THROTTLE_WAIT_TIME, RethrottleRegistry, RethrottleResponse, ThrottleHandle, UNLIMITED_RPS,
+    normalize_rps, wait_cancelled,
 };

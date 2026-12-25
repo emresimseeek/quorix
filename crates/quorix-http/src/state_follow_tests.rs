@@ -223,6 +223,7 @@ fn a_node_that_left_keeps_its_copy_until_the_state_places_it_elsewhere() {
         index_uuid: uuid,
         node_id: peer.clone(),
         primary_term: term,
+        recovery_id: None,
     });
     commit(ClusterStateDelta::NodeLeft {
         node_id: me.clone(),

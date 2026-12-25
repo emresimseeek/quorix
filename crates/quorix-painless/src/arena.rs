@@ -130,6 +130,10 @@ pub struct ScriptArena {
     freeze_enabled: bool,
     error_offset: Option<u32>,
     pub(crate) scratch: Option<Box<crate::vm::Scratch>>,
+    /// Library objects of the interpreter that values refer to by index.
+    pub(crate) natives: Vec<crate::vm::ext::Native>,
+    /// Lists and maps that are more than an `ArrayList` or a `HashMap`.
+    pub(crate) kinds: std::collections::HashMap<u64, crate::vm::ext::Kind>,
 }
 
 impl fmt::Debug for ScriptArena {
@@ -156,6 +160,8 @@ impl Default for ScriptArena {
             freeze_enabled: false,
             error_offset: None,
             scratch: None,
+            natives: Vec::new(),
+            kinds: std::collections::HashMap::new(),
         }
     }
 }
@@ -179,6 +185,8 @@ impl ScriptArena {
             freeze_enabled: false,
             error_offset: None,
             scratch: None,
+            natives: Vec::new(),
+            kinds: std::collections::HashMap::new(),
         })
     }
 
@@ -231,6 +239,16 @@ impl ScriptArena {
         self.frozen_maps.clear();
         self.active_chunks = 0;
         self.used_bytes = 0;
+        if !self.natives.is_empty() {
+            self.natives.clear();
+        }
+        if !self.kinds.is_empty() {
+            self.kinds.clear();
+        }
+    }
+
+    pub(crate) fn native(&self, value: DefValue) -> Option<&crate::vm::ext::Native> {
+        self.natives.get(value.as_object()? as usize)
     }
 
     /// Copies everything allocated since the last reset, when it fits into `max_bytes` of the

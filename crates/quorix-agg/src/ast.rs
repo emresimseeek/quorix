@@ -389,6 +389,25 @@ pub enum TermsCollectMode {
     BreadthFirst,
 }
 
+/// Error bound of a `terms` list whose order says nothing about the terms a shard left out.
+pub const UNBOUNDED_ERROR: i64 = -1;
+
+/// Whether the error of a `terms` list is unbounded: a shard filled its list with `sent` terms in
+/// an order by rising count or by a sub-aggregation.
+pub(crate) fn has_unbounded_error(
+    order: &[TermsOrderCriterion],
+    sent: usize,
+    shard_size: usize,
+) -> bool {
+    sent > 0
+        && sent >= shard_size
+        && order.first().is_some_and(|first| match first.key {
+            TermsOrderKey::Key => false,
+            TermsOrderKey::Count => first.dir == TermsOrderDir::Asc,
+            TermsOrderKey::SubAgg(_) => true,
+        })
+}
+
 /// Substitution key emitted when a document is missing the target `terms` field.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -1453,7 +1472,7 @@ pub struct TermsBucket {
     pub doc_count: u64,
     /// Per-bucket error upper bound (emitted when `show_term_doc_count_error: true`).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub doc_count_error_upper_bound: Option<u64>,
+    pub doc_count_error_upper_bound: Option<i64>,
     /// Flattened nested sub-aggregation results.
     #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sub_aggs: BTreeMap<String, AggResult>,
@@ -1462,8 +1481,9 @@ pub struct TermsBucket {
 /// OpenSearch 3.10.1 JSON-serializable `terms` aggregation result.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TermsResult {
-    /// Upper bound on document count error across shards (`0` for exact single-shard K-way merge).
-    pub doc_count_error_upper_bound: u64,
+    /// Upper bound on document count error across shards (`0` for exact single-shard K-way merge),
+    /// or [`UNBOUNDED_ERROR`].
+    pub doc_count_error_upper_bound: i64,
     /// Exact total document count across all qualifying buckets omitted after `size`.
     pub sum_other_doc_count: u64,
     /// Selected buckets in requested order.
@@ -1481,7 +1501,7 @@ pub struct MultiTermsBucket {
     pub doc_count: u64,
     /// Per-bucket error upper bound (emitted when `show_term_doc_count_error: true`).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub doc_count_error_upper_bound: Option<u64>,
+    pub doc_count_error_upper_bound: Option<i64>,
     /// Flattened nested sub-aggregation results.
     #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sub_aggs: BTreeMap<String, AggResult>,
@@ -1491,7 +1511,7 @@ pub struct MultiTermsBucket {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MultiTermsResult {
     /// Upper bound on document count error across shards (`0` on single shard).
-    pub doc_count_error_upper_bound: u64,
+    pub doc_count_error_upper_bound: i64,
     /// Total document count across qualifying buckets omitted after `size`.
     pub sum_other_doc_count: u64,
     /// Selected composite-key buckets.

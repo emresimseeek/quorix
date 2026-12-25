@@ -292,6 +292,12 @@ pub fn contains_neural(query: &Query) -> bool {
                     .any(|f| f.filter.as_ref().is_some_and(contains_neural))
         }
         Query::ScriptScore(ss) => contains_neural(&ss.query),
+        Query::Sltr(q) => q
+            .model
+            .features
+            .iter()
+            .filter_map(|f| f.query.as_ref())
+            .any(contains_neural),
         Query::Pinned(p) => contains_neural(&p.organic),
         Query::Nested(n) => contains_neural(&n.query),
         Query::HasChild(hc) => contains_neural(&hc.query),
@@ -436,6 +442,9 @@ fn rewrite_recursive(
             let mut out = q.clone();
             out.query = Box::new(rewrite_recursive(&q.query, provider, stats)?);
             Query::ScriptScore(out)
+        }
+        Query::Sltr(q) => {
+            Query::Sltr(q.try_map_queries(|inner| rewrite_recursive(inner, provider, stats))?)
         }
         Query::Pinned(q) => {
             let mut out = q.clone();

@@ -6,7 +6,12 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, RwLock};
 
 use super::json::LtrJson;
-use super::models::{LtrModel, ModelType};
+use super::models::{FeatureNorm, LtrModel, MAX_FEATURES, ModelType};
+
+/// Maximum serialized size of a single feature definition.
+pub const MAX_FEATURE_DEF_BYTES: usize = 256 * 1024;
+/// Maximum rendered template output size in bytes.
+pub const MAX_TEMPLATE_RENDER_BYTES: usize = 1024 * 1024;
 
 mod state;
 
@@ -49,7 +54,7 @@ impl TemplateLanguage {
     pub fn from_str_opt(s: Option<&str>) -> Self {
         match s.map(str::trim) {
             Some("derived_expression") => Self::DerivedExpression,
-            Some("script" | "painless") => Self::Script,
+            Some("script_feature" | "script" | "painless") => Self::Script,
             _ => Self::Mustache,
         }
     }
@@ -59,7 +64,7 @@ impl TemplateLanguage {
         match self {
             Self::Mustache => "mustache",
             Self::DerivedExpression => "derived_expression",
-            Self::Script => "script",
+            Self::Script => "script_feature",
         }
     }
 }
@@ -99,6 +104,11 @@ impl FeatureDef {
             .get("template")
             .cloned()
             .ok_or_else(|| format!("feature '{name}' requires a 'template' field"))?;
+        if template.to_json_string().len() > MAX_FEATURE_DEF_BYTES {
+            return Err(format!(
+                "feature '{name}' template exceeds maximum size ({MAX_FEATURE_DEF_BYTES} bytes)"
+            ));
+        }
         Ok(Self {
             name,
             params,
@@ -180,6 +190,76 @@ pub fn render_mustache(template: &str, params: &BTreeMap<String, LtrJson>) -> St
     out
 }
 
+/// Renders `template` with `params`, verifying required parameters and escaping string values
+/// inside JSON templates. Enforces [`MAX_TEMPLATE_RENDER_BYTES`].
+pub fn render_mustache_checked(
+    template: &LtrJson,
+    required_params: &[String],
+    params: &BTreeMap<String, LtrJson>,
+) -> Result<LtrJson, String> {
+    let missing: Vec<&str> = required_params
+        .iter()
+        .filter(|k| !params.contains_key(k.as_str()))
+        .map(String::as_str)
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "Missing required param(s): [{}]",
+            missing.join(",")
+        ));
+    }
+    let mut budget = MAX_TEMPLATE_RENDER_BYTES;
+    render_json_checked(template, params, &mut budget)
+}
+
+fn render_json_checked(
+    val: &LtrJson,
+    params: &BTreeMap<String, LtrJson>,
+    budget: &mut usize,
+) -> Result<LtrJson, String> {
+    match val {
+        LtrJson::String(s) => {
+            let trimmed = s.trim();
+            if let Some(inner) = trimmed
+                .strip_prefix("{{")
+                .and_then(|rest| rest.strip_suffix("}}"))
+                && !inner.contains("{{")
+                && !inner.contains("}}")
+                && let Some(param_val) = params.get(inner.trim())
+            {
+                let cost = match param_val {
+                    LtrJson::String(sv) => sv.len(),
+                    other => other.to_json_string().len(),
+                };
+                *budget = budget
+                    .checked_sub(cost)
+                    .ok_or_else(|| "rendered LTR feature template exceeds size limit".to_owned())?;
+                return Ok(param_val.clone());
+            }
+            let rendered = render_mustache(s, params);
+            *budget = budget
+                .checked_sub(rendered.len())
+                .ok_or_else(|| "rendered LTR feature template exceeds size limit".to_owned())?;
+            Ok(LtrJson::String(rendered))
+        }
+        LtrJson::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                out.push(render_json_checked(item, params, budget)?);
+            }
+            Ok(LtrJson::Array(out))
+        }
+        LtrJson::Object(map) => {
+            let mut out = BTreeMap::new();
+            for (k, v) in map {
+                out.insert(k.clone(), render_json_checked(v, params, budget)?);
+            }
+            Ok(LtrJson::Object(out))
+        }
+        other => Ok(other.clone()),
+    }
+}
+
 /// A named collection of [`FeatureDef`]s.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FeatureSetDef {
@@ -210,6 +290,11 @@ impl FeatureSetDef {
             })
             .transpose()?
             .unwrap_or_default();
+        if features.len() > MAX_FEATURES {
+            return Err(format!(
+                "featureset '{name}' exceeds maximum feature count ({MAX_FEATURES})"
+            ));
+        }
         let validation = json.get("validation").cloned();
         Ok(Self {
             name,
@@ -282,6 +367,7 @@ pub struct StoredModel {
     pub compiled: Arc<LtrModel>,
     pub feature_set_name: Option<String>,
     pub feature_names: Vec<String>,
+    pub feature_normalizers: BTreeMap<String, FeatureNorm>,
 }
 
 impl StoredModel {
@@ -291,6 +377,13 @@ impl StoredModel {
         let mut model_obj = LtrJson::object();
         model_obj.insert("type", LtrJson::string(self.model_type.as_str()));
         model_obj.insert("definition", LtrJson::string(&self.definition_raw));
+        if !self.feature_normalizers.is_empty() {
+            let mut norms = LtrJson::object();
+            for (fname, norm) in &self.feature_normalizers {
+                norms.insert(fname, norm.to_json());
+            }
+            model_obj.insert("feature_normalizers", norms);
+        }
 
         let mut obj = LtrJson::object();
         obj.insert("name", LtrJson::string(&self.name));
@@ -721,6 +814,29 @@ impl LtrEngine {
         feature_set_name: Option<String>,
         explicit_feature_names: Option<Vec<String>>,
     ) -> Result<StoredModel, String> {
+        self.put_model_with_normalizers(
+            store,
+            name,
+            model_type,
+            definition_raw,
+            feature_set_name,
+            explicit_feature_names,
+            BTreeMap::new(),
+        )
+    }
+
+    /// Parses, compiles, validates normalizers, and stores a model in `store`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_model_with_normalizers(
+        &self,
+        store: &str,
+        name: &str,
+        model_type: ModelType,
+        definition_raw: &str,
+        feature_set_name: Option<String>,
+        explicit_feature_names: Option<Vec<String>>,
+        feature_normalizers: BTreeMap<String, FeatureNorm>,
+    ) -> Result<StoredModel, String> {
         let mut st = self
             .state
             .write()
@@ -739,6 +855,13 @@ impl LtrEngine {
         } else {
             Vec::new()
         };
+        if !feature_names.is_empty() {
+            for fname in feature_normalizers.keys() {
+                if !feature_names.iter().any(|f| f == fname) {
+                    return Err(format!("Feature {fname} not found in feature set"));
+                }
+            }
+        }
         let compiled = Arc::new(LtrModel::parse(model_type, definition_raw, &feature_names)?);
         let stored = StoredModel {
             name: name.to_owned(),
@@ -747,6 +870,7 @@ impl LtrEngine {
             compiled,
             feature_set_name,
             feature_names,
+            feature_normalizers,
         };
         s.models.insert(name.to_owned(), stored.clone());
         Ok(stored)

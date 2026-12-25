@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from common import SuiteResult, http_call, run_standalone
+from common import POS_PREFIX_RE, SuiteResult, http_call, run_standalone
 
 INDEX = "tmp_trial_ltr"
 STORE = "tmp_trial_ltr"
@@ -205,11 +205,14 @@ def summarize(status: int, body: Any) -> dict[str, Any]:
     if status >= 400:
         err = body.get("error", {})
         rc = (err.get("root_cause") or [{}])[0] if isinstance(err, dict) else {}
+        rc_reason = rc.get("reason", err.get("reason") if isinstance(err, dict) else None)
+        if isinstance(rc_reason, str):
+            rc_reason = POS_PREFIX_RE.sub("", rc_reason)
         return {
             "status": status,
             "type": err.get("type") if isinstance(err, dict) else None,
             "rc_type": rc.get("type") if isinstance(rc, dict) else None,
-            "rc_reason": rc.get("reason", err.get("reason") if isinstance(err, dict) else None),
+            "rc_reason": rc_reason,
         }
     if "hits" in body:
         hits = []

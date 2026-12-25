@@ -32,6 +32,8 @@ fn cluster_node(name: &str) -> ClusterNode {
         version: "3.10.1".to_owned(),
         attributes: BTreeMap::new(),
         present: true,
+        placement_version: 0,
+        process_id: String::new(),
     }
 }
 

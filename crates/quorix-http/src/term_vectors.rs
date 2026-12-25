@@ -794,6 +794,10 @@ impl SingleNodeEngine {
     ) -> QuorixResult<TermVectorsResult> {
         let started = Instant::now();
         let index = req.index.as_deref().unwrap_or_default();
+        self.check_primaries_of(index, |name| {
+            let id = req.id.as_deref().unwrap_or("null");
+            format!("termvectors [{name}][{id}]: routing [null]")
+        })?;
         let shard = self.shard(index)?;
         let routing = self.read_routing(index, req.routing.as_deref())?;
         let sec = self.index_security(sec, &shard.name);

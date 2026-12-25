@@ -32,7 +32,9 @@ use tokio::sync::watch;
 
 use crate::error::{QuorixError, QuorixResult};
 
+pub mod allocation_rules;
 mod cluster;
+mod legacy_placement;
 mod local_wal;
 mod state;
 mod templates;
@@ -42,7 +44,7 @@ mod cluster_tests;
 #[cfg(test)]
 mod tests;
 
-pub use cluster::{ClusterNode, IndexAllocation, MAX_CLUSTER_NODES};
+pub use cluster::{ClusterNode, CopyMove, IndexAllocation, MAX_CLUSTER_NODES, PLACEMENT_VERSION};
 pub use local_wal::{LocalWalMetadataStore, WalRecoveryStats};
 pub use state::{
     ApplyOutcome, ClusterState, ClusterStateDelta, DEFAULT_COERCE, DEFAULT_IGNORE_MALFORMED,

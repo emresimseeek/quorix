@@ -312,6 +312,37 @@ fn item_failed(item: &str) -> bool {
     item_status(item).is_some_and(|status| status >= 300)
 }
 
+/// `if_seq_no` precondition of a bulk action line, when present.
+#[must_use]
+pub fn if_seq_no_of(line: &str) -> Option<i64> {
+    let rest = line.split_once("\"if_seq_no\"")?.1;
+    let rest = rest.trim_start().strip_prefix(':')?.trim_start();
+    let digits: String = rest
+        .chars()
+        .enumerate()
+        .take_while(|&(i, c)| c.is_ascii_digit() || (i == 0 && c == '-'))
+        .map(|(_, c)| c)
+        .collect();
+    digits.parse::<i64>().ok()
+}
+
+/// Returns `true` when a 409/404 reply to a retried `if_seq_no` write may have been caused by
+/// the unclear first attempt succeeding (`current == sent_seq_no + 1`, or current seq_no absent).
+#[must_use]
+pub fn conflict_may_be_own_write(sent_seq_no: i64, item: &str) -> bool {
+    const MARK: &str = "current document has seqNo [";
+    let Some((_, rest)) = item.split_once(MARK) else {
+        return true;
+    };
+    let Some((raw, _)) = rest.split_once(']') else {
+        return true;
+    };
+    let Ok(current) = raw.trim().parse::<i64>() else {
+        return true;
+    };
+    current == sent_seq_no.saturating_add(1)
+}
+
 /// Status of one item of a bulk answer.
 #[must_use]
 pub fn item_status(item: &str) -> Option<u16> {
@@ -422,5 +453,26 @@ mod tests {
         assert!(item.contains("\"status\":503"));
         assert!(item_failed(&item));
         assert!(merge(0, &[item]).contains("\"errors\":true"));
+    }
+
+    #[test]
+    fn unclear_if_seq_no_conflict_checks_current_seq_no() {
+        assert_eq!(
+            if_seq_no_of(r#"{"index":{"_index":"a","_id":"1","if_seq_no":7,"if_primary_term":2}}"#),
+            Some(7)
+        );
+        assert_eq!(if_seq_no_of(r#"{"index":{"_index":"a","_id":"1"}}"#), None);
+        assert!(conflict_may_be_own_write(
+            7,
+            r#"{"index":{"status":409,"error":{"reason":"[1]: version conflict, required seqNo [7], primary term [2]. current document has seqNo [8] and primary term [2]"}}}"#
+        ));
+        assert!(!conflict_may_be_own_write(
+            7,
+            r#"{"index":{"status":409,"error":{"reason":"[1]: version conflict, required seqNo [7], primary term [2]. current document has seqNo [9] and primary term [2]"}}}"#
+        ));
+        assert!(conflict_may_be_own_write(
+            7,
+            r#"{"delete":{"status":404,"error":{"reason":"not found"}}}"#
+        ));
     }
 }

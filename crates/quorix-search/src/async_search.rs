@@ -22,7 +22,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::coordinator::LocalSearchCoordinator;
 use crate::request::{SearchRequest, SortSpec};
-use crate::response::{FieldValue, ScoreExplanation, SearchHitDocument, SearchResponse, SortValue};
+use crate::response::{
+    ExactNumber, FieldValue, ScoreExplanation, SearchHitDocument, SearchResponse, SortValue,
+};
 use crate::snapshot_registry::{ClockFn, parse_keep_alive, system_now_ms};
 use crate::sort::{SortCandidate, compare_candidates, effective_sort_specs};
 use crate::tasks::{ACTION_SEARCH, TASK_TYPE_TRANSPORT, TaskOwner, TaskRegistry, TaskSpec};
@@ -261,7 +263,7 @@ impl From<&FieldValue> for AsyncFieldValue {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AsyncScoreExplanation {
     /// Numeric value computed at this node.
-    pub value: f32,
+    pub value: ExactNumber,
     /// Human-readable description.
     pub description: String,
     /// Child contribution nodes.
@@ -269,10 +271,15 @@ pub struct AsyncScoreExplanation {
     pub details: Vec<AsyncScoreExplanation>,
 }
 
+/// The `double` that prints the same digits as `value`.
+fn shortest(value: f32) -> ExactNumber {
+    ExactNumber::Double(value.to_string().parse().unwrap_or(f64::from(value)))
+}
+
 impl From<&ScoreExplanation> for AsyncScoreExplanation {
     fn from(exp: &ScoreExplanation) -> Self {
         Self {
-            value: exp.value,
+            value: exp.exact.unwrap_or_else(|| shortest(exp.value)),
             description: exp.description.clone(),
             details: exp.details.iter().map(Self::from).collect(),
         }

@@ -9,10 +9,15 @@ and replace nodes, restart them, and what happens when nodes fail.
 - **An index is not split over nodes.** Every copy of an index is complete. An index with
   `number_of_replicas: r` has `r + 1` copies, each on a different node. One node must have the disk and
   memory for the whole index, and the cluster as a whole needs `(r + 1)` times the size of the data.
-- **Copies go to the nodes that have been in the cluster longest.** With the default of one replica an
-  index has two copies, on the first two nodes in that order. In a cluster of three, the third node holds
-  no copy of it. Adding a node does not move data to it; it takes copies when you raise
-  `number_of_replicas`, or when one of the older nodes leaves.
+- **Copies go to the nodes that hold the fewest.** A new index takes the data nodes with the fewest
+  copies (ties go to the node that joined first), and its primary the one with the fewest primaries. The
+  decision is kept in the cluster state, so an index moves only for a reason: a node joins, copies become
+  uneven, a node is excluded, or you ask for it. When a data node joins, or the nodes hold copies that
+  differ by two or more, whole copies move from the fullest to the emptiest node until they differ by less
+  than two. A move builds the copy on the new node first and drops the old one only when it is in sync, so
+  no index has fewer copies while it moves. At most `cluster.routing.allocation.cluster_concurrent_rebalance`
+  (default 2) indices move at the same time. `cluster.routing.rebalance.enable` and
+  `cluster.routing.allocation.allow_rebalance` work as in OpenSearch.
 - **Background jobs run on the cluster manager** and work on indices of any node: index state management,
   snapshot management, rollups, transforms, monitors and anomaly detectors read and write an index that has
   no copy on the manager through the same node-to-node requests as a client request. With security on, a
@@ -44,7 +49,7 @@ curl -s 'http://127.0.0.1:9200/_cluster/health?wait_for_status=green&timeout=120
 reachable from this machine only, on `127.0.0.1:9200`, `9201` and `9202`. Each has its own volume and a
 2 GiB memory limit. `docker compose -f docker/compose.cluster.yml down` keeps the volumes, `down -v`
 deletes the data. The nodes run the released image
-`ghcr.io/emresimseeek/quorix:1.0.3`; to use another one, set `QUORIX_IMAGE`.
+`ghcr.io/emresimseeek/quorix:1.0.4`; to use another one, set `QUORIX_IMAGE`.
 
 ### Plain processes
 
@@ -186,9 +191,19 @@ curl -s 'localhost:9200/_cat/nodes?v'
 
 The node joins the running cluster; `cluster.initial_cluster_manager_nodes` is ignored once a cluster is
 found. The new node is a voter, so for five voters add two nodes. A node that should only hold data and
-never vote starts with `node.roles: [data, ingest]`. It holds no copies until you give indices more
-replicas than there are older nodes: `PUT /<index>/_settings {"index":{"number_of_replicas":3}}` puts a copy
-on all four nodes.
+never vote starts with `node.roles: [data, ingest]`. Every data node that joins takes its share: copies move
+to it from the fullest nodes, a few at a time (`_cat/shards` shows them as `RELOCATING`, `_cluster/health`
+counts them in `relocating_shards`). Nothing has to be changed on the indices.
+
+## Empty a node
+
+`PUT /_cluster/settings {"persistent":{"cluster.routing.allocation.exclude._name":"quorix-3"}}` moves every
+copy off the node (`_ip`, `_host`, `_id` and node attributes work too), and `index.routing.allocation.*`,
+`cluster.routing.allocation.enable` and `total_shards_per_node` apply to the placement as in OpenSearch. When
+`_cat/allocation` shows no copy on the node, stop it. Copies also move on request:
+`POST /_cluster/reroute {"commands":[{"move":{"index":"logs","shard":0,"from_node":"quorix-1","to_node":"quorix-3"}}]}`
+moves the whole copy of the index (the shard number is ignored), `cancel` with the node of the move stops it.
+A cluster with a single data node keeps its own rules for single shards.
 
 ## Remove a node
 
@@ -200,7 +215,8 @@ that list: stopped nodes count as voters until then, so a second one can leave n
 `helm upgrade ... --set replicaCount=3`, and delete the volume claim of the removed pod
 (`kubectl delete pvc data-quorix-3`) unless you want the node back; a node that comes back with its old data
 joins as before. Compose: `docker compose -f docker/compose.cluster.yml stop quorix-4`, then remove the
-service and its volume from the file.
+service and its volume from the file. A node that is away keeps its place until it is released, and moves
+no other copy while it is away; when it returns, it catches up.
 
 A cluster cannot shrink below the number of copies: with 2 replicas it needs 3 nodes to be `green`.
 
@@ -231,6 +247,21 @@ let it retry or use several nodes. For an upgrade replace the binary or image be
 A node never gets index files from a node of a newer version. If a node that still runs the old version crashes or
 gets a new copy during the upgrade, that copy waits and the cluster stays `yellow`. `_cat/shards` then shows only
 replicas on nodes with the old version as not started: go on and upgrade one of these nodes next.
+
+### From 1.0.3 or older
+
+Upgrade node by node as above. While such a node is in the cluster, copies are placed as 1.0.3 places them, and
+a newer node does nothing that the old node would not understand. Use nothing new until every node is upgraded:
+a setting or mapping parameter that the old version does not know is dropped by the old nodes.
+
+Once every node the cluster knows runs 1.0.4 or newer, the cluster switches by itself (`placement_version_set`
+in the log) and spreads the copies over the nodes, a few at a time. **There is no way back to 1.0.3 after that.**
+A node of 1.0.3 or older is refused, and it does not start on a data directory that was written after the switch.
+To be able to return, take a snapshot before the upgrade.
+
+A node that is down counts too. The cluster forgets it after
+`index.unassigned.node_left.delayed_timeout` and then switches. It cannot forget a node that holds the only
+copy of an index: start that node again with the new version, or delete the index.
 
 ## Backup
 
@@ -285,7 +316,7 @@ a copy of one node's directory does not start as a node of another cluster.
 
 - An index is not split over nodes. It cannot be larger than one node, and every search over it runs on one
   node. More nodes give more copies, not more room for one index.
-- Copies go to the nodes in the order they joined, so adding a node does not rebalance existing data.
+- Copies go to the data nodes that hold the fewest, so a node that joins takes its share of the existing indices.
 - Up to the number of copies minus one nodes may fail without losing an index; a majority of voters must
   stay up for writes and changes.
 - Merged searches over indices on different nodes support the common aggregations (`terms`, `histogram`,

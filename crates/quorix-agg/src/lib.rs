@@ -23,6 +23,7 @@ pub mod match_source;
 pub mod metrics;
 pub(crate) mod parallel;
 pub mod parser;
+pub mod partial;
 mod path_errors;
 pub mod percentiles;
 pub mod pipeline;
@@ -86,9 +87,9 @@ pub use ast::{
     TermsCollectMode, TermsFilter, TermsMissing, TermsOrderCriterion, TermsOrderDir, TermsOrderKey,
     TermsResult, TopHitEntry, TopHitsHitsBlock, TopHitsResult, TopHitsSourceSpec, TopHitsSpec,
     TopHitsTotal, TopMetricEntry, TopMetricsField, TopMetricsResult, TopMetricsSpec,
-    TopSortMissing, TopSortOrder, TopSortSpec, TopValue, VariableWidthHistogramBucket,
-    VariableWidthHistogramResult, VariableWidthHistogramSpec, WeightedAvgSpec, WeightedAvgTerm,
-    format_optional_value, format_percentile_key,
+    TopSortMissing, TopSortOrder, TopSortSpec, TopValue, UNBOUNDED_ERROR,
+    VariableWidthHistogramBucket, VariableWidthHistogramResult, VariableWidthHistogramSpec,
+    WeightedAvgSpec, WeightedAvgTerm, format_optional_value, format_percentile_key,
 };
 pub use cardinality::{
     CardinalityAccumulator, HLL_MAX_PRECISION, HLL_MIN_PRECISION, HllPlusPlus, hash64,
@@ -126,6 +127,9 @@ pub use metrics::{
     simd_weighted_sum_f64, simd_weighted_sum_f64_with_arch,
 };
 pub use parser::{MAX_AGG_DEPTH, parse_aggs, parse_aggs_bytes};
+pub use partial::{
+    PartialAggs, execute_partial, finalize, reduce, reduce_in_order, supports_partial,
+};
 pub use percentiles::{
     Centroid, HdrHistogram, PercentileRanksAccumulator, PercentileSketch, PercentilesAccumulator,
     TDigest, hdr_sub_bucket_bits,

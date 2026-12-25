@@ -43,6 +43,9 @@ pub struct ResolvedTarget {
     pub index_filters: BTreeMap<String, Vec<String>>,
     /// Per-index shards that the routing of a request limits the search to (absent means all).
     pub index_shards: BTreeMap<String, BTreeSet<u32>>,
+    /// Shards of indices that were left out because none of their primaries is allocated. A
+    /// search counts them, neither as successful nor as failed.
+    pub unassigned_shards: u32,
 }
 
 impl ResolvedTarget {
@@ -85,6 +88,7 @@ pub fn resolve_targets(
             indices: all_indices,
             index_filters: BTreeMap::new(),
             index_shards: BTreeMap::new(),
+            unassigned_shards: 0,
         });
     }
     if raw == "_none" {
@@ -188,6 +192,7 @@ pub fn resolve_targets(
         indices,
         index_filters,
         index_shards: BTreeMap::new(),
+        unassigned_shards: 0,
     })
 }
 

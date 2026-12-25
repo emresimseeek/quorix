@@ -234,6 +234,11 @@ impl QuorixNode {
             .snapshot_engine()
             .set_allowed_urls(config.repo_allowed_urls.clone());
         quorix_http::set_reindex_remote_allowlist(config.reindex_remote_allowlist.clone());
+        engine.set_remote_cluster_allowlist(config.remote_cluster_allowlist.clone());
+        engine.set_remote_cluster_credentials(config.remote_cluster_credentials.clone());
+        for remote in config.remote_clusters.values() {
+            engine.register_static_remote_cluster(remote.clone())?;
+        }
         engine.restore_snapshot_repositories()?;
 
         // Recover all persisted indices, flushed .qseg bundles, and trailing WAL records.
@@ -323,7 +328,7 @@ impl QuorixNode {
         unified_handler.bind_jobs();
         let unified: Arc<dyn HttpHandler> = unified_handler;
         let handler: Arc<dyn HttpHandler> = match &cluster_core {
-            Some(core) => ForwardingHandler::new(unified, Arc::clone(core)),
+            Some(core) => ForwardingHandler::new(unified, Arc::clone(core), Arc::clone(&engine)),
             None => unified,
         };
         let mut server = QuorixHttpServer::bind(http_cfg, breakers.clone())
@@ -792,6 +797,8 @@ fn register_alone(
         version: env!("CARGO_PKG_VERSION").to_owned(),
         attributes: config.node_attributes.clone(),
         present: true,
+        placement_version: 0,
+        process_id: String::new(),
     };
     if known.is_some_and(|k| k.present && same_description(&k, &node)) {
         return Ok(());

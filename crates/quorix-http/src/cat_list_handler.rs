@@ -20,6 +20,7 @@ use crate::cat_list::{
     TabularOptions, format_bytes, format_time_ms, matches_any_pattern, paginate_cursor_rows,
     render_list_page, render_table, row_of,
 };
+use crate::cluster_service::NodeHttpRequest;
 use crate::engine::SingleNodeEngine;
 use crate::handshake::NodeHandshakeInfo;
 use crate::server::{FullBytesBody, HttpRequestContext};
@@ -244,6 +245,14 @@ async fn op_cat_aliases(
     render_table(COLS_CAT_ALIASES, rows, opts, sec, Some("index"))
 }
 
+/// The rows of a `_cat` table that another node sent as JSON.
+fn rows_of(body: &[u8]) -> QuorixResult<Vec<serde_json::Map<String, serde_json::Value>>> {
+    serde_json::from_slice(body).map_err(|err| QuorixError::Internal {
+        reason: format!("cannot read the table of another node: {err}"),
+        caused_by: None,
+    })
+}
+
 async fn op_cat_count(
     engine: &Arc<SingleNodeEngine>,
     ctx: &HttpRequestContext,
@@ -254,18 +263,59 @@ async fn op_cat_count(
     // The number of documents depends on the rules of the user, other than the rest of the tables.
     let user = ctx.security_context.clone();
     let listed = sec.clone();
-    let engine = Arc::clone(engine);
-    let total_docs = blocking(move || {
+    let node = Arc::clone(engine);
+    let headers = ctx.headers.clone();
+    let (mut total_docs, elsewhere) = blocking(move || {
+        let engine = node;
         let mut targets = engine.resolve_search_targets(expr.as_deref(), false, true)?;
         targets
             .indices
             .retain(|name| crate::cat_list::is_index_allowed(&listed, name));
+        // A filtered alias cannot be asked for by the names of its indices: when one has no copy
+        // here, the whole expression is counted the way a `_count` request is.
+        if let Some(expr) = expr.as_deref()
+            && !targets.index_filters.is_empty()
+            && !headers.contains_key(crate::cluster_service::NODE_CALL_HEADER)
+        {
+            let view = crate::cluster_view::ClusterView::of(&engine);
+            if targets.indices.iter().any(|name| !view.holds_copy(name)) {
+                return Ok((count_routed(&engine, expr, &headers)?, Vec::new()));
+            }
+        }
+        // Another node counts what has no copy here.
+        let mut elsewhere = Vec::new();
+        if targets.index_filters.is_empty() {
+            let view = crate::cluster_view::ClusterView::of(&engine);
+            targets.indices.retain(|name| {
+                let held = view.holds_copy(name);
+                if !held {
+                    elsewhere.push(name.clone());
+                }
+                held
+            });
+        }
         let scope = Arc::new(engine.open_search_scope(targets)?);
         let (scope, user) = engine.scope_for_user(scope, &user)?;
         let all = CountRequest::new(Query::MatchAll(MatchAllQuery { boost: 1.0 }));
-        Ok(engine.count_scope(&scope, &all, &user)?.response.count)
+        let count = engine.count_scope(&scope, &all, &user)?.response.count;
+        Ok((count, elsewhere))
     })
     .await?;
+    // The other node applies the rules of the same user to its count.
+    for body in crate::cluster_report::get_from_owners(
+        engine,
+        &elsewhere,
+        "_cat/count",
+        "?format=json&h=count",
+        &ctx.headers,
+    )
+    .await?
+    {
+        total_docs += rows_of(&body)?
+            .iter()
+            .filter_map(|row| row.get("count")?.as_str()?.parse::<u64>().ok())
+            .sum::<u64>();
+    }
     let epoch_secs = now_epoch_millis() / 1_000;
     let row = vec![
         epoch_secs.to_string(),
@@ -273,6 +323,50 @@ async fn op_cat_count(
         total_docs.to_string(),
     ];
     render_table(COLS_CAT_COUNT, vec![row], opts, sec, None)
+}
+
+/// The count of `expr` as `_count` gives it, wherever the indices are.
+fn count_routed(
+    engine: &SingleNodeEngine,
+    expr: &str,
+    headers: &hyper::HeaderMap,
+) -> QuorixResult<u64> {
+    let names: Vec<String> = expr
+        .split(',')
+        .map(crate::cluster_report::percent_encode)
+        .collect();
+    let headers: Vec<(String, String)> = headers
+        .iter()
+        .filter(|(name, _)| {
+            !matches!(
+                name.as_str(),
+                "content-type"
+                    | "content-length"
+                    | "content-encoding"
+                    | "accept"
+                    | "accept-encoding"
+            )
+        })
+        .filter_map(|(name, value)| {
+            Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
+        })
+        .collect();
+    let request = NodeHttpRequest {
+        method: "GET".to_owned(),
+        path: format!("/{}/_count", names.join(",")),
+        node_identity: NodeHttpRequest::identity_of(&headers),
+        headers,
+        body: hyper::body::Bytes::new(),
+        timeout: std::time::Duration::from_secs(30),
+    };
+    let answer = engine.cluster().job_http(None, request)?;
+    serde_json::from_slice::<serde_json::Value>(&answer.body)
+        .ok()
+        .filter(|_| answer.status == 200)
+        .and_then(|value| value.get("count")?.as_u64())
+        .ok_or_else(|| QuorixError::ServiceUnavailable {
+            reason: format!("the documents of [{expr}] could not be counted"),
+        })
 }
 
 async fn op_cat_fielddata(
@@ -392,9 +486,10 @@ async fn op_cat_segments(
     sec: &SecurityContext,
 ) -> QuorixResult<RenderedTable> {
     let expr = ctx.matched.param("index").map(str::to_owned);
-    let reading = Arc::clone(engine);
-    let items = blocking(move || {
-        let engine = reading;
+    let byte_unit = opts.bytes;
+    let node = Arc::clone(engine);
+    let (items, elsewhere) = blocking(move || {
+        let engine = node;
         let targets = match expr.as_deref() {
             Some(_) => {
                 engine
@@ -413,16 +508,50 @@ async fn op_cat_segments(
                 })
                 .collect(),
         };
+        let view = crate::cluster_view::ClusterView::of(&engine);
         let mut out = Vec::new();
+        let mut elsewhere = Vec::new();
         for name in targets {
+            if !view.holds_copy(&name) {
+                elsewhere.push(name);
+                continue;
+            }
             for seg in engine.segment_rows(&name)? {
                 out.push((name.clone(), seg));
             }
         }
-        Ok(out)
+        Ok((out, elsewhere))
     })
     .await?;
-    segment_table(engine, COLS_CAT_SEGMENTS, items, opts, sec)
+    let mut rows = segment_cells(engine, COLS_CAT_SEGMENTS, items, opts);
+    let columns: Vec<&str> = COLS_CAT_SEGMENTS.iter().map(|c| c.name).collect();
+    let query = format!("?format=json&bytes=b&h={}", columns.join(","));
+    for body in crate::cluster_report::get_from_owners(
+        engine,
+        &elsewhere,
+        "_cat/segments",
+        &query,
+        &ctx.headers,
+    )
+    .await?
+    {
+        for remote in rows_of(&body)? {
+            let cells = columns.iter().map(|column| {
+                let text = remote
+                    .get(*column)
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                // The other node gives bytes; the unit of this request is applied here.
+                let value = match text.parse::<u64>() {
+                    Ok(bytes) if *column == "size" => format_bytes(bytes, byte_unit),
+                    _ => text.to_owned(),
+                };
+                (*column, value)
+            });
+            rows.push(row_of(COLS_CAT_SEGMENTS, cells.collect()));
+        }
+    }
+    render_table(COLS_CAT_SEGMENTS, rows, opts, sec, Some("index"))
 }
 
 /// `_cat/pit_segments`: the segments that points in time keep.
@@ -447,22 +576,22 @@ fn op_cat_pit_segments(
         .iter()
         .flat_map(|id| engine.pit_segment_rows(id))
         .collect();
-    segment_table(engine, COLS_CAT_PIT_SEGMENTS, items, opts, sec)
+    let rows = segment_cells(engine, COLS_CAT_PIT_SEGMENTS, items, opts);
+    render_table(COLS_CAT_PIT_SEGMENTS, rows, opts, sec, Some("index"))
 }
 
-/// The table of the segments of this node, with the index of each.
-fn segment_table(
+/// The rows of the segments of this node, with the index of each.
+fn segment_cells(
     engine: &SingleNodeEngine,
     columns: &'static [ColumnDef],
     items: Vec<(String, crate::engine::SegmentRow)>,
     opts: &TabularOptions,
-    sec: &SecurityContext,
-) -> QuorixResult<RenderedTable> {
+) -> Vec<Vec<String>> {
     let byte_unit = opts.bytes;
     let view = crate::cluster_view::ClusterView::of(engine);
     let local_ip = crate::cluster_view::host_of(&view.local.data_addr).to_owned();
     let local_id = view.local.id.as_str().to_owned();
-    let rows = items
+    items
         .into_iter()
         .map(|(name, seg)| {
             let prirep = if view
@@ -494,8 +623,7 @@ fn segment_table(
                 ],
             )
         })
-        .collect();
-    render_table(columns, rows, opts, sec, Some("index"))
+        .collect()
 }
 
 fn op_cat_tasks(

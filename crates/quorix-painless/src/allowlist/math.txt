@@ -1,0 +1,120 @@
+Members of java.math that the compiled tables do not have, see ext.rs for the form.
+
+class java.math.BigDecimal : Number, Comparable
+  new(String)
+  new(String, MathContext)
+  static BigDecimal ONE
+  static BigDecimal TEN
+  static BigDecimal ZERO
+  BigDecimal abs()
+  BigDecimal abs(MathContext)
+  BigDecimal add(BigDecimal)
+  BigDecimal add(BigDecimal, MathContext)
+  byte byteValueExact()
+  int compareTo(BigDecimal)
+  BigDecimal divide(BigDecimal)
+  BigDecimal divide(BigDecimal, MathContext)
+  BigDecimal[] divideAndRemainder(BigDecimal)
+  BigDecimal[] divideAndRemainder(BigDecimal, MathContext)
+  BigDecimal divideToIntegralValue(BigDecimal)
+  BigDecimal divideToIntegralValue(BigDecimal, MathContext)
+  int intValueExact()
+  long longValueExact()
+  BigDecimal max(BigDecimal)
+  BigDecimal min(BigDecimal)
+  BigDecimal movePointLeft(int)
+  BigDecimal movePointRight(int)
+  BigDecimal multiply(BigDecimal)
+  BigDecimal multiply(BigDecimal, MathContext)
+  BigDecimal negate()
+  BigDecimal negate(MathContext)
+  BigDecimal plus()
+  BigDecimal plus(MathContext)
+  BigDecimal pow(int)
+  BigDecimal pow(int, MathContext)
+  int precision()
+  BigDecimal remainder(BigDecimal)
+  BigDecimal remainder(BigDecimal, MathContext)
+  BigDecimal round(MathContext)
+  int scale()
+  BigDecimal scaleByPowerOfTen(int)
+  BigDecimal setScale(int)
+  BigDecimal setScale(int, RoundingMode)
+  short shortValueExact()
+  int signum()
+  BigDecimal stripTrailingZeros()
+  BigDecimal subtract(BigDecimal)
+  BigDecimal subtract(BigDecimal, MathContext)
+  BigInteger toBigInteger()
+  BigInteger toBigIntegerExact()
+  String toEngineeringString()
+  String toPlainString()
+  BigDecimal ulp()
+  static BigDecimal valueOf(double)
+
+class java.math.BigInteger : Number, Comparable
+  new(String)
+  new(String, int)
+  static BigInteger ONE
+  static BigInteger TEN
+  static BigInteger ZERO
+  BigInteger abs()
+  BigInteger add(BigInteger)
+  BigInteger and(BigInteger)
+  BigInteger andNot(BigInteger)
+  int bitCount()
+  int bitLength()
+  byte byteValueExact()
+  BigInteger clearBit(int)
+  int compareTo(BigInteger)
+  BigInteger divide(BigInteger)
+  BigInteger[] divideAndRemainder(BigInteger)
+  BigInteger flipBit(int)
+  BigInteger gcd(BigInteger)
+  int getLowestSetBit()
+  int intValueExact()
+  long longValueExact()
+  BigInteger max(BigInteger)
+  BigInteger min(BigInteger)
+  BigInteger mod(BigInteger)
+  BigInteger modInverse(BigInteger)
+  BigInteger modPow(BigInteger, BigInteger)
+  BigInteger multiply(BigInteger)
+  BigInteger negate()
+  BigInteger not()
+  BigInteger or(BigInteger)
+  BigInteger pow(int)
+  BigInteger remainder(BigInteger)
+  BigInteger setBit(int)
+  BigInteger shiftLeft(int)
+  BigInteger shiftRight(int)
+  short shortValueExact()
+  int signum()
+  BigInteger subtract(BigInteger)
+  boolean testBit(int)
+  byte[] toByteArray()
+  String toString(int)
+  static BigInteger valueOf(long)
+  BigInteger xor(BigInteger)
+
+class java.math.MathContext
+  new(int)
+  new(int, RoundingMode)
+  static MathContext DECIMAL128
+  static MathContext DECIMAL32
+  static MathContext DECIMAL64
+  static MathContext UNLIMITED
+  int getPrecision()
+  RoundingMode getRoundingMode()
+
+class java.math.RoundingMode
+  static RoundingMode CEILING
+  static RoundingMode DOWN
+  static RoundingMode FLOOR
+  static RoundingMode HALF_DOWN
+  static RoundingMode HALF_EVEN
+  static RoundingMode HALF_UP
+  static RoundingMode UNNECESSARY
+  static RoundingMode UP
+  static RoundingMode valueOf(String)
+  static RoundingMode[] values()

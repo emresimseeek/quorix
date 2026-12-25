@@ -1716,6 +1716,9 @@ pub struct ClusterState {
     pub nodes: Arc<BTreeMap<NodeId, Arc<ClusterNode>>>,
     /// Data nodes in the order in which they got data; wanted copies are a prefix of it.
     pub data_order: Arc<Vec<NodeId>>,
+    /// How copies are placed: `0` as in 1.0.0, set by `SetPlacementVersion` when every node
+    /// knows a newer way. It only grows.
+    pub placement_version: u32,
 }
 
 impl ClusterState {
@@ -1740,6 +1743,7 @@ impl ClusterState {
             custom: Arc::new(CoarseMap::new()),
             nodes: Arc::new(BTreeMap::new()),
             data_order: Arc::new(Vec::new()),
+            placement_version: 0,
         }
     }
 
@@ -2339,6 +2343,9 @@ pub enum ClusterStateDelta {
         node_id: NodeId,
         /// Primary term the recovery ran against.
         primary_term: u64,
+        /// The listing of the recovering copy the recovery belongs to; `None` from 1.0.0.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recovery_id: Option<u64>,
     },
     /// Removes a copy from `in_sync` (it recovers again when wanted). The primary cannot be
     /// failed. Rejected with a version conflict on a stale term.
@@ -2349,6 +2356,50 @@ pub enum ClusterStateDelta {
         node_id: NodeId,
         /// Primary term of the writer that saw the failure.
         primary_term: u64,
+    },
+    /// Moves the copy of an index from one node to another: the new node recovers it, then the
+    /// old copy goes away (reroute `move`).
+    MoveCopy {
+        /// Index to move.
+        index_uuid: IndexUuid,
+        /// Node that holds the copy now.
+        from_node: NodeId,
+        /// Node that gets the copy.
+        to_node: NodeId,
+    },
+    /// Cancels a move that involves the node, as source or as target (reroute `cancel`).
+    CancelMove {
+        /// Index of the copy.
+        index_uuid: IndexUuid,
+        /// Node on either side of the move.
+        node_id: NodeId,
+    },
+    /// Drops the source of a move whose target is in sync, and hands the primary over when the
+    /// source holds it. Proposed by the primary, with its writes held.
+    MoveFinished {
+        /// Index of the move.
+        index_uuid: IndexUuid,
+        /// Primary term of the proposer.
+        primary_term: u64,
+        /// Node whose copy goes away.
+        source: NodeId,
+        /// Node that has the new copy.
+        target: NodeId,
+    },
+    /// Lists the recovering copies of an index anew, so that late reports of their earlier
+    /// recoveries are refused. Proposed by a primary before it writes again.
+    RenewRecoveries {
+        /// Index of the copies.
+        index_uuid: IndexUuid,
+        /// Primary term of the proposer.
+        primary_term: u64,
+    },
+    /// Switches the placement of copies to a newer version once every node knows it.
+    SetPlacementVersion {
+        /// Version to use from now on.
+        version: u32,
+        /// Every node the leader knows, all of which support the version.
+        nodes: Vec<NodeId>,
     },
 }
 
@@ -2371,7 +2422,29 @@ impl ClusterStateDelta {
                 | Self::UpdateAliases { .. }
                 | Self::DeleteDataStream { .. }
                 | Self::DeleteIngestPipeline { .. }
+                | Self::MoveCopy { .. }
+                | Self::CancelMove { .. }
+                | Self::MoveFinished { .. }
+                | Self::SetPlacementVersion { .. }
         )
+    }
+
+    /// Returns `true` when the delta can change what the planner decides for indices it does not
+    /// name: indices that appear or vanish, data streams whose backing indices change, settings
+    /// of an index, settings of the cluster.
+    fn changes_placement(&self) -> bool {
+        match self {
+            Self::CreateIndex { .. }
+            | Self::DeleteIndex { .. }
+            | Self::UpdateSettings { .. }
+            | Self::CreateDataStream { .. }
+            | Self::RolloverDataStream { .. }
+            | Self::DeleteDataStream { .. } => true,
+            Self::PutCustom { kind, .. } | Self::DeleteCustom { kind, .. } => {
+                kind == "cluster_settings"
+            }
+            _ => false,
+        }
     }
 
     /// Encodes this delta into deterministic canonical JSON bytes.
@@ -2435,6 +2508,18 @@ impl ClusterState {
     ///
     /// This is the only implementation of the state machine; every store calls it.
     pub fn apply_delta_pure(&self, delta: ClusterStateDelta) -> QuorixResult<StateTransition> {
+        let replan = delta.changes_placement();
+        let mut transition = self.apply_delta_inner(delta)?;
+        if transition.mutated {
+            if replan {
+                transition.next_state = transition.next_state.clone().replanned();
+            }
+            transition.next_state.stamp_recoveries();
+        }
+        Ok(transition)
+    }
+
+    fn apply_delta_inner(&self, delta: ClusterStateDelta) -> QuorixResult<StateTransition> {
         match delta {
             ClusterStateDelta::CreateIndex {
                 uuid,
@@ -2512,12 +2597,35 @@ impl ClusterState {
                 index_uuid,
                 node_id,
                 primary_term,
-            } => self.apply_copy_event(index_uuid, node_id, primary_term, true),
+                recovery_id,
+            } => self.apply_copy_event(index_uuid, node_id, primary_term, true, recovery_id),
             ClusterStateDelta::CopyFailed {
                 index_uuid,
                 node_id,
                 primary_term,
-            } => self.apply_copy_event(index_uuid, node_id, primary_term, false),
+            } => self.apply_copy_event(index_uuid, node_id, primary_term, false, None),
+            ClusterStateDelta::MoveCopy {
+                index_uuid,
+                from_node,
+                to_node,
+            } => self.apply_move_copy(index_uuid, from_node, to_node),
+            ClusterStateDelta::CancelMove {
+                index_uuid,
+                node_id,
+            } => self.apply_cancel_move(index_uuid, node_id),
+            ClusterStateDelta::MoveFinished {
+                index_uuid,
+                primary_term,
+                source,
+                target,
+            } => self.apply_move_finished(index_uuid, primary_term, source, target),
+            ClusterStateDelta::RenewRecoveries {
+                index_uuid,
+                primary_term,
+            } => self.apply_renew_recoveries(index_uuid, primary_term),
+            ClusterStateDelta::SetPlacementVersion { version, nodes } => {
+                self.apply_set_placement_version(version, nodes)
+            }
         }
     }
 
@@ -2647,6 +2755,7 @@ impl ClusterState {
             custom: Arc::clone(&self.custom),
             nodes: Arc::clone(&self.nodes),
             data_order: Arc::clone(&self.data_order),
+            placement_version: self.placement_version,
         };
 
         let outcome = ApplyOutcome {
@@ -2728,6 +2837,7 @@ impl ClusterState {
             custom: Arc::clone(&self.custom),
             nodes: Arc::clone(&self.nodes),
             data_order: Arc::clone(&self.data_order),
+            placement_version: self.placement_version,
         };
 
         let outcome = ApplyOutcome {
@@ -2865,6 +2975,7 @@ impl ClusterState {
             custom: Arc::clone(&self.custom),
             nodes: Arc::clone(&self.nodes),
             data_order: Arc::clone(&self.data_order),
+            placement_version: self.placement_version,
         };
 
         let outcome = ApplyOutcome {
@@ -2926,14 +3037,15 @@ impl ClusterState {
         }
         next_settings.validate()?;
 
-        let (allocation, next_shards) = if next_settings.number_of_replicas != old_replicas {
-            let (allocation, routing) = self.replan_replicas(existing_meta, next_settings.clone());
-            (allocation, Arc::from(routing.as_slice()))
+        let (planned_settings, allocation, routing) =
+            self.replan_index(existing_meta, next_settings.clone());
+        next_settings = planned_settings;
+        let next_shards: Arc<[ShardRouting]> = if allocation == existing_meta.allocation
+            && next_settings.number_of_replicas == old_replicas
+        {
+            Arc::clone(&existing_meta.shards)
         } else {
-            (
-                existing_meta.allocation.clone(),
-                Arc::clone(&existing_meta.shards),
-            )
+            Arc::from(routing.as_slice())
         };
 
         let updated_meta = Arc::new(IndexMetadata {
@@ -2966,6 +3078,7 @@ impl ClusterState {
             custom: Arc::clone(&self.custom),
             nodes: Arc::clone(&self.nodes),
             data_order: Arc::clone(&self.data_order),
+            placement_version: self.placement_version,
         };
 
         let outcome = ApplyOutcome {
@@ -3023,6 +3136,7 @@ impl ClusterState {
             custom: Arc::clone(&self.custom),
             nodes: Arc::clone(&self.nodes),
             data_order: Arc::clone(&self.data_order),
+            placement_version: self.placement_version,
         };
 
         let outcome = ApplyOutcome {
@@ -3071,6 +3185,7 @@ impl ClusterState {
             custom: Arc::clone(&self.custom),
             nodes: Arc::clone(&self.nodes),
             data_order: Arc::clone(&self.data_order),
+            placement_version: self.placement_version,
         };
         Ok(StateTransition {
             next_state,
@@ -3128,6 +3243,7 @@ impl ClusterState {
             custom: Arc::clone(&self.custom),
             nodes: Arc::clone(&self.nodes),
             data_order: Arc::clone(&self.data_order),
+            placement_version: self.placement_version,
         };
         Ok(StateTransition {
             next_state,
@@ -3226,6 +3342,7 @@ impl ClusterState {
             custom: Arc::clone(&self.custom),
             nodes: Arc::clone(&self.nodes),
             data_order: Arc::clone(&self.data_order),
+            placement_version: self.placement_version,
         };
         Ok(StateTransition {
             next_state,
@@ -3282,6 +3399,7 @@ impl ClusterState {
             custom: Arc::clone(&self.custom),
             nodes: Arc::clone(&self.nodes),
             data_order: Arc::clone(&self.data_order),
+            placement_version: self.placement_version,
         };
         Ok(StateTransition {
             next_state,
@@ -3333,6 +3451,7 @@ impl ClusterState {
             custom: Arc::clone(&self.custom),
             nodes: Arc::clone(&self.nodes),
             data_order: Arc::clone(&self.data_order),
+            placement_version: self.placement_version,
         };
         Ok(StateTransition {
             next_state,
@@ -3375,6 +3494,7 @@ impl ClusterState {
             custom: Arc::clone(&self.custom),
             nodes: Arc::clone(&self.nodes),
             data_order: Arc::clone(&self.data_order),
+            placement_version: self.placement_version,
         };
         Ok(StateTransition {
             next_state,
@@ -3540,6 +3660,7 @@ impl ClusterState {
             custom: Arc::clone(&self.custom),
             nodes: Arc::clone(&self.nodes),
             data_order: Arc::clone(&self.data_order),
+            placement_version: self.placement_version,
         };
 
         Ok(StateTransition {
@@ -3682,6 +3803,7 @@ impl ClusterState {
             custom: Arc::clone(&self.custom),
             nodes: Arc::clone(&self.nodes),
             data_order: Arc::clone(&self.data_order),
+            placement_version: self.placement_version,
         };
 
         Ok(StateTransition {
@@ -3820,6 +3942,7 @@ impl ClusterState {
             custom: Arc::clone(&self.custom),
             nodes: Arc::clone(&self.nodes),
             data_order: Arc::clone(&self.data_order),
+            placement_version: self.placement_version,
         };
 
         Ok(StateTransition {
@@ -3899,6 +4022,7 @@ impl ClusterState {
             custom: Arc::clone(&self.custom),
             nodes: Arc::clone(&self.nodes),
             data_order: Arc::clone(&self.data_order),
+            placement_version: self.placement_version,
         };
 
         Ok(StateTransition {
@@ -3943,6 +4067,7 @@ impl ClusterState {
             custom: Arc::clone(&self.custom),
             nodes: Arc::clone(&self.nodes),
             data_order: Arc::clone(&self.data_order),
+            placement_version: self.placement_version,
         };
         Ok(StateTransition {
             next_state,
@@ -4000,6 +4125,7 @@ impl ClusterState {
             custom: Arc::clone(&self.custom),
             nodes: Arc::clone(&self.nodes),
             data_order: Arc::clone(&self.data_order),
+            placement_version: self.placement_version,
         };
         Ok(StateTransition {
             next_state,

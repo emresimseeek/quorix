@@ -5,7 +5,10 @@
 //! and is never asked to forward it again.
 
 mod bulk;
+mod by_query_cluster;
+mod cross_cursor;
 mod cursor_ids;
+mod doc_refs;
 mod fanout;
 mod http_parts;
 mod json_scan;
@@ -13,6 +16,7 @@ mod merge;
 pub(crate) mod placement;
 mod repeat;
 mod split;
+mod steps;
 mod table;
 mod tasks;
 
@@ -26,6 +30,7 @@ use quorix_common::{
     NOT_PRIMARY_ERROR_TYPE, NodeId, OsRng, QuorixError, SystemClock,
 };
 use quorix_http::cluster_service::{NodeHttpRequest, NodeHttpResponse};
+use quorix_http::remote_search::{PEER_HEADER, STEP_HEADER};
 use quorix_http::{FullBytesBody, HttpHandler, HttpRequestContext, Response, error_response};
 use quorix_index::{FlakeIdGenerator, resolve_template};
 use quorix_transport::NodeCallError;
@@ -68,10 +73,15 @@ enum Outcome {
     Failed(Response<FullBytesBody>),
 }
 
+/// How often the search contexts whose time is over are freed.
+const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+
 /// The forwarding handler.
 pub struct ForwardingHandler {
     inner: Arc<dyn HttpHandler>,
     core: Arc<ClusterCore>,
+    /// The engine of this node, which plans the searches that go over several nodes.
+    engine: Arc<quorix_http::SingleNodeEngine>,
     rotate: AtomicUsize,
     /// Ids for documents that leave this node without one.
     ids: FlakeIdGenerator<SystemClock, OsRng>,
@@ -80,10 +90,17 @@ pub struct ForwardingHandler {
 impl ForwardingHandler {
     /// Puts forwarding in front of `inner`.
     #[must_use]
-    pub fn new(inner: Arc<dyn HttpHandler>, core: Arc<ClusterCore>) -> Arc<Self> {
+    pub fn new(
+        inner: Arc<dyn HttpHandler>,
+        core: Arc<ClusterCore>,
+        engine: Arc<quorix_http::SingleNodeEngine>,
+    ) -> Arc<Self> {
+        engine.enable_search_steps();
+        sweep_search_steps(&engine);
         Arc::new(Self {
             inner,
             core,
+            engine,
             rotate: AtomicUsize::new(0),
             ids: FlakeIdGenerator::system(),
         })
@@ -102,10 +119,18 @@ impl ForwardingHandler {
         )
     }
 
-    async fn route(&self, ctx: HttpRequestContext) -> Response<FullBytesBody> {
+    async fn route(&self, mut ctx: HttpRequestContext) -> Response<FullBytesBody> {
+        if self.core.has_cluster()
+            && let Err(fatal) = self.core.metrics().running_state
+        {
+            return Self::unavailable(format!("raft state machine stopped: {fatal}"));
+        }
         if self.is_forwarded(&ctx) {
             return self.inner.handle(ctx).await;
         }
+        // Only a node may ask for a step of a search.
+        ctx.headers.remove(STEP_HEADER);
+        ctx.headers.remove(PEER_HEADER);
         let group = ctx.matched.route.operation_group;
         if group == "info" {
             return self.info(ctx).await;
@@ -421,6 +446,16 @@ impl ForwardingHandler {
         name: &str,
         deadline: Instant,
     ) -> Option<Response<FullBytesBody>> {
+        let base = node_request(ctx, Self::call_timeout(deadline));
+        self.ensure_index_with_base(&base, name, deadline).await
+    }
+
+    pub(super) async fn ensure_index_with_base(
+        &self,
+        base: &NodeHttpRequest,
+        name: &str,
+        deadline: Instant,
+    ) -> Option<Response<FullBytesBody>> {
         let state = self.core.state();
         if write_index(&state, name).is_some()
             || name.is_empty()
@@ -437,7 +472,8 @@ impl ForwardingHandler {
         } else {
             format!("/{}", percent_encode(name))
         };
-        let mut request = node_request(ctx, Self::call_timeout(deadline));
+        let mut request = base.clone();
+        request.timeout = Self::call_timeout(deadline);
         request.method = "PUT".to_owned();
         request.path = path;
         request.body = Default::default();
@@ -480,13 +516,77 @@ impl ForwardingHandler {
 
     async fn read(
         &self,
-        ctx: HttpRequestContext,
+        mut ctx: HttpRequestContext,
         indices: Option<String>,
         cursor: Option<IdKind>,
     ) -> Response<FullBytesBody> {
         let group = ctx.matched.route.operation_group;
+        if quorix_http::remote_clusters::has_remote_target(indices.as_deref()) {
+            if group == "create_pit" {
+                return self.run_local(ctx, None).await;
+            }
+            if matches!(group, "search" | "count" | "field_caps") {
+                return self.read_with_remotes(ctx, indices).await;
+            }
+        }
+        if group == "create_pit"
+            && let Some(response) = self.create_pit_across(&ctx, indices.as_deref()).await
+        {
+            return response;
+        }
+        if ((group == "search" && cursor == Some(IdKind::Scroll))
+            || group == "asynchronous_search.search")
+            && let Some(response) = self.read_split(&mut ctx, indices.as_deref()).await
+        {
+            return response;
+        }
         if cursor.is_none()
-            && let Some(response) = self.read_split(&ctx, indices.as_deref()).await
+            && self.core.has_cluster()
+            && matches!(group, "delete_by_query" | "update_by_query" | "reindex")
+            && !(group == "reindex" && reindex_has_remote(&ctx.body))
+        {
+            let kind = match group {
+                "delete_by_query" => quorix_http::by_query::Kind::Delete,
+                "update_by_query" => quorix_http::by_query::Kind::Update,
+                _ => quorix_http::by_query::Kind::Reindex,
+            };
+            let source_expr = match kind {
+                quorix_http::by_query::Kind::Reindex => reindex_sources(&ctx.body),
+                _ => indices.clone(),
+            };
+            let dest_name = (kind == quorix_http::by_query::Kind::Reindex)
+                .then(|| reindex_dest(&ctx.body))
+                .flatten();
+            let needs_cluster = {
+                let state = self.core.state();
+                let copies = copies_of(&state, source_expr.as_deref());
+                if copies.is_empty() {
+                    false
+                } else {
+                    let src_node = read_node(
+                        self.me(),
+                        &copies,
+                        &state.data_order,
+                        0,
+                        |n| is_present(&state, n),
+                        &[],
+                    );
+                    match (src_node, dest_name.as_deref()) {
+                        (None, _) => true,
+                        (Some(src), Some(dest)) => !matches!(
+                            write_target(&state, dest, |n| is_present(&state, n)),
+                            WriteTarget::Primary { node, .. } if node == src
+                        ),
+                        (Some(_), None) => false,
+                    }
+                }
+            };
+            if needs_cluster {
+                return self.by_query_across(&mut ctx, kind).await;
+            }
+        }
+        if cursor.is_none()
+            && let Some(response) = self.read_split(&mut ctx, indices.as_deref()).await
         {
             return response;
         }
@@ -658,6 +758,9 @@ impl ForwardingHandler {
         }
         if let Some(text) = &body_text {
             ids.extend(request_ids(text, kind));
+        }
+        if let Some(response) = self.cursor_across(&ctx, kind, &ids).await {
+            return response;
         }
         // Ids by node; an id without prefix or with a node that is not here belongs to this node.
         let mut by_node: BTreeMap<NodeId, Vec<String>> = BTreeMap::new();
@@ -843,7 +946,21 @@ impl ForwardingHandler {
         deadline: Instant,
     ) -> Response<FullBytesBody> {
         let base = node_request(ctx, Self::call_timeout(deadline));
-        let mut lines = self.lines_with_ids(ctx.uri.query(), text, actions);
+        let answer = self
+            .bulk_split_with_base(&base, ctx.uri.query(), text, actions, deadline)
+            .await;
+        to_response(answer, None)
+    }
+
+    pub(super) async fn bulk_split_with_base(
+        &self,
+        base: &NodeHttpRequest,
+        query: Option<&str>,
+        text: &str,
+        actions: &[bulk::Action],
+        deadline: Instant,
+    ) -> NodeHttpResponse {
+        let mut lines = self.lines_with_ids(query, text, actions);
         let mut pending: Vec<usize> = (0..actions.len()).collect();
         let mut items: Vec<Option<String>> = vec![None; actions.len()];
         // Actions whose first try broke off, and those whose document was found later.
@@ -890,31 +1007,51 @@ impl ForwardingHandler {
                     Settled::Done { answered, took: t } => {
                         took = took.max(t);
                         for (p, mut item) in positions.iter().copied().zip(answered) {
-                            if unclear.contains_key(&p)
-                                && let Some(line) = lines.get(&p)
-                            {
+                            if let Some(first) = unclear.get(&p) {
                                 let status = bulk::item_status(&item);
-                                let stream = actions[p]
-                                    .index
-                                    .as_deref()
-                                    .and_then(|name| stream_index(&state, name));
-                                if status == Some(409)
-                                    && !found.contains(&p)
-                                    && let Some(again) =
-                                        bulk::line_as_index(line, stream.as_deref())
+                                let action_line = lines.get(&p).map_or_else(
+                                    || text.get(actions[p].line.clone()).unwrap_or(""),
+                                    String::as_str,
+                                );
+                                if let Some(sent_seq) = bulk::if_seq_no_of(action_line)
+                                    && (status == Some(409)
+                                        || (actions[p].op == "delete" && status == Some(404)))
+                                    && bulk::conflict_may_be_own_write(sent_seq, &item)
                                 {
-                                    // The first try had arrived. Writing the document again makes
-                                    // sure that every copy has it before the client hears so.
-                                    found.insert(p);
-                                    lines.insert(p, again);
-                                    retry = true;
+                                    items[p] = Some(bulk::failed_item(
+                                        &actions[p],
+                                        503,
+                                        "unavailable_shards_exception",
+                                        &format!(
+                                            "{}; write may have been executed",
+                                            first.err.reason
+                                        ),
+                                    ));
                                     continue;
                                 }
-                                if status == Some(200) {
-                                    item = repeat::as_created(&item);
-                                }
-                                if found.contains(&p) {
-                                    item = item.replacen("\"index\"", "\"create\"", 1);
+                                if let Some(line) = lines.get(&p) {
+                                    let stream = actions[p]
+                                        .index
+                                        .as_deref()
+                                        .and_then(|name| stream_index(&state, name));
+                                    if status == Some(409)
+                                        && !found.contains(&p)
+                                        && let Some(again) =
+                                            bulk::line_as_index(line, stream.as_deref())
+                                    {
+                                        // The first try had arrived. Writing the document again makes
+                                        // sure that every copy has it before the client hears so.
+                                        found.insert(p);
+                                        lines.insert(p, again);
+                                        retry = true;
+                                        continue;
+                                    }
+                                    if status == Some(200) {
+                                        item = repeat::as_created(&item);
+                                    }
+                                    if found.contains(&p) {
+                                        item = item.replacen("\"index\"", "\"create\"", 1);
+                                    }
                                 }
                             }
                             items[p] = Some(item);
@@ -959,17 +1096,14 @@ impl ForwardingHandler {
         }
         let list: Vec<String> = items.into_iter().flatten().collect();
         let body = bulk::merge(took, &list);
-        to_response(
-            NodeHttpResponse {
-                status: 200,
-                headers: vec![(
-                    "content-type".to_owned(),
-                    "application/json; charset=UTF-8".to_owned(),
-                )],
-                body: body.into_bytes().into(),
-            },
-            None,
-        )
+        NodeHttpResponse {
+            status: 200,
+            headers: vec![(
+                "content-type".to_owned(),
+                "application/json; charset=UTF-8".to_owned(),
+            )],
+            body: body.into_bytes().into(),
+        }
     }
 }
 
@@ -1146,6 +1280,23 @@ fn reindex_sources(body: &[u8]) -> Option<String> {
     (!names.is_empty()).then(|| names.join(","))
 }
 
+fn reindex_dest(body: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(body).ok()?;
+    let mut dest: Option<String> = None;
+    json_scan::scan_strings(text, |found| {
+        if dest.is_none() && found.path.as_slice() == ["dest", "index"] {
+            dest = Some(found.value.to_owned());
+        }
+    });
+    dest
+}
+
+fn reindex_has_remote(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .is_some_and(|v| v.get("source").and_then(|s| s.get("remote")).is_some())
+}
+
 /// A cursor id in the body of a request that the table sends to a node by its target.
 fn body_cursor(group: &str, ctx: &HttpRequestContext) -> Option<IdKind> {
     let kind = match group {
@@ -1213,6 +1364,23 @@ fn merge_cursor_answers(
         headers: first.headers.clone(),
         body: serde_json::to_vec(&body).ok()?.into(),
     })
+}
+
+/// Frees, while the node runs, the search contexts whose fetch step never came.
+fn sweep_search_steps(engine: &Arc<quorix_http::SingleNodeEngine>) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let engine = Arc::downgrade(engine);
+    runtime.spawn(async move {
+        loop {
+            tokio::time::sleep(SWEEP_INTERVAL).await;
+            let Some(engine) = engine.upgrade() else {
+                break;
+            };
+            engine.sweep_search_steps();
+        }
+    });
 }
 
 impl HttpHandler for ForwardingHandler {

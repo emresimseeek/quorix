@@ -2,10 +2,21 @@
 //! uuid on a node that joined, a closed index as the source of a recovery, and transient
 //! settings across a full restart.
 
-use quorix_cli::cluster::repl_wire::{PREFIX_RECOVERY, PREFIX_REPLICA};
-use quorix_cli::http_request;
+use std::sync::Arc;
 
-use super::cluster_support::{Cluster, Kind, NAMES, wait_for};
+use quorix_cli::cluster::membership::handle_join;
+use quorix_cli::cluster::repl_wire::{PREFIX_RECOVERY, PREFIX_REPLICA};
+use quorix_cli::cluster::takeover;
+use quorix_cli::cluster::wire::JoinRequest;
+use quorix_cli::config::metadata_state_dir;
+use quorix_cli::{QuorixNode, http_request};
+use quorix_common::{ClusterNode, ClusterStateDelta, NodeId};
+use quorix_http::ReplicatedOp;
+use quorix_transport::CallPeer;
+
+use super::cluster_support::{
+    Cluster, Kind, NAMES, Ports, TempDir, addr, config, formed, reserved_port, stop, wait_for,
+};
 
 fn uuid_of(json: &serde_json::Value, path: &[&str]) -> String {
     path.iter()
@@ -178,6 +189,58 @@ async fn a_write_the_deposed_primary_could_not_confirm_does_not_make_the_copies_
     cluster.shutdown().await;
 }
 
+/// A primary whose process starts again before the cluster noticed gets a new term, so a write
+/// its former life sent does not reach another copy any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_write_from_before_a_restart_is_refused() {
+    let cluster = Cluster::start("relived").await;
+    cluster.create("a", "ledger", 2).await;
+    let primary = cluster.wait_in_sync("ledger", 3).await;
+    let replica = NAMES
+        .into_iter()
+        .find(|name| *name != primary)
+        .expect("a replica");
+    wait_for("the placement version", || async {
+        NAMES.iter().all(|name| {
+            let core = cluster.node(name).cluster_core().expect("core");
+            core.state().placement_version > 0
+        })
+    })
+    .await;
+    assert!(cluster.put(primary, "ledger", "before", "{}").await);
+    let (uuid, alloc) = cluster.allocation(replica, "ledger").expect("index");
+    let former = alloc.primary_term;
+
+    // What the restarted process announces: the same node with another process id.
+    let node = cluster.node(primary);
+    let mut relived = node.cluster_core().expect("core").describe();
+    relived.process_id = "another".to_owned();
+    let engine = node.engine().expect("engine");
+    engine
+        .metadata_store()
+        .apply_delta_sync(ClusterStateDelta::NodeJoined { node: relived })
+        .expect("joins again");
+
+    let engine = cluster.node(replica).engine().expect("engine");
+    wait_for("the replica to know the new term", || async {
+        engine
+            .checkpoints(&uuid)
+            .is_ok_and(|known| known.primary_term > former)
+    })
+    .await;
+    let late = engine
+        .apply_replicated_ops(&uuid, former, vec![ReplicatedOp::no_op(1, former)], false)
+        .expect_err("a write of the former life");
+    assert!(late.to_string().contains("term"), "{late}");
+    let (_, now) = cluster.allocation(replica, "ledger").expect("index");
+    assert_eq!(
+        cluster.name_of(now.primary.as_ref().expect("primary")),
+        primary
+    );
+    assert!(cluster.put(replica, "ledger", "after", "{}").await);
+    cluster.shutdown().await;
+}
+
 /// Writes that one request makes into more than one index run on every node, also where the
 /// node is not the primary of the index it writes to.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -320,6 +383,21 @@ async fn cluster_wide_answers_come_from_every_node() {
                 if reply.status != 200 || !reply.body.contains(index) {
                     problems.push(format!("{via} {path} lacks {index} ({})", reply.status));
                 }
+            }
+        }
+        // Maintenance over all indices works on a node that lacks some of them.
+        for (method, path) in [
+            ("POST", "/_refresh"),
+            ("POST", "/_flush"),
+            ("POST", "/_forcemerge"),
+            ("POST", "/_cache/clear"),
+        ] {
+            let reply = cluster.http(via, method, path, "").await;
+            if reply.status != 200 {
+                problems.push(format!(
+                    "{via} {method} {path}: {} {}",
+                    reply.status, reply.body
+                ));
             }
         }
         let tasks = cluster.http(via, "GET", "/_tasks", "").await;
@@ -483,5 +561,173 @@ async fn histograms_over_several_nodes_keep_their_order() {
     }
     let (_, allocation) = cluster.allocation(home, "h2").expect("h2");
     assert_eq!(allocation.in_sync, [cluster.id(other)], "h2 moved");
+    cluster.shutdown().await;
+}
+
+/// A standalone node with data that grows into a three-node cluster keeps its primary and its
+/// documents readable on every node (#110).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_single_node_that_grows_keeps_its_documents() {
+    let dir = TempDir::new("grow");
+    let a_ports = Ports {
+        control: reserved_port(),
+        data: reserved_port(),
+    };
+    let b_ports = Ports {
+        control: reserved_port(),
+        data: reserved_port(),
+    };
+    let c_ports = Ports {
+        control: reserved_port(),
+        data: reserved_port(),
+    };
+
+    let mut solo_cfg = config("a", &dir, Vec::new(), a_ports);
+    solo_cfg.initial_cluster_manager_nodes = Vec::new();
+    let solo = QuorixNode::start(solo_cfg).await.expect("start solo");
+    let state_dir = metadata_state_dir(&[dir.0.join("a")]);
+    let created = http_request(
+        addr(&solo),
+        "PUT",
+        "/books",
+        r#"{"settings":{"number_of_shards":1,"number_of_replicas":0}}"#,
+    )
+    .await
+    .expect("create books");
+    assert_eq!(created.status, 200, "{}", created.body);
+    let put = http_request(
+        addr(&solo),
+        "PUT",
+        "/books/_doc/1?refresh=true",
+        r#"{"title":"kept"}"#,
+    )
+    .await
+    .expect("put doc");
+    assert!(
+        put.status == 200 || put.status == 201,
+        "{} {}",
+        put.status,
+        put.body
+    );
+    let found = http_request(addr(&solo), "GET", "/books/_doc/1", "")
+        .await
+        .expect("get doc");
+    assert_eq!(found.json().expect("json")["found"], true, "{}", found.body);
+    stop(solo).await;
+    assert!(takeover::has_untaken_metadata(&state_dir));
+
+    let seeds = vec![
+        format!("127.0.0.1:{}", a_ports.control),
+        format!("127.0.0.1:{}", b_ports.control),
+        format!("127.0.0.1:{}", c_ports.control),
+    ];
+    let (a_res, b_res, c_res) = tokio::join!(
+        QuorixNode::start(config("a", &dir, seeds.clone(), a_ports)),
+        QuorixNode::start(config("b", &dir, seeds.clone(), b_ports)),
+        QuorixNode::start(config("c", &dir, seeds, c_ports)),
+    );
+    let a = a_res.expect("start a");
+    let b = b_res.expect("start b");
+    let c = c_res.expect("start c");
+
+    let a_id = a.cluster_core().expect("core").node_id.clone();
+    wait_for("three voters and books allocated", || async {
+        [&a, &b, &c].iter().all(|node| {
+            let core = node.cluster_core().expect("core");
+            let state = core.state();
+            formed(node, 3)
+                && core.voters().len() == 3
+                && state.placement_version > 0
+                && state.index_by_name("books").is_some_and(|meta| {
+                    meta.allocation.primary.is_some()
+                        && meta.allocation.in_sync.len() == 1
+                        && meta.allocation.recovering.is_empty()
+                })
+        })
+    })
+    .await;
+
+    for node in [&a, &b, &c] {
+        let state = node.cluster_core().expect("core").state();
+        let meta = state.index_by_name("books").expect("books");
+        assert_eq!(meta.allocation.primary.as_ref(), Some(&a_id));
+        let got = http_request(addr(node), "GET", "/books/_doc/1", "")
+            .await
+            .expect("get doc");
+        assert_eq!(got.status, 200, "{}", got.body);
+        let json = got.json().expect("json");
+        assert_eq!(json["found"], true, "{}", got.body);
+        assert_eq!(json["_source"]["title"], "kept", "{}", got.body);
+    }
+    assert!(!takeover::has_untaken_metadata(&state_dir));
+    assert!(!takeover::local_metadata_path(&state_dir).exists());
+
+    stop(c).await;
+    stop(b).await;
+    stop(a).await;
+}
+
+/// An empty node whose join reaches the leader before standalone metadata is taken over gets a
+/// retryable 503 and is kept out of the cluster until adoption marks itself done (#110).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn joins_wait_until_standalone_metadata_is_taken_over() {
+    let mut cluster = Cluster::start_two("adopt-gate").await;
+    let leader = ["a", "b"]
+        .into_iter()
+        .find(|name| cluster.node(name).cluster_core().expect("core").is_leader())
+        .expect("leader");
+    let core = Arc::clone(cluster.node(leader).cluster_core().expect("core"));
+    let state_dir = core.state_dir.clone();
+    std::fs::write(takeover::local_metadata_path(&state_dir), b"untaken").expect("write metadata");
+
+    let c_id = NodeId::new("node-c-join").expect("id");
+    let joining = ClusterNode {
+        id: c_id.clone(),
+        raft_id: ClusterNode::raft_id_for(&c_id),
+        name: "c".to_owned(),
+        control_addr: "127.0.0.1:9403".to_owned(),
+        data_addr: "127.0.0.1:9303".to_owned(),
+        http_addr: "127.0.0.1:9203".to_owned(),
+        roles: vec!["cluster_manager".to_owned(), "data".to_owned()],
+        version: "1".to_owned(),
+        attributes: Default::default(),
+        present: true,
+        placement_version: quorix_common::PLACEMENT_VERSION,
+        process_id: "p-c".to_owned(),
+    };
+    let peer = CallPeer {
+        node_id: c_id.clone(),
+        node_name: "c".to_owned(),
+        authenticated: false,
+        addr: "127.0.0.1:9403".parse().expect("addr"),
+        certificate_subject: None,
+    };
+    let err = handle_join(
+        &core,
+        JoinRequest {
+            node: joining.clone(),
+        },
+        &peer,
+    )
+    .await
+    .expect_err("join must be refused while standalone metadata is untaken");
+    assert_eq!(err.status, 503);
+    assert_eq!(err.error_type, "cluster_manager_not_discovered_exception");
+    assert!(err.reason.contains("standalone metadata"), "{}", err.reason);
+    assert!(!err.may_have_executed);
+    assert!(core.state().node(&c_id).is_none());
+    assert!(!core.raft_members().contains(&joining.raft_id));
+
+    std::fs::write(state_dir.join("standalone_adopted"), b"1").expect("write adopted");
+    cluster.add_third().await;
+    assert_eq!(
+        cluster
+            .node(leader)
+            .cluster_core()
+            .expect("core")
+            .voters()
+            .len(),
+        3
+    );
     cluster.shutdown().await;
 }

@@ -73,6 +73,8 @@ pub enum RequestProcessor {
     Sort {
         common: ProcessorCommon,
         sort: Vec<SortSpec>,
+        /// Original JSON of `sort`, so the coordinator can forward it to data nodes.
+        sort_json: String,
         override_existing: bool,
     },
     /// Scales `SearchRequest.size` by a factor or overrides it explicitly.
@@ -662,10 +664,12 @@ fn parse_request_processor(
         "sort" => {
             let raw: RawSort<'_> = sonic_rs::serde::from_str(cfg_json)
                 .map_err(|e| parse_err(format!("invalid [sort] processor: {e}")))?;
-            let sort = parse_sort_specs_from_raw(raw.sort.as_raw_str())?;
+            let sort_json = raw.sort.as_raw_str().to_owned();
+            let sort = parse_sort_specs_from_raw(&sort_json)?;
             Ok(RequestProcessor::Sort {
                 common: raw.common,
                 sort,
+                sort_json,
                 override_existing: raw.override_existing,
             })
         }

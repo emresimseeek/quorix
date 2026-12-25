@@ -309,8 +309,10 @@ impl Replicator {
     }
 
     /// Fails a copy whose `CopyStarted` was proposed and may or may not be committed. A
-    /// `CopyFailed` of a copy that is still recovering changes nothing, so the copy is first
-    /// put in sync for good and then failed. Returns the version of the state with the failure.
+    /// `CopyFailed` of a copy that is still recovering changes nothing, so the proposal is
+    /// settled first: with a placement version the copy is listed anew, which refuses the
+    /// proposal; without it the copy is put in sync for good. Returns the version of the state
+    /// with the failure.
     async fn fail_joining_copy(
         &self,
         uuid: IndexUuid,
@@ -318,10 +320,18 @@ impl Replicator {
         term: u64,
         deadline: Instant,
     ) -> QuorixResult<u64> {
-        let delta = ClusterStateDelta::CopyStarted {
-            index_uuid: uuid,
-            node_id: node.clone(),
-            primary_term: term,
+        let delta = if self.core.state().placement_version > 0 {
+            ClusterStateDelta::RenewRecoveries {
+                index_uuid: uuid,
+                primary_term: term,
+            }
+        } else {
+            ClusterStateDelta::CopyStarted {
+                index_uuid: uuid,
+                node_id: node.clone(),
+                primary_term: term,
+                recovery_id: None,
+            }
         };
         let timeout = deadline.saturating_duration_since(Instant::now());
         match self

@@ -12,6 +12,8 @@ pub struct OutboundSettings {
     pub tls: OutboundTlsConfig,
     /// `reindex.ssl.*`.
     pub reindex_tls: OutboundTlsConfig,
+    /// `cluster.remote.ssl.*`.
+    pub remote_cluster_tls: OutboundTlsConfig,
     /// `quorix.notifications.allowed_private_hosts`: named hosts that may resolve to private or
     /// loopback addresses.
     pub notifications_allowed_private_hosts: Vec<String>,

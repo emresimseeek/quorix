@@ -24,8 +24,8 @@ use quorix_query::{
     TotalHitsRelation, TrackTotalHits,
 };
 use quorix_search::{
-    CountRequest, DocValueFieldSpec, FieldValue, LocalSearchCoordinator, SearchRequest, SortField,
-    SortMissing, SortOrder, SortSpec, SortValue, SourceFilter,
+    CountRequest, DocValueFieldSpec, FieldValue, LocalSearchCoordinator, SearchGroup,
+    SearchRequest, SortField, SortMissing, SortOrder, SortSpec, SortValue, SourceFilter,
 };
 
 fn ulid_from_seed(seed: u64) -> SegmentUlid {
@@ -714,4 +714,62 @@ fn cancellation_aborts_in_flight_search() {
         .search(&shard, &req, &analyzers, &sec, token)
         .expect_err("cancelled search must error");
     assert!(matches!(err, QuorixError::TaskCancelled { .. }));
+}
+
+#[test]
+fn a_query_step_and_its_fetch_step_answer_like_one_search() {
+    let coord = LocalSearchCoordinator::new(make_pools(2));
+    let mut segments = build_fixture_shard();
+    let split = segments.len();
+    segments.extend(build_fixture_shard());
+    let analyzers = AnalyzerRegistry::with_builtins();
+    let sec = SecurityContext::unrestricted();
+    let mut request = SearchRequest::new("test", Query::match_all());
+    request.size = 7;
+    request.sort = vec![SortSpec::field("rank").with_order(SortOrder::Desc)];
+    let groups = [
+        SearchGroup {
+            segments: 0..split,
+            request: request.clone(),
+        },
+        SearchGroup {
+            segments: split..segments.len(),
+            request,
+        },
+    ];
+
+    let whole = coord
+        .search_groups(
+            &segments,
+            &groups,
+            &analyzers,
+            &sec,
+            CancellationToken::new(),
+            false,
+        )
+        .expect("search");
+    let (answer, state) = coord
+        .query(
+            &segments,
+            &groups,
+            &analyzers,
+            &sec,
+            CancellationToken::new(),
+            false,
+        )
+        .expect("query");
+    assert_eq!(answer.total_hits, whole.total_hits);
+    assert!(answer.hits.iter().any(|hit| hit.doc.group == 1));
+    let hits = coord
+        .fetch(
+            &segments,
+            &groups,
+            &state,
+            answer.hits,
+            &analyzers,
+            &sec,
+            false,
+        )
+        .expect("fetch");
+    assert_eq!(hits, whole.hits);
 }

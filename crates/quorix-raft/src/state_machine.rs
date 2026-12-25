@@ -22,7 +22,7 @@ use futures_core::Stream;
 use openraft::storage::{EntryResponder, RaftSnapshotBuilder, RaftStateMachine};
 use openraft::type_config::alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf};
 use openraft::{EntryPayload, OptionalSend};
-use quorix_common::{ClusterState, ClusterStateDelta, IndexUuid, QuorixError};
+use quorix_common::{ClusterState, ClusterStateDelta, IndexUuid, PLACEMENT_VERSION, QuorixError};
 use quorix_storage::StorageIo;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, watch};
@@ -82,7 +82,45 @@ impl SnapshotPayload {
     }
 }
 
+fn placement_version_refusal(version: u32) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "the cluster state has placement version [{version}], this node knows up to [{PLACEMENT_VERSION}]; start it with the version the cluster runs"
+        ),
+    )
+}
+
+/// Refuses a replicated `SetPlacementVersion` above what this build knows before it can touch
+/// `last_applied_log` or any later entry.
+fn check_delta_placement_version(payload: &[u8]) -> io::Result<()> {
+    if let Ok(ClusterStateDelta::SetPlacementVersion { version, .. }) =
+        serde_json::from_slice::<ClusterStateDelta>(payload)
+        && version > PLACEMENT_VERSION
+    {
+        return Err(placement_version_refusal(version));
+    }
+    Ok(())
+}
+
+/// Reads a snapshot, and refuses one of a later version: this build would compute other states
+/// from the same log.
 fn decode_snapshot_any(bytes: &[u8]) -> io::Result<(SnapshotPayload, Option<SnapshotStreamStats>)> {
+    let decoded = decode_snapshot_bytes(bytes)?;
+    let version = decoded
+        .0
+        .cluster_state
+        .as_ref()
+        .map_or(0, |state| state.placement_version);
+    if version > PLACEMENT_VERSION {
+        return Err(placement_version_refusal(version));
+    }
+    Ok(decoded)
+}
+
+fn decode_snapshot_bytes(
+    bytes: &[u8],
+) -> io::Result<(SnapshotPayload, Option<SnapshotStreamStats>)> {
     if is_chunked_snapshot(bytes) {
         let (decoded, stats) =
             SnapshotChunkReceiver::decode_framed_stream(bytes, SnapshotStreamConfig::default())?;
@@ -294,6 +332,12 @@ impl<S: StorageIo> QuorixRaftStateMachine<S> {
         self.inner.lock().await.data.get(key).cloned()
     }
 
+    /// Index of the last log entry this node has applied; a snapshot built from here on holds it.
+    pub async fn applied_index(&self) -> u64 {
+        let guard = self.inner.lock().await;
+        guard.last_applied_log.as_ref().map_or(0, |id| id.index)
+    }
+
     /// Returns a cloned snapshot of all applied key/value entries.
     pub async fn all_entries(&self) -> BTreeMap<String, Vec<u8>> {
         self.inner.lock().await.data.clone()
@@ -374,6 +418,12 @@ impl<S: StorageIo> RaftStateMachine<QuorixRaftTypeConfig> for QuorixRaftStateMac
         let mut guard = self.inner.lock().await;
         while let Some(item) = poll_fn(|cx| Pin::new(&mut entries).poll_next(cx)).await {
             let (entry, responder) = item?;
+            // Fail closed before advancing `last_applied_log`, `version` or applying later entries.
+            if let EntryPayload::Normal(RaftCommand::RawMetadata { op, payload }) = &entry.payload
+                && op == CLUSTER_STATE_DELTA_OP
+            {
+                check_delta_placement_version(payload)?;
+            }
             guard.last_applied_log = Some(entry.log_id);
             self.touch_leader_contact();
 
@@ -405,7 +455,8 @@ impl<S: StorageIo> RaftStateMachine<QuorixRaftTypeConfig> for QuorixRaftStateMac
                         RaftCommand::RawMetadata { op, payload }
                             if op == CLUSTER_STATE_DELTA_OP =>
                         {
-                            let reply = self.apply_cluster_state_delta(&mut guard.state, &payload);
+                            let reply =
+                                self.apply_cluster_state_delta(&mut guard.state, &payload)?;
                             RaftCommandResponse {
                                 version: guard.version,
                                 applied_key: Some(op),
@@ -639,22 +690,28 @@ fn encode_reply(reply: &RaftDeltaReply) -> io::Result<Vec<u8>> {
 
 impl<S: StorageIo> QuorixRaftStateMachine<S> {
     /// Applies one replicated delta. A payload that does not decode, or a delta that is
-    /// rejected, becomes the same error reply on every replica and never stops the state machine.
+    /// rejected, becomes the same error reply on every replica and never stops the state machine,
+    /// except an unsupported `SetPlacementVersion`, which fails closed.
     fn apply_cluster_state_delta(
         &self,
         state: &mut ClusterState,
         payload: &[u8],
-    ) -> RaftDeltaReply {
+    ) -> io::Result<RaftDeltaReply> {
         let delta: ClusterStateDelta = match serde_json::from_slice(payload) {
             Ok(delta) => delta,
             Err(err) => {
-                return RaftDeltaReply::from_error(&QuorixError::IllegalArgument {
+                return Ok(RaftDeltaReply::from_error(&QuorixError::IllegalArgument {
                     reason: format!("invalid ClusterStateDelta payload: {err}"),
-                });
+                }));
             }
         };
+        if let ClusterStateDelta::SetPlacementVersion { version, .. } = &delta
+            && *version > PLACEMENT_VERSION
+        {
+            return Err(placement_version_refusal(*version));
+        }
         let prev_epoch = state.security_epoch;
-        match state.apply_delta_pure(delta) {
+        Ok(match state.apply_delta_pure(delta) {
             Ok(transition) => {
                 if transition.mutated {
                     *state = transition.next_state;
@@ -663,7 +720,7 @@ impl<S: StorageIo> QuorixRaftStateMachine<S> {
                 RaftDeltaReply::Ok(transition.outcome)
             }
             Err(err) => RaftDeltaReply::from_error(&err),
-        }
+        })
     }
 
     fn apply_cluster_version(&self, state: &mut ClusterState, payload: &[u8]) -> RaftDeltaReply {
@@ -693,5 +750,98 @@ impl<S: StorageIo> QuorixRaftStateMachine<S> {
             security_epoch: state.security_epoch,
             rejected_groups: Vec::new(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::task::{Context, Poll};
+
+    use openraft::type_config::alias::{EntryOf, LeaderIdOf};
+    use openraft::vote::RaftLeaderId;
+    use quorix_storage::SimStorageIo;
+
+    use super::*;
+
+    struct VecStream(VecDeque<Result<EntryResponder<QuorixRaftTypeConfig>, io::Error>>);
+
+    impl Stream for VecStream {
+        type Item = Result<EntryResponder<QuorixRaftTypeConfig>, io::Error>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Ready(self.0.pop_front())
+        }
+    }
+
+    fn log_id(index: u64) -> QLogId {
+        QLogId::new(
+            LeaderIdOf::<QuorixRaftTypeConfig>::new(1, 1).to_committed(),
+            index,
+        )
+    }
+
+    fn put_entry(index: u64, key: &str) -> EntryResponder<QuorixRaftTypeConfig> {
+        (
+            EntryOf::<QuorixRaftTypeConfig> {
+                log_id: log_id(index),
+                payload: EntryPayload::Normal(RaftCommand::Put {
+                    key: key.to_owned(),
+                    value: vec![1],
+                }),
+            },
+            None,
+        )
+    }
+
+    fn placement_entry(index: u64, version: u32) -> EntryResponder<QuorixRaftTypeConfig> {
+        let payload = serde_json::to_vec(&ClusterStateDelta::SetPlacementVersion {
+            version,
+            nodes: Vec::new(),
+        })
+        .expect("serialize delta");
+        (
+            EntryOf::<QuorixRaftTypeConfig> {
+                log_id: log_id(index),
+                payload: EntryPayload::Normal(RaftCommand::RawMetadata {
+                    op: CLUSTER_STATE_DELTA_OP.to_owned(),
+                    payload,
+                }),
+            },
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn unknown_placement_version_in_log_stops_before_advancing_or_applying_later_entries() {
+        let storage = Arc::new(SimStorageIo::new());
+        let dir = PathBuf::from("/sm-placement");
+        storage.create_dir_all(&dir).expect("dir");
+        let mut sm = QuorixRaftStateMachine::open(storage, dir)
+            .await
+            .expect("open");
+        let entries = VecStream(VecDeque::from([
+            Ok(put_entry(1, "before")),
+            Ok(placement_entry(2, PLACEMENT_VERSION + 1)),
+            Ok(put_entry(3, "after")),
+        ]));
+        let err = sm.apply(entries).await.expect_err("must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            err.to_string(),
+            placement_version_refusal(PLACEMENT_VERSION + 1).to_string()
+        );
+        assert_eq!(sm.applied_index().await, 1);
+        assert!(sm.get("before").await.is_some());
+        assert!(sm.get("after").await.is_none());
+
+        // An upgraded binary replaying from index 2 applies the version and later entries cleanly.
+        let retry = VecStream(VecDeque::from([
+            Ok(placement_entry(2, PLACEMENT_VERSION)),
+            Ok(put_entry(3, "after")),
+        ]));
+        sm.apply(retry).await.expect("replays after upgrade");
+        assert_eq!(sm.applied_index().await, 3);
+        assert!(sm.get("after").await.is_some());
     }
 }

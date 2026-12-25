@@ -881,9 +881,9 @@ fn lambdas_method_refs_helpers_and_try_catch_finally_typecheck() {
         Some(TypedStmt::Try { .. })
     ));
     assert_compile_error(
-        "try { return 1; } catch (RuntimeException e) { return 0; }",
+        "try { return 1; } catch (ThreadDeath e) { return 0; }",
         ScriptContext::Score,
-        &["RuntimeException", "allowlist"],
+        &["ThreadDeath", "allowlist"],
     );
     assert_compile_error(
         "throw 'not-an-exception';",

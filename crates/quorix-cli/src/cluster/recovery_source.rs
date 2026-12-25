@@ -15,7 +15,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant as StdInstant};
 
 use quorix_common::{
-    ClusterStateDelta, IndexUuid, NodeId, OsRng, QuorixError, QuorixResult, ReplicationFault,
+    ClusterState, ClusterStateDelta, IndexUuid, NodeId, OsRng, QuorixError, QuorixResult,
+    ReplicationFault,
 };
 use quorix_http::{RecoverySource, SingleNodeEngine};
 use tokio::time::{Instant, timeout_at};
@@ -324,7 +325,7 @@ pub(super) async fn wait_for_writes_before(
 }
 
 /// Waits until no write at all is in flight (new ones are kept out by the caller).
-async fn wait_for_no_writes(tracker: &ShardTracker, deadline: Instant) -> bool {
+pub(super) async fn wait_for_no_writes(tracker: &ShardTracker, deadline: Instant) -> bool {
     let mut changes = tracker.subscribe();
     loop {
         if tracker.writes_in_flight() == 0 {
@@ -335,6 +336,16 @@ async fn wait_for_no_writes(tracker: &ShardTracker, deadline: Instant) -> bool {
             Ok(Err(_)) | Err(_) => return false,
         }
     }
+}
+
+/// The listing of the recovering copy of `target` that a `CopyStarted` reports for.
+pub(super) fn recovery_id_of(
+    state: &ClusterState,
+    index: &IndexUuid,
+    target: &NodeId,
+) -> Option<u64> {
+    let meta = state.index_by_uuid(index)?;
+    meta.allocation.recovery_ids.get(target).copied()
 }
 
 /// Runs `commit`, the proposal of `CopyStarted` for `target`, while writes are blocked, and
@@ -353,7 +364,14 @@ async fn commit_join(
     if !tracker.begin_join(target, term) {
         return Err(not_primary(tracker.name()));
     }
-    commit.await?;
+    if let Err(err) = commit.await {
+        // Only a definite refusal guarantees the proposal cannot commit; unknown outcomes keep
+        // `target` in `joining` so writes and checkpoints stay guarded.
+        if matches!(err, QuorixError::VersionConflict { .. }) {
+            tracker.end_join(target, term);
+        }
+        return Err(err);
+    }
     let mut changes = tracker.subscribe();
     while tracker.awaits_join(target, term) {
         if !matches!(timeout_at(limit, changes.changed()).await, Ok(Ok(()))) {
@@ -657,6 +675,7 @@ impl RecoveryService {
             index_uuid: live.uuid,
             node_id: live.target.clone(),
             primary_term: live.term,
+            recovery_id: recovery_id_of(&self.core.state(), &live.uuid, &live.target),
         };
         let timeout = deadline
             .saturating_duration_since(Instant::now())
@@ -735,6 +754,7 @@ mod tests {
             primary: Some(node("a")),
             in_sync: vec![node("a")],
             recovering: vec![node("b")],
+            ..IndexAllocation::default()
         };
         tracker.apply_state(&allocation, 1);
         tracker
@@ -824,6 +844,7 @@ mod tests {
             primary: Some(node("a")),
             in_sync: vec![node("a"), node("b")],
             recovering: Vec::new(),
+            ..IndexAllocation::default()
         };
         tracker.apply_state(&synced, 2);
         assert_eq!(sources.touch(&id, now).err(), Some(Gone::Invalid));
@@ -943,6 +964,7 @@ mod tests {
             primary: Some(node("a")),
             in_sync: vec![node("a"), node("b")],
             recovering: Vec::new(),
+            ..IndexAllocation::default()
         }
     }
 
@@ -1033,5 +1055,28 @@ mod tests {
         let never = async { panic!("nothing is proposed") };
         let result = commit_join(&tracker, &node("b"), 1, block, far(), never).await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_version_conflict_clears_joining_and_lets_the_global_checkpoint_rise() {
+        let tracker = active_tracker(uuid());
+        tracker.add_recovering_target(&node("b")).expect("added");
+        tracker.record_checkpoint(&node("b"), 11);
+        let block = tracker.block_writes();
+        let refused = async {
+            // While the proposal is active, `b` holds the global checkpoint at 11.
+            tracker.record_primary_checkpoint(12);
+            assert_eq!(tracker.global_checkpoint(), 11);
+            Err(QuorixError::VersionConflict {
+                index: "idx".to_owned(),
+                index_uuid: None,
+                shard: None,
+                reason: "stale recovery id".to_owned(),
+            })
+        };
+        let result = commit_join(&tracker, &node("b"), 2, block, far(), refused).await;
+        assert!(matches!(result, Err(QuorixError::VersionConflict { .. })));
+        assert!(tracker.targets().joining.is_empty());
+        assert_eq!(tracker.global_checkpoint(), 12);
     }
 }

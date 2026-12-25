@@ -198,7 +198,7 @@ pub fn estimate_cost(query: &Query, stats: &dyn QueryCostStats) -> u64 {
             .fold(0_u64, |acc, c| acc.saturating_add(estimate_cost(c, stats)))
             .min(max_doc),
         Query::FunctionScore(q) => estimate_cost(&q.query, stats),
-        Query::Script(_) => max_doc,
+        Query::Script(_) | Query::Sltr(_) => max_doc,
         Query::ScriptScore(q) => estimate_cost(&q.query, stats),
         // Phrase queries require Section 3 position decoding, so assign a higher cost than
         // cheap term/range filters to ensure CBO schedules cheap filters first for two-phase pruning.

@@ -554,3 +554,43 @@ fn joining_agg_result_shapes_and_empty_subaggs() {
     assert_eq!(parsed["k"]["doc_count"], 0);
     assert_eq!(parsed["p"]["doc_count"], 0);
 }
+
+#[test]
+fn joined_buckets_of_several_nodes_are_those_of_one_node() {
+    let nested = |seed| {
+        build_segment(
+            seed,
+            &nested_docs(),
+            Some(&[(0, 2), (3, 4), (5, 5)]),
+            &[],
+            &[],
+            None,
+        )
+    };
+    crate::partial_aggs::assert_same_results_for(
+        r#"{ "comments": { "nested": { "path": "comments" }, "aggs": {
+            "avg": { "avg": { "field": "price" } },
+            "tags": { "terms": { "field": "comments.tag" } },
+            "back": { "reverse_nested": {}, "aggs": { "max": { "max": { "field": "price" } } } } } } }"#,
+        &[nested(1), nested(2), nested(3)],
+        &SecurityContext::unrestricted(),
+    );
+    let joined = |seed| {
+        build_segment(
+            seed,
+            &join_docs(),
+            Some(&[(0, 2), (3, 4), (5, 5)]),
+            &[],
+            &[],
+            None,
+        )
+    };
+    crate::partial_aggs::assert_same_results_for(
+        r#"{ "kids": { "children": { "type": "answer" }, "aggs": {
+                "avg": { "avg": { "field": "price" } },
+                "parents": { "parent": { "type": "answer" }, "aggs": { "max": { "max": { "field": "price" } } } } } },
+            "parents": { "parent": { "type": "answer" }, "aggs": { "min": { "min": { "field": "price" } } } } }"#,
+        &[joined(1), joined(2), joined(3)],
+        &SecurityContext::unrestricted(),
+    );
+}

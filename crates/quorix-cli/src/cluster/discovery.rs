@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use quorix_common::{ClusterNode, ClusterStateDelta, NodeId};
+use quorix_common::{ClusterNode, ClusterState, ClusterStateDelta, NodeId};
 use quorix_raft::QuorixRaftNode;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -55,6 +55,22 @@ pub fn missing_initial<'a>(initial: &'a [String], known: &BTreeSet<&str>) -> Vec
         .map(String::as_str)
         .filter(|name| !known.contains(name))
         .collect()
+}
+
+/// Initial Raft members for founding: while standalone metadata is still untaken, only the
+/// founder enters Raft so empty peers cannot join and take primary placement before adoption.
+fn founding_members(
+    me: &ClusterNode,
+    discovered: BTreeMap<u64, QuorixRaftNode>,
+    adopt_first: bool,
+) -> BTreeMap<u64, QuorixRaftNode> {
+    if adopt_first {
+        return BTreeMap::from([(
+            me.raft_id,
+            QuorixRaftNode::new(me.raft_id, me.data_addr.clone(), me.control_addr.clone()),
+        )]);
+    }
+    discovered
 }
 
 /// Starts discovery; the task ends with shutdown. It first brings the node into a cluster, then
@@ -203,6 +219,11 @@ async fn founding(core: &Arc<ClusterCore>, probe: &Probe, round: u64) -> Step {
         );
         return Step::Retry;
     }
+    let members = founding_members(
+        &me,
+        members,
+        takeover::has_untaken_metadata(&core.state_dir),
+    );
     if let Err(err) = core.raft.raft().initialize(members).await {
         // Another start of the same founder may have won; a cluster that exists is fine.
         if !core.has_cluster() {
@@ -402,6 +423,7 @@ async fn keep_membership(core: &Arc<ClusterCore>, shutdown: &mut watch::Receiver
         }
         if core.is_leader() {
             name_cluster(core).await;
+            raise_placement_version(core).await;
         }
         let mine = core.describe();
         let state = core.state();
@@ -459,6 +481,43 @@ async fn keep_membership(core: &Arc<ClusterCore>, shutdown: &mut watch::Receiver
     }
 }
 
+/// The placement version the cluster can be raised to: the highest one that every node it
+/// knows, also the ones that are down, has said it supports, when that is above the current one.
+fn next_placement_version(state: &ClusterState) -> Option<u32> {
+    state
+        .nodes
+        .values()
+        .map(|node| node.placement_version)
+        .min()
+        .filter(|lowest| *lowest > state.placement_version)
+}
+
+/// Raises the placement version of the cluster once every node supports a higher one.
+async fn raise_placement_version(core: &ClusterCore) {
+    // Joins hold this lock, so no node enters between the look at the nodes and the change.
+    let _guard = core.membership_lock.lock().await;
+    let state = core.state();
+    let Some(version) = next_placement_version(&state) else {
+        return;
+    };
+    let delta = ClusterStateDelta::SetPlacementVersion {
+        version,
+        nodes: state.nodes.keys().cloned().collect(),
+    };
+    match commit_delta(core, delta).await {
+        Ok(_) => core.logger.info(
+            "cluster",
+            "placement_version_set",
+            &[("version", &version.to_string())],
+        ),
+        Err(err) => core.logger.warn(
+            "cluster",
+            "placement_version_failed",
+            &[("error", &err.to_string())],
+        ),
+    }
+}
+
 /// `true` when this node is the founder, still holds standalone metadata, and a leader exists
 /// that can commit it.
 fn adoption_due(core: &ClusterCore) -> bool {
@@ -482,11 +541,42 @@ pub fn same_description(a: &ClusterNode, b: &ClusterNode) -> bool {
         && a.roles == b.roles
         && a.version == b.version
         && a.attributes == b.attributes
+        && a.placement_version == b.placement_version
+        && a.process_id == b.process_id
 }
 
 #[cfg(test)]
 mod tests {
+    use quorix_common::IndexUuid;
+
     use super::*;
+
+    #[test]
+    fn the_placement_version_follows_the_node_that_knows_the_lowest_one() {
+        let mut state = ClusterState::empty(IndexUuid::from_bytes([1; 16]), "c");
+        assert_eq!(next_placement_version(&state), None);
+        for (name, version) in [("a", 2), ("b", 1)] {
+            let node = ClusterNode {
+                id: NodeId::new(name).expect("id"),
+                raft_id: u64::from(version),
+                name: name.to_owned(),
+                control_addr: format!("{name}:9301"),
+                data_addr: format!("{name}:9300"),
+                http_addr: format!("{name}:9200"),
+                roles: vec!["cluster_manager".to_owned()],
+                version: "1".to_owned(),
+                attributes: Default::default(),
+                present: true,
+                placement_version: version,
+                process_id: String::new(),
+            };
+            let delta = ClusterStateDelta::NodeJoined { node };
+            state = state.apply_delta_pure(delta).expect("joins").next_state;
+        }
+        assert_eq!(next_placement_version(&state), Some(1));
+        state.placement_version = 1;
+        assert_eq!(next_placement_version(&state), None);
+    }
 
     #[test]
     fn founder_is_the_smallest_initial_name() {
@@ -504,5 +594,32 @@ mod tests {
         let names = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
         let known: BTreeSet<&str> = ["a", "c"].into_iter().collect();
         assert_eq!(missing_initial(&names, &known), vec!["b"]);
+    }
+
+    #[test]
+    fn founding_members_keeps_only_founder_when_adopting_metadata() {
+        let me = ClusterNode {
+            id: NodeId::new("a").expect("id"),
+            raft_id: 1,
+            name: "a".to_owned(),
+            control_addr: "a:9301".to_owned(),
+            data_addr: "a:9300".to_owned(),
+            http_addr: "a:9200".to_owned(),
+            roles: vec!["cluster_manager".to_owned(), "data".to_owned()],
+            version: "1".to_owned(),
+            attributes: Default::default(),
+            present: true,
+            placement_version: 1,
+            process_id: String::new(),
+        };
+        let discovered = BTreeMap::from([
+            (1, QuorixRaftNode::new(1, "a:9300", "a:9301")),
+            (2, QuorixRaftNode::new(2, "b:9300", "b:9301")),
+            (3, QuorixRaftNode::new(3, "c:9300", "c:9301")),
+        ]);
+        let solo = founding_members(&me, discovered.clone(), true);
+        assert_eq!(solo.keys().copied().collect::<Vec<_>>(), vec![1]);
+        let all = founding_members(&me, discovered, false);
+        assert_eq!(all.keys().copied().collect::<Vec<_>>(), vec![1, 2, 3]);
     }
 }

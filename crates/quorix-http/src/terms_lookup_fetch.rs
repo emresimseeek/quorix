@@ -52,6 +52,36 @@ fn extract_at(value: &Value, path: &[&str], out: &mut Vec<TermValue>) {
     }
 }
 
+fn term_value_to_json(value: TermValue) -> Value {
+    match value {
+        TermValue::String(s) => Value::String(s),
+        TermValue::Bool(b) => Value::Bool(b),
+        TermValue::Int(i) => Value::from(i),
+        TermValue::Uint(u) => Value::from(u),
+        TermValue::Float(f) => serde_json::Number::from_f64(f).map_or(Value::Null, Value::Number),
+    }
+}
+
+/// Extracts scalar values at dotted `path` from a JSON `_source` document as JSON values.
+#[must_use]
+pub fn extract_terms_json(source: &[u8], path: &str) -> Vec<Value> {
+    let mut values = Vec::new();
+    values_from_source(source, path, &mut values);
+    values.into_iter().map(term_value_to_json).collect()
+}
+
+/// Decodes a base64 roaring bitmap `terms` lookup value into JSON scalar values.
+///
+/// # Errors
+///
+/// Returns an error if the bitmap cannot be decoded.
+pub fn decode_terms_bitmap(encoded: &str) -> QuorixResult<Vec<Value>> {
+    Ok(quorix_query::terms_lookup::decode_bitmap(encoded)?
+        .into_iter()
+        .map(term_value_to_json)
+        .collect())
+}
+
 fn values_from_source(source: &[u8], path: &str, out: &mut Vec<TermValue>) {
     if let Ok(doc) = serde_json::from_slice::<Value>(source) {
         let parts: Vec<&str> = path.split('.').collect();

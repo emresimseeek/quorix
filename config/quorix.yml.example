@@ -80,3 +80,14 @@ cluster.routing.allocation.disk.watermark.flood_stage: "95%"
 # reindex.remote.allowlist: ["old-cluster.example.net:9200"]
 # reindex.ssl.certificate_authorities: /etc/quorix/tls/old-cluster-ca.pem
 # reindex.ssl.verification_mode: full
+
+# Cross-cluster search (CCS) over HTTP(S). Runtime addresses set through PUT /_cluster/settings
+# are denied unless matched by cluster.remote.allowlist (host:port, * wildcard; all-* is refused).
+# Credentials are read only from this file or the environment, never from cluster settings.
+# cluster.remote.allowlist: ["remote.example.net:9200"]
+# cluster.remote.ssl.certificate_authorities: /etc/quorix/tls/remote-cluster-ca.pem
+# cluster.remote.ssl.verification_mode: full
+# cluster.remote.east.seeds: ["https://remote.example.net:9200"]
+# cluster.remote.east.skip_unavailable: false
+# cluster.remote.east.username: ccs_reader
+# cluster.remote.east.password: change-me

@@ -163,6 +163,18 @@ async fn handle_result(
     health: &mut Health,
 ) {
     let retry_count = core.settings.follower_check.retry_count;
+    // A node that was put back to a version without the placement version of the cluster
+    // would compute other allocations; it is treated like a node that does not answer.
+    let needed = core.state().placement_version;
+    let result = match result {
+        PingResult::Alive(described) if described.placement_version < needed => {
+            PingResult::Failed {
+                unreachable: true,
+                reason: format!("it runs a version without placement version [{needed}]"),
+            }
+        }
+        other => other,
+    };
     match result {
         PingResult::Alive(described) => {
             health.failures = 0;
@@ -177,6 +189,13 @@ async fn handle_result(
                 let delta = ClusterStateDelta::NodeJoined { node: *described };
                 if let Err(err) = commit_delta(core, delta).await {
                     log_failure(core, "node_rejoin_failed", node, &err);
+                }
+            } else if described.placement_version > node.placement_version {
+                // A snapshot of a 1.0.0 node drops the version of a node, and the node itself
+                // sees nothing to announce; the leader learns it from the answer to its ping.
+                let delta = ClusterStateDelta::NodeJoined { node: *described };
+                if let Err(err) = commit_delta(core, delta).await {
+                    log_failure(core, "node_version_failed", node, &err);
                 }
             }
         }

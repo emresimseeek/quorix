@@ -108,6 +108,7 @@ mod tests {
             primary: Some(node("a")),
             in_sync: vec![node("a"), node("b")],
             recovering: vec![node("c")],
+            ..IndexAllocation::default()
         };
         tracker.apply_state(&alloc, 5);
         tracker.activate(2, &alloc, 5, 9, -1).expect("activate");

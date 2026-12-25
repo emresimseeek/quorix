@@ -179,8 +179,10 @@ where
     if workers == 0 {
         return Vec::new();
     }
+    let moment = crate::moment::fixed();
     let invoke = |worker_idx: usize| -> QuorixResult<T> {
-        match catch_unwind(AssertUnwindSafe(|| f(worker_idx))) {
+        let work = || crate::moment::at(moment, || f(worker_idx));
+        match catch_unwind(AssertUnwindSafe(work)) {
             Ok(res) => res,
             Err(_) => Err(QuorixError::Internal {
                 reason: format!("parallel query worker {worker_idx} panicked"),

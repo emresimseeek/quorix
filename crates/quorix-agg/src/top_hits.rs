@@ -17,9 +17,9 @@ use sonic_rs::parser::Parser;
 use sonic_rs::reader::Reader as _;
 
 use crate::ast::{
-    RawJsonSource, TopHitEntry, TopHitsHitsBlock, TopHitsResult, TopHitsSourceSpec, TopHitsSpec,
-    TopHitsTotal, TopMetricEntry, TopMetricsResult, TopMetricsSpec, TopSortMissing, TopSortOrder,
-    TopSortSpec, TopValue,
+    BucketKey, RawJsonSource, TopHitEntry, TopHitsHitsBlock, TopHitsResult, TopHitsSourceSpec,
+    TopHitsSpec, TopHitsTotal, TopMetricEntry, TopMetricsResult, TopMetricsSpec, TopSortMissing,
+    TopSortOrder, TopSortSpec, TopValue,
 };
 use crate::traits::{AggContext, AggMemoryTracker};
 
@@ -96,6 +96,217 @@ impl SortKey {
             _ => Ordering::Equal,
         }
     }
+}
+
+impl From<SortKey> for Option<BucketKey> {
+    fn from(key: SortKey) -> Self {
+        Some(match key {
+            SortKey::Missing => return None,
+            SortKey::Bool(v) => BucketKey::Bool(v),
+            SortKey::I64(v) => BucketKey::Integer(v),
+            SortKey::U64(v) => BucketKey::Unsigned(v),
+            SortKey::F64(v) => BucketKey::Float(v),
+            SortKey::String(v) => BucketKey::String(v),
+        })
+    }
+}
+
+impl From<Option<BucketKey>> for SortKey {
+    fn from(key: Option<BucketKey>) -> Self {
+        match key {
+            None => Self::Missing,
+            Some(BucketKey::Bool(v)) => Self::Bool(v),
+            Some(BucketKey::Integer(v)) => Self::I64(v),
+            Some(BucketKey::Unsigned(v)) => Self::U64(v),
+            Some(BucketKey::Float(v)) => Self::F64(v),
+            Some(BucketKey::String(v)) => Self::String(v),
+        }
+    }
+}
+
+/// A row of a `top_hits` or `top_metrics` on its way to the node that merges it. The metrics of
+/// a `top_metrics` are the `fields` of the hit.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SentRow {
+    /// What the rows are sorted by.
+    pub(crate) keys: Vec<Option<BucketKey>>,
+    /// The hit without its sort values, which follow from the keys.
+    pub(crate) hit: TopHitEntry,
+}
+
+/// The sort of a `top_hits`, or of a `top_metrics` with the sort `without`.
+fn sort_or(sort: &[TopSortSpec], without: TopSortSpec) -> Vec<TopSortSpec> {
+    if sort.is_empty() {
+        vec![without]
+    } else {
+        sort.to_vec()
+    }
+}
+
+/// The best `limit` of `rows`; of equal ones the earlier comes first.
+fn best_rows(mut rows: Vec<SentRow>, sort: &[TopSortSpec], limit: usize) -> Vec<SentRow> {
+    rows.sort_by_cached_key(|row| RowRank {
+        keys: row.keys.iter().cloned().map(SortKey::from).collect(),
+        sort,
+    });
+    rows.truncate(limit);
+    rows
+}
+
+struct RowRank<'a> {
+    keys: Vec<SortKey>,
+    sort: &'a [TopSortSpec],
+}
+
+impl Ord for RowRank<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.keys
+            .iter()
+            .zip(&other.keys)
+            .zip(self.sort)
+            .map(|((a, b), spec)| compare_sort_key(a, b, spec))
+            .find(|ord| ord.is_ne())
+            .unwrap_or(Ordering::Equal)
+    }
+}
+
+impl PartialOrd for RowRank<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for RowRank<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for RowRank<'_> {}
+
+/// The rows of several parts that a `top_hits` needs.
+pub(crate) fn merge_hits(spec: &TopHitsSpec, rows: Vec<SentRow>) -> Vec<SentRow> {
+    let sort = sort_or(&spec.sort, TopSortSpec::new("_score", TopSortOrder::Desc));
+    best_rows(rows, &sort, spec.from.saturating_add(spec.size))
+}
+
+/// The rows of several parts that a `top_metrics` needs.
+pub(crate) fn merge_metric_rows(spec: &TopMetricsSpec, rows: Vec<SentRow>) -> Vec<SentRow> {
+    let sort = sort_or(&spec.sort, TopSortSpec::new("_doc", TopSortOrder::Asc));
+    best_rows(rows, &sort, spec.size)
+}
+
+fn shown_sort(keys: Vec<Option<BucketKey>>) -> Vec<TopValue> {
+    keys.into_iter()
+        .map(|key| SortKey::from(key).into_top_value())
+        .collect()
+}
+
+/// The result of a `top_hits` over `total` documents from its merged rows.
+pub(crate) fn hits_of_rows(
+    spec: &TopHitsSpec,
+    total: u64,
+    max_score: Option<f64>,
+    rows: Vec<SentRow>,
+) -> TopHitsResult {
+    let ranked_by_score = ranks_by_score(&spec.sort);
+    let hits = rows
+        .into_iter()
+        .skip(spec.from)
+        .take(spec.size)
+        .map(|row| TopHitEntry {
+            sort: if ranked_by_score {
+                Vec::new()
+            } else {
+                shown_sort(row.keys)
+            },
+            ..row.hit
+        })
+        .collect();
+    TopHitsResult {
+        hits: TopHitsHitsBlock {
+            total: TopHitsTotal {
+                value: total,
+                relation: "eq".to_owned(),
+            },
+            max_score,
+            hits,
+        },
+    }
+}
+
+/// The result of a `top_metrics` from its merged rows.
+pub(crate) fn metrics_of_rows(rows: Vec<SentRow>) -> TopMetricsResult {
+    let top = rows
+        .into_iter()
+        .map(|row| TopMetricEntry {
+            sort: shown_sort(row.keys),
+            metrics: row
+                .hit
+                .fields
+                .into_iter()
+                .map(|(name, values)| (name, values.into_iter().next().unwrap_or(TopValue::Null)))
+                .collect(),
+        })
+        .collect();
+    TopMetricsResult { top }
+}
+
+/// The rows to send for the hits with these `keys`.
+pub(crate) fn rows_of_hits(
+    keys: Vec<Vec<Option<BucketKey>>>,
+    result: &TopHitsResult,
+) -> Vec<SentRow> {
+    keys.into_iter()
+        .zip(&result.hits.hits)
+        .map(|(keys, hit)| SentRow {
+            keys,
+            hit: TopHitEntry {
+                sort: Vec::new(),
+                ..hit.clone()
+            },
+        })
+        .collect()
+}
+
+/// The rows to send for the metrics with these `keys`.
+pub(crate) fn rows_of_metrics(
+    keys: Vec<Vec<Option<BucketKey>>>,
+    result: &TopMetricsResult,
+) -> Vec<SentRow> {
+    keys.into_iter()
+        .zip(&result.top)
+        .map(|(keys, entry)| SentRow {
+            keys,
+            hit: TopHitEntry {
+                index: None,
+                id: String::new(),
+                score: None,
+                version: None,
+                seq_no: None,
+                primary_term: None,
+                routing: None,
+                source: None,
+                fields: entry
+                    .metrics
+                    .iter()
+                    .map(|(name, value)| (name.clone(), vec![value.clone()]))
+                    .collect(),
+                sort: Vec::new(),
+                nested: None,
+            },
+        })
+        .collect()
+}
+
+/// The sort keys of the collected candidates, the best one first.
+fn ranked_keys(heap: &BinaryHeap<RankedCandidate>) -> Vec<Vec<Option<BucketKey>>> {
+    let mut ranked: Vec<&RankedCandidate> = heap.iter().collect();
+    ranked.sort();
+    ranked
+        .into_iter()
+        .map(|c| c.sort_keys.iter().cloned().map(Into::into).collect())
+        .collect()
 }
 
 /// Compares two sort keys under `(order, missing)`.
@@ -697,6 +908,11 @@ impl TopHitsCollector {
         Ok(())
     }
 
+    /// The sort keys of the collected hits, the best one first.
+    pub(crate) fn ranked_keys(&self) -> Vec<Vec<Option<BucketKey>>> {
+        ranked_keys(&self.heap)
+    }
+
     fn heap_bytes(&self) -> u64 {
         self.heap.iter().map(RankedCandidate::estimated_bytes).sum()
     }
@@ -1164,6 +1380,11 @@ impl TopMetricsCollector {
             self.heap.push(cand);
         }
         Ok(())
+    }
+
+    /// The sort keys of the collected rows, the best one first.
+    pub(crate) fn ranked_keys(&self) -> Vec<Vec<Option<BucketKey>>> {
+        ranked_keys(&self.heap)
     }
 
     /// Finalizes `top_metrics` strictly from Doc Values without touching `_source`.

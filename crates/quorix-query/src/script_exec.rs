@@ -1617,26 +1617,41 @@ impl CompiledSearchScript {
             self.promote_tier1();
         }
         let run_tier1 = self.tier1_allowed(provider);
-        let output = if run_tier1 && let Some(ref t1) = self.tier1 {
+        let native = match &self.tier1 {
+            Some(compiled) if run_tier1 => {
+                Some(self.jit.execute(compiled, &mut self.arena, inputs))
+            }
+            _ => None,
+        };
+        // The script met a value whose method only the interpreter has. A run that may have
+        // changed its state or `ctx` before cannot start again.
+        let native = match native {
+            Some(Err(quorix_painless::ScriptError::NotInTier1(_)))
+                if inputs.state.is_none() && inputs.ctx.is_none() =>
+            {
+                self.tier1 = None;
+                None
+            }
+            native => native,
+        };
+        let output = if let Some(result) = native {
             self.used_tier1 = true;
-            self.jit
-                .execute(t1, &mut self.arena, inputs)
-                .map_err(|err| {
-                    // Recover the exact bytecode position on the error path when the call has no
-                    // side effects (no state or ctx map).
-                    if self.arena.error_offset().is_none()
-                        && inputs.state.is_none()
-                        && inputs.ctx.is_none()
-                    {
-                        let _ = self.vm.execute(&self.tier0, &mut self.arena, inputs);
-                    }
-                    runtime_failure(
-                        &err,
-                        &self.original_source,
-                        &self.lang,
-                        self.arena.error_offset(),
-                    )
-                })?
+            result.map_err(|err| {
+                // Recover the exact bytecode position on the error path when the call has no
+                // side effects (no state or ctx map).
+                if self.arena.error_offset().is_none()
+                    && inputs.state.is_none()
+                    && inputs.ctx.is_none()
+                {
+                    let _ = self.vm.execute(&self.tier0, &mut self.arena, inputs);
+                }
+                runtime_failure(
+                    &err,
+                    &self.original_source,
+                    &self.lang,
+                    self.arena.error_offset(),
+                )
+            })?
         } else {
             let output = self
                 .vm

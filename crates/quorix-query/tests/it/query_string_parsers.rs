@@ -8,17 +8,19 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use quorix_analysis::AnalyzerRegistry;
-use quorix_common::{FieldId, FlsPolicy, QuorixError, SecurityContext, SegmentUlid};
+use quorix_common::{
+    DlsFilter, FieldId, FixedBitset, FlsPolicy, QuorixError, SecurityContext, SegmentUlid,
+};
 use quorix_index::{
-    FieldBm25Stats, FieldInfoEntry, FieldInfosProto, IndexOptions, NormsWriter, PositionOccurrence,
-    PositionsSectionWriter, PostingInput, PostingsSectionWriter, QsegReader, QsegSegmentReader,
-    QsegWriter, SectionKind, TermDictSectionWriter, TermMeta, int_to_byte4,
+    DlsBitsetProvider, FieldBm25Stats, FieldInfoEntry, FieldInfosProto, IndexOptions, NormsWriter,
+    PositionOccurrence, PositionsSectionWriter, PostingInput, PostingsSectionWriter, QsegReader,
+    QsegSegmentReader, QsegWriter, SectionKind, TermDictSectionWriter, TermMeta, int_to_byte4,
 };
 use quorix_query::{
     Fuzziness, MatchOperator, MultiMatchType, Query, QueryExecOptions, QueryStringParseOptions,
     RangeBound, RangeValue, ResolvedField, RewriteMode, SimpleQueryStringFlags,
     SimpleQueryStringParseOptions, execute_query_on_segment, expand_query_string_fields,
-    parse_query_dsl, parse_query_string_expr, parse_simple_query_string_flags,
+    parse_query_dsl, parse_query_string, parse_query_string_expr, parse_simple_query_string_flags,
     parse_simple_query_string_infallible, wildcard_match_field,
 };
 
@@ -117,7 +119,23 @@ fn add_text_field(
     }
 }
 
+struct StaticDls(Arc<FixedBitset>);
+
+impl DlsBitsetProvider for StaticDls {
+    fn dls_bitset(
+        &self,
+        _segment_ulid: SegmentUlid,
+        _sec: &SecurityContext,
+    ) -> Option<Arc<FixedBitset>> {
+        Some(Arc::clone(&self.0))
+    }
+}
+
 fn build_test_segment() -> QsegSegmentReader {
+    build_test_segment_with_dls(None)
+}
+
+fn build_test_segment_with_dls(dls: Option<Arc<FixedBitset>>) -> QsegSegmentReader {
     let titles = [
         "Rust search engine",
         "OpenSearch Lucene guide",
@@ -256,7 +274,9 @@ fn build_test_segment() -> QsegSegmentReader {
 
     let (bytes, _) = qseg.into_bytes().expect("into_bytes");
     let reader = Arc::new(QsegReader::open_bytes(bytes).expect("open_bytes"));
-    QsegSegmentReader::from_qseg(reader, None, None).expect("from_qseg")
+    let provider: Option<Arc<dyn DlsBitsetProvider>> =
+        dls.map(|bits| Arc::new(StaticDls(bits)) as Arc<dyn DlsBitsetProvider>);
+    QsegSegmentReader::from_qseg(reader, None, provider).expect("from_qseg")
 }
 
 // ============================================================================
@@ -714,6 +734,74 @@ fn fls_hides_secret_field_from_wildcard_and_execution() {
         .expect("expand title?");
     assert_eq!(expanded_q.len(), 1);
     assert_eq!(expanded_q[0].name, "title1");
+}
+
+#[test]
+fn query_string_bare_star_matches_all_and_respects_fls_dls() {
+    let mut allowed = FixedBitset::new_empty(3);
+    allowed.set(1);
+    let seg = build_test_segment_with_dls(Some(Arc::new(allowed)));
+    let analyzers = AnalyzerRegistry::with_builtins();
+    let sec = SecurityContext::unrestricted()
+        .with_fls(FlsPolicy::Exclude(vec!["secret".to_owned()]))
+        .with_dls(DlsFilter::Predicate {
+            expr_hash: 1,
+            raw_query_json: r#"{"term":{"title":"rust"}}"#.to_owned(),
+            has_user_substitution: false,
+        });
+
+    let Query::QueryString(qs_bare) =
+        parse_query_dsl(r#"{"query_string":{"query":"*"}}"#).expect("parse *")
+    else {
+        panic!("expected query_string");
+    };
+    let parsed_bare = parse_query_string(&qs_bare, &[&seg], &sec, &analyzers).expect("lower *");
+    assert!(matches!(parsed_bare, Query::MatchAll(_)), "{parsed_bare:?}");
+    let res = execute_query_on_segment(
+        &parsed_bare,
+        &seg,
+        &sec,
+        &analyzers,
+        QueryExecOptions::default(),
+    )
+    .expect("exec *");
+    assert_eq!(res.hits.len(), 1);
+    assert_eq!(res.hits[0].doc_id, 1);
+
+    let Query::QueryString(qs_pair) =
+        parse_query_dsl(r#"{"query_string":{"query":"*:*"}}"#).expect("parse *:*")
+    else {
+        panic!("expected query_string");
+    };
+    assert!(matches!(
+        parse_query_string(&qs_pair, &[&seg], &sec, &analyzers).expect("lower *:*"),
+        Query::MatchAll(_)
+    ));
+
+    // A prefix targeting an FLS-hidden field must fail closed to MatchNone, never MatchAll.
+    let Query::QueryString(qs_hidden) =
+        parse_query_dsl(r#"{"query_string":{"query":"secret:*"}}"#).expect("parse secret:*")
+    else {
+        panic!("expected query_string");
+    };
+    let parsed_hidden =
+        parse_query_string(&qs_hidden, &[&seg], &sec, &analyzers).expect("lower secret:*");
+    assert!(
+        matches!(parsed_hidden, Query::MatchNone(_)),
+        "{parsed_hidden:?}"
+    );
+
+    // Explicit `fields` keeps `Exists` semantics.
+    let Query::QueryString(qs_explicit) =
+        parse_query_dsl(r#"{"query_string":{"query":"*","fields":["body"]}}"#)
+            .expect("parse explicit")
+    else {
+        panic!("expected query_string");
+    };
+    assert!(matches!(
+        parse_query_string(&qs_explicit, &[&seg], &sec, &analyzers).expect("lower explicit"),
+        Query::Exists(_)
+    ));
 }
 
 // ============================================================================

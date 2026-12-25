@@ -190,7 +190,7 @@ fn feature_term_candidates(field: &str, feature: Option<&str>) -> Vec<(String, S
 }
 
 /// Finds the term of a feature in `segment`, returning its field id and metadata.
-fn find_feature_term(
+pub(crate) fn find_feature_term(
     segment: &dyn SegmentReader,
     sec: &SecurityContext,
     field: &str,

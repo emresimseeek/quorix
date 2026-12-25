@@ -12,8 +12,8 @@
 
 set -euo pipefail
 
-GLIBC_IMAGE="${1:-ghcr.io/emresimseeek/quorix:1.0.3}"
-STATIC_IMAGE="${2:-ghcr.io/emresimseeek/quorix:1.0.3-static}"
+GLIBC_IMAGE="${1:-ghcr.io/emresimseeek/quorix:1.0.4}"
+STATIC_IMAGE="${2:-ghcr.io/emresimseeek/quorix:1.0.4-static}"
 MAX_GLIBC_MB="${MAX_GLIBC_MB:-290}"
 MAX_STATIC_MB="${MAX_STATIC_MB:-230}"
 MAX_GLIBC_BYTES=$((MAX_GLIBC_MB * 1024 * 1024))

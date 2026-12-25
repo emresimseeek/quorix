@@ -7,6 +7,94 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.4] - 2026-12-25
+
+### Added
+
+- Cross-cluster search over HTTP(S) (`alias:pattern`, wildcard aliases, `-alias:*`, date math preserved): `_search` (with `_clusters`, `skip_unavailable`, `ccs_minimize_roundtrips=true`, `alias:index` in hits, inner hits and `top_hits`, and mergeable aggregations), `_msearch`, `_count`, `_field_caps`, `_resolve/index`, and live connection status in `_remote/info`. Runtime `cluster.remote.*` updates sync into the registry with a closed-by-default `cluster.remote.allowlist`, config/env-only credentials, redirect refusal, response size limits, sanitized remote errors, and `alias:index` caller authorization; `scroll`, PIT, writes, `ccs_minimize_roundtrips=false`, and non-mergeable aggregations over multiple clusters are refused ([#64](https://github.com/emresimseeek/quorix/issues/64)).
+- A scroll and a point in time work over indices on different nodes. A node that is gone fails
+  only its own shards, with `search_context_missing_exception`.
+- Copies of indices are spread over the data nodes instead of staying on the first ones: a node that joins takes its
+  share, and `cluster.routing.allocation.exclude._name` moves every copy off a node.
+- The `move` and `cancel` commands of `POST /_cluster/reroute` move a copy of an index between nodes and stop a move.
+- `cluster.routing.allocation.*` filters, `enable`, rebalance settings, `total_shards_per_node` and
+  `index.auto_expand_replicas` apply to where copies are placed.
+- Learning to rank `sltr` queries (standalone and in `rescore`), `ext.ltr_log`, `derived_expression` and `script_feature` features, `feature_normalizers`, and XGBoost `splits`/`missing_as_zero` models ([#78](https://github.com/emresimseeek/quorix/issues/78)).
+- Searches over indices on different nodes run as a query step and a fetch step: `collapse`,
+  `rescore`, `profile`, `suggest` (term, phrase and completion), asynchronous search and filtered
+  aliases (also in `_count` and `_cat/count`) work there, sort values keep their type, and equal
+  values come in the same order as from one node. A node that fails is reported per shard in
+  `_shards.failures`, and `allow_partial_search_results` applies.
+- Aggregations over indices on different nodes: every kind works, with sub-aggregations and pipelines, and gives the
+  result of one node with all documents, because the nodes send partial results instead of finished ones.
+- Search phase statistics: `phase_took=true` and `indices.search.request` in `_nodes/stats`
+  ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+
+### Changed
+
+- A cluster switches to the new placement of copies when every node runs 1.0.4. After that it cannot go back to 1.0.3
+  or older, only by restoring a snapshot; see `deploy/README.md`.
+
+### Fixed
+
+- Growing a standalone node into a cluster now initializes Raft with only the founder and holds peer joins until its
+  standalone metadata is taken over, refuses takeover if another data node would receive an index primary, and rejects
+  unadoptable data streams before founding ([#110](https://github.com/emresimseeek/quorix/issues/110)).
+- `_update_by_query` with `ctx.op = "delete"` now sends `if_seq_no` and `if_primary_term` on single-node deletes so a
+  document modified between read and delete fails with a version conflict instead of being lost.
+- `_reindex` now resolves a destination multi-index write alias or data stream to its active write index before
+  checking for self-reindex, refusing runs that write into an index they are reading from.
+- `_explain`, `explain: true` and `_validate/query?explain=true` describe a query as OpenSearch does: each clause says
+  whether it matched, functions show their filters, weights and limits, nested and joined queries show the child that
+  scores, and the parts add up to the score of the hit ([#83](https://github.com/emresimseeek/quorix/issues/83)).
+- `field_masking_span` is accepted as an alias for `span_field_masking`, checks field security on both the inner and
+  masked fields, and scores with the collection statistics and norms of the masked field
+  ([#94](https://github.com/emresimseeek/quorix/issues/94)).
+- `doc_count_error_upper_bound` of `terms` and `multi_terms` is `-1` when the order says nothing about the terms that
+  were left out, for example with `_count` ascending ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- `significant_terms` does not count the documents of an index without the field, and `typed_keys` names
+  `significant_text` `sigsterms` ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- `now` in a query, a range or an aggregation stands for the same moment in the whole search.
+- An index none of whose primaries is allocated: a search or a count over it and others counts its
+  shards,
+  `_validate/query` does not count them as successful, and `_analyze`, `_termvectors` and
+  `_explain` answer `no_shard_available_action_exception`.
+- A primary whose process restarted before the cluster noticed kept its term, so a late write sent before the restart
+  could still reach another copy ([#45](https://github.com/emresimseeek/quorix/issues/45)).
+- `_cat/segments`, `_cat/count` and `_upgrade` answer when the indices are on different nodes.
+- `_shards` of `_refresh`, `_flush`, `_forcemerge` and `_cache/clear` counted a copy more than once when several nodes
+  held copies of the index.
+- `_recovery` and `_cat/recovery` show a moved copy as `peer` with its source node instead of `empty_store`.
+- After a node was killed and started again, the first write to it waited about 30 s for the dead connection. Now it
+  fails or succeeds within seconds.
+- A primary that died while a new copy was becoming in sync could leave a failed, unacknowledged write on some copies
+  only.
+- Painless has nearly all classes and methods that OpenSearch allows: `java.time` with its formatters, units and fields,
+  `BigDecimal` and `BigInteger`, `DecimalFormat`, `SimpleDateFormat`, `Calendar`, `Optional`, number streams, all
+  `Collectors`, sorted maps and sets, and methods such as `groupBy`, `findResults` and `getByPath` on lists and maps
+  ([#79](https://github.com/emresimseeek/quorix/issues/79)).
+- A Painless script with a statement whose result is not used, such as `x + 1;`, is refused like in OpenSearch
+  ([#79](https://github.com/emresimseeek/quorix/issues/79)).
+- A Painless script that became native code failed on every document when it called a method that only the interpreter has,
+  such as `List.stream`; it now stays in the interpreter. `hashCode` of lists, maps and numbers was 0 in native code, and
+  `doc['field'][0]` failed there
+  ([#79](https://github.com/emresimseeek/quorix/issues/79)).
+- A `catch` of a Painless script catches only the classes it names. Before, the first `catch` ran for every exception, and
+  the others never did ([#79](https://github.com/emresimseeek/quorix/issues/79)).
+- `ZonedDateTime.parse` keeps the offset of the text instead of moving the time to UTC, and a negative index of a list or an
+  array counts from its end ([#79](https://github.com/emresimseeek/quorix/issues/79)).
+- Doc values in Painless have the methods of `List`, and those of a `geo_point` field also `lats`, `lons`,
+  `geohashDistance` and `geohashDistanceWithDefault`. A geo point prints as `lat, lon`, a default distance is used for a
+  document without the field, and an unknown name is an error of the document, not of the whole script
+  ([#79](https://github.com/emresimseeek/quorix/issues/79)).
+- `terms` over several indices shows its error bounds also without an `order`, and those of an index whose list of terms
+  was just full
+  ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- `multi_terms` ordered by a sub-aggregation counts the documents of all buckets it leaves out in `sum_other_doc_count`
+  ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+- `diversified_sampler` over several indices takes no documents from an index without its field
+  ([#38](https://github.com/emresimseeek/quorix/issues/38)).
+
 ## [1.0.3] - 2026-12-25
 
 ### Security
@@ -365,7 +453,8 @@ Answers were compared with OpenSearch 3.10.1; what still differs is listed in th
   ([#47](https://github.com/emresimseeek/quorix/issues/47)).
 - Side cases of finished features are collected in [#38](https://github.com/emresimseeek/quorix/issues/38).
 
-[Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.0.3...HEAD
+[Unreleased]: https://github.com/emresimseeek/quorix/compare/v1.0.4...HEAD
+[1.0.4]: https://github.com/emresimseeek/quorix/compare/v1.0.3...v1.0.4
 [1.0.3]: https://github.com/emresimseeek/quorix/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/emresimseeek/quorix/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/emresimseeek/quorix/compare/v1.0.0...v1.0.1

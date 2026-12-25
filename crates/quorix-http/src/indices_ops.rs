@@ -14,8 +14,8 @@ use quorix_common::{
     QuorixError, QuorixResult, SecurityContext, wildcard_match,
 };
 use quorix_index::{SegmentReader, render_mapping_json};
-use quorix_query::{Query, QueryExecOptions, parse_query_dsl};
-use quorix_search::{ScoreExplanation, explain_hit};
+use quorix_query::{Query, parse_query_dsl};
+use quorix_search::ScoreExplanation;
 
 use crate::engine::{RefreshPolicy, SingleNodeEngine, WriteOptions, validate_index_name};
 use crate::json_out::{write_i64, write_key, write_u64};
@@ -1355,9 +1355,13 @@ impl SingleNodeEngine {
         explain: bool,
         rewrite: bool,
         all_shards: bool,
+        sec: &SecurityContext,
     ) -> ValidateQueryResult {
         let parsed: Result<Query, String> = match query_dsl {
-            Ok(dsl) => parse_query_dsl(dsl).map_err(|e| crate::validate_query::exception_text(&e)),
+            Ok(dsl) => quorix_query::sltr::scoped(crate::ltr_sltr::resolver_for(self, sec), || {
+                parse_query_dsl(dsl)
+            })
+            .map_err(|e| crate::validate_query::exception_text(&e)),
             Err(message) => Err(message.clone()),
         };
         // Every shard answers with `all_shards`, else one shard of each index.
@@ -1373,20 +1377,32 @@ impl SingleNodeEngine {
             })
             .collect();
         let total: u64 = shard_counts.iter().map(|&n| u64::from(n)).sum();
+        // A shard without an allocated copy is counted and did not answer.
+        let state = self.store.current_state();
+        let placement = self.placement();
+        let answering: u64 = targets
+            .iter()
+            .zip(&shard_counts)
+            .filter(|(index, _)| {
+                state
+                    .index_by_name(index)
+                    .is_none_or(|meta| !placement.none_active(meta.uuid))
+            })
+            .map(|(_, &n)| u64::from(n))
+            .sum();
         let mut query = match parsed {
             Ok(query) => query,
             Err(message) => {
                 return ValidateQueryResult {
                     valid: false,
                     shards_total: total,
-                    shards_successful: total,
+                    shards_successful: answering,
                     explanations: Vec::new(),
                     rewritten: None,
                     error: explain.then_some(message),
                 };
             }
         };
-        let rewritten_str = format!("{query:?}");
         let expensive_errors: Vec<Option<String>> = targets
             .iter()
             .map(|idx| {
@@ -1436,16 +1452,31 @@ impl SingleNodeEngine {
                     .ok()
                     .map(|shard| Arc::clone(&Self::lock(&shard).metadata));
                 let registry = self.analyzers_for_index(idx);
-                let renderer = crate::lucene_string::LuceneRender {
-                    registry: &registry,
-                    meta: meta.as_deref(),
-                };
-                let explanation = if failure.is_some() {
-                    String::new()
-                } else {
-                    renderer
-                        .render(&query)
-                        .unwrap_or_else(|| rewritten_str.clone())
+                let explanation = match (&meta, failure) {
+                    (Some(meta), None) => {
+                        // Default fields of a query string are the ones the user can see.
+                        let scope = self.open_targets(std::slice::from_ref(idx)).ok();
+                        let segments: Vec<&dyn SegmentReader> = scope
+                            .iter()
+                            .flat_map(|scope| scope.snapshot.segments.iter())
+                            .map(AsRef::as_ref)
+                            .collect();
+                        let mut query = query.clone();
+                        if let Some(scope) = &scope {
+                            // A failure shows when the query runs.
+                            let _ = self.rewrite_index_field(scope, 0, &mut query, sec);
+                        }
+                        let query = crate::engine::rewrite_query_for_index(&query, &meta.mapping)
+                            .unwrap_or(query);
+                        quorix_search::lucene::query_text(
+                            &query,
+                            &meta.mapping,
+                            &segments,
+                            sec,
+                            &registry,
+                        )
+                    }
+                    _ => String::new(),
                 };
                 for shard in 0..shards {
                     out.push(ValidateQueryExplanation {
@@ -1464,14 +1495,14 @@ impl SingleNodeEngine {
         ValidateQueryResult {
             valid: all_valid,
             shards_total: total,
-            shards_successful: total,
+            shards_successful: answering,
             explanations,
             rewritten: None,
             error: None,
         }
     }
 
-    /// Explains how `query_dsl` scores document `(index, id)` using `quorix_search::explain_hit`.
+    /// Explains how `query_dsl` scores document `(index, id)` using `quorix_search::explain_document`.
     pub fn explain_doc(
         &self,
         index: &str,
@@ -1480,6 +1511,9 @@ impl SingleNodeEngine {
         query_dsl: &str,
         sec: &SecurityContext,
     ) -> QuorixResult<ExplainDocResult> {
+        self.check_primaries_of(index, |name| {
+            format!("explain [{name}][{id}]: routing [null]")
+        })?;
         let shard = self.shard(index)?;
         let meta = {
             let state = Self::lock(&shard);
@@ -1492,7 +1526,10 @@ impl SingleNodeEngine {
         let (scope, sec) = self.limit_scope(scope, sec)?;
         let sec = &sec;
         let readers = &scope.snapshot.segments;
-        let mut query = parse_query_dsl(query_dsl)?;
+        let mut query =
+            quorix_query::sltr::scoped(crate::ltr_sltr::resolver_for(self, sec), || {
+                parse_query_dsl(query_dsl)
+            })?;
         if !self.allow_expensive_queries() {
             let index = std::slice::from_ref(&shard.name);
             let string_field = |f: &str| self.field_kind(index, f);
@@ -1529,12 +1566,16 @@ impl SingleNodeEngine {
         };
 
         let analyzers = self.analyzers_for_index(&meta.name);
-        let plan = quorix_query::PreparedShardPlan::prepare(
+        // The query a search of this index runs.
+        self.rewrite_index_field(&scope, 0, &mut query, sec)?;
+        let query = crate::engine::rewrite_query_for_index(&query, &meta.mapping)?;
+        let plan = quorix_query::PreparedShardPlan::prepare_unfolded(
             &query,
+            &seg_refs,
             &seg_refs,
             sec,
             &analyzers,
-            QueryExecOptions::default(),
+            quorix_query::Bm25Params::default(),
         )?;
         // Whether the document matches comes from running the query on it, not from the score.
         let scored = self.coordinator.score_docs(
@@ -1545,11 +1586,12 @@ impl SingleNodeEngine {
             sec,
             quorix_common::CancellationToken::new(),
         )?;
-        let explanation = explain_hit(
+        let explanation = quorix_search::explain_document(
             &plan,
             readers[seg_idx].as_ref(),
             doc_id,
-            scored.first().copied().flatten().unwrap_or(0.0),
+            scored.first().copied().flatten(),
+            Some(&meta.mapping),
             sec,
             &analyzers,
         );

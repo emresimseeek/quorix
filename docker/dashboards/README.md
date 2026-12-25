@@ -25,8 +25,8 @@ cargo nextest run -p quorix-conformance --test it dashboards_e2e::
 ## Running Against Unmodified Dashboards 3.10.0
 
 ```sh
-# 1. Start Quorix + Dashboards 3.10.0 (image built with docker build -f docker/Dockerfile -t quorix:1.0.3 .)
-QUORIX_ADMIN_PASSWORD='choose-a-password' QUORIX_IMAGE=quorix:1.0.3 docker compose -f docker/dashboards/docker-compose.dashboards-310.yml up -d
+# 1. Start Quorix + Dashboards 3.10.0 (image built with docker build -f docker/Dockerfile -t quorix:1.0.4 .)
+QUORIX_ADMIN_PASSWORD='choose-a-password' QUORIX_IMAGE=quorix:1.0.4 docker compose -f docker/dashboards/docker-compose.dashboards-310.yml up -d
 
 # 2. Run Playwright E2E tests
 cd docker/dashboards/e2e

@@ -431,7 +431,6 @@ impl TDigest {
     /// compressed and all their centroids are merged in one pass.
     #[must_use]
     pub fn reduced_many(parts: &[&Self], requested: f64) -> Self {
-        let mut merged = Self::new(requested);
         let mut in_mean: Vec<f64> = Vec::new();
         let mut in_weight: Vec<f64> = Vec::new();
         for part in parts {
@@ -440,6 +439,17 @@ impl TDigest {
             in_mean.extend_from_slice(&copy.mean);
             in_weight.extend_from_slice(&copy.weight);
         }
+        Self::from_centroids(in_mean, in_weight, requested)
+    }
+
+    /// [`Self::reduced_many`] for the centroids of parts that are compressed already, one part
+    /// after the other.
+    pub(crate) fn from_centroids(
+        mut in_mean: Vec<f64>,
+        mut in_weight: Vec<f64>,
+        requested: f64,
+    ) -> Self {
+        let mut merged = Self::new(requested);
         if in_mean.is_empty() {
             return merged;
         }

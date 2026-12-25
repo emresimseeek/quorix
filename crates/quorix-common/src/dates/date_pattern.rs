@@ -7,10 +7,10 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
 use super::date::{
-    days_from_civil, days_in_month, is_leap_year, parse_date_literal_bounds, parse_timezone,
+    civil_from_days, days_from_civil, days_in_month, is_leap_year, parse_date_literal_bounds,
+    parse_timezone,
 };
 use super::date_format_check::canonical_date_format;
-use crate::star_tree::format::civil_from_days;
 
 const NS_PER_MS: i128 = 1_000_000;
 const NS_PER_SECOND: i128 = 1_000_000_000;
@@ -23,6 +23,30 @@ const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+/// Names of the English locale, which scripts use.
+const FULL_MONTHS: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+const FULL_WEEKDAYS: [&str; 7] = [
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+];
 
 /// Inclusive epoch-nanosecond bounds of `input` read with the first matching alternative of
 /// `format` (`||`-separated).
@@ -304,6 +328,102 @@ fn epoch_text(ns: i128, digits: usize) -> String {
     format!("{whole}.{}", fraction.trim_end_matches('0'))
 }
 
+/// The parts of a date or a time that a script prints; what the value lacks is `None`.
+#[derive(Debug, Clone, Default)]
+pub struct PatternValue {
+    /// Proleptic year.
+    pub year: Option<i64>,
+    /// Month from 1.
+    pub month: Option<u32>,
+    /// Day of the month.
+    pub day: Option<u32>,
+    /// ISO day of the week of a value without a date.
+    pub weekday: Option<u32>,
+    /// Nanoseconds since midnight.
+    pub ns_of_day: Option<i64>,
+    /// Nanoseconds of the second of a value without a time of day.
+    pub ns_of_second: Option<i32>,
+    /// Seconds east of UTC.
+    pub offset_seconds: Option<i32>,
+    /// Identifier of the zone, an offset in its text form included.
+    pub zone_id: Option<String>,
+    /// Short name of the zone at the instant, such as `CET`.
+    pub zone_name: Option<String>,
+}
+
+/// Prints `value` with a Java pattern and English names, the way a script does. An optional
+/// section with a field that the value lacks is left out.
+///
+/// # Errors
+///
+/// Returns the Java name of a field that the value lacks, or `ZoneId`.
+pub fn print_date_pattern(value: &PatternValue, pattern: &str) -> Result<String, &'static str> {
+    let (year, month, day) = (
+        value.year.unwrap_or(1970),
+        value.month.unwrap_or(1),
+        value.day.unwrap_or(1),
+    );
+    let printer = Printer {
+        days: match value.weekday {
+            // 5 January 1970 was a Monday.
+            Some(weekday) => i64::from(weekday) + 3,
+            None => days_from_civil(year, month, day),
+        },
+        year,
+        month,
+        day,
+        ns_of_day: value
+            .ns_of_day
+            .unwrap_or_else(|| value.ns_of_second.unwrap_or(0).into()),
+        offset_seconds: value.offset_seconds.unwrap_or(0),
+        zone: PrintZone {
+            offset_seconds: value.offset_seconds.unwrap_or(0),
+            id: None,
+            dst: false,
+        },
+        named: false,
+    };
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::with_capacity(pattern.len() + 8);
+    printer.print_known(value, &chars, &mut 0, &mut out)?;
+    Ok(out)
+}
+
+impl PatternValue {
+    /// The Java field that `letter` needs and the value lacks.
+    fn missing(&self, letter: char) -> Option<&'static str> {
+        let date = self.year.is_some() && self.month.is_some() && self.day.is_some();
+        let time = self.ns_of_day.is_some();
+        let (known, field) = match letter {
+            'y' => (self.year.is_some(), "YearOfEra"),
+            'u' => (self.year.is_some(), "Year"),
+            'G' => (self.year.is_some(), "Era"),
+            'M' | 'L' => (self.month.is_some(), "MonthOfYear"),
+            'Q' | 'q' => (self.month.is_some(), "QuarterOfYear"),
+            'd' => (self.day.is_some(), "DayOfMonth"),
+            'D' => (date, "DayOfYear"),
+            'E' | 'e' | 'c' => (date || self.weekday.is_some(), "DayOfWeek"),
+            'Y' => (date, "WeekBasedYear"),
+            'w' => (date, "WeekOfWeekBasedYear"),
+            'W' => (date, "WeekOfMonth"),
+            'H' => (time, "HourOfDay"),
+            'k' => (time, "ClockHourOfDay"),
+            'K' => (time, "HourOfAmPm"),
+            'h' => (time, "ClockHourOfAmPm"),
+            'a' => (time, "AmPmOfDay"),
+            'm' => (time, "MinuteOfHour"),
+            's' => (time, "SecondOfMinute"),
+            'S' | 'n' => (time || self.ns_of_second.is_some(), "NanoOfSecond"),
+            'A' => (time, "MilliOfDay"),
+            'N' => (time, "NanoOfDay"),
+            'X' | 'x' | 'Z' | 'O' => (self.offset_seconds.is_some(), "OffsetSeconds"),
+            'V' | 'z' | 'v' => (self.zone_id.is_some(), "ZoneId"),
+            _ => (true, ""),
+        };
+        (!known).then_some(field)
+    }
+}
+
 /// Calendar fields of one instant at one UTC offset.
 struct Printer {
     days: i64,
@@ -379,6 +499,120 @@ impl Printer {
             }
         }
         out
+    }
+
+    /// Prints `pattern` from `at` on, up to the end of the optional section when it is in one.
+    fn print_known(
+        &self,
+        value: &PatternValue,
+        pattern: &[char],
+        at: &mut usize,
+        out: &mut String,
+    ) -> Result<(), &'static str> {
+        let mut lacks = None;
+        while let Some(&ch) = pattern.get(*at) {
+            *at += 1;
+            match ch {
+                '\'' if pattern.get(*at) == Some(&'\'') => {
+                    *at += 1;
+                    out.push('\'');
+                }
+                '\'' => {
+                    while let Some(&quoted) = pattern.get(*at) {
+                        *at += 1;
+                        if quoted == '\'' {
+                            if pattern.get(*at) != Some(&'\'') {
+                                break;
+                            }
+                            *at += 1;
+                        }
+                        out.push(quoted);
+                    }
+                }
+                '[' => {
+                    let mut section = String::new();
+                    if self.print_known(value, pattern, at, &mut section).is_ok() {
+                        out.push_str(&section);
+                    }
+                }
+                ']' => break,
+                _ if ch.is_ascii_alphabetic() => {
+                    let mut count = 1;
+                    while pattern.get(*at) == Some(&ch) {
+                        *at += 1;
+                        count += 1;
+                    }
+                    if let Some(field) = value.missing(ch) {
+                        lacks = lacks.or(Some(field));
+                        continue;
+                    }
+                    self.print_english(value, ch, count, out);
+                }
+                _ => out.push(ch),
+            }
+        }
+        lacks.map_or(Ok(()), Err)
+    }
+
+    /// [`Self::print_field`] with the names of the English locale.
+    fn print_english(&self, value: &PatternValue, letter: char, count: usize, out: &mut String) {
+        let full = |names: &[&'static str], index: i64| {
+            usize::try_from(index - 1)
+                .ok()
+                .and_then(|at| names.get(at))
+                .copied()
+                .unwrap_or_default()
+        };
+        match (letter, count) {
+            ('M' | 'L', 4) => out.push_str(full(&FULL_MONTHS, i64::from(self.month))),
+            ('M' | 'L', 5) => {
+                out.push_str(&full(&FULL_MONTHS, i64::from(self.month))[..1]);
+            }
+            ('E' | 'e' | 'c', 4) => out.push_str(full(&FULL_WEEKDAYS, self.weekday())),
+            ('Q' | 'q', 4) => {
+                let quarter = (self.month - 1) / 3 + 1;
+                let ending = ["st", "nd", "rd", "th"][quarter as usize - 1];
+                let _ = write!(out, "{quarter}{ending} quarter");
+            }
+            ('G', 1..=3) => out.push_str(if self.year > 0 { "AD" } else { "BC" }),
+            ('G', 4) => out.push_str(if self.year > 0 {
+                "Anno Domini"
+            } else {
+                "Before Christ"
+            }),
+            ('G', _) => out.push(if self.year > 0 { 'A' } else { 'B' }),
+            // The first day of the week is a Sunday.
+            ('e' | 'c', 1 | 2) => {
+                let _ = write!(out, "{:0count$}", self.weekday() % 7 + 1);
+            }
+            ('W', _) => {
+                let first = (self.weekday() - i64::from(self.day) + 1).rem_euclid(7);
+                let week = (i64::from(self.day) - 1 + first) / 7 + 1;
+                let _ = write!(out, "{week:0count$}");
+            }
+            // The week with the first of January is the first one.
+            ('w' | 'Y', _) => {
+                let saturday = self.days + 6 - self.weekday() % 7;
+                let year = civil_from_days(saturday).0;
+                if letter == 'w' {
+                    let week = (saturday - days_from_civil(year, 1, 1)) / 7 + 1;
+                    let _ = write!(out, "{week:0count$}");
+                } else if count == 2 {
+                    let _ = write!(out, "{:02}", year.rem_euclid(100));
+                } else {
+                    let _ = write!(out, "{year:0count$}");
+                }
+            }
+            ('V', _) => out.push_str(value.zone_id.as_deref().unwrap_or_default()),
+            ('z', _) => out.push_str(
+                value
+                    .zone_name
+                    .as_deref()
+                    .or(value.zone_id.as_deref())
+                    .unwrap_or_default(),
+            ),
+            _ => self.print_field(letter, count, out),
+        }
     }
 
     fn print_field(&self, letter: char, count: usize, out: &mut String) {
@@ -551,6 +785,93 @@ fn push_name(names: &[&str], index: i64, count: usize, out: &mut String) {
         _ => name.get(..3).unwrap_or(name),
     };
     out.push_str(shown);
+}
+
+/// Where [`read_date_pattern`] stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unread {
+    /// The text at this index does not fit the pattern.
+    At(usize),
+    /// The pattern ended and text from this index on is left.
+    Rest(usize),
+}
+
+/// Fields that a pattern read out of a text.
+#[derive(Debug, Clone, Default)]
+pub struct DateFields {
+    /// Proleptic year.
+    pub year: Option<i64>,
+    /// Week-based year.
+    pub week_year: Option<i64>,
+    /// Month from 1.
+    pub month: Option<u32>,
+    /// Day of the month.
+    pub day: Option<u32>,
+    /// Day of the year.
+    pub day_of_year: Option<u32>,
+    /// Week of the week-based year.
+    pub week: Option<u32>,
+    /// ISO day of the week.
+    pub weekday: Option<u32>,
+    /// Hour of the day.
+    pub hour: Option<u32>,
+    /// Minute.
+    pub minute: Option<u32>,
+    /// Second.
+    pub second: Option<u32>,
+    /// Nanosecond of the second.
+    pub nanos: Option<u32>,
+    /// Seconds east of UTC, when the text has an offset.
+    pub offset_seconds: Option<i32>,
+    /// Region of the text, such as `Europe/Berlin`.
+    pub region: Option<String>,
+}
+
+/// Reads `input` with a Java pattern and English names, the way a script does. The fields may be
+/// out of their range: the caller names the wrong one.
+///
+/// # Errors
+///
+/// Returns where the text does not fit.
+pub fn read_date_pattern(input: &str, pattern: &str) -> Result<DateFields, Unread> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let style = Style {
+        named: false,
+        lenient: false,
+    };
+    let items = compile(&chars, &mut 0, style, false).ok_or(Unread::At(0))?;
+    let mut fields = Fields {
+        by_script: true,
+        ..Fields::default()
+    };
+    let end =
+        read_items(&items, input.as_bytes(), 0, &mut fields).ok_or(Unread::At(fields.failed_at))?;
+    if end != input.len() {
+        return Err(Unread::Rest(end));
+    }
+    let hour = match (fields.hour, fields.hour12) {
+        (None, Some(hour)) => Some(hour % 12 + if fields.afternoon { 12 } else { 0 }),
+        (hour, _) => hour,
+    };
+    Ok(DateFields {
+        year: fields.year,
+        week_year: fields.week_year,
+        month: fields.month,
+        day: fields.day,
+        day_of_year: fields.day_of_year,
+        week: fields.week,
+        weekday: fields.weekday,
+        hour,
+        minute: fields.minute,
+        second: fields.second,
+        nanos: fields.nanos,
+        offset_seconds: fields
+            .zone_read
+            .then(|| i32::try_from(fields.offset_ms / 1_000).unwrap_or(0)),
+        region: fields
+            .region
+            .and_then(|zone| zone.iana_name().map(str::to_owned)),
+    })
 }
 
 fn pattern_bounds(input: &str, format: &str) -> Option<(i128, i128)> {
@@ -850,6 +1171,10 @@ struct Fields {
     region: Option<TimeZone>,
     /// Furthest position at which a field could not be read.
     failed_at: usize,
+    /// Whether the text had an offset.
+    zone_read: bool,
+    /// Whether a script reads: English names, and numbers out of range stay.
+    by_script: bool,
 }
 
 fn read_items(items: &[Item], input: &[u8], mut pos: usize, fields: &mut Fields) -> Option<usize> {
@@ -1011,12 +1336,26 @@ fn read_part(
 ) -> Option<usize> {
     match part {
         Part::MonthName => {
-            let (month, end) = read_name(&MONTHS, input, pos)?;
+            let names = if fields.by_script && min == 4 {
+                &FULL_MONTHS
+            } else {
+                &MONTHS
+            };
+            let (month, end) = read_name(names, input, pos)?;
             fields.month = Some(month);
             return Some(end);
         }
         Part::WeekdayName => {
-            return read_name(&WEEKDAYS, input, pos).map(|(_, end)| end);
+            let names = if fields.by_script && min == 4 {
+                &FULL_WEEKDAYS
+            } else {
+                &WEEKDAYS
+            };
+            let (weekday, end) = read_name(names, input, pos)?;
+            if fields.by_script {
+                fields.weekday = Some(weekday);
+            }
+            return Some(end);
         }
         Part::HalfDay => {
             let marker = input.get(pos..pos + 2)?;
@@ -1036,6 +1375,7 @@ fn read_part(
             match read {
                 ReadZone::Offset(offset_ms) => {
                     fields.offset_ms = offset_ms;
+                    fields.zone_read = true;
                     fields.region = None;
                 }
                 ReadZone::Region(tz) => fields.region = Some(tz),
@@ -1058,7 +1398,8 @@ fn read_part(
     if end - start < min {
         return None;
     }
-    let within = |limit: u32| (value <= limit).then_some(Some(value));
+    let loose = fields.by_script;
+    let within = |limit: u32| (loose || value <= limit).then_some(Some(value));
     match part {
         Part::Year => {
             let year = i64::from(value);
@@ -1484,6 +1825,7 @@ mod zone_tests {
     /// Instants of range bounds with a `time_zone` recorded from OpenSearch 3.10.1: the wall clock
     /// time as if UTC, and the instant it names in the zone.
     #[test]
+    #[cfg_attr(miri, ignore = "needs the system time zone database")]
     fn time_zone_parameters_shift_wall_clock_times() {
         for (id, local, instant) in [
             ("America/New_York", 1_615_689_000_000, 1_615_707_000_000),
@@ -1514,6 +1856,7 @@ mod zone_tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "needs the system time zone database")]
     fn region_zones_are_read_with_daylight_saving_time() {
         let z = "yyyy-MM-dd HH:mm z";
         for (input, expected) in [
@@ -1597,6 +1940,7 @@ mod zone_tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "needs the system time zone database")]
     fn region_zones_print_their_name_and_offset() {
         let winter = 1_612_347_072_123;
         let summer = 1_625_307_072_123;

@@ -673,6 +673,29 @@ fn date_term_text(value: &TermValue) -> Option<String> {
     }
 }
 
+/// Reads the date texts of a leaf on a date field; `None` when nothing changes.
+pub(crate) fn lower_dates(query: &Query, nanos: bool, format: Option<&str>) -> Option<Query> {
+    match query {
+        Query::Term(q) => {
+            date_point_leaf(&q.field, &date_term_text(&q.value)?, nanos, format, q.boost)
+        }
+        Query::Match(q) => date_point_leaf(&q.field, &q.query, nanos, format, q.boost),
+        Query::MatchPhrase(q) => date_point_leaf(&q.field, &q.query, nanos, format, q.boost),
+        Query::Terms(q) => lower_date_terms(q, nanos, format),
+        Query::Range(q) => {
+            let mut out = q.clone();
+            if let Some(bound) = date_range_bound(&q.lower, false, nanos, format) {
+                out.lower = bound;
+            }
+            if let Some(bound) = date_range_bound(&q.upper, true, nanos, format) {
+                out.upper = bound;
+            }
+            Some(Query::Range(out))
+        }
+        _ => None,
+    }
+}
+
 fn lower_date_terms(q: &TermsQuery, nanos: bool, format: Option<&str>) -> Option<Query> {
     let mut leaves = Vec::with_capacity(q.values.len());
     let mut changed = false;

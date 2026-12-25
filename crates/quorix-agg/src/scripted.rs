@@ -31,7 +31,9 @@ use crate::ast::{
     AsString, BucketKey, GapPolicy, HistogramBucket, HistogramResult, MetricAggSpec, MetricResult,
     TermsBucket, TermsResult, format_optional_value,
 };
+use crate::cardinality::HllPlusPlus;
 use crate::metrics::WelfordState;
+use crate::partial::MetricState;
 use crate::traits::AggContext;
 
 /// Specification for OpenSearch `scripted_metric` aggregation.
@@ -181,8 +183,23 @@ pub fn execute_scripted_metric_agg<F>(
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
     ctx: AggContext<'_>,
-    mut fill_mask: F,
+    fill_mask: F,
 ) -> QuorixResult<ScriptValue>
+where
+    F: FnMut(usize, u32, &mut SelectionMask),
+{
+    let states = combined_script_states(spec, segments, sec, ctx, fill_mask)?;
+    reduce_script_states(spec, &states)
+}
+
+/// What `combine_script` gives for every segment.
+pub(crate) fn combined_script_states<F>(
+    spec: &ScriptedMetricSpec,
+    segments: &[Arc<dyn SegmentReader>],
+    sec: &SecurityContext,
+    ctx: AggContext<'_>,
+    mut fill_mask: F,
+) -> QuorixResult<Vec<ScriptValue>>
 where
     F: FnMut(usize, u32, &mut SelectionMask),
 {
@@ -193,10 +210,10 @@ where
         .transpose()?;
     let map_spec = merge_params(&spec.map_script, &spec.params)?;
     let combine_spec = merge_params(&spec.combine_script, &spec.params)?;
-    let mut reduce_spec = merge_params(&spec.reduce_script, &spec.params)?;
-    reduce_spec.source = rewrite_identifiers_to_params(&reduce_spec.source, &["states"], "__q_");
+    // A name used twice is refused before any script runs.
+    merge_params(&spec.reduce_script, &spec.params)?;
 
-    let mut combined_states: Vec<ScriptParam> = Vec::with_capacity(segments.len());
+    let mut combined_states = Vec::with_capacity(segments.len());
 
     for (seg_idx, segment) in segments.iter().enumerate() {
         let mut state = ScriptValue::Object(BTreeMap::new());
@@ -254,12 +271,23 @@ where
         let mut combine_compiled =
             CompiledSearchScript::compile(&combine_spec, ScriptContext::Aggs)?;
         let combined = combine_compiled.eval_with_params(&[], Some(&state))?;
-        combined_states.push(script_value_to_param(&combined));
+        combined_states.push(combined);
     }
+    Ok(combined_states)
+}
+
+/// Runs `reduce_script` over the combined states.
+pub(crate) fn reduce_script_states(
+    spec: &ScriptedMetricSpec,
+    states: &[ScriptValue],
+) -> QuorixResult<ScriptValue> {
+    let mut reduce_spec = merge_params(&spec.reduce_script, &spec.params)?;
+    reduce_spec.source = rewrite_identifiers_to_params(&reduce_spec.source, &["states"], "__q_");
+    let states = states.iter().map(script_value_to_param).collect();
 
     let mut reduce_compiled = CompiledSearchScript::compile(&reduce_spec, ScriptContext::Aggs)?;
     reduce_compiled.eval_with_params(
-        &[("__q_states".to_owned(), ScriptParam::Array(combined_states))],
+        &[("__q_states".to_owned(), ScriptParam::Array(states))],
         None,
     )
 }
@@ -359,8 +387,27 @@ pub fn execute_script_metric_agg<F>(
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
     ctx: AggContext<'_>,
-    mut fill_mask: F,
+    fill_mask: F,
 ) -> QuorixResult<MetricResult>
+where
+    F: FnMut(usize, u32, &mut SelectionMask),
+{
+    let (result, _) =
+        execute_script_metric_agg_with_state(spec, script, format, segments, sec, ctx, fill_mask)?;
+    Ok(result)
+}
+
+/// Like [`execute_script_metric_agg`], also returning the mergeable [`MetricState`] for
+/// cross-node partial reduction.
+pub(crate) fn execute_script_metric_agg_with_state<F>(
+    spec: &MetricAggSpec,
+    script: &ScriptSpec,
+    format: Option<&str>,
+    segments: &[Arc<dyn SegmentReader>],
+    sec: &SecurityContext,
+    ctx: AggContext<'_>,
+    mut fill_mask: F,
+) -> QuorixResult<(MetricResult, MetricState)>
 where
     F: FnMut(usize, u32, &mut SelectionMask),
 {
@@ -428,48 +475,84 @@ where
 
     let _ = welford;
     match spec {
-        MetricAggSpec::Sum(_) => Ok(MetricResult::Single {
-            value: Some(sum),
-            value_as_string: format_optional_value(Some(sum), format),
-        }),
+        MetricAggSpec::Sum(_) => Ok((
+            MetricResult::Single {
+                value: Some(sum),
+                value_as_string: format_optional_value(Some(sum), format),
+            },
+            MetricState::Numbers {
+                count: 0,
+                values: vec![sum, 0.0],
+            },
+        )),
         MetricAggSpec::Avg(_) => {
             let v = (count > 0).then_some(sum / count as f64);
-            Ok(MetricResult::Single {
-                value: v,
-                value_as_string: format_optional_value(v, format),
-            })
+            Ok((
+                MetricResult::Single {
+                    value: v,
+                    value_as_string: format_optional_value(v, format),
+                },
+                MetricState::Numbers {
+                    count,
+                    values: vec![sum, 0.0],
+                },
+            ))
         }
         MetricAggSpec::Min(_) => {
             let v = (count > 0).then_some(min);
-            Ok(MetricResult::Single {
-                value: v,
-                value_as_string: format_optional_value(v, format),
-            })
+            Ok((
+                MetricResult::Single {
+                    value: v,
+                    value_as_string: format_optional_value(v, format),
+                },
+                MetricState::Numbers {
+                    count,
+                    values: vec![min],
+                },
+            ))
         }
         MetricAggSpec::Max(_) => {
             let v = (count > 0).then_some(max);
-            Ok(MetricResult::Single {
-                value: v,
-                value_as_string: format_optional_value(v, format),
-            })
+            Ok((
+                MetricResult::Single {
+                    value: v,
+                    value_as_string: format_optional_value(v, format),
+                },
+                MetricState::Numbers {
+                    count,
+                    values: vec![max],
+                },
+            ))
         }
         MetricAggSpec::Stats(_) => {
             let min_v = (count > 0).then_some(min);
             let max_v = (count > 0).then_some(max);
             let avg_v = (count > 0).then_some(sum / count as f64);
-            Ok(MetricResult::Stats {
-                count,
-                min: min_v,
-                max: max_v,
-                avg: avg_v,
-                sum,
-                min_as_string: format_optional_value(min_v, format).map(AsString::from),
-                max_as_string: format_optional_value(max_v, format).map(AsString::from),
-                avg_as_string: format_optional_value(avg_v, format).map(AsString::from),
-                sum_as_string: format_optional_value(Some(sum), format).map(AsString::from),
-            })
+            Ok((
+                MetricResult::Stats {
+                    count,
+                    min: min_v,
+                    max: max_v,
+                    avg: avg_v,
+                    sum,
+                    min_as_string: format_optional_value(min_v, format).map(AsString::from),
+                    max_as_string: format_optional_value(max_v, format).map(AsString::from),
+                    avg_as_string: format_optional_value(avg_v, format).map(AsString::from),
+                    sum_as_string: format_optional_value(Some(sum), format).map(AsString::from),
+                },
+                MetricState::Numbers {
+                    count,
+                    values: vec![sum, 0.0, min, max],
+                },
+            ))
         }
-        MetricAggSpec::ValueCount(_) => Ok(MetricResult::ValueCount { value: count }),
+        MetricAggSpec::ValueCount(_) => Ok((
+            MetricResult::ValueCount { value: count },
+            MetricState::Numbers {
+                count,
+                values: Vec::new(),
+            },
+        )),
         other => Err(agg_err(format!(
             "script value source is not supported for metric aggregation [{}]",
             other.type_name()
@@ -477,18 +560,20 @@ where
     }
 }
 
-/// Executes a `cardinality` aggregation with a Painless `script` value source.
-pub fn execute_script_cardinality_agg<F>(
+/// Executes a scripted `cardinality` aggregation into a mergeable HLL++ [`MetricState`] for
+/// cross-node partial reduction.
+pub(crate) fn execute_script_cardinality_state<F>(
     script: &ScriptSpec,
+    precision_threshold: usize,
     segments: &[Arc<dyn SegmentReader>],
     sec: &SecurityContext,
     ctx: AggContext<'_>,
     mut fill_mask: F,
-) -> QuorixResult<MetricResult>
+) -> QuorixResult<(MetricResult, MetricState)>
 where
     F: FnMut(usize, u32, &mut SelectionMask),
 {
-    let mut distinct: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut sketch = HllPlusPlus::new(precision_threshold);
     for (seg_idx, segment) in segments.iter().enumerate() {
         let mut compiled = CompiledSearchScript::compile(script, ScriptContext::Aggs)?;
         let mut bridge =
@@ -516,19 +601,19 @@ where
                 {
                     Ok(ScriptValue::Null) => {}
                     Ok(ScriptValue::Bool(b)) => {
-                        distinct.insert(b.to_string());
+                        sketch.insert_bytes(b.to_string().as_bytes());
                     }
                     Ok(ScriptValue::Int(i)) => {
-                        distinct.insert(i.to_string());
+                        sketch.insert_bytes(i.to_string().as_bytes());
                     }
                     Ok(ScriptValue::Float(f)) => {
-                        distinct.insert(f.to_string());
+                        sketch.insert_bytes(f.to_string().as_bytes());
                     }
                     Ok(ScriptValue::String(s)) => {
-                        distinct.insert(s);
+                        sketch.insert_bytes(s.as_bytes());
                     }
                     Ok(other) => {
-                        distinct.insert(format!("{other:?}"));
+                        sketch.insert_bytes(format!("{other:?}").as_bytes());
                     }
                     Err(e) => err = Some(e),
                 }
@@ -542,9 +627,25 @@ where
             base = next;
         }
     }
-    Ok(MetricResult::Cardinality {
-        value: distinct.len() as u64,
-    })
+    let value = sketch.finalize_estimate();
+    Ok((MetricResult::Cardinality { value }, sketch.into_state()))
+}
+
+/// Executes a `cardinality` aggregation with a Painless `script` value source using
+/// HyperLogLog++ with the default precision threshold (3,000), matching cross-node reduction.
+pub fn execute_script_cardinality_agg<F>(
+    script: &ScriptSpec,
+    segments: &[Arc<dyn SegmentReader>],
+    sec: &SecurityContext,
+    ctx: AggContext<'_>,
+    fill_mask: F,
+) -> QuorixResult<MetricResult>
+where
+    F: FnMut(usize, u32, &mut SelectionMask),
+{
+    let (result, _) =
+        execute_script_cardinality_state(script, 3_000, segments, sec, ctx, fill_mask)?;
+    Ok(result)
 }
 
 /// Executes a `terms` aggregation with a Painless `script` value source.
@@ -663,46 +764,23 @@ where
         }
     }
 
-    let mut entries: Vec<(String, u64)> = counts
+    let mut entries: Vec<(BucketKey, u64)> = counts
         .into_iter()
         .filter(|(_, c)| *c >= min_doc_count)
+        .map(|(k, c)| {
+            let key = script_terms_bucket_key(&k, kinds.get(&k).copied(), numeric_as_double);
+            (key, c)
+        })
         .collect();
-    entries.sort_by(|a, b| {
-        if order.is_empty() {
-            return b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0));
-        }
-        for c in order {
-            let ord = match (&c.key, c.dir) {
-                (crate::ast::TermsOrderKey::Count, crate::ast::TermsOrderDir::Desc) => {
-                    b.1.cmp(&a.1)
-                }
-                (crate::ast::TermsOrderKey::Count, crate::ast::TermsOrderDir::Asc) => a.1.cmp(&b.1),
-                (crate::ast::TermsOrderKey::Key, crate::ast::TermsOrderDir::Asc) => a.0.cmp(&b.0),
-                (crate::ast::TermsOrderKey::Key, crate::ast::TermsOrderDir::Desc) => b.0.cmp(&a.0),
-                (crate::ast::TermsOrderKey::SubAgg(_), _) => std::cmp::Ordering::Equal,
-            };
-            if ord != std::cmp::Ordering::Equal {
-                return ord;
-            }
-        }
-        a.0.cmp(&b.0)
-    });
+    sort_script_terms_entries(&mut entries, order);
 
     let sum_other_doc_count: u64 = entries.iter().skip(size).map(|(_, c)| *c).sum();
     entries.truncate(size);
 
     let buckets = entries
         .into_iter()
-        .map(|(k, doc_count)| TermsBucket {
-            key: match kinds.get(&k) {
-                Some(&fraction) if fraction || numeric_as_double => k
-                    .parse::<f64>()
-                    .map_or(BucketKey::String(k.clone()), BucketKey::Float),
-                Some(_) => k
-                    .parse::<i64>()
-                    .map_or(BucketKey::String(k.clone()), BucketKey::Integer),
-                None => BucketKey::String(k),
-            },
+        .map(|(key, doc_count)| TermsBucket {
+            key,
             key_as_string: None,
             doc_count,
             doc_count_error_upper_bound: None,
@@ -715,6 +793,51 @@ where
         sum_other_doc_count,
         buckets,
     })
+}
+
+fn script_terms_bucket_key(raw: &str, kind: Option<bool>, numeric_as_double: bool) -> BucketKey {
+    match kind {
+        Some(fraction) if fraction || numeric_as_double => raw
+            .parse::<f64>()
+            .map_or_else(|_| BucketKey::String(raw.to_owned()), BucketKey::Float),
+        Some(_) => raw
+            .parse::<i64>()
+            .map_or_else(|_| BucketKey::String(raw.to_owned()), BucketKey::Integer),
+        None => BucketKey::String(raw.to_owned()),
+    }
+}
+
+fn sort_script_terms_entries(
+    entries: &mut [(BucketKey, u64)],
+    order: &[crate::ast::TermsOrderCriterion],
+) {
+    entries.sort_by(|a, b| {
+        if order.is_empty() {
+            return b
+                .1
+                .cmp(&a.1)
+                .then_with(|| crate::terms::compare_bucket_keys(&a.0, &b.0));
+        }
+        for c in order {
+            let ord = match (&c.key, c.dir) {
+                (crate::ast::TermsOrderKey::Count, crate::ast::TermsOrderDir::Desc) => {
+                    b.1.cmp(&a.1)
+                }
+                (crate::ast::TermsOrderKey::Count, crate::ast::TermsOrderDir::Asc) => a.1.cmp(&b.1),
+                (crate::ast::TermsOrderKey::Key, crate::ast::TermsOrderDir::Asc) => {
+                    crate::terms::compare_bucket_keys(&a.0, &b.0)
+                }
+                (crate::ast::TermsOrderKey::Key, crate::ast::TermsOrderDir::Desc) => {
+                    crate::terms::compare_bucket_keys(&b.0, &a.0)
+                }
+                (crate::ast::TermsOrderKey::SubAgg(_), _) => std::cmp::Ordering::Equal,
+            };
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        crate::terms::compare_bucket_keys(&a.0, &b.0)
+    });
 }
 
 /// Executes a `histogram` aggregation with a Painless `script` value source.
@@ -812,5 +935,55 @@ fn script_value_source_error(err: QuorixError) -> QuorixError {
             }
         }
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::{TermsOrderCriterion, TermsOrderDir, TermsOrderKey};
+
+    #[test]
+    fn script_terms_sort_orders_numeric_keys_numerically() {
+        let mut entries = vec![
+            (script_terms_bucket_key("10", Some(false), false), 1),
+            (script_terms_bucket_key("2", Some(false), false), 1),
+            (script_terms_bucket_key("1", Some(false), false), 1),
+        ];
+        sort_script_terms_entries(
+            &mut entries,
+            &[TermsOrderCriterion {
+                key: TermsOrderKey::Key,
+                dir: TermsOrderDir::Asc,
+            }],
+        );
+        let keys: Vec<BucketKey> = entries.into_iter().map(|(k, _)| k).collect();
+        assert_eq!(
+            keys,
+            vec![
+                BucketKey::Integer(1),
+                BucketKey::Integer(2),
+                BucketKey::Integer(10),
+            ]
+        );
+    }
+
+    #[test]
+    fn script_cardinality_agg_matches_partial_state_on_empty_segments() {
+        let script = ScriptSpec {
+            source: "doc['x'].value".to_owned(),
+            lang: "painless".to_owned(),
+            params: BTreeMap::new(),
+        };
+        let sec = SecurityContext::unrestricted();
+        let ctx = AggContext::new(None);
+        let direct =
+            execute_script_cardinality_agg(&script, &[], &sec, ctx, |_, _, _| {}).expect("direct");
+        let (partial, state) =
+            execute_script_cardinality_state(&script, 3_000, &[], &sec, ctx, |_, _, _| {})
+                .expect("state");
+        assert_eq!(direct, partial);
+        assert_eq!(direct, MetricResult::Cardinality { value: 0 });
+        assert!(matches!(state, MetricState::Hashes(h) if h.is_empty()));
     }
 }

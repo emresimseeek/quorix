@@ -5,19 +5,11 @@ use crate::response::ScoreExplanation;
 use crate::sort::RescoreStep;
 
 fn leaf(value: f32, description: &str) -> ScoreExplanation {
-    ScoreExplanation {
-        value,
-        description: description.to_owned(),
-        details: Vec::new(),
-    }
+    ScoreExplanation::new(value, description, Vec::new())
 }
 
 fn product(value: f32, inner: ScoreExplanation, weight: f32, name: &str) -> ScoreExplanation {
-    ScoreExplanation {
-        value,
-        description: "product of:".to_owned(),
-        details: vec![inner, leaf(weight, name)],
-    }
+    ScoreExplanation::new(value, "product of:", vec![inner, leaf(weight, name)])
 }
 
 fn mode_name(mode: RescoreMode) -> &'static str {
@@ -54,11 +46,11 @@ pub(crate) fn wrap(
         "secondaryWeight",
     );
     let value = clause.combine(step.first, step.second);
-    ScoreExplanation {
+    ScoreExplanation::new(
         value,
-        description: format!("{} of:", mode_name(clause.score_mode)),
-        details: vec![primary, secondary],
-    }
+        format!("{} of:", mode_name(clause.score_mode)),
+        vec![primary, secondary],
+    )
 }
 
 #[cfg(test)]

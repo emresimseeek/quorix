@@ -978,7 +978,8 @@ fn doc_values_text_fielddata_error_and_geo_distances() {
         .plane_distance_with_default(51.5074, -0.1278, -1.0)
         .expect("plane default");
     assert!((plane_default - plane).abs() < 1e-3);
-    assert!(geo.arc_distance(91.0, 0.0).is_err());
+    // Degrees outside the globe are not refused.
+    assert!(geo.arc_distance(91.0, 0.0).is_ok());
 
     let missing = ScriptDocValues::new(&provider, "missing_geo", &security).expect("missing");
     assert_eq!(

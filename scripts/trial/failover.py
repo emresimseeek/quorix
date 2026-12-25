@@ -77,6 +77,36 @@ def main() -> int:
             print(f"  docker {' '.join(cmd)} node {idx} failed ({res.returncode}): {res.stderr.strip()[:240]}", flush=True)
         return res
 
+    def check_images(nodes: tuple[int, ...], expected_ref: str) -> int:
+        img_res = subprocess.run(
+            ["docker", "image", "inspect", "-f", "{{.Id}}", expected_ref],
+            capture_output=True,
+            text=True,
+        )
+        expected_id = img_res.stdout.strip()
+        if img_res.returncode != 0 or not expected_id:
+            print(f"  cannot resolve image id for {expected_ref}: {img_res.stderr.strip()[:240]}", flush=True)
+            return 1
+        mismatches = 0
+        for idx in nodes:
+            cname = container_name(idx)
+            c_res = subprocess.run(
+                ["docker", "inspect", "-f", "{{.Image}}", cname],
+                capture_output=True,
+                text=True,
+            )
+            actual_id = c_res.stdout.strip()
+            if c_res.returncode != 0 or actual_id != expected_id:
+                print(
+                    f"  image mismatch on node {idx} ({cname}): running {actual_id or '<unknown>'}, "
+                    f"expected {expected_id} ({expected_ref})",
+                    flush=True,
+                )
+                mismatches += 1
+        if mismatches == 0:
+            print(f"  verified nodes {list(nodes)} run image {expected_id}", flush=True)
+        return mismatches
+
     def call(idx: int, method: str, path: str, body: Any = None, timeout: float = 15.0) -> tuple[int, Any]:
         return http_call(f"http://127.0.0.1:{args.base_port + idx - 1}", method, path, body, timeout=timeout)
 
@@ -371,9 +401,11 @@ def main() -> int:
                 sc, rows = call(1, "GET", "/_cat/shards?format=json&h=index,prirep,state,node")
                 if sc == 200 and isinstance(rows, list):
                     print("  not started:", [x for x in rows if x.get("state") != "STARTED"], flush=True)
-        vc, vnodes = call(1, "GET", "/_cat/nodes?format=json&h=name,build")
+        vc, vnodes = call(1, "GET", "/_cat/nodes?format=json&h=name,version")
         if vc == 200 and isinstance(vnodes, list):
-            print("versions", [(n.get("name"), n.get("build")) for n in vnodes], flush=True)
+            print("versions", [(n.get("name"), n.get("version")) for n in vnodes], flush=True)
+        if bad == 0:
+            bad += check_images((1, 2, 3), args.new_image)
 
     for round_no in range(args.rounds):
         i = rnd.choice([1, 2, 3])
@@ -410,6 +442,7 @@ def main() -> int:
     if add_res.returncode != 0:
         bad += 1
     else:
+        bad += check_images((4,), args.new_image)
         with lock:
             up.add(4)
         for idx in INDICES:

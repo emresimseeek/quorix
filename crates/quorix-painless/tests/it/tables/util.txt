@@ -1,0 +1,140 @@
+Random r = new Random(42L) ;; r.nextInt() + ',' + r.nextInt(100) + ',' + r.nextLong() + ',' + r.nextDouble() + ',' + r.nextBoolean() + ',' + r.nextFloat() => -1170105035,63,-5843495416241995736,0.30871945533265976,false,0.70771056
+Random r = new Random(42L) ;; r.nextGaussian() + ',' + r.nextGaussian() => 1.1419053154730547,0.9194079489827879
+Random r = new Random(7L); r.setSeed(8L) ;; r.nextInt(16) => 11
+new Random(1L).ints(3, 0, 10).sum() => 20
+UUID.fromString('123e4567-e89b-12d3-a456-426614174000').version() => 1
+UUID.fromString('123e4567-e89b-12d3-a456-426614174000') => 123e4567-e89b-12d3-a456-426614174000
+UUID.fromString('123e4567-e89b-12d3-a456-426614174000').getMostSignificantBits() => 1314564453825188563
+UUID.fromString('123e4567-e89b-12d3-a456-426614174000').hashCode() => 1256478162
+UUID.fromString('123e4567-e89b-12d3-a456-426614174000').variant() => 2
+UUID.fromString('123e4567-e89b-12d3-a456-426614174000').timestamp() => 203762160885450087
+new UUID(1L, 2L) => 00000000-0000-0001-0000-000000000002
+new UUID(1L, 2L).compareTo(new UUID(1L, 3L)) => -1
+Base64.getDecoder().decode('YWJj').length => 3
+Base64.getDecoder().decode('YW*j').length => E Illegal base64 character 2a
+StringTokenizer t = new StringTokenizer('a b,c', ' ,') ;; t.countTokens() + t.nextToken() + t.nextToken() + t.nextToken() + t.hasMoreTokens() => 3abcfalse
+StringTokenizer t = new StringTokenizer('a,b', ',', true) ;; t.countTokens() => 3
+BitSet b = new BitSet(); b.set(1); b.set(5, 8); b.clear(6) ;; b => {1, 5, 7}
+BitSet b = new BitSet(); b.set(1); b.set(70) ;; b.cardinality() + ',' + b.length() + ',' + b.size() + ',' + b.nextSetBit(2) + ',' + b.nextClearBit(1) + ',' + b.previousSetBit(69) + ',' + b.hashCode() => 2,71,128,70,2,1,1104
+BitSet b = new BitSet(); b.set(1); BitSet c = new BitSet(); c.set(1); c.set(2); b.xor(c) ;; b.toString() + b.intersects(c) => {2}true
+Optional.of(5).map(x -> x + 1).filter(x -> x > 5).get() => 6
+Optional.empty().isPresent() => false
+Optional.ofNullable(null).orElse('d') => d
+Optional.of(5).flatMap(x -> Optional.of(x * 2)).orElseGet(() -> 1) => 10
+Optional.of(5) => Optional[5]
+Optional.empty() => Optional.empty
+Optional.empty().get() => E No value present
+OptionalInt.of(5).getAsInt() => 5
+[3, 1, 2].stream().mapToInt(x -> x).max().getAsInt() => 3
+ArrayDeque d = new ArrayDeque(); d.push(1); d.addLast(2); d.offerFirst(0) ;; d.toString() + d.peekFirst() + d.peekLast() + d.pop() + d.pollLast() + d.size() => [0, 1, 2]02021
+ArrayDeque d = new ArrayDeque() ;; d.poll() => null
+ArrayDeque d = new ArrayDeque() ;; d.pop() => E null
+LinkedList l = new LinkedList([1, 2, 3]); l.addFirst(0); l.removeLast() ;; l.toString() + l.getFirst() + l.getLast() + l.peek() + l.indexOf(2) => [0, 1, 2]0202
+TreeMap m = new TreeMap(Comparator.reverseOrder()); m.put(1, 'a'); m.put(2, 'b') ;; m => {2=b, 1=a}
+LinkedHashMap m = new LinkedHashMap(); m.put('z', 1); m.put('a', 2) ;; m => {z=1, a=2}
+new HashSet([1, 2, 2]).size() => 2
+Map m = new HashMap(); m.putIfAbsent('a', 1); m.computeIfAbsent('b', k -> 5); m.computeIfPresent('a', (k, v) -> v + 10); m.compute('c', (k, v) -> v == null ? 1 : 2); m.merge('c', 5, (a, b) -> a + b) ;; m => {a=11, b=5, c=6}
+Map m = ['a': 1, 'b': 2]; m.replaceAll((k, v) -> v * 2) ;; m => {a=2, b=4}
+Map m = ['a': 1] ;; m.getOrDefault('x', 9) + ',' + m.keySet() + m.values() => 9,[a][1]
+IntStream.range(0, 5).sum() => 10
+IntStream.rangeClosed(1, 5).filter(x -> x % 2 == 1).boxed().collect(Collectors.toList()) => [1, 3, 5]
+IntStream.of(new int[] {3, 1, 2}).sorted().boxed().collect(Collectors.toList()) => [1, 2, 3]
+IntStream.range(0, 5).average().getAsDouble() => 2.0
+IntStream.range(0, 5).summaryStatistics() => IntSummaryStatistics{count=5, sum=10, min=0, average=2.000000, max=4}
+IntStream.range(0, 3).mapToObj(x -> 'v' + x).collect(Collectors.joining(',')) => v0,v1,v2
+IntStream.range(0, 3).asDoubleStream().sum() => 3.0
+LongStream.rangeClosed(1L, 5L).reduce(1L, (a, b) -> a * b) => 120
+DoubleStream.of(new double[] {1.0, 2.5}).summaryStatistics() => DoubleSummaryStatistics{count=2, sum=3.500000, min=1.000000, average=1.750000, max=2.500000}
+DoubleStream.of(new double[] {1.0, 2.5}).max().getAsDouble() => 2.5
+Stream.of(new def[] {1, 2, 3}).skip(1).count() => 2
+Stream.concat([1].stream(), [2].stream()).collect(Collectors.toList()) => [1, 2]
+[1, 2, 3, 4].stream().collect(Collectors.partitioningBy(x -> x > 2)) => {false=[1, 2], true=[3, 4]}
+[1, 2, 3, 4].stream().collect(Collectors.partitioningBy(x -> x > 2, Collectors.counting())) => {false=2, true=2}
+[1, 2, 3, 4].stream().collect(Collectors.averagingInt(x -> x)) => 2.5
+[1, 2, 3, 4].stream().collect(Collectors.summingInt(x -> x)) => 10
+[1, 2, 3, 4].stream().collect(Collectors.summingDouble(x -> x)) => 10.0
+[1, 2, 3, 4].stream().collect(Collectors.summarizingInt(x -> x)) => IntSummaryStatistics{count=4, sum=10, min=1, average=2.500000, max=4}
+[1, 2, 3, 4].stream().collect(Collectors.summarizingDouble(x -> x)) => DoubleSummaryStatistics{count=4, sum=10.000000, min=1.000000, average=2.500000, max=4.000000}
+[1, 2, 3, 4].stream().collect(Collectors.maxBy(Comparator.naturalOrder())) => Optional[4]
+[1, 2, 3, 4].stream().collect(Collectors.minBy(Comparator.naturalOrder())).get() => 1
+[1, 2, 3, 4].stream().collect(Collectors.reducing(0, (a, b) -> a + b)) => 10
+[1, 2, 3, 4].stream().collect(Collectors.mapping(x -> x * 2, Collectors.toList())) => [2, 4, 6, 8]
+[1, 2, 3, 4].stream().collect(Collectors.collectingAndThen(Collectors.toList(), l -> l.size())) => 4
+['a', 'bb', 'cc'].stream().collect(Collectors.groupingBy(x -> x.length(), Collectors.counting())) => {1=1, 2=2}
+['a', 'bb', 'cc'].stream().collect(Collectors.groupingBy(x -> x.length(), TreeMap::new, Collectors.toList())) => {1=[a], 2=[bb, cc]}
+['a', 'bb'].stream().collect(Collectors.toMap(x -> x, x -> x.length())).get('bb') => 2
+['a', 'bb', 'cc'].stream().collect(Collectors.toMap(x -> x.length(), x -> x, (a, b) -> a + b)) => {1=a, 2=bbcc}
+['a', 'bb'].stream().collect(Collectors.joining('-', '<', '>')) => <a-bb>
+[1, 2, 2].stream().collect(Collectors.toSet()).size() => 2
+[1, 2, 3].stream().collect(Collectors.toCollection(TreeSet::new)) => [1, 2, 3]
+[3, 1, 2].stream().sorted(Comparator.reverseOrder()).collect(Collectors.toList()) => [3, 2, 1]
+[1, 2, 3].stream().anyMatch(x -> x > 2) => true
+[1, 2, 3].stream().noneMatch(x -> x > 2) => false
+[1, 2, 3].stream().reduce((a, b) -> a + b).get() => 6
+[[1], [2, 3]].stream().flatMap(l -> l.stream()).collect(Collectors.toList()) => [1, 2, 3]
+[1, 2, 3].stream().peek(x -> x).findFirst().get() => 1
+Collections.max([1, 5, 3]) => 5
+Collections.frequency([1, 1, 2], 1) => 2
+Collections.nCopies(3, 'a') => [a, a, a]
+List l = [1, 2, 3, 4]; Collections.rotate(l, 1) ;; l => [4, 1, 2, 3]
+List l = [1, 2, 3, 4]; Collections.swap(l, 0, 3) ;; l => [4, 2, 3, 1]
+List l = [1, 2, 3, 4]; Collections.reverse(l) ;; l => [4, 3, 2, 1]
+Collections.disjoint([1, 2], [3]) => true
+Collections.binarySearch([1, 3, 5], 3) => 1
+Collections.unmodifiableList([1]).add(2) => E null
+Collections.emptyMap().size() => 0
+Arrays.asList(new def[] {1, 2}).size() => 2
+Objects.hash(new def[] {1, 'a'}) => 1089
+Objects.equals(null, null) => true
+Objects.requireNonNull(null, 'gone') => E gone
+Objects.toString(null, 'd') => d
+StringJoiner j = new StringJoiner(',', '[', ']'); j.add('a').add('b') ;; j.toString() + j.length() => [a,b]5
+Locale.ROOT.toString() + Locale.US + Locale.ENGLISH => en_USen
+Locale.forLanguageTag('de-AT') => de_AT
+Locale.US.getCountry() + Locale.US.getLanguage() + Locale.US.toLanguageTag() + Locale.US.getISO3Country() + Locale.US.getISO3Language() => USenen-USUSAeng
+new Locale('tr', 'TR').toLanguageTag() => tr-TR
+'I'.toLowerCase(new Locale('tr')) => ı
+'i'.toUpperCase(new Locale('tr')) => İ
+Iterator i = [1, 2, 3].iterator(); i.next(); i.remove() ;; i.next() => 2
+new IntSummaryStatistics().getAverage() => 0.0
+Map.Entry e = ['a': 1].entrySet().iterator().next() ;; e.getKey() + e.getValue() => a1
+new AbstractMap.SimpleEntry('a', 1) => a=1
+/b/.split('abc').length => 2
+/a(b)c/.matcher('xabc').find() => true
+def m = /a(b)c/.matcher('xabc'); m.find() ;; m.group(1) + m.start() + m.end() + m.groupCount() => b141
+/B/i.asPredicate().test('abc') => true
+Pattern p = /a+/ ;; p.pattern() + p.flags() => a+0
+/,/.splitAsStream('a,b').count() => 2
+byte[] b = new byte[] {(byte)97, (byte)63, (byte)62, (byte)98} ;; Base64.getEncoder().encodeToString(b) + Base64.getUrlEncoder().withoutPadding().encodeToString(b) + Base64.getMimeEncoder().encodeToString(b) => YT8+Yg==YT8-YgYT8+Yg==
+TreeMap m = new TreeMap(); m.put('b', 2); m.put('a', 1); m.put('d', 4) ;; m.headMap('b').toString() + m.headMap('b', true).toString() + m.tailMap('b').toString() + m.subMap('a', 'd').toString() + m.descendingMap().toString() + m.firstEntry() + m.pollLastEntry() + m => {a=1}{a=1, b=2}{b=2, d=4}{a=1, b=2}{d=4, b=2, a=1}a=1d=4{a=1, b=2}
+TreeSet s = new TreeSet(); s.add(3); s.add(1); s.add(2) ;; s.toString() + s.first() + s.last() + s.floor(5) + s.ceiling(2) + s.lower(1) + s.higher(2) + s.headSet(2).toString() + s.tailSet(2).toString() + s.descendingSet().toString() + s.pollFirst() + s => [1, 2, 3]1332null3[1][2, 3][3, 2, 1]1[2, 3]
+PriorityQueue q = new PriorityQueue(); q.add(3); q.add(1); q.add(2) ;; q.poll() + ',' + q.peek() + ',' + q.size() + q => 1,2,2[2, 3]
+PriorityQueue q = new PriorityQueue(Comparator.reverseOrder()); q.add(3); q.add(1); q.offer(5) ;; q.poll() => 5
+Stack s = new Stack(); s.push(1); s.push(2) ;; s.peek() + ',' + s.pop() + ',' + s.search(1) + ',' + s.empty() => 2,2,1,false
+Vector v = new Vector(); v.addElement(1); v.insertElementAt(2, 0); v.setElementAt(5, 1) ;; v.toString() + v.elementAt(0) + v.firstElement() + v.lastElement() => [2, 5]225
+Iterator i = new ArrayList([1, 2]).iterator(); i.next() ;; i.hasNext() => true
+[3, 1, 2].iterator().next() => 3
+List l = [3, 1, 2]; l.sort(null) ;; l => [1, 2, 3]
+List l = [3, 1, 2]; l.removeIf(x -> x > 2) ;; l => [1, 2]
+List l = [3, 1, 2] ;; l.subList(1, 3) => [1, 2]
+List l = [3, 1, 2] ;; l[-1] => 2
+List l = [3, 1, 2]; l[-1] = 9 ;; l => [3, 1, 9]
+int[] a = new int[] {1, 2} ;; a[-1] => 2
+StringJoiner j = new StringJoiner(','); j.setEmptyValue('none') ;; j.toString() => none
+Comparator c = Comparator.comparing(x -> x.length()) ;; ['bb', 'a', 'cc'].stream().sorted(c.thenComparing(Comparator.reverseOrder())).collect(Collectors.toList()) => [a, cc, bb]
+['bb', 'a'].stream().sorted(Comparator.comparingInt(x -> x.length()).reversed()).collect(Collectors.toList()) => [bb, a]
+[1, null].stream().filter(x -> Objects.nonNull(x)).count() => 1
+[null, 2, 1].stream().sorted(Comparator.nullsFirst(Comparator.naturalOrder())).collect(Collectors.toList()) => [null, 1, 2]
+['a', 'b'].stream().map(x -> x + 1).toArray().length => 2
+['5', '6'].stream().mapToInt(Integer::parseInt).sum() => 11
+[1, 2, 3].stream().mapToDouble(x -> x).average().getAsDouble() => 2.0
+[1, 2, 3].stream().limit(2).skip(1).distinct().count() => 1
+[2, 2, 3].stream().distinct().map(String::valueOf).collect(Collectors.joining('|')) => 2|3
+Stream.builder().add(1).add(2).build().count() => 2
+Stream.empty().findAny().isPresent() => false
+['x': 1].entrySet().stream().map(e -> e.getKey() + e.getValue()).findFirst().get() => x1
+['x': 1].hashCode() => 121
+[1, 'a', 2.5].hashCode() => 1074037727
+['a', 'b'].equals(['a', 'b']) => true
+[3, 1, 2].stream().mapToDouble(x -> x).max().getAsDouble() => 3.0
+'2024-01-31T10:20:30+02:00'.length() => 25

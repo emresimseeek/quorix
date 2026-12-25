@@ -80,17 +80,18 @@ fn has_several_buckets(kind: &AggKind) -> bool {
 
 type Doc = (usize, u32);
 
-struct Cluster {
-    centroid: f64,
-    min: f64,
-    max: f64,
+pub(crate) struct Cluster<T> {
+    pub(crate) centroid: f64,
+    pub(crate) min: f64,
+    pub(crate) max: f64,
     /// Values in the cluster.
-    size: u64,
-    /// Documents for the sub-aggregations; empty without them.
-    docs: Vec<Doc>,
+    pub(crate) size: u64,
+    /// Documents for the sub-aggregations, or what parts of a result know about them; empty
+    /// without sub-aggregations.
+    pub(crate) docs: Vec<T>,
 }
 
-impl Cluster {
+impl Cluster<Doc> {
     fn new(value: f64, doc: Doc, keep_docs: bool) -> Self {
         Self {
             centroid: value,
@@ -120,7 +121,7 @@ struct Clustering {
     /// Values that are not clustered yet, in collection order.
     buffer: Vec<(f64, Doc)>,
     /// Sorted by centroid; empty until the buffer is cut into clusters.
-    clusters: Vec<Cluster>,
+    clusters: Vec<Cluster<Doc>>,
     average_distance: f64,
 }
 
@@ -181,7 +182,7 @@ impl Clustering {
 }
 
 /// The cluster with the centroid closest to `value`, found the way the reference searches.
-fn nearest(clusters: &[Cluster], value: f64) -> usize {
+fn nearest(clusters: &[Cluster<Doc>], value: f64) -> usize {
     let closer = |a: usize, b: usize| {
         if (clusters[a].centroid - value).abs() < (clusters[b].centroid - value).abs() {
             a
@@ -216,7 +217,7 @@ fn nearest(clusters: &[Cluster], value: f64) -> usize {
 }
 
 /// Joins `parts`, which are neighbors in centroid order, into one cluster.
-fn join(mut parts: Vec<Cluster>) -> Option<Cluster> {
+fn join<T>(mut parts: Vec<Cluster<T>>) -> Option<Cluster<T>> {
     if parts.len() == 1 {
         return parts.pop();
     }
@@ -247,7 +248,7 @@ fn join(mut parts: Vec<Cluster>) -> Option<Cluster> {
 }
 
 /// Joins every run of neighbors whose lengths `runs` names.
-fn join_runs(clusters: Vec<Cluster>, runs: &[usize]) -> Vec<Cluster> {
+fn join_runs<T>(clusters: Vec<Cluster<T>>, runs: &[usize]) -> Vec<Cluster<T>> {
     let mut rest = clusters.into_iter();
     runs.iter()
         .filter_map(|&len| join(rest.by_ref().take(len).collect()))
@@ -255,7 +256,7 @@ fn join_runs(clusters: Vec<Cluster>, runs: &[usize]) -> Vec<Cluster> {
 }
 
 /// Joins the two closest neighbors until `target` clusters are left.
-fn merge_to(clusters: Vec<Cluster>, target: usize) -> Vec<Cluster> {
+fn merge_to<T>(clusters: Vec<Cluster<T>>, target: usize) -> Vec<Cluster<T>> {
     // (centroid, values, clusters of the run)
     let mut plan: Vec<(f64, u64, usize)> =
         clusters.iter().map(|c| (c.centroid, c.size, 1)).collect();
@@ -279,12 +280,13 @@ fn merge_to(clusters: Vec<Cluster>, target: usize) -> Vec<Cluster> {
     join_runs(clusters, &runs)
 }
 
-/// The steps that turn the clusters of a collection into the buckets of the response.
-fn reduce(clusters: Vec<Cluster>, target: usize) -> Vec<Cluster> {
-    let equal_runs = |clusters: &[Cluster], same: fn(&Cluster, &Cluster) -> bool| {
+/// The steps that turn the clusters of a collection, sorted by centroid, into the buckets of the
+/// response.
+pub(crate) fn reduce<T>(clusters: Vec<Cluster<T>>, target: usize) -> Vec<Cluster<T>> {
+    let equal_runs = |clusters: &[Cluster<T>], same: fn(&Cluster<T>, &Cluster<T>) -> bool| {
         clusters
             .chunk_by(same)
-            .map(<[Cluster]>::len)
+            .map(<[Cluster<T>]>::len)
             .collect::<Vec<_>>()
     };
     let runs = equal_runs(&clusters, |a, b| a.centroid.total_cmp(&b.centroid).is_eq());
@@ -393,8 +395,14 @@ pub(crate) fn execute_variable_width_histogram(
         clustering.cluster_buffer();
     }
 
+    let clusters = if ctx.partial().is_some() {
+        // The clusters of all parts are merged down together.
+        clustering.clusters
+    } else {
+        reduce(clustering.clusters, spec.buckets)
+    };
     let mut buckets = Vec::new();
-    for cluster in reduce(clustering.clusters, spec.buckets) {
+    for cluster in clusters {
         let sub = if sub_aggs.is_empty() {
             BTreeMap::new()
         } else {
@@ -425,7 +433,7 @@ pub(crate) fn execute_variable_width_histogram(
 mod tests {
     use super::*;
 
-    fn buckets(values: &[f64], shard_size: usize, initial_buffer: usize) -> Vec<Cluster> {
+    fn buckets(values: &[f64], shard_size: usize, initial_buffer: usize) -> Vec<Cluster<Doc>> {
         let mut clustering = Clustering {
             shard_size,
             initial_buffer,
@@ -443,7 +451,7 @@ mod tests {
         reduce(clustering.clusters, 2)
     }
 
-    fn shape(clusters: &[Cluster]) -> Vec<(f64, f64, f64, u64)> {
+    fn shape(clusters: &[Cluster<Doc>]) -> Vec<(f64, f64, f64, u64)> {
         clusters
             .iter()
             .map(|c| (c.min, c.centroid, c.max, c.size))

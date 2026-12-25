@@ -1132,6 +1132,13 @@ impl QuicTransport {
         }
     }
 
+    /// Closes the search and bulk connections to `peer`, which its process ended without
+    /// closing: nothing tells so over QUIC before the idle timeout. The next call connects anew.
+    pub async fn drop_data_connections(&self, peer: &NodeId) {
+        self.search_pool.drop_peer(peer).await;
+        self.bulk_pool.drop_peer(peer).await;
+    }
+
     /// Forgets a peer: closes its connections and fails calls that wait for it.
     pub fn remove_peer(&self, peer: &NodeId) {
         self.peers

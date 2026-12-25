@@ -227,11 +227,11 @@ async fn a_deposed_primary_does_not_answer_a_delete_of_a_missing_document() {
     assert_eq!(missing.status, 404, "{}", missing.body);
 
     // The copies learn of a newer primary term; this node has not heard of it.
-    let (uuid, _) = cluster.allocation(old, "ledger").expect("allocation");
+    let (uuid, alloc) = cluster.allocation(old, "ledger").expect("allocation");
     for name in &rest {
         let engine = cluster.node(name).engine().expect("engine");
         engine
-            .apply_replicated_ops(&uuid, 2, Vec::new(), false)
+            .apply_replicated_ops(&uuid, alloc.primary_term + 1, Vec::new(), false)
             .expect("term raised");
     }
     let refused = cluster.http(old, "DELETE", "/ledger/_doc/never", "").await;

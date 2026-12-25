@@ -21,6 +21,23 @@ pub(crate) enum GroupKey {
     Term(Vec<u8>),
 }
 
+impl GroupKey {
+    /// One byte for the kind, then the value.
+    pub(crate) fn to_bytes(&self) -> Vec<u8> {
+        let (kind, value): (u8, Vec<u8>) = match self {
+            Self::Missing => (0, Vec::new()),
+            Self::Long(v) => (1, v.to_le_bytes().to_vec()),
+            Self::Unsigned(v) => (2, v.to_le_bytes().to_vec()),
+            Self::Double(v) => (3, v.to_le_bytes().to_vec()),
+            Self::Term(v) => (4, v.clone()),
+        };
+        let mut out = Vec::with_capacity(value.len() + 1);
+        out.push(kind);
+        out.extend_from_slice(&value);
+        out
+    }
+}
+
 /// Reads the group of a document.
 pub(crate) fn group_key(
     segment: &dyn SegmentReader,

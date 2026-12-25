@@ -674,6 +674,38 @@ pub(crate) fn eval_intervals_window(
     out_scores: &mut ScoreBuffer,
     stats: &mut QueryExecutionStats,
 ) -> QuorixResult<()> {
+    let mut matched = SelectionMask::new_empty();
+    for_each_match(
+        q,
+        segment,
+        sec,
+        analyzers,
+        base_doc,
+        active_mask,
+        stats,
+        |rel, freq| {
+            matched.set(rel);
+            if needs_score {
+                out_scores.0[rel] += score_interval_freq(freq, q.boost, DEFAULT_INTERVAL_K1);
+            }
+        },
+    )?;
+    out_mask.or_assign(&matched);
+    Ok(())
+}
+
+/// Calls `on_match` with every matching document of a window and its interval frequency.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn for_each_match(
+    q: &IntervalsQuery,
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    analyzers: &AnalyzerRegistry,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    stats: &mut QueryExecutionStats,
+    mut on_match: impl FnMut(usize, f32),
+) -> QuorixResult<()> {
     if active_mask.is_empty() {
         return Ok(());
     }
@@ -717,7 +749,6 @@ pub(crate) fn eval_intervals_window(
         buffer: Vec::new(),
     };
     let shortest = min_extent(&root);
-    let mut matched = SelectionMask::new_empty();
     let mut failed: Option<QuorixError> = None;
     candidates.for_each_active(|rel| {
         if failed.is_some() {
@@ -734,17 +765,12 @@ pub(crate) fn eval_intervals_window(
             }
         };
         if let Some(freq) = freq {
-            matched.set(rel as usize);
-            if needs_score {
-                out_scores.0[rel as usize] +=
-                    score_interval_freq(freq, q.boost, DEFAULT_INTERVAL_K1);
-            }
+            on_match(rel as usize, freq);
         }
     });
     let failed = failed.or_else(|| scripts.iter().find_map(|s| s.error.borrow_mut().take()));
     if let Some(error) = failed {
         return Err(error);
     }
-    out_mask.or_assign(&matched);
     Ok(())
 }

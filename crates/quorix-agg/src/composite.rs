@@ -175,6 +175,74 @@ fn cmp_tuple(
     Ordering::Equal
 }
 
+fn source_orders(spec: &CompositeSpec) -> Vec<(CompositeSourceOrder, CompositeMissingOrder)> {
+    spec.sources
+        .iter()
+        .map(|s| (s.spec.order(), s.missing_order))
+        .collect()
+}
+
+/// The key of a bucket by source name. Dates stay numbers without `formatted`.
+fn shown_key(
+    spec: &CompositeSpec,
+    tuple: &[CanonicalKeyVal],
+    formatted: bool,
+) -> BTreeMap<String, CompositeKeyValue> {
+    spec.sources
+        .iter()
+        .zip(tuple)
+        .map(|(src, val)| {
+            let kv = match (&src.spec, val) {
+                (CompositeSourceSpec::DateHistogram(dh), CanonicalKeyVal::Integer(ms))
+                    if formatted && dh.format.is_some() =>
+                {
+                    CompositeKeyValue::String(crate::histogram::format_epoch_millis_with_format(
+                        *ms,
+                        &resolve_time_zone(dh.time_zone.as_deref())
+                            .unwrap_or(jiff::tz::TimeZone::UTC),
+                        dh.format.as_deref(),
+                    ))
+                }
+                _ => val.to_kv(),
+            };
+            (src.name.clone(), kv)
+        })
+        .collect()
+}
+
+/// The first page of the buckets that parts of a result have, with the keys as they are shown.
+/// The parts have left out what comes before the `after` key.
+pub(crate) fn first_page<T>(
+    spec: &CompositeSpec,
+    buckets: Vec<(Vec<CompositeKeyValue>, T)>,
+) -> Vec<(BTreeMap<String, CompositeKeyValue>, T)> {
+    let orders = source_orders(spec);
+    let mut rows: Vec<(Vec<CanonicalKeyVal>, T)> = buckets
+        .into_iter()
+        .map(|(key, rest)| {
+            let tuple = key
+                .iter()
+                .zip(&spec.sources)
+                .map(|(value, source)| match (value, &source.spec) {
+                    (CompositeKeyValue::String(text), CompositeSourceSpec::GeotileGrid(_)) => {
+                        geotile_code(text).map_or_else(
+                            || CanonicalKeyVal::from_kv(value),
+                            CanonicalKeyVal::GeoTile,
+                        )
+                    }
+                    _ => CanonicalKeyVal::from_kv(value),
+                })
+                .collect();
+            (tuple, rest)
+        })
+        .collect();
+    rows.sort_by(|a, b| cmp_tuple(&a.0, &b.0, &orders));
+    rows.truncate(spec.size);
+    rows.into_iter()
+        .map(|(tuple, rest)| (shown_key(spec, &tuple, true), rest))
+        .collect()
+}
+
 /// Extracts per-document key vectors for a single `composite` source in one segment.
 fn extract_source_keys_for_segment(
     source: &CompositeSourceSpec,
@@ -498,11 +566,7 @@ where
         });
     }
 
-    let orders: Vec<(CompositeSourceOrder, CompositeMissingOrder)> = spec
-        .sources
-        .iter()
-        .map(|s| (s.spec.order(), s.missing_order))
-        .collect();
+    let orders = source_orders(spec);
     let after_tuple: Option<Vec<CanonicalKeyVal>> = spec.after_key.as_ref().map(|after_map| {
         spec.sources
             .iter()
@@ -667,23 +731,7 @@ where
     let mut last_key: Option<BTreeMap<String, CompositeKeyValue>> = None;
 
     for (tup, doc_count) in entries {
-        let mut key_map = BTreeMap::new();
-        for (src, val) in spec.sources.iter().zip(tup.iter()) {
-            let kv = match (&src.spec, val) {
-                (CompositeSourceSpec::DateHistogram(dh), CanonicalKeyVal::Integer(ms))
-                    if dh.format.is_some() =>
-                {
-                    CompositeKeyValue::String(crate::histogram::format_epoch_millis_with_format(
-                        *ms,
-                        &resolve_time_zone(dh.time_zone.as_deref())
-                            .unwrap_or(jiff::tz::TimeZone::UTC),
-                        dh.format.as_deref(),
-                    ))
-                }
-                _ => val.to_kv(),
-            };
-            key_map.insert(src.name.clone(), kv);
-        }
+        let key_map = shown_key(spec, &tup, ctx.partial().is_none());
         let sub_res = if !sub_aggs.is_empty()
             && let Some(mut per_seg) = bucket_docs.remove(&tup)
         {

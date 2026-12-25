@@ -724,32 +724,79 @@ impl SingleNodeEngine {
     }
 
     /// The names of every index that `expression` covers. Names of missing indices are kept, so
-    /// that the answer does not depend on whether they exist.
+    /// that the answer does not depend on whether they exist. Remote targets keep their
+    /// `alias:pattern` prefix (with wildcard aliases expanded) so local permissions never grant
+    /// access to remote indices.
     pub(crate) fn access_targets(
         &self,
         expression: Option<&str>,
     ) -> QuorixResult<Vec<Vec<String>>> {
-        // A remote index is checked with its own name.
-        let local: Option<String> = expression.map(|expression| {
-            expression
+        let mut local_parts: Vec<&str> = Vec::new();
+        let mut targets: Vec<Vec<String>> = Vec::new();
+        if let Some(expression) = expression {
+            // Track remote aliases with left-to-right exclusion semantics (`-alias:*`).
+            let mut remote_map: std::collections::BTreeMap<String, Vec<String>> =
+                std::collections::BTreeMap::new();
+            for part in expression
                 .split(',')
-                .map(|part| part.split_once(':').map_or(part, |(_, index)| index).trim())
-                .collect::<Vec<_>>()
-                .join(",")
-        });
-        let mut targets: Vec<Vec<String>> = self
-            .resolve_indices(local.as_deref(), true, true)?
-            .iter()
-            .map(|index| self.access_names(index))
-            .collect();
-        for part in local.as_deref().unwrap_or_default().split(',') {
-            if !part.is_empty()
-                && !part.contains('*')
-                && !part.starts_with('-')
-                && !matches!(part, "_all" | "_none")
-                && !self.target_exists(part)
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
             {
-                targets.push(vec![part.to_owned()]);
+                let bare = part.strip_prefix('-').unwrap_or(part);
+                if !bare.starts_with('<')
+                    && let Some((alias_pat, idx_pat)) = bare.split_once(':')
+                {
+                    let matched = self.remote_clusters.resolve_aliases(alias_pat);
+                    if part.starts_with('-') {
+                        if idx_pat == "*" {
+                            for alias in matched {
+                                remote_map.remove(&alias);
+                            }
+                        }
+                        continue;
+                    }
+                    if matched.is_empty() {
+                        targets.push(vec![part.to_owned()]);
+                    } else {
+                        for alias in matched {
+                            remote_map
+                                .entry(alias)
+                                .or_default()
+                                .push(idx_pat.to_owned());
+                        }
+                    }
+                } else {
+                    local_parts.push(part);
+                }
+            }
+            for (alias, patterns) in remote_map {
+                for pattern in patterns {
+                    targets.push(vec![format!("{alias}:{pattern}")]);
+                }
+            }
+        }
+        let local = if expression.is_none() {
+            None
+        } else if local_parts.is_empty() {
+            Some(String::new())
+        } else {
+            Some(local_parts.join(","))
+        };
+        if local.as_deref() != Some("") {
+            targets.extend(
+                self.resolve_indices(local.as_deref(), true, true)?
+                    .iter()
+                    .map(|index| self.access_names(index)),
+            );
+            for part in local_parts {
+                if !part.is_empty()
+                    && !part.contains('*')
+                    && !part.starts_with('-')
+                    && !matches!(part, "_all" | "_none")
+                    && !self.target_exists(part)
+                {
+                    targets.push(vec![part.to_owned()]);
+                }
             }
         }
         Ok(targets)
@@ -764,8 +811,25 @@ impl SingleNodeEngine {
     }
 
     fn has_alias_filter(&self, expression: Option<&str>) -> QuorixResult<bool> {
+        let local = match expression {
+            None => None,
+            Some(expr) => {
+                let parts: Vec<&str> = expr
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|p| {
+                        let bare = p.strip_prefix('-').unwrap_or(p);
+                        !p.is_empty() && (bare.starts_with('<') || !bare.contains(':'))
+                    })
+                    .collect();
+                if parts.is_empty() {
+                    return Ok(false);
+                }
+                Some(parts.join(","))
+            }
+        };
         Ok(self
-            .resolve_search_targets(expression, true, true)?
+            .resolve_search_targets(local.as_deref(), true, true)?
             .has_any_filter())
     }
 

@@ -617,9 +617,31 @@ pub fn parse_http_response(raw: &[u8], authority: &str) -> QuorixResult<(u16, Ve
             {
                 is_chunked = true;
             } else if name.trim().eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse::<usize>().ok();
+                let parsed = value
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| QuorixError::Internal {
+                        reason: format!("malformed Content-Length header from [{authority}]"),
+                        caused_by: None,
+                    })?;
+                if content_length.is_some_and(|prev| prev != parsed) {
+                    return Err(QuorixError::Internal {
+                        reason: format!("conflicting Content-Length headers from [{authority}]"),
+                        caused_by: None,
+                    });
+                }
+                content_length = Some(parsed);
             }
         }
+    }
+
+    if is_chunked && content_length.is_some() {
+        return Err(QuorixError::Internal {
+            reason: format!(
+                "ambiguous HTTP response from [{authority}]: both Transfer-Encoding and Content-Length present"
+            ),
+            caused_by: None,
+        });
     }
 
     let decoded = if is_chunked {
@@ -665,14 +687,26 @@ fn decode_chunked(mut input: &[u8]) -> QuorixResult<Vec<u8>> {
         if chunk_len == 0 {
             break;
         }
-        if input.len() < chunk_len + 2 {
+        let Some(chunk_end) = chunk_len.checked_add(2) else {
+            return Err(QuorixError::Internal {
+                reason: "malformed chunked HTTP body: chunk size overflow".to_owned(),
+                caused_by: None,
+            });
+        };
+        if input.len() < chunk_end {
             return Err(QuorixError::Internal {
                 reason: "truncated chunked HTTP body".to_owned(),
                 caused_by: None,
             });
         }
+        if &input[chunk_len..chunk_end] != b"\r\n" {
+            return Err(QuorixError::Internal {
+                reason: "malformed chunked HTTP body: missing chunk terminator CRLF".to_owned(),
+                caused_by: None,
+            });
+        }
         out.extend_from_slice(&input[..chunk_len]);
-        input = &input[chunk_len + 2..];
+        input = &input[chunk_end..];
     }
     Ok(out)
 }
@@ -832,6 +866,23 @@ mod tests {
         let raw = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
         let out = decode_chunked(raw).unwrap();
         assert_eq!(out, b"hello world");
+    }
+
+    #[test]
+    fn parse_http_response_rejects_overflow_and_ambiguous_framing() {
+        assert!(decode_chunked(b"FFFFFFFFFFFFFFFF\r\n").is_err());
+        assert!(decode_chunked(b"FFFFFFFFFFFFFFFE\r\n").is_err());
+        assert!(decode_chunked(b"2\r\nabXX0\r\n\r\n").is_err());
+
+        let bad_cl = b"HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999999\r\n\r\n{}";
+        assert!(parse_http_response(bad_cl, "127.0.0.1:9200").is_err());
+
+        let dup_cl = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n{}";
+        assert!(parse_http_response(dup_cl, "127.0.0.1:9200").is_err());
+
+        let both =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n0\r\n\r\n";
+        assert!(parse_http_response(both, "127.0.0.1:9200").is_err());
     }
 
     #[test]

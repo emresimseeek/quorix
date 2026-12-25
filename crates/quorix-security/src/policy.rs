@@ -59,14 +59,7 @@ impl UserAccess {
                 });
             }
         }
-        let has_rules = index_permissions.iter().any(|permission| {
-            permission
-                .dls
-                .as_deref()
-                .is_some_and(|dls| !dls.trim().is_empty())
-                || !permission.fls.is_empty()
-                || !permission.masked_fields.is_empty()
-        });
+        let has_rules = index_permissions.iter().any(permission_has_rules);
         Self {
             user,
             roles: names,
@@ -138,6 +131,35 @@ impl AccessPolicy for UserAccess {
     fn has_rules(&self) -> bool {
         self.has_rules
     }
+
+    fn has_rules_overlapping(&self, target: &str) -> bool {
+        if !self.has_rules {
+            return false;
+        }
+        let normalized_target = target.replace('?', "*");
+        self.index_permissions
+            .iter()
+            .filter(|permission| permission_has_rules(permission))
+            .any(|permission| {
+                permission.index_patterns.iter().any(|pattern| {
+                    if pattern.starts_with('/') && pattern.ends_with('/') {
+                        // Cannot prove regex disjointness from an arbitrary wildcard target.
+                        return true;
+                    }
+                    let normalized_pattern = pattern.replace('?', "*");
+                    quorix_common::patterns_overlap(&normalized_pattern, &normalized_target)
+                })
+            })
+    }
+}
+
+fn permission_has_rules(permission: &IndexPermission) -> bool {
+    permission
+        .dls
+        .as_deref()
+        .is_some_and(|dls| !dls.trim().is_empty())
+        || !permission.fls.is_empty()
+        || !permission.masked_fields.is_empty()
 }
 
 /// Combines the field patterns of all roles. `~` and `!` mark hidden fields; as soon as one field is
@@ -309,5 +331,32 @@ mod tests {
         assert!(policy(&["~/b.*/"]).is_field_allowed("c"));
         assert_eq!(policy(&["~/(/"]), FlsPolicy::Include(Vec::new()));
         assert!(!policy(&["~us?r"]).is_field_allowed("user.name"));
+    }
+
+    #[test]
+    fn has_rules_overlapping_detects_wildcard_and_regex_remote_rules() {
+        let mut secret = permission(&["east:secret-*"], &["read"]);
+        secret.dls = Some(r#"{"term":{"team":"red"}}"#.to_owned());
+        let broad = permission(&["east:*"], &["read"]);
+        let access = Arc::new(access(&[role("a", vec![secret]), role("b", vec![broad])]));
+        let ctx =
+            SecurityContext::new(Principal::new("alice"), Tenant::Global, 1).with_access(access);
+
+        assert!(ctx.has_rules_overlapping("east:*"));
+        assert!(ctx.has_rules_overlapping("east:secret-1"));
+        assert!(ctx.has_rules_overlapping("east:sec?et-1"));
+        assert!(!ctx.has_rules_overlapping("east:logs-*"));
+        assert!(!ctx.has_rules_overlapping("west:*"));
+
+        let mut regex_rule = permission(&["/^east:p.*/"], &["read"]);
+        regex_rule.fls = vec!["~ssn".to_owned()];
+        let regex_access = Arc::new(access_from_roles(&[role("r", vec![regex_rule])]));
+        let regex_ctx = SecurityContext::new(Principal::new("bob"), Tenant::Global, 1)
+            .with_access(regex_access);
+        assert!(regex_ctx.has_rules_overlapping("east:logs-*"));
+    }
+
+    fn access_from_roles(roles: &[RoleDefinition]) -> UserAccess {
+        access(roles)
     }
 }

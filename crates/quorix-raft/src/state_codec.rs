@@ -194,6 +194,13 @@ pub struct SerializableClusterState {
     /// Data nodes in the order in which they got data.
     #[serde(default)]
     pub data_order: Vec<NodeId>,
+    /// How copies are placed, `0` as in 1.0.0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub placement_version: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 impl SerializableClusterState {
@@ -220,6 +227,7 @@ impl SerializableClusterState {
             custom: clone_sorted(&state.custom),
             nodes: state.nodes.values().map(|n| (**n).clone()).collect(),
             data_order: (*state.data_order).clone(),
+            placement_version: state.placement_version,
         }
     }
 
@@ -254,6 +262,7 @@ impl SerializableClusterState {
                     .collect(),
             ),
             data_order: Arc::new(self.data_order),
+            placement_version: self.placement_version,
         }
     }
 }

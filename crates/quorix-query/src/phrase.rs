@@ -599,36 +599,45 @@ pub fn sloppy_phrase_freq_with(
     f64::from(freq)
 }
 
-/// Frequency of the analyzed phrase `tokens` in one document, as the scorer computes it, or
-/// `None` when a term is missing from the document.
+/// Frequency of a phrase in one document, as the scorer computes it. `slots` are the relative
+/// positions with the terms that may stand there; `None` when the document has no term of a slot.
 pub fn phrase_freq_in_doc(
     segment: &dyn SegmentReader,
     sec: &SecurityContext,
     field: &str,
-    tokens: &[PhraseToken],
+    slots: &[(u32, Vec<String>)],
     slop: u32,
     doc_id: u32,
 ) -> Option<f64> {
     let fid = segment.field_id_by_name(field, sec)?;
     let dict = segment.term_dict(fid, sec)?;
     let view = segment.positions_offsets(fid, sec)?;
-    let mut offsets = Vec::with_capacity(tokens.len());
-    let mut ids = Vec::with_capacity(tokens.len());
-    let mut positions = Vec::with_capacity(tokens.len());
-    let mut seen: Vec<&str> = Vec::new();
-    for tok in tokens {
-        let meta = dict.seek_exact(tok.term.as_bytes()).ok()??;
-        let mut reader = view.open_term(&meta).ok()?;
+    let mut offsets = Vec::with_capacity(slots.len());
+    let mut ids = Vec::with_capacity(slots.len());
+    let mut positions = Vec::with_capacity(slots.len());
+    let mut seen: Vec<&[String]> = Vec::new();
+    for (offset, terms) in slots {
         let mut list = Vec::new();
-        if !reader.read_doc_positions_into(doc_id, &mut list).ok()? {
+        for term in terms {
+            let Some(meta) = dict.seek_exact(term.as_bytes()).ok()? else {
+                continue;
+            };
+            let mut of_term = Vec::new();
+            let mut reader = view.open_term(&meta).ok()?;
+            if reader.read_doc_positions_into(doc_id, &mut of_term).ok()? {
+                list.append(&mut of_term);
+            }
+        }
+        if list.is_empty() {
             return None;
         }
         list.sort_unstable();
-        let id = seen.iter().position(|t| *t == tok.term).unwrap_or_else(|| {
-            seen.push(&tok.term);
+        list.dedup();
+        let id = seen.iter().position(|t| t == terms).unwrap_or_else(|| {
+            seen.push(terms);
             seen.len() - 1
         });
-        offsets.push(tok.rel_pos);
+        offsets.push(*offset);
         ids.push(id as u32);
         positions.push(list);
     }

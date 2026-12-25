@@ -10,6 +10,7 @@ use quorix_raft::QuorixRaftNode;
 use quorix_transport::{CallPeer, NodeCallError};
 
 use super::core::ClusterCore;
+use super::takeover;
 use super::wire::{JoinReply, JoinRequest, LeaveRequest};
 
 /// Time a joining node gets to catch up with the log before it is promoted.
@@ -79,6 +80,18 @@ fn validate_joining(node: &ClusterNode, peer: &CallPeer) -> Result<(), NodeCallE
     Ok(())
 }
 
+fn join_refusal_reason(
+    me: &NodeId,
+    joining: &NodeId,
+    untaken_metadata: bool,
+) -> Option<&'static str> {
+    if joining != me && untaken_metadata {
+        Some("the founding node has not taken over its standalone metadata yet; retry joining")
+    } else {
+        None
+    }
+}
+
 /// Adds a node to the cluster state and to the Raft group. Safe to repeat.
 pub async fn handle_join(
     core: &Arc<ClusterCore>,
@@ -99,6 +112,22 @@ pub async fn handle_join(
                 "another membership change is still running",
             )
         })?;
+    if let Some(reason) = join_refusal_reason(
+        &core.node_id,
+        &node.id,
+        takeover::has_untaken_metadata(&core.state_dir),
+    ) {
+        core.logger.warn(
+            "cluster",
+            "join_refused",
+            &[("node", node.id.as_str()), ("reason", reason)],
+        );
+        return Err(refusal(
+            503,
+            "cluster_manager_not_discovered_exception",
+            reason,
+        ));
+    }
     // The state learns the node first: a refusal (raft id of another node, unknown role text)
     // must come before the node becomes a member of the Raft group.
     let delta = ClusterStateDelta::NodeJoined { node: node.clone() };
@@ -176,5 +205,20 @@ pub async fn node_left(core: &ClusterCore, node_id: &NodeId) -> QuorixResult<()>
     {
         Ok(_) | Err(QuorixError::IllegalArgument { .. }) => Ok(()),
         Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_is_refused_for_other_nodes_while_standalone_metadata_is_untaken() {
+        let me = NodeId::new("a").expect("id");
+        let other = NodeId::new("b").expect("id");
+        let reason = join_refusal_reason(&me, &other, true).expect("refused");
+        assert!(reason.contains("standalone metadata"), "{reason}");
+        assert_eq!(join_refusal_reason(&me, &me, true), None);
+        assert_eq!(join_refusal_reason(&me, &other, false), None);
     }
 }

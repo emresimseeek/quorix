@@ -34,6 +34,14 @@ type QMembership = StoredMembershipOf<QuorixRaftTypeConfig>;
 
 /// Frame magic bytes identifying a streaming index-chunk snapshot (`QSC1`).
 pub const CHUNK_STREAM_MAGIC: [u8; 4] = *b"QSC1";
+
+/// Magic of the frames once the state has a placement version. The content is the same; 1.0.0
+/// cannot open it, so a node put back to 1.0.0 stops instead of computing other states.
+pub const PLACED_STREAM_MAGIC: [u8; 4] = *b"QSC2";
+
+fn is_stream_magic(bytes: &[u8]) -> bool {
+    bytes.starts_with(&CHUNK_STREAM_MAGIC) || bytes.starts_with(&PLACED_STREAM_MAGIC)
+}
 /// Length of the per-frame binary prefix (`magic: 4B` + `frame_len: 4B LE`).
 pub const CHUNK_FRAME_HEADER_LEN: usize = 8;
 /// Default maximum number of index metadata records packed into a single [`SnapshotIndexChunk`].
@@ -163,6 +171,9 @@ pub struct SnapshotHeaderChunk {
     /// JSON-encoded data node order (absent in older snapshots).
     #[prost(bytes = "vec", tag = "22")]
     pub data_order: Vec<u8>,
+    /// How copies are placed (absent in snapshots of 1.0.0).
+    #[prost(uint32, tag = "23")]
+    pub placement_version: u32,
 }
 
 /// Bounded batch of serialized [`IndexMetadata`] records in a streaming snapshot.
@@ -227,6 +238,10 @@ impl SnapshotChunk {
 
     /// Encodes this chunk inside a length-prefixed `QSC1` wire frame.
     pub fn encode_frame(&self) -> io::Result<Vec<u8>> {
+        self.encode_frame_as(CHUNK_STREAM_MAGIC)
+    }
+
+    fn encode_frame_as(&self, magic: [u8; 4]) -> io::Result<Vec<u8>> {
         let payload = self.encode_proto();
         let len = u32::try_from(payload.len()).map_err(|_| {
             io::Error::new(
@@ -235,7 +250,7 @@ impl SnapshotChunk {
             )
         })?;
         let mut frame = Vec::with_capacity(CHUNK_FRAME_HEADER_LEN + payload.len());
-        frame.extend_from_slice(&CHUNK_STREAM_MAGIC);
+        frame.extend_from_slice(&magic);
         frame.extend_from_slice(&len.to_le_bytes());
         frame.extend_from_slice(&payload);
         Ok(frame)
@@ -368,7 +383,7 @@ fn decode_json<T: serde::de::DeserializeOwned>(label: &str, bytes: &[u8]) -> io:
 /// Returns `true` when `bytes` begins with the `QSC1` streaming chunk frame magic.
 #[must_use]
 pub fn is_chunked_snapshot(bytes: &[u8]) -> bool {
-    bytes.len() >= CHUNK_STREAM_MAGIC.len() && bytes[..4] == CHUNK_STREAM_MAGIC
+    is_stream_magic(bytes)
 }
 
 /// Streaming sender that partitions snapshot indices into bounded [`SnapshotIndexChunk`] frames
@@ -380,6 +395,7 @@ pub struct SnapshotChunkSender {
     cursor: usize,
     next_chunk_index: u64,
     total_indices: u64,
+    magic: [u8; 4],
     hasher: Xxh3,
     trailer_emitted: bool,
     stats: SnapshotStreamStats,
@@ -483,6 +499,7 @@ impl SnapshotChunkSender {
             custom,
             nodes,
             data_order,
+            placement_version: cluster_state.map_or(0, |cs| cs.placement_version),
         };
 
         Ok(Self {
@@ -493,6 +510,11 @@ impl SnapshotChunkSender {
             next_chunk_index: 0,
             total_indices,
             hasher: Xxh3::new(),
+            magic: if cluster_state.is_some_and(|cs| cs.placement_version > 0) {
+                PLACED_STREAM_MAGIC
+            } else {
+                CHUNK_STREAM_MAGIC
+            },
             trailer_emitted: false,
             stats: SnapshotStreamStats {
                 total_indices,
@@ -573,7 +595,7 @@ impl SnapshotChunkSender {
     pub fn encode_all_framed(&mut self) -> io::Result<(Vec<u8>, SnapshotStreamStats)> {
         let mut out = Vec::new();
         while let Some(chunk) = self.next_chunk()? {
-            let frame = chunk.encode_frame()?;
+            let frame = chunk.encode_frame_as(self.magic)?;
             let frame_len = frame.len();
             self.stats.max_chunk_bytes_seen = self.stats.max_chunk_bytes_seen.max(frame_len);
             self.stats.peak_buffer_bytes = self.stats.peak_buffer_bytes.max(frame_len);
@@ -630,7 +652,7 @@ impl SnapshotChunkReceiver {
                 ),
             ));
         }
-        if frame_bytes[..4] != CHUNK_STREAM_MAGIC {
+        if !is_stream_magic(frame_bytes) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "snapshot chunk frame magic mismatch (expected QSC1)",
@@ -865,6 +887,7 @@ impl SnapshotChunkReceiver {
                 custom,
                 nodes,
                 data_order,
+                placement_version: header.placement_version,
             })
         } else {
             None
@@ -900,7 +923,7 @@ impl SnapshotChunkReceiver {
                     "truncated snapshot chunk frame header in stream",
                 ));
             }
-            if bytes[offset..offset + 4] != CHUNK_STREAM_MAGIC {
+            if !is_stream_magic(&bytes[offset..]) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "snapshot chunk frame magic mismatch in stream",

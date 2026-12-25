@@ -715,6 +715,9 @@ pub(crate) fn compiled_registry_with_ism(
     ism_router: Arc<dyn PluginRouter>,
     backend: &SingleNodeIsmBackend,
     sm: Arc<quorix_plugins::SmEngine>,
+    #[cfg(any(feature = "all-plugins", feature = "plugin-ltr"))] ltr_engine: Arc<
+        quorix_plugins::LtrEngine,
+    >,
 ) -> PluginRegistry {
     let registry = PluginRegistry::new();
     registry.register(ism_router);
@@ -737,7 +740,7 @@ pub(crate) fn compiled_registry_with_ism(
     registry.register(rollups);
 
     #[cfg(any(feature = "all-plugins", feature = "plugin-ltr"))]
-    registry.register(Arc::new(quorix_plugins::LtrPluginRouter::default()));
+    registry.register(Arc::new(quorix_plugins::LtrPluginRouter::new(ltr_engine)));
 
     #[cfg(any(feature = "all-plugins", feature = "plugin-relevance"))]
     registry.register(Arc::new(quorix_plugins::RelevancePluginRouter::default()));

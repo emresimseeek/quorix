@@ -195,6 +195,16 @@ impl OutboundTls {
         Ok(REINDEX.get_or_init(|| tls).clone())
     }
 
+    /// The client of cross-cluster search (`cluster.remote.ssl.*`).
+    pub fn for_remote_clusters() -> QuorixResult<Self> {
+        static REMOTE: OnceLock<OutboundTls> = OnceLock::new();
+        if let Some(tls) = REMOTE.get() {
+            return Ok(tls.clone());
+        }
+        let tls = Self::new(&installed_settings().remote_cluster_tls)?;
+        Ok(REMOTE.get_or_init(|| tls).clone())
+    }
+
     fn from_roots(roots: RootCertStore, mode: VerificationMode) -> QuorixResult<Self> {
         if roots.is_empty() && mode != VerificationMode::None {
             return Err(QuorixError::IllegalArgument {

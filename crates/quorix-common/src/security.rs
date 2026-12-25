@@ -434,6 +434,12 @@ pub trait AccessPolicy: fmt::Debug + Send + Sync {
 
     /// Returns `true` when any role of the user carries document, field or masking rules.
     fn has_rules(&self) -> bool;
+
+    /// Returns `true` when any document, field or masking rule can match an index covered by
+    /// `pattern`.
+    fn has_rules_overlapping(&self, pattern: &str) -> bool {
+        self.has_rules() && !self.index_rules(&[pattern]).is_unrestricted()
+    }
 }
 
 /// Shared [`AccessPolicy`] of a request. Two handles are equal when they are the same policy.
@@ -535,6 +541,15 @@ impl SecurityContext {
             }
             _ => Cow::Borrowed(self),
         }
+    }
+
+    /// Returns `true` when any document, field or masking rules can match an index covered by
+    /// `pattern`.
+    #[must_use]
+    pub fn has_rules_overlapping(&self, pattern: &str) -> bool {
+        self.access
+            .as_ref()
+            .is_some_and(|access| access.0.has_rules_overlapping(pattern))
     }
 
     /// Returns `true` when neither document, field nor masking rules are active.

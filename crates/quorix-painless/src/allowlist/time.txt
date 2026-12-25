@@ -1,0 +1,849 @@
+Members of java.time that the compiled tables do not have, see ext.rs for the form.
+
+class java.time.chrono.ChronoLocalDate : Temporal, Comparable
+  ChronoLocalDateTime atTime(LocalTime)
+  int compareTo(ChronoLocalDate)
+  boolean equals(Object)
+  String format(DateTimeFormatter)
+  static ChronoLocalDate from(TemporalAccessor)
+  Chronology getChronology()
+  Era getEra()
+  int hashCode()
+  boolean isAfter(ChronoLocalDate)
+  boolean isBefore(ChronoLocalDate)
+  boolean isEqual(ChronoLocalDate)
+  boolean isLeapYear()
+  int lengthOfMonth()
+  int lengthOfYear()
+  ChronoLocalDate minus(TemporalAmount)
+  ChronoLocalDate minus(long, TemporalUnit)
+  ChronoLocalDate plus(TemporalAmount)
+  ChronoLocalDate plus(long, TemporalUnit)
+  static Comparator timeLineOrder()
+  long toEpochDay()
+  String toString()
+  ChronoPeriod until(ChronoLocalDate)
+  ChronoLocalDate with(TemporalAdjuster)
+  ChronoLocalDate with(TemporalField, long)
+
+class java.time.chrono.ChronoLocalDateTime : Temporal, Comparable
+  ChronoZonedDateTime atZone(ZoneId)
+  int compareTo(ChronoLocalDateTime)
+  boolean equals(Object)
+  String format(DateTimeFormatter)
+  static ChronoLocalDateTime from(TemporalAccessor)
+  int hashCode()
+  boolean isAfter(ChronoLocalDateTime)
+  boolean isBefore(ChronoLocalDateTime)
+  boolean isEqual(ChronoLocalDateTime)
+  Chronology getChronology()
+  ChronoLocalDateTime minus(TemporalAmount)
+  ChronoLocalDateTime minus(long, TemporalUnit)
+  ChronoLocalDateTime plus(TemporalAmount)
+  ChronoLocalDateTime plus(long, TemporalUnit)
+  static Comparator timeLineOrder()
+  long toEpochSecond(ZoneOffset)
+  Instant toInstant(ZoneOffset)
+  ChronoLocalDate toLocalDate()
+  LocalTime toLocalTime()
+  String toString()
+  ChronoLocalDateTime with(TemporalAdjuster)
+  ChronoLocalDateTime with(TemporalField, long)
+
+class java.time.chrono.Chronology
+  int compareTo(Chronology)
+  ChronoLocalDate date(TemporalAccessor)
+  ChronoLocalDate date(Era, int, int, int)
+  ChronoLocalDate date(int, int, int)
+  ChronoLocalDate dateEpochDay(long)
+  ChronoLocalDate dateYearDay(Era, int, int)
+  ChronoLocalDate dateYearDay(int, int)
+  boolean equals(Object)
+  Era eraOf(int)
+  List eras()
+  static Chronology from(TemporalAccessor)
+  String getDisplayName(TextStyle, Locale)
+  String getId()
+  String getCalendarType()
+  int hashCode()
+  boolean isLeapYear(long)
+  ChronoLocalDateTime localDateTime(TemporalAccessor)
+  static Chronology of(String)
+  static Chronology ofLocale(Locale)
+  ChronoPeriod period(int, int, int)
+  int prolepticYear(Era, int)
+  ValueRange range(ChronoField)
+  String toString()
+  ChronoZonedDateTime zonedDateTime(TemporalAccessor)
+  ChronoZonedDateTime zonedDateTime(Instant, ZoneId)
+
+class java.time.chrono.ChronoPeriod : TemporalAmount
+  static ChronoPeriod between(ChronoLocalDate, ChronoLocalDate)
+  boolean equals(Object)
+  Chronology getChronology()
+  List getUnits()
+  int hashCode()
+  boolean isNegative()
+  boolean isZero()
+  ChronoPeriod minus(TemporalAmount)
+  ChronoPeriod multipliedBy(int)
+  ChronoPeriod negated()
+  ChronoPeriod normalized()
+  ChronoPeriod plus(TemporalAmount)
+  String toString()
+
+class java.time.chrono.ChronoZonedDateTime : Temporal, Comparable
+  int compareTo(ChronoZonedDateTime)
+  boolean equals(Object)
+  String format(DateTimeFormatter)
+  static ChronoZonedDateTime from(TemporalAccessor)
+  Chronology getChronology()
+  ZoneOffset getOffset()
+  ZoneId getZone()
+  int hashCode()
+  boolean isBefore(ChronoZonedDateTime)
+  boolean isAfter(ChronoZonedDateTime)
+  boolean isEqual(ChronoZonedDateTime)
+  ChronoZonedDateTime minus(TemporalAmount)
+  ChronoZonedDateTime minus(long, TemporalUnit)
+  ChronoZonedDateTime plus(TemporalAmount)
+  ChronoZonedDateTime plus(long, TemporalUnit)
+  static Comparator timeLineOrder()
+  Instant toInstant()
+  long toEpochSecond()
+  ChronoLocalDate toLocalDate()
+  LocalTime toLocalTime()
+  ChronoLocalDateTime toLocalDateTime()
+  String toString()
+  ChronoZonedDateTime with(TemporalAdjuster)
+  ChronoZonedDateTime with(TemporalField, long)
+  ChronoZonedDateTime withEarlierOffsetAtOverlap()
+  ChronoZonedDateTime withLaterOffsetAtOverlap()
+  ChronoZonedDateTime withZoneSameLocal(ZoneId)
+  ChronoZonedDateTime withZoneSameInstant(ZoneId)
+
+class java.time.chrono.Era : TemporalAccessor, TemporalAdjuster
+  String getDisplayName(TextStyle, Locale)
+  int getValue()
+
+class java.time.chrono.IsoChronology : Chronology
+  static IsoChronology INSTANCE
+  LocalDate date(TemporalAccessor)
+  LocalDate date(int, int, int)
+  LocalDate date(Era, int, int, int)
+  LocalDate dateEpochDay(long)
+  LocalDate dateYearDay(int, int)
+  LocalDate dateYearDay(Era, int, int)
+  IsoEra eraOf(int)
+  LocalDateTime localDateTime(TemporalAccessor)
+  Period period(int, int, int)
+  ZonedDateTime zonedDateTime(TemporalAccessor)
+  ZonedDateTime zonedDateTime(Instant, ZoneId)
+
+class java.time.chrono.IsoEra : Era
+  static IsoEra BCE
+  static IsoEra CE
+  int getValue()
+  static IsoEra of(int)
+  static IsoEra valueOf(String)
+  static IsoEra[] values()
+
+class java.time.format.DateTimeFormatter
+  static DateTimeFormatter BASIC_ISO_DATE
+  static DateTimeFormatter ISO_DATE
+  static DateTimeFormatter ISO_DATE_TIME
+  static DateTimeFormatter ISO_INSTANT
+  static DateTimeFormatter ISO_LOCAL_DATE
+  static DateTimeFormatter ISO_LOCAL_DATE_TIME
+  static DateTimeFormatter ISO_LOCAL_TIME
+  static DateTimeFormatter ISO_OFFSET_DATE
+  static DateTimeFormatter ISO_OFFSET_DATE_TIME
+  static DateTimeFormatter ISO_OFFSET_TIME
+  static DateTimeFormatter ISO_ORDINAL_DATE
+  static DateTimeFormatter ISO_TIME
+  static DateTimeFormatter ISO_WEEK_DATE
+  static DateTimeFormatter ISO_ZONED_DATE_TIME
+  static DateTimeFormatter RFC_1123_DATE_TIME
+  String format(TemporalAccessor)
+  Chronology getChronology()
+  ResolverStyle getResolverStyle()
+  ZoneId getZone()
+  static DateTimeFormatter ofPattern(String)
+  static DateTimeFormatter ofPattern(String, Locale)
+  TemporalAccessor parse(CharSequence)
+  def parse(CharSequence, TemporalQuery)
+  DateTimeFormatter withChronology(Chronology)
+  DateTimeFormatter withLocale(Locale)
+  DateTimeFormatter withResolverStyle(ResolverStyle)
+  DateTimeFormatter withZone(ZoneId)
+
+class java.time.format.FormatStyle
+  static FormatStyle FULL
+  static FormatStyle LONG
+  static FormatStyle MEDIUM
+  static FormatStyle SHORT
+  static FormatStyle valueOf(String)
+  static FormatStyle[] values()
+
+class java.time.format.ResolverStyle
+  static ResolverStyle LENIENT
+  static ResolverStyle SMART
+  static ResolverStyle STRICT
+  static ResolverStyle valueOf(String)
+  static ResolverStyle[] values()
+
+class java.time.format.SignStyle
+  static SignStyle ALWAYS
+  static SignStyle EXCEEDS_PAD
+  static SignStyle NEVER
+  static SignStyle NORMAL
+  static SignStyle NOT_NEGATIVE
+  static SignStyle valueOf(String)
+  static SignStyle[] values()
+
+class java.time.format.TextStyle
+  static TextStyle FULL
+  static TextStyle FULL_STANDALONE
+  static TextStyle NARROW
+  static TextStyle NARROW_STANDALONE
+  static TextStyle SHORT
+  static TextStyle SHORT_STANDALONE
+  TextStyle asNormal()
+  TextStyle asStandalone()
+  boolean isStandalone()
+  static TextStyle valueOf(String)
+  static TextStyle[] values()
+
+class java.time.format.DateTimeParseException : DateTimeException
+  new(String, CharSequence, int)
+
+class java.time.temporal.Temporal : TemporalAccessor
+  Temporal minus(long, TemporalUnit)
+  Temporal minus(TemporalAmount)
+  Temporal plus(long, TemporalUnit)
+  Temporal plus(TemporalAmount)
+  long until(Temporal, TemporalUnit)
+  Temporal with(TemporalAdjuster)
+  Temporal with(TemporalField, long)
+
+class java.time.temporal.TemporalAccessor
+  int get(TemporalField)
+  long getLong(TemporalField)
+  boolean isSupported(TemporalField)
+  def query(TemporalQuery)
+  ValueRange range(TemporalField)
+
+class java.time.temporal.TemporalAdjuster
+  Temporal adjustInto(Temporal)
+
+class java.time.temporal.TemporalAmount
+  Temporal addTo(Temporal)
+  long get(TemporalUnit)
+  List getUnits()
+  Temporal subtractFrom(Temporal)
+
+class java.time.temporal.TemporalField
+  Temporal adjustInto(Temporal, long)
+  TemporalUnit getBaseUnit()
+  String getDisplayName(Locale)
+  long getFrom(TemporalAccessor)
+  TemporalUnit getRangeUnit()
+  boolean isDateBased()
+  boolean isSupportedBy(TemporalAccessor)
+  boolean isTimeBased()
+  ValueRange range()
+  ValueRange rangeRefinedBy(TemporalAccessor)
+  String toString()
+
+class java.time.temporal.TemporalQuery
+  def queryFrom(TemporalAccessor)
+
+class java.time.temporal.TemporalUnit
+  Temporal addTo(Temporal, long)
+  long between(Temporal, Temporal)
+  Duration getDuration()
+  boolean isDateBased()
+  boolean isDurationEstimated()
+  boolean isSupportedBy(Temporal)
+  boolean isTimeBased()
+  String toString()
+
+class java.time.temporal.IsoFields
+  static TemporalField DAY_OF_QUARTER
+  static TemporalField QUARTER_OF_YEAR
+  static TemporalUnit QUARTER_YEARS
+  static TemporalField WEEK_BASED_YEAR
+  static TemporalUnit WEEK_BASED_YEARS
+  static TemporalField WEEK_OF_WEEK_BASED_YEAR
+
+class java.time.temporal.JulianFields
+  static TemporalField JULIAN_DAY
+  static TemporalField MODIFIED_JULIAN_DAY
+  static TemporalField RATA_DIE
+
+class java.time.temporal.TemporalAdjusters
+  static TemporalAdjuster dayOfWeekInMonth(int, DayOfWeek)
+  static TemporalAdjuster firstDayOfMonth()
+  static TemporalAdjuster firstDayOfNextMonth()
+  static TemporalAdjuster firstDayOfNextYear()
+  static TemporalAdjuster firstDayOfYear()
+  static TemporalAdjuster firstInMonth(DayOfWeek)
+  static TemporalAdjuster lastDayOfMonth()
+  static TemporalAdjuster lastDayOfYear()
+  static TemporalAdjuster lastInMonth(DayOfWeek)
+  static TemporalAdjuster next(DayOfWeek)
+  static TemporalAdjuster nextOrSame(DayOfWeek)
+  static TemporalAdjuster ofDateAdjuster(UnaryOperator)
+  static TemporalAdjuster previous(DayOfWeek)
+  static TemporalAdjuster previousOrSame(DayOfWeek)
+
+class java.time.temporal.TemporalQueries
+  static TemporalQuery chronology()
+  static TemporalQuery localDate()
+  static TemporalQuery localTime()
+  static TemporalQuery offset()
+  static TemporalQuery precision()
+  static TemporalQuery zone()
+  static TemporalQuery zoneId()
+
+class java.time.temporal.ValueRange
+  int checkValidIntValue(long, TemporalField)
+  long checkValidValue(long, TemporalField)
+  long getLargestMinimum()
+  long getMaximum()
+  long getMinimum()
+  long getSmallestMaximum()
+  boolean isFixed()
+  boolean isIntValue()
+  boolean isValidIntValue(long)
+  boolean isValidValue(long)
+  static ValueRange of(long, long)
+  static ValueRange of(long, long, long)
+  static ValueRange of(long, long, long, long)
+
+class java.time.temporal.WeekFields
+  static WeekFields ISO
+  static WeekFields SUNDAY_START
+  static TemporalUnit WEEK_BASED_YEARS
+  TemporalField dayOfWeek()
+  DayOfWeek getFirstDayOfWeek()
+  int getMinimalDaysInFirstWeek()
+  static WeekFields of(DayOfWeek, int)
+  static WeekFields of(Locale)
+  TemporalField weekBasedYear()
+  TemporalField weekOfMonth()
+  TemporalField weekOfWeekBasedYear()
+  TemporalField weekOfYear()
+
+class java.time.temporal.ChronoField : TemporalField, Comparable
+  static ChronoField ALIGNED_DAY_OF_WEEK_IN_MONTH
+  static ChronoField ALIGNED_DAY_OF_WEEK_IN_YEAR
+  static ChronoField ALIGNED_WEEK_OF_MONTH
+  static ChronoField ALIGNED_WEEK_OF_YEAR
+  static ChronoField AMPM_OF_DAY
+  static ChronoField CLOCK_HOUR_OF_AMPM
+  static ChronoField CLOCK_HOUR_OF_DAY
+  static ChronoField DAY_OF_MONTH
+  static ChronoField DAY_OF_WEEK
+  static ChronoField DAY_OF_YEAR
+  static ChronoField EPOCH_DAY
+  static ChronoField ERA
+  static ChronoField HOUR_OF_AMPM
+  static ChronoField HOUR_OF_DAY
+  static ChronoField INSTANT_SECONDS
+  static ChronoField MICRO_OF_DAY
+  static ChronoField MICRO_OF_SECOND
+  static ChronoField MILLI_OF_DAY
+  static ChronoField MILLI_OF_SECOND
+  static ChronoField MINUTE_OF_DAY
+  static ChronoField MINUTE_OF_HOUR
+  static ChronoField MONTH_OF_YEAR
+  static ChronoField NANO_OF_DAY
+  static ChronoField NANO_OF_SECOND
+  static ChronoField OFFSET_SECONDS
+  static ChronoField PROLEPTIC_MONTH
+  static ChronoField SECOND_OF_DAY
+  static ChronoField SECOND_OF_MINUTE
+  static ChronoField YEAR
+  static ChronoField YEAR_OF_ERA
+  int checkValidIntValue(long)
+  long checkValidValue(long)
+  static ChronoField valueOf(String)
+  static ChronoField[] values()
+
+class java.time.temporal.ChronoUnit : TemporalUnit, Comparable
+  static ChronoUnit CENTURIES
+  static ChronoUnit DAYS
+  static ChronoUnit DECADES
+  static ChronoUnit ERAS
+  static ChronoUnit FOREVER
+  static ChronoUnit HALF_DAYS
+  static ChronoUnit HOURS
+  static ChronoUnit MICROS
+  static ChronoUnit MILLENNIA
+  static ChronoUnit MILLIS
+  static ChronoUnit MINUTES
+  static ChronoUnit MONTHS
+  static ChronoUnit NANOS
+  static ChronoUnit SECONDS
+  static ChronoUnit WEEKS
+  static ChronoUnit YEARS
+  static ChronoUnit valueOf(String)
+  static ChronoUnit[] values()
+
+class java.time.temporal.UnsupportedTemporalTypeException : DateTimeException
+  new(String)
+
+class java.time.Clock
+  static Clock fixed(Instant, ZoneId)
+  ZoneId getZone()
+  Instant instant()
+  long millis()
+  static Clock offset(Clock, Duration)
+  static Clock tick(Clock, Duration)
+
+class java.time.Duration : TemporalAmount, Comparable
+  static Duration ZERO
+  Duration abs()
+  static Duration between(Temporal, Temporal)
+  Duration dividedBy(long)
+  static Duration from(TemporalAmount)
+  Duration minus(long, TemporalUnit)
+  Duration minusDays(long)
+  Duration minusHours(long)
+  Duration minusMinutes(long)
+  Duration minusMillis(long)
+  Duration minusNanos(long)
+  Duration multipliedBy(long)
+  Duration negated()
+  static Duration of(long, TemporalUnit)
+  static Duration ofNanos(long)
+  Duration plus(long, TemporalUnit)
+  Duration plusDays(long)
+  Duration plusHours(long)
+  Duration plusMinutes(long)
+  Duration plusNanos(long)
+  long toNanos()
+  Duration withSeconds(long)
+  Duration withNanos(int)
+
+class java.time.Instant : Temporal, TemporalAdjuster, Comparable
+  static Instant EPOCH
+  static Instant MAX
+  static Instant MIN
+  OffsetDateTime atOffset(ZoneOffset)
+  static Instant from(TemporalAccessor)
+  Instant minus(long, TemporalUnit)
+  Instant minusNanos(long)
+  Instant plus(long, TemporalUnit)
+  Instant truncatedTo(TemporalUnit)
+  Instant with(TemporalAdjuster)
+  Instant with(TemporalField, long)
+
+class java.time.LocalDate : ChronoLocalDate, TemporalAdjuster
+  static LocalDate MAX
+  static LocalDate MIN
+  ZonedDateTime atStartOfDay(ZoneId)
+  LocalDateTime atTime(LocalTime)
+  LocalDateTime atTime(int, int, int)
+  LocalDateTime atTime(int, int, int, int)
+  static LocalDate from(TemporalAccessor)
+  IsoChronology getChronology()
+  LocalDate minus(TemporalAmount)
+  LocalDate minus(long, TemporalUnit)
+  LocalDate minusWeeks(long)
+  static LocalDate ofYearDay(int, int)
+  static LocalDate parse(CharSequence, DateTimeFormatter)
+  LocalDate plus(TemporalAmount)
+  LocalDate plus(long, TemporalUnit)
+  Period until(ChronoLocalDate)
+  LocalDate with(TemporalAdjuster)
+  LocalDate with(TemporalField, long)
+  LocalDate withDayOfYear(int)
+
+class java.time.LocalDateTime : ChronoLocalDateTime, TemporalAdjuster
+  static LocalDateTime MIN
+  static LocalDateTime MAX
+  OffsetDateTime atOffset(ZoneOffset)
+  ZonedDateTime atZone(ZoneId)
+  static LocalDateTime from(TemporalAccessor)
+  DayOfWeek getDayOfWeek()
+  int getDayOfYear()
+  Month getMonth()
+  LocalDateTime minus(TemporalAmount)
+  LocalDateTime minus(long, TemporalUnit)
+  LocalDateTime minusHours(long)
+  LocalDateTime minusMinutes(long)
+  LocalDateTime minusMonths(long)
+  LocalDateTime minusNanos(long)
+  LocalDateTime minusSeconds(long)
+  LocalDateTime minusWeeks(long)
+  LocalDateTime minusYears(long)
+  static LocalDateTime of(LocalDate, LocalTime)
+  static LocalDateTime of(int, int, int, int, int, int)
+  static LocalDateTime of(int, int, int, int, int, int, int)
+  static LocalDateTime ofInstant(Instant, ZoneId)
+  static LocalDateTime ofEpochSecond(long, int, ZoneOffset)
+  static LocalDateTime parse(CharSequence, DateTimeFormatter)
+  LocalDateTime plus(TemporalAmount)
+  LocalDateTime plus(long, TemporalUnit)
+  LocalDateTime plusHours(long)
+  LocalDateTime plusMinutes(long)
+  LocalDateTime plusMonths(long)
+  LocalDateTime plusNanos(long)
+  LocalDateTime plusSeconds(long)
+  LocalDateTime plusWeeks(long)
+  LocalDateTime plusYears(long)
+  LocalDateTime truncatedTo(TemporalUnit)
+  LocalDateTime with(TemporalAdjuster)
+  LocalDateTime with(TemporalField, long)
+  LocalDateTime withDayOfMonth(int)
+  LocalDateTime withDayOfYear(int)
+  LocalDateTime withHour(int)
+  LocalDateTime withMinute(int)
+  LocalDateTime withMonth(int)
+  LocalDateTime withSecond(int)
+  LocalDateTime withYear(int)
+
+class java.time.LocalTime : Temporal, TemporalAdjuster, Comparable
+  static LocalTime MAX
+  static LocalTime MIDNIGHT
+  static LocalTime MIN
+  static LocalTime NOON
+  LocalDateTime atDate(LocalDate)
+  OffsetTime atOffset(ZoneOffset)
+  String format(DateTimeFormatter)
+  static LocalTime from(TemporalAccessor)
+  LocalTime minus(TemporalAmount)
+  LocalTime minus(long, TemporalUnit)
+  LocalTime minusHours(long)
+  LocalTime minusMinutes(long)
+  LocalTime minusNanos(long)
+  LocalTime minusSeconds(long)
+  static LocalTime of(int, int, int)
+  static LocalTime of(int, int, int, int)
+  static LocalTime ofNanoOfDay(long)
+  static LocalTime ofSecondOfDay(long)
+  static LocalTime parse(CharSequence, DateTimeFormatter)
+  LocalTime plus(TemporalAmount)
+  LocalTime plus(long, TemporalUnit)
+  LocalTime plusHours(long)
+  LocalTime plusMinutes(long)
+  LocalTime plusNanos(long)
+  LocalTime plusSeconds(long)
+  long toNanoOfDay()
+  int toSecondOfDay()
+  LocalTime truncatedTo(TemporalUnit)
+  LocalTime with(TemporalAdjuster)
+  LocalTime with(TemporalField, long)
+  LocalTime withHour(int)
+  LocalTime withMinute(int)
+  LocalTime withNano(int)
+  LocalTime withSecond(int)
+
+class java.time.MonthDay : TemporalAccessor, TemporalAdjuster, Comparable
+  LocalDate atYear(int)
+  int compareTo(MonthDay)
+  String format(DateTimeFormatter)
+  static MonthDay from(TemporalAccessor)
+  int getMonthValue()
+  Month getMonth()
+  int getDayOfMonth()
+  boolean isAfter(MonthDay)
+  boolean isBefore(MonthDay)
+  boolean isValidYear(int)
+  static MonthDay of(int, int)
+  static MonthDay parse(CharSequence)
+  static MonthDay parse(CharSequence, DateTimeFormatter)
+  MonthDay with(Month)
+  MonthDay withDayOfMonth(int)
+  MonthDay withMonth(int)
+
+class java.time.OffsetDateTime : Temporal, TemporalAdjuster, Comparable
+  static OffsetDateTime MAX
+  static OffsetDateTime MIN
+  ZonedDateTime atZoneSameInstant(ZoneId)
+  ZonedDateTime atZoneSimilarLocal(ZoneId)
+  int compareTo(OffsetDateTime)
+  String format(DateTimeFormatter)
+  static OffsetDateTime from(TemporalAccessor)
+  int getDayOfMonth()
+  DayOfWeek getDayOfWeek()
+  int getDayOfYear()
+  int getHour()
+  int getMinute()
+  Month getMonth()
+  int getMonthValue()
+  int getNano()
+  ZoneOffset getOffset()
+  int getSecond()
+  int getYear()
+  boolean isAfter(OffsetDateTime)
+  boolean isBefore(OffsetDateTime)
+  boolean isEqual(OffsetDateTime)
+  OffsetDateTime minus(TemporalAmount)
+  OffsetDateTime minus(long, TemporalUnit)
+  OffsetDateTime minusYears(long)
+  OffsetDateTime minusMonths(long)
+  OffsetDateTime minusWeeks(long)
+  OffsetDateTime minusDays(long)
+  OffsetDateTime minusHours(long)
+  OffsetDateTime minusMinutes(long)
+  OffsetDateTime minusSeconds(long)
+  OffsetDateTime minusNanos(long)
+  static OffsetDateTime of(LocalDate, LocalTime, ZoneOffset)
+  static OffsetDateTime of(LocalDateTime, ZoneOffset)
+  static OffsetDateTime of(int, int, int, int, int, int, int, ZoneOffset)
+  static OffsetDateTime ofInstant(Instant, ZoneId)
+  static OffsetDateTime parse(CharSequence)
+  static OffsetDateTime parse(CharSequence, DateTimeFormatter)
+  OffsetDateTime plus(TemporalAmount)
+  OffsetDateTime plus(long, TemporalUnit)
+  OffsetDateTime plusYears(long)
+  OffsetDateTime plusMonths(long)
+  OffsetDateTime plusWeeks(long)
+  OffsetDateTime plusDays(long)
+  OffsetDateTime plusHours(long)
+  OffsetDateTime plusMinutes(long)
+  OffsetDateTime plusSeconds(long)
+  OffsetDateTime plusNanos(long)
+  static Comparator timeLineOrder()
+  long toEpochSecond()
+  Instant toInstant()
+  LocalDate toLocalDate()
+  LocalDateTime toLocalDateTime()
+  LocalTime toLocalTime()
+  OffsetTime toOffsetTime()
+  ZonedDateTime toZonedDateTime()
+  OffsetDateTime truncatedTo(TemporalUnit)
+  OffsetDateTime with(TemporalAdjuster)
+  OffsetDateTime with(TemporalField, long)
+  OffsetDateTime withDayOfMonth(int)
+  OffsetDateTime withDayOfYear(int)
+  OffsetDateTime withHour(int)
+  OffsetDateTime withMinute(int)
+  OffsetDateTime withMonth(int)
+  OffsetDateTime withNano(int)
+  OffsetDateTime withSecond(int)
+  OffsetDateTime withYear(int)
+  OffsetDateTime withOffsetSameLocal(ZoneOffset)
+  OffsetDateTime withOffsetSameInstant(ZoneOffset)
+
+class java.time.OffsetTime : Temporal, TemporalAdjuster, Comparable
+  static OffsetTime MAX
+  static OffsetTime MIN
+  int compareTo(OffsetTime)
+  String format(DateTimeFormatter)
+  static OffsetTime from(TemporalAccessor)
+  int getHour()
+  int getMinute()
+  ZoneOffset getOffset()
+  int getSecond()
+  int getNano()
+  boolean isAfter(OffsetTime)
+  boolean isBefore(OffsetTime)
+  boolean isEqual(OffsetTime)
+  static OffsetTime of(LocalTime, ZoneOffset)
+  static OffsetTime of(int, int, int, int, ZoneOffset)
+  static OffsetTime ofInstant(Instant, ZoneId)
+  OffsetTime plus(TemporalAmount)
+  OffsetTime plus(long, TemporalUnit)
+  OffsetTime plusHours(long)
+  OffsetTime plusMinutes(long)
+  OffsetTime plusSeconds(long)
+  OffsetTime plusNanos(long)
+  OffsetTime minus(TemporalAmount)
+  OffsetTime minus(long, TemporalUnit)
+  OffsetTime minusHours(long)
+  OffsetTime minusMinutes(long)
+  OffsetTime minusSeconds(long)
+  OffsetTime minusNanos(long)
+  static OffsetTime parse(CharSequence)
+  static OffsetTime parse(CharSequence, DateTimeFormatter)
+  LocalTime toLocalTime()
+  OffsetTime truncatedTo(TemporalUnit)
+  OffsetTime with(TemporalAdjuster)
+  OffsetTime with(TemporalField, long)
+  OffsetTime withHour(int)
+  OffsetTime withMinute(int)
+  OffsetTime withNano(int)
+  OffsetTime withOffsetSameLocal(ZoneOffset)
+  OffsetTime withOffsetSameInstant(ZoneOffset)
+  OffsetTime withSecond(int)
+
+class java.time.Period : ChronoPeriod
+  static Period ZERO
+  static Period between(LocalDate, LocalDate)
+  static Period from(TemporalAmount)
+  IsoChronology getChronology()
+  int getDays()
+  int getMonths()
+  int getYears()
+  static Period of(int, int, int)
+  static Period ofYears(int)
+  static Period ofMonths(int)
+  static Period ofWeeks(int)
+  static Period ofDays(int)
+  static Period parse(CharSequence)
+  Period plus(TemporalAmount)
+  Period plusYears(long)
+  Period plusMonths(long)
+  Period plusDays(long)
+  Period minus(TemporalAmount)
+  Period minusYears(long)
+  Period minusMonths(long)
+  Period minusDays(long)
+  Period multipliedBy(int)
+  Period negated()
+  Period normalized()
+  long toTotalMonths()
+  Period withDays(int)
+  Period withMonths(int)
+  Period withYears(int)
+
+class java.time.Year : Temporal, TemporalAdjuster, Comparable
+  static int MAX_VALUE
+  static int MIN_VALUE
+  LocalDate atDay(int)
+  YearMonth atMonth(int)
+  LocalDate atMonthDay(MonthDay)
+  int compareTo(Year)
+  String format(DateTimeFormatter)
+  static Year from(TemporalAccessor)
+  int getValue()
+  boolean isAfter(Year)
+  boolean isLeap()
+  static boolean isLeap(long)
+  boolean isValidMonthDay(MonthDay)
+  int length()
+  Year minus(TemporalAmount)
+  Year minus(long, TemporalUnit)
+  Year minusYears(long)
+  static Year of(int)
+  static Year parse(CharSequence)
+  static Year parse(CharSequence, DateTimeFormatter)
+  Year plus(TemporalAmount)
+  Year plus(long, TemporalUnit)
+  Year plusYears(long)
+  Year with(TemporalAdjuster)
+  Year with(TemporalField, long)
+
+class java.time.YearMonth : Temporal, TemporalAdjuster, Comparable
+  LocalDate atDay(int)
+  LocalDate atEndOfMonth()
+  int compareTo(YearMonth)
+  String format(DateTimeFormatter)
+  static YearMonth from(TemporalAccessor)
+  Month getMonth()
+  int getMonthValue()
+  int getYear()
+  boolean isAfter(YearMonth)
+  boolean isBefore(YearMonth)
+  boolean isLeapYear()
+  boolean isValidDay(int)
+  int lengthOfMonth()
+  int lengthOfYear()
+  YearMonth minus(TemporalAmount)
+  YearMonth minus(long, TemporalUnit)
+  YearMonth minusYears(long)
+  YearMonth minusMonths(long)
+  static YearMonth of(int, int)
+  static YearMonth parse(CharSequence)
+  static YearMonth parse(CharSequence, DateTimeFormatter)
+  YearMonth plus(TemporalAmount)
+  YearMonth plus(long, TemporalUnit)
+  YearMonth plusYears(long)
+  YearMonth plusMonths(long)
+  YearMonth with(TemporalAdjuster)
+  YearMonth with(TemporalField, long)
+  YearMonth withYear(int)
+  YearMonth withMonth(int)
+
+class java.time.ZonedDateTime : ChronoZonedDateTime
+  static ZonedDateTime from(TemporalAccessor)
+  ZonedDateTime minus(long, TemporalUnit)
+  ZonedDateTime minusNanos(long)
+  static ZonedDateTime of(LocalDateTime, ZoneId)
+  static ZonedDateTime of(int, int, int, int, int, int, int, ZoneId)
+  static ZonedDateTime ofInstant(LocalDateTime, ZoneOffset, ZoneId)
+  static ZonedDateTime ofLocal(LocalDateTime, ZoneId, ZoneOffset)
+  static ZonedDateTime ofStrict(LocalDateTime, ZoneOffset, ZoneId)
+  static ZonedDateTime parse(CharSequence, DateTimeFormatter)
+  ZonedDateTime plus(long, TemporalUnit)
+  OffsetDateTime toOffsetDateTime()
+  ZonedDateTime truncatedTo(TemporalUnit)
+  ZonedDateTime with(TemporalAdjuster)
+  ZonedDateTime with(TemporalField, long)
+  ZonedDateTime withDayOfYear(int)
+  ZonedDateTime withEarlierOffsetAtOverlap()
+  ZonedDateTime withFixedOffsetZone()
+  ZonedDateTime withLaterOffsetAtOverlap()
+  ZonedDateTime withNano(int)
+  ZonedDateTime withZoneSameLocal(ZoneId)
+
+class java.time.ZoneId
+  static Map SHORT_IDS
+  static ZoneId of(String, Map)
+  static ZoneId ofOffset(String, ZoneOffset)
+  static ZoneId from(TemporalAccessor)
+  String getDisplayName(TextStyle, Locale)
+
+class java.time.ZoneOffset : ZoneId, TemporalAccessor, TemporalAdjuster, Comparable
+  static ZoneOffset MAX
+  static ZoneOffset MIN
+  static ZoneOffset UTC
+  static ZoneOffset from(TemporalAccessor)
+  int getTotalSeconds()
+  static ZoneOffset of(String)
+  static ZoneOffset ofHours(int)
+  static ZoneOffset ofHoursMinutes(int, int)
+  static ZoneOffset ofHoursMinutesSeconds(int, int, int)
+  static ZoneOffset ofTotalSeconds(int)
+
+class java.time.DayOfWeek : TemporalAccessor, TemporalAdjuster, Comparable
+  static DayOfWeek FRIDAY
+  static DayOfWeek MONDAY
+  static DayOfWeek SATURDAY
+  static DayOfWeek SUNDAY
+  static DayOfWeek THURSDAY
+  static DayOfWeek TUESDAY
+  static DayOfWeek WEDNESDAY
+  static DayOfWeek of(int)
+  static DayOfWeek from(TemporalAccessor)
+  String getDisplayName(TextStyle, Locale)
+  DayOfWeek minus(long)
+  DayOfWeek plus(long)
+  static DayOfWeek valueOf(String)
+  static DayOfWeek[] values()
+
+class java.time.Month : TemporalAccessor, TemporalAdjuster, Comparable
+  static Month APRIL
+  static Month AUGUST
+  static Month DECEMBER
+  static Month FEBRUARY
+  static Month JANUARY
+  static Month JULY
+  static Month JUNE
+  static Month MARCH
+  static Month MAY
+  static Month NOVEMBER
+  static Month OCTOBER
+  static Month SEPTEMBER
+  static Month from(TemporalAccessor)
+  int firstDayOfYear(boolean)
+  Month firstMonthOfQuarter()
+  String getDisplayName(TextStyle, Locale)
+  int length(boolean)
+  int maxLength()
+  int minLength()
+  Month minus(long)
+  static Month of(int)
+  Month plus(long)
+  static Month valueOf(String)
+  static Month[] values()
+
+class java.time.DateTimeException : RuntimeException
+  new(String)
+
+class java.time.zone.ZoneRulesException : DateTimeException
+  new(String)

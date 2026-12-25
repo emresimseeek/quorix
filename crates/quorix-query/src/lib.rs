@@ -11,6 +11,7 @@ mod count_mask;
 pub mod derived;
 pub mod dsl;
 pub mod exec;
+pub mod explain_parts;
 pub mod expression_lang;
 pub mod float_lit;
 pub mod function_score;
@@ -24,6 +25,7 @@ pub mod join_scope;
 pub mod joining;
 pub mod mapping_boost;
 pub mod max_score;
+pub mod moment;
 pub mod multi_field;
 mod multi_term;
 pub mod neural;
@@ -39,6 +41,7 @@ pub mod scorer;
 mod script_direct;
 pub mod script_exec;
 mod slice;
+pub mod sltr;
 pub mod source_hydrate;
 pub mod source_mutate;
 pub mod span;
@@ -111,9 +114,10 @@ pub use dsl::{
     contains_hybrid, parse_minimum_should_match, parse_query_dsl, parse_query_dsl_bytes,
 };
 pub use exec::{
-    DisjunctionStrategy, PreparedShardPlan, QueryExecOptions, QueryExecutionResult,
-    QueryExecutionStats, SearchHit, ShardStatsView, TopKSearchOptions, TopKSearchResult,
-    WindowGate, execute_query_on_segment, execute_query_on_shard, execute_query_to_bitset,
+    DisjunctionStrategy, GlobalDfsStats, GlobalFieldStats, GlobalTermEntry, GlobalTermKeyStats,
+    PreparedShardPlan, QueryExecOptions, QueryExecutionResult, QueryExecutionStats, SearchHit,
+    ShardStatsView, TopKSearchOptions, TopKSearchResult, WindowGate, collect_dfs_needs,
+    execute_query_on_segment, execute_query_on_shard, execute_query_to_bitset,
     execute_top_k_on_segment, execute_top_k_on_shard,
 };
 pub use function_score::{

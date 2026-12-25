@@ -265,32 +265,38 @@ pub(crate) fn require_sort_fields_mapped(
     kind: &AggKind,
     segments: &[Arc<dyn SegmentReader>],
 ) -> QuorixResult<()> {
-    let AggKind::Metric(MetricAggSpec::TopHits(top)) = kind else {
-        return Ok(());
-    };
-    if segments.is_empty() {
-        return Ok(());
+    match sort_fields(kind).find(|name| !segments.is_empty() && !is_mapped(name, segments)) {
+        Some(name) => Err(no_mapping_to_sort(name)),
+        None => Ok(()),
     }
+}
+
+/// The fields that the sort of a `top_hits` reads.
+pub(crate) fn sort_fields(kind: &AggKind) -> impl Iterator<Item = &str> {
+    let sort = match kind {
+        AggKind::Metric(MetricAggSpec::TopHits(top)) => top.sort.as_slice(),
+        _ => &[],
+    };
+    sort.iter()
+        .map(|sort| sort.field.as_str())
+        .filter(|name| !name.starts_with('_'))
+}
+
+/// Whether a segment maps the field `name`.
+pub(crate) fn is_mapped(name: &str, segments: &[Arc<dyn SegmentReader>]) -> bool {
     // A field hidden by field-level security is not a missing mapping: it fails later.
     let sec = &SecurityContext::unrestricted();
-    for sort in &top.sort {
-        let name = sort.field.as_str();
-        if name.starts_with('_') {
-            continue;
-        }
-        let known = |n: &str| {
-            segments
-                .iter()
-                .any(|segment| segment.field_id_by_name(n, sec).is_some())
-        };
-        // A path below an object or `flat_object` is read through its parent.
-        let root = name.split('.').next().unwrap_or(name);
-        if !known(name) && !known(root) {
-            return Err(QuorixError::QueryShard {
-                reason: format!("No mapping found for [{name}] in order to sort on"),
-                cause: None,
-            });
-        }
+    // A path below an object or `flat_object` is read through its parent.
+    let root = name.split('.').next().unwrap_or(name);
+    segments.iter().any(|segment| {
+        segment.field_id_by_name(name, sec).is_some()
+            || segment.field_id_by_name(root, sec).is_some()
+    })
+}
+
+pub(crate) fn no_mapping_to_sort(name: &str) -> QuorixError {
+    QuorixError::QueryShard {
+        reason: format!("No mapping found for [{name}] in order to sort on"),
+        cause: None,
     }
-    Ok(())
 }

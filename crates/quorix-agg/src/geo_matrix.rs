@@ -222,6 +222,42 @@ impl GeoBoundsAccumulator {
     }
 }
 
+impl GeoBoundsAccumulator {
+    /// The count and the numbers this accumulator is made of.
+    pub(crate) fn numbers(&self) -> (u64, Vec<f64>) {
+        let values = vec![
+            self.min_lat,
+            self.max_lat,
+            self.min_lon,
+            self.max_lon,
+            self.pos_lon_min,
+            self.neg_lon_max,
+        ];
+        (self.count, values)
+    }
+
+    /// Adds what [`Self::numbers`] gave for other documents.
+    pub(crate) fn add_numbers(&mut self, count: u64, numbers: &[f64]) -> Option<()> {
+        let &[min_lat, max_lat, min_lon, max_lon, pos_lon_min, neg_lon_max] = numbers else {
+            return None;
+        };
+        let other = Self {
+            spec: self.spec.clone(),
+            count,
+            min_lat,
+            max_lat,
+            min_lon,
+            max_lon,
+            has_pos_lon: pos_lon_min.is_finite(),
+            pos_lon_min,
+            has_neg_lon: neg_lon_max.is_finite(),
+            neg_lon_max,
+        };
+        MetricAccumulator::merge(self, &other);
+        Some(())
+    }
+}
+
 impl MetricAccumulator for GeoBoundsAccumulator {
     type Output = MetricResult;
 
@@ -363,6 +399,35 @@ impl GeoCentroidAccumulator {
     }
 }
 
+impl GeoCentroidAccumulator {
+    /// The count and the numbers this accumulator is made of.
+    pub(crate) fn numbers(&self) -> (u64, Vec<f64>) {
+        let (lat, lon) = (self.lat_sum, self.lon_sum);
+        (self.count, vec![lat.sum, lat.comp, lon.sum, lon.comp])
+    }
+
+    /// Adds what [`Self::numbers`] gave for other documents.
+    pub(crate) fn add_numbers(&mut self, count: u64, numbers: &[f64]) -> Option<()> {
+        let &[lat, lat_comp, lon, lon_comp] = numbers else {
+            return None;
+        };
+        let other = Self {
+            spec: self.spec.clone(),
+            count,
+            lat_sum: KahanSum {
+                sum: lat,
+                comp: lat_comp,
+            },
+            lon_sum: KahanSum {
+                sum: lon,
+                comp: lon_comp,
+            },
+        };
+        MetricAccumulator::merge(self, &other);
+        Some(())
+    }
+}
+
 impl MetricAccumulator for GeoCentroidAccumulator {
     type Output = MetricResult;
 
@@ -493,7 +558,7 @@ impl FieldMoments {
             + 6.0 * delta2 * (n1 * n1 * other.m2 + n2 * n2 * self.m2) / (n * n)
             + 4.0 * delta * (n1 * other.m3 - n2 * self.m3) / n;
 
-        self.n += other.n;
+        self.n = self.n.saturating_add(other.n);
         self.mean = mean;
         self.m2 = m2;
         self.m3 = m3;
@@ -540,7 +605,7 @@ impl PairMoments {
         self.co_moment += other.co_moment + (n - n2) * n2 / n * delta_x * delta_y;
         self.sum_x += other.sum_x;
         self.sum_y += other.sum_y;
-        self.n += other.n;
+        self.n = self.n.saturating_add(other.n);
     }
 
     fn covariance(&self) -> f64 {
@@ -613,6 +678,59 @@ impl MatrixStatsAccumulator {
             }
         }
         self.doc_count = self.doc_count.saturating_add(1);
+    }
+}
+
+impl MatrixStatsAccumulator {
+    /// The count and the numbers this accumulator is made of: five of each field, then four of
+    /// each pair of fields.
+    pub(crate) fn numbers(&self) -> (u64, Vec<f64>) {
+        let fields = self
+            .field_moments
+            .iter()
+            .flat_map(|m| [m.n as f64, m.mean, m.m2, m.m3, m.m4]);
+        let pairs = self
+            .pair_moments
+            .iter()
+            .flat_map(|m| [m.n as f64, m.sum_x, m.sum_y, m.co_moment]);
+        (self.doc_count, fields.chain(pairs).collect())
+    }
+
+    /// Adds what [`Self::numbers`] gave for other documents.
+    pub(crate) fn add_numbers(&mut self, count: u64, numbers: &[f64]) -> Option<()> {
+        let (fields, pairs) = numbers.split_at_checked(self.field_moments.len() * 5)?;
+        if pairs.len() != self.pair_moments.len() * 4 {
+            return None;
+        }
+        let other = Self {
+            spec: self.spec.clone(),
+            doc_count: count,
+            field_moments: fields
+                .as_chunks::<5>()
+                .0
+                .iter()
+                .map(|&[n, mean, m2, m3, m4]| FieldMoments {
+                    n: n as u64,
+                    mean,
+                    m2,
+                    m3,
+                    m4,
+                })
+                .collect(),
+            pair_moments: pairs
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&[n, sum_x, sum_y, co_moment]| PairMoments {
+                    n: n as u64,
+                    sum_x,
+                    sum_y,
+                    co_moment,
+                })
+                .collect(),
+        };
+        MetricAccumulator::merge(self, &other);
+        Some(())
     }
 }
 

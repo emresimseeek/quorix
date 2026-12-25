@@ -203,5 +203,7 @@ pub(crate) fn unknown_node(id: NodeId) -> Arc<ClusterNode> {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         attributes: BTreeMap::new(),
         present: true,
+        placement_version: 0,
+        process_id: String::new(),
     })
 }

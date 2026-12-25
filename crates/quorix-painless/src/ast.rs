@@ -583,6 +583,8 @@ pub enum Expr {
         element_type: TypeRef,
         /// Optional dimension expression.
         size: Option<Box<Expr>>,
+        /// Sizes of the further dimensions of `new Type[a][b]`.
+        more_sizes: Vec<Expr>,
         /// Optional array initializer list.
         initializer: Option<Vec<Expr>>,
         /// Source span.

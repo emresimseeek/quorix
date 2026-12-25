@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use openraft::RaftMetrics;
 use openraft::type_config::async_runtime::WatchReceiver;
 use quorix_common::{
-    BoxFuture, ClusterNode, ClusterState, IndexUuid, NodeId, QuorixError, QuorixResult,
+    BoxFuture, ClusterNode, ClusterState, IndexUuid, NodeId, OsRng, QuorixError, QuorixResult,
 };
 use quorix_raft::{
     OpenRaftMetadataStore, QuorixRaftTypeConfig, RaftRpcServer, TransportNetworkFactory,
@@ -258,6 +258,8 @@ impl ClusterCore {
             version,
             attributes: std::collections::BTreeMap::new(),
             present: true,
+            placement_version: quorix_common::PLACEMENT_VERSION,
+            process_id: IndexUuid::generate(&mut OsRng::new()).to_hyphenated_string(),
         };
         let rpc = RaftRpcServer::new(raft.raft().clone(), raft.leader_contact_handle());
         let forwarder = NodeCallDeltaForwarder::new(Arc::clone(&network), Arc::clone(&peers));
@@ -362,6 +364,9 @@ impl ClusterCore {
     #[must_use]
     pub fn is_caught_up(&self) -> bool {
         let metrics = self.metrics();
+        if metrics.running_state.is_err() {
+            return false;
+        }
         // A restarted node still holds the leader of its last vote, so a leader is only
         // believed once it has replicated to this node since the start. The commit index it
         // reported counts, not the one of the local log: a node whose log is behind learns it
@@ -528,6 +533,8 @@ mod tests {
             version: "3.10.1".to_owned(),
             attributes: Default::default(),
             present: true,
+            placement_version: 0,
+            process_id: String::new(),
         };
         let step = |state: &ClusterState, delta| {
             state

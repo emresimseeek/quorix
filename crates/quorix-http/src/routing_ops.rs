@@ -152,6 +152,12 @@ pub(crate) fn annotate_shards(query: &mut quorix_query::Query, math: ShardMath, 
         }
         Query::FunctionScore(q) => annotate_shards(&mut q.query, math, searched),
         Query::ScriptScore(q) => annotate_shards(&mut q.query, math, searched),
+        Query::Sltr(q) => {
+            let _ = q.visit_queries_mut(|inner| {
+                annotate_shards(inner, math, searched);
+                Ok(())
+            });
+        }
         Query::Nested(q) => annotate_shards(&mut q.query, math, searched),
         Query::HasChild(q) => annotate_shards(&mut q.query, math, searched),
         Query::HasParent(q) => annotate_shards(&mut q.query, math, searched),

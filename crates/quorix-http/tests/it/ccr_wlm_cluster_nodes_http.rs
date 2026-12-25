@@ -397,7 +397,7 @@ async fn wlm_five_routes_stats_and_429_quota_rejection() {
 }
 
 #[tokio::test]
-async fn remote_info_and_refused_remote_search() {
+async fn remote_info_reports_disconnected_and_refuses_unallowlisted_remote() {
     let node = Node::start().await;
     node.engine
         .remote_clusters()
@@ -414,9 +414,10 @@ async fn remote_info_and_refused_remote_search() {
     assert_eq!(info["remote_a"]["seeds"][0], "127.0.0.1:9301");
     assert_eq!(info["remote_a"]["mode"], "sniff");
     assert_eq!(info["remote_a"]["skip_unavailable"], true);
-    assert_eq!(info["remote_a"]["connected"], true);
+    assert_eq!(info["remote_a"]["connected"], false);
+    assert_eq!(info["remote_a"]["num_nodes_connected"], 0);
 
-    // Create a matching local index so remote-prefixed search exercises resolution.
+    // Create a matching local index so remote-prefixed search never answers from local data.
     let resp = node
         .put("/logs-1", r#"{"settings":{"number_of_shards":1}}"#)
         .await;
@@ -426,7 +427,7 @@ async fn remote_info_and_refused_remote_search() {
         .await;
     assert_eq!(resp.status, StatusCode::CREATED);
 
-    // Never answered from the local index, with a configured remote cluster or without one.
+    // Unallowlisted or unknown remotes are refused with 400 and never answered locally.
     for path in [
         "/remote_a:logs-*/_search",
         "/logs-1,remote_a:logs-1/_search",

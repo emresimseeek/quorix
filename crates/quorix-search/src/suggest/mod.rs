@@ -86,6 +86,9 @@ pub struct SuggestResponse {
     /// Indices whose shard failed a suggester while others answered (`index`, cause).
     #[serde(skip)]
     pub shard_failures: Vec<(String, QuorixError)>,
+    /// Phrase suggester cutoffs keyed by suggester name, used when merging across nodes.
+    #[serde(skip)]
+    pub phrase_cutoffs: BTreeMap<String, f64>,
 }
 
 /// A single named suggester clause in an OpenSearch `suggest` request.
@@ -200,6 +203,7 @@ pub fn execute_suggest(
     Ok(SuggestResponse {
         suggest,
         shard_failures: Vec::new(),
+        phrase_cutoffs: BTreeMap::new(),
     })
 }
 
@@ -240,6 +244,7 @@ pub fn execute_search_suggest(
 ) -> QuorixResult<SuggestResponse> {
     let mut suggest = BTreeMap::new();
     let mut shard_failures: Vec<(String, QuorixError)> = Vec::new();
+    let mut phrase_cutoffs = BTreeMap::new();
     for (name, clause) in &request.suggest {
         let input_text = clause
             .regex
@@ -299,7 +304,7 @@ pub fn execute_search_suggest(
                     no_mapping(&spec.field),
                 ));
             }
-            vec![execute_phrase_clause(
+            let (entry, cutoff) = execute_phrase_clause(
                 text,
                 spec,
                 segments,
@@ -307,7 +312,9 @@ pub fn execute_search_suggest(
                 analyzers,
                 sec,
                 field_analyzer,
-            )?]
+            )?;
+            phrase_cutoffs.insert(name.clone(), cutoff);
+            vec![entry]
         } else if let Some(ref spec) = clause.completion {
             let (entry, failed) = execute_completion_clause(
                 clause,
@@ -335,6 +342,7 @@ pub fn execute_search_suggest(
     Ok(SuggestResponse {
         suggest,
         shard_failures,
+        phrase_cutoffs,
     })
 }
 
@@ -383,7 +391,7 @@ fn execute_phrase_clause(
     analyzers: &AnalyzerRegistry,
     sec: &SecurityContext,
     field_analyzer: &dyn Fn(&str) -> Option<String>,
-) -> QuorixResult<SuggestResultEntry> {
+) -> QuorixResult<(SuggestResultEntry, f64)> {
     let groups = by_index(segments, segment_indices);
     let mut outcomes = Vec::with_capacity(groups.len());
     for (label, group) in &groups {
@@ -392,7 +400,123 @@ fn execute_phrase_clause(
                 .map_err(|e| shard_failure(label, e))?,
         );
     }
-    Ok(phrase::reduce_phrase(outcomes, spec.size))
+    let cutoff = outcomes
+        .iter()
+        .map(|o| o.cutoff)
+        .fold(f64::from_bits(1), f64::max);
+    Ok((phrase::reduce_phrase(outcomes, spec.size), cutoff))
+}
+
+/// Merges suggest responses produced by separate nodes in the same order each suggester uses
+/// across indices.
+#[must_use]
+pub fn merge_suggest_responses(
+    request: &SuggestRequest,
+    responses: Vec<SuggestResponse>,
+) -> SuggestResponse {
+    type ClausePart = (Vec<SuggestResultEntry>, Option<f64>);
+    let mut merged = SuggestResponse::default();
+    let mut per_clause: BTreeMap<String, Vec<ClausePart>> = BTreeMap::new();
+    for response in responses {
+        merged.shard_failures.extend(response.shard_failures);
+        for (name, entries) in response.suggest {
+            let cutoff = response.phrase_cutoffs.get(&name).copied();
+            per_clause.entry(name).or_default().push((entries, cutoff));
+        }
+    }
+    merged.shard_failures.dedup();
+    for (name, clause) in &request.suggest {
+        let Some(parts) = per_clause.remove(name) else {
+            continue;
+        };
+        let entries = if let Some(ref spec) = clause.term {
+            let lists = parts.into_iter().map(|(entries, _)| entries).collect();
+            term::reduce_term(lists, spec)
+        } else if let Some(ref spec) = clause.phrase {
+            let outcomes: Vec<phrase::PhraseOutcome> = parts
+                .into_iter()
+                .flat_map(|(entries, cutoff)| {
+                    let cutoff = cutoff.unwrap_or(0.0);
+                    entries
+                        .into_iter()
+                        .map(move |entry| phrase::PhraseOutcome { entry, cutoff })
+                })
+                .collect();
+            if outcomes.is_empty() {
+                Vec::new()
+            } else {
+                vec![phrase::reduce_phrase(outcomes, spec.size)]
+            }
+        } else if let Some(ref spec) = clause.completion {
+            vec![merge_completion_entries(
+                parts.into_iter().flat_map(|(entries, _)| entries).collect(),
+                spec.size,
+                spec.skip_duplicates,
+            )]
+        } else {
+            parts
+                .into_iter()
+                .next()
+                .map(|(entries, _)| entries)
+                .unwrap_or_default()
+        };
+        merged.suggest.insert(name.clone(), entries);
+    }
+    merged
+}
+
+fn merge_completion_entries(
+    mut entries: Vec<SuggestResultEntry>,
+    size: usize,
+    skip_duplicates: bool,
+) -> SuggestResultEntry {
+    if entries.is_empty() {
+        return SuggestResultEntry {
+            text: String::new(),
+            offset: 0,
+            length: 0,
+            options: Vec::new(),
+        };
+    }
+    let mut leader = entries.remove(0);
+    let mut lists: Vec<std::vec::IntoIter<SuggestOption>> =
+        std::iter::once(std::mem::take(&mut leader.options))
+            .chain(entries.into_iter().map(|e| e.options))
+            .map(Vec::into_iter)
+            .collect();
+    let mut current: Vec<Option<SuggestOption>> = lists.iter_mut().map(Iterator::next).collect();
+    let mut options = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        let mut best: Option<usize> = None;
+        for (i, option) in current.iter().enumerate() {
+            let Some(option) = option else { continue };
+            let better = best.is_none_or(|b| {
+                let other = current[b].as_ref().expect("best option exists");
+                option
+                    .score
+                    .total_cmp(&other.score)
+                    .reverse()
+                    .then_with(|| option.text.as_bytes().cmp(other.text.as_bytes()))
+                    == std::cmp::Ordering::Less
+            });
+            if better {
+                best = Some(i);
+            }
+        }
+        let Some(at) = best else { break };
+        let option = current[at].take().expect("best option exists");
+        current[at] = lists[at].next();
+        if skip_duplicates && !seen.insert(option.text.clone()) {
+            continue;
+        }
+        options.push(option);
+        if options.len() >= size {
+            break;
+        }
+    }
+    leader.options = options;
+    leader
 }
 
 /// Runs a completion suggester on every index of `segments` and merges the answers.
@@ -510,4 +634,168 @@ fn execute_completion_clause(
         },
         failures,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn option(
+        text: &str,
+        score: f32,
+        freq: Option<u64>,
+        collate_match: Option<bool>,
+    ) -> SuggestOption {
+        SuggestOption {
+            text: text.to_owned(),
+            score,
+            freq,
+            collate_match,
+            highlighted: None,
+            id: None,
+            index: None,
+            payload: None,
+            contexts: None,
+        }
+    }
+
+    #[test]
+    fn merge_suggest_responses_combines_term_phrase_and_completion() {
+        let mut comp_spec = CompletionSuggestSpec::new("title");
+        comp_spec.size = 2;
+        comp_spec.skip_duplicates = true;
+
+        let mut phrase_spec = PhraseSuggestSpec::new("title");
+        phrase_spec.size = 2;
+
+        let mut term_spec = TermSuggestSpec::new("title");
+        term_spec.size = 2;
+
+        let mut suggest = BTreeMap::new();
+        suggest.insert(
+            "t".to_owned(),
+            SuggestClause {
+                text: Some("helo".to_owned()),
+                prefix: None,
+                regex: None,
+                completion: None,
+                term: Some(term_spec),
+                phrase: None,
+            },
+        );
+        suggest.insert(
+            "p".to_owned(),
+            SuggestClause {
+                text: Some("helo world".to_owned()),
+                prefix: None,
+                regex: None,
+                completion: None,
+                term: None,
+                phrase: Some(phrase_spec),
+            },
+        );
+        suggest.insert(
+            "c".to_owned(),
+            SuggestClause {
+                text: None,
+                prefix: Some("ap".to_owned()),
+                regex: None,
+                completion: Some(comp_spec),
+                term: None,
+                phrase: None,
+            },
+        );
+        let request = SuggestRequest {
+            text: None,
+            suggest,
+        };
+
+        let mut r1 = SuggestResponse::default();
+        r1.suggest.insert(
+            "t".to_owned(),
+            vec![SuggestResultEntry {
+                text: "helo".to_owned(),
+                offset: 0,
+                length: 4,
+                options: vec![option("hello", 0.75, Some(2), None)],
+            }],
+        );
+        r1.suggest.insert(
+            "p".to_owned(),
+            vec![SuggestResultEntry {
+                text: "helo world".to_owned(),
+                offset: 0,
+                length: 10,
+                options: vec![
+                    option("hello world", 0.9, None, Some(false)),
+                    option("below cutoff", 0.4, None, None),
+                ],
+            }],
+        );
+        r1.phrase_cutoffs.insert("p".to_owned(), 0.5);
+        r1.suggest.insert(
+            "c".to_owned(),
+            vec![SuggestResultEntry {
+                text: "ap".to_owned(),
+                offset: 0,
+                length: 2,
+                options: vec![
+                    option("apple", 5.0, None, None),
+                    option("apricot", 3.0, None, None),
+                ],
+            }],
+        );
+
+        let mut r2 = SuggestResponse::default();
+        r2.suggest.insert(
+            "t".to_owned(),
+            vec![SuggestResultEntry {
+                text: "helo".to_owned(),
+                offset: 0,
+                length: 4,
+                options: vec![
+                    option("hello", 0.8, Some(3), None),
+                    option("halo", 0.75, Some(1), None),
+                ],
+            }],
+        );
+        r2.suggest.insert(
+            "p".to_owned(),
+            vec![SuggestResultEntry {
+                text: "helo world".to_owned(),
+                offset: 0,
+                length: 10,
+                options: vec![option("hello world", 0.85, None, Some(true))],
+            }],
+        );
+        r2.phrase_cutoffs.insert("p".to_owned(), 0.6);
+        r2.suggest.insert(
+            "c".to_owned(),
+            vec![SuggestResultEntry {
+                text: "ap".to_owned(),
+                offset: 0,
+                length: 2,
+                options: vec![
+                    option("app", 5.0, None, None),
+                    option("apple", 4.0, None, None),
+                ],
+            }],
+        );
+
+        let merged = merge_suggest_responses(&request, vec![r1, r2]);
+        let term = &merged.suggest["t"][0].options;
+        assert_eq!(term[0].text, "hello");
+        assert_eq!(term[0].freq, Some(5));
+        assert_eq!(term[0].score, 0.8);
+
+        let phrase = &merged.suggest["p"][0].options;
+        assert_eq!(phrase.len(), 1);
+        assert_eq!(phrase[0].text, "hello world");
+        assert_eq!(phrase[0].score, 0.9);
+        assert_eq!(phrase[0].collate_match, Some(true));
+
+        let comp = &merged.suggest["c"][0].options;
+        let texts: Vec<&str> = comp.iter().map(|o| o.text.as_str()).collect();
+        assert_eq!(texts, ["app", "apple"]);
+    }
 }

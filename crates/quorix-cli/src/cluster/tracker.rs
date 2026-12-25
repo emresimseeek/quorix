@@ -155,6 +155,8 @@ struct Inner {
     /// Copies whose `CopyStarted` was proposed, with the term of the proposal. Kept over a
     /// suspension: the proposal can still be committed while the term lasts.
     joining: BTreeMap<NodeId, u64>,
+    /// A task is finishing a move of this index.
+    finishing_move: bool,
     primary_local: i64,
     global: i64,
     epoch: u64,
@@ -177,6 +179,7 @@ impl Inner {
             lost: BTreeSet::new(),
             pending_failures: BTreeSet::new(),
             joining: BTreeMap::new(),
+            finishing_move: false,
             primary_local: NO_CHECKPOINT,
             global: NO_CHECKPOINT,
             epoch: 0,
@@ -187,10 +190,19 @@ impl Inner {
     }
 
     /// Minimum of the local checkpoints of the primary and of every in-sync copy.
+    /// A joining copy counts too: the state may list it in sync at any moment, also when this
+    /// node dies before it failed a copy that missed an operation. A promotion only fetches
+    /// operations above the global checkpoint, so that must not pass what the copy lacks.
     fn computed_global(&self) -> i64 {
+        let joining = self
+            .joining
+            .keys()
+            .filter_map(|node| self.recovering.get(node))
+            .map(|copy| copy.local_checkpoint);
         self.in_sync
             .values()
             .copied()
+            .chain(joining)
             .fold(self.primary_local, i64::min)
     }
 
@@ -632,6 +644,45 @@ impl ShardTracker {
         serves
     }
 
+    /// Forgets the `CopyStarted` proposal of `node` in `term` after the leader definitively
+    /// refused it with a version conflict (never on an unknown outcome).
+    pub fn end_join(&self, node: &NodeId, term: u64) {
+        let mut inner = self.lock();
+        if inner.joining.get(node).copied() == Some(term) {
+            inner.joining.remove(node);
+            inner.raise_global();
+            self.touch(&mut inner);
+        }
+    }
+
+    /// Forgets the proposals of `CopyStarted`: the state has listed the recovering copies anew,
+    /// so none of them can be committed any more.
+    pub fn forget_joining(&self) {
+        let mut inner = self.lock();
+        if !inner.joining.is_empty() {
+            inner.joining.clear();
+            self.touch(&mut inner);
+        }
+    }
+
+    /// Claims the task that finishes moves of the index; `false` while one runs.
+    #[must_use]
+    pub fn claim_move(&self) -> bool {
+        !std::mem::replace(&mut self.lock().finishing_move, true)
+    }
+
+    /// Ends the claim of [`Self::claim_move`].
+    pub fn release_move(&self) {
+        self.lock().finishing_move = false;
+    }
+
+    /// `true` while this node is the active primary of `term`.
+    #[must_use]
+    pub fn serves_term(&self, term: u64) -> bool {
+        let inner = self.lock();
+        inner.phase == Phase::Active && inner.term == term
+    }
+
     /// `true` while this node is the active primary of `term` and the state it applied still
     /// lists `node` as recovering: the set of copies a write reads does not count it yet.
     #[must_use]
@@ -905,6 +956,7 @@ mod tests {
             primary: Some(node(primary)),
             in_sync: in_sync.iter().map(|id| node(id)).collect(),
             recovering: recovering.iter().map(|id| node(id)).collect(),
+            ..IndexAllocation::default()
         }
     }
 
@@ -1089,6 +1141,19 @@ mod tests {
         // A lower report never lowers it.
         assert_eq!(tracker.record_checkpoint(&node("b"), 3), None);
         assert_eq!(tracker.global_checkpoint(), 11);
+    }
+
+    #[test]
+    fn the_global_checkpoint_does_not_pass_what_a_joining_copy_lacks() {
+        let tracker = active(&["b"], &["c"]);
+        tracker.add_recovering_target(&node("c")).expect("target");
+        assert!(tracker.begin_join(&node("c"), 2));
+        // `c` misses operation 12; its answer comes before the one of `b`.
+        tracker.record_primary_checkpoint(12);
+        tracker.record_checkpoint(&node("c"), 11);
+        assert_eq!(tracker.record_checkpoint(&node("b"), 12), Some(11));
+        // Failing the copy, once committed, lets the checkpoint rise.
+        assert_eq!(tracker.mark_failed(&node("c"), 6), Some(12));
     }
 
     #[test]

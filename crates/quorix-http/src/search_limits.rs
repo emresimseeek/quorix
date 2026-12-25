@@ -86,6 +86,7 @@ pub(crate) fn visit_mut(
         Query::HasChild(n) => visit_mut(&mut n.query, f)?,
         Query::HasParent(n) => visit_mut(&mut n.query, f)?,
         Query::ScriptScore(s) => visit_mut(&mut s.query, f)?,
+        Query::Sltr(s) => s.visit_queries_mut(|inner| visit_mut(inner, f))?,
         Query::Pinned(p) => visit_mut(&mut p.organic, f)?,
         Query::Knn(k) => {
             if let Some(filter) = k.filter.as_mut() {
@@ -147,6 +148,7 @@ fn visit(query: &Query, f: &mut dyn FnMut(&Query) -> QuorixResult<()>) -> Quorix
         Query::HasChild(n) => visit(&n.query, f)?,
         Query::HasParent(n) => visit(&n.query, f)?,
         Query::ScriptScore(s) => visit(&s.query, f)?,
+        Query::Sltr(s) => s.model.visit_queries(|inner| visit(inner, f))?,
         Query::Pinned(p) => visit(&p.organic, f)?,
         Query::Knn(k) => {
             if let Some(filter) = k.filter.as_deref() {

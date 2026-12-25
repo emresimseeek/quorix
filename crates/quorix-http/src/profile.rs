@@ -772,6 +772,34 @@ fn describe(
                 children,
             }
         }
+        "span_field_masking" | "field_masking_span" => {
+            let children: Vec<QueryNode> = clause_nodes(body.get("query"))
+                .into_iter()
+                .filter_map(|(k, v)| child(ctx, k, v, depth, budget, filter_context))
+                .collect();
+            let inner = children
+                .first()
+                .map(|c| c.description.clone())
+                .unwrap_or_default();
+            let target = body.get("field").map(scalar).unwrap_or_default();
+            QueryNode {
+                kind: "FieldMaskingSpanQuery".to_owned(),
+                description: format!("mask({inner}) as {target}"),
+                dsl,
+                children,
+            }
+        }
+        "span_term" => {
+            let term = field_entry
+                .and_then(|(_, v)| {
+                    v.as_object()
+                        .and_then(|o| o.get("value").or_else(|| o.get("term")))
+                        .or(Some(v))
+                })
+                .map(scalar)
+                .unwrap_or_default();
+            leaf("SpanTermQuery", &format!("{field}:{term}"), dsl)
+        }
         other => {
             let mut text = body.to_string();
             text.truncate(text.char_indices().nth(120).map_or(text.len(), |(i, _)| i));

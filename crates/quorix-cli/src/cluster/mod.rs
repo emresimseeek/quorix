@@ -17,6 +17,7 @@ pub mod identity;
 pub mod leader;
 pub mod loopback;
 pub mod membership;
+mod move_finish;
 pub mod peers;
 pub mod promotion;
 pub mod recovery;

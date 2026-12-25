@@ -10,11 +10,11 @@
 # Seccomp compatibility: io_uring EPERM/ENOSYS automatically falls back to thread-pool pread/pwrite.
 #
 # Quickstart (security is off by default, so publish on loopback only):
-#   docker run -d -p 127.0.0.1:9200:9200 -v quorix-data:/var/lib/quorix/data quorix:1.0.3
+#   docker run -d -p 127.0.0.1:9200:9200 -v quorix-data:/var/lib/quorix/data quorix:1.0.4
 
 ARG RUST_VERSION=1.100.1
 ARG RUSTUP_VERSION=1.29.3
-ARG QUORIX_VERSION=1.0.3
+ARG QUORIX_VERSION=1.0.4
 # Where the binary comes from: `builder` compiles it here, `prebuilt` takes image-bin/<arch>/quorix from the
 # build context (the release does this, so that the images hold the optimised release binaries).
 ARG QUORIX_BINARY=builder

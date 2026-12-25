@@ -17,7 +17,7 @@ use crate::dsl::{
     BoolQuery, ConstantScoreQuery, MatchBoolPrefixQuery, MatchOperator, MatchQuery,
     MinimumShouldMatch, PrefixQuery, Query, TermQuery, TermValue, ZeroTermsQuery,
 };
-use crate::exec::{rejects_term_pattern_queries, term_pattern_type_error};
+use crate::exec::{ShardStatsView, rejects_term_pattern_queries, term_pattern_type_error};
 use crate::phrase::{PhraseToken, analyze_phrase_text, resolve_field_analyzer};
 use crate::typed_lower::{field_type_of, is_keyword_like, keyword_reading, normalized_text};
 
@@ -32,12 +32,11 @@ struct ShardTerm {
 
 /// Replaces a multi-term query with a scoring rewrite mode by the terms it matches.
 ///
-/// The terms come from `segments`, their frequencies from `stats_segments`, which holds the
-/// segments of all indices of a search when their statistics are shared.
+/// The terms come from `segments`, their frequencies from `shard_stats`.
 pub(crate) fn rewrite_to_terms(
     query: Query,
     segments: &[&dyn SegmentReader],
-    stats_segments: &[&dyn SegmentReader],
+    shard_stats: &mut ShardStatsView<'_>,
     sec: &SecurityContext,
 ) -> QuorixResult<Query> {
     let (field, rewrite, boost) = match &query {
@@ -67,11 +66,6 @@ pub(crate) fn rewrite_to_terms(
     }
 
     let mut terms = matching_terms(&query, field, size, segments, sec)?;
-    if stats_segments.len() != segments.len() {
-        for term in &mut terms {
-            term.doc_freq = shared_doc_freq(field, &term.text, stats_segments, sec)?;
-        }
-    }
     if size.is_none() && terms.len() > MAX_CLAUSES {
         return Err(QuorixError::IllegalArgument {
             reason: format!("too_many_clauses: maxClauseCount is set to {MAX_CLAUSES}"),
@@ -79,6 +73,11 @@ pub(crate) fn rewrite_to_terms(
     }
     if rewrite == RewriteMode::ConstantScoreBoolean {
         return Ok(query);
+    }
+    for term in &mut terms {
+        if let Some(df) = shard_stats.shared_doc_freq_for(field, &term.text, segments)? {
+            term.doc_freq = df;
+        }
     }
 
     let blended = terms.iter().map(|term| term.doc_freq).max().unwrap_or(0);
@@ -118,7 +117,7 @@ pub(crate) fn rewrite_to_terms(
 }
 
 /// Documents of `segments` that hold `term` in `field`.
-fn shared_doc_freq(
+pub(crate) fn shared_doc_freq(
     field: &str,
     term: &str,
     segments: &[&dyn SegmentReader],

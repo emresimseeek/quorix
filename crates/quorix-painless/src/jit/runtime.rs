@@ -17,6 +17,7 @@ use crate::doc_values_bridge::{
 };
 use crate::runtime_error::{ERR_ILLEGAL_STATE, ERR_NULL_POINTER, ScriptError};
 use crate::stdlib_collections::compare_def_values;
+use crate::stdlib_format::{FormatArg, FormatValue, format_text};
 use crate::stdlib_math::{
     Boolean, Double, Float, Integer, Long, Math, compare_f64, java_double_to_string,
 };
@@ -325,12 +326,12 @@ pub(crate) extern "C" fn helper_static_field(
                 ("Long", "SIZE") => DefValue::from_i32(64),
                 ("Long", "BYTES") => DefValue::from_i32(8),
                 ("Float", "MAX_VALUE") => DefValue::from_f64(f64::from(f32::MAX)),
-                ("Float", "MIN_VALUE") => DefValue::from_f64(f64::from(f32::MIN_POSITIVE)),
+                ("Float", "MIN_VALUE") => DefValue::from_f64(f64::from(f32::from_bits(1))),
                 ("Float", "POSITIVE_INFINITY") => DefValue::from_f64(f64::INFINITY),
                 ("Float", "NEGATIVE_INFINITY") => DefValue::from_f64(f64::NEG_INFINITY),
                 ("Float", "NaN") => DefValue::from_f64(f64::NAN),
                 ("Double", "MAX_VALUE") => DefValue::from_f64(f64::MAX),
-                ("Double", "MIN_VALUE") => DefValue::from_f64(f64::MIN_POSITIVE),
+                ("Double", "MIN_VALUE") => DefValue::from_f64(f64::from_bits(1)),
                 ("Double", "POSITIVE_INFINITY") => DefValue::from_f64(f64::INFINITY),
                 ("Double", "NEGATIVE_INFINITY") => DefValue::from_f64(f64::NEG_INFINITY),
                 ("Double", "NaN") => DefValue::from_f64(f64::NAN),
@@ -477,7 +478,7 @@ fn stringify_walked(arena: &ScriptArena, value: DefValue) -> Result<String, Scri
         x if x == RT_TAG_DOC_FIELD => {
             let handle = ChunkHandle::decode(value.payload).ok_or(ScriptError::IllegalState)?;
             let field = arena.get_str(handle).ok_or(ScriptError::IllegalState)?;
-            Ok(format!("doc['{field}']"))
+            Err(ScriptError::NotInTier1(format!("text of doc['{field}']")))
         }
         x if x == RT_TAG_PATTERN => {
             let (source, _flags) = pattern_parts(arena, value)?;
@@ -485,11 +486,11 @@ fn stringify_walked(arena: &ScriptArena, value: DefValue) -> Result<String, Scri
         }
         x if x == RT_TAG_GEO => {
             let geo = geo_parts(arena, value)?;
-            Ok(format!("[{}, {}]", geo.lat, geo.lon))
+            Ok(geo.to_text())
         }
         x if x == RT_TAG_EXCEPTION => {
-            let (_, message) = exception_parts(arena, value)?;
-            Ok(message)
+            let (kind, message) = exception_parts(arena, value)?;
+            Ok(crate::vm::exception_text(&kind, &message))
         }
         _ => Err(ScriptError::TypeError),
     }
@@ -1140,7 +1141,7 @@ fn get_member_impl(
                 let size = doc_field_size(runtime, &field)?;
                 Ok(DefValue::from_bool(size == 0))
             }
-            _ => Err(ScriptError::TypeError),
+            _ => Err(ScriptError::NotInTier1(format!("DocValues.{name}"))),
         };
     }
     if object.tag == RT_TAG_GEO {
@@ -1148,7 +1149,7 @@ fn get_member_impl(
         return match name {
             "lat" => Ok(DefValue::from_f64(point.lat)),
             "lon" => Ok(DefValue::from_f64(point.lon)),
-            _ => Err(ScriptError::TypeError),
+            _ => Err(ScriptError::NotInTier1(format!("GeoPoint.{name}"))),
         };
     }
     if object.tag == RT_TAG_EXCEPTION {
@@ -1247,6 +1248,7 @@ pub(crate) extern "C" fn helper_set_member(
 
 fn get_index_impl(
     arena: &mut ScriptArena,
+    runtime: &Tier1Runtime<'_, '_>,
     object: DefValue,
     index: DefValue,
 ) -> Result<DefValue, ScriptError> {
@@ -1265,15 +1267,16 @@ fn get_index_impl(
         }
         return Ok(DefValue::from_parts(RT_TAG_DOC_FIELD, index.payload));
     }
+    if object.tag == RT_TAG_DOC_FIELD {
+        return invoke_doc_field_method(arena, runtime, object, "get", &[index]);
+    }
     match object.tag {
         x if x == ValueTag::List as u64 => {
             let handle = object.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
-            let idx = to_i32(index)?;
-            if idx < 0 {
-                return Err(ScriptError::IndexOutOfBounds);
-            }
+            let idx = crate::vm::item_index(arena, handle, to_i32(index)?)
+                .ok_or(ScriptError::IndexOutOfBounds)?;
             arena
-                .list_get(handle, idx as u32)
+                .list_get(handle, idx)
                 .ok_or(ScriptError::IndexOutOfBounds)
         }
         x if x == ValueTag::Map as u64 => {
@@ -1307,9 +1310,10 @@ pub(crate) extern "C" fn helper_get_index(
     index_tag: u64,
     index_payload: u64,
 ) -> i32 {
-    run_arena_helper(ctx_ptr, |_runtime, arena| {
+    run_arena_helper(ctx_ptr, |runtime, arena| {
         get_index_impl(
             arena,
+            runtime,
             DefValue::from_parts(object_tag, object_payload),
             DefValue::from_parts(index_tag, index_payload),
         )
@@ -1328,11 +1332,9 @@ fn set_index_impl(
     match object.tag {
         x if x == ValueTag::List as u64 => {
             let handle = object.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
-            let idx = to_i32(index)?;
-            if idx < 0 {
-                return Err(ScriptError::IndexOutOfBounds);
-            }
-            arena.list_set(handle, idx as u32, value)
+            let idx = crate::vm::item_index(arena, handle, to_i32(index)?)
+                .ok_or(ScriptError::IndexOutOfBounds)?;
+            arena.list_set(handle, idx, value)
         }
         x if x == ValueTag::Map as u64 => {
             let handle = object.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
@@ -1490,19 +1492,9 @@ fn instance_of(arena: &ScriptArena, value: DefValue, type_name: &str) -> bool {
         "Boolean" => is_tag(value, ValueTag::Bool),
         "Pattern" => value.tag == RT_TAG_PATTERN || is_tag(value, ValueTag::Pattern),
         "GeoPoint" => value.tag == RT_TAG_GEO,
-        "Exception" => value.tag == RT_TAG_EXCEPTION,
-        "IllegalArgumentException" => {
-            value.tag == RT_TAG_EXCEPTION
-                && exception_parts(arena, value).is_ok_and(|(kind, _)| {
-                    kind == "IllegalArgumentException" || kind == "Exception"
-                })
-        }
-        "IllegalStateException" => {
-            value.tag == RT_TAG_EXCEPTION
-                && exception_parts(arena, value)
-                    .is_ok_and(|(kind, _)| kind == "IllegalStateException" || kind == "Exception")
-        }
         "Object" | "def" => true,
+        class if value.tag == RT_TAG_EXCEPTION => exception_parts(arena, value)
+            .is_ok_and(|(kind, _)| crate::runtime_error::is_exception(&kind, class)),
         _ => false,
     }
 }
@@ -1551,7 +1543,8 @@ pub(crate) extern "C" fn helper_throw(ctx_ptr: *mut ScriptVmCtx, tag: u64, paylo
 fn is_uncatchable_error(err: &ScriptError) -> bool {
     matches!(
         err,
-        ScriptError::FuelExhausted
+        ScriptError::NotInTier1(_)
+            | ScriptError::FuelExhausted
             | ScriptError::CallDepthExceeded
             | ScriptError::MemoryLimitExceeded { .. }
             | ScriptError::Compile(_)
@@ -1581,14 +1574,20 @@ pub(crate) extern "C" fn helper_catch_error(ctx_ptr: *mut ScriptVmCtx, status: i
             let Some(arena) = raw_arena(ctx) else {
                 return Err(ScriptError::NullPointer);
             };
-            make_exception(arena, err.cause_type(), &err.detail_message())
+            let (kind, message) = err.caught();
+            make_exception(arena, kind, &message)
         })();
         finish_value(ctx, result)
     })
 }
 
-/// `extern "C"` helper: allocate a zero-filled array/list of `size` elements.
-pub(crate) extern "C" fn helper_new_array_size(ctx_ptr: *mut ScriptVmCtx, size: i32) -> i32 {
+/// `extern "C"` helper: allocate an array/list of `size` elements, each a zero with the tag
+/// `fill`.
+pub(crate) extern "C" fn helper_new_array_size(
+    ctx_ptr: *mut ScriptVmCtx,
+    size: i32,
+    fill: i32,
+) -> i32 {
     run_arena_helper(ctx_ptr, |_runtime, arena| {
         if size < 0 {
             return Err(ScriptError::IllegalArgument);
@@ -1602,7 +1601,10 @@ pub(crate) extern "C" fn helper_new_array_size(ctx_ptr: *mut ScriptVmCtx, size: 
         let list = arena.alloc_list()?;
         let handle = list.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
         for _ in 0..length {
-            arena.list_push(handle, DefValue::null())?;
+            arena.list_push(
+                handle,
+                DefValue::from_parts(u64::from(fill.unsigned_abs()), 0),
+            )?;
         }
         Ok(list)
     })
@@ -1646,6 +1648,62 @@ fn write_return_typed(
     }
 }
 
+/// The first static method of the call sites that this runtime does not have, or method of a
+/// receiver whose class is known. The names are tried with sample values, so the list of what is
+/// there stays in one place: the functions below.
+pub(crate) fn unknown_member(sites: &[CallSite]) -> Option<String> {
+    if sites.is_empty() {
+        return None;
+    }
+    let mut arena = ScriptArena::with_default_limits();
+    let inputs = Tier0Inputs::new();
+    let runtime = Tier1Runtime::new(&[], &[], &inputs);
+    sites
+        .iter()
+        .find(|site| {
+            let Ok(samples) = sample_values(&mut arena) else {
+                return true;
+            };
+            let [number, text, list, map, truth] = samples;
+            if site.is_static {
+                return samples.iter().any(|sample| {
+                    let args = vec![*sample; site.arity];
+                    is_unknown(&invoke_static(&mut arena, &runtime, site, &args))
+                });
+            }
+            let receiver = match canonical(&site.owner) {
+                "String" => text,
+                "List" | "ArrayList" | "Collection" | "Set" | "HashSet" => list,
+                "Map" | "HashMap" => map,
+                "Integer" | "Long" | "Float" | "Double" | "Number" => number,
+                "Boolean" => truth,
+                _ => return false,
+            };
+            let args = vec![number; site.arity];
+            is_unknown(&invoke_method(&mut arena, &runtime, site, receiver, &args))
+        })
+        .map(|site| format!("{}.{}", site.owner, site.method))
+}
+
+pub(crate) fn knows_constructor(name: &str) -> bool {
+    let mut arena = ScriptArena::with_default_limits();
+    !is_unknown(&invoke_constructor(&mut arena, name, &[]))
+}
+
+fn is_unknown(result: &Result<DefValue, ScriptError>) -> bool {
+    matches!(result, Err(ScriptError::NotInTier1(_)))
+}
+
+fn sample_values(arena: &mut ScriptArena) -> Result<[DefValue; 5], ScriptError> {
+    Ok([
+        DefValue::from_i32(1),
+        arena.alloc_str("1")?,
+        arena.alloc_list()?,
+        arena.alloc_map()?,
+        DefValue::from_bool(true),
+    ])
+}
+
 fn invoke_static(
     arena: &mut ScriptArena,
     runtime: &Tier1Runtime<'_, '_>,
@@ -1670,7 +1728,7 @@ fn invoke_static(
         "ScoreHelpers" => eval_score_helper_static(name, args)?,
         _ => {
             let _ = runtime;
-            return Err(ScriptError::IllegalArgumentMessage(format!(
+            return Err(ScriptError::NotInTier1(format!(
                 "unsupported static method {owner}.{name}"
             )));
         }
@@ -1736,7 +1794,7 @@ fn eval_score_helper_static(name: &str, args: &[DefValue]) -> Result<DefValue, S
             val / (k + val)
         }
         _ => {
-            return Err(ScriptError::IllegalArgumentMessage(format!(
+            return Err(ScriptError::NotInTier1(format!(
                 "unsupported score helper '{name}'"
             )));
         }
@@ -1895,9 +1953,7 @@ fn eval_math_static(
         )?)?)?)),
         _ => {
             let _ = arena;
-            Err(ScriptError::IllegalArgumentMessage(format!(
-                "unsupported Math.{name}"
-            )))
+            Err(ScriptError::NotInTier1(format!("unsupported Math.{name}")))
         }
     }
 }
@@ -1918,7 +1974,7 @@ fn eval_character_static(
         return match name {
             "valueOf" => Ok(DefValue::from_i32(a & 0xFFFF)),
             "toString" => arena.alloc_str(&crate::character::char_to_string(a)),
-            _ => Err(ScriptError::IllegalArgumentMessage(format!(
+            _ => Err(ScriptError::NotInTier1(format!(
                 "unsupported static method Character.{name}"
             ))),
         };
@@ -1932,7 +1988,7 @@ fn eval_character_static(
     if let Some(v) = crate::character::int_method_2(name, a, b) {
         return Ok(DefValue::from_i32(v));
     }
-    Err(ScriptError::IllegalArgumentMessage(format!(
+    Err(ScriptError::NotInTier1(format!(
         "unsupported static method Character.{name}"
     )))
 }
@@ -1989,7 +2045,7 @@ fn eval_integer_static(
         "sum" => Ok(DefValue::from_i32(
             to_i32(arg_at(args, 0)?)?.wrapping_add(to_i32(arg_at(args, 1)?)?),
         )),
-        _ => Err(ScriptError::IllegalArgumentMessage(format!(
+        _ => Err(ScriptError::NotInTier1(format!(
             "unsupported Integer.{name}"
         ))),
     }
@@ -2038,9 +2094,7 @@ fn eval_long_static(
             to_i64(arg_at(args, 0)?)?.min(to_i64(arg_at(args, 1)?)?),
         )),
         "valueOf" => Ok(DefValue::from_i64(to_i64(arg_at(args, 0)?)?)),
-        _ => Err(ScriptError::IllegalArgumentMessage(format!(
-            "unsupported Long.{name}"
-        ))),
+        _ => Err(ScriptError::NotInTier1(format!("unsupported Long.{name}"))),
     }
 }
 
@@ -2071,9 +2125,7 @@ fn eval_float_static(
         "valueOf" => Ok(DefValue::from_f64(f64::from(
             to_f64(arg_at(args, 0)?)? as f32
         ))),
-        _ => Err(ScriptError::IllegalArgumentMessage(format!(
-            "unsupported Float.{name}"
-        ))),
+        _ => Err(ScriptError::NotInTier1(format!("unsupported Float.{name}"))),
     }
 }
 
@@ -2099,7 +2151,7 @@ fn eval_double_static(
             args, 0,
         )?)?))),
         "valueOf" => Ok(DefValue::from_f64(to_f64(arg_at(args, 0)?)?)),
-        _ => Err(ScriptError::IllegalArgumentMessage(format!(
+        _ => Err(ScriptError::NotInTier1(format!(
             "unsupported Double.{name}"
         ))),
     }
@@ -2120,7 +2172,7 @@ fn eval_boolean_static(
             Ok(arena.alloc_str(&value.to_string())?)
         }
         "valueOf" => Ok(DefValue::from_bool(to_bool(arg_at(args, 0)?)?)),
-        _ => Err(ScriptError::IllegalArgumentMessage(format!(
+        _ => Err(ScriptError::NotInTier1(format!(
             "unsupported Boolean.{name}"
         ))),
     }
@@ -2150,7 +2202,7 @@ fn eval_string_static(
             let joined = items.join(&delimiter);
             Ok(arena.alloc_str(&joined)?)
         }
-        _ => Err(ScriptError::IllegalArgumentMessage(format!(
+        _ => Err(ScriptError::NotInTier1(format!(
             "unsupported String.{name}"
         ))),
     }
@@ -2180,13 +2232,17 @@ fn eval_objects_static(
         }
         "requireNonNull" => {
             let value = arg_at(args, 0)?;
-            if is_null_value(value) {
+            if is_null_value(value) && args.len() > 1 {
+                Err(ScriptError::NotInTier1(
+                    "unsupported message of requireNonNull".to_owned(),
+                ))
+            } else if is_null_value(value) {
                 Err(ScriptError::NullPointer)
             } else {
                 Ok(value)
             }
         }
-        _ => Err(ScriptError::IllegalArgumentMessage(format!(
+        _ => Err(ScriptError::NotInTier1(format!(
             "unsupported Objects.{name}"
         ))),
     }
@@ -2272,7 +2328,7 @@ fn eval_arrays_static(
             rewrite_list(arena, value, &items)?;
             Ok(DefValue::null())
         }
-        _ => Err(ScriptError::IllegalArgumentMessage(format!(
+        _ => Err(ScriptError::NotInTier1(format!(
             "unsupported Arrays.{name}"
         ))),
     }
@@ -2324,7 +2380,7 @@ fn eval_collections_static(
             }
             Ok(best)
         }
-        _ => Err(ScriptError::IllegalArgumentMessage(format!(
+        _ => Err(ScriptError::NotInTier1(format!(
             "unsupported Collections.{name}"
         ))),
     }
@@ -2361,32 +2417,95 @@ fn format_java_template(
     template: &str,
     args: &[DefValue],
 ) -> Result<String, ScriptError> {
-    let mut out = String::new();
-    let mut chars = template.chars().peekable();
-    let mut arg_index = 0usize;
-    while let Some(ch) = chars.next() {
-        if ch == '%' {
-            match chars.peek().copied() {
-                Some('%') => {
-                    chars.next();
-                    out.push('%');
-                }
-                Some('s') | Some('d') | Some('f') => {
-                    chars.next();
-                    let value = args
-                        .get(arg_index)
-                        .copied()
-                        .ok_or(ScriptError::IllegalArgument)?;
-                    arg_index += 1;
-                    out.push_str(&stringify_def(arena, value)?);
-                }
-                _ => out.push('%'),
-            }
-        } else {
-            out.push(ch);
+    let mut values = Vec::new();
+    for arg in args {
+        if arg.tag() != ValueTag::List {
+            values.push(format_arg(arena, *arg)?);
+            continue;
+        }
+        let handle = arg.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+        let len = arena.list_len(handle).ok_or(ScriptError::IllegalState)?;
+        arena.charge_native(len as usize * size_of::<FormatArg>())?;
+        for index in 0..len {
+            let item = arena
+                .list_get(handle, index)
+                .ok_or(ScriptError::IllegalState)?;
+            values.push(format_arg(arena, item)?);
         }
     }
-    Ok(out)
+    let text = format_text(template, &values)?;
+    arena.charge_native(text.len())?;
+    Ok(text)
+}
+
+fn format_arg(arena: &mut ScriptArena, value: DefValue) -> Result<FormatArg, ScriptError> {
+    let text = stringify_def(arena, value)?;
+    arena.charge_native(text.len())?;
+    let (class, shown) = match value.tag() {
+        ValueTag::Null => ("null", FormatValue::Null),
+        ValueTag::Bool => ("java.lang.Boolean", FormatValue::Bool(value.payload != 0)),
+        ValueTag::I32 => (
+            "java.lang.Integer",
+            FormatValue::Int(i64::from(value.payload as i32), 32),
+        ),
+        ValueTag::I64 => ("java.lang.Long", FormatValue::Int(value.payload as i64, 64)),
+        ValueTag::F64 => (
+            "java.lang.Double",
+            FormatValue::Real(f64::from_bits(value.payload)),
+        ),
+        ValueTag::Str => ("java.lang.String", FormatValue::Other),
+        ValueTag::List => ("java.util.ArrayList", FormatValue::Other),
+        ValueTag::Map => ("java.util.HashMap", FormatValue::Other),
+        _ => ("java.lang.Object", FormatValue::Other),
+    };
+    Ok(FormatArg {
+        value: shown,
+        text,
+        hash: hash_def(arena, value)?,
+        class: class.to_owned(),
+    })
+}
+
+/// `hashCode()` of a value.
+fn hash_def(arena: &ScriptArena, value: DefValue) -> Result<i32, ScriptError> {
+    let wide = |bits: u64| (bits ^ (bits >> 32)) as i32;
+    Ok(match value.tag() {
+        ValueTag::Bool => {
+            if value.payload == 0 {
+                1237
+            } else {
+                1231
+            }
+        }
+        ValueTag::I64 => wide(value.payload),
+        ValueTag::F64 if f64::from_bits(value.payload).is_nan() => 0x7ff8_0000,
+        ValueTag::F64 => wide(value.payload),
+        ValueTag::Str => string_from_def(arena, value)?
+            .encode_utf16()
+            .fold(0_i32, |hash, unit| {
+                hash.wrapping_mul(31).wrapping_add(i32::from(unit))
+            }),
+        ValueTag::List => {
+            let handle = value.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+            let mut hash = 1_i32;
+            for index in 0..arena.list_len(handle).ok_or(ScriptError::IllegalState)? {
+                let item = arena
+                    .list_get(handle, index)
+                    .ok_or(ScriptError::IllegalState)?;
+                hash = hash.wrapping_mul(31).wrapping_add(hash_def(arena, item)?);
+            }
+            hash
+        }
+        ValueTag::Map => {
+            let handle = value.as_chunk_ref().ok_or(ScriptError::IllegalState)?;
+            let mut hash = 0_i32;
+            for (key, item) in arena.map_entries(handle).ok_or(ScriptError::IllegalState)? {
+                hash = hash.wrapping_add(hash_def(arena, key)? ^ hash_def(arena, item)?);
+            }
+            hash
+        }
+        _ => value.payload as i32,
+    })
 }
 
 fn invoke_method(
@@ -2431,7 +2550,7 @@ fn invoke_method(
     } else if receiver.tag == RT_TAG_PATTERN || is_tag(receiver, ValueTag::Pattern) {
         invoke_pattern_method(arena, receiver, name, args)?
     } else {
-        return Err(ScriptError::IllegalArgumentMessage(format!(
+        return Err(ScriptError::NotInTier1(format!(
             "unsupported method {}.{name}",
             site.owner
         )));
@@ -2558,6 +2677,11 @@ fn invoke_doc_field_method(
             }
             Ok(DefValue::from_bool(false))
         }
+        "arcDistanceWithDefault" | "planeDistanceWithDefault"
+            if doc_field_size(runtime, &field)? == 0 =>
+        {
+            Ok(DefValue::from_f64(to_f64(arg_at(args, 2)?)?))
+        }
         "getLat"
         | "getLon"
         | "getLatitude"
@@ -2569,12 +2693,7 @@ fn invoke_doc_field_method(
             let point = doc_field_first_geo(arena, runtime, &field)?;
             invoke_geo_method(arena, point, name, args)
         }
-        "toString" => {
-            let values = doc_field_values(arena, runtime, &field)?;
-            let text = stringify_def(arena, values)?;
-            Ok(arena.alloc_str(&text)?)
-        }
-        _ => Err(ScriptError::IllegalArgumentMessage(format!(
+        _ => Err(ScriptError::NotInTier1(format!(
             "unsupported DocValues.{name}"
         ))),
     }
@@ -2587,7 +2706,9 @@ fn doc_field_first_geo(
 ) -> Result<DefValue, ScriptError> {
     let value = doc_field_value(arena, runtime, field)?;
     if value.tag != RT_TAG_GEO {
-        return Err(ScriptError::TypeError);
+        return Err(ScriptError::NotInTier1(
+            "a geo method on another field".to_owned(),
+        ));
     }
     Ok(value)
 }
@@ -2616,11 +2737,8 @@ fn invoke_geo_method(
                 point.lat, point.lon, lat, lon,
             )))
         }
-        "toString" => {
-            let text = format!("[{}, {}]", point.lat, point.lon);
-            Ok(arena.alloc_str(&text)?)
-        }
-        _ => Err(ScriptError::IllegalArgumentMessage(format!(
+        "toString" => Ok(arena.alloc_str(&point.to_text())?),
+        _ => Err(ScriptError::NotInTier1(format!(
             "unsupported GeoPoint.{name}"
         ))),
     }
@@ -2635,15 +2753,15 @@ fn invoke_exception_method(
     let (kind, message) = exception_parts(arena, receiver)?;
     match name {
         "getMessage" | "getLocalizedMessage" => Ok(arena.alloc_str(&message)?),
-        "toString" => Ok(arena.alloc_str(&kind)?),
+        "toString" => arena.alloc_str(&crate::vm::exception_text(&kind, &message)),
         "equals" => Ok(DefValue::from_bool(structural_eq(
             arena,
             receiver,
             arg_at(args, 0)?,
         )?)),
-        "hashCode" => Ok(DefValue::from_i32(0)),
+        "hashCode" => Ok(DefValue::from_i32(hash_def(arena, receiver)?)),
         "getCause" => Ok(DefValue::null()),
-        _ => Err(ScriptError::IllegalArgumentMessage(format!(
+        _ => Err(ScriptError::NotInTier1(format!(
             "unsupported Exception.{name}"
         ))),
     }
@@ -2877,7 +2995,7 @@ fn invoke_string_method(
             alloc_string_value(arena, &value)?
         }
         _ => {
-            return Err(ScriptError::IllegalArgumentMessage(format!(
+            return Err(ScriptError::NotInTier1(format!(
                 "unsupported String.{name}"
             )));
         }
@@ -3131,11 +3249,9 @@ fn invoke_list_method(
             receiver,
             arg_at(args, 0)?,
         )?)),
-        "hashCode" => Ok(DefValue::from_i32(0)),
+        "hashCode" => Ok(DefValue::from_i32(hash_def(arena, receiver)?)),
         "getKey" | "getValue" if items.len() == 2 => Ok(items[usize::from(name == "getValue")]),
-        _ => Err(ScriptError::IllegalArgumentMessage(format!(
-            "unsupported List.{name}"
-        ))),
+        _ => Err(ScriptError::NotInTier1(format!("unsupported List.{name}"))),
     }
 }
 
@@ -3194,9 +3310,7 @@ fn invoke_set_method(
             let text = stringify_def(arena, receiver)?;
             alloc_string_value(arena, &text)
         }
-        _ => Err(ScriptError::IllegalArgumentMessage(format!(
-            "unsupported Set.{name}"
-        ))),
+        _ => Err(ScriptError::NotInTier1(format!("unsupported Set.{name}"))),
     }
 }
 
@@ -3317,10 +3431,8 @@ fn invoke_map_method(
             receiver,
             arg_at(args, 0)?,
         )?)),
-        "hashCode" => Ok(DefValue::from_i32(0)),
-        _ => Err(ScriptError::IllegalArgumentMessage(format!(
-            "unsupported Map.{name}"
-        ))),
+        "hashCode" => Ok(DefValue::from_i32(hash_def(arena, receiver)?)),
+        _ => Err(ScriptError::NotInTier1(format!("unsupported Map.{name}"))),
     }
 }
 
@@ -3346,7 +3458,7 @@ fn invoke_number_method(
             receiver,
             arg_at(_args, 0)?,
         )?)),
-        "hashCode" => Ok(DefValue::from_i32(0)),
+        "hashCode" => Ok(DefValue::from_i32(hash_def(arena, receiver)?)),
         "compareTo" => {
             let other = arg_at(_args, 0)?;
             let ordering = crate::stdlib_collections::compare_def_values(&receiver, &other, arena)?;
@@ -3356,7 +3468,7 @@ fn invoke_number_method(
                 Ordering::Greater => 1,
             }))
         }
-        _ => Err(ScriptError::IllegalArgumentMessage(format!(
+        _ => Err(ScriptError::NotInTier1(format!(
             "unsupported Number.{name}"
         ))),
     }
@@ -3379,8 +3491,8 @@ fn invoke_boolean_method(
             receiver,
             arg_at(args, 0)?,
         )?)),
-        "hashCode" => Ok(DefValue::from_i32(0)),
-        _ => Err(ScriptError::IllegalArgumentMessage(format!(
+        "hashCode" => Ok(DefValue::from_i32(hash_def(arena, receiver)?)),
+        _ => Err(ScriptError::NotInTier1(format!(
             "unsupported Boolean.{name}"
         ))),
     }
@@ -3441,7 +3553,7 @@ fn invoke_pattern_method(
             Ok(list)
         }
         "pattern" | "toString" => Ok(arena.alloc_str(&source)?),
-        _ => Err(ScriptError::IllegalArgumentMessage(format!(
+        _ => Err(ScriptError::NotInTier1(format!(
             "unsupported Pattern.{name}"
         ))),
     }
@@ -3533,13 +3645,6 @@ fn invoke_constructor(
             };
             arena.alloc_str(&text)
         }
-        "StringBuilder" => {
-            let text = match args.first() {
-                Some(value) => stringify_def(arena, *value)?,
-                None => String::new(),
-            };
-            arena.alloc_str(&text)
-        }
         "IllegalArgumentException" | "IllegalStateException" | "Exception" => {
             let message = match args.first() {
                 Some(value) => stringify_def(arena, *value)?,
@@ -3571,7 +3676,7 @@ fn invoke_constructor(
             _ => Err(ScriptError::IllegalArgument),
         },
         "Object" => arena.alloc_map(),
-        _ => Err(ScriptError::IllegalArgumentMessage(format!(
+        _ => Err(ScriptError::NotInTier1(format!(
             "unsupported constructor for '{name}'"
         ))),
     }

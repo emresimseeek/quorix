@@ -71,7 +71,7 @@ impl SingleNodeEngine {
 }
 
 /// A search after the rollup rewrite.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct Prepared {
     /// The rewritten body; `None` when the search is not on a rollup index.
     pub(crate) body: Option<Vec<u8>>,

@@ -130,6 +130,8 @@ pub enum Query {
     Script(ScriptQuery),
     /// OpenSearch `script_score` query wrapping an inner query with Painless scoring.
     ScriptScore(ScriptScoreQuery),
+    /// Ranks by a stored learning to rank model.
+    Sltr(crate::sltr::SltrQuery),
 }
 
 impl Query {
@@ -211,6 +213,7 @@ impl Query {
             Self::TermsLookup(q) => q.boost,
             Self::Hybrid(q) => q.boost,
             Self::Script(q) => q.boost,
+            Self::Sltr(q) => q.boost,
             Self::ScriptScore(q) => q.boost,
         }
     }
@@ -268,6 +271,7 @@ impl Query {
             Self::TermsLookup(q) => q.boost *= factor,
             Self::Hybrid(q) => q.boost *= factor,
             Self::Script(q) => q.boost *= factor,
+            Self::Sltr(q) => q.boost *= factor,
             Self::ScriptScore(q) => q.boost *= factor,
         }
         self
@@ -480,6 +484,7 @@ impl Query {
             (Self::Neural(a), Self::Neural(b)) => a.canonical_eq(b),
             (Self::TermsLookup(a), Self::TermsLookup(b)) => a.canonical_eq(b),
             (Self::Hybrid(a), Self::Hybrid(b)) => a.canonical_eq(b),
+            (Self::Sltr(a), Self::Sltr(b)) => a == b,
             (Self::Script(a), Self::Script(b)) => {
                 a.script == b.script && a.boost.to_bits() == b.boost.to_bits()
             }
@@ -3544,6 +3549,12 @@ pub fn contains_hybrid(query: &Query) -> bool {
         Query::Knn(k) => k.filter.as_deref().is_some_and(contains_hybrid),
         Query::Neural(n) => n.filter.as_deref().is_some_and(contains_hybrid),
         Query::ScriptScore(ss) => contains_hybrid(&ss.query),
+        Query::Sltr(q) => q
+            .model
+            .features
+            .iter()
+            .filter_map(|f| f.query.as_ref())
+            .any(contains_hybrid),
         _ => false,
     }
 }

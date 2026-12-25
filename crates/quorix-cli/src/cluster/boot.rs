@@ -66,10 +66,24 @@ pub async fn open(
             })?;
     let founder =
         founder_name(&settings.initial_cluster_manager_nodes) == Some(settings.node_name.as_str());
-    if !has_raft && !founder && takeover::has_untaken_metadata(state_dir) {
-        return Err(QuorixError::IllegalArgument {
-            reason: takeover::refusal_text(state_dir),
-        });
+    if !has_raft && takeover::has_untaken_metadata(state_dir) {
+        if !founder {
+            return Err(QuorixError::IllegalArgument {
+                reason: takeover::refusal_text(state_dir),
+            });
+        }
+        // Reject unadoptable standalone metadata (such as data streams) before creating Raft state
+        // so the node never founds an empty cluster.
+        let dir = state_dir.to_path_buf();
+        let cluster_name = settings.cluster_name.clone();
+        tokio::task::spawn_blocking(move || {
+            takeover::check_metadata(&dir, cluster_uuid, &cluster_name)
+        })
+        .await
+        .map_err(|err| QuorixError::Internal {
+            reason: format!("reading the standalone metadata failed: {err}"),
+            caused_by: None,
+        })??;
     }
     let tls: QuicTlsConfig = match &config.transport_tls {
         Some(tls) => tls.quic_tls_config()?,

@@ -65,8 +65,8 @@ chart() { # chart <release> <image> <args...>
 }
 ready() { kubectl rollout status "statefulset/$1" --timeout=300s; }
 # Requests go through the API server, so they survive the restart of a pod. Prints the port of 127.0.0.1.
-listening() { # listening <log>
-  for _ in $(seq 100); do
+listening() { # listening <log> <process that writes it>
+  while kill -0 "$2" 2>/dev/null; do
     port=$(sed -nE 's/^(Starting to serve on|Forwarding from) 127.0.0.1:([0-9]+).*/\2/p' "$1")
     [ -z "$port" ] || { echo "$port"; return; }
     sleep 0.1
@@ -75,7 +75,7 @@ listening() { # listening <log>
 }
 kubectl proxy --port=0 > "$work/proxy.log" 2>&1 &
 proxy=$!
-api="http://127.0.0.1:$(listening "$work/proxy.log")/api/v1/namespaces/default"
+api="http://127.0.0.1:$(listening "$work/proxy.log" "$proxy")/api/v1/namespaces/default"
 pod() { echo "$api/pods/$1:9200/proxy"; }
 svc=$api/services/quorix:9200/proxy
 get() { curl -sS -m 150 "$1"; }
@@ -185,7 +185,7 @@ workload=$(kubectl get statefulset -l app.kubernetes.io/instance=secure -o jsonp
 ready "$workload"
 kubectl port-forward "pod/$workload-0" :9200 > forward.log 2>&1 &
 writer=$!
-port=$(listening forward.log)
+port=$(listening forward.log "$writer")
 status() { curl -s -o /dev/null -w '%{http_code}' --cacert ca.crt "$@" "https://localhost:$port/_cluster/health?wait_for_nodes=3&timeout=60s"; }
 [ "$(status)" = 401 ]
 [ "$(status -u "admin:$password")" = 200 ]

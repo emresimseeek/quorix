@@ -163,6 +163,18 @@ impl Rewriter<'_> {
                 out.query = inner;
                 Query::ScriptScore(out)
             }),
+            Query::Sltr(q) => {
+                let mut changed = false;
+                let mapped = q.try_map_queries(|inner| {
+                    if let Some(next) = self.query(inner)? {
+                        changed = true;
+                        Ok(next)
+                    } else {
+                        Ok(inner.clone())
+                    }
+                })?;
+                changed.then_some(Query::Sltr(mapped))
+            }
             Query::Pinned(q) => self.boxed(&q.organic)?.map(|inner| {
                 let mut out = q.clone();
                 out.organic = inner;

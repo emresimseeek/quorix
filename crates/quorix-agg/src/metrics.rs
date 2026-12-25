@@ -255,6 +255,14 @@ fn kahan_add(sum: &mut f64, delta: &mut f64, value: f64) {
     }
 }
 
+/// Adds a sum and the compensation that it still owes.
+fn add_compensated(sum: &mut f64, delta: &mut f64, other_sum: f64, other_delta: f64) {
+    kahan_add(sum, delta, other_sum);
+    if other_delta.is_finite() {
+        kahan_add(sum, delta, other_delta);
+    }
+}
+
 impl WelfordState {
     /// Creates an empty [`WelfordState`].
     #[must_use]
@@ -1047,6 +1055,98 @@ impl AnyMetricAccumulator {
             Self::Percentiles(a) => a.finalize(),
             Self::PercentileRanks(a) => a.finalize(),
         }
+    }
+
+    /// The count and the numbers this accumulator is made of, sums with their compensation.
+    /// `None` for the sketches, which keep their state themselves.
+    pub(crate) fn numbers(&self) -> Option<(u64, Vec<f64>)> {
+        Some(match self {
+            Self::Avg(a) => (a.count, vec![a.sum, a.sum_delta]),
+            Self::Sum(a) => (0, vec![a.sum, a.sum_delta]),
+            Self::Min(a) => (a.count, vec![a.min]),
+            Self::Max(a) => (a.count, vec![a.max]),
+            Self::ValueCount(a) => (a.count, Vec::new()),
+            Self::Stats(a) => (a.count, vec![a.sum, a.sum_delta, a.min, a.max]),
+            Self::ExtendedStats(a) => (
+                a.state.count,
+                vec![
+                    a.state.sum,
+                    a.state.sum_delta,
+                    a.state.sum_of_squares,
+                    a.state.squares_delta,
+                    a.state.min,
+                    a.state.max,
+                ],
+            ),
+            Self::WeightedAvg(a) => (
+                0,
+                vec![
+                    a.weighted_sum,
+                    a.weighted_delta,
+                    a.weight_sum,
+                    a.weight_delta,
+                ],
+            ),
+            Self::Cardinality(_) | Self::Percentiles(_) | Self::PercentileRanks(_) => return None,
+        })
+    }
+
+    /// Adds what [`Self::numbers`] gave for other documents. `None` when the numbers are not
+    /// those of this kind of accumulator.
+    pub(crate) fn add_numbers(&mut self, count: u64, numbers: &[f64]) -> Option<()> {
+        let lower = |own: &mut f64, value: f64| {
+            if value < *own {
+                *own = value;
+            }
+        };
+        let raise = |own: &mut f64, value: f64| {
+            if value > *own {
+                *own = value;
+            }
+        };
+        match (self, numbers) {
+            (Self::Avg(a), &[sum, delta]) => {
+                add_compensated(&mut a.sum, &mut a.sum_delta, sum, delta);
+                a.count = a.count.saturating_add(count);
+            }
+            (Self::Sum(a), &[sum, delta]) => {
+                add_compensated(&mut a.sum, &mut a.sum_delta, sum, delta);
+            }
+            (Self::Min(a), &[min]) => {
+                lower(&mut a.min, min);
+                a.count = a.count.saturating_add(count);
+            }
+            (Self::Max(a), &[max]) => {
+                raise(&mut a.max, max);
+                a.count = a.count.saturating_add(count);
+            }
+            (Self::ValueCount(a), &[]) => a.count = a.count.saturating_add(count),
+            (Self::Stats(a), &[sum, delta, min, max]) => {
+                add_compensated(&mut a.sum, &mut a.sum_delta, sum, delta);
+                lower(&mut a.min, min);
+                raise(&mut a.max, max);
+                a.count = a.count.saturating_add(count);
+            }
+            (Self::ExtendedStats(a), &[sum, delta, squares, squares_delta, min, max]) => {
+                let s = &mut a.state;
+                add_compensated(&mut s.sum, &mut s.sum_delta, sum, delta);
+                add_compensated(
+                    &mut s.sum_of_squares,
+                    &mut s.squares_delta,
+                    squares,
+                    squares_delta,
+                );
+                lower(&mut s.min, min);
+                raise(&mut s.max, max);
+                s.count = s.count.saturating_add(count);
+            }
+            (Self::WeightedAvg(a), &[sum, delta, weight, weight_delta]) => {
+                add_compensated(&mut a.weighted_sum, &mut a.weighted_delta, sum, delta);
+                add_compensated(&mut a.weight_sum, &mut a.weight_delta, weight, weight_delta);
+            }
+            _ => return None,
+        }
+        Some(())
     }
 
     /// Estimated memory footprint in bytes for `BreakerKind::Request` accounting.

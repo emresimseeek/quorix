@@ -462,8 +462,21 @@ pub struct NodeConfig {
     pub repo_allowed_urls: Vec<String>,
     /// Patterns of `reindex.remote.allowlist` (`host:port`, `*` matches any run of characters).
     pub reindex_remote_allowlist: Vec<String>,
+    /// Patterns of `cluster.remote.allowlist` (`host:port`, `*` matches any run of characters).
+    /// Closed (empty) by default for addresses configured dynamically through cluster settings.
+    pub remote_cluster_allowlist: Vec<String>,
+    /// Static remote clusters configured in the node configuration file or environment.
+    pub remote_clusters: BTreeMap<String, quorix_cluster::RemoteClusterConfig>,
+    /// Remote cluster credentials loaded solely from the node configuration file or environment.
+    pub remote_cluster_credentials: BTreeMap<String, quorix_http::RemoteClusterCredentials>,
+    /// Global `cluster.remote.connect` flag (default `true`).
+    pub remote_cluster_connect: bool,
+    /// Global `cluster.remote.connections_per_cluster`.
+    pub remote_cluster_connections_per_cluster: Option<u32>,
+    /// Global `cluster.remote.initial_connect_timeout`.
+    pub remote_cluster_initial_connect_timeout: Option<String>,
     /// Settings of the outgoing clients: `quorix.outbound.ssl.certificate_authorities`,
-    /// `reindex.ssl.*`, `quorix.notifications.allowed_private_hosts` and
+    /// `reindex.ssl.*`, `cluster.remote.ssl.*`, `quorix.notifications.allowed_private_hosts` and
     /// `opensearch.notifications.core.http.host_deny_list`.
     pub outbound: OutboundSettings,
     /// Workload memory budget profile (`node.memory.profile`).
@@ -541,6 +554,12 @@ impl Default for NodeConfig {
             path_repo: Vec::new(),
             repo_allowed_urls: Vec::new(),
             reindex_remote_allowlist: Vec::new(),
+            remote_cluster_allowlist: Vec::new(),
+            remote_clusters: BTreeMap::new(),
+            remote_cluster_credentials: BTreeMap::new(),
+            remote_cluster_connect: true,
+            remote_cluster_connections_per_cluster: None,
+            remote_cluster_initial_connect_timeout: None,
             outbound: OutboundSettings::default(),
             memory_profile: MemoryProfile::Balanced,
             memory_limit_bytes: None,
@@ -704,11 +723,30 @@ impl NodeConfig {
             cfg.path_data.push(PathBuf::from("./data"));
         }
         // A missing or broken authority file stops the start, not the first delivery.
-        for tls in [&cfg.outbound.tls, &cfg.outbound.reindex_tls] {
+        for tls in [
+            &cfg.outbound.tls,
+            &cfg.outbound.reindex_tls,
+            &cfg.outbound.remote_cluster_tls,
+        ] {
             if !tls.certificate_authorities.is_empty() {
                 OutboundTls::new(tls)?;
             }
         }
+        // Apply global remote cluster settings and drop aliases without an endpoint.
+        let global_connect = cfg.remote_cluster_connect;
+        let global_max_conns = cfg.remote_cluster_connections_per_cluster;
+        let global_timeout = cfg.remote_cluster_initial_connect_timeout.clone();
+        cfg.remote_clusters.retain(|_, remote| {
+            remote.connect = global_connect;
+            if global_max_conns.is_some() {
+                remote.max_connections_per_cluster = global_max_conns;
+            }
+            if global_timeout.is_some() {
+                remote.initial_connect_timeout.clone_from(&global_timeout);
+            }
+            !remote.seeds.is_empty()
+                || (remote.mode.eq_ignore_ascii_case("proxy") && remote.proxy_address.is_some())
+        });
         if cfg.otlp_endpoint.is_none()
             && let Ok(env_url) = std::env::var("QUORIX_OTLP_ENDPOINT")
         {
@@ -1536,6 +1574,178 @@ fn apply_setting(cfg: &mut NodeConfig, key: &str, value: YamlValue) -> QuorixRes
             }
             cfg.reindex_remote_allowlist = patterns;
         }
+        "cluster.remote.allowlist" => {
+            let patterns: Vec<String> = value
+                .into_list()
+                .into_iter()
+                .map(|p| p.trim().to_owned())
+                .filter(|p| !p.is_empty())
+                .collect();
+            if patterns.iter().any(|p| p.chars().all(|c| c == '*')) {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!(
+                        "Refusing to start because cluster.remote.allowlist [{}] accepts all addresses.",
+                        patterns.join(", ")
+                    ),
+                });
+            }
+            cfg.remote_cluster_allowlist = patterns;
+        }
+        "cluster.remote.ssl.certificate_authorities" => {
+            cfg.outbound.remote_cluster_tls.certificate_authorities =
+                value.into_list().into_iter().map(PathBuf::from).collect();
+            cfg.outbound.remote_cluster_tls.replace_system_roots = true;
+        }
+        "cluster.remote.ssl.verification_mode" => {
+            cfg.outbound.remote_cluster_tls.verification_mode =
+                value.as_str().unwrap_or_default().parse()?;
+        }
+        "cluster.remote.connect" => {
+            let s = value.as_str().unwrap_or_default();
+            cfg.remote_cluster_connect = parse_bool(key, s)?;
+        }
+        "cluster.remote.connections_per_cluster" => {
+            let s = value.as_str().unwrap_or_default();
+            let n =
+                u32::try_from(parse_usize(key, s)?).map_err(|_| QuorixError::IllegalArgument {
+                    reason: format!("invalid connection count [{s}] for setting [{key}]"),
+                })?;
+            if n == 0 {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!("[{key}] must be >= 1"),
+                });
+            }
+            cfg.remote_cluster_connections_per_cluster = Some(n);
+        }
+        "cluster.remote.initial_connect_timeout" => {
+            let s = value.as_str().unwrap_or_default();
+            let _ = parse_duration(key, s)?;
+            cfg.remote_cluster_initial_connect_timeout = Some(s.trim().to_owned());
+        }
+        other if other.starts_with("cluster.remote.") => {
+            let rest = &other["cluster.remote.".len()..];
+            if let Some((alias, field)) = rest.split_once('.')
+                && alias != "node"
+                && alias != "ssl"
+            {
+                if alias.trim().is_empty() || alias.contains([':', ',', '*']) {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!(
+                            "invalid remote cluster alias [{alias}] in setting [{key}]"
+                        ),
+                    });
+                }
+                match field {
+                    "username" => {
+                        let creds = cfg
+                            .remote_cluster_credentials
+                            .entry(alias.to_owned())
+                            .or_default();
+                        creds.username =
+                            value.as_str().map(str::to_owned).filter(|s| !s.is_empty());
+                    }
+                    "password" => {
+                        let creds = cfg
+                            .remote_cluster_credentials
+                            .entry(alias.to_owned())
+                            .or_default();
+                        creds.password = value.as_str().map(str::to_owned);
+                    }
+                    "seeds" => {
+                        let seeds: Vec<String> = value
+                            .into_list()
+                            .into_iter()
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        for seed in &seeds {
+                            quorix_http::remote_clusters::parse_seed_endpoint(seed)?;
+                        }
+                        let entry =
+                            cfg.remote_clusters
+                                .entry(alias.to_owned())
+                                .or_insert_with(|| {
+                                    quorix_cluster::RemoteClusterConfig::new(alias, Vec::new())
+                                });
+                        entry.seeds = seeds;
+                    }
+                    "mode" => {
+                        let s = value.as_str().unwrap_or_default();
+                        quorix_http::remote_clusters::validate_cluster_setting(key, s)?;
+                        let entry =
+                            cfg.remote_clusters
+                                .entry(alias.to_owned())
+                                .or_insert_with(|| {
+                                    quorix_cluster::RemoteClusterConfig::new(alias, Vec::new())
+                                });
+                        entry.mode = s.to_owned();
+                    }
+                    "proxy_address" => {
+                        let s = value.as_str().unwrap_or_default().trim();
+                        if !s.is_empty() {
+                            quorix_http::remote_clusters::parse_seed_endpoint(s)?;
+                        }
+                        let entry =
+                            cfg.remote_clusters
+                                .entry(alias.to_owned())
+                                .or_insert_with(|| {
+                                    quorix_cluster::RemoteClusterConfig::new(alias, Vec::new())
+                                });
+                        entry.proxy_address = (!s.is_empty()).then(|| s.to_owned());
+                    }
+                    "skip_unavailable" => {
+                        let s = value.as_str().unwrap_or_default();
+                        let skip = parse_bool(key, s)?;
+                        let entry =
+                            cfg.remote_clusters
+                                .entry(alias.to_owned())
+                                .or_insert_with(|| {
+                                    quorix_cluster::RemoteClusterConfig::new(alias, Vec::new())
+                                });
+                        entry.skip_unavailable = skip;
+                    }
+                    "cluster_name" => {
+                        let s = value.as_str().unwrap_or_default().trim();
+                        let entry =
+                            cfg.remote_clusters
+                                .entry(alias.to_owned())
+                                .or_insert_with(|| {
+                                    quorix_cluster::RemoteClusterConfig::new(alias, Vec::new())
+                                });
+                        entry.cluster_name = (!s.is_empty()).then(|| s.to_owned());
+                    }
+                    "server_name" => {
+                        let s = value.as_str().unwrap_or_default().trim();
+                        let entry =
+                            cfg.remote_clusters
+                                .entry(alias.to_owned())
+                                .or_insert_with(|| {
+                                    quorix_cluster::RemoteClusterConfig::new(alias, Vec::new())
+                                });
+                        entry.server_name = (!s.is_empty()).then(|| s.to_owned());
+                    }
+                    "node_connections" => {
+                        let s = value.as_str().unwrap_or_default();
+                        quorix_http::remote_clusters::validate_cluster_setting(key, s)?;
+                        let n = u32::try_from(parse_usize(key, s)?).map_err(|_| {
+                            QuorixError::IllegalArgument {
+                                reason: format!(
+                                    "invalid node_connections [{s}] for setting [{key}]"
+                                ),
+                            }
+                        })?;
+                        let entry =
+                            cfg.remote_clusters
+                                .entry(alias.to_owned())
+                                .or_insert_with(|| {
+                                    quorix_cluster::RemoteClusterConfig::new(alias, Vec::new())
+                                });
+                        entry.node_connections = Some(n);
+                    }
+                    _ => {}
+                }
+            }
+        }
         "node.memory.profile" => {
             let s = value.as_str().unwrap_or_default();
             cfg.memory_profile = MemoryProfile::from_str(s)?;
@@ -1673,10 +1883,16 @@ fn classify_config_setting(key: &str, value: String) -> ConfigDiagnostic {
         || key.starts_with("thread_pool.")
         || key.starts_with("transport.tls.")
         || key.starts_with("http.tls.")
+        || key.starts_with("cluster.remote.")
     {
+        let display_value = if is_remote_secret_key(key) {
+            "<redacted>".to_owned()
+        } else {
+            value
+        };
         return ConfigDiagnostic {
             key: key.to_owned(),
-            value,
+            value: display_value,
             kind: ConfigDiagnosticKind::Supported,
             target: Some(key.to_owned()),
             detail: "Directly supported by Quorix configuration.".to_owned(),
@@ -1779,12 +1995,31 @@ pub fn format_config_diagnostics(report: &ConfigDiagnosticsReport) -> String {
     out
 }
 
+fn is_remote_secret_key(key: &str) -> bool {
+    key.strip_prefix("cluster.remote.")
+        .and_then(|rest| rest.split_once('.'))
+        .is_some_and(|(_, field)| {
+            matches!(field, "username" | "password" | "api_key" | "headers")
+                || field.starts_with("headers.")
+        })
+}
+
 fn parse_u16(key: &str, raw: &str) -> QuorixResult<u16> {
     raw.trim()
         .parse::<u16>()
         .map_err(|_| QuorixError::IllegalArgument {
             reason: format!("invalid u16 value [{raw}] for setting [{key}]"),
         })
+}
+
+fn parse_bool(key: &str, raw: &str) -> QuorixResult<bool> {
+    match raw.trim() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(QuorixError::IllegalArgument {
+            reason: format!("invalid boolean value [{other}] for setting [{key}]"),
+        }),
+    }
 }
 
 fn parse_usize(key: &str, raw: &str) -> QuorixResult<usize> {
@@ -2321,5 +2556,43 @@ http.tls.client_auth: true
                 && a.password_env.as_deref() == Some("PW")
         ));
         assert!(parse_cli_args(["health", "--user"]).is_err());
+    }
+
+    #[test]
+    fn parses_remote_cluster_config_allowlist_and_redacts_credentials() {
+        let yaml = r#"
+cluster.remote.allowlist:
+  - "127.0.0.1:*"
+cluster.remote.connect: true
+cluster.remote.connections_per_cluster: 4
+cluster.remote.initial_connect_timeout: 5s
+cluster.remote.east.seeds:
+  - "https://east.example:9200"
+cluster.remote.east.skip_unavailable: true
+cluster.remote.east.username: reader
+cluster.remote.east.password: s3cr3t
+"#;
+        let cfg = NodeConfig::from_yaml_str(yaml, &[]).expect("parse remote config");
+        assert_eq!(cfg.remote_cluster_allowlist, vec!["127.0.0.1:*".to_owned()]);
+        let east = cfg.remote_clusters.get("east").expect("east remote");
+        assert_eq!(east.seeds, vec!["https://east.example:9200".to_owned()]);
+        assert!(east.skip_unavailable);
+        assert_eq!(east.max_connections_per_cluster, Some(4));
+        assert_eq!(east.initial_connect_timeout.as_deref(), Some("5s"));
+        let creds = cfg
+            .remote_cluster_credentials
+            .get("east")
+            .expect("east creds");
+        assert_eq!(creds.username.as_deref(), Some("reader"));
+        assert_eq!(creds.password.as_deref(), Some("s3cr3t"));
+        assert!(!format!("{creds:?}").contains("s3cr3t"));
+        assert!(NodeConfig::from_yaml_str("cluster.remote.allowlist: [\"*\"]", &[]).is_err());
+
+        let report = diagnose_opensearch_config(yaml).expect("diagnose config");
+        let rendered = format_config_diagnostics(&report);
+        assert!(!rendered.contains("s3cr3t"), "{rendered}");
+        assert!(!rendered.contains("reader"), "{rendered}");
+        assert!(rendered.contains("cluster.remote.east.password"));
+        assert!(rendered.contains("<redacted>"));
     }
 }

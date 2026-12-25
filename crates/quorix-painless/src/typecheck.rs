@@ -6,7 +6,7 @@
 //! It never executes script code: every allowlist or type violation is reported
 //! as a structured [`CompileError`] before any runtime stage.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::allowlist::{
     self, AllowlistError, canonical_class_name, global_type, is_assignable, resolve_constructor,
@@ -19,12 +19,15 @@ use crate::ast::{
 use crate::context::{ReturnConstraint, ScriptContext};
 use crate::error::{CompileError, CompileResult};
 use crate::ir::{
-    PainlessType, TypedBlock, TypedCatchClause, TypedExpr, TypedExprKind, TypedFunctionDecl,
-    TypedLambdaBody, TypedLambdaParameter, TypedMapEntry, TypedParameter, TypedScript, TypedStmt,
-    TypedVarDecl, TypedVarDeclarator,
+    PainlessType, ResolvedField, ResolvedMethod, TypedBlock, TypedCatchClause, TypedExpr,
+    TypedExprKind, TypedFunctionDecl, TypedLambdaBody, TypedLambdaParameter, TypedMapEntry,
+    TypedParameter, TypedScript, TypedStmt, TypedVarDecl, TypedVarDeclarator, UNKNOWN_DOC_METHOD,
 };
 use crate::parser::parse;
 use crate::token::Span;
+use crate::value::{DefValue, ValueTag};
+
+mod unused;
 
 /// Input accepted by [`typecheck`] / [`compile_to_ir`]: a pre-parsed AST or
 /// Painless source text.
@@ -67,7 +70,19 @@ impl IntoScript for &String {
 pub fn typecheck<I: IntoScript>(input: I, context: ScriptContext) -> CompileResult<TypedScript> {
     let script = input.into_script()?;
     let mut checker = TypeChecker::new(context);
-    checker.check_script(&script)
+    let first = checker.check_script(&script);
+    let typed = match first {
+        Ok(typed) if !typed.extended => typed,
+        first => {
+            // Calls on `def` values can reach more methods than the first round assumed.
+            let mut checker = TypeChecker::new(context);
+            checker.extended = true;
+            checker.open_returns = true;
+            checker.check_script(&script).or(first)?
+        }
+    };
+    unused::check_statements(&script)?;
+    Ok(typed)
 }
 
 /// Parses (when needed), validates the allowlist, and produces typed IR.
@@ -162,6 +177,12 @@ pub struct TypeChecker {
     loop_depth: usize,
     has_top_level_return: bool,
     top_level_return_type: Option<PainlessType>,
+    /// Whether the script uses something that only the interpreter has.
+    extended: bool,
+    /// Whether a call on a `def` value is a `def` when the classes disagree about its type.
+    open_returns: bool,
+    /// `def` variables that hold an object of the library.
+    object_locals: HashSet<String>,
 }
 
 impl TypeChecker {
@@ -177,6 +198,9 @@ impl TypeChecker {
             loop_depth: 0,
             has_top_level_return: false,
             top_level_return_type: None,
+            extended: false,
+            open_returns: false,
+            object_locals: HashSet::new(),
         }
     }
 
@@ -220,6 +244,7 @@ impl TypeChecker {
             statements: typed_statements,
             context: self.context,
             result_type,
+            extended: self.extended,
             span: script.span,
         })
     }
@@ -356,7 +381,7 @@ impl TypeChecker {
     // Type references
     // ---------------------------------------------------------------------
 
-    fn resolve_type_ref(&self, type_ref: &TypeRef) -> CompileResult<ValueMeta> {
+    fn resolve_type_ref(&mut self, type_ref: &TypeRef) -> CompileResult<ValueMeta> {
         for argument in &type_ref.type_arguments {
             let meta = self.resolve_type_ref(argument)?;
             if matches!(meta.ty, PainlessType::Void) {
@@ -398,6 +423,7 @@ impl TypeChecker {
                         other,
                     ));
                 };
+                self.extended |= allowlist::ext::is_extended_class(canonical);
                 ValueMeta::simple(ty)
             }
         };
@@ -549,7 +575,7 @@ impl TypeChecker {
                                     | "String"
                                     | "DocValues"
                                     | "Field"
-                            )
+                            ) || allowlist::ext::is_subclass(name, "Iterable")
                     );
                 if !valid_iterable {
                     return Err(self.error(
@@ -678,6 +704,9 @@ impl TypeChecker {
             let init = match &declarator.init {
                 Some(init) => {
                     let checked = self.check_expr(init)?;
+                    if declared_meta.ty == PainlessType::Def && self.holds_object(&checked) {
+                        self.object_locals.insert(declarator.name.clone());
+                    }
                     let literal_fits = int_literal_fits(init, &declared_meta.ty);
                     if !Self::meta_assignable(&declared_meta, &checked.meta) && !literal_fits {
                         return Err(self.error(
@@ -994,6 +1023,7 @@ impl TypeChecker {
                             "void",
                         ));
                     }
+                    self.keep(&checked);
                     typed.push(checked.expr);
                 }
                 Ok(ExprResult::new(
@@ -1082,17 +1112,8 @@ impl TypeChecker {
                 let target = self.resolve_type_ref(type_ref)?;
                 let mut checked = self.check_expr(expr)?;
                 // A one-character string constant casts to `char` at compile time.
-                if target.ty == PainlessType::Char
-                    && let TypedExprKind::Literal(Literal::String(text)) = &checked.expr.kind
-                {
-                    let mut units = text.encode_utf16();
-                    if let (Some(unit), None) = (units.next(), units.next()) {
-                        checked = ExprResult::new(
-                            TypedExprKind::Literal(Literal::Int(i64::from(unit))),
-                            ValueMeta::simple(PainlessType::Int),
-                            checked.expr.span,
-                        );
-                    }
+                if target.ty == PainlessType::Char {
+                    checked = char_constant(checked);
                 }
                 if !is_castable(&target.ty, &checked.meta.ty) {
                     return Err(self.error(
@@ -1181,9 +1202,23 @@ impl TypeChecker {
             Expr::NewArray {
                 element_type,
                 size,
+                more_sizes,
                 initializer,
                 span,
-            } => self.check_new_array(element_type, size.as_deref(), initializer.as_deref(), *span),
+            } if more_sizes.is_empty() => {
+                self.check_new_array(element_type, size.as_deref(), initializer.as_deref(), *span)
+            }
+            Expr::NewArray {
+                element_type,
+                size,
+                more_sizes,
+                span,
+                ..
+            } => self.check_array_of_arrays(
+                element_type,
+                size.iter().map(|size| &**size).chain(more_sizes),
+                *span,
+            ),
         }
     }
 
@@ -1250,6 +1285,7 @@ impl TypeChecker {
         if let Some(canonical) = canonical_class_name(name)
             && let Some(ty) = type_from_class_name(canonical)
         {
+            self.extended |= allowlist::ext::is_extended_class(canonical);
             return Ok(ExprResult::new(kind, ValueMeta::simple(ty), span));
         }
         if name.chars().next().is_some_and(char::is_uppercase) {
@@ -1270,6 +1306,8 @@ impl TypeChecker {
         if matches!(value.meta.ty, PainlessType::Void) {
             return Err(self.error(entry.span, "map literal value cannot be void", "void"));
         }
+        self.keep(&key);
+        self.keep(&value);
         Ok(TypedMapEntry {
             key: key.expr,
             value: value.expr,
@@ -1562,6 +1600,14 @@ impl TypeChecker {
         let target_checked = self.check_expr(target)?;
         self.ensure_writable_lvalue(target, &target_checked, span)?;
         let value_checked = self.check_expr(value)?;
+        match target {
+            Expr::Ident { name, .. } => {
+                if self.holds_object(&value_checked) {
+                    self.object_locals.insert(name.clone());
+                }
+            }
+            _ => self.keep(&value_checked),
+        }
         let result_ty = if matches!(op, AssignOp::Assign) {
             let literal_fits = int_literal_fits(value, &target_checked.meta.ty);
             if !Self::meta_assignable(&target_checked.meta, &value_checked.meta) && !literal_fits {
@@ -1864,6 +1910,7 @@ impl TypeChecker {
                     arity: expected_arity,
                     return_type: PainlessType::Double,
                     is_static: true,
+                    extended: false,
                 };
                 return Ok(ExprResult::new(
                     TypedExprKind::Call {
@@ -2039,6 +2086,8 @@ impl TypeChecker {
                     span,
                 ));
             }
+            let class = self.class_path(object);
+            let object: &Expr = class.as_ref().unwrap_or(object);
             let object_checked = self.check_expr(object)?;
             let mut typed_args = Vec::with_capacity(arguments.len());
             let mut arg_types = Vec::with_capacity(arguments.len());
@@ -2050,6 +2099,9 @@ impl TypeChecker {
                         "call argument cannot be void",
                         "void",
                     ));
+                }
+                if keeps_arguments(&object_checked.meta.ty) {
+                    self.keep(&checked);
                 }
                 arg_types.push(checked.meta.ty.clone());
                 typed_args.push(checked.expr);
@@ -2092,13 +2144,22 @@ impl TypeChecker {
                     property,
                 ));
             }
-            let resolved = resolve_method(
+            let of_doc_values = matches!(
+                &object_checked.meta.ty,
+                PainlessType::Object(name) if name == "DocValues"
+            );
+            let found = match resolve_method(
                 &object_checked.meta.ty,
                 property,
                 arguments.len(),
                 &arg_types,
-            )
-            .map_err(|err| {
+            ) {
+                Err(AllowlistError::MethodNotAllowed { .. }) if of_doc_values => {
+                    Ok(method_of_values(property, &arg_types))
+                }
+                found => found,
+            };
+            let mut resolved = found.map_err(|err| {
                 let mut message = err.to_string();
                 if matches!(err, AllowlistError::MethodNotAllowed { .. }) {
                     let arities = allowlist::method_arities(&object_checked.meta.ty, property);
@@ -2113,6 +2174,17 @@ impl TypeChecker {
                 }
                 self.error(span, message, property)
             })?;
+            self.extended |= resolved.extended
+                || self.holds_object(&object_checked)
+                    && object_checked.meta.ty == PainlessType::Def
+                || matches!(&resolved.return_type,
+                    PainlessType::Object(name) if matches!(name.as_str(), "Iterator" | "Matcher"));
+            if self.open_returns
+                && object_checked.meta.ty == PainlessType::Def
+                && allowlist::return_type_varies(property, arguments.len(), &resolved.return_type)
+            {
+                resolved.return_type = PainlessType::Def;
+            }
             let callee_typed = TypedExpr::new(
                 TypedExprKind::Member {
                     object: Box::new(object_checked.expr),
@@ -2173,7 +2245,11 @@ impl TypeChecker {
         null_safe: bool,
         span: Span,
     ) -> CompileResult<ExprResult> {
-        if let Some(path) = qualified_path(object) {
+        let class = self.class_path(object);
+        let object: &Expr = class.as_ref().unwrap_or(object);
+        if class.is_none()
+            && let Some(path) = qualified_path(object)
+        {
             let full = format!("{path}.{property}");
             if full.matches('.').count() >= 2
                 && let Some(root) = root_ident(object)
@@ -2200,7 +2276,20 @@ impl TypeChecker {
                 property,
             ));
         }
+        let index = property
+            .parse::<i32>()
+            .ok()
+            .filter(|_| property.bytes().all(|byte| byte.is_ascii_digit()));
         if matches!(object_checked.meta.ty, PainlessType::Def) {
+            let of_global = matches!(object, Expr::Ident { name, .. } if !self.is_local(name));
+            if !of_global && (index.is_some() || property == "length") {
+                self.extended = true;
+            }
+            if let Expr::Ident { name, .. } = object
+                && self.object_locals.contains(name)
+            {
+                self.extended = true;
+            }
             return Ok(ExprResult::new(
                 TypedExprKind::Member {
                     object: Box::new(object_checked.expr),
@@ -2231,7 +2320,8 @@ impl TypeChecker {
         }
         // `doc.field` and `map.key` are shorthand for `doc['field']` and `map['key']`.
         if let PainlessType::Object(name) = &object_checked.meta.ty
-            && matches!(name.as_str(), "Doc" | "Map" | "HashMap")
+            && (matches!(name.as_str(), "Doc" | "Map" | "HashMap")
+                || (name != "Properties" && allowlist::ext::is_subclass(name, "Map")))
         {
             let key = Expr::Literal {
                 value: Literal::String(property.to_owned()),
@@ -2239,8 +2329,21 @@ impl TypeChecker {
             };
             return self.check_index(object, &key, null_safe, span);
         }
+        if let Some(index) = index
+            && matches!(&object_checked.meta.ty,
+                PainlessType::Object(name) if is_list(name) || name == "DocValues")
+        {
+            let key = Expr::Literal {
+                value: Literal::Int(i64::from(index)),
+                span,
+            };
+            return self.check_index(object, &key, null_safe, span);
+        }
         let field = match resolve_field(&object_checked.meta.ty, property) {
-            Ok(field) => field,
+            Ok(field) => {
+                self.extended |= field.extended;
+                field
+            }
             Err(err) => {
                 // `x.name` reads `x.getName()` or `x.isName()` when the class has no such field.
                 if let Some(first) = property.chars().next() {
@@ -2259,7 +2362,20 @@ impl TypeChecker {
                         }
                     }
                 }
-                return Err(self.map_allowlist_error(span, property, err));
+                if !matches!(&object_checked.meta.ty, PainlessType::Object(name) if name == "DocValues")
+                {
+                    return Err(self.map_allowlist_error(span, property, err));
+                }
+                // The kind of the field is known only when the script runs.
+                self.extended = true;
+                ResolvedField {
+                    owner: "DocValues".to_owned(),
+                    name: property.to_owned(),
+                    field_type: PainlessType::Def,
+                    is_static: false,
+                    writable: false,
+                    extended: true,
+                }
             }
         };
         Ok(ExprResult::new(
@@ -2321,7 +2437,7 @@ impl TypeChecker {
                 }
                 ValueMeta::simple(PainlessType::Def)
             }
-            PainlessType::Object(name) if matches!(name.as_str(), "List" | "ArrayList") => {
+            PainlessType::Object(name) if is_list(name) => {
                 if !matches!(index_ty, PainlessType::Def) && !index_ty.is_integral() {
                     return Err(self.error(
                         span,
@@ -2331,7 +2447,10 @@ impl TypeChecker {
                 }
                 ValueMeta::simple(PainlessType::Def)
             }
-            PainlessType::Object(name) if matches!(name.as_str(), "Map" | "HashMap") => {
+            PainlessType::Object(name)
+                if matches!(name.as_str(), "Map" | "HashMap")
+                    || allowlist::ext::is_subclass(name, "Map") =>
+            {
                 if matches!(index_ty, PainlessType::Void) {
                     return Err(self.error(span, "map key cannot be void", "void"));
                 }
@@ -2368,6 +2487,8 @@ impl TypeChecker {
         method: &str,
         span: Span,
     ) -> CompileResult<ExprResult> {
+        let class = self.class_path(receiver);
+        let receiver: &Expr = class.as_ref().unwrap_or(receiver);
         if let Expr::Ident {
             name,
             span: ident_span,
@@ -2397,8 +2518,12 @@ impl TypeChecker {
                 };
                 let allowed = if method == "new" {
                     !spec.constructors.is_empty()
+                } else if spec.methods.iter().any(|sig| sig.name == method) {
+                    self.extended |= allowlist::ext::is_extended_class(canonical);
+                    true
                 } else {
-                    spec.methods.iter().any(|sig| sig.name == method)
+                    self.extended = true;
+                    allowlist::ext::has_method(canonical, method)
                 };
                 if !allowed {
                     return Err(self.error(
@@ -2471,7 +2596,7 @@ impl TypeChecker {
     }
 
     fn ensure_method_exists(
-        &self,
+        &mut self,
         receiver: &PainlessType,
         method: &str,
         span: Span,
@@ -2483,10 +2608,19 @@ impl TypeChecker {
             if exists {
                 return Ok(());
             }
+            if allowlist::ext::any_method(method) {
+                self.extended = true;
+                return Ok(());
+            }
         } else if let Some(class) = allowlist::receiver_class_name(receiver)
             && allowlist::allowlist_class(class)
                 .is_some_and(|spec| spec.methods.iter().any(|sig| sig.name == method))
         {
+            return Ok(());
+        } else if let Some(class) = allowlist::receiver_class_name(receiver)
+            && allowlist::ext::has_method(class, method)
+        {
+            self.extended = true;
             return Ok(());
         }
         Err(self.error(
@@ -2530,9 +2664,10 @@ impl TypeChecker {
         });
         self.return_targets.push(ReturnTarget::Lambda);
         let body_result = match body {
-            LambdaBody::Expr(expr) => self
-                .check_expr(expr)
-                .map(|checked| TypedLambdaBody::Expr(Box::new(checked.expr))),
+            LambdaBody::Expr(expr) => self.check_expr(expr).map(|checked| {
+                self.keep(&checked);
+                TypedLambdaBody::Expr(Box::new(checked.expr))
+            }),
             LambdaBody::Block(block) => self.check_block(block).map(TypedLambdaBody::Block),
         };
         self.return_targets.pop();
@@ -2577,6 +2712,7 @@ impl TypeChecker {
         }
         let resolved = resolve_constructor(&type_ref.name, arguments.len(), &arg_types)
             .map_err(|err| self.map_allowlist_error(span, &type_ref.name, err))?;
+        self.extended |= resolved.extended;
         Ok(ExprResult::new(
             TypedExprKind::NewObject {
                 type_ref: type_ref.clone(),
@@ -2585,6 +2721,99 @@ impl TypeChecker {
             ValueMeta::simple(resolved.return_type),
             span,
         ))
+    }
+
+    /// `new int[2][3]`: arrays in an array, all of them filled.
+    fn check_array_of_arrays<'a>(
+        &mut self,
+        element_type: &TypeRef,
+        sizes: impl Iterator<Item = &'a Expr>,
+        span: Span,
+    ) -> CompileResult<ExprResult> {
+        let meta = self.resolve_type_ref(element_type)?;
+        let mut innermost = &meta;
+        while let Some(element) = &innermost.element {
+            innermost = element;
+        }
+        let fill = match DefValue::array_default(&innermost.ty).tag() {
+            ValueTag::Bool => Literal::Bool(false),
+            ValueTag::I32 => Literal::Int(0),
+            ValueTag::I64 => Literal::Long(0),
+            ValueTag::F64 => Literal::Double(0.0),
+            _ => Literal::Null,
+        };
+        let mut arguments = vec![TypedExpr::new(
+            TypedExprKind::Literal(fill),
+            innermost.ty.clone(),
+            span,
+        )];
+        for size in sizes {
+            let checked = self.check_expr(size)?;
+            if !matches!(checked.meta.ty, PainlessType::Def) && !checked.meta.ty.is_integral() {
+                return Err(self.error(
+                    size.span(),
+                    format!("array size must be integral, found '{}'", checked.meta.ty),
+                    checked.meta.ty.name(),
+                ));
+            }
+            arguments.push(checked.expr);
+        }
+        self.extended = true;
+        let class = TypedExpr::new(
+            TypedExprKind::Ident {
+                name: "Array".to_owned(),
+            },
+            PainlessType::Function,
+            span,
+        );
+        Ok(ExprResult::new(
+            TypedExprKind::Call {
+                callee: Box::new(class),
+                resolved: Some(crate::ir::ResolvedMethod {
+                    owner: "Array".to_owned(),
+                    name: "newInstance".to_owned(),
+                    arity: arguments.len(),
+                    return_type: PainlessType::Def,
+                    is_static: true,
+                    extended: true,
+                }),
+                arguments,
+                null_safe: false,
+            },
+            ValueMeta::array_of(meta),
+            span,
+        ))
+    }
+
+    /// Whether the value is an object that only extended scripts can keep.
+    fn holds_object(&self, value: &ExprResult) -> bool {
+        match (&value.meta.ty, &value.expr.kind) {
+            (PainlessType::Object(name), _) => is_object_class(name),
+            (PainlessType::Def, TypedExprKind::Ident { name }) => self.object_locals.contains(name),
+            _ => false,
+        }
+    }
+
+    /// Notes that a list, a map or a lambda gets this value.
+    fn keep(&mut self, value: &ExprResult) {
+        self.extended |= self.holds_object(value);
+    }
+
+    /// The class that a path like `java.math.RoundingMode` or `Map.Entry` names.
+    fn class_path(&self, expr: &Expr) -> Option<Expr> {
+        let Expr::Member { span, .. } = expr else {
+            return None;
+        };
+        let path = qualified_path(expr)?;
+        let root = root_ident(expr)?;
+        if self.is_local(root) || ScriptContext::global_contexts(root).is_some() {
+            return None;
+        }
+        let name = canonical_class_name(&path)?;
+        Some(Expr::Ident {
+            name: name.to_owned(),
+            span: *span,
+        })
     }
 
     fn check_new_array(
@@ -2629,6 +2858,7 @@ impl TypeChecker {
                             checked.meta.ty.name(),
                         ));
                     }
+                    self.keep(&checked);
                     typed.push(checked.expr);
                 }
                 Some(typed)
@@ -2652,6 +2882,94 @@ impl TypeChecker {
 // ---------------------------------------------------------------------------
 // Type helpers
 // ---------------------------------------------------------------------------
+
+/// Classes whose values have no form in lists, maps and lambdas outside of extended scripts.
+fn is_object_class(name: &str) -> bool {
+    matches!(
+        name,
+        "ZonedDateTime"
+            | "LocalDate"
+            | "LocalTime"
+            | "LocalDateTime"
+            | "Instant"
+            | "Duration"
+            | "Period"
+            | "ZoneId"
+            | "ZoneOffset"
+            | "Month"
+            | "DayOfWeek"
+            | "DateTimeFormatter"
+            | "ChronoUnit"
+            | "Optional"
+            | "Stream"
+            | "IntStream"
+            | "Matcher"
+            | "Iterator"
+            | "StringBuilder"
+            | "StringBuffer"
+            | "Collector"
+    )
+}
+
+/// A method that doc values do not have themselves: one of `List`, or one that fails when the
+/// script calls it.
+fn method_of_values(method: &str, arg_types: &[PainlessType]) -> ResolvedMethod {
+    let list = PainlessType::Object("List".to_owned());
+    let mut resolved =
+        resolve_method(&list, method, arg_types.len(), arg_types).unwrap_or_else(|_| {
+            ResolvedMethod {
+                owner: UNKNOWN_DOC_METHOD.to_owned(),
+                name: method.to_owned(),
+                arity: arg_types.len(),
+                return_type: PainlessType::Def,
+                is_static: false,
+                extended: true,
+            }
+        });
+    resolved.extended = true;
+    resolved
+}
+
+/// Whether the methods of the receiver may keep their arguments.
+fn keeps_arguments(receiver: &PainlessType) -> bool {
+    match receiver {
+        PainlessType::Def => true,
+        PainlessType::Object(name) => matches!(
+            name.as_str(),
+            "List"
+                | "ArrayList"
+                | "Map"
+                | "HashMap"
+                | "Set"
+                | "HashSet"
+                | "Collection"
+                | "Optional"
+                | "Objects"
+                | "Arrays"
+                | "Collections"
+        ),
+        _ => false,
+    }
+}
+
+fn is_list(name: &str) -> bool {
+    matches!(name, "List" | "ArrayList") || allowlist::ext::is_subclass(name, "List")
+}
+
+/// A one-character string constant is a `char` where one is expected.
+fn char_constant(checked: ExprResult) -> ExprResult {
+    if let TypedExprKind::Literal(Literal::String(text)) = &checked.expr.kind {
+        let mut units = text.encode_utf16();
+        if let (Some(unit), None) = (units.next(), units.next()) {
+            return ExprResult::new(
+                TypedExprKind::Literal(Literal::Int(i64::from(unit))),
+                ValueMeta::simple(PainlessType::Int),
+                checked.expr.span,
+            );
+        }
+    }
+    checked
+}
 
 fn root_ident(expr: &Expr) -> Option<&str> {
     match expr {
@@ -2714,7 +3032,13 @@ fn is_exception_type(ty: &PainlessType) -> bool {
             matches!(
                 canonical,
                 "Exception" | "IllegalArgumentException" | "IllegalStateException"
-            )
+            ) || [
+                "Exception",
+                "IllegalArgumentException",
+                "IllegalStateException",
+            ]
+            .into_iter()
+            .any(|class| allowlist::ext::is_subclass(canonical, class))
         }),
         _ => false,
     }

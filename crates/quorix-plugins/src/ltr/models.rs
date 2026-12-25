@@ -6,6 +6,126 @@ use std::collections::BTreeMap;
 
 use super::json::{LtrJson, parse_json};
 
+/// Maximum accepted model definition size in bytes.
+pub const MAX_MODEL_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum number of trees allowed in a decision-tree model.
+pub const MAX_TREES: usize = 10_000;
+/// Maximum depth allowed in a decision tree.
+pub const MAX_TREE_DEPTH: usize = 128;
+/// Maximum number of nodes allowed in a single decision tree.
+pub const MAX_NODES_PER_TREE: usize = 100_000;
+/// Maximum number of features in a feature set.
+pub const MAX_FEATURES: usize = 10_000;
+
+/// Per-feature normalization applied before scoring (OpenSearch `feature_normalizers`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FeatureNorm {
+    /// `(value - mean) / std_deviation`
+    Standard { mean: f32, std_deviation: f32 },
+    /// `(value - minimum) / (maximum - minimum)`
+    MinMax { minimum: f32, maximum: f32 },
+}
+
+impl FeatureNorm {
+    /// Applies this normalizer to a single `f32` feature value.
+    #[must_use]
+    pub fn normalize(self, value: f32) -> f32 {
+        match self {
+            Self::Standard {
+                mean,
+                std_deviation,
+            } => (value - mean) / std_deviation,
+            Self::MinMax { minimum, maximum } => (value - minimum) / (maximum - minimum),
+        }
+    }
+
+    /// Serializes this normalizer in OpenSearch JSON format.
+    #[must_use]
+    pub fn to_json(self) -> LtrJson {
+        let mut outer = LtrJson::object();
+        let mut inner = LtrJson::object();
+        match self {
+            Self::Standard {
+                mean,
+                std_deviation,
+            } => {
+                inner.insert("mean", LtrJson::f64(f64::from(mean)));
+                inner.insert("standard_deviation", LtrJson::f64(f64::from(std_deviation)));
+                outer.insert("standard", inner);
+            }
+            Self::MinMax { minimum, maximum } => {
+                inner.insert("minimum", LtrJson::f64(f64::from(minimum)));
+                inner.insert("maximum", LtrJson::f64(f64::from(maximum)));
+                outer.insert("min_max", inner);
+            }
+        }
+        outer
+    }
+
+    /// Parses one feature normalizer object (`{"standard": ...}` or `{"min_max": ...}`).
+    pub fn from_json(val: &LtrJson) -> Result<Self, String> {
+        let Some(obj) = val.as_object() else {
+            return Err("feature normalizer definition must be a JSON object".to_owned());
+        };
+        if obj.len() != 1 {
+            return Err("Multiple feature normalizers detected ".to_owned());
+        }
+        if let Some(std_obj) = obj.get("standard") {
+            let mean = std_obj
+                .get("mean")
+                .and_then(LtrJson::as_f64)
+                .map(|v| v as f32)
+                .unwrap_or(0.0);
+            let std_deviation = std_obj
+                .get("standard_deviation")
+                .and_then(LtrJson::as_f64)
+                .map(|v| v as f32)
+                .ok_or_else(|| "standard normalizer requires [standard_deviation]".to_owned())?;
+            if !mean.is_finite() || !std_deviation.is_finite() || std_deviation <= 0.0 {
+                return Err(format!(
+                    "Standard Deviation Must Be Positive.  You passed: {std_deviation}"
+                ));
+            }
+            return Ok(Self::Standard {
+                mean,
+                std_deviation,
+            });
+        }
+        if let Some(mm_obj) = obj.get("min_max") {
+            let minimum = mm_obj
+                .get("minimum")
+                .and_then(LtrJson::as_f64)
+                .map(|v| v as f32)
+                .unwrap_or(0.0);
+            let maximum = mm_obj
+                .get("maximum")
+                .and_then(LtrJson::as_f64)
+                .map(|v| v as f32)
+                .unwrap_or(f32::MAX);
+            if !minimum.is_finite() || !maximum.is_finite() || minimum >= maximum {
+                return Err(format!(
+                    "Minimum {minimum} must be smaller than than maximum: {maximum}"
+                ));
+            }
+            return Ok(Self::MinMax { minimum, maximum });
+        }
+        let key = obj.keys().next().map_or("", String::as_str);
+        Err(format!("Unknown feature normalizer [{key}]"))
+    }
+}
+
+/// Parses a `model.feature_normalizers` JSON object into a map keyed by feature name.
+pub fn parse_feature_normalizers(val: &LtrJson) -> Result<BTreeMap<String, FeatureNorm>, String> {
+    let Some(obj) = val.as_object() else {
+        return Err("[feature_normalizers] must be an object".to_owned());
+    };
+    let mut out = BTreeMap::new();
+    for (fname, spec) in obj {
+        out.insert(fname.clone(), FeatureNorm::from_json(spec)?);
+    }
+    Ok(out)
+}
+
 /// Supported OpenSearch LTR model formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ModelType {
@@ -63,11 +183,32 @@ impl ModelObjective {
         }
     }
 
+    /// Parses an XGBoost objective name matching OpenSearch 3.10.1.0 `XGBoostJsonParser`.
+    pub fn parse_xgboost(name: &str) -> Result<Self, String> {
+        match name.trim() {
+            "binary:logitraw" | "rank:ndcg" | "rank:map" | "rank:pairwise" | "reg:linear" => {
+                Ok(Self::Identity)
+            }
+            "binary:logistic" | "reg:logistic" => Ok(Self::BinaryLogistic),
+            other => Err(format!(
+                "Objective [{other}] is not a valid XGBoost objective"
+            )),
+        }
+    }
+
     #[must_use]
     fn apply(self, raw: f64) -> f64 {
         match self {
             Self::Identity => raw,
             Self::BinaryLogistic => 1.0 / (1.0 + (-raw).exp()),
+        }
+    }
+
+    #[must_use]
+    fn apply_f32(self, raw: f32) -> f32 {
+        match self {
+            Self::Identity => raw,
+            Self::BinaryLogistic => (1.0_f64 / (1.0_f64 + (-f64::from(raw)).exp())) as f32,
         }
     }
 }
@@ -88,14 +229,117 @@ impl LtrModel {
         definition: &str,
         feature_names: &[String],
     ) -> Result<Self, String> {
+        if definition.len() > MAX_MODEL_BYTES {
+            return Err(format!(
+                "LTR model definition exceeds maximum size ({MAX_MODEL_BYTES} bytes)"
+            ));
+        }
         match model_type {
-            ModelType::Linear => LinearModel::parse(definition).map(Self::Linear),
-            ModelType::XgboostJson => XgboostModel::parse(definition).map(Self::Xgboost),
+            ModelType::Linear => {
+                let m = LinearModel::parse(definition)?;
+                if !feature_names.is_empty() {
+                    m.validate_features(feature_names)?;
+                }
+                Ok(Self::Linear(m))
+            }
+            ModelType::XgboostJson => {
+                let m = XgboostModel::parse(definition)?;
+                if !feature_names.is_empty() {
+                    m.validate_features(feature_names)?;
+                }
+                Ok(Self::Xgboost(m))
+            }
             ModelType::LightGbm => {
                 LightGbmModel::parse(definition, feature_names).map(Self::LightGbm)
             }
             ModelType::RankLib => RankLibModel::parse(definition, feature_names).map(Self::RankLib),
         }
+    }
+
+    /// Returns `true` when unmatched (`NaN`) features default to `0.0` before scoring.
+    #[must_use]
+    pub const fn missing_as_zero(&self) -> bool {
+        match self {
+            Self::Linear(_) | Self::RankLib(_) => true,
+            Self::Xgboost(m) => m.missing_as_zero,
+            Self::LightGbm(_) => false,
+        }
+    }
+
+    /// Compiles this model and its per-feature normalizers to an ordinal-indexed `f32` evaluator.
+    pub fn compile_evaluator(
+        &self,
+        feature_names: &[String],
+        normalizers: &BTreeMap<String, FeatureNorm>,
+    ) -> Result<CompiledLtrEvaluator, String> {
+        let mut ord_map = BTreeMap::new();
+        for (i, name) in feature_names.iter().enumerate() {
+            ord_map.insert(name.as_str(), i);
+        }
+        let mut norm_ops = Vec::with_capacity(normalizers.len());
+        for (fname, norm) in normalizers {
+            let Some(&ord) = ord_map.get(fname.as_str()) else {
+                return Err(format!("Feature {fname} not found in feature set"));
+            };
+            norm_ops.push((ord, *norm));
+        }
+        let inner = match self {
+            Self::Linear(m) => {
+                let mut weights = vec![0.0_f32; feature_names.len()];
+                for (fname, w) in &m.weights {
+                    let Some(&ord) = ord_map.get(fname.as_str()) else {
+                        return Err(format!("Feature [{fname}] is unknown."));
+                    };
+                    weights[ord] = *w as f32;
+                }
+                CompiledInner::Linear {
+                    bias: m.bias as f32,
+                    weights,
+                }
+            }
+            Self::Xgboost(m) => {
+                let mut trees = Vec::with_capacity(m.trees.len());
+                for root in &m.trees {
+                    trees.push(compile_xgb_tree(root, &ord_map)?);
+                }
+                CompiledInner::Xgboost {
+                    trees,
+                    base_score: m.base_score as f32,
+                    objective: m.objective,
+                    missing_as_zero: m.missing_as_zero,
+                }
+            }
+            Self::RankLib(RankLibModel::Ensemble(trees)) => {
+                let mut compiled = Vec::with_capacity(trees.len());
+                for tree in trees {
+                    compiled.push((
+                        tree.weight as f32,
+                        compile_ranklib_tree(&tree.root, &ord_map),
+                    ));
+                }
+                CompiledInner::RankLibEnsemble(compiled)
+            }
+            Self::RankLib(RankLibModel::Linear { bias, weights }) => {
+                let mut dense = vec![0.0_f32; feature_names.len()];
+                for (fname, w) in weights {
+                    if let Some(&ord) = ord_map.get(fname.as_str()) {
+                        dense[ord] = *w as f32;
+                    }
+                }
+                CompiledInner::Linear {
+                    bias: *bias as f32,
+                    weights: dense,
+                }
+            }
+            Self::LightGbm(m) => CompiledInner::LightGbm {
+                model: m.clone(),
+                names: feature_names.to_vec(),
+            },
+        };
+        Ok(CompiledLtrEvaluator {
+            normalizers: norm_ops,
+            inner,
+        })
     }
 
     /// Returns the canonical [`ModelType`] of this model.
@@ -150,16 +394,36 @@ impl LinearModel {
         } else if let Some(obj) = json.as_object() {
             for (k, v) in obj {
                 if k == "bias" {
+                    if v.as_f64().is_none() {
+                        return Err("Expected a float for [bias]".to_owned());
+                    }
                     continue;
                 }
-                if let Some(w) = v.as_f64() {
-                    weights.insert(k.clone(), w);
+                let w = v
+                    .as_f64()
+                    .ok_or_else(|| format!("Expected a float but found [{k}]"))?;
+                if !w.is_finite() {
+                    return Err(format!("linear weight for '{k}' must be finite"));
                 }
+                weights.insert(k.clone(), w);
             }
         } else {
             return Err("linear model definition must be a JSON object".to_owned());
         }
+        if !bias.is_finite() {
+            return Err("linear bias must be finite".to_owned());
+        }
         Ok(Self { bias, weights })
+    }
+
+    /// Ensures every referenced weight names a feature present in `feature_names`.
+    pub fn validate_features(&self, feature_names: &[String]) -> Result<(), String> {
+        for name in self.weights.keys() {
+            if !feature_names.iter().any(|f| f == name) {
+                return Err(format!("Feature [{name}] is unknown."));
+            }
+        }
+        Ok(())
     }
 
     /// Evaluates `bias + sum(w_i * x_i)` with missing features defaulting to `0.0`.
@@ -193,9 +457,26 @@ pub enum XgbNode {
 }
 
 impl XgbNode {
-    fn from_json(val: &LtrJson) -> Result<Self, String> {
-        if let Some(leaf) = val.get("leaf").and_then(LtrJson::as_f64) {
-            return Ok(Self::Leaf(leaf));
+    fn from_json(val: &LtrJson, depth: usize, nodes: &mut usize) -> Result<Self, String> {
+        if depth > MAX_TREE_DEPTH {
+            return Err(format!(
+                "XGBoost tree depth exceeds limit ({MAX_TREE_DEPTH})"
+            ));
+        }
+        *nodes += 1;
+        if *nodes > MAX_NODES_PER_TREE {
+            return Err(format!(
+                "XGBoost tree node count exceeds limit ({MAX_NODES_PER_TREE})"
+            ));
+        }
+        if let Some(leaf) = val.get("leaf") {
+            let v = leaf
+                .as_f64()
+                .ok_or_else(|| "xgboost leaf node requires numeric 'leaf'".to_owned())?;
+            if !v.is_finite() {
+                return Err("xgboost leaf value must be finite".to_owned());
+            }
+            return Ok(Self::Leaf(v));
         }
         let feature = val
             .get_str("split")
@@ -205,6 +486,9 @@ impl XgbNode {
             .get("split_condition")
             .and_then(LtrJson::as_f64)
             .ok_or_else(|| "xgboost split node missing numeric 'split_condition'".to_owned())?;
+        if !threshold.is_finite() {
+            return Err("xgboost split_condition must be finite".to_owned());
+        }
         let yes_id = val.get("yes").and_then(LtrJson::as_i64);
         let no_id = val.get("no").and_then(LtrJson::as_i64);
         let missing_id = val.get("missing").and_then(LtrJson::as_i64);
@@ -219,102 +503,166 @@ impl XgbNode {
         let mut yes_json = &children[0];
         let mut no_json = &children[1];
         if let (Some(yid), Some(nid)) = (yes_id, no_id) {
+            let mut found_yes = false;
+            let mut found_no = false;
             for child in children {
                 match child.get("nodeid").and_then(LtrJson::as_i64) {
-                    Some(cid) if cid == yid => yes_json = child,
-                    Some(cid) if cid == nid => no_json = child,
+                    Some(cid) if cid == yid => {
+                        yes_json = child;
+                        found_yes = true;
+                    }
+                    Some(cid) if cid == nid => {
+                        no_json = child;
+                        found_no = true;
+                    }
                     _ => {}
                 }
             }
+            if !found_yes || !found_no || missing_id.is_some_and(|mid| mid != yid && mid != nid) {
+                return Err(
+                    "Split structure is invalid, yes, no and/or missing branches does not point to the proper children."
+                        .to_owned(),
+                );
+            }
         }
-        let missing_goes_yes = match (missing_id, no_id) {
-            (Some(mid), Some(nid)) => mid != nid,
-            _ => true,
+        let missing_goes_yes = match (missing_id, yes_id) {
+            (Some(mid), Some(yid)) => mid == yid,
+            _ => false,
         };
 
         Ok(Self::Split {
             feature,
             threshold,
-            yes: Box::new(Self::from_json(yes_json)?),
-            no: Box::new(Self::from_json(no_json)?),
+            yes: Box::new(Self::from_json(yes_json, depth + 1, nodes)?),
+            no: Box::new(Self::from_json(no_json, depth + 1, nodes)?),
             missing_goes_yes,
         })
     }
 
-    fn eval(&self, features: &BTreeMap<String, f64>) -> f64 {
-        match self {
-            Self::Leaf(v) => *v,
-            Self::Split {
-                feature,
-                threshold,
-                yes,
-                no,
-                missing_goes_yes,
-            } => {
-                let next = match features.get(feature).copied() {
-                    None => {
-                        if *missing_goes_yes {
-                            yes
-                        } else {
-                            no
-                        }
-                    }
-                    Some(x) if x.is_nan() => {
-                        if *missing_goes_yes {
-                            yes
-                        } else {
-                            no
-                        }
-                    }
-                    // XGBoost splits strictly `< threshold` go to `yes`.
-                    Some(x) if x < *threshold => yes,
-                    Some(_) => no,
-                };
-                next.eval(features)
+    fn validate_features(&self, feature_names: &[String]) -> Result<(), String> {
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            if let Self::Split {
+                feature, yes, no, ..
+            } = node
+            {
+                if !feature_names.iter().any(|f| f == feature) {
+                    return Err(format!("Unknown feature [{feature}]"));
+                }
+                stack.push(yes);
+                stack.push(no);
+            }
+        }
+        Ok(())
+    }
+
+    fn eval(&self, features: &BTreeMap<String, f64>, missing_as_zero: bool) -> f64 {
+        let mut cur = self;
+        loop {
+            match cur {
+                Self::Leaf(v) => return *v,
+                Self::Split {
+                    feature,
+                    threshold,
+                    yes,
+                    no,
+                    missing_goes_yes,
+                } => {
+                    let val = features.get(feature).copied().unwrap_or(f64::NAN);
+                    let x = if val.is_nan() && missing_as_zero {
+                        0.0
+                    } else {
+                        val
+                    };
+                    cur = if x.is_nan() {
+                        if *missing_goes_yes { yes } else { no }
+                    } else if x < *threshold {
+                        yes
+                    } else {
+                        no
+                    };
+                }
             }
         }
     }
 }
 
-/// Ensemble of XGBoost JSON decision trees with optional `base_score` and objective.
+/// Ensemble of XGBoost JSON decision trees with optional `base_score`, `objective`, and
+/// `missing_as_zero`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct XgboostModel {
     pub trees: Vec<XgbNode>,
     pub base_score: f64,
     pub objective: ModelObjective,
+    pub missing_as_zero: bool,
 }
 
 impl XgboostModel {
     /// Parses either a JSON array of trees `[ { ... }, ... ]` or an object envelope
-    /// `{ "trees": [...], "base_score": 0.5, "objective": "binary:logistic" }`.
+    /// `{ "splits": [...], "objective": "binary:logistic", "missing_as_zero": false }`
+    /// (also accepts `"trees"` with optional `"base_score"`).
     pub fn parse(definition: &str) -> Result<Self, String> {
         let json = parse_json(definition)?;
-        let (tree_vals, base_score, objective) = if let Some(arr) = json.as_array() {
-            (arr, 0.0, ModelObjective::Identity)
-        } else if let Some(arr) = json.get("trees").and_then(LtrJson::as_array) {
-            let base = json
-                .get("base_score")
-                .and_then(LtrJson::as_f64)
-                .unwrap_or(0.0);
-            let obj = ModelObjective::from_str_opt(json.get_str("objective"));
-            (arr, base, obj)
+        let (tree_vals, base_score, objective, missing_as_zero) = if let Some(arr) = json.as_array()
+        {
+            (arr, 0.0, ModelObjective::Identity, false)
+        } else if let Some(obj_map) = json.as_object() {
+            let arr = obj_map
+                .get("splits")
+                .or_else(|| obj_map.get("trees"))
+                .and_then(LtrJson::as_array)
+                .ok_or_else(|| "XGBoost model missing required field [splits]".to_owned())?;
+            let base = match obj_map.get("base_score") {
+                None => 0.0,
+                Some(v) => v
+                    .as_f64()
+                    .filter(|x| x.is_finite())
+                    .ok_or_else(|| "XGBoost [base_score] must be a finite number".to_owned())?,
+            };
+            let objective = match obj_map.get("objective") {
+                None => ModelObjective::Identity,
+                Some(v) => {
+                    let s = v
+                        .as_str()
+                        .ok_or_else(|| "XGBoost [objective] must be a string".to_owned())?;
+                    ModelObjective::parse_xgboost(s)?
+                }
+            };
+            let missing_as_zero = match obj_map.get("missing_as_zero") {
+                None => false,
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| "XGBoost [missing_as_zero] must be a boolean".to_owned())?,
+            };
+            (arr, base, objective, missing_as_zero)
         } else {
-            return Err(
-                "xgboost+json model must be a JSON tree array or object with 'trees'".to_owned(),
-            );
+            return Err("Expected [START_ARRAY] or [START_OBJECT]".to_owned());
         };
         if tree_vals.is_empty() {
-            return Err("xgboost+json model contains no trees".to_owned());
+            return Err("XGBoost model must define at lease one tree".to_owned());
+        }
+        if tree_vals.len() > MAX_TREES {
+            return Err(format!("XGBoost tree count exceeds limit ({MAX_TREES})"));
         }
         let mut trees = Vec::with_capacity(tree_vals.len());
         for tree in tree_vals {
-            trees.push(XgbNode::from_json(tree)?);
+            let mut nodes = 0usize;
+            trees.push(XgbNode::from_json(tree, 0, &mut nodes)?);
         }
         Ok(Self {
             trees,
             base_score,
             objective,
+            missing_as_zero,
         })
+    }
+
+    /// Validates that every split node references a known feature in `feature_names`.
+    pub fn validate_features(&self, feature_names: &[String]) -> Result<(), String> {
+        for tree in &self.trees {
+            tree.validate_features(feature_names)?;
+        }
+        Ok(())
     }
 
     /// Evaluates the ensemble across all trees and applies the objective transform.
@@ -322,7 +670,7 @@ impl XgboostModel {
     pub fn evaluate(&self, features: &BTreeMap<String, f64>) -> f64 {
         let mut sum = self.base_score;
         for tree in &self.trees {
-            sum += tree.eval(features);
+            sum += tree.eval(features, self.missing_as_zero);
         }
         self.objective.apply(sum)
     }
@@ -730,20 +1078,20 @@ pub enum RankLibNode {
 
 impl RankLibNode {
     fn eval(&self, features: &BTreeMap<String, f64>) -> f64 {
-        match self {
-            Self::Output(v) => *v,
-            Self::Split {
-                feature,
-                threshold,
-                left,
-                right,
-            } => {
-                let x = features.get(feature).copied().unwrap_or(0.0);
-                // RankLib splits `<= threshold` go left.
-                if x <= *threshold {
-                    left.eval(features)
-                } else {
-                    right.eval(features)
+        let mut cur = self;
+        loop {
+            match cur {
+                Self::Output(v) => return *v,
+                Self::Split {
+                    feature,
+                    threshold,
+                    left,
+                    right,
+                } => {
+                    let raw = features.get(feature).copied().unwrap_or(0.0);
+                    let x = if raw.is_nan() { 0.0 } else { raw };
+                    // RankLib splits `<= threshold` go left.
+                    cur = if x <= *threshold { left } else { right };
                 }
             }
         }
@@ -797,8 +1145,12 @@ impl RankLibModel {
                 .find("</tree>")
                 .ok_or_else(|| "missing </tree> closing tag".to_owned())?;
             let body = &xml[tag_end + 1..tag_end + 1 + close_rel];
+            if trees.len() >= MAX_TREES {
+                return Err(format!("RankLib tree count exceeds limit ({MAX_TREES})"));
+            }
             let mut cursor = 0usize;
-            let root = parse_ranklib_node(body, &mut cursor, feature_names)?;
+            let mut nodes = 0usize;
+            let root = parse_ranklib_node(body, &mut cursor, feature_names, 0, &mut nodes)?;
             trees.push(RankLibTree { weight, root });
             pos = tag_end + 1 + close_rel + "</tree>".len();
         }
@@ -872,7 +1224,20 @@ fn parse_ranklib_node(
     xml: &str,
     cursor: &mut usize,
     feature_names: &[String],
+    depth: usize,
+    nodes: &mut usize,
 ) -> Result<RankLibNode, String> {
+    if depth > MAX_TREE_DEPTH {
+        return Err(format!(
+            "RankLib tree depth exceeds limit ({MAX_TREE_DEPTH})"
+        ));
+    }
+    *nodes += 1;
+    if *nodes > MAX_NODES_PER_TREE {
+        return Err(format!(
+            "RankLib tree node count exceeds limit ({MAX_NODES_PER_TREE})"
+        ));
+    }
     let rest = &xml[*cursor..];
     let split_pos = rest.find("<split");
     let output_pos = rest.find("<output>");
@@ -941,8 +1306,8 @@ fn parse_ranklib_node(
                 .parse::<f64>()
                 .map_err(|e| format!("invalid RankLib threshold '{thresh_raw}': {e}"))?;
 
-            let left = parse_ranklib_node(xml, cursor, feature_names)?;
-            let right = parse_ranklib_node(xml, cursor, feature_names)?;
+            let left = parse_ranklib_node(xml, cursor, feature_names, depth + 1, nodes)?;
+            let right = parse_ranklib_node(xml, cursor, feature_names, depth + 1, nodes)?;
 
             // Advance past closing </split>.
             if let Some(end_rel) = xml[*cursor..].find("</split>") {
@@ -985,4 +1350,250 @@ fn read_xml_tag<'a>(xml: &'a str, cursor: &mut usize, tag: &str) -> Result<&'a s
         .ok_or_else(|| format!("missing {close} tag in RankLib XML"))?;
     *cursor = start + end_rel + close.len();
     Ok(&xml[start..start + end_rel])
+}
+
+// ---------------------------------------------------------------------------
+// Ordinal-indexed `f32` evaluator used by `sltr` search execution
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+enum FlatXgbNode {
+    Leaf(f32),
+    Split {
+        feature: usize,
+        threshold: f32,
+        yes: usize,
+        no: usize,
+        missing_goes_yes: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum FlatRankLibNode {
+    Output(f32),
+    Split {
+        feature: Option<usize>,
+        threshold: f32,
+        left: usize,
+        right: usize,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum CompiledInner {
+    Linear {
+        bias: f32,
+        weights: Vec<f32>,
+    },
+    Xgboost {
+        trees: Vec<Vec<FlatXgbNode>>,
+        base_score: f32,
+        objective: ModelObjective,
+        missing_as_zero: bool,
+    },
+    RankLibEnsemble(Vec<(f32, Vec<FlatRankLibNode>)>),
+    LightGbm {
+        model: LightGbmModel,
+        names: Vec<String>,
+    },
+}
+
+/// Ordinal-indexed `f32` evaluator that scores feature slices without allocations for Linear,
+/// XGBoost, and RankLib models.
+#[derive(Debug, Clone)]
+pub struct CompiledLtrEvaluator {
+    normalizers: Vec<(usize, FeatureNorm)>,
+    inner: CompiledInner,
+}
+
+impl CompiledLtrEvaluator {
+    /// Scores a feature slice indexed by feature-set ordinal. Unmatched features are `f32::NAN`.
+    #[must_use]
+    pub fn score(&self, features: &[f32]) -> f32 {
+        let mut owned;
+        let vals: &[f32] = if self.normalizers.is_empty() {
+            features
+        } else {
+            owned = features.to_vec();
+            for &(ord, norm) in &self.normalizers {
+                if let Some(slot) = owned.get_mut(ord) {
+                    *slot = norm.normalize(*slot);
+                }
+            }
+            &owned
+        };
+        match &self.inner {
+            CompiledInner::Linear { bias, weights } => {
+                let mut sum = *bias;
+                for (i, w) in weights.iter().enumerate() {
+                    let x = vals.get(i).copied().unwrap_or(0.0);
+                    if !x.is_nan() {
+                        sum += *w * x;
+                    }
+                }
+                sum
+            }
+            CompiledInner::Xgboost {
+                trees,
+                base_score,
+                objective,
+                missing_as_zero,
+            } => {
+                let mut sum = *base_score;
+                for nodes in trees {
+                    let mut idx = 0usize;
+                    while let Some(node) = nodes.get(idx) {
+                        match *node {
+                            FlatXgbNode::Leaf(v) => {
+                                sum += v;
+                                break;
+                            }
+                            FlatXgbNode::Split {
+                                feature,
+                                threshold,
+                                yes,
+                                no,
+                                missing_goes_yes,
+                            } => {
+                                let raw = vals.get(feature).copied().unwrap_or(f32::NAN);
+                                let x = if raw.is_nan() && *missing_as_zero {
+                                    0.0
+                                } else {
+                                    raw
+                                };
+                                idx = if x.is_nan() {
+                                    if missing_goes_yes { yes } else { no }
+                                } else if x < threshold {
+                                    yes
+                                } else {
+                                    no
+                                };
+                            }
+                        }
+                    }
+                }
+                objective.apply_f32(sum)
+            }
+            CompiledInner::RankLibEnsemble(trees) => {
+                let mut sum = 0.0_f32;
+                for (weight, nodes) in trees {
+                    let mut idx = 0usize;
+                    while let Some(node) = nodes.get(idx) {
+                        match *node {
+                            FlatRankLibNode::Output(v) => {
+                                sum += *weight * v;
+                                break;
+                            }
+                            FlatRankLibNode::Split {
+                                feature,
+                                threshold,
+                                left,
+                                right,
+                            } => {
+                                let raw = feature.and_then(|f| vals.get(f).copied()).unwrap_or(0.0);
+                                let x = if raw.is_nan() { 0.0 } else { raw };
+                                idx = if x <= threshold { left } else { right };
+                            }
+                        }
+                    }
+                }
+                sum
+            }
+            CompiledInner::LightGbm { model, names } => {
+                let mut map = BTreeMap::new();
+                for (i, name) in names.iter().enumerate() {
+                    if let Some(&v) = vals.get(i)
+                        && !v.is_nan()
+                    {
+                        map.insert(name.clone(), f64::from(v));
+                    }
+                }
+                model.evaluate(&map) as f32
+            }
+        }
+    }
+}
+
+fn compile_xgb_tree(
+    root: &XgbNode,
+    ord_map: &BTreeMap<&str, usize>,
+) -> Result<Vec<FlatXgbNode>, String> {
+    let mut out = Vec::new();
+    let mut stack: Vec<(&XgbNode, Option<(usize, bool)>)> = vec![(root, None)];
+    while let Some((node, parent)) = stack.pop() {
+        let idx = out.len();
+        if let Some((pidx, is_yes)) = parent
+            && let Some(FlatXgbNode::Split { yes, no, .. }) = out.get_mut(pidx)
+        {
+            if is_yes {
+                *yes = idx;
+            } else {
+                *no = idx;
+            }
+        }
+        match node {
+            XgbNode::Leaf(v) => out.push(FlatXgbNode::Leaf(*v as f32)),
+            XgbNode::Split {
+                feature,
+                threshold,
+                yes,
+                no,
+                missing_goes_yes,
+            } => {
+                let &ord = ord_map
+                    .get(feature.as_str())
+                    .ok_or_else(|| format!("Unknown feature [{feature}]"))?;
+                out.push(FlatXgbNode::Split {
+                    feature: ord,
+                    threshold: *threshold as f32,
+                    yes: 0,
+                    no: 0,
+                    missing_goes_yes: *missing_goes_yes,
+                });
+                stack.push((no, Some((idx, false))));
+                stack.push((yes, Some((idx, true))));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn compile_ranklib_tree(
+    root: &RankLibNode,
+    ord_map: &BTreeMap<&str, usize>,
+) -> Vec<FlatRankLibNode> {
+    let mut out = Vec::new();
+    let mut stack: Vec<(&RankLibNode, Option<(usize, bool)>)> = vec![(root, None)];
+    while let Some((node, parent)) = stack.pop() {
+        let idx = out.len();
+        if let Some((pidx, is_left)) = parent
+            && let Some(FlatRankLibNode::Split { left, right, .. }) = out.get_mut(pidx)
+        {
+            if is_left {
+                *left = idx;
+            } else {
+                *right = idx;
+            }
+        }
+        match node {
+            RankLibNode::Output(v) => out.push(FlatRankLibNode::Output(*v as f32)),
+            RankLibNode::Split {
+                feature,
+                threshold,
+                left,
+                right,
+            } => {
+                let ord = ord_map.get(feature.as_str()).copied();
+                out.push(FlatRankLibNode::Split {
+                    feature: ord,
+                    threshold: *threshold as f32,
+                    left: 0,
+                    right: 0,
+                });
+                stack.push((right, Some((idx, false))));
+                stack.push((left, Some((idx, true))));
+            }
+        }
+    }
+    out
 }

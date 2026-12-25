@@ -13,6 +13,8 @@ pub struct Lexer<'a> {
     line: u32,
     col: u32,
     prev_ends_expression: bool,
+    /// Whether the last token was a dot: a number that follows is a name.
+    after_dot: bool,
 }
 
 impl<'a> Lexer<'a> {
@@ -25,6 +27,7 @@ impl<'a> Lexer<'a> {
             line: 1,
             col: 1,
             prev_ends_expression: false,
+            after_dot: false,
         }
     }
 
@@ -58,8 +61,18 @@ impl<'a> Lexer<'a> {
 
         let token = if is_ident_start(c) {
             self.lex_ident(start_pos, start_line, start_col)
+        } else if self.after_dot && c.is_ascii_digit() {
+            // `list.0`: only digits belong to the name.
+            let digits = self.consume_digits(10)?;
+            let value = self.parse_integer(&digits, 10, start_line, start_col, start_pos)?;
+            Token::new(
+                TokenKind::Int(value),
+                Span::new(start_line, start_col, start_pos, self.pos - start_pos),
+            )
         } else if c.is_ascii_digit()
-            || (c == '.' && self.peek_next().is_some_and(|n| n.is_ascii_digit()))
+            || (c == '.'
+                && !self.prev_ends_expression
+                && self.peek_next().is_some_and(|n| n.is_ascii_digit()))
         {
             self.lex_number(start_pos, start_line, start_col)?
         } else {
@@ -76,6 +89,7 @@ impl<'a> Lexer<'a> {
             }
         };
 
+        self.after_dot = matches!(token.kind, TokenKind::Dot | TokenKind::QuestionDot);
         self.prev_ends_expression = token.kind.ends_expression();
         Ok(token)
     }
@@ -1126,7 +1140,7 @@ mod tests {
 
     #[test]
     fn tokenizes_numeric_literals_with_radix_and_suffixes() {
-        let tokens = kinds("42 7L 0xff 0b1010 077 1_000 3.14f 2.5d 1e3 .5 1_0.2_5e+2");
+        let tokens = kinds("42 7L 0xff 0b1010 077 1_000 3.14f 2.5d 1e3 1_0.2_5e+2");
         assert_eq!(tokens[0], TokenKind::Int(42));
         assert_eq!(tokens[1], TokenKind::Long(7));
         assert_eq!(tokens[2], TokenKind::Int(255));
@@ -1136,9 +1150,9 @@ mod tests {
         assert_eq!(tokens[6], TokenKind::Float(3.140000104904175));
         assert_eq!(tokens[7], TokenKind::Double(2.5));
         assert_eq!(tokens[8], TokenKind::Double(1000.0));
-        assert_eq!(tokens[9], TokenKind::Double(0.5));
-        assert_eq!(tokens[10], TokenKind::Double(1025.0));
-        assert_eq!(tokens[11], TokenKind::Eof);
+        assert_eq!(tokens[9], TokenKind::Double(1025.0));
+        assert_eq!(tokens[10], TokenKind::Eof);
+        assert_eq!(kinds(".5")[0], TokenKind::Double(0.5));
 
         let suffix_tokens = kinds("1f 2F 3d 4D 5L 6l 7.0F 8e2d");
         assert_eq!(suffix_tokens[0], TokenKind::Float(1.0));

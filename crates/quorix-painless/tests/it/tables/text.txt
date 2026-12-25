@@ -1,0 +1,119 @@
+new DecimalFormat('#,##0.00').format(1234567.891) => 1,234,567.89
+new DecimalFormat('0.00').format(0.125) => 0.12
+new DecimalFormat('0.00').format(0.135) => 0.14
+new DecimalFormat('#.##').format(0.5) => 0.5
+new DecimalFormat('#').format(0) => 0
+new DecimalFormat('#.#').format(0) => 0
+new DecimalFormat('000').format(-5) => -005
+new DecimalFormat('#,##0.0#;(#,##0.0#)').format(-1234.5) => (1,234.5)
+new DecimalFormat('0.0%').format(0.1234) => 12.3%
+new DecimalFormat('0.###E0').format(12345) => 1.234E4
+new DecimalFormat('##0.##E0').format(12345) => 12.345E3
+new DecimalFormat('00.00E00').format(0.00012345) => 12.34E-05
+new DecimalFormat('$#,##0.00').format(5) => $5.00
+new DecimalFormat("'#'0").format(7) => #7
+new DecimalFormat('#,##0.00').toPattern() => #,##0.00
+new DecimalFormat('0.###E0').toPattern() => 0.###E0
+new DecimalFormat('#,##0.0#;(#,##0.0#)').toPattern() => #,##0.0#;(#,##0.0#)
+new DecimalFormat().format(1234.56789) => 1,234.568
+new DecimalFormat('0.0', DecimalFormatSymbols.getInstance(Locale.GERMANY)).format(1.5) => 1,5
+new DecimalFormat('#,##0.00', new DecimalFormatSymbols(Locale.GERMANY)).format(1234567.891) => 1.234.567,89
+new DecimalFormat('#,##0.00', new DecimalFormatSymbols(Locale.FRANCE)).format(1234567.891) => 1 234 567,89
+new DecimalFormat('0.00').format(new BigDecimal('1234567890123456789.125')) => 1234567890123456789.12
+new DecimalFormat('0').format(1e20) => 100000000000000000000
+new DecimalFormat('0.0').format(Double.NaN) => NaN
+new DecimalFormat('0.0').format(Double.POSITIVE_INFINITY) => ∞
+new DecimalFormat('0.0.0') => E Multiple decimal separators in pattern "0.0.0"
+new DecimalFormat('#,##0.##').parse('1,234.5') => 1234.5
+new DecimalFormat('#,##0.##').parse('1,234') => 1234
+new DecimalFormat('0').parse('abc') => E Unparseable number: "abc"
+new DecimalFormat('0%').parse('50%') => 0.5
+DecimalFormat f = new DecimalFormat('0.0'); f.setRoundingMode(RoundingMode.DOWN) ;; f.format(1.99) => 1.9
+DecimalFormat f = new DecimalFormat('0.0'); f.setMaximumFractionDigits(3); f.setMinimumIntegerDigits(3); f.setPositivePrefix('+') ;; f.format(1.23456) => +001.235
+DecimalFormat f = new DecimalFormat('#,##0.0') ;; f.getGroupingSize() + ',' + f.getMultiplier() + ',' + f.getMaximumFractionDigits() + ',' + f.getMinimumIntegerDigits() + ',' + f.isGroupingUsed() + ',' + f.getNegativePrefix() + ',' + f.getRoundingMode() => 3,1,1,1,true,-,HALF_EVEN
+DecimalFormat f = new DecimalFormat('0'); f.setGroupingUsed(true); f.setGroupingSize(2) ;; f.format(12345) => 1,23,45
+NumberFormat.getInstance().format(1234.5678) => 1,234.568
+NumberFormat.getInstance(Locale.GERMANY).format(1234.5678) => 1.234,568
+NumberFormat.getIntegerInstance().format(2.5) => 2
+NumberFormat.getPercentInstance().format(0.256) => 26%
+NumberFormat.getPercentInstance(Locale.GERMANY).format(0.256) => 26 %
+NumberFormat.getCurrencyInstance(Locale.US).format(-1234.5) => -$1,234.50
+NumberFormat.getCurrencyInstance(Locale.GERMANY).format(1234.5) => 1.234,50 €
+NumberFormat.getCurrencyInstance(Locale.JAPAN).format(1234.5) => ￥1,234
+NumberFormat.getCurrencyInstance(Locale.UK).format(1234.5) => £1,234.50
+NumberFormat.getCurrencyInstance(Locale.ROOT).format(1234.5) => ¤ 1,234.50
+NumberFormat.getCurrencyInstance().format(1234.5) => $1,234.50
+DecimalFormatSymbols s = new DecimalFormatSymbols(Locale.US) ;; s.getCurrencySymbol() + s.getInternationalCurrencySymbol() + s.getInfinity() + s.getNaN() + s.getExponentSeparator() => $USD∞NaNE
+SimpleDateFormat f = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSZ"); f.setTimeZone(TimeZone.getTimeZone('UTC')) ;; f.format(new Date(1700000000123L)) => 2023-11-14T22:13:20.123+0000
+SimpleDateFormat f = new SimpleDateFormat('EEE, d MMM yyyy h:mm a z'); f.setTimeZone(TimeZone.getTimeZone('UTC')) ;; f.format(new Date(1700000000123L)) => Tue, 14 Nov 2023 10:13 PM UTC
+SimpleDateFormat f = new SimpleDateFormat('EEEE MMMM G yy D F W w u k K X XX XXX zzzz'); f.setTimeZone(TimeZone.getTimeZone('UTC')) ;; f.format(new Date(1700000000123L)) => Tuesday November AD 23 318 2 3 46 2 22 10 Z Z Z Coordinated Universal Time
+SimpleDateFormat f = new SimpleDateFormat('yyyy-MM-dd'); f.setTimeZone(TimeZone.getTimeZone('UTC')) ;; f.parse('2024-02-30').getTime() => 1709251200000
+SimpleDateFormat f = new SimpleDateFormat('yyyy-MM-dd'); f.setTimeZone(TimeZone.getTimeZone('UTC')) ;; f.parse('2024-02-28 trailing').getTime() => 1709078400000
+SimpleDateFormat f = new SimpleDateFormat('yyyy-MM-dd'); f.setTimeZone(TimeZone.getTimeZone('UTC')) ;; f.parse('nope') => E Unparseable date: "nope"
+SimpleDateFormat f = new SimpleDateFormat('dd MMM yyyy HH:mm Z'); f.setTimeZone(TimeZone.getTimeZone('UTC')) ;; f.parse('05 Mar 2024 10:20 +0300').getTime() => 1709623200000
+SimpleDateFormat f = new SimpleDateFormat('yyyyMMdd'); f.setTimeZone(TimeZone.getTimeZone('UTC')) ;; f.parse('20240305').getTime() => 1709596800000
+SimpleDateFormat f = new SimpleDateFormat('d/M/yy'); f.setTimeZone(TimeZone.getTimeZone('UTC')) ;; f.parse('5/3/24').getTime() => 1709596800000
+SimpleDateFormat f = new SimpleDateFormat('yyyy-MM-dd'); f.setLenient(false) ;; f.parse('2024-02-30') => E Unparseable date: "2024-02-30"
+SimpleDateFormat f = new SimpleDateFormat('yyyy-MM-dd HH:mm z'); f.setTimeZone(TimeZone.getTimeZone('Europe/Istanbul')) ;; f.format(new Date(0L)) => 1970-01-01 02:00 GMT+03:00
+SimpleDateFormat f = new SimpleDateFormat('yyyy-MM-dd HH:mm z zzzz'); f.setTimeZone(TimeZone.getTimeZone('America/New_York')) ;; f.format(new Date(1700000000123L)) => 2023-11-14 17:13 EST Eastern Standard Time
+new SimpleDateFormat('yyyy b') => E Illegal pattern character 'b'
+new SimpleDateFormat('yyyy').toPattern() => yyyy
+new SimpleDateFormat().toPattern() => M/d/yy, h:mm a
+DateFormat f = DateFormat.getDateInstance(DateFormat.LONG); f.setTimeZone(TimeZone.getTimeZone('UTC')) ;; f.format(new Date(0L)) => January 1, 1970
+DateFormat f = DateFormat.getDateInstance(); f.setTimeZone(TimeZone.getTimeZone('UTC')) ;; f.format(new Date(0L)) => Jan 1, 1970
+DateFormat f = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.MEDIUM); f.setTimeZone(TimeZone.getTimeZone('UTC')) ;; f.format(new Date(0L)) => 1/1/70, 12:00:00 AM
+DateFormat f = DateFormat.getDateInstance(DateFormat.FULL, Locale.US); f.setTimeZone(TimeZone.getTimeZone('UTC')) ;; f.format(new Date(0L)) => Thursday, January 1, 1970
+DateFormat f = DateFormat.getTimeInstance(DateFormat.SHORT, Locale.US); f.setTimeZone(TimeZone.getTimeZone('UTC')) ;; f.format(new Date(0L)) => 12:00 AM
+new Date(5L).compareTo(new Date(6L)) => -1
+new Date(5L).before(new Date(6L)) => true
+new Date(5L).equals(new Date(5L)) => true
+new Date(1700000000123L).hashCode() => -807048720
+Date.from(Instant.ofEpochMilli(5L)).getTime() => 5
+Calendar c = Calendar.getInstance(TimeZone.getTimeZone('UTC')); c.setTimeInMillis(1700000000123L) ;; c.get(Calendar.YEAR) + ',' + c.get(Calendar.MONTH) + ',' + c.get(Calendar.DAY_OF_MONTH) + ',' + c.get(Calendar.DAY_OF_WEEK) + ',' + c.get(Calendar.DAY_OF_YEAR) + ',' + c.get(Calendar.WEEK_OF_YEAR) + ',' + c.get(Calendar.WEEK_OF_MONTH) + ',' + c.get(Calendar.DAY_OF_WEEK_IN_MONTH) + ',' + c.get(Calendar.HOUR) + ',' + c.get(Calendar.HOUR_OF_DAY) + ',' + c.get(Calendar.AM_PM) + ',' + c.get(Calendar.MINUTE) + ',' + c.get(Calendar.SECOND) + ',' + c.get(Calendar.MILLISECOND) + ',' + c.get(Calendar.ZONE_OFFSET) + ',' + c.get(Calendar.DST_OFFSET) + ',' + c.get(Calendar.ERA) => 2023,10,14,3,318,46,3,2,10,22,1,13,20,123,0,0,1
+Calendar c = Calendar.getInstance(); c.setTimeInMillis(1700000000123L) ;; c.getFirstDayOfWeek() + ',' + c.getMinimalDaysInFirstWeek() + ',' + c.get(Calendar.WEEK_OF_YEAR) => 1,1,46
+GregorianCalendar c = new GregorianCalendar(2024, 11, 31) ;; c.get(Calendar.WEEK_OF_YEAR) + ',' + c.getActualMaximum(Calendar.DAY_OF_MONTH) + ',' + c.getActualMaximum(Calendar.DAY_OF_YEAR) + ',' + c.getActualMaximum(Calendar.WEEK_OF_YEAR) + ',' + c.getMaximum(Calendar.DAY_OF_MONTH) + ',' + c.getLeastMaximum(Calendar.DAY_OF_MONTH) => 1,31,366,52,31,28
+Calendar.JANUARY + ',' + Calendar.SATURDAY + ',' + Calendar.DATE + ',' + Calendar.PM => 0,7,5,1
+TimeZone.getTimeZone('Europe/Istanbul').getID() => Europe/Istanbul
+TimeZone.getTimeZone('Europe/Istanbul').getRawOffset() => 10800000
+TimeZone.getTimeZone('Europe/Berlin').getOffset(1700000000123L) => 3600000
+TimeZone.getTimeZone('Europe/Berlin').inDaylightTime(new Date(1690000000123L)) => true
+TimeZone.getTimeZone('Europe/Berlin').getDSTSavings() => 3600000
+TimeZone.getTimeZone('Europe/Berlin').useDaylightTime() => true
+TimeZone.getTimeZone('nowhere').getID() => GMT
+TimeZone.getTimeZone('GMT+3').getID() => GMT+03:00
+TimeZone.getTimeZone('Europe/Berlin').toZoneId() => Europe/Berlin
+TimeZone.getTimeZone('Europe/Berlin').getDisplayName() => Central European Standard Time
+String.format('%tB %<te %<tA %<tp %<tF %<tT', new def[] {ZonedDateTime.parse('2024-03-05T14:20:30Z')}) => March 5 Tuesday pm 2024-03-05 14:20:30
+SimpleDateFormat f = new SimpleDateFormat('yyyy-MM-dd', Locale.ROOT); f.setTimeZone(TimeZone.getTimeZone('UTC')) ;; f.format(new Date(0L)) => 1970-01-01
+new DecimalFormat('0.00').format(1234567L) => 1234567.00
+new DecimalFormat('#,##0;-#,##0').format(-1234) => -1,234
+new DecimalFormat('0').format(0.5) + new DecimalFormat('0').format(1.5) + new DecimalFormat('0').format(-0.4) => 02-0
+GregorianCalendar c = new GregorianCalendar(2024, 0, 31) ; c.add(Calendar.MONTH, 1) ;; c.toZonedDateTime().toLocalDateTime() => 2024-02-29T00:00
+GregorianCalendar c = new GregorianCalendar(2024, 0, 31, 10, 20, 30) ; c.add(Calendar.DAY_OF_MONTH, 30) ;; c.toZonedDateTime().toLocalDateTime() => 2024-03-01T10:20:30
+GregorianCalendar c = new GregorianCalendar(2024, 0, 31) ; c.roll(Calendar.DAY_OF_MONTH, 1) ;; c.toZonedDateTime().toLocalDateTime() => 2024-01-01T00:00
+GregorianCalendar c = new GregorianCalendar(2024, 0, 31) ; c.set(Calendar.MONTH, 1) ;; c.toZonedDateTime().toLocalDateTime() => 2024-03-02T00:00
+GregorianCalendar c = new GregorianCalendar(2024, 1, 10); c.set(Calendar.DAY_OF_WEEK, Calendar.MONDAY) ;; c.toZonedDateTime().toLocalDateTime() => 2024-02-10T00:00
+GregorianCalendar c = new GregorianCalendar(2024, 1, 10); int d = c.get(Calendar.YEAR); c.set(Calendar.DAY_OF_WEEK, Calendar.MONDAY) ;; c.toZonedDateTime().toLocalDateTime() => 2024-02-05T00:00
+GregorianCalendar c = new GregorianCalendar(2024, 1, 10) ;; c.isLeapYear(2024) + ',' + c.getDisplayName(Calendar.MONTH, Calendar.LONG, Locale.US) + ',' + c.getDisplayName(Calendar.DAY_OF_WEEK, Calendar.SHORT, Locale.US) => true,February,Sat
+new DecimalFormat('#').format(0.4) => 0
+new DecimalFormat('.##').format(0.5) => .5
+new DecimalFormat('#.').format(3.0) => 3.
+new DecimalFormat('.00').format(0.5) => .50
+new DecimalFormat('0.###E0').format(0.00012345) => 1.234E-4
+new DecimalFormat('00.##E0').format(0.00012345) => 12.34E-5
+new DecimalFormat('##0.###E0').format(0.0012) => 1.2E-3
+new DecimalFormat('#E0').format(12345) => .1E5
+new DecimalFormat('0.0E0').format(0) => 0.0E0
+new DecimalFormat('#.##E0').format(123) => 1.23E2
+new DecimalFormat('0.00E00').format(-9.999E10) => -1.00E11
+new DecimalFormat('#,##0.00;(#,##0.00)').format(-1234.567) => (1,234.57)
+TimeZone.getTimeZone('America/Los_Angeles').getDisplayName(false, TimeZone.SHORT) => PST
+TimeZone.getTimeZone('America/Los_Angeles').getDisplayName(true, TimeZone.LONG) => Pacific Daylight Time
+TimeZone.getTimeZone('Europe/London').getDisplayName(false, TimeZone.SHORT) => GMT
+TimeZone.getTimeZone('Europe/London').getDisplayName(true, TimeZone.LONG) => British Summer Time
+TimeZone.getTimeZone('Asia/Tokyo').getDisplayName(false, TimeZone.SHORT) => JST
+TimeZone.getTimeZone('Asia/Tokyo').getDisplayName(true, TimeZone.LONG) => Japan Daylight Time
+TimeZone.getTimeZone('UTC').getDisplayName(false, TimeZone.SHORT) => UTC
+TimeZone.getTimeZone('UTC').getDisplayName(true, TimeZone.LONG) => Coordinated Universal Time
+TimeZone.getTimeZone('GMT+3').getDisplayName(false, TimeZone.SHORT) => GMT+03:00
+TimeZone.getTimeZone('GMT+3').getDisplayName(true, TimeZone.LONG) => GMT+03:00

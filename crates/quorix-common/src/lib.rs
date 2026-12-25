@@ -7,6 +7,7 @@ pub mod arena;
 pub mod bitset;
 pub mod cancel;
 pub mod clock_rng;
+pub mod dates;
 pub mod decimal;
 pub mod error;
 pub mod geo;
@@ -40,7 +41,7 @@ pub use error::{
 pub use geo::{
     EARTH_MEAN_RADIUS_METERS, haversin_meters, haversin_sort_key, plane_distance_meters,
 };
-pub use ids::{FieldId, IndexUuid, NodeId, PrimaryTerm, SegmentUlid, SeqNo, ShardId};
+pub use ids::{FieldId, IndexUuid, NodeId, PrimaryTerm, SegmentUlid, SeqNo, ShardId, ShardKey};
 pub use memory::{
     BreakerKind, BreakerLimits, BreakerStats, CircuitBreakerRegistry,
     DEFAULT_FALLBACK_MEMORY_LIMIT_BYTES, DEFAULT_SCRIPT_BREAKER_LIMIT_BYTES,
@@ -51,7 +52,7 @@ pub use memory::{
 };
 pub use metadata::{
     AliasAction, AliasDefinition, ApplyOutcome, BoxFuture, ClusterNode, ClusterState,
-    ClusterStateDelta, ComponentTemplate, DEFAULT_DATA_STREAM_TIMESTAMP_FIELD,
+    ClusterStateDelta, ComponentTemplate, CopyMove, DEFAULT_DATA_STREAM_TIMESTAMP_FIELD,
     DEFAULT_NUMBER_OF_REPLICAS, DEFAULT_NUMBER_OF_SHARDS, DEFAULT_REFRESH_INTERVAL_MS,
     DEFAULT_TOTAL_FIELDS_LIMIT, DataStreamMetadata, DataStreamSpec, DocMappingGroup,
     DynamicMappingMode, FieldMapping, FieldType, IndexAllocation, IndexMapping, IndexMetadata,
@@ -59,9 +60,9 @@ pub use metadata::{
     KnnCompressionLevel, KnnDataType, KnnEngine, KnnMethodName, KnnMethodParameters, KnnMethodSpec,
     KnnSpaceType, KnnVectorConfig, KnnVectorMode, LegacyIndexTemplate, LocalWalMetadataStore,
     MAX_CLUSTER_NODES, MappingGroupRejection, MappingRejectionReason, MappingRootUpdate,
-    MetadataStore, PutMappingDelta, ShardRouting, ShardState, StateTransition, TemplateBody,
-    WalRecoveryStats, patterns_actually_overlap, patterns_overlap, stage_mapping_group,
-    validate_alias_name, wildcard_match,
+    MetadataStore, PLACEMENT_VERSION, PutMappingDelta, ShardRouting, ShardState, StateTransition,
+    TemplateBody, WalRecoveryStats, patterns_actually_overlap, patterns_overlap,
+    stage_mapping_group, validate_alias_name, wildcard_match,
 };
 pub use routing::{
     ShardMath, bit_mixer_mix64, calculate_partitioned_shard_id, calculate_shard_id,

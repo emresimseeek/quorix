@@ -12,8 +12,15 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 URL_ID_RE = re.compile(r"(?=[A-Za-z_]*[0-9])[A-Za-z0-9_\-=+/]{20,}")
+INDEX_UUID_LIST_RE = re.compile(r"\[\[[^\]]+\]\]")
+INDEX_UUID_ITEM_RE = re.compile(r"([^,\s/\[\]]+/)[A-Za-z0-9_-]{22}(?=[,\]])")
 POS_PREFIX_RE = re.compile(r"^\[\d+:\d+\] ")
 VOLATILE_KEY_RE = re.compile(r"millis|nanos|_time$|uuid|size_in|memory|bytes")
+
+
+def mask_index_uuids(text: str) -> str:
+    """Replace 22-char base64url index UUIDs inside [[index/uuid]] lists with ID."""
+    return INDEX_UUID_LIST_RE.sub(lambda m: INDEX_UUID_ITEM_RE.sub(r"\1ID", m.group(0)), text)
 
 
 def http_call(
@@ -197,6 +204,7 @@ class Pair:
             return type(value).__name__
         if isinstance(value, str):
             text = POS_PREFIX_RE.sub("", value)
+            text = mask_index_uuids(text)
             return URL_ID_RE.sub("ID", text)
         return value
 

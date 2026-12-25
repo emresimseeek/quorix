@@ -34,7 +34,7 @@ use regex::Regex;
 use crate::ast::{
     AggKind, AggResult, AggTree, BucketKey, MetricAggSpec, MetricResult, PercentilesResult,
     TermsAggSpec, TermsBucket, TermsCollectMode, TermsFilter, TermsMissing, TermsOrderCriterion,
-    TermsOrderDir, TermsOrderKey, TermsResult,
+    TermsOrderDir, TermsOrderKey, TermsResult, UNBOUNDED_ERROR, has_unbounded_error,
 };
 use crate::executor::execute_sub_aggs;
 use crate::histogram::DocBucketDedup;
@@ -227,7 +227,7 @@ fn effective_final_min_doc_count(spec: &TermsAggSpec, allow_min_doc_count_zero: 
 
 /// Returns `true` if `spec.order` references any nested sub-aggregation metric path.
 #[inline]
-fn has_sub_agg_order(spec: &TermsAggSpec) -> bool {
+pub(crate) fn has_sub_agg_order(spec: &TermsAggSpec) -> bool {
     spec.order
         .iter()
         .any(|c| matches!(c.key, TermsOrderKey::SubAgg(_)))
@@ -1262,7 +1262,7 @@ pub(crate) fn compare_opt_f64(a: Option<f64>, b: Option<f64>, dir: TermsOrderDir
     }
 }
 
-fn compare_terms_buckets(
+pub(crate) fn compare_terms_buckets(
     a: &TermsBucket,
     b: &TermsBucket,
     criteria: &[TermsOrderCriterion],
@@ -1638,10 +1638,13 @@ fn execute_keyword_terms(
         merge_spec.shard_size = Some(usize::MAX);
     }
 
-    let mut result = if stream_owners.iter().any(|&owner| owner != stream_owners[0]) {
+    let shard_size = spec.effective_shard_size();
+    // The most terms that one index has.
+    let (mut result, mut sent) = if stream_owners.iter().any(|&owner| owner != stream_owners[0]) {
         merge_per_index(streams, &stream_owners, &merge_spec, allow_zero)?
     } else {
-        streaming_kway_merge_streams(&mut streams, &merge_spec, allow_zero)?.0
+        let (result, stats) = streaming_kway_merge_streams(&mut streams, &merge_spec, allow_zero)?;
+        (result, stats.qualifying_terms as usize)
     };
 
     // Merge optional `missing` bucket into results; a real term equal to the `missing` value
@@ -1659,6 +1662,7 @@ fn execute_keyword_terms(
                     result.buckets[pos].doc_count.saturating_add(total_missing);
                 missing_merged = true;
             } else {
+                sent += 1;
                 result.buckets.push(TermsBucket {
                     key: mkey.clone(),
                     key_as_string: None,
@@ -1707,7 +1711,26 @@ fn execute_keyword_terms(
         }
     }
 
-    Ok(result)
+    Ok(with_shard_error(result, spec, sent, shard_size))
+}
+
+/// The result of terms that are counted exactly, with the error bound that OpenSearch shows when
+/// the index with the most terms has `sent` of them.
+fn with_shard_error(
+    mut result: TermsResult,
+    spec: &TermsAggSpec,
+    sent: usize,
+    shard_size: usize,
+) -> TermsResult {
+    if has_unbounded_error(&spec.order, sent, shard_size) {
+        result.doc_count_error_upper_bound = UNBOUNDED_ERROR;
+        if spec.show_term_doc_count_error {
+            for bucket in &mut result.buckets {
+                bucket.doc_count_error_upper_bound = Some(UNBOUNDED_ERROR);
+            }
+        }
+    }
+    result
 }
 
 /// Merges the term streams of every index on its own, so that each index keeps `shard_size`
@@ -1718,7 +1741,7 @@ fn merge_per_index<S: SortedTermStream>(
     owners: &[usize],
     spec: &TermsAggSpec,
     allow_zero: bool,
-) -> QuorixResult<TermsResult> {
+) -> QuorixResult<(TermsResult, usize)> {
     let mut groups: BTreeMap<usize, Vec<S>> = BTreeMap::new();
     for (stream, &owner) in streams.into_iter().zip(owners) {
         groups.entry(owner).or_default().push(stream);
@@ -1734,20 +1757,26 @@ fn merge_per_index<S: SortedTermStream>(
     per_index_spec.min_doc_count = shard_min;
     per_index_spec.shard_min_doc_count = Some(shard_min);
     let final_min = effective_final_min_doc_count(spec, allow_zero);
-    let by_count_desc = spec.order.first().is_some_and(|criterion| {
+    // No order means the most frequent terms first.
+    let by_count_desc = spec.order.first().is_none_or(|criterion| {
         criterion.key == TermsOrderKey::Count && criterion.dir == TermsOrderDir::Desc
     });
     let mut counts: BTreeMap<String, (u64, Vec<usize>)> = BTreeMap::new();
     let mut sum_other_doc_count = 0_u64;
-    // Per index: the count of its last term when it dropped terms, else `None`.
-    let mut cut_at: Vec<Option<u64>> = Vec::with_capacity(groups.len());
+    let mut most_terms = 0_usize;
+    // Per index: the count of its last term when its list is full, else `None`. A full list may
+    // have dropped nothing, but a reduce that only sees the list cannot know that.
+    let mut cut_at: Vec<Option<i64>> = Vec::with_capacity(groups.len());
     for (position, mut group) in groups.into_values().enumerate() {
         let (result, _) = streaming_kway_merge_streams(&mut group, &per_index_spec, allow_zero)?;
+        most_terms = most_terms.max(result.buckets.len());
         sum_other_doc_count = sum_other_doc_count.saturating_add(result.sum_other_doc_count);
-        cut_at.push(
-            (result.sum_other_doc_count > 0)
-                .then(|| result.buckets.last().map_or(0, |bucket| bucket.doc_count)),
-        );
+        cut_at.push((result.buckets.len() >= per_index_spec.size).then(|| {
+            result
+                .buckets
+                .last()
+                .map_or(0, |b| b.doc_count.cast_signed())
+        }));
         for bucket in result.buckets {
             let BucketKey::String(key) = bucket.key else {
                 continue;
@@ -1760,7 +1789,7 @@ fn merge_per_index<S: SortedTermStream>(
     let mut buckets: Vec<TermsBucket> = counts
         .into_iter()
         .map(|(key, (doc_count, seen_in))| {
-            let missing_in: u64 = cut_at
+            let missing_in: i64 = cut_at
                 .iter()
                 .enumerate()
                 .filter(|(position, _)| !seen_in.contains(position))
@@ -1789,11 +1818,12 @@ fn merge_per_index<S: SortedTermStream>(
     } else {
         0
     };
-    Ok(TermsResult {
+    let result = TermsResult {
         doc_count_error_upper_bound,
         sum_other_doc_count,
         buckets,
-    })
+    };
+    Ok((result, most_terms))
 }
 
 /// Converts a `missing` substitution into the key domain of a numeric, date or boolean column;
@@ -1829,6 +1859,45 @@ fn missing_numeric_key(missing: &TermsMissing, col_kind: ColumnKind) -> Option<N
         },
         ColumnKind::SortedKeyword => None,
     }
+}
+
+/// The key that a term has in a column of `kind`, when `key` comes from an index whose column has
+/// another kind, or from one without the field, where the `missing` value stays as it was written.
+pub(crate) fn key_of_kind(
+    key: &BucketKey,
+    kind: ColumnKind,
+    missing: Option<&TermsMissing>,
+) -> Option<BucketKey> {
+    match (kind, key) {
+        (ColumnKind::NumericF64, BucketKey::Integer(v)) => Some(BucketKey::Float(*v as f64)),
+        (ColumnKind::NumericF64, BucketKey::Unsigned(v)) => Some(BucketKey::Float(*v as f64)),
+        (ColumnKind::NumericU64, BucketKey::Integer(v)) => {
+            u64::try_from(*v).ok().map(BucketKey::Unsigned)
+        }
+        (ColumnKind::SortedKeyword, _) => None,
+        (_, BucketKey::String(_) | BucketKey::Bool(_)) => missing
+            .filter(|m| m.to_bucket_key() == *key)
+            .and_then(|m| missing_numeric_key(m, kind))
+            .map(NumericBucketKey::to_bucket_key),
+        _ => None,
+    }
+}
+
+/// `key_as_string` of a term of a column of `kind`.
+pub(crate) fn key_text(
+    key: &BucketKey,
+    kind: ColumnKind,
+    date_format: Option<&str>,
+) -> Option<String> {
+    let BucketKey::Integer(v) = key else {
+        return None;
+    };
+    match kind {
+        ColumnKind::Boolean => NumericBucketKey::Bool(*v != 0),
+        ColumnKind::DateMillis => NumericBucketKey::DateMillis(*v),
+        _ => return None,
+    }
+    .key_as_string(date_format)
 }
 
 fn date_missing_millis(missing: &TermsMissing) -> Option<i64> {
@@ -2211,6 +2280,12 @@ fn execute_numeric_terms(
     }
 
     let mut pairs: Vec<(AnyBucketKey, TermsBucket)> = Vec::new();
+    let shard_min = spec.shard_min_doc_count.unwrap_or(0).min(min_doc_count);
+    // The terms that each index has, as far as that is known without counting again: several
+    // indices are counted together and exactly.
+    let owners: Vec<usize> = (0..segments.len()).map(|at| ctx.owner(at)).collect();
+    let one_index = owners.iter().all(|owner| *owner == owners[0]);
+    let mut sent: BTreeMap<usize, usize> = BTreeMap::new();
     let key_ordered = min_doc_count > 1
         && spec
             .order
@@ -2239,6 +2314,17 @@ fn execute_numeric_terms(
         if !accepted {
             continue;
         }
+        if one_index {
+            *sent.entry(0).or_default() += usize::from(count >= shard_min);
+        } else if let Some(lists) = doc_lists.get(&k) {
+            let mut last = None;
+            for (list, &owner) in lists.iter().zip(&owners) {
+                if !list.is_empty() && last != Some(owner) {
+                    *sent.entry(owner).or_default() += 1;
+                    last = Some(owner);
+                }
+            }
+        }
         // Ordered by key, the top `size` terms are cut before `min_doc_count` is applied.
         if count < min_doc_count && !key_ordered {
             continue;
@@ -2255,6 +2341,7 @@ fn execute_numeric_terms(
         ));
     }
 
+    let most_terms = sent.into_values().max().unwrap_or(0);
     let use_sub_agg_order = has_sub_agg_order(spec) && !sub_aggs.is_empty();
     let mut sum_other_doc_count = 0_u64;
 
@@ -2273,11 +2360,17 @@ fn execute_numeric_terms(
                 sum_other_doc_count = sum_other_doc_count.saturating_add(d.doc_count);
             }
         }
-        return Ok(TermsResult {
+        let result = TermsResult {
             doc_count_error_upper_bound: 0,
             sum_other_doc_count,
             buckets,
-        });
+        };
+        return Ok(with_shard_error(
+            result,
+            spec,
+            most_terms,
+            spec.effective_shard_size(),
+        ));
     }
 
     // Sort by _count/_key before evaluating sub-aggs so losers allocate zero sub-agg RAM.
@@ -2307,11 +2400,17 @@ fn execute_numeric_terms(
         evaluate_sub_aggs_for_doc_lists(&mut buckets, &lists, sub_aggs, segments, sec, ctx)?;
     }
 
-    Ok(TermsResult {
+    let result = TermsResult {
         doc_count_error_upper_bound: 0,
         sum_other_doc_count,
         buckets,
-    })
+    };
+    Ok(with_shard_error(
+        result,
+        spec,
+        most_terms,
+        spec.effective_shard_size(),
+    ))
 }
 
 /// `terms` on `_index`: one bucket per index that has matching documents.

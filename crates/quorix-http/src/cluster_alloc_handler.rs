@@ -381,7 +381,12 @@ fn refuse_by_deciders(
         .iter()
         .any(|r| r.shard_id.as_u32() == shard && r.primary == primary && r.node_id.is_none());
     let state = engine.metadata_store().current_state();
-    let Some(meta) = state.index_by_name(&known.name).filter(|_| unassigned) else {
+    // A copy that is placed is judged by the filters only, and only where the planner of the
+    // cluster state moves copies, that is with two data nodes or more.
+    if !unassigned && view.data_node_count() < 2 {
+        return false;
+    }
+    let Some(meta) = state.index_by_name(&known.name) else {
         return false;
     };
     let mut refused = false;
@@ -393,6 +398,9 @@ fn refuse_by_deciders(
             continue;
         };
         for (decider, text) in engine.allocation_refusals(meta, &node, primary) {
+            if !unassigned && decider != "filter" {
+                continue;
+            }
             decision.deciders.push(quorix_cluster::DeciderResult {
                 decider: decider.to_owned(),
                 decision: quorix_cluster::DeciderDecision::No,
@@ -403,6 +411,7 @@ fn refuse_by_deciders(
         }
     }
     if refused
+        && unassigned
         && explanation
             .node_allocation_decisions
             .iter()
@@ -449,19 +458,38 @@ fn op_reroute(
                 });
             }
         }
+        // Only `move` and `cancel` are carried out; other commands are refused unless `explain`
+        // asks for the decision text, as OpenSearch does.
+        if !explain
+            && !matches!(
+                command,
+                RerouteCommand::Move { .. } | RerouteCommand::Cancel { .. }
+            )
+        {
+            let (name, index, shard) = command_target(command);
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "[{name}] can't change the copies of [{index}][{shard}]: {DECIDERS_NO}"
+                ),
+            });
+        }
     }
-    // Copies are placed by the cluster from `number_of_replicas`; a command cannot move them. Only
-    // `explain` answers with the reason instead of a refusal, as OpenSearch does.
-    if let Some(command) = commands.first()
-        && !explain
-    {
-        let (name, index, shard) = command_target(command);
-        return Err(QuorixError::IllegalArgument {
-            reason: format!(
-                "[{name}] can't change the copies of [{index}][{shard}]: {FIXED_COPIES}"
-            ),
-        });
+    // Copies of an index are placed whole: `move` and `cancel` work on the copy of the index
+    // that is on a node, whatever shard number the command names.
+    // Without `explain`, check every command with a dry run first so a later refusal applies
+    // nothing.
+    if !explain {
+        for command in &commands {
+            if let Err(reason) = run_command(engine, command, true) {
+                return Err(QuorixError::IllegalArgument { reason });
+            }
+        }
     }
+    let verdicts: Vec<Result<String, String>> = commands
+        .iter()
+        .map(|command| run_command(engine, command, dry_run))
+        .collect();
+    let view = ClusterView::of(engine);
     let mut out = Vec::with_capacity(512);
     let uuid = view.cluster_uuid(&info.cluster_uuid);
     let metrics: Option<Vec<String>> = ctx.query.extra.get("metric").map(|raw| {
@@ -520,11 +548,11 @@ fn op_reroute(
     out.push(b'}');
     if explain {
         out.extend_from_slice(b",\"explanations\":[");
-        for (i, command) in commands.iter().enumerate() {
+        for (i, (command, verdict)) in commands.iter().zip(&verdicts).enumerate() {
             if i > 0 {
                 out.push(b',');
             }
-            write_command_explanation(&mut out, command);
+            write_command_explanation(&mut out, command, verdict);
         }
         out.push(b']');
     }
@@ -533,7 +561,65 @@ fn op_reroute(
     Ok(ok_json(StatusCode::OK, out))
 }
 
-const FIXED_COPIES: &str = "copies of an index follow its number_of_replicas and are placed by the cluster; change index.number_of_replicas instead of moving copies";
+/// Resolves a node by id or by name among the nodes that are present.
+fn node_named(view: &ClusterView, text: &str) -> Option<quorix_common::NodeId> {
+    view.nodes()
+        .iter()
+        .find(|node| node.id.as_str() == text || node.name == text)
+        .map(|node| node.id.clone())
+}
+
+/// Carries out `move` and `cancel` as one change of the cluster state; the other commands are
+/// refused because copies are placed by the cluster. The answer is the text of the decision.
+fn run_command(
+    engine: &SingleNodeEngine,
+    command: &RerouteCommand,
+    dry_run: bool,
+) -> Result<String, String> {
+    use quorix_common::ClusterStateDelta;
+    let view = ClusterView::of(engine);
+    let unknown_index = |index: &str| format!("no such index [{index}]");
+    let unknown_node = |node: &str| format!("no such node [{node}]");
+    let delta = match command {
+        RerouteCommand::Move {
+            index,
+            from_node,
+            to_node,
+            ..
+        } => {
+            let known = view.index(index).ok_or_else(|| unknown_index(index))?;
+            ClusterStateDelta::MoveCopy {
+                index_uuid: known.uuid,
+                from_node: node_named(&view, from_node).ok_or_else(|| unknown_node(from_node))?,
+                to_node: node_named(&view, to_node).ok_or_else(|| unknown_node(to_node))?,
+            }
+        }
+        RerouteCommand::Cancel { index, node, .. } => {
+            let known = view.index(index).ok_or_else(|| unknown_index(index))?;
+            ClusterStateDelta::CancelMove {
+                index_uuid: known.uuid,
+                node_id: node_named(&view, node).ok_or_else(|| unknown_node(node))?,
+            }
+        }
+        _ => return Err(DECIDERS_NO.to_owned()),
+    };
+    if dry_run {
+        view.state
+            .apply_delta_pure(delta)
+            .map_err(|err| err.to_string())?;
+    } else {
+        engine
+            .metadata_store()
+            .apply_delta_sync(delta)
+            .map_err(|err| err.to_string())?;
+        engine
+            .apply_cluster_state()
+            .map_err(|err| err.to_string())?;
+    }
+    Ok("the copy is moving as the command asked".to_owned())
+}
+
+const DECIDERS_NO: &str = "copies of an index follow its number_of_replicas and are placed by the cluster; change index.number_of_replicas instead of allocating copies";
 
 /// The nodes that a command names, in the order in which OpenSearch looks for them.
 fn command_nodes(command: &RerouteCommand) -> Vec<&str> {
@@ -571,7 +657,11 @@ fn unfit_content(reason: String, cause: Option<quorix_common::CausedBy>) -> Quor
     }
 }
 
-fn write_command_explanation(out: &mut Vec<u8>, command: &RerouteCommand) {
+fn write_command_explanation(
+    out: &mut Vec<u8>,
+    command: &RerouteCommand,
+    verdict: &Result<String, String>,
+) {
     let (name, index, shard, params): (&str, &str, u32, Vec<(&str, String)>) = match command {
         RerouteCommand::Move {
             index,
@@ -653,8 +743,14 @@ fn write_command_explanation(out: &mut Vec<u8>, command: &RerouteCommand) {
     }
     out.extend_from_slice(b"},\"decisions\":[{\"decider\":");
     write_json_str(out, &format!("{name}_allocation_command"));
-    out.extend_from_slice(b",\"decision\":\"NO\",\"explanation\":");
-    write_json_str(out, FIXED_COPIES);
+    let (decision, text) = match verdict {
+        Ok(text) => ("YES", text),
+        Err(text) => ("NO", text),
+    };
+    out.extend_from_slice(b",\"decision\":\"");
+    out.extend_from_slice(decision.as_bytes());
+    out.extend_from_slice(b"\",\"explanation\":");
+    write_json_str(out, text);
     out.extend_from_slice(b"}]}");
 }
 
@@ -881,6 +977,24 @@ fn write_explanation_json(
                 out.push(b',');
                 write_key(out, "can_remain_decisions");
                 write_deciders(out, &refusing);
+                let target = ex.node_allocation_decisions.iter().any(|d| {
+                    &d.node_id != id
+                        && d.node_decision == DeciderDecision::Yes
+                        && d.deciders.iter().all(|r| r.decision != DeciderDecision::No)
+                });
+                out.push(b',');
+                write_key(out, "can_move_to_other_node");
+                write_json_str(out, if target { "yes" } else { "no" });
+                out.push(b',');
+                write_key(out, "move_explanation");
+                write_json_str(
+                    out,
+                    if target {
+                        "the shard cannot remain on its node and is moved to another node that can hold it"
+                    } else {
+                        "cannot move the shard to another node, even though it is not allowed to remain on its current node"
+                    },
+                );
             }
             out.push(b',');
             write_key(out, "can_rebalance_cluster");

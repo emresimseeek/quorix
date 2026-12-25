@@ -14,7 +14,7 @@ SDKs against a TLS + Security-enabled Quorix `3.10.1` (`Lucene 10.6.0`) node:
 ## Running
 
 ```bash
-export QUORIX_IMAGE=quorix:1.0.3   # built with: docker build -f docker/Dockerfile -t quorix:1.0.3 .
+export QUORIX_IMAGE=quorix:1.0.4   # built with: docker build -f docker/Dockerfile -t quorix:1.0.4 .
 export QUORIX_ADMIN_PASSWORD='choose-a-password'   # becomes the password of the first admin (user: admin)
 docker compose -f docker/clients/docker-compose.yml up --abort-on-container-exit
 ```
