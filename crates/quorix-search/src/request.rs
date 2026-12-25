@@ -36,13 +36,13 @@ pub struct GeoDistanceSortSpec {
 }
 
 impl GeoDistanceSortSpec {
-    /// Creates a new [`GeoDistanceSortSpec`] with OpenSearch defaults (`km`, `arc`, `ignore_unmapped = false`).
+    /// Creates a new [`GeoDistanceSortSpec`] with OpenSearch defaults (`m`, `arc`, `ignore_unmapped = false`).
     #[must_use]
     pub fn new(field: impl Into<String>, point: GeoPoint) -> Self {
         Self {
             field: field.into(),
             points: vec![point],
-            unit: GeoDistanceUnit::Kilometers,
+            unit: GeoDistanceUnit::Meters,
             distance_type: GeoDistanceType::Arc,
             ignore_unmapped: false,
         }

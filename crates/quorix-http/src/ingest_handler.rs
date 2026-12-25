@@ -50,7 +50,10 @@ async fn op_put_pipeline(
         })?
         .to_owned();
     let body = ctx.effective_body.as_ref();
-    let def = match PipelineDef::parse_config(&id, body) {
+    let def = match PipelineDef::parse_config(&id, body).and_then(|d| {
+        d.validate_scripts()?;
+        Ok(d)
+    }) {
         Ok(def) => def,
         Err(err) => return Ok(config_error_response(&err)),
     };
@@ -185,7 +188,10 @@ fn op_simulate(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> Quor
         let mut buf = Vec::with_capacity(128);
         inline_val.write_json(&mut buf);
         let id = ctx.matched.param("id").unwrap_or("_simulate_pipeline");
-        match PipelineDef::parse_config(id, &buf) {
+        match PipelineDef::parse_config(id, &buf).and_then(|d| {
+            d.validate_scripts()?;
+            Ok(d)
+        }) {
             Ok(def) => def,
             Err(err) => return Ok(config_error_response(&err)),
         }
@@ -212,6 +218,11 @@ fn op_simulate(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> Quor
     let mut docs = Vec::new();
     match map.get("docs") {
         Some(IngestValue::Array(items)) => {
+            if items.is_empty() {
+                return Err(QuorixError::IllegalArgument {
+                    reason: "must specify at least one document in [docs]".to_owned(),
+                });
+            }
             for item in items {
                 let IngestValue::Object(doc_obj) = item else {
                     return Err(QuorixError::IllegalArgument {
@@ -222,9 +233,14 @@ fn op_simulate(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> Quor
                 let source = match doc_obj.get("_source") {
                     Some(IngestValue::Object(src)) => src.clone(),
                     Some(_) | None => {
-                        return Err(QuorixError::IllegalArgument {
-                            reason: "[_source] required property is missing".to_owned(),
-                        });
+                        return Ok(config_error_response(
+                            &crate::ingest::config::ConfigError::property(
+                                "",
+                                None,
+                                "_source",
+                                "required property is missing",
+                            ),
+                        ));
                     }
                 };
                 let mut doc = IngestDoc::new(
@@ -241,9 +257,14 @@ fn op_simulate(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> Quor
             }
         }
         _ => {
-            return Err(QuorixError::IllegalArgument {
-                reason: "[docs] required property is missing".to_owned(),
-            });
+            return Ok(config_error_response(
+                &crate::ingest::config::ConfigError::property(
+                    "",
+                    None,
+                    "docs",
+                    "required property is missing",
+                ),
+            ));
         }
     }
 

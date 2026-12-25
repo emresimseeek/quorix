@@ -1026,6 +1026,7 @@ pub fn greek_lowercase(s: &mut [char], len: usize) -> usize {
             '\u{038C}' | '\u{03CC}' => '\u{03BF}',
             '\u{038F}' | '\u{03CE}' => '\u{03C9}',
             '\u{03A2}' => '\u{03C2}',
+            '\u{0130}' => 'i',
             other => {
                 let mut lower = other.to_lowercase();
                 match (lower.next(), lower.next()) {

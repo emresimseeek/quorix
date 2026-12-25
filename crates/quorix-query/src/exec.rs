@@ -36,7 +36,7 @@ use crate::dsl::{
     WildcardQuery, ZeroTermsQuery, required_text_clauses,
 };
 use crate::function_score::{
-    ScoreModeAccum, combine_boost_mode, eval_decay_window, eval_fvf_window,
+    ScoreModeAccum, combine_boost_mode_f64, eval_decay_window_f64, eval_fvf_window_f64,
     eval_random_score_window,
 };
 use crate::max_score::{
@@ -5036,7 +5036,10 @@ fn clause_max_score(clause: &Query, ctx: &ExecCtx<'_, '_>) -> Option<f32> {
                 .field_info(fid, ctx.sec)
                 .map(|fi| fi.field_type.as_str())
                 .unwrap_or("");
-            if t.doc_freq.is_none() && is_constant_score_field_type(field_type) {
+            if t.doc_freq.is_none()
+                && is_constant_score_field_type(field_type)
+                && !is_join_link_field(&t.field)
+            {
                 return Some(t.boost.max(0.0));
             }
             let scorer = term_scorer(t, ctx.term_stat_cache, ctx.bm25).ok()?;
@@ -5386,6 +5389,7 @@ fn eval_function_score_window(
 
     let mut accums = [ScoreModeAccum::new(q.score_mode); MICRO_BATCH_DOCS];
     let mut func_scores = ScoreBuffer::new();
+    let mut func_scores_f64 = [0.0_f64; MICRO_BATCH_DOCS];
 
     for func in &q.functions {
         let mut func_mask = surviving;
@@ -5401,11 +5405,11 @@ fn eval_function_score_window(
             continue;
         }
 
-        let weight = func.weight.unwrap_or(1.0);
+        let weight = f64::from(func.weight.unwrap_or(1.0));
         match &func.kind {
             None => {
                 func_mask.for_each_active(|rel| {
-                    accums[rel as usize].push(weight);
+                    accums[rel as usize].push_weighted(weight, weight);
                 });
             }
             Some(ScoreFunctionKind::RandomScore(rs)) => {
@@ -5419,35 +5423,35 @@ fn eval_function_score_window(
                 )?;
                 func_mask.for_each_active(|rel| {
                     let idx = rel as usize;
-                    accums[idx].push(func_scores.0[idx] * weight);
+                    accums[idx].push_weighted(f64::from(func_scores.0[idx]) * weight, weight);
                 });
             }
             Some(ScoreFunctionKind::FieldValueFactor(fvf)) => {
-                eval_fvf_window(
+                eval_fvf_window_f64(
                     fvf,
                     ctx.segment,
                     ctx.sec,
                     base_doc,
                     &func_mask,
-                    &mut func_scores,
+                    &mut func_scores_f64,
                 )?;
                 func_mask.for_each_active(|rel| {
                     let idx = rel as usize;
-                    accums[idx].push(func_scores.0[idx] * weight);
+                    accums[idx].push_weighted(func_scores_f64[idx] * weight, weight);
                 });
             }
             Some(ScoreFunctionKind::Decay(decay)) => {
-                eval_decay_window(
+                eval_decay_window_f64(
                     decay,
                     ctx.segment,
                     ctx.sec,
                     base_doc,
                     &func_mask,
-                    &mut func_scores,
+                    &mut func_scores_f64,
                 )?;
                 func_mask.for_each_active(|rel| {
                     let idx = rel as usize;
-                    accums[idx].push(func_scores.0[idx] * weight);
+                    accums[idx].push_weighted(func_scores_f64[idx] * weight, weight);
                 });
             }
             Some(ScoreFunctionKind::ScriptScore(script)) => {
@@ -5470,7 +5474,7 @@ fn eval_function_score_window(
                     }
                     match compiled.eval_score_on_bridge(&bridge, ctx.sec, base_scores.0[idx], false)
                     {
-                        Ok(s) => accums[idx].push((s as f32) * weight),
+                        Ok(s) => accums[idx].push_weighted(s * weight, weight),
                         Err(e) => script_err = Some(e),
                     }
                 });
@@ -5485,18 +5489,13 @@ fn eval_function_score_window(
     let mut final_mask = SelectionMask::new_empty();
     surviving.for_each_active(|rel| {
         let idx = rel as usize;
-        let query_score = base_scores.0[idx];
-        let combined = match accums[idx].finish() {
-            Some(raw_fn_score) => {
-                let capped = match q.max_boost {
-                    Some(max_b) => raw_fn_score.min(max_b),
-                    None => raw_fn_score,
-                };
-                combine_boost_mode(query_score, capped, q.boost_mode)
-            }
-            // No function matched this document: preserve query score unchanged (OpenSearch 3.10.1).
-            None => query_score,
+        let query_score = f64::from(base_scores.0[idx]);
+        let raw_fn_score = accums[idx].finish_f64();
+        let capped = match q.max_boost {
+            Some(max_b) => raw_fn_score.min(f64::from(max_b)),
+            None => raw_fn_score,
         };
+        let combined = combine_boost_mode_f64(query_score, capped, q.boost_mode);
         let final_score = combined * q.boost;
         if q.min_score.is_none_or(|min_s| final_score >= min_s) {
             final_mask.set(idx);

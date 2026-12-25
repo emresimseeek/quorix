@@ -21,8 +21,8 @@ use crate::stdlib_math::compare_f64;
 /// Exact OpenSearch message for `.value` on an empty or missing field.
 pub const EMPTY_FIELD_MESSAGE: &str = "A document doesn't have a value for a field! Use doc[<field>].size()==0 to check if a field is empty";
 
-/// Earth's mean radius in meters used by Lucene's `GeoUtils`/`SloppyMath`.
-pub const EARTH_MEAN_RADIUS_METERS: f64 = 6_371_008.771_4;
+/// Earth's mean radius in meters and exact distance helpers shared with `quorix-common`.
+pub use quorix_common::geo::{EARTH_MEAN_RADIUS_METERS, haversin_meters, plane_distance_meters};
 
 /// OpenSearch `doc['field']` mapping field kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -750,28 +750,6 @@ fn validate_lat_lon(lat: f64, lon: f64) -> Result<(), ScriptError> {
         )));
     }
     Ok(())
-}
-
-/// Exact Lucene `SloppyMath.haversinMeters` / `GeoUtils.arcDistance` (meters).
-#[must_use]
-pub fn haversin_meters(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
-    let x1 = lat1.to_radians();
-    let x2 = lat2.to_radians();
-    let h1 = 1.0 - (x1 - x2).cos();
-    let h2 = 1.0 - (lon2 - lon1).to_radians().cos();
-    let h = ((h1 + x1.cos() * x2.cos() * h2) * 0.5).clamp(0.0, 1.0);
-    if h >= 1.0 {
-        return EARTH_MEAN_RADIUS_METERS * std::f64::consts::PI;
-    }
-    2.0 * EARTH_MEAN_RADIUS_METERS * h.sqrt().asin()
-}
-
-/// Lucene `GeoUtils.planeDistance` equirectangular approximation (meters).
-#[must_use]
-pub fn plane_distance_meters(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
-    let x = (lon2 - lon1).to_radians() * ((lat1 + lat2) / 2.0).to_radians().cos();
-    let y = (lat2 - lat1).to_radians();
-    x.hypot(y) * EARTH_MEAN_RADIUS_METERS
 }
 
 #[cfg(test)]

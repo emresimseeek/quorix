@@ -4355,7 +4355,8 @@ fn merge_field_mapping(
             detail: format!("value cannot change from [{existing_cv}] to [{incoming_cv}]"),
         });
     }
-    if let Some(incoming_ap) = incoming.alias_path.as_deref()
+    if existing.field_type != FieldType::Alias
+        && let Some(incoming_ap) = incoming.alias_path.as_deref()
         && let Some(existing_ap) = existing.alias_path.as_deref()
         && existing_ap != incoming_ap
     {

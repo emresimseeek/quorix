@@ -17,3 +17,40 @@ This document lists algorithms, data tables, formulas, and protocol semantics in
 | Merging T-Digest & HDR Histogram (`percentiles`) | T-Digest (Ted Dunning) & HdrHistogram (Gil Tene) | Apache-2.0 / BSD-2-Clause / CC0 (verify upstream refs) | `crates/quorix-agg/src/percentiles.rs` | Pure-Rust implementations of `k_1` (`arcsin`) merging T-Digest and sparse logarithmic `HdrHistogram`. |
 | Vector ANN algorithms (HNSW, DiskANN, RaBitQ, ACORN) | Academic literature / OpenSearch k-NN semantics | N/A (Algorithm specifications) | `crates/quorix-vector/src/hnsw/`, `crates/quorix-vector/src/diskann/`, `crates/quorix-vector/src/rabitq.rs` | Pure-Rust implementations of HNSW, Filtered-DiskANN (`.qvec`), RaBitQ/OSQ, and ACORN-1 filtering. |
 | User-Agent parsing rules (`regexes.yml`) | uap-core (Copyright 2009 Google Inc.) | Apache-2.0 | `crates/quorix-http/src/ingest/user_agent_regexes.yml` | Data file bundled unchanged with its license header; read by the own rule parser in `crates/quorix-http/src/ingest/user_agent.rs`. |
+| KStem (Krovetz) stemmer and word list | Apache Lucene (`10.6.0`), from CIIR's KStemmer | Apache-2.0 / CIIR BSD-style (below) | `crates/quorix-analysis/src/filters/kstem.rs`, `crates/quorix-analysis/src/filters/kstem_words.txt` | Port of `KStemmer.java`; the word list is generated from `KStemData1..8.java` and the word tables of `KStemmer.java`. |
+
+## KStem license
+
+```text
+Copyright © 2003,
+Center for Intelligent Information Retrieval,
+University of Massachusetts, Amherst.
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+this list of conditions and the following disclaimer in the documentation
+and/or other materials provided with the distribution.
+
+3. The names "Center for Intelligent Information Retrieval" and
+"University of Massachusetts" must not be used to endorse or promote products
+derived from this software without prior written permission. To obtain
+permission, contact info@ciir.cs.umass.edu.
+
+THIS SOFTWARE IS PROVIDED BY UNIVERSITY OF MASSACHUSETTS AND OTHER CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE
+GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+```

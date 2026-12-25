@@ -521,7 +521,16 @@ const INGEST_META_KEYS: [&str; 6] = [
 
 impl CompiledSourceMutator {
     /// Runs the script with the source fields directly on `ctx`; `ctx._source` is the same map.
-    pub fn apply_ingest(&mut self, doc: &IngestScriptDoc<'_>) -> QuorixResult<IngestScriptResult> {
+    fn prepare_ingest_ctx(
+        &mut self,
+        doc: &IngestScriptDoc<'_>,
+    ) -> QuorixResult<(
+        DefValue,
+        DefValue,
+        quorix_painless::ChunkHandle,
+        Vec<DefValue>,
+        DefValue,
+    )> {
         self.arena.reset();
         let params_dv = self.arena.alloc_map().map_err(map_script_err)?;
         let params_handle = params_dv
@@ -568,6 +577,34 @@ impl CompiledSourceMutator {
         self.arena
             .map_insert(ctx, k_source, ctx_dv)
             .map_err(map_script_err)?;
+        Ok((params_dv, ctx_dv, ctx, keys, k_source))
+    }
+
+    /// Evaluates an ingest `if` condition script, returning its boolean result.
+    pub fn eval_ingest_condition(&mut self, doc: &IngestScriptDoc<'_>) -> QuorixResult<bool> {
+        let (params_dv, ctx_dv, _, _, _) = self.prepare_ingest_ctx(doc)?;
+        let inputs = Tier0Inputs::new().with_params(params_dv).with_ctx(ctx_dv);
+        let out = self
+            .vm
+            .execute(&self.bytecode, &mut self.arena, &inputs)
+            .map_err(|err| {
+                crate::script_exec::runtime_failure(
+                    &err,
+                    &self.source,
+                    &self.lang,
+                    self.arena.error_offset(),
+                )
+            })?;
+        Ok(match out.value.tag() {
+            ValueTag::Bool => out.value.as_bool().unwrap_or(false),
+            ValueTag::Null => false,
+            _ => true,
+        })
+    }
+
+    /// Runs a compiled ingest script against `doc` and returns the mutated source and metadata.
+    pub fn apply_ingest(&mut self, doc: &IngestScriptDoc<'_>) -> QuorixResult<IngestScriptResult> {
+        let (params_dv, ctx_dv, ctx, keys, k_source) = self.prepare_ingest_ctx(doc)?;
         let inputs = Tier0Inputs::new().with_params(params_dv).with_ctx(ctx_dv);
         self.vm
             .execute(&self.bytecode, &mut self.arena, &inputs)
@@ -617,6 +654,240 @@ impl CompiledSourceMutator {
                 },
             })?;
         let mut source = Vec::with_capacity(doc.source_json.len() + 32);
+        write_def_value_json(ctx_dv, &self.arena, &mut source);
+        Ok(IngestScriptResult {
+            source,
+            index: result_meta.0,
+            id: result_meta.1,
+            routing: result_meta.2,
+            version: result_meta.3,
+            version_type: result_meta.4,
+        })
+    }
+}
+
+/// Immutable compiled Painless bytecode for an ingest `script` processor or `if` condition.
+///
+/// Safe to share across threads behind an `Arc<OnceLock<...>>` inside a pipeline definition.
+pub struct CompiledIngestScript {
+    params: BTreeMap<String, ScriptParam>,
+    bytecode: CompiledBytecode,
+    source: String,
+    lang: String,
+}
+
+impl std::fmt::Debug for CompiledIngestScript {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompiledIngestScript")
+            .field("params_len", &self.params.len())
+            .field("lang", &self.lang)
+            .finish()
+    }
+}
+
+impl CompiledIngestScript {
+    /// Compiles `spec` for [`ScriptContext::Ingest`].
+    pub fn compile(spec: &ScriptSpec) -> QuorixResult<Self> {
+        spec.validate()?;
+        let bytecode = compile_tier0(spec.source.as_str(), ScriptContext::Ingest)
+            .map_err(|err| err.to_script_failure(&spec.source, &spec.lang))?;
+        Ok(Self {
+            params: spec.params.clone(),
+            bytecode,
+            source: spec.source.clone(),
+            lang: spec.lang.clone(),
+        })
+    }
+}
+
+/// Direct in-memory document input for ingest scripts (avoids JSON serialization/parsing).
+#[derive(Debug, Clone, Copy)]
+pub struct IngestParamDoc<'a> {
+    /// Document `_source` fields.
+    pub source: &'a BTreeMap<String, ScriptParam>,
+    /// `ctx._index`.
+    pub index: &'a str,
+    /// `ctx._id`.
+    pub id: Option<&'a str>,
+    /// `ctx._routing`.
+    pub routing: Option<&'a str>,
+    /// `ctx._version`.
+    pub version: Option<i64>,
+    /// `ctx._version_type`.
+    pub version_type: Option<&'a str>,
+    /// `ctx._ingest` metadata fields.
+    pub ingest_meta: &'a BTreeMap<String, ScriptParam>,
+}
+
+/// Reusable Tier-0 VM and arena for executing [`CompiledIngestScript`]s across many documents.
+pub struct IngestScriptRuntime {
+    vm: Tier0Vm,
+    arena: ScriptArena,
+}
+
+impl std::fmt::Debug for IngestScriptRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IngestScriptRuntime").finish()
+    }
+}
+
+fn hydrate_param_map(
+    arena: &mut ScriptArena,
+    map: &BTreeMap<String, ScriptParam>,
+) -> QuorixResult<(DefValue, quorix_painless::ChunkHandle)> {
+    let m = arena.alloc_map().map_err(map_script_err)?;
+    let handle = m
+        .as_chunk_ref()
+        .ok_or_else(|| internal("allocated script map missing chunk handle"))?;
+    for (k, v) in map {
+        let key_dv = arena.alloc_str(k).map_err(map_script_err)?;
+        let val_dv = v.to_def_value(arena)?;
+        arena
+            .map_insert(handle, key_dv, val_dv)
+            .map_err(map_script_err)?;
+    }
+    Ok((m, handle))
+}
+
+impl IngestScriptRuntime {
+    /// Creates a new reusable runtime with a single Tier-0 VM and arena.
+    pub fn new() -> QuorixResult<Self> {
+        let arena = ScriptArena::new(SCRIPT_ARENA_MAX_CHUNKS).map_err(map_script_err)?;
+        Ok(Self {
+            vm: Tier0Vm::new(),
+            arena,
+        })
+    }
+
+    fn prepare_param_ctx(
+        &mut self,
+        params: &BTreeMap<String, ScriptParam>,
+        doc: &IngestParamDoc<'_>,
+    ) -> QuorixResult<(
+        DefValue,
+        DefValue,
+        quorix_painless::ChunkHandle,
+        Vec<DefValue>,
+        DefValue,
+    )> {
+        self.arena.reset();
+        let (params_dv, _) = hydrate_param_map(&mut self.arena, params)?;
+        let (ctx_dv, ctx) = hydrate_param_map(&mut self.arena, doc.source)?;
+        let mut keys = Vec::with_capacity(INGEST_META_KEYS.len());
+        for name in INGEST_META_KEYS {
+            keys.push(self.arena.alloc_str(name).map_err(map_script_err)?);
+        }
+        let k_source = self.arena.alloc_str("_source").map_err(map_script_err)?;
+        let text = |arena: &mut ScriptArena, v: Option<&str>| -> QuorixResult<DefValue> {
+            match v {
+                Some(s) => arena.alloc_str(s).map_err(map_script_err),
+                None => Ok(DefValue::null()),
+            }
+        };
+        let (ingest_dv, _) = hydrate_param_map(&mut self.arena, doc.ingest_meta)?;
+        let values = [
+            text(&mut self.arena, Some(doc.index))?,
+            text(&mut self.arena, doc.id)?,
+            text(&mut self.arena, doc.routing)?,
+            doc.version.map_or_else(DefValue::null, DefValue::from_i64),
+            text(&mut self.arena, doc.version_type)?,
+            ingest_dv,
+        ];
+        for (key, value) in keys.iter().zip(values) {
+            self.arena
+                .map_insert(ctx, *key, value)
+                .map_err(map_script_err)?;
+        }
+        self.arena
+            .map_insert(ctx, k_source, ctx_dv)
+            .map_err(map_script_err)?;
+        Ok((params_dv, ctx_dv, ctx, keys, k_source))
+    }
+
+    /// Evaluates a compiled ingest `if` condition directly from in-memory maps.
+    pub fn eval_condition_params(
+        &mut self,
+        script: &CompiledIngestScript,
+        doc: &IngestParamDoc<'_>,
+    ) -> QuorixResult<bool> {
+        let (params_dv, ctx_dv, _, _, _) = self.prepare_param_ctx(&script.params, doc)?;
+        let inputs = Tier0Inputs::new().with_params(params_dv).with_ctx(ctx_dv);
+        let out = self
+            .vm
+            .execute(&script.bytecode, &mut self.arena, &inputs)
+            .map_err(|err| {
+                crate::script_exec::runtime_failure(
+                    &err,
+                    &script.source,
+                    &script.lang,
+                    self.arena.error_offset(),
+                )
+            })?;
+        Ok(match out.value.tag() {
+            ValueTag::Bool => out.value.as_bool().unwrap_or(false),
+            ValueTag::Null => false,
+            _ => true,
+        })
+    }
+
+    /// Runs a compiled ingest `script` processor directly from in-memory maps and returns the
+    /// mutated source JSON and metadata.
+    pub fn apply_script_params(
+        &mut self,
+        script: &CompiledIngestScript,
+        doc: &IngestParamDoc<'_>,
+    ) -> QuorixResult<IngestScriptResult> {
+        let (params_dv, ctx_dv, ctx, keys, k_source) =
+            self.prepare_param_ctx(&script.params, doc)?;
+        let inputs = Tier0Inputs::new().with_params(params_dv).with_ctx(ctx_dv);
+        self.vm
+            .execute(&script.bytecode, &mut self.arena, &inputs)
+            .map_err(|err| {
+                crate::script_exec::runtime_failure(
+                    &err,
+                    &script.source,
+                    &script.lang,
+                    self.arena.error_offset(),
+                )
+            })?;
+        self.arena.map_remove(ctx, &k_source);
+
+        let mut out = Vec::with_capacity(INGEST_META_KEYS.len());
+        for key in &keys {
+            out.push(self.arena.map_remove(ctx, key));
+        }
+        let as_string = |dv: &Option<DefValue>, arena: &ScriptArena| -> Option<String> {
+            let dv = dv.as_ref()?;
+            if dv.tag() == ValueTag::Str {
+                dv.as_chunk_ref()
+                    .and_then(|h| arena.get_str(h))
+                    .map(str::to_owned)
+            } else {
+                None
+            }
+        };
+        let version = out[3].as_ref().and_then(|dv| match dv.tag() {
+            ValueTag::I32 | ValueTag::I64 => dv.as_i64(),
+            _ => None,
+        });
+        let result_meta = (
+            as_string(&out[0], &self.arena),
+            as_string(&out[1], &self.arena),
+            as_string(&out[2], &self.arena),
+            version,
+            as_string(&out[4], &self.arena),
+        );
+        self.arena
+            .check_walkable(ctx_dv)
+            .map_err(|err| QuorixError::IllegalArgument {
+                reason: match err.to_string().as_str() {
+                    m if m.starts_with("Iterable object is self-referencing itself") => {
+                        format!("{m} (ingest script)")
+                    }
+                    m => m.to_owned(),
+                },
+            })?;
+        let mut source = Vec::with_capacity(128);
         write_def_value_json(ctx_dv, &self.arena, &mut source);
         Ok(IngestScriptResult {
             source,

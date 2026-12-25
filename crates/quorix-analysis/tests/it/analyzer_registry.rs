@@ -168,9 +168,18 @@ fn stopwords_positions_empty_nbsp_emoji_and_multivalue_gaps() {
 
     // Empty string and empty array; omitted text is a 400 validation error.
     for analyzer in ["standard", "simple", "whitespace", "keyword", "stop"] {
+        let expected_empty = if analyzer == "keyword" {
+            json!({
+                "tokens": [
+                    { "token": "", "start_offset": 0, "end_offset": 0, "type": "word", "position": 0 }
+                ]
+            })
+        } else {
+            json!({ "tokens": [] })
+        };
         assert_eq!(
             analyze_json(&registry, json!({ "analyzer": analyzer, "text": "" })),
-            json!({ "tokens": [] })
+            expected_empty
         );
         assert_eq!(
             analyze_json(&registry, json!({ "analyzer": analyzer, "text": [] })),
@@ -614,7 +623,7 @@ fn invalid_configs_unknown_components_and_conflicts_return_400_envelopes() {
     );
 
     // Conflicting analyzer + tokenizer / filter / char_filter.
-    assert_illegal_argument_envelope(
+    assert!(matches!(
         registry
             .analyze(&AnalyzeRequest {
                 analyzer: Some("standard".to_owned()),
@@ -623,9 +632,10 @@ fn invalid_configs_unknown_components_and_conflicts_return_400_envelopes() {
                 ..Default::default()
             })
             .unwrap_err(),
-        "Cannot specify [analyzer]",
-    );
-    assert_illegal_argument_envelope(
+        QuorixError::ActionRequestValidation { .. }
+    ));
+
+    assert!(matches!(
         registry
             .analyze(&AnalyzeRequest {
                 analyzer: Some("standard".to_owned()),
@@ -634,9 +644,10 @@ fn invalid_configs_unknown_components_and_conflicts_return_400_envelopes() {
                 ..Default::default()
             })
             .unwrap_err(),
-        "Cannot specify [analyzer]",
-    );
-    assert_illegal_argument_envelope(
+        QuorixError::ActionRequestValidation { .. }
+    ));
+
+    assert!(matches!(
         registry
             .analyze(&AnalyzeRequest {
                 analyzer: Some("standard".to_owned()),
@@ -645,8 +656,8 @@ fn invalid_configs_unknown_components_and_conflicts_return_400_envelopes() {
                 ..Default::default()
             })
             .unwrap_err(),
-        "Cannot specify [analyzer]",
-    );
+        QuorixError::ActionRequestValidation { .. }
+    ));
 
     // Invalid max_token_length, buffer_size, and stopword sentinel.
     assert_illegal_argument_envelope(

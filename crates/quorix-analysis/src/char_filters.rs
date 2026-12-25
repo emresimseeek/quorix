@@ -740,8 +740,11 @@ impl MappingCharFilter {
                 continue;
             }
             let Some((raw_key, raw_val)) = text.split_once("=>") else {
-                return Err(QuorixError::IllegalArgument {
+                return Err(QuorixError::Typed {
+                    status: 500,
+                    error_type: "runtime_exception".to_owned(),
                     reason: format!("Line [{}]: Invalid mapping rule : [{text}]", line + 1),
+                    caused_by: None,
                 });
             };
             let key = unescape_rule(raw_key.trim());
@@ -860,13 +863,35 @@ impl CharFilter for MappingCharFilter {
 // PatternReplaceCharFilter
 // ============================================================================
 
+/// Patterns with look-ahead, look-behind or back references need the backtracking engine.
+#[derive(Debug, Clone)]
+enum Pattern {
+    Plain(Regex),
+    Backtracking(fancy_regex::Regex),
+}
+
+impl Pattern {
+    /// `pattern` with `flags` (the letters of `(?imsx)`) in front, after the plain engine
+    /// refused it.
+    fn backtracking(pattern: &str, flags: &str) -> Option<Self> {
+        let pattern = if flags.is_empty() {
+            pattern.to_owned()
+        } else {
+            format!("(?{flags}){pattern}")
+        };
+        fancy_regex::Regex::new(&pattern)
+            .ok()
+            .map(Self::Backtracking)
+    }
+}
+
 /// Built-in OpenSearch `pattern_replace` character filter using `regex::Regex`.
 ///
 /// Replaces every non-overlapping match of `pattern` with `replacement` (supporting `$1`, `$2`,
 /// `${name}` capture group expansion) and records exact cumulative UTF-16 offset corrections.
 #[derive(Debug, Clone)]
 pub struct PatternReplaceCharFilter {
-    regex: Regex,
+    regex: Pattern,
     replacement: String,
     pattern: String,
 }
@@ -874,12 +899,13 @@ pub struct PatternReplaceCharFilter {
 impl PatternReplaceCharFilter {
     /// Compiles `pattern` into a [`PatternReplaceCharFilter`] with the given `replacement`.
     pub fn new(pattern: &str, replacement: &str) -> QuorixResult<Self> {
-        let regex = Regex::new(&crate::extra_tokenizers::rewrite_java_ascii_shorthands(
-            pattern,
-        ))
-        .map_err(|err| QuorixError::IllegalArgument {
-            reason: format!("invalid pattern_replace regex [{pattern}]: {err}"),
-        })?;
+        let rewritten = crate::extra_tokenizers::rewrite_java_ascii_shorthands(pattern);
+        let regex = Regex::new(&rewritten)
+            .map(Pattern::Plain)
+            .or_else(|err| Pattern::backtracking(&rewritten, "").ok_or(err))
+            .map_err(|err| QuorixError::IllegalArgument {
+                reason: format!("invalid pattern_replace regex [{pattern}]: {err}"),
+            })?;
         Ok(Self {
             regex,
             replacement: replacement.to_owned(),
@@ -922,8 +948,21 @@ impl PatternReplaceCharFilter {
                 }
             }
         }
+        let letters: String = flags
+            .into_iter()
+            .flat_map(|raw| raw.split('|'))
+            .filter_map(|flag| match flag.trim() {
+                "CASE_INSENSITIVE" => Some('i'),
+                "MULTILINE" => Some('m'),
+                "DOTALL" => Some('s'),
+                "COMMENTS" => Some('x'),
+                _ => None,
+            })
+            .collect();
         let regex = builder
             .build()
+            .map(Pattern::Plain)
+            .or_else(|err| Pattern::backtracking(&rewritten, &letters).ok_or(err))
             .map_err(|err| QuorixError::IllegalArgument {
                 reason: format!("invalid pattern_replace regex [{pattern}]: {err}"),
             })?;
@@ -953,27 +992,105 @@ impl CharFilter for PatternReplaceCharFilter {
         let mut out_utf16 = 0u32;
         let mut expanded = String::new();
 
-        for caps in self.regex.captures_iter(input) {
-            let Some(m) = caps.get(0) else {
-                continue;
-            };
-            if m.start() > cursor {
-                let prefix = &input[cursor..m.start()];
+        let mut replace = |m: std::ops::Range<usize>, expand: &dyn Fn(&mut String)| {
+            if m.start > cursor {
+                let prefix = &input[cursor..m.start];
                 out.push_str(prefix);
                 out_utf16 = out_utf16.saturating_add(utf8_to_utf16_len(prefix));
             }
             expanded.clear();
-            caps.expand(&self.replacement, &mut expanded);
-            let orig_utf16 = utf8_to_utf16_len(m.as_str());
+            expand(&mut expanded);
+            let orig_utf16 = utf8_to_utf16_len(&input[m.clone()]);
             let repl_utf16 = utf8_to_utf16_len(&expanded);
             offsets.record_replacement(out_utf16, orig_utf16, repl_utf16);
             out.push_str(&expanded);
             out_utf16 = out_utf16.saturating_add(repl_utf16);
-            cursor = m.end();
+            cursor = m.end;
+        };
+        match &self.regex {
+            Pattern::Plain(regex) => {
+                for caps in regex.captures_iter(input) {
+                    if let Some(m) = caps.get(0) {
+                        replace(m.range(), &|to| caps.expand(&self.replacement, to));
+                    }
+                }
+            }
+            // A match that runs into the backtracking limit ends the replacing.
+            Pattern::Backtracking(regex) => {
+                for caps in regex.captures_iter(input).map_while(Result::ok) {
+                    if let Some(m) = caps.get(0) {
+                        replace(m.range(), &|to| {
+                            expand_fancy_replacement(&caps, &self.replacement, to);
+                        });
+                    }
+                }
+            }
         }
 
         if cursor < input.len() {
             out.push_str(&input[cursor..]);
+        }
+    }
+}
+
+/// Expands `$0`, `$1`, `${name}`, and `$$` for `fancy_regex::Captures` using Java `Matcher`
+/// rules, where numeric group references stop at the first non-digit (`$1_` -> group 1 + `_`).
+fn expand_fancy_replacement(
+    caps: &fancy_regex::Captures<'_, str>,
+    replacement: &str,
+    out: &mut String,
+) {
+    let bytes = replacement.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'$' {
+            let next = replacement[i..]
+                .find('$')
+                .map_or(bytes.len(), |off| i + off);
+            out.push_str(&replacement[i..next]);
+            i = next;
+            continue;
+        }
+        i += 1;
+        if i >= bytes.len() {
+            out.push('$');
+            break;
+        }
+        match bytes[i] {
+            b'$' => {
+                out.push('$');
+                i += 1;
+            }
+            b'{' => {
+                if let Some(rel) = replacement[i + 1..].find('}') {
+                    let name = &replacement[i + 1..i + 1 + rel];
+                    let matched = name
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|idx| caps.get(idx))
+                        .or_else(|| caps.name(name));
+                    if let Some(m) = matched {
+                        out.push_str(m.as_str());
+                    }
+                    i += rel + 2;
+                } else {
+                    out.push('$');
+                }
+            }
+            b'0'..=b'9' => {
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if let Ok(idx) = replacement[start..i].parse::<usize>()
+                    && let Some(m) = caps.get(idx)
+                {
+                    out.push_str(m.as_str());
+                }
+            }
+            _ => {
+                out.push('$');
+            }
         }
     }
 }
@@ -1084,5 +1201,24 @@ mod tests {
             filter.correct_offset(utf8_to_utf16_len(&out[..done_out]), &corr),
             utf8_to_utf16_len(&input[..done_orig])
         );
+    }
+
+    #[test]
+    fn pattern_replace_lookahead_and_invalid_mapping_rule() {
+        let filter = PatternReplaceCharFilter::new(r"(\d+)-(?=\d)", "$1_").unwrap();
+        let mut out = String::new();
+        let mut corr = OffsetCorrector::new();
+        filter.apply("123-456-789 -x", &mut out, &mut corr);
+        assert_eq!(out, "123_456_789 -x");
+
+        let err = MappingCharFilter::from_rules(["a"]).unwrap_err();
+        match err {
+            QuorixError::Typed {
+                status: 500,
+                error_type,
+                ..
+            } => assert_eq!(error_type, "runtime_exception"),
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 }

@@ -204,6 +204,14 @@ static STEPS: LazyLock<Steps> = LazyLock::new(|| {
     }
 });
 
+/// `minimal_galician`: the plural rules only; `None` when the word stays as it is.
+pub fn galician_minimal_stem(word: &str) -> Option<String> {
+    let mut s: Vec<char> = word.chars().collect();
+    STEPS.plural.apply(&mut s);
+    let stemmed: String = s.into_iter().collect();
+    (stemmed != word).then_some(stemmed)
+}
+
 /// Stems `word`; `None` when it stays as it is.
 pub fn galician_stem(word: &str) -> Option<String> {
     let steps = &*STEPS;

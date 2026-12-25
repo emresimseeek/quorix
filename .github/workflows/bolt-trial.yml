@@ -18,7 +18,9 @@ jobs:
   trial:
     name: BOLT ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
-    container: debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+    container:
+      image: debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+      options: --privileged # for the swap file
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -42,6 +44,17 @@ jobs:
           path: work
           run-id: ${{ inputs.run_id }}
           github-token: ${{ github.token }}
+
+      # llvm-bolt needs more than the 16 GB of the runner for the 300,000 functions of the server.
+      - name: Add swap
+        shell: bash
+        run: |
+          df -h "$RUNNER_TEMP"
+          fallocate -l 24G "$RUNNER_TEMP/swapfile"
+          chmod 600 "$RUNNER_TEMP/swapfile"
+          mkswap "$RUNNER_TEMP/swapfile"
+          swapon "$RUNNER_TEMP/swapfile"
+          free -g || cat /proc/swaps
 
       - name: Instrument
         shell: bash

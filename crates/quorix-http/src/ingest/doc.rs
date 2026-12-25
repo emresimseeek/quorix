@@ -274,6 +274,15 @@ impl IngestDoc {
         get_dotted_map(&self.source, path)
     }
 
+    /// Reads a field strictly by dotted path traversal (does not match literal dotted top-level keys).
+    #[must_use]
+    pub fn get_field_dotted(&self, path: &str) -> Option<&IngestValue> {
+        if let Some(rest) = path.strip_prefix("_ingest.") {
+            return get_dotted_map(&self.ingest_meta, rest);
+        }
+        get_dotted_map(&self.source, path)
+    }
+
     /// Reads a field returning an owned [`IngestValue`] (also handles `_index`/`_id`/`_routing`).
     #[must_use]
     pub fn get_field_owned(&self, path: &str) -> Option<IngestValue> {
@@ -499,7 +508,7 @@ fn set_dotted_map(
         *cur = value;
         return Ok(());
     }
-    for (n, seg) in parents.iter().enumerate().skip(1) {
+    for seg in parents.iter().skip(1) {
         cur = match cur {
             IngestValue::Object(inner) => inner
                 .entry((*seg).to_owned())
@@ -510,7 +519,10 @@ fn set_dotted_map(
                 })?;
                 &mut items[idx]
             }
-            _ => return Err(not_object(parents[n - 1])),
+            _ => {
+                let kind = crate::ingest::config::java_type_name(cur);
+                return Err(not_object(kind));
+            }
         };
     }
     match cur {
@@ -525,7 +537,7 @@ fn set_dotted_map(
             items[idx] = value;
             Ok(())
         }
-        _ => Err(not_object(parents[parents.len() - 1])),
+        _ => Err(not_object(crate::ingest::config::java_type_name(cur))),
     }
 }
 

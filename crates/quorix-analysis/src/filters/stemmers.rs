@@ -285,8 +285,8 @@ fn porter1_stem_ascii(word: &str) -> String {
 // Krovetz English stemmer (`kstem`)
 // ---------------------------------------------------------------------------
 
-/// Krovetz English stemmer (`kstem`) — lighter, dictionary-aware morphological stemmer that
-/// favors valid English root words (e.g., `plurals`, `ed`/`ing`, `ize`/`ation` normalizations).
+/// Krovetz English stemmer (`kstem`): removes a suffix only when its dictionary knows what
+/// is left. Terms must be lowercased before.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct KStemFilter;
 
@@ -329,111 +329,7 @@ impl TokenFilter for KStemFilter {
 }
 
 fn kstem_word(word: &str) -> String {
-    if word.len() <= 2 || !word.is_ascii() || !word.bytes().all(|b| b.is_ascii_lowercase()) {
-        return word.to_owned();
-    }
-
-    // Common exceptions / irregular forms preserved or mapped directly.
-    match word {
-        "is" | "was" | "were" | "are" | "been" | "being" => return "be".to_owned(),
-        "news" | "series" | "species" | "physics" | "mathematics" | "politics" | "canvas"
-        | "atlas" | "alias" | "status" | "bonus" | "focus" | "campus" | "virus" | "gas" => {
-            return word.to_owned();
-        }
-        "children" => return "child".to_owned(),
-        "men" => return "man".to_owned(),
-        "women" => return "woman".to_owned(),
-        "mice" => return "mouse".to_owned(),
-        "feet" => return "foot".to_owned(),
-        "teeth" => return "tooth".to_owned(),
-        "geese" => return "goose".to_owned(),
-        "people" => return word.to_owned(),
-        _ => {}
-    }
-
-    let mut w = word.to_owned();
-
-    // Plurals
-    if w.ends_with("ies") && w.len() > 4 {
-        w.truncate(w.len() - 3);
-        w.push('y');
-    } else if w.ends_with("sses")
-        || w.ends_with("shes")
-        || w.ends_with("ches")
-        || w.ends_with("xes")
-    {
-        w.truncate(w.len() - 2);
-    } else if w.ends_with('s') && !w.ends_with("ss") && !w.ends_with("us") && !w.ends_with("is") {
-        w.pop();
-    }
-
-    // Past tense (-ed)
-    if let Some(stem) = w.strip_suffix("ied") {
-        if stem.len() >= 2 {
-            w = format!("{stem}y");
-        }
-    } else if let Some(stem) = w.strip_suffix("ed")
-        && stem.len() >= 3
-        && has_vowel(stem.as_bytes())
-    {
-        let mut s = stem.to_owned();
-        if s.len() >= 3
-            && ends_double_consonant(s.as_bytes())
-            && !s.ends_with("ll")
-            && !s.ends_with("ss")
-            && !s.ends_with("zz")
-        {
-            s.pop();
-        } else if measure(s.as_bytes()) == 1 && ends_cvc(s.as_bytes()) {
-            s.push('e');
-        }
-        w = s;
-    }
-
-    // Present participle (-ing)
-    if let Some(stem) = w.strip_suffix("ing")
-        && stem.len() >= 3
-        && has_vowel(stem.as_bytes())
-    {
-        let mut s = stem.to_owned();
-        if s.len() >= 3
-            && ends_double_consonant(s.as_bytes())
-            && !s.ends_with("ll")
-            && !s.ends_with("ss")
-            && !s.ends_with("zz")
-        {
-            s.pop();
-        } else if s.ends_with("at")
-            || s.ends_with("bl")
-            || s.ends_with("iz")
-            || (measure(s.as_bytes()) == 1 && ends_cvc(s.as_bytes()))
-        {
-            s.push('e');
-        }
-        w = s;
-    }
-
-    // Light derivational suffixes typical of Krovetz
-    let derivational: &[(&str, &str)] = &[
-        ("ational", "ate"),
-        ("ization", "ize"),
-        ("ation", "ate"),
-        ("iness", "y"),
-        ("ment", ""),
-        ("ness", ""),
-        ("able", ""),
-        ("ible", ""),
-    ];
-    for &(suf, rep) in derivational {
-        if let Some(stem) = w.strip_suffix(suf)
-            && stem.len() >= 3
-        {
-            w = format!("{stem}{rep}");
-            break;
-        }
-    }
-
-    w
+    super::kstem::stem(word).unwrap_or_else(|| word.to_owned())
 }
 
 // ---------------------------------------------------------------------------
@@ -626,6 +522,9 @@ impl StemmerFilter {
             "czech" => StemmerBackend::Buffer(lucene_stem::czech_stem),
             "estonian" => StemmerBackend::Str(lucene_stem::estonian_stem),
             "galician" => StemmerBackend::Str(lucene_stem::galician_stem),
+            "minimal_galician" | "minimalgalician" => {
+                StemmerBackend::Str(lucene_stem::galician_minimal_stem)
+            }
             "hindi" => StemmerBackend::Buffer(lucene_stem::hindi_stem),
             "irish" => StemmerBackend::Str(lucene_stem::irish_stem),
             "latvian" => StemmerBackend::Buffer(lucene_stem::latvian_stem),
@@ -657,43 +556,6 @@ impl StemmerFilter {
     pub fn language(&self) -> &str {
         &self.name
     }
-}
-
-fn stem_minimal_english(s: &str) -> String {
-    if s.len() <= 3 {
-        return s.to_owned();
-    }
-    if let Some(stripped) = s.strip_suffix('s') {
-        if s.ends_with("ss") || s.ends_with("us") || s.ends_with("is") {
-            return s.to_owned();
-        }
-        if let Some(stem) = s.strip_suffix("ies")
-            && stem.len() > 1
-        {
-            return format!("{stem}y");
-        }
-        if s.ends_with("oes") || s.ends_with("xes") || s.ends_with("shes") || s.ends_with("ches") {
-            return s[..s.len() - 2].to_owned();
-        }
-        return stripped.to_owned();
-    }
-    s.to_owned()
-}
-
-fn stem_light_english(s: &str) -> String {
-    let mut w = stem_minimal_english(s);
-    if w.len() > 4 {
-        if let Some(stem) = w.strip_suffix("ed") {
-            if stem.len() >= 3 {
-                w = stem.to_owned();
-            }
-        } else if let Some(stem) = w.strip_suffix("ing")
-            && stem.len() >= 3
-        {
-            w = stem.to_owned();
-        }
-    }
-    w
 }
 
 fn ends_with_chars(s: &[char], len: usize, suffix: &str) -> bool {
@@ -962,7 +824,7 @@ impl TokenFilter for StemmerFilter {
                 _ => out.emit(token),
             },
             StemmerBackend::LightEnglish => {
-                let s = stem_light_english(token.text);
+                let s = kstem_word(token.text);
                 if s == token.text {
                     out.emit(token);
                 } else {

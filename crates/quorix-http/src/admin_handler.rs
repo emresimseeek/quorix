@@ -653,39 +653,8 @@ fn format_refresh_interval(ms: u64) -> String {
 }
 
 fn parse_refresh_interval_ms(raw: &str) -> QuorixResult<u64> {
-    let s = raw.trim();
-    if s == "-1" {
-        return Ok(u64::MAX);
-    }
-    if let Some(num) = s.strip_suffix("ms") {
-        return num
-            .trim()
-            .parse::<u64>()
-            .map_err(|_| QuorixError::IllegalArgument {
-                reason: format!("failed to parse setting [index.refresh_interval] with value [{raw}] as a time value: unit is missing or unrecognized"),
-            });
-    }
-    if let Some(num) = s.strip_suffix('s') {
-        return num
-            .trim()
-            .parse::<u64>()
-            .map(|v| v.saturating_mul(1000))
-            .map_err(|_| QuorixError::IllegalArgument {
-                reason: format!("failed to parse setting [index.refresh_interval] with value [{raw}] as a time value: unit is missing or unrecognized"),
-            });
-    }
-    if let Some(num) = s.strip_suffix('m') {
-        return num
-            .trim()
-            .parse::<u64>()
-            .map(|v| v.saturating_mul(60_000))
-            .map_err(|_| QuorixError::IllegalArgument {
-                reason: format!("failed to parse setting [index.refresh_interval] with value [{raw}] as a time value: unit is missing or unrecognized"),
-            });
-    }
-    s.parse::<u64>().map_err(|_| QuorixError::IllegalArgument {
-        reason: format!("failed to parse setting [index.refresh_interval] with value [{raw}] as a time value: unit is missing or unrecognized"),
-    })
+    crate::setting_values::parse_time_ms("index.refresh_interval", raw)
+        .map(|v| v.unwrap_or(u64::MAX))
 }
 
 fn canonical_extra_setting_key(short: &str) -> String {
@@ -717,6 +686,18 @@ fn parse_index_settings_update(body: &[u8]) -> QuorixResult<IndexSettingsUpdate>
             key.drain(.."settings.".len());
         }
     }
+    if flat.is_empty() {
+        return Err(QuorixError::ActionRequestValidation {
+            reason: "Validation Failed: 1: no settings to update;".to_owned(),
+        });
+    }
+    let codec = flat.iter().find_map(|(key, value)| {
+        let short = key.strip_prefix("index.").unwrap_or(key);
+        (short == "codec")
+            .then_some(value.as_ref())
+            .flatten()
+            .map(|raw| unquote_json_scalar(raw))
+    });
     let mut update = IndexSettingsUpdate::default();
     for (key, value) in flat {
         let short = key.strip_prefix("index.").unwrap_or(&key);
@@ -734,15 +715,15 @@ fn parse_index_settings_update(body: &[u8]) -> QuorixResult<IndexSettingsUpdate>
         match (short, value) {
             ("number_of_replicas", Some(raw)) => {
                 let s = unquote_json_scalar(&raw);
-                let n = s.parse::<u32>().map_err(|_| QuorixError::IllegalArgument {
-                    reason: if s.parse::<i64>().is_ok_and(|v| v < 0) {
-                        format!(
-                            "Failed to parse value [{s}] for setting [index.number_of_replicas] must be >= 0"
-                        )
-                    } else {
-                        format!("Failed to parse value [{s}] for setting [index.number_of_replicas]")
-                    },
-                })?;
+                crate::index_settings::validate_value("index.number_of_replicas", &s)?;
+                let n =
+                    s.trim_ascii()
+                        .parse::<u32>()
+                        .map_err(|_| QuorixError::IllegalArgument {
+                            reason: format!(
+                                "Failed to parse value [{s}] for setting [index.number_of_replicas]"
+                            ),
+                        })?;
                 update.number_of_replicas = Some(n);
             }
             ("refresh_interval", Some(raw)) => {
@@ -773,7 +754,17 @@ fn parse_index_settings_update(body: &[u8]) -> QuorixResult<IndexSettingsUpdate>
             }
             (other, Some(raw)) => {
                 let s = unquote_json_scalar(&raw);
-                crate::index_settings::validate_value(other, &s)?;
+                let full = if other.starts_with("index.") {
+                    other.to_owned()
+                } else {
+                    format!("index.{other}")
+                };
+                crate::setting_values::validate_value_with_context(
+                    &full,
+                    &s,
+                    codec.as_deref(),
+                    false,
+                )?;
                 crate::knn_handler::validate_knn_index_setting(other, &s)?;
                 let canonical = canonical_extra_setting_key(other);
                 let value = if crate::index_settings::is_stored(other) {
@@ -1779,16 +1770,14 @@ impl<F> AdminHttpHandler<F> {
     async fn op_indices_analyze(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
         let index = ctx.matched.param("index").map(str::to_owned);
         let trimmed = ctx.effective_body.trim_ascii();
-        let req: AnalyzeRequest = if trimmed.is_empty() {
-            AnalyzeRequest::default()
-        } else {
+        check_analyze_body(trimmed)?;
+        let req: AnalyzeRequest =
             serde_json::from_slice(trimmed).map_err(|err| QuorixError::Parsing {
                 reason: format!("failed to parse _analyze request body: {err}"),
                 line: None,
                 col: None,
                 caused_by: None,
-            })?
-        };
+            })?;
         let engine = Arc::clone(&self.engine);
         let resp = blocking(move || {
             let extra = match index.as_deref() {
@@ -1878,26 +1867,6 @@ impl<F> AdminHttpHandler<F> {
     }
 
     async fn op_cluster_get_settings(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
-        const ALLOWED: [&str; 5] = [
-            "include_defaults",
-            "flat_settings",
-            "local",
-            "master_timeout",
-            "cluster_manager_timeout",
-        ];
-        if let Some(key) = ctx
-            .query
-            .extra
-            .keys()
-            .find(|key| !ALLOWED.contains(&key.as_str()))
-        {
-            return Err(QuorixError::IllegalArgument {
-                reason: format!(
-                    "request [{}] contains unrecognized parameter: [{key}]",
-                    ctx.uri.path()
-                ),
-            });
-        }
         let include_defaults = param_bool(&ctx.query.extra, "include_defaults", false)?;
         let flat_settings = param_bool(&ctx.query.extra, "flat_settings", false)?;
         let settings: ClusterSettings = self.engine.cluster_settings();
@@ -3389,6 +3358,60 @@ async fn dispatch_plugin_route(
         }
         resp
     }))
+}
+
+/// Refuses what OpenSearch refuses while it reads an `_analyze` body.
+fn check_analyze_body(body: &[u8]) -> QuorixResult<()> {
+    let typed = |error_type: &str, reason: String| {
+        Err(QuorixError::Typed {
+            status: 400,
+            error_type: error_type.to_owned(),
+            reason,
+            caused_by: None,
+        })
+    };
+    if body.is_empty() {
+        return typed(
+            "parse_exception",
+            "request body or source parameter is required".to_owned(),
+        );
+    }
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_slice(body) else {
+        return Ok(());
+    };
+    for (key, value) in &map {
+        const KEYS: [&str; 9] = [
+            "analyzer",
+            "tokenizer",
+            "filter",
+            "char_filter",
+            "text",
+            "explain",
+            "attributes",
+            "field",
+            "normalizer",
+        ];
+        if !KEYS.contains(&key.as_str()) {
+            return typed(
+                "x_content_parse_exception",
+                format!("[analyze_request] unknown field [{key}]"),
+            );
+        }
+        let token = match value {
+            serde_json::Value::Null => "VALUE_NULL",
+            serde_json::Value::Bool(_) => "VALUE_BOOLEAN",
+            serde_json::Value::Number(_) if key == "text" => "VALUE_NUMBER",
+            serde_json::Value::Object(_) => "START_OBJECT",
+            _ => continue,
+        };
+        if key == "text" || (key == "analyzer" && token == "START_OBJECT") {
+            return typed(
+                "x_content_parse_exception",
+                format!("[analyze_request] {key} doesn't support values of type: {token}"),
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

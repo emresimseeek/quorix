@@ -543,6 +543,11 @@ pub trait TokenFilter {
         false
     }
 
+    /// Position increment left after the end of a stream (e.g. `fingerprint` leaves 1).
+    fn trailing_pos_inc(&self) -> u32 {
+        0
+    }
+
     /// Transforms a complete buffered token stream into `dst`.
     ///
     /// Invoked when [`Self::is_stream_filter`] returns `true`. The default implementation delegates
@@ -1175,6 +1180,7 @@ pub(crate) fn run_filter_stage(
         } else {
             filter.apply_stream(src, dst);
         }
+        *pending_pos_inc = pending_pos_inc.saturating_add(filter.trailing_pos_inc());
     } else {
         run_token_by_token_stage(filter, pending_pos_inc, src, dst);
     }

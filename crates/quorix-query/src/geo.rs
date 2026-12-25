@@ -13,13 +13,13 @@ use quorix_index::{
     BkdNdKeyKind, Coord2D, GeoBoundingBox, MAX_LATITUDE, MAX_LONGITUDE, MIN_LATITUDE,
     MIN_LONGITUDE, PointRelation, Polygon, ScopedBkdNdReader, SegmentReader, decode_f32_ordered,
     dequantize_lat, dequantize_lon, encode_f32_ordered, point_in_polygon, quantize_lat,
-    quantize_lon, split_polygon_dateline,
+    quantize_lon,
 };
 
 use crate::batch::{MICRO_BATCH_WORDS, SelectionMask};
 
 /// WGS-84 mean Earth radius in meters (matches Lucene `SloppyMath.EARTH_MEAN_RADIUS_METERS`).
-pub const EARTH_MEAN_RADIUS_METERS: f64 = 6_371_008.771_4;
+pub use quorix_common::geo::EARTH_MEAN_RADIUS_METERS;
 
 fn ring_bbox(coords: &[Coord2D]) -> (f64, f64, f64, f64) {
     let mut min_x = f64::INFINITY;
@@ -177,8 +177,14 @@ impl GeoDistanceUnit {
 }
 
 /// Parses an OpenSearch distance string such as `"10km"`, `"2.5 mi"`, `"500m"`, or `"1nmi"`
-/// into meters.
+/// into meters, using [`GeoDistanceUnit::Meters`] when no unit suffix is present.
 pub fn parse_distance_str(raw: &str) -> QuorixResult<f64> {
+    parse_distance_str_with_unit(raw, GeoDistanceUnit::Meters)
+}
+
+/// Parses an OpenSearch distance string into meters, falling back to `default_unit` when no unit
+/// suffix is present.
+pub fn parse_distance_str_with_unit(raw: &str, default_unit: GeoDistanceUnit) -> QuorixResult<f64> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(parsing_err("geo distance string cannot be empty"));
@@ -194,46 +200,34 @@ pub fn parse_distance_str(raw: &str) -> QuorixResult<f64> {
         .parse()
         .map_err(|_| parsing_err(format!("invalid geo distance value [{raw}]")))?;
     if !value.is_finite() || value < 0.0 {
-        return Err(parsing_err(format!(
-            "geo distance must be a non-negative finite number, got [{raw}]"
-        )));
+        return Err(QuorixError::IllegalArgument {
+            reason: if value < 0.0 {
+                "distance must be greater than zero".to_owned()
+            } else {
+                format!("geo distance must be a non-negative finite number, got [{raw}]")
+            },
+        });
     }
     let unit = if unit_str.is_empty() {
-        GeoDistanceUnit::Meters
+        default_unit
     } else {
         GeoDistanceUnit::parse(unit_str)?
     };
     Ok(unit.to_meters(value))
 }
 
-/// Computes great-circle distance in meters using the Haversine formula (`arc`).
+/// Computes great-circle distance in meters matching Lucene `SloppyMath.haversinMeters` (`arc`).
 #[must_use]
 #[inline]
 pub fn haversine_meters(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
-    let dlat = (lat2 - lat1).to_radians();
-    let dlon = (lon2 - lon1).to_radians();
-    let rlat1 = lat1.to_radians();
-    let rlat2 = lat2.to_radians();
-    let sin_dlat = (dlat * 0.5).sin();
-    let sin_dlon = (dlon * 0.5).sin();
-    let a = (sin_dlat * sin_dlat + rlat1.cos() * rlat2.cos() * sin_dlon * sin_dlon).clamp(0.0, 1.0);
-    let c = 2.0 * a.sqrt().atan2((1.0 - a).sqrt());
-    EARTH_MEAN_RADIUS_METERS * c
+    quorix_common::geo::haversin_meters(lat1, lon1, lat2, lon2)
 }
 
-/// Computes equirectangular planar distance in meters (`plane`), handling `±180°` wrapping.
+/// Computes equirectangular planar distance in meters matching OpenSearch `GeoUtils.planeDistance` (`plane`).
 #[must_use]
 #[inline]
 pub fn plane_distance_meters(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
-    let mut dlon = lon2 - lon1;
-    if dlon > 180.0 {
-        dlon -= 360.0;
-    } else if dlon < -180.0 {
-        dlon += 360.0;
-    }
-    let x = dlon.to_radians() * ((lat1 + lat2) * 0.5).to_radians().cos();
-    let y = (lat2 - lat1).to_radians();
-    EARTH_MEAN_RADIUS_METERS * x.hypot(y)
+    quorix_common::geo::plane_distance_meters(lat1, lon1, lat2, lon2)
 }
 
 /// Computes distance in meters between two points using `distance_type`.
@@ -261,13 +255,16 @@ pub enum GeoValidationMethod {
 impl GeoValidationMethod {
     /// Parses OpenSearch `validation_method` values.
     pub fn parse(s: &str) -> QuorixResult<Self> {
-        match s.trim().to_ascii_uppercase().as_str() {
+        let trimmed = s.trim();
+        match trimmed.to_ascii_uppercase().as_str() {
             "STRICT" => Ok(Self::Strict),
             "IGNORE_MALFORMED" => Ok(Self::IgnoreMalformed),
             "COERCE" => Ok(Self::Coerce),
-            other => Err(parsing_err(format!(
-                "unknown validation_method [{other}]; expected STRICT, IGNORE_MALFORMED, or COERCE"
-            ))),
+            _ => Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "operator needs to be either [COERCE, IGNORE_MALFORMED, STRICT], but not [{trimmed}]"
+                ),
+            }),
         }
     }
 }
@@ -737,7 +734,12 @@ pub fn eval_geo_bounding_box_window(
     if nd.key_kind() != BkdNdKeyKind::GeoPoint {
         return Ok(());
     }
-    let bbox = query.to_bbox()?;
+    let bbox = query.to_bbox().map_err(|e| match e {
+        QuorixError::Parsing { reason, .. } => QuorixError::IllegalArgument {
+            reason: format!("failed to create query: {reason}"),
+        },
+        other => other,
+    })?;
     eval_geo_bbox_on_reader(&nd, &bbox, base_doc, out_mask)
 }
 
@@ -825,6 +827,41 @@ pub fn eval_geo_distance_window(
     let Some(nd) = segment.bkd_nd(fid, sec) else {
         return Ok(());
     };
+    if !quorix_index::mapping::geo_point::is_valid_lat(query.point.lat) {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!(
+                "failed to create query: invalid latitude {}; must be between -90.0 and 90.0",
+                quorix_painless::stdlib_math::java_double_to_string(query.point.lat)
+            ),
+        });
+    }
+    if !quorix_index::mapping::geo_point::is_valid_lon(query.point.lon) {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!(
+                "failed to create query: invalid longitude {}; must be between -180.0 and 180.0",
+                quorix_painless::stdlib_math::java_double_to_string(query.point.lon)
+            ),
+        });
+    }
+    if matches!(
+        nd.key_kind(),
+        BkdNdKeyKind::GeoShape | BkdNdKeyKind::GeoShapeTri
+    ) {
+        let circle = ShapeSpec::of(vec![Part::Circle {
+            center: (query.point.lon, query.point.lat),
+            radius: query.distance_meters,
+        }]);
+        return eval_shape_window(
+            segment,
+            &query.field,
+            &circle,
+            SpatialRelation::Intersects,
+            false,
+            base_doc,
+            sec,
+            out_mask,
+        );
+    }
     if nd.key_kind() != BkdNdKeyKind::GeoPoint {
         return Ok(());
     }
@@ -926,42 +963,41 @@ pub fn eval_geo_polygon_window(
         exterior: ring,
         holes: Vec::new(),
     };
-    let split_polys = split_polygon_dateline(&poly);
     let mut raw = [0u64; MICRO_BATCH_WORDS];
 
-    for sp in &split_polys {
-        let (min_x, min_y, max_x, max_y) = ring_bbox(&sp.exterior);
-        let q_min0 = quantize_lat(min_y.clamp(MIN_LATITUDE, MAX_LATITUDE)).unwrap_or(0);
-        let q_max0 = quantize_lat(max_y.clamp(MIN_LATITUDE, MAX_LATITUDE)).unwrap_or(u32::MAX);
-        let q_min1 = quantize_lon(min_x.clamp(MIN_LONGITUDE, MAX_LONGITUDE)).unwrap_or(0);
-        let q_max1 = quantize_lon(max_x.clamp(MIN_LONGITUDE, MAX_LONGITUDE)).unwrap_or(u32::MAX);
+    // Lucene `LatLonPoint.newPolygonQuery` keeps vertex longitudes in `[-180, 180]` rather than
+    // unwrapping across the dateline.
+    let (min_x, min_y, max_x, max_y) = ring_bbox(&poly.exterior);
+    let q_min0 = quantize_lat(min_y.clamp(MIN_LATITUDE, MAX_LATITUDE)).unwrap_or(0);
+    let q_max0 = quantize_lat(max_y.clamp(MIN_LATITUDE, MAX_LATITUDE)).unwrap_or(u32::MAX);
+    let q_min1 = quantize_lon(min_x.clamp(MIN_LONGITUDE, MAX_LONGITUDE)).unwrap_or(0);
+    let q_max1 = quantize_lon(max_x.clamp(MIN_LONGITUDE, MAX_LONGITUDE)).unwrap_or(u32::MAX);
 
-        nd.intersect_query_window_1024(
-            base_doc,
-            |min_b, max_b| {
-                let c_min0 = read_u32_be(min_b, 0);
-                let c_min1 = read_u32_be(min_b, 4);
-                let c_max0 = read_u32_be(max_b, 0);
-                let c_max1 = read_u32_be(max_b, 4);
-                if c_max0 < q_min0 || c_min0 > q_max0 || c_max1 < q_min1 || c_min1 > q_max1 {
-                    PointRelation::CellOutsideQuery
-                } else {
-                    PointRelation::CellCrossesQuery
-                }
-            },
-            |key| {
-                let lat = dequantize_lat(read_u32_be(key, 0));
-                let lon = dequantize_lon(read_u32_be(key, 4));
-                point_in_polygon(Coord2D::new(lon, lat), sp)
-            },
-            &mut raw,
-        )
-        .map(|_| ())
-        .map_err(|e| QuorixError::StorageCorruption {
-            reason: e.to_string(),
-            caused_by: None,
-        })?;
-    }
+    nd.intersect_query_window_1024(
+        base_doc,
+        |min_b, max_b| {
+            let c_min0 = read_u32_be(min_b, 0);
+            let c_min1 = read_u32_be(min_b, 4);
+            let c_max0 = read_u32_be(max_b, 0);
+            let c_max1 = read_u32_be(max_b, 4);
+            if c_max0 < q_min0 || c_min0 > q_max0 || c_max1 < q_min1 || c_min1 > q_max1 {
+                PointRelation::CellOutsideQuery
+            } else {
+                PointRelation::CellCrossesQuery
+            }
+        },
+        |key| {
+            let lat = dequantize_lat(read_u32_be(key, 0));
+            let lon = dequantize_lon(read_u32_be(key, 4));
+            point_in_polygon(Coord2D::new(lon, lat), &poly)
+        },
+        &mut raw,
+    )
+    .map(|_| ())
+    .map_err(|e| QuorixError::StorageCorruption {
+        reason: e.to_string(),
+        caused_by: None,
+    })?;
 
     or_raw_into_mask(&raw, out_mask);
     Ok(())

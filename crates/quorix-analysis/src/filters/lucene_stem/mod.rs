@@ -15,7 +15,9 @@ mod snowball;
 
 pub use arabic::{arabic_stem, persian_stem};
 pub use brazilian::brazilian_stem;
-pub use galician::{galician_stem, portuguese_minimal_stem, portuguese_rslp_stem};
+pub use galician::{
+    galician_minimal_stem, galician_stem, portuguese_minimal_stem, portuguese_rslp_stem,
+};
 pub use greek::{greek_lowercase, greek_stem};
 pub use indic::{bengali_normalize, bengali_stem, hindi_normalize, hindi_stem};
 pub use indic_normalizer::indic_normalize;

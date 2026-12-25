@@ -617,11 +617,6 @@ impl<F> CoreHttpHandler<F> {
         let refresh = RefreshPolicy::parse(ctx.query.extra.get("refresh").map(String::as_str))?;
         let require_alias = param_bool(&ctx.query.extra, "require_alias", false)?;
         let wait_for_active_shards = ctx.query.extra.get("wait_for_active_shards").cloned();
-        if ctx.query.extra.contains_key("batch_size") {
-            return Err(QuorixError::IllegalArgument {
-                reason: "request [/_bulk] contains unrecognized parameter: [batch_size]".to_owned(),
-            });
-        }
         let timeout = request_timeout(&ctx.query.extra)?;
         let payload = ctx.effective_body.clone();
         if payload.trim_ascii().is_empty() {
@@ -1216,75 +1211,6 @@ fn normalize_sort_values_and_order(
             }
         }
     }
-}
-
-fn validate_search_params(params: &BTreeMap<String, String>) -> QuorixResult<()> {
-    const ALLOWED: &[&str] = &[
-        "_source",
-        "_source_includes",
-        "_source_excludes",
-        "_source_include",
-        "_source_exclude",
-        "from",
-        "size",
-        "q",
-        "df",
-        "default_operator",
-        "sort",
-        "track_total_hits",
-        "track_scores",
-        "explain",
-        "timeout",
-        "terminate_after",
-        "stored_fields",
-        "docvalue_fields",
-        "search_pipeline",
-        "verbose_pipeline",
-        "profile",
-        "scroll",
-        "keep_alive",
-        "ignore_unavailable",
-        "allow_no_indices",
-        "expand_wildcards",
-        "typed_keys",
-        "preference",
-        "search_type",
-        "request_cache",
-        "batched_reduce_size",
-        "max_concurrent_shard_requests",
-        "max_concurrent_searches",
-        "pre_filter_shard_size",
-        "rest_total_hits_as_int",
-        "allow_partial_search_results",
-        "include_named_queries_score",
-        "seq_no_primary_term",
-        "version",
-        "routing",
-        "fields",
-        "suggest_field",
-        "suggest_size",
-        "suggest_text",
-        "suggest_mode",
-        "lenient",
-        "analyze_wildcard",
-        "analyzer",
-        "minimum_should_match",
-        "allow_leading_wildcard",
-        "rewrite",
-        "search_after",
-        "wlm_group",
-        "query_group",
-        "wlm_cpu",
-        "wlm_memory",
-    ];
-    for key in params.keys() {
-        if !ALLOWED.contains(&key.as_str()) {
-            return Err(QuorixError::IllegalArgument {
-                reason: format!("contains unrecognized parameter: [{key}]"),
-            });
-        }
-    }
-    Ok(())
 }
 
 /// Whether `typed_keys` was requested (`?typed_keys` or `?typed_keys=true`).
@@ -2579,7 +2505,6 @@ pub(crate) fn precheck_search(
     body: &[u8],
     params: &BTreeMap<String, String>,
 ) -> QuorixResult<bool> {
-    validate_search_params(params)?;
     let rewritten_body = rewrite_stored_scripts_in_body(body, &|id| {
         engine
             .get_stored_script(id)
@@ -2606,7 +2531,6 @@ pub(crate) fn run_search(
     out: &mut Vec<u8>,
     status: Option<u16>,
 ) -> QuorixResult<()> {
-    validate_search_params(params)?;
     let ignore = param_bool(params, "ignore_unavailable", false)?;
     let allow = param_bool(params, "allow_no_indices", true)?;
     let dated = match expr {

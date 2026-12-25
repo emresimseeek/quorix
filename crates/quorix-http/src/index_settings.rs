@@ -145,7 +145,6 @@ const KNOWN: &[(&str, bool)] = &[
     ("index.pluggable.dataformat", false),
     ("index.pluggable.dataformat.enabled", false),
     ("index.priority", true),
-    ("index.provided_name", false),
     ("index.queries.cache.enabled", false),
     ("index.queries.cache.everything", false),
     ("index.query.default_field", true),
@@ -288,7 +287,6 @@ const PRIVATE: &[&str] = &[
     "index.uuid",
     "index.creation_date",
     "index.creation_date_string",
-    "index.provided_name",
     "index.history.uuid",
     "index.version.created",
     "index.version.created_string",
@@ -310,34 +308,6 @@ const FINAL: &[&str] = &[
     "index.sort.order",
     "index.sort.mode",
     "index.sort.missing",
-];
-
-/// Integer settings with their lower bound; values are 32-bit like in OpenSearch.
-const INT_MIN: &[(&str, i64)] = &[
-    ("index.number_of_shards", 1),
-    ("index.number_of_replicas", 0),
-    ("index.max_result_window", 1),
-    ("index.max_inner_result_window", 1),
-    ("index.max_rescore_window", 1),
-    ("index.max_script_fields", 0),
-    ("index.max_docvalue_fields_search", 0),
-    ("index.max_ngram_diff", 0),
-    ("index.max_shingle_diff", 0),
-    ("index.max_terms_count", 1),
-    ("index.max_regex_length", 1),
-    ("index.max_adjacency_matrix_filters", 2),
-    ("index.highlight.max_analyzed_offset", 1),
-    ("index.analyze.max_token_count", 1),
-    ("index.mapping.field_name_length.limit", 1),
-    ("index.mapping.total_fields.limit", 0),
-    ("index.mapping.depth.limit", 1),
-    ("index.mapping.nested_fields.limit", 0),
-    ("index.mapping.nested_objects.limit", 0),
-    ("index.query.max_nested_depth", 1),
-    ("index.max_slices_per_scroll", 1),
-    ("index.max_slices_per_pit", 1),
-    ("index.max_refresh_listeners", 0),
-    ("index.routing_partition_size", 1),
 ];
 
 /// Settings whose value is a list.
@@ -505,86 +475,10 @@ pub(crate) fn unknown_setting(key: &str) -> QuorixError {
     QuorixError::IllegalArgument { reason }
 }
 
-/// Whether the value of the setting is a boolean.
-fn is_boolean(key: &str) -> bool {
-    const BOOLEANS: &[&str] = &[
-        "index.hidden",
-        "index.read_only",
-        "index.read_only_allow_delete",
-        "index.mapping.coerce",
-        "index.mapping.ignore_malformed",
-        "index.merge.scheduler.auto_throttle",
-        "index.query.parse.allow_unmapped_fields",
-        "index.query_string.lenient",
-        "index.load_fixed_bitset_filters_eagerly",
-        "index.optimize_auto_generated_id",
-        "index.translog.read_forward",
-        "index.verified_before_close",
-        "index.search.throttled",
-        "index.requests.cache.enable",
-        "index.queries.cache.everything",
-        "index.indexing.slowlog.reformat",
-    ];
-    BOOLEANS.contains(&key)
-        || key.starts_with("index.blocks.")
-        || key.ends_with(".enabled")
-            && !key.starts_with("index.analysis.")
-            && !key.starts_with("index.similarity.")
-            && !key.starts_with("index.routing.")
-            && !key.starts_with("index.plugins.")
-            && !key.starts_with("index.opendistro.")
-            && !key.starts_with("index.ingestion_source.")
-}
-
-/// Settings that take one of a fixed set of values.
-const ENUM_VALUES: &[(&str, &[&str])] = &[
-    (
-        "index.search.concurrent_segment_search.mode",
-        &["all", "none", "auto"],
-    ),
-    (
-        "index.search.concurrent_segment_search.partition_strategy",
-        &["segment", "balanced", "force"],
-    ),
-];
-
 /// Checks a value like the setting of OpenSearch parses it.
 pub(crate) fn validate_value(key: &str, value: &str) -> QuorixResult<()> {
     let key = full_key(key);
-    if is_boolean(&key) && !matches!(value, "true" | "false" | "null") {
-        return Err(QuorixError::IllegalArgument {
-            reason: format!(
-                "Failed to parse value [{value}] as only [true] or [false] are allowed."
-            ),
-        });
-    }
-    if let Some((_, allowed)) = ENUM_VALUES.iter().find(|(k, _)| *k == key) {
-        if !allowed.contains(&value) {
-            return Err(QuorixError::IllegalArgument {
-                reason: format!("Setting value must be one of [{}]", allowed.join(", ")),
-            });
-        }
-        return Ok(());
-    }
-    let Some((_, min)) = INT_MIN.iter().find(|(k, _)| *k == key) else {
-        return Ok(());
-    };
-    let parsed = value
-        .trim_ascii()
-        .parse::<i64>()
-        .ok()
-        .filter(|v| i32::try_from(*v).is_ok());
-    let Some(parsed) = parsed else {
-        return Err(QuorixError::IllegalArgument {
-            reason: format!("Failed to parse value [{value}] for setting [{key}]"),
-        });
-    };
-    if parsed < *min {
-        return Err(QuorixError::IllegalArgument {
-            reason: format!("Failed to parse value [{value}] for setting [{key}] must be >= {min}"),
-        });
-    }
-    Ok(())
+    crate::setting_values::validate_value(&key, value)
 }
 
 /// Reads a list value kept in the settings: a JSON array, or a comma separated text.
@@ -660,15 +554,46 @@ pub(crate) fn validate_template_settings(settings: Option<&serde_json::Value>) -
     let Some(object) = settings.and_then(serde_json::Value::as_object) else {
         return Ok(());
     };
-    for (key, value) in flatten_settings(object) {
+    let flat = flatten_settings(object);
+    let codec = flat
+        .iter()
+        .find(|(k, v)| k == "index.codec" && !v.is_null())
+        .map(|(_, v)| json_text(v));
+    for (key, value) in flat {
         if !is_known(&key) {
             return Err(unknown_setting(&key));
         }
         if !value.is_null() {
-            validate_value(&key, &json_text(&value))?;
+            if let Some(rest) = key.strip_prefix("index.analysis.normalizer.")
+                && let Some((name, param)) = rest.split_once('.')
+                && param == "tokenizer"
+            {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!("Custom normalizer [{name}] cannot configure a tokenizer"),
+                });
+            }
+            crate::setting_values::validate_value_with_context(
+                &key,
+                &json_text(&value),
+                codec.as_deref(),
+                false,
+            )?;
         }
     }
     Ok(())
+}
+
+/// Keeps the settings of a stored template, snapshot, or cloned/resized index without
+/// re-validating values against current request rules.
+pub(crate) fn store_create_settings_lenient(
+    settings: &serde_json::Map<String, serde_json::Value>,
+    extra: &mut BTreeMap<String, String>,
+) {
+    for (key, value) in flatten_settings(settings) {
+        if !value.is_null() && (is_stored(&key) || keeps_at_create(&key)) {
+            extra.insert(key.clone(), canonical_value(&key, &json_text(&value)));
+        }
+    }
 }
 
 /// Validates the settings of a create request and keeps the ones the engine applies in `extra`.
@@ -676,10 +601,23 @@ pub(crate) fn store_create_settings(
     settings: &serde_json::Map<String, serde_json::Value>,
     extra: &mut BTreeMap<String, String>,
 ) -> QuorixResult<()> {
-    for (key, value) in flatten_settings(settings) {
+    let flat = flatten_settings(settings);
+    let codec = flat
+        .iter()
+        .find(|(k, v)| k == "index.codec" && !v.is_null())
+        .map(|(_, v)| json_text(v));
+    for (key, value) in flat {
         let text = json_text(&value);
         if !value.is_null() {
-            validate_value(&key, &text)?;
+            if let Some(rest) = key.strip_prefix("index.analysis.normalizer.")
+                && let Some((name, param)) = rest.split_once('.')
+                && param == "tokenizer"
+            {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!("Custom normalizer [{name}] cannot configure a tokenizer"),
+                });
+            }
+            crate::setting_values::validate_create_value(&key, &text, codec.as_deref())?;
         }
         if !value.is_null() && (is_stored(&key) || keeps_at_create(&key)) {
             extra.insert(key.clone(), canonical_value(&key, &text));

@@ -902,6 +902,8 @@ pub(crate) struct ResolvedPhraseEntry<'a> {
     norms: Option<&'a [u8]>,
     /// Set when the field does not score with BM25.
     model: Option<Box<PhraseModel>>,
+    /// True for `match_only_text`, where OpenSearch scores every phrase match as `boost`.
+    constant_score: bool,
     max_doc: u32,
 }
 
@@ -919,6 +921,9 @@ impl<'a> ResolvedPhraseEntry<'a> {
         if self.fid.is_none() || self.postings.is_none() {
             return Some(0.0);
         }
+        if self.constant_score {
+            return Some(boost.max(0.0));
+        }
         if self.model.is_some() {
             return None;
         }
@@ -932,6 +937,9 @@ impl<'a> ResolvedPhraseEntry<'a> {
     /// Score of a document with phrase frequency `freq`.
     #[inline]
     fn score(&self, boost: f32, freq: f64, norm_byte: u8) -> f32 {
+        if self.constant_score {
+            return boost;
+        }
         match &self.model {
             Some(model) => model.score(boost, freq, norm_byte),
             None => score_phrase_bm25(self.sum_idf, boost, freq, &self.norm_lut, norm_byte),
@@ -959,6 +967,7 @@ impl<'a> ResolvedPhraseEntry<'a> {
             norm_lut: Bm25NormLut([0.0; 256]),
             norms: None,
             model: None,
+            constant_score: false,
             max_doc: 0,
         }
     }
@@ -1058,6 +1067,9 @@ fn prepare_phrase_state<'a>(
     let Some(fid) = segment.field_id_by_name(field, sec) else {
         return Ok(ResolvedPhraseEntry::empty_placeholder());
     };
+    let constant_score = segment
+        .field_info(fid, sec)
+        .is_some_and(|fi| fi.field_type == "match_only_text");
     if expand_last_prefix
         && let Some(fi) = segment.field_info(fid, sec)
         && !matches!(
@@ -1269,6 +1281,7 @@ fn prepare_phrase_state<'a>(
         norm_lut,
         norms,
         model,
+        constant_score,
         max_doc: segment.effective_live_docs(sec).max_doc(),
     })
 }
@@ -1711,14 +1724,18 @@ fn eval_phrase_window_core<'a>(
         return Ok(());
     };
 
-    // Fast upper-bound rejection: for any phrase doc, BM25 score <= the phrase weight.
+    // Fast upper-bound rejection: constant `boost` for `match_only_text`, phrase weight for BM25.
     let prune_bound = if needs_score && state.model.is_none() {
         competitive_pruning.and_then(crate::exec::CompetitivePruningState::min_competitive_bound)
     } else {
         None
     };
     if let Some(bound) = prune_bound {
-        let max_weight = phrase_weight(boost, state.sum_idf);
+        let max_weight = if state.constant_score {
+            boost
+        } else {
+            phrase_weight(boost, state.sum_idf)
+        };
         if crate::exec::CompetitivePruningState::bound_can_skip(bound, max_weight, base_doc) {
             return Ok(());
         }
@@ -1730,6 +1747,7 @@ fn eval_phrase_window_core<'a>(
     // `DENSE_BITSET` slots bound every score in this window. Also rejects windows where one slot
     // has no posting at all.
     if let Some(bound) = prune_bound
+        && !state.constant_score
         && slop == 0
         && state.slots_len > 1
     {
@@ -1780,7 +1798,8 @@ fn eval_phrase_window_core<'a>(
     let mut single_slot_all_one = false;
     let mut single_slot_from_dense = false;
     let mut single_slot_from_buf = false;
-    let track_min_tf = state.slots_len > 1 && slop == 0 && prune_bound.is_some();
+    let track_min_tf =
+        state.slots_len > 1 && slop == 0 && prune_bound.is_some() && !state.constant_score;
     let min_tfs_known_one = track_min_tf && state.has_single_term_tf_one_slot;
     let need_min_tf = track_min_tf && !min_tfs_known_one;
     let mut min_tfs_initialized = false;
@@ -2019,6 +2038,12 @@ fn eval_phrase_window_core<'a>(
     if state.slots_len == 1 {
         *out_mask = candidates;
         if needs_score {
+            if state.constant_score {
+                if boost != 0.0 {
+                    out_scores.add_assign_const_masked(&candidates, boost);
+                }
+                return Ok(());
+            }
             let norms = state.norms;
             if let Some(ref term_scorers) = state.single_slot_term_idfs {
                 // MultiPhraseQuery with a single position rewrites to a BooleanQuery of SHOULD

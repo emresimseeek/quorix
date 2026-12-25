@@ -63,9 +63,9 @@ pub use schema::{
     FIELD_META_SEARCH_QUOTE_ANALYZER, apply_normalizer_filters, field_date_format,
     field_max_shingle_size, field_normalizer, field_normalizer_filters, field_search_analyzer,
     field_search_quote_analyzer, field_term_vector, mapping_with_normalizer_filters,
-    normalize_keyword_query_value, parse_create_index_mapping, parse_mapping_body,
-    parse_put_mapping_delta, render_index_mapping_response, render_mapping_json,
-    validate_template_mapping_dates,
+    normalize_keyword_query_value, parse_create_index_mapping, parse_create_index_mapping_lenient,
+    parse_mapping_body, parse_put_mapping_delta, render_index_mapping_response,
+    render_mapping_json, validate_template_mapping_dates,
 };
 pub use text_params::{
     FAST_PHRASE_SUFFIX, FIELD_META_PARAMS, FieldParams, FreqFilter, INDEX_PREFIX_SUFFIX,

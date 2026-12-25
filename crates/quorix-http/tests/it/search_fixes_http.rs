@@ -688,3 +688,194 @@ async fn hdr_percentiles_across_multiple_indices() {
     assert_eq!(values["99.0"], json!(103.4921875), "{v}");
     n.shutdown().await;
 }
+
+/// Exact OpenSearch 3.10.1 scores for `function_score`, `match_only_text` phrases,
+/// `combined_fields` with missing fields, and `parent_id` with multiple parents (#93).
+#[tokio::test(flavor = "multi_thread")]
+async fn scores_match_opensearch_93() {
+    let n = node().await;
+    put(
+        &n,
+        "s93",
+        json!({
+            "settings": {"number_of_shards": 1, "number_of_replicas": 0},
+            "mappings": {
+                "properties": {
+                    "a": {"type": "text"},
+                    "b": {"type": "text"},
+                    "m": {"type": "match_only_text"},
+                    "n": {"type": "integer"},
+                    "j": {"type": "join", "relations": {"p": "c"}}
+                }
+            }
+        }),
+    )
+    .await;
+    let docs = [
+        (
+            "p1",
+            json!({"a": "quick brown fox", "b": "lazy dog", "m": "quick brown fox", "n": 1, "j": "p"}),
+        ),
+        (
+            "p2",
+            json!({"a": "quick quick dog", "m": "brown fox quick brown", "n": 5, "j": "p"}),
+        ),
+        (
+            "d3",
+            json!({"b": "brown fox jumps over the lazy dog", "n": 3, "m": "fox"}),
+        ),
+        ("d4", json!({"a": "dog", "b": "quick", "n": 9})),
+        ("c1", json!({"n": 2, "j": {"name": "c", "parent": "p1"}})),
+    ];
+    for (id, doc) in docs {
+        let (status, reply) = n
+            .call(
+                "PUT",
+                &format!("/s93/_doc/{id}?routing=1"),
+                &doc.to_string(),
+            )
+            .await;
+        assert!(
+            status == StatusCode::OK || status == StatusCode::CREATED,
+            "{id}: {reply}"
+        );
+    }
+    let (status, _) = n.call("POST", "/s93/_refresh", "").await;
+    assert_eq!(status, StatusCode::OK);
+
+    type ScoreCase = (&'static str, Value, &'static [(&'static str, f64)]);
+    let cases: &[ScoreCase] = &[
+        (
+            "fs_avg_replace",
+            json!({"query": {"function_score": {
+                "query": {"match": {"a": "quick"}},
+                "score_mode": "avg",
+                "boost_mode": "replace",
+                "functions": [
+                    {"filter": {"range": {"n": {"gte": 3}}}, "weight": 2},
+                    {"field_value_factor": {"field": "n"}, "weight": 3}
+                ]
+            }}}),
+            &[("p2", 3.4), ("p1", 1.0)],
+        ),
+        (
+            "fs_none_replace",
+            json!({"query": {"function_score": {
+                "query": {"match": {"a": "quick"}},
+                "boost_mode": "replace",
+                "functions": [{"filter": {"term": {"n": 1000}}, "weight": 2}]
+            }}}),
+            &[("p1", 1.0), ("p2", 1.0)],
+        ),
+        (
+            "fs_none_sum",
+            json!({"query": {"function_score": {
+                "query": {"match": {"a": "quick"}},
+                "boost_mode": "sum",
+                "functions": [{"filter": {"term": {"n": 1000}}, "weight": 2}]
+            }}}),
+            &[("p2", 1.271_902_9), ("p1", 1.191_280_6)],
+        ),
+        (
+            "fs_zero_w_sum",
+            json!({"query": {"function_score": {
+                "query": {"match": {"a": "quick"}},
+                "score_mode": "sum",
+                "boost_mode": "replace",
+                "functions": [{"filter": {"range": {"n": {"gte": 0}}}, "weight": 0}]
+            }}}),
+            &[("p1", 1.0), ("p2", 1.0)],
+        ),
+        (
+            "fs_zero_w_avg",
+            json!({"query": {"function_score": {
+                "query": {"match": {"a": "quick"}},
+                "score_mode": "avg",
+                "boost_mode": "replace",
+                "functions": [{"filter": {"range": {"n": {"gte": 0}}}, "weight": 0}]
+            }}}),
+            &[("p1", 1.0), ("p2", 1.0)],
+        ),
+        (
+            "fs_fvf_log",
+            json!({"query": {"function_score": {
+                "query": {"match": {"a": "quick"}},
+                "field_value_factor": {"field": "n", "modifier": "log1p", "factor": 1.2}
+            }}}),
+            &[("p2", 0.229_784_62), ("p1", 0.065_498_8)],
+        ),
+        (
+            "fs_gauss",
+            json!({"query": {"function_score": {
+                "query": {"match": {"a": "quick"}},
+                "gauss": {"n": {"origin": 1, "scale": 3}}
+            }}}),
+            &[("p1", 0.191_280_54), ("p2", 0.079_295_665)],
+        ),
+        (
+            "mo_phrase",
+            json!({"query": {"match_phrase": {"m": {"query": "quick brown", "boost": 2.5}}}}),
+            &[("p1", 2.5), ("p2", 2.5)],
+        ),
+        (
+            "mo_phrase_prefix",
+            json!({"query": {"match_phrase_prefix": {"m": {"query": "quick br", "boost": 1.5}}}}),
+            &[("p1", 1.5), ("p2", 1.5)],
+        ),
+        (
+            "mo_qs_phrase",
+            json!({"query": {"query_string": {"query": "m:\"quick brown\"^1.75"}}}),
+            &[("p1", 1.75), ("p2", 1.75)],
+        ),
+        (
+            "combined",
+            json!({"query": {"combined_fields": {"query": "quick dog", "fields": ["a", "b"]}}}),
+            &[
+                ("p2", 0.603_133_44),
+                ("d4", 0.581_095_4),
+                ("p1", 0.448_879_84),
+                ("d3", 0.194_879_53),
+            ],
+        ),
+        (
+            "combined_boost",
+            json!({"query": {"combined_fields": {"query": "quick dog", "fields": ["a^2", "b"]}}}),
+            &[
+                ("p2", 0.693_861_2),
+                ("d4", 0.643_425_94),
+                ("p1", 0.507_390_26),
+                ("d3", 0.225_151_43),
+            ],
+        ),
+        (
+            "parent_id",
+            json!({"query": {"parent_id": {"type": "c", "id": "p1"}}}),
+            &[("c1", 0.213_638_01)],
+        ),
+        (
+            "parent_id_boost",
+            json!({"query": {"parent_id": {"type": "c", "id": "p1", "boost": 2.0}}}),
+            &[("c1", 0.427_276_02)],
+        ),
+    ];
+
+    for (name, body, expected) in cases {
+        let (status, v) = search(&n, "s93", body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{name}: {v}");
+        let got: Vec<(&str, f64)> = v["hits"]["hits"]
+            .as_array()
+            .expect("hits")
+            .iter()
+            .map(|h| (h["_id"].as_str().unwrap(), h["_score"].as_f64().unwrap()))
+            .collect();
+        assert_eq!(got.len(), expected.len(), "{name}: {got:?}");
+        for ((gid, gs), (eid, es)) in got.iter().zip(expected.iter()) {
+            assert_eq!(gid, eid, "{name}: {got:?}");
+            assert!(
+                (gs - es).abs() < 1e-6,
+                "{name} doc {gid}: got {gs}, want {es}"
+            );
+        }
+    }
+    n.shutdown().await;
+}

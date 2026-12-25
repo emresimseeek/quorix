@@ -57,7 +57,7 @@ impl CaseLanguage {
             Ok(Self::Irish)
         } else {
             Err(QuorixError::IllegalArgument {
-                reason: format!("language [{s}] not supported for lowercase filter"),
+                reason: format!("language [{s}] not support for lower case"),
             })
         }
     }

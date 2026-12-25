@@ -10,9 +10,7 @@ use pulp::{Arch, Simd, WithSimd};
 use quorix_common::{QuorixResult, SecurityContext};
 use quorix_index::{ColumnKind, ScopedDocValues, SegmentReader};
 
-use crate::batch::{
-    MICRO_BATCH_DOCS, MICRO_BATCH_WORDS, ScoreBuffer, SelectionMask, default_simd_arch,
-};
+use crate::batch::{MICRO_BATCH_DOCS, MICRO_BATCH_WORDS, ScoreBuffer, SelectionMask};
 use crate::dsl::{
     BoostMode, DecayFunction, DecayKind, FieldValueFactorFunction, FieldValueFactorModifier,
     MultiValueMode, RandomScoreFunction, ScoreMode,
@@ -59,8 +57,8 @@ pub fn apply_fvf_modifier(v: f64, modifier: FieldValueFactorModifier) -> f64 {
         FieldValueFactorModifier::Log1p => (v + 1.0).log10(),
         FieldValueFactorModifier::Log2p => (v + 2.0).log10(),
         FieldValueFactorModifier::Ln => v.ln(),
-        FieldValueFactorModifier::Ln1p => (v + 1.0).ln(),
-        FieldValueFactorModifier::Ln2p => (v + 2.0).ln(),
+        FieldValueFactorModifier::Ln1p => v.ln_1p(),
+        FieldValueFactorModifier::Ln2p => (v + 1.0).ln_1p(),
         FieldValueFactorModifier::Square => v * v,
         FieldValueFactorModifier::Sqrt => v.sqrt(),
         FieldValueFactorModifier::Reciprocal => 1.0 / v,
@@ -94,12 +92,14 @@ pub fn eval_decay_score(
     let safe_decay = decay.clamp(1e-12, 1.0 - 1e-12);
     let score = match kind {
         DecayKind::Gauss => {
-            let sigma_sq = -(scale * scale) / (2.0 * safe_decay.ln());
-            (-0.5 * d * d / sigma_sq).exp()
+            // Match OpenSearch GaussScoreFunction operation order in f64.
+            let processed_scale = 0.5 * scale.powi(2) / safe_decay.ln();
+            (0.5 * d.powi(2) / processed_scale).exp()
         }
         DecayKind::Exp => {
-            let lambda = safe_decay.ln() / scale;
-            (lambda * d).exp()
+            // Match OpenSearch ExponentialDecayScoreFunction operation order in f64.
+            let processed_scale = safe_decay.ln() / scale;
+            (processed_scale * d).exp()
         }
         DecayKind::Linear => {
             let s = scale / (1.0 - safe_decay);
@@ -109,25 +109,36 @@ pub fn eval_decay_score(
     if score.is_finite() { score } else { 0.0 }
 }
 
+/// Combines `query_score` and `fn_score` in `f64` according to `boost_mode`, narrowing once to
+/// `f32` to match OpenSearch 3.10.1 `CombineFunction`.
+#[inline]
+#[must_use]
+pub fn combine_boost_mode_f64(query_score: f64, fn_score: f64, boost_mode: BoostMode) -> f32 {
+    let combined = match boost_mode {
+        BoostMode::Multiply => query_score * fn_score,
+        BoostMode::Replace => fn_score,
+        BoostMode::Sum => query_score + fn_score,
+        BoostMode::Avg => (fn_score + query_score) / 2.0,
+        BoostMode::Max => query_score.max(fn_score),
+        BoostMode::Min => query_score.min(fn_score),
+    };
+    combined as f32
+}
+
 /// Combines `query_score` and `fn_score` according to `boost_mode`.
 #[inline]
 #[must_use]
 pub fn combine_boost_mode(query_score: f32, fn_score: f32, boost_mode: BoostMode) -> f32 {
-    match boost_mode {
-        BoostMode::Multiply => query_score * fn_score,
-        BoostMode::Replace => fn_score,
-        BoostMode::Sum => query_score + fn_score,
-        BoostMode::Avg => (query_score + fn_score) * 0.5,
-        BoostMode::Max => query_score.max(fn_score),
-        BoostMode::Min => query_score.min(fn_score),
-    }
+    combine_boost_mode_f64(f64::from(query_score), f64::from(fn_score), boost_mode)
 }
 
-/// Combines a sequence of matching function scores for a single document using `score_mode`.
+/// Combines a sequence of matching function scores for a single document using `score_mode` in
+/// `f64`, matching OpenSearch 3.10.1 `FunctionScoreQuery.FunctionFactorScorer.computeScore`.
 #[derive(Debug, Clone, Copy)]
 pub struct ScoreModeAccum {
     mode: ScoreMode,
-    acc: f32,
+    acc: f64,
+    weight_sum: f64,
     count: u32,
 }
 
@@ -139,32 +150,71 @@ impl ScoreModeAccum {
         let init = match mode {
             ScoreMode::Multiply => 1.0,
             ScoreMode::Sum | ScoreMode::Avg | ScoreMode::First => 0.0,
-            ScoreMode::Max => f32::NEG_INFINITY,
-            ScoreMode::Min => f32::INFINITY,
+            ScoreMode::Max => f64::NEG_INFINITY,
+            ScoreMode::Min => f64::INFINITY,
         };
         Self {
             mode,
             acc: init,
+            weight_sum: 0.0,
             count: 0,
         }
     }
 
-    /// Incorporates one matching function score into the accumulator.
+    /// Incorporates one matching weighted function score and its weight in `f64`.
     #[inline]
-    pub fn push(&mut self, score: f32) {
+    pub fn push_weighted(&mut self, weighted_score: f64, weight: f64) {
         if self.count == 0 {
-            self.acc = score;
+            self.acc = weighted_score;
+            self.weight_sum = weight;
             self.count = 1;
             return;
         }
         self.count += 1;
+        self.weight_sum += weight;
         match self.mode {
-            ScoreMode::Multiply => self.acc *= score,
-            ScoreMode::Sum | ScoreMode::Avg => self.acc += score,
+            ScoreMode::Multiply => self.acc *= weighted_score,
+            ScoreMode::Sum | ScoreMode::Avg => self.acc += weighted_score,
             ScoreMode::First => {} // Keep first matching score.
-            ScoreMode::Max => self.acc = self.acc.max(score),
-            ScoreMode::Min => self.acc = self.acc.min(score),
+            ScoreMode::Max => self.acc = self.acc.max(weighted_score),
+            ScoreMode::Min => self.acc = self.acc.min(weighted_score),
         }
+    }
+
+    /// Incorporates one matching function score with implicit weight `1.0`.
+    #[inline]
+    pub fn push(&mut self, score: f32) {
+        self.push_weighted(f64::from(score), 1.0);
+    }
+
+    /// Returns the combined function factor in `f64` matching OpenSearch 3.10.1:
+    /// - When no function matched, returns `1.0` in every score mode.
+    /// - For `sum` and `avg`, when total matched weight is `0.0`, returns `1.0`.
+    /// - For `avg`, divides the weighted sum by the sum of matched function weights.
+    #[inline]
+    #[must_use]
+    pub fn finish_f64(self) -> f64 {
+        if self.count == 0 {
+            return 1.0;
+        }
+        let val = match self.mode {
+            ScoreMode::Sum => {
+                if self.weight_sum != 0.0 {
+                    self.acc
+                } else {
+                    1.0
+                }
+            }
+            ScoreMode::Avg => {
+                if self.weight_sum != 0.0 {
+                    self.acc / self.weight_sum
+                } else {
+                    1.0
+                }
+            }
+            ScoreMode::Multiply | ScoreMode::First | ScoreMode::Max | ScoreMode::Min => self.acc,
+        };
+        if val.is_finite() { val } else { 0.0 }
     }
 
     /// Returns `Some(combined_score)` if at least one function matched, else `None`.
@@ -174,34 +224,32 @@ impl ScoreModeAccum {
         if self.count == 0 {
             return None;
         }
-        let val = match self.mode {
-            ScoreMode::Avg => self.acc / (self.count as f32),
-            _ => self.acc,
-        };
-        Some(if val.is_finite() { val } else { 0.0 })
+        Some(self.finish_f64() as f32)
     }
 }
 
-/// Evaluates `field_value_factor` over a 1024-doc window using batch Doc Values extraction
-/// and `pulp`-dispatched SIMD scaling for `FieldValueFactorModifier::None`.
+/// Evaluates `field_value_factor` over a 1024-doc window in `f64` precision.
 ///
+/// Matches OpenSearch 3.10.1 `FieldValueFactorFunction`: `boostFactor` is stored as `f32`,
+/// widened to `f64` for `value * boostFactor`, then passed to `modifier.apply`.
 /// Enforces FLS fail-closed via `segment.field_id_by_name(&fvf.field, sec)`.
-pub fn eval_fvf_window(
+pub fn eval_fvf_window_f64(
     fvf: &FieldValueFactorFunction,
     segment: &dyn SegmentReader,
     sec: &SecurityContext,
     base_doc: u32,
     active_mask: &SelectionMask,
-    out_scores: &mut ScoreBuffer,
+    out_scores: &mut [f64; MICRO_BATCH_DOCS],
 ) -> QuorixResult<()> {
+    let factor = f64::from(fvf.factor as f32);
     let default_score = match fvf.missing {
-        Some(m) => apply_fvf_modifier(fvf.factor * m, fvf.modifier) as f32,
-        None => 1.0_f32,
+        Some(m) => apply_fvf_modifier(m * factor, fvf.modifier),
+        None => 1.0_f64,
     };
 
     // Initialize all active slots to default/missing score first.
     active_mask.for_each_active(|rel| {
-        out_scores.0[rel as usize] = default_score;
+        out_scores[rel as usize] = default_score;
     });
 
     // FLS check: returns None if field is absent OR denied by SecurityContext.
@@ -302,40 +350,47 @@ pub fn eval_fvf_window(
         return Ok(());
     }
 
-    if fvf.modifier == FieldValueFactorModifier::None {
-        // Fast vectorized SIMD path for `factor * val` over the full 1024-doc window.
-        let mut scaled = [0.0_f32; MICRO_BATCH_DOCS];
-        let arch = default_simd_arch();
-        scale_f64_to_f32_simd(arch, &vals_f64, fvf.factor as f32, &mut scaled);
-        presence_mask.for_each_active(|rel| {
-            let s = scaled[rel as usize];
-            out_scores.0[rel as usize] = if s.is_finite() { s } else { 0.0 };
-        });
-    } else {
-        presence_mask.for_each_active(|rel| {
-            let idx = rel as usize;
-            let raw = apply_fvf_modifier(fvf.factor * vals_f64[idx], fvf.modifier);
-            out_scores.0[idx] = raw as f32;
-        });
-    }
+    presence_mask.for_each_active(|rel| {
+        let idx = rel as usize;
+        let raw = apply_fvf_modifier(vals_f64[idx] * factor, fvf.modifier);
+        out_scores[idx] = raw;
+    });
 
     Ok(())
 }
 
-/// Evaluates `gauss`, `exp`, or `linear` decay over a 1024-doc window using batch Doc Values.
-///
-/// Enforces FLS fail-closed via `segment.field_id_by_name(&decay.field, sec)`.
-/// Missing values (or FLS-denied fields) receive neutral score `1.0` matching OpenSearch 3.10.1.
-pub fn eval_decay_window(
-    decay: &DecayFunction,
+/// Evaluates `field_value_factor` over a 1024-doc window and narrows results to `f32`.
+pub fn eval_fvf_window(
+    fvf: &FieldValueFactorFunction,
     segment: &dyn SegmentReader,
     sec: &SecurityContext,
     base_doc: u32,
     active_mask: &SelectionMask,
     out_scores: &mut ScoreBuffer,
 ) -> QuorixResult<()> {
+    let mut wide = [0.0_f64; MICRO_BATCH_DOCS];
+    eval_fvf_window_f64(fvf, segment, sec, base_doc, active_mask, &mut wide)?;
     active_mask.for_each_active(|rel| {
-        out_scores.0[rel as usize] = 1.0_f32;
+        let idx = rel as usize;
+        out_scores.0[idx] = wide[idx] as f32;
+    });
+    Ok(())
+}
+
+/// Evaluates `gauss`, `exp`, or `linear` decay over a 1024-doc window in `f64` precision.
+///
+/// Enforces FLS fail-closed via `segment.field_id_by_name(&decay.field, sec)`.
+/// Missing values (or FLS-denied fields) receive neutral score `1.0` matching OpenSearch 3.10.1.
+pub fn eval_decay_window_f64(
+    decay: &DecayFunction,
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    out_scores: &mut [f64; MICRO_BATCH_DOCS],
+) -> QuorixResult<()> {
+    active_mask.for_each_active(|rel| {
+        out_scores[rel as usize] = 1.0_f64;
     });
 
     // FLS check: returns None if field is absent OR denied by SecurityContext.
@@ -362,9 +417,8 @@ pub fn eval_decay_window(
             });
             if let Some(dist) = reduce_raw_distances(distances, decay.multi_value_mode) {
                 let rel = (doc_id - base_doc) as usize;
-                out_scores.0[rel] =
-                    eval_decay_score(dist, decay.kind, decay.scale, decay.offset, decay.decay)
-                        as f32;
+                out_scores[rel] =
+                    eval_decay_score(dist, decay.kind, decay.scale, decay.offset, decay.decay);
             }
         })?;
         return Ok(());
@@ -377,9 +431,8 @@ pub fn eval_decay_window(
                     reduce_distances(vs.iter().copied(), decay.origin, decay.multi_value_mode)
                 {
                     let rel = (doc_id - base_doc) as usize;
-                    out_scores.0[rel] =
-                        eval_decay_score(dist, decay.kind, decay.scale, decay.offset, decay.decay)
-                            as f32;
+                    out_scores[rel] =
+                        eval_decay_score(dist, decay.kind, decay.scale, decay.offset, decay.decay);
                 }
             })?;
         }
@@ -391,9 +444,8 @@ pub fn eval_decay_window(
                     decay.multi_value_mode,
                 ) {
                     let rel = (doc_id - base_doc) as usize;
-                    out_scores.0[rel] =
-                        eval_decay_score(dist, decay.kind, decay.scale, decay.offset, decay.decay)
-                            as f32;
+                    out_scores[rel] =
+                        eval_decay_score(dist, decay.kind, decay.scale, decay.offset, decay.decay);
                 }
             })?;
         }
@@ -405,15 +457,32 @@ pub fn eval_decay_window(
                     decay.multi_value_mode,
                 ) {
                     let rel = (doc_id - base_doc) as usize;
-                    out_scores.0[rel] =
-                        eval_decay_score(dist, decay.kind, decay.scale, decay.offset, decay.decay)
-                            as f32;
+                    out_scores[rel] =
+                        eval_decay_score(dist, decay.kind, decay.scale, decay.offset, decay.decay);
                 }
             })?;
         }
         ColumnKind::Boolean | ColumnKind::SortedKeyword => {}
     }
 
+    Ok(())
+}
+
+/// Evaluates `gauss`, `exp`, or `linear` decay over a 1024-doc window and narrows to `f32`.
+pub fn eval_decay_window(
+    decay: &DecayFunction,
+    segment: &dyn SegmentReader,
+    sec: &SecurityContext,
+    base_doc: u32,
+    active_mask: &SelectionMask,
+    out_scores: &mut ScoreBuffer,
+) -> QuorixResult<()> {
+    let mut wide = [0.0_f64; MICRO_BATCH_DOCS];
+    eval_decay_window_f64(decay, segment, sec, base_doc, active_mask, &mut wide)?;
+    active_mask.for_each_active(|rel| {
+        let idx = rel as usize;
+        out_scores.0[idx] = wide[idx] as f32;
+    });
     Ok(())
 }
 
@@ -674,5 +743,82 @@ mod random_score_tests {
         let salted = random_score_salted_seed(Some(3), name_hash << 10);
         let score = random_score_of_bytes(salted, b"66");
         assert!((score - 0.991_331_64).abs() < 1e-7, "{score}");
+    }
+
+    #[test]
+    fn score_mode_avg_uses_weight_sum() {
+        let mut acc = ScoreModeAccum::new(ScoreMode::Avg);
+        acc.push_weighted(2.0, 2.0);
+        acc.push_weighted(5.0 * 3.0, 3.0);
+        assert_eq!(acc.finish_f64(), 17.0 / 5.0);
+
+        let mut acc_default = ScoreModeAccum::new(ScoreMode::Avg);
+        acc_default.push_weighted(5.0, 1.0);
+        acc_default.push_weighted(3.0, 3.0);
+        assert_eq!(acc_default.finish_f64(), 2.0);
+    }
+
+    #[test]
+    fn score_mode_no_match_and_zero_weight_return_one() {
+        for mode in [
+            ScoreMode::Multiply,
+            ScoreMode::Sum,
+            ScoreMode::Avg,
+            ScoreMode::First,
+            ScoreMode::Max,
+            ScoreMode::Min,
+        ] {
+            assert_eq!(ScoreModeAccum::new(mode).finish_f64(), 1.0, "{mode:?}");
+        }
+
+        for mode in [ScoreMode::Sum, ScoreMode::Avg] {
+            let mut acc = ScoreModeAccum::new(mode);
+            acc.push_weighted(0.0, 0.0);
+            assert_eq!(acc.finish_f64(), 1.0, "{mode:?}");
+        }
+
+        for mode in [
+            ScoreMode::Multiply,
+            ScoreMode::First,
+            ScoreMode::Max,
+            ScoreMode::Min,
+        ] {
+            let mut acc = ScoreModeAccum::new(mode);
+            acc.push_weighted(0.0, 0.0);
+            assert_eq!(acc.finish_f64(), 0.0, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn combine_boost_mode_f64_narrows_once() {
+        let q = 0.3_f64;
+        let f = 1.0_f64 / 3.0_f64;
+        assert_eq!(
+            combine_boost_mode_f64(q, f, BoostMode::Avg),
+            ((f + q) / 2.0) as f32
+        );
+        assert_eq!(
+            combine_boost_mode_f64(q, f, BoostMode::Multiply),
+            (q * f) as f32
+        );
+        assert_eq!(combine_boost_mode_f64(q, f, BoostMode::Sum), (q + f) as f32);
+        assert_eq!(combine_boost_mode_f64(q, f, BoostMode::Replace), f as f32);
+        assert_eq!(combine_boost_mode_f64(q, f, BoostMode::Max), f as f32);
+        assert_eq!(combine_boost_mode_f64(q, f, BoostMode::Min), q as f32);
+    }
+
+    #[test]
+    fn decay_and_fvf_f64_match_opensearch_formula() {
+        let gauss = eval_decay_score(4.0, DecayKind::Gauss, 3.0, 0.0, 0.5);
+        let expected_gauss = (0.5 * 4.0_f64.powi(2) / (0.5 * 3.0_f64.powi(2) / 0.5_f64.ln())).exp();
+        assert_eq!(gauss, expected_gauss);
+
+        let exp = eval_decay_score(4.0, DecayKind::Exp, 3.0, 0.0, 0.5);
+        let expected_exp = ((0.5_f64.ln() / 3.0) * 4.0).exp();
+        assert_eq!(exp, expected_exp);
+
+        let fvf_factor = f64::from(1.2_f32);
+        let got = apply_fvf_modifier(5.0 * fvf_factor, FieldValueFactorModifier::Log1p);
+        assert_eq!(got, (5.0 * fvf_factor + 1.0).log10());
     }
 }

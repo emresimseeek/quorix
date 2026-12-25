@@ -58,7 +58,9 @@ pub fn missing_field(path: &str) -> QuorixError {
     if path.is_empty() {
         illegal("field path cannot be null nor empty")
     } else {
-        illegal(format!("field [{path}] doesn't exist"))
+        illegal(format!(
+            "field [{path}] not present as part of path [{path}]"
+        ))
     }
 }
 
@@ -220,18 +222,6 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
-fn has_zone_letter(format: &str) -> bool {
-    let mut quoted = false;
-    for ch in format.chars() {
-        match ch {
-            '\'' => quoted = !quoted,
-            'X' | 'x' | 'Z' | 'z' | 'V' | 'O' if !quoted => return true,
-            _ => {}
-        }
-    }
-    false
-}
-
 fn iso_has_offset(text: &str) -> bool {
     let Some(time) = text.split_once('T').map(|(_, t)| t) else {
         return false;
@@ -273,11 +263,7 @@ pub fn parse_ingest_date(value: &str, format: &str, zone: &Zone) -> QuorixResult
         pattern => {
             let (lo, _) = quorix_index::parse_date_format_bounds(value, pattern).ok_or_else(bad)?;
             let ms = to_ms(lo)?;
-            Ok(if has_zone_letter(pattern) {
-                ms
-            } else {
-                zone.local.local_to_utc_millis(ms)
-            })
+            Ok(zone.local.local_to_utc_millis(ms))
         }
     }
 }
@@ -301,18 +287,14 @@ pub fn proc_date(p: &Params, doc: &mut IngestDoc) -> QuorixResult<()> {
         return Err(illegal(format!("invalid output format [{output}]")));
     }
     let value = match doc.get_field_owned(field) {
-        Some(IngestValue::Null) | None => None,
-        Some(v) => Some(v.to_string_value()),
+        Some(IngestValue::Null) | None => return Err(missing_field(field)),
+        Some(v) => v.to_string_value(),
     };
     let formats = str_list(p.get("formats"));
     let mut parsed = None;
     let mut last_error = None;
     for format in &formats {
-        match value
-            .as_deref()
-            .ok_or_else(|| illegal("null"))
-            .and_then(|v| parse_ingest_date(v, format, &tz))
-        {
+        match parse_ingest_date(&value, format, &tz) {
             Ok(ms) => {
                 parsed = Some(ms);
             }
@@ -323,9 +305,8 @@ pub fn proc_date(p: &Params, doc: &mut IngestDoc) -> QuorixResult<()> {
         }
     }
     let Some(ms) = parsed else {
-        let shown = value.unwrap_or_else(|| "null".to_owned());
         let _ = last_error;
-        return Err(illegal(format!("unable to parse date [{shown}]")));
+        return Err(illegal(format!("unable to parse date [{value}]")));
     };
     let text = format_ingest_date(ms, &tz, output)?;
     doc.set_field(target, IngestValue::Str(text))
@@ -367,7 +348,8 @@ pub fn proc_date_index_name(p: &Params, doc: &mut IngestDoc) -> QuorixResult<()>
     let rounding = doc.render_template(opt_str(p, "date_rounding").unwrap_or("d"));
     let rounded = round_date(ms, &tz, &rounding)?;
     let name = format_ingest_date(rounded, &tz, &name_format)?;
-    doc.index = format!("{prefix}{name}");
+    let tz_label = opt_str(p, "timezone").unwrap_or("UTC");
+    doc.index = format!("<{prefix}{{{name}||/{rounding}{{{name_format}|{tz_label}}}}}>");
     Ok(())
 }
 
@@ -560,12 +542,86 @@ pub fn parse_byte_size(text: &str) -> QuorixResult<i64> {
 }
 
 /// The `bytes` processor.
-pub fn proc_bytes(p: &Params, doc: &mut IngestDoc) -> QuorixResult<()> {
-    if let Some((_, target, s)) = string_source(p, doc)? {
-        let n = parse_byte_size(&s)?;
-        doc.set_field(&target, IngestValue::Int(n))?;
+/// Formats a value the way Java's `Object.toString()` does for ingest error messages and `join`.
+pub(crate) fn java_display(v: &IngestValue) -> String {
+    match v {
+        IngestValue::Null => "null".to_owned(),
+        IngestValue::Array(items) => {
+            let parts: Vec<String> = items.iter().map(java_display).collect();
+            format!("[{}]", parts.join(", "))
+        }
+        IngestValue::Object(map) => {
+            let parts: Vec<String> = map
+                .iter()
+                .map(|(k, val)| format!("{k}={}", java_display(val)))
+                .collect();
+            format!("{{{}}}", parts.join(", "))
+        }
+        other => other.to_string_value(),
     }
-    Ok(())
+}
+
+/// Applies a text processor to a scalar string or every element of a string list.
+pub(crate) fn apply_string_processor(
+    p: &Params,
+    doc: &mut IngestDoc,
+    mut transform: impl FnMut(&str) -> QuorixResult<IngestValue>,
+) -> QuorixResult<()> {
+    let field = opt_str(p, "field").unwrap_or_default();
+    let field = doc.render_template(field);
+    let target = opt_str(p, "target_field")
+        .map(|s| doc.render_template(s))
+        .unwrap_or_else(|| field.clone());
+    let ignore_missing = opt_bool(p, "ignore_missing", false);
+    match doc.get_field_owned(&field) {
+        Some(IngestValue::Null) | None if ignore_missing => Ok(()),
+        None => Err(missing_field(&field)),
+        Some(IngestValue::Null) => Err(illegal(format!(
+            "field [{field}] is null, cannot process it."
+        ))),
+        Some(IngestValue::Str(s)) => {
+            let out = transform(&s)?;
+            doc.set_field(&target, out)
+        }
+        Some(IngestValue::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    IngestValue::Str(s) => out.push(transform(&s)?),
+                    IngestValue::Null => {
+                        return Err(illegal(format!(
+                            "value [null] in list field [{field}] is null"
+                        )));
+                    }
+                    other => {
+                        return Err(illegal(format!(
+                            "value [{}] of type [{}] in list field [{field}] cannot be cast to [java.lang.String]",
+                            java_display(&other),
+                            java_name(&other)
+                        )));
+                    }
+                }
+            }
+            doc.set_field(&target, IngestValue::Array(out))
+        }
+        Some(other) => Err(illegal(format!(
+            "field [{field}] of type [{}] cannot be cast to [java.lang.String]",
+            java_name(&other)
+        ))),
+    }
+}
+
+pub fn proc_bytes(p: &Params, doc: &mut IngestDoc) -> QuorixResult<()> {
+    apply_string_processor(p, doc, |s| {
+        let n = parse_byte_size(s).map_err(|e| match e {
+            QuorixError::IllegalArgument { reason } => QuorixError::ParseException {
+                reason,
+                caused_by: None,
+            },
+            other => other,
+        })?;
+        Ok(IngestValue::Int(n))
+    })
 }
 
 const INLINE_TAGS: [&str; 30] = [
@@ -664,15 +720,14 @@ pub fn strip_html(html: &str) -> String {
 
 /// The `html_strip` processor.
 pub fn proc_html_strip(p: &Params, doc: &mut IngestDoc) -> QuorixResult<()> {
-    if let Some((_, target, s)) = string_source(p, doc)? {
+    apply_string_processor(p, doc, |s| {
         let out = if s.contains('<') && s.contains('>') {
-            strip_html(&s)
+            strip_html(s)
         } else {
-            s
+            s.to_owned()
         };
-        doc.set_field(&target, IngestValue::Str(out))?;
-    }
-    Ok(())
+        Ok(IngestValue::Str(out))
+    })
 }
 
 /// The `csv` processor.
@@ -772,7 +827,7 @@ fn parse_csv_line(line: &str, quote: char, sep: char, trim: bool) -> QuorixResul
             }
             value = chars[start..i].iter().collect();
             if trim {
-                value = value.trim_matches([' ', '\t']).to_owned();
+                value = value.trim_start_matches([' ', '\t']).to_owned();
             }
         }
         out.push(value);
@@ -847,7 +902,7 @@ pub fn proc_fingerprint(p: &Params, doc: &mut IngestDoc) -> QuorixResult<()> {
     sorted.sort();
     let mut payload = String::new();
     for field in &sorted {
-        let Some(value) = doc.get_field_owned(field) else {
+        let Some(value) = doc.get_field_dotted(field).cloned() else {
             if ignore_missing {
                 continue;
             }
@@ -1157,7 +1212,9 @@ impl Dissect {
             let raw = &after[..end];
             let pad = raw.ends_with("->");
             let raw = raw.strip_suffix("->").unwrap_or(raw);
-            let (kind, name) = if let Some(n) = raw.strip_prefix('+') {
+            let (kind, name) = if raw.is_empty() {
+                (KeyKind::Skip, "")
+            } else if let Some(n) = raw.strip_prefix('+') {
                 match n.split_once('/') {
                     Some((name, order)) => {
                         (KeyKind::Append(order.parse().map_err(|_| bad())?), name)
@@ -1582,5 +1639,39 @@ mod tests {
             Some(IngestValue::Str("Z".to_owned()))
         );
         assert!(doc.get_field_owned("foo.bar.5.item").is_none());
+    }
+
+    #[test]
+    fn ingest_behavior_fixes_table() {
+        // missing_field text matches OpenSearch
+        let err = missing_field("nope");
+        assert!(
+            err.to_string()
+                .contains("field [nope] not present as part of path [nope]")
+        );
+
+        // dissect skips empty %{} and ?skip
+        let d = Dissect::compile("%{ip} %{} %{?skip} %{+ip} %{dur}").unwrap();
+        let got = d
+            .matches("55.3.244.1 GET /index.html 15824 0.043", "-")
+            .unwrap();
+        assert!(
+            got.iter()
+                .any(|(k, v)| k == "ip" && v == "55.3.244.1-15824")
+        );
+        assert!(got.iter().any(|(k, v)| k == "dur" && v == "0.043"));
+        assert!(!got.iter().any(|(k, _)| k.is_empty() || k == "skip"));
+
+        // csv trim removes only leading whitespace
+        let row = parse_csv_line(" Hello World ", '"', ';', true).unwrap();
+        assert_eq!(row, vec!["Hello World ".to_owned()]);
+
+        // date timezone keeps wall-clock time for non-ISO8601 patterns
+        let tz = Zone::parse("Europe/Istanbul").unwrap();
+        let ms = parse_ingest_date("2024-02-03T04:05:06Z", "yyyy-MM-dd'T'HH:mm:ssX", &tz).unwrap();
+        assert_eq!(
+            format_ingest_date(ms, &tz, "yyyy-MM-dd'T'HH:mm:ss.SSSXXX").unwrap(),
+            "2024-02-03T04:05:06.000+03:00"
+        );
     }
 }

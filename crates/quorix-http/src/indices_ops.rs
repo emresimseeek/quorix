@@ -499,6 +499,61 @@ fn routing_factor(source: u32, target: u32) -> QuorixResult<()> {
     Ok(())
 }
 
+/// Validates only the settings carried by a `_clone`, `_shrink`, or `_split` request body so
+/// copied source settings from an older version stay lenient while bad request settings fail.
+fn validate_resize_request_settings(
+    settings: &BTreeMap<String, serde_json::Value>,
+) -> QuorixResult<()> {
+    let codec = settings.get("index.codec").and_then(|v| {
+        (!v.is_null()).then(|| match v {
+            serde_json::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        })
+    });
+    for (key, value) in settings {
+        if !crate::index_settings::is_known(key) {
+            return Err(crate::index_settings::unknown_setting(key));
+        }
+        if crate::index_settings::is_private(key) {
+            return Err(QuorixError::Typed {
+                status: 400,
+                error_type: "validation_exception".to_owned(),
+                reason: format!(
+                    "Validation Failed: 1: private index setting [{key}] can not be set explicitly;"
+                ),
+                caused_by: None,
+            });
+        }
+        if key != "index.number_of_shards"
+            && key != "index.number_of_routing_shards"
+            && crate::index_settings::is_final(key)
+        {
+            return Err(QuorixError::Typed {
+                status: 400,
+                error_type: "settings_exception".to_owned(),
+                reason: format!("final index setting [{key}], not updateable"),
+                caused_by: None,
+            });
+        }
+        if !value.is_null() {
+            let text = match value {
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            if let Some(rest) = key.strip_prefix("index.analysis.normalizer.")
+                && let Some((name, param)) = rest.split_once('.')
+                && param == "tokenizer"
+            {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!("Custom normalizer [{name}] cannot configure a tokenizer"),
+                });
+            }
+            crate::setting_values::validate_create_value(key, &text, codec.as_deref())?;
+        }
+    }
+    Ok(())
+}
+
 /// Settings of the source that a resize copies as given (the index's own identity and the
 /// number of replicas are not part of it).
 fn copyable(key: &str) -> bool {
@@ -793,6 +848,7 @@ impl SingleNodeEngine {
         validate_index_name(target)?;
         let src_meta = self.get_index_metadata(source)?;
         let request = ResizeRequest::parse(body, target)?;
+        validate_resize_request_settings(&request.settings)?;
         let src_shards = src_meta.settings.number_of_shards;
         let src_routing = src_meta.settings.routing_num_shards;
 
@@ -896,7 +952,7 @@ impl SingleNodeEngine {
 
         let (create_body, blocks) = build_resize_create_body(&src_meta, target_shards, &request)?;
         let routing = (!(mode == TransformMode::Split && src_shards == 1)).then_some(src_routing);
-        let target_meta = self.create_index_routed(target, &create_body, routing)?;
+        let target_meta = self.create_index_routed_lenient(target, &create_body, routing)?;
         if let Err(err) = self.copy_index_docs(source, target) {
             let _ = self.delete_index(target);
             return Err(err);

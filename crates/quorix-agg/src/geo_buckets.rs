@@ -242,15 +242,6 @@ where
     let unit = GeoDistanceUnit::parse(&spec.unit)?;
     let dist_type = GeoDistanceType::parse(&spec.distance_type)?;
     let origin = GeoPoint::new(spec.origin.lat, spec.origin.lon);
-    if !origin.is_valid() {
-        return Err(QuorixError::IllegalArgument {
-            reason: format!(
-                "invalid geo_distance origin ({}, {})",
-                spec.origin.lat, spec.origin.lon
-            ),
-        });
-    }
-
     let num_ranges = spec.ranges.len();
     let mut counts = vec![0_u64; num_ranges];
     let mut bucket_docs: Vec<Vec<Vec<u32>>> = if sub_aggs.is_empty() {
@@ -263,43 +254,50 @@ where
 
     tracker.reserve((num_ranges as u64).saturating_mul(32))?;
     let mut mask = SelectionMask::new_empty();
+    let mut last_doc = vec![u32::MAX; num_ranges];
 
-    for (seg_idx, segment) in segments.iter().enumerate() {
-        let Some(field_id) = segment.field_id_by_name(&spec.field, sec) else {
-            continue;
-        };
-        let Some(dv) = segment.doc_values(field_id, sec) else {
-            continue;
-        };
-        let max_doc = segment.effective_live_docs(sec).max_doc();
-        let mut base_doc = 0_u32;
-        while base_doc < max_doc {
-            mask.clear_all();
-            fill_mask(seg_idx, base_doc, &mut mask);
-            let rem = (max_doc - base_doc) as usize;
-            if rem < MICRO_BATCH_DOCS {
-                mask.mask_tail(rem);
-            }
-            if !mask.is_empty() {
-                for_each_geo_point_doc_batch(&dv, base_doc, &mask, |doc_id, lat, lon| {
-                    let meters = geo_distance_meters(origin, GeoPoint::new(lat, lon), dist_type);
-                    let dist = unit.from_meters(meters);
-                    for (r_idx, range) in spec.ranges.iter().enumerate() {
-                        let ge_from = range.from.is_none_or(|f| dist >= f);
-                        let lt_to = range.to.is_none_or(|t| dist < t);
-                        if ge_from && lt_to {
-                            counts[r_idx] += 1;
-                            if !sub_aggs.is_empty() {
-                                bucket_docs[r_idx][seg_idx].push(doc_id);
+    // OpenSearch accepts an empty array origin `[]` as `(NaN, NaN)` and emits empty buckets.
+    if origin.lat.is_finite() && origin.lon.is_finite() {
+        for (seg_idx, segment) in segments.iter().enumerate() {
+            let Some(field_id) = segment.field_id_by_name(&spec.field, sec) else {
+                continue;
+            };
+            let Some(dv) = segment.doc_values(field_id, sec) else {
+                continue;
+            };
+            last_doc.fill(u32::MAX);
+            let max_doc = segment.effective_live_docs(sec).max_doc();
+            let mut base_doc = 0_u32;
+            while base_doc < max_doc {
+                mask.clear_all();
+                fill_mask(seg_idx, base_doc, &mut mask);
+                let rem = (max_doc - base_doc) as usize;
+                if rem < MICRO_BATCH_DOCS {
+                    mask.mask_tail(rem);
+                }
+                if !mask.is_empty() {
+                    for_each_geo_point_doc_batch(&dv, base_doc, &mask, |doc_id, lat, lon| {
+                        let meters =
+                            geo_distance_meters(origin, GeoPoint::new(lat, lon), dist_type);
+                        let dist = unit.from_meters(meters);
+                        for (r_idx, range) in spec.ranges.iter().enumerate() {
+                            let ge_from = range.from.is_none_or(|f| dist >= f);
+                            let lt_to = range.to.is_none_or(|t| dist < t);
+                            if ge_from && lt_to && last_doc[r_idx] != doc_id {
+                                last_doc[r_idx] = doc_id;
+                                counts[r_idx] += 1;
+                                if !sub_aggs.is_empty() {
+                                    bucket_docs[r_idx][seg_idx].push(doc_id);
+                                }
                             }
                         }
-                    }
-                })?;
+                    })?;
+                }
+                let Some(next) = base_doc.checked_add(MICRO_BATCH_DOCS as u32) else {
+                    break;
+                };
+                base_doc = next;
             }
-            let Some(next) = base_doc.checked_add(MICRO_BATCH_DOCS as u32) else {
-                break;
-            };
-            base_doc = next;
         }
     }
 
@@ -377,7 +375,7 @@ where
             continue;
         };
         let max_doc = segment.effective_live_docs(sec).max_doc();
-        let mut seg_counts: HashMap<String, u64> = HashMap::new();
+        let mut seg_counts: HashMap<String, (u64, u32)> = HashMap::new();
         let mut seg_docs: HashMap<String, Vec<u32>> = HashMap::new();
         let mut base_doc = 0_u32;
 
@@ -406,14 +404,18 @@ where
                             return;
                         }
                     };
-                    if let Some(c) = seg_counts.get_mut(&key) {
+                    if let Some((c, last_doc)) = seg_counts.get_mut(&key) {
+                        if *last_doc == doc_id {
+                            return;
+                        }
+                        *last_doc = doc_id;
                         *c += 1;
                     } else {
                         if let Err(e) = tracker.reserve((key.len() as u64).saturating_add(48)) {
                             err = Some(e);
                             return;
                         }
-                        seg_counts.insert(key.clone(), 1);
+                        seg_counts.insert(key.clone(), (1, doc_id));
                     }
                     if !sub_aggs.is_empty() {
                         seg_docs.entry(key).or_default().push(doc_id);
@@ -429,7 +431,7 @@ where
             base_doc = next;
         }
 
-        for (key, count) in seg_counts {
+        for (key, (count, _)) in seg_counts {
             *global_counts.entry(key.clone()).or_insert(0) += count;
             if !sub_aggs.is_empty()
                 && let Some(docs) = seg_docs.remove(&key)
