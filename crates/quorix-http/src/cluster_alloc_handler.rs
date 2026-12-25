@@ -580,9 +580,21 @@ fn run_command(
     let view = ClusterView::of(engine);
     let unknown_index = |index: &str| format!("no such index [{index}]");
     let unknown_node = |node: &str| format!("no such node [{node}]");
+    let target_shard = |uuid: quorix_common::IndexUuid, shard: u32| {
+        if view
+            .state
+            .index_by_uuid(&uuid)
+            .is_some_and(|meta| meta.is_split())
+        {
+            shard
+        } else {
+            0
+        }
+    };
     let delta = match command {
         RerouteCommand::Move {
             index,
+            shard,
             from_node,
             to_node,
             ..
@@ -590,14 +602,18 @@ fn run_command(
             let known = view.index(index).ok_or_else(|| unknown_index(index))?;
             ClusterStateDelta::MoveCopy {
                 index_uuid: known.uuid,
+                shard: target_shard(known.uuid, *shard),
                 from_node: node_named(&view, from_node).ok_or_else(|| unknown_node(from_node))?,
                 to_node: node_named(&view, to_node).ok_or_else(|| unknown_node(to_node))?,
             }
         }
-        RerouteCommand::Cancel { index, node, .. } => {
+        RerouteCommand::Cancel {
+            index, shard, node, ..
+        } => {
             let known = view.index(index).ok_or_else(|| unknown_index(index))?;
             ClusterStateDelta::CancelMove {
                 index_uuid: known.uuid,
+                shard: target_shard(known.uuid, *shard),
                 node_id: node_named(&view, node).ok_or_else(|| unknown_node(node))?,
             }
         }

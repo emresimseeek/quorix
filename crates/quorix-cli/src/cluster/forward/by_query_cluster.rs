@@ -10,11 +10,11 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
-use quorix_common::{BoxFuture, NodeId, QuorixError, QuorixResult};
+use quorix_common::{BoxFuture, NodeId, QuorixError, QuorixResult, SecurityContext};
 use quorix_http::by_query::{ClusterByQuery, ClusterPage, Kind, SourceDoc};
 use quorix_http::cluster_service::NodeHttpRequest;
 use quorix_http::remote_search::{PEER_HEADER, STEP_HEADER};
-use quorix_http::{FullBytesBody, HttpRequestContext, Response, error_response};
+use quorix_http::{Bytes, FullBytesBody, HttpRequestContext, Response, error_response};
 use quorix_index::FlakeIdGenerator;
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -23,7 +23,9 @@ use tokio::time::Instant;
 
 use super::cursor_ids::{prefix, split};
 use super::http_parts::{node_request, percent_encode, to_response};
-use super::placement::{copies_of, copy_holders, read_node};
+use super::placement::{
+    copies_for_all_units, copies_of, copy_holders_for_state, is_split_target, read_node,
+};
 use super::split::call_all;
 use super::steps::{Failed, Search};
 use super::{ForwardingHandler, READ_WAIT, WRITE_TIMEOUT, bulk, call_node_http, is_present};
@@ -277,21 +279,23 @@ fn encode_query(params: &BTreeMap<String, String>) -> String {
 struct NodeByQuery {
     runner: ForwardingHandler,
     base: NodeHttpRequest,
+    sec: SecurityContext,
 }
 
 fn choose_scroll_node(
     me: &NodeId,
+    state: &quorix_common::ClusterState,
     copies: &[super::placement::IndexCopies],
-    order: &[NodeId],
     local_fresh: bool,
     present: impl Fn(&NodeId) -> bool,
 ) -> Option<NodeId> {
+    let unit_copies = copies_for_all_units(state, copies);
     let excluded: &[NodeId] = if local_fresh {
         &[]
     } else {
         std::slice::from_ref(me)
     };
-    read_node(me, copies, order, 0, present, excluded)
+    read_node(me, &unit_copies, &state.data_order, 0, present, excluded)
 }
 
 impl ClusterByQuery for NodeByQuery {
@@ -317,7 +321,7 @@ impl ClusterByQuery for NodeByQuery {
             let (single, copies) = {
                 let state = self.runner.core.state();
                 let copies = copies_of(&state, Some(&expr));
-                let node = choose_scroll_node(&me, &copies, &state.data_order, local_fresh, |n| {
+                let node = choose_scroll_node(&me, &state, &copies, local_fresh, |n| {
                     is_present(&state, n)
                 });
                 (node, copies)
@@ -464,7 +468,8 @@ impl ClusterByQuery for NodeByQuery {
         ndjson: Vec<u8>,
     ) -> BoxFuture<'_, QuorixResult<String>> {
         Box::pin(async move {
-            let text = std::str::from_utf8(&ndjson).map_err(|_| QuorixError::Internal {
+            let raw_body = Bytes::from(ndjson);
+            let text = std::str::from_utf8(&raw_body).map_err(|_| QuorixError::Internal {
                 reason: "bulk batch was not valid UTF-8".to_owned(),
                 caused_by: None,
             })?;
@@ -476,10 +481,49 @@ impl ClusterByQuery for NodeByQuery {
                 return Ok(r#"{"took":0,"errors":false,"items":[]}"#.to_owned());
             }
             let deadline = Instant::now() + WRITE_TIMEOUT;
+            let (denied, any_split) = {
+                let state = self.runner.core.state();
+                let denied: Vec<Option<QuorixError>> = if self.sec.access.is_some() {
+                    actions
+                        .iter()
+                        .map(|a| {
+                            let name = a.index.as_deref()?;
+                            super::placement::check_bulk_item_rights(&state, &self.sec, name, a.op)
+                                .err()
+                        })
+                        .collect()
+                } else {
+                    vec![None; actions.len()]
+                };
+                let any_split = actions.iter().any(|a| {
+                    a.index
+                        .as_deref()
+                        .is_some_and(|name| is_split_target(&state, name))
+                });
+                (denied, any_split)
+            };
+            let any_denied = denied.iter().any(Option::is_some);
+            let query_require_alias =
+                params.get("require_alias").map(String::as_str) == Some("true");
+            let query_pipeline = params.get("pipeline").map(String::as_str);
             let mut creates: Vec<&str> = actions
                 .iter()
-                .filter(|a| matches!(a.op, "index" | "create"))
-                .filter_map(|a| a.index.as_deref())
+                .zip(&denied)
+                .filter(|(a, err)| {
+                    if err.is_some() || !matches!(a.op, "index" | "create") {
+                        return false;
+                    }
+                    let line = text.get(a.line.clone()).unwrap_or("");
+                    let req_alias = bulk::action_bool_value(line, a.op, "require_alias")
+                        .unwrap_or(query_require_alias);
+                    if req_alias {
+                        return false;
+                    }
+                    let line_pipeline = bulk::action_meta_value(line, a.op, "pipeline");
+                    let eff_pipeline = line_pipeline.as_deref().or(query_pipeline);
+                    eff_pipeline.is_none_or(|p| p == "_none")
+                })
+                .filter_map(|(a, _)| a.index.as_deref())
                 .collect();
             creates.sort_unstable();
             creates.dedup();
@@ -503,10 +547,19 @@ impl ClusterByQuery for NodeByQuery {
                 format!("/_bulk?{query}")
             };
             bulk_base.headers = clean_headers(&self.base, Some("application/x-ndjson"));
-            let answer = self
-                .runner
-                .bulk_split_with_base(&bulk_base, query_opt, text, &actions, deadline)
-                .await;
+            bulk_base.body = Default::default();
+            let answer = if any_split || any_denied {
+                self.runner
+                    .bulk_split_sharded_with_base(
+                        &bulk_base, query_opt, &self.sec, &raw_body, text, &actions, denied,
+                        deadline,
+                    )
+                    .await
+            } else {
+                self.runner
+                    .bulk_split_with_base(&bulk_base, query_opt, text, &actions, deadline)
+                    .await
+            };
             if !(200..300).contains(&answer.status) {
                 return Err(parse_error_bytes(answer.status, &answer.body));
             }
@@ -525,9 +578,8 @@ impl ClusterByQuery for NodeByQuery {
             let expr = indices.join(",");
             let holders = {
                 let state = self.runner.core.state();
-                let copies = copies_of(&state, Some(&expr));
                 let all: Vec<NodeId> = state.nodes.keys().cloned().collect();
-                copy_holders(&copies, &all, |n| is_present(&state, n))
+                copy_holders_for_state(&state, Some(&expr), &all, |n| is_present(&state, n))
             };
             let names: Vec<String> = indices.iter().map(|n| percent_encode(n)).collect();
             let path = format!("/{}/_refresh", names.join(","));
@@ -573,7 +625,11 @@ impl ForwardingHandler {
             rotate: AtomicUsize::new(0),
             ids: FlakeIdGenerator::system(),
         };
-        let ops: Arc<dyn ClusterByQuery> = Arc::new(NodeByQuery { runner, base });
+        let ops: Arc<dyn ClusterByQuery> = Arc::new(NodeByQuery {
+            runner,
+            base,
+            sec: ctx.security_context.clone(),
+        });
         match quorix_http::by_query::handle_with_cluster(&self.engine, ctx, kind, ops).await {
             Ok((status, value)) => to_response(
                 quorix_http::cluster_service::NodeHttpResponse {
@@ -677,22 +733,28 @@ mod tests {
 
     #[test]
     fn choose_scroll_node_skips_stale_local_coordinator() {
+        use quorix_common::{
+            ClusterState, ClusterStateDelta, IndexAllocation, IndexMapping, IndexSettings,
+            IndexUuid,
+        };
+
         let n1 = NodeId::new("n1").unwrap();
         let n2 = NodeId::new("n2").unwrap();
+        let mut state = ClusterState::empty(IndexUuid::from_bytes([1; 16]), "test");
+        state.data_order = vec![n1.clone(), n2.clone()];
         let copies = [super::super::placement::IndexCopies {
             name: "idx-a".to_owned(),
             primary: Some(n2.clone()),
             in_sync: vec![n1.clone(), n2.clone()],
             recovering: Vec::new(),
         }];
-        let order = [n1.clone(), n2.clone()];
         assert_eq!(
-            choose_scroll_node(&n1, &copies, &order, true, |_| true),
+            choose_scroll_node(&n1, &state, &copies, true, |_| true),
             Some(n1.clone())
         );
         assert_eq!(
-            choose_scroll_node(&n1, &copies, &order, false, |_| true),
-            Some(n2)
+            choose_scroll_node(&n1, &state, &copies, false, |_| true),
+            Some(n2.clone())
         );
         let only_n1 = [super::super::placement::IndexCopies {
             name: "idx-a".to_owned(),
@@ -701,8 +763,41 @@ mod tests {
             recovering: Vec::new(),
         }];
         assert_eq!(
-            choose_scroll_node(&n1, &only_n1, &order, false, |_| true),
+            choose_scroll_node(&n1, &state, &only_n1, false, |_| true),
             None
+        );
+
+        let uuid = IndexUuid::from_bytes([7; 16]);
+        state = state
+            .apply_delta_pure(ClusterStateDelta::CreateIndex {
+                name: "events".to_owned(),
+                uuid,
+                settings: IndexSettings::new(2, 0),
+                mapping: IndexMapping::default(),
+                shards: Vec::new(),
+            })
+            .unwrap()
+            .next_state;
+        let mut meta = (*state.index_by_uuid(&uuid).unwrap()).clone();
+        meta.allocation = IndexAllocation {
+            primary_term: 1,
+            primary: Some(n2.clone()),
+            in_sync: vec![n1.clone(), n2.clone()],
+            recovering: Vec::new(),
+            ..IndexAllocation::default()
+        };
+        meta.shard_allocations = vec![IndexAllocation {
+            primary_term: 1,
+            primary: Some(n2.clone()),
+            in_sync: vec![n2.clone()],
+            recovering: Vec::new(),
+            ..IndexAllocation::default()
+        }];
+        Arc::make_mut(&mut state.indices).insert(uuid, Arc::new(meta));
+        let split_copies = copies_of(&state, Some("events"));
+        assert_eq!(
+            choose_scroll_node(&n1, &state, &split_copies, true, |_| true),
+            Some(n2)
         );
     }
 }

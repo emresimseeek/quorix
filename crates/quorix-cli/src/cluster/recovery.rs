@@ -74,6 +74,8 @@ pub enum RecoveryStageKind {
 pub struct RecoveryProgress {
     /// Index being recovered.
     pub uuid: IndexUuid,
+    /// Shard unit being recovered (`0` for a whole index).
+    pub shard: u32,
     /// Index name.
     pub index: String,
     /// Stage.

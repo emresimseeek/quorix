@@ -27,7 +27,7 @@ use super::state::{
 };
 use crate::CoarseMap;
 use crate::error::{QuorixError, QuorixResult};
-use crate::ids::{IndexUuid, NodeId, PrimaryTerm, ShardId};
+use crate::ids::{IndexUuid, NodeId, PrimaryTerm, ShardId, ShardKey};
 
 /// Upper bound of known nodes in one cluster state.
 pub const MAX_CLUSTER_NODES: usize = 4_096;
@@ -67,9 +67,57 @@ pub struct ClusterNode {
     pub process_id: String,
 }
 
-/// The placement version this build knows: copies are spread over the nodes and a move is
+/// The placement version reported by default: copies are spread over the nodes and a move is
 /// finished by the primary.
 pub const PLACEMENT_VERSION: u32 = 1;
+
+/// The highest placement version this build understands: per-shard allocation units.
+/// Nodes report it only when [`SPLIT_INDICES_ENABLED`] is on.
+pub const SHARD_PLACEMENT_VERSION: u32 = 2;
+
+/// Switch enabling split-index placement version reporting. Off for now.
+pub const SPLIT_INDICES_ENABLED: bool = false;
+
+/// Placement version a node reports for the given split-indices switch.
+#[must_use]
+pub const fn reported_placement_version(split_indices: bool) -> u32 {
+    if split_indices {
+        SHARD_PLACEMENT_VERSION
+    } else {
+        PLACEMENT_VERSION
+    }
+}
+
+/// Decides whether a newly created index uses per-shard physical units for the given switch.
+///
+/// Called by the node proposing a state delta, never inside `apply`: `apply` obeys the delta
+/// variant so log replay stays a pure function of the log.
+#[must_use]
+pub const fn should_split_new_index_with(
+    split_enabled: bool,
+    number_of_shards: u32,
+    clustered: bool,
+    placement_version: u32,
+) -> bool {
+    split_enabled
+        && number_of_shards > 1
+        && (!clustered || placement_version >= SHARD_PLACEMENT_VERSION)
+}
+
+/// Calls [`should_split_new_index_with`] with [`SPLIT_INDICES_ENABLED`].
+#[must_use]
+pub const fn should_split_new_index(
+    number_of_shards: u32,
+    clustered: bool,
+    placement_version: u32,
+) -> bool {
+    should_split_new_index_with(
+        SPLIT_INDICES_ENABLED,
+        number_of_shards,
+        clustered,
+        placement_version,
+    )
+}
 
 pub(super) fn is_zero(value: &u32) -> bool {
     *value == 0
@@ -165,6 +213,11 @@ pub struct IndexAllocation {
     /// The node each copy was fetched from, for the recovery reports.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub copied_from: BTreeMap<NodeId, NodeId>,
+    /// In-sync nodes whose local copy has not finished splitting into shard directories after
+    /// `ConvertLayout`. Empty outside an active conversion so unconverted and settled indices
+    /// omit it on the wire and on disk.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub converting: Vec<NodeId>,
 }
 
 /// One copy of an index on its way from a node to another.
@@ -181,6 +234,18 @@ impl IndexAllocation {
     #[must_use]
     pub fn is_in_sync(&self, node: &NodeId) -> bool {
         self.in_sync.contains(node)
+    }
+
+    /// Returns `true` when `node` holds an in-sync copy whose shard files are ready.
+    #[must_use]
+    pub fn is_ready_in_sync(&self, node: &NodeId) -> bool {
+        self.in_sync.contains(node) && !self.converting.contains(node)
+    }
+
+    /// Returns `true` while any copy is still converting its local shard files.
+    #[must_use]
+    pub fn is_converting(&self) -> bool {
+        !self.converting.is_empty()
     }
 
     /// Iterates in-sync copies, then recovering ones.
@@ -206,6 +271,15 @@ impl IndexAllocation {
         let Some(place) = self.wanted.iter().position(|n| n == old) else {
             return;
         };
+        if old == new {
+            return;
+        }
+        // Never list the same node twice for one unit (e.g. cancelling a stale move).
+        if self.wanted.contains(new) {
+            self.wanted.remove(place);
+            self.moves.retain(|m| m.to != *old);
+            return;
+        }
         self.wanted[place] = new.clone();
         if let Some(at) = self.moves.iter().position(|m| m.to == *old) {
             if self.moves[at].from == *new {
@@ -235,8 +309,10 @@ impl IndexAllocation {
     }
 }
 
-/// What the planner needs to know about one index.
+/// What the planner needs to know about one allocation unit.
 pub(crate) struct Subject {
+    uuid: IndexUuid,
+    split: bool,
     pub(crate) shards: u32,
     /// Replicas the index wants, after `auto_expand_replicas`.
     pub(crate) replicas: u32,
@@ -287,17 +363,33 @@ impl Rules {
     }
 }
 
-/// An index with the allocation the planner is working on.
+/// An allocation unit with the allocation the planner is working on.
 pub(crate) struct Work {
+    key: ShardKey,
     meta: Arc<IndexMetadata>,
     subject: Subject,
     alloc: IndexAllocation,
 }
 
+/// Step counts recorded during one `replanned()` pass in tests.
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PlanSteps {
+    pub(crate) units_accounted: usize,
+    pub(crate) units_visited: usize,
+    pub(crate) units_reconciled: usize,
+    pub(crate) rebalance_checks: usize,
+}
+
+#[cfg(test)]
+type StepReport = PlanSteps;
+#[cfg(not(test))]
+type StepReport = ();
+
 /// Most copies that one run of the planner starts to move.
 const MAX_MOVES_PER_RUN: usize = 1_024;
 
-/// Counts of copies and primaries per node, and the rules of the cluster, used while placing.
+/// Counts of units and primaries per node, and the rules of the cluster, used while placing.
 pub(crate) struct Placement<'a> {
     nodes: &'a BTreeMap<NodeId, Arc<ClusterNode>>,
     order: &'a [NodeId],
@@ -308,19 +400,50 @@ pub(crate) struct Placement<'a> {
     copies: BTreeMap<NodeId, i64>,
     shards: BTreeMap<NodeId, i64>,
     primary_shards: BTreeMap<NodeId, i64>,
+    /// Per-index shard counts on each node, maintained only for split indices.
+    index_shards: BTreeMap<IndexUuid, BTreeMap<NodeId, i64>>,
+    index_primary_shards: BTreeMap<IndexUuid, BTreeMap<NodeId, i64>>,
+    #[cfg(test)]
+    steps: PlanSteps,
 }
 
 fn count(map: &BTreeMap<NodeId, i64>, node: &NodeId) -> i64 {
     map.get(node).copied().unwrap_or(0)
 }
 
+fn count_index(
+    map: &BTreeMap<IndexUuid, BTreeMap<NodeId, i64>>,
+    uuid: IndexUuid,
+    node: &NodeId,
+) -> i64 {
+    map.get(&uuid)
+        .and_then(|inner| inner.get(node))
+        .copied()
+        .unwrap_or(0)
+}
+
 fn bump(map: &mut BTreeMap<NodeId, i64>, node: &NodeId, by: i64) {
-    // The key is only copied for a new node: this runs for every copy of every index.
+    // The key is only copied for a new node: this runs for every copy of every unit.
     match map.get_mut(node) {
         Some(count) => *count += by,
         None => {
             map.insert(node.clone(), by);
         }
+    }
+}
+
+fn bump_index(
+    map: &mut BTreeMap<IndexUuid, BTreeMap<NodeId, i64>>,
+    uuid: IndexUuid,
+    node: &NodeId,
+    by: i64,
+) {
+    if let Some(inner) = map.get_mut(&uuid) {
+        bump(inner, node, by);
+    } else {
+        let mut inner = BTreeMap::new();
+        inner.insert(node.clone(), by);
+        map.insert(uuid, inner);
     }
 }
 
@@ -346,16 +469,28 @@ impl<'a> Placement<'a> {
             copies: BTreeMap::new(),
             shards: BTreeMap::new(),
             primary_shards: BTreeMap::new(),
+            index_shards: BTreeMap::new(),
+            index_primary_shards: BTreeMap::new(),
+            #[cfg(test)]
+            steps: PlanSteps::default(),
         };
         for meta in indices.values() {
-            let wanted =
-                placement.counted_wanted(&meta.allocation, meta.settings.number_of_replicas);
-            placement.account(
-                meta.settings.number_of_shards,
-                &wanted,
-                meta.allocation.primary.as_ref(),
-                1,
-            );
+            let split = meta.is_split();
+            for (unit, alloc) in meta.unit_allocations() {
+                let wanted = placement.counted_wanted(alloc, meta.settings.number_of_replicas);
+                placement.account_raw(
+                    meta.uuid,
+                    split,
+                    meta.unit_shards(unit),
+                    &wanted,
+                    alloc.primary.as_ref(),
+                    1,
+                );
+                #[cfg(test)]
+                {
+                    placement.steps.units_accounted += 1;
+                }
+            }
         }
         placement
     }
@@ -396,21 +531,41 @@ impl<'a> Placement<'a> {
         Cow::Borrowed(&order[..first])
     }
 
-    fn account(&mut self, shards: u32, wanted: &[NodeId], primary: Option<&NodeId>, sign: i64) {
+    fn account_raw(
+        &mut self,
+        uuid: IndexUuid,
+        split: bool,
+        shards: u32,
+        wanted: &[NodeId],
+        primary: Option<&NodeId>,
+        sign: i64,
+    ) {
         let shards = i64::from(shards) * sign;
         for node in wanted {
             bump(&mut self.copies, node, sign);
             bump(&mut self.shards, node, shards);
+            if split {
+                bump_index(&mut self.index_shards, uuid, node, shards);
+            }
         }
         if let Some(primary) = primary {
             bump(&mut self.primaries, primary, sign);
             bump(&mut self.primary_shards, primary, shards);
+            if split {
+                bump_index(&mut self.index_primary_shards, uuid, primary, shards);
+            }
         }
     }
 
-    /// What the planner needs to know about an index with these settings.
+    fn account(&mut self, s: &Subject, wanted: &[NodeId], primary: Option<&NodeId>, sign: i64) {
+        self.account_raw(s.uuid, s.split, s.shards, wanted, primary, sign);
+    }
+
+    /// What the planner needs to know about an allocation unit with these settings.
     pub(crate) fn subject(
         &self,
+        uuid: IndexUuid,
+        split: bool,
         shards: u32,
         configured_replicas: u32,
         stored_replicas: u32,
@@ -429,6 +584,8 @@ impl<'a> Placement<'a> {
         };
         let text = |key: &str| lookup(extra, key).map(String::as_str);
         Subject {
+            uuid,
+            split,
             shards,
             replicas,
             stored_replicas,
@@ -441,9 +598,11 @@ impl<'a> Placement<'a> {
         }
     }
 
-    pub(crate) fn subject_of(&self, meta: &IndexMetadata) -> Subject {
+    pub(crate) fn subject_of_unit(&self, meta: &IndexMetadata, unit: u32) -> Subject {
         self.subject(
-            meta.settings.number_of_shards,
+            meta.uuid,
+            meta.is_split(),
+            meta.unit_shards(unit),
             meta.settings.number_of_replicas,
             meta.settings.number_of_replicas,
             &meta.settings.extra,
@@ -466,10 +625,20 @@ impl<'a> Placement<'a> {
             return false;
         }
         let shards = i64::from(s.shards);
-        if s.index_total > 0 && shards > s.index_total {
+        let idx_total = if s.split {
+            count_index(&self.index_shards, s.uuid, node)
+        } else {
+            0
+        };
+        if s.index_total > 0 && idx_total + shards > s.index_total {
             return false;
         }
-        if primary && s.index_primaries > 0 && shards > s.index_primaries {
+        let idx_primaries = if s.split {
+            count_index(&self.index_primary_shards, s.uuid, node)
+        } else {
+            0
+        };
+        if primary && s.index_primaries > 0 && idx_primaries + shards > s.index_primaries {
             return false;
         }
         if self.rules.total > 0 && count(&self.shards, node) + shards > self.rules.total {
@@ -596,6 +765,11 @@ impl<'a> Placement<'a> {
     /// The allocation an index should have after any change. The counts must not include the
     /// index itself.
     fn plan(&self, s: &Subject, cur: &IndexAllocation) -> IndexAllocation {
+        // Keep unit placement frozen while copies split their files on disk so no move or
+        // recovery starts from an unconverted copy.
+        if cur.is_converting() {
+            return cur.clone();
+        }
         let want_n = (s.replicas as usize).saturating_add(1);
         let fresh = cur.in_sync.is_empty();
         let mut wanted = if fresh {
@@ -696,10 +870,14 @@ impl<'a> Placement<'a> {
         accounted: &IndexAllocation,
         cur: &IndexAllocation,
     ) -> IndexAllocation {
+        #[cfg(test)]
+        {
+            self.steps.units_reconciled += 1;
+        }
         let old = self.counted_wanted(accounted, s.stored_replicas);
-        self.account(s.shards, &old, accounted.primary.as_ref(), -1);
+        self.account(s, &old, accounted.primary.as_ref(), -1);
         let next = self.plan(s, cur);
-        self.account(s.shards, &next.wanted, next.primary.as_ref(), 1);
+        self.account(s, &next.wanted, next.primary.as_ref(), 1);
         next
     }
 
@@ -712,10 +890,10 @@ impl<'a> Placement<'a> {
         node: &NodeId,
     ) -> IndexAllocation {
         let old = self.counted_wanted(cur, s.stored_replicas);
-        self.account(s.shards, &old, cur.primary.as_ref(), -1);
+        self.account(s, &old, cur.primary.as_ref(), -1);
         let next = self.node_left_inner(cur, node);
         let new = self.counted_wanted(&next, s.stored_replicas);
-        self.account(s.shards, &new, next.primary.as_ref(), 1);
+        self.account(s, &new, next.primary.as_ref(), 1);
         next
     }
 
@@ -747,6 +925,7 @@ impl<'a> Placement<'a> {
             return next;
         }
         next.in_sync.retain(|n| n != node);
+        next.converting.retain(|n| n != node);
         if next.primary.as_ref() == Some(node)
             && let Some(pick) = self.pick(survivors.iter())
         {
@@ -766,6 +945,7 @@ impl<'a> Placement<'a> {
             && a.in_sync.len() == want_n
             && a.recovering.is_empty()
             && a.moves.is_empty()
+            && a.converting.is_empty()
             && a.wanted
                 .iter()
                 .all(|n| a.in_sync.contains(n) && self.present_data(n))
@@ -806,9 +986,9 @@ impl<'a> Placement<'a> {
         }
     }
 
-    /// An index whose copy on `src` may move to `dst`; copies of replicas go first.
+    /// A unit whose copy on `src` may move to `dst`; copies of replicas go first.
     fn find_move(
-        &self,
+        &mut self,
         work: &[Work],
         held: &BTreeMap<&NodeId, Vec<usize>>,
         moved: &[bool],
@@ -818,6 +998,10 @@ impl<'a> Placement<'a> {
         let list = held.get(src)?;
         for primary_pass in [false, true] {
             for &i in list {
+                #[cfg(test)]
+                {
+                    self.steps.rebalance_checks += 1;
+                }
                 let w = &work[i];
                 let holds_primary = w.alloc.primary.as_ref() == Some(src);
                 if moved[i]
@@ -884,13 +1068,17 @@ impl<'a> Placement<'a> {
             let Some((i, src, dst)) = found else {
                 break;
             };
-            let shards = work[i].subject.shards;
             let before = work[i].alloc.clone();
-            self.account(shards, &before.wanted, before.primary.as_ref(), -1);
+            self.account(
+                &work[i].subject,
+                &before.wanted,
+                before.primary.as_ref(),
+                -1,
+            );
             let mut changed = before;
             changed.redirect(&src, &dst);
             let next = self.plan(&work[i].subject, &changed);
-            self.account(shards, &next.wanted, next.primary.as_ref(), 1);
+            self.account(&work[i].subject, &next.wanted, next.primary.as_ref(), 1);
             work[i].alloc = next;
             moved[i] = true;
             moving += 1;
@@ -922,7 +1110,7 @@ impl<'a> Placement<'a> {
         }
         let holds_primary = cur.primary.as_ref() == Some(from);
         let old = self.counted_wanted(cur, s.stored_replicas);
-        self.account(s.shards, &old, cur.primary.as_ref(), -1);
+        self.account(s, &old, cur.primary.as_ref(), -1);
         let verdict = if !self.present_data(to) {
             Err(format!("node [{to}] is not a data node that is present"))
         } else if !self.allocation_enabled(s, holds_primary, false) {
@@ -944,10 +1132,10 @@ impl<'a> Placement<'a> {
             Ok(self.plan(s, &changed))
         };
         let result = verdict.inspect(|next| {
-            self.account(s.shards, &next.wanted, next.primary.as_ref(), 1);
+            self.account(s, &next.wanted, next.primary.as_ref(), 1);
         });
         if result.is_err() {
-            self.account(s.shards, &old, cur.primary.as_ref(), 1);
+            self.account(s, &old, cur.primary.as_ref(), 1);
         }
         result
     }
@@ -968,29 +1156,74 @@ impl<'a> Placement<'a> {
             return Err(format!("no copy of the index is moving on node [{node}]"));
         };
         let old = self.counted_wanted(cur, s.stored_replicas);
-        self.account(s.shards, &old, cur.primary.as_ref(), -1);
+        self.account(s, &old, cur.primary.as_ref(), -1);
         let mut changed = cur.clone();
         changed.redirect(&to, &from);
         let next = self.plan(s, &changed);
-        self.account(s.shards, &next.wanted, next.primary.as_ref(), 1);
+        self.account(s, &next.wanted, next.primary.as_ref(), 1);
         Ok(next)
     }
 }
 
-/// Builds the routing entries of an index from its allocation.
+/// Builds the routing entries of an index from its single whole-index allocation.
 pub(crate) fn derive_shards(
     uuid: IndexUuid,
     settings: &IndexSettings,
     alloc: &IndexAllocation,
 ) -> Vec<ShardRouting> {
+    derive_shards_units(uuid, settings, alloc, &[])
+}
+
+/// Builds the routing entries of an index from the allocation of each unit.
+///
+/// When `rest` is empty the index is whole and every logical shard uses `unit0`.
+pub(crate) fn derive_shards_units(
+    uuid: IndexUuid,
+    settings: &IndexSettings,
+    unit0: &IndexAllocation,
+    rest: &[IndexAllocation],
+) -> Vec<ShardRouting> {
     let replicas = settings.number_of_replicas as usize;
+    let per_shard = replicas.saturating_add(1);
+    let mut shards =
+        Vec::with_capacity((settings.number_of_shards as usize).saturating_mul(per_shard));
+    for shard_idx in 0..settings.number_of_shards {
+        let shard_id = ShardId::new(shard_idx);
+        let alloc = if rest.is_empty() || shard_idx == 0 {
+            Some(unit0)
+        } else {
+            rest.get((shard_idx - 1) as usize)
+        };
+        match alloc {
+            Some(alloc) => push_unit_shards(&mut shards, uuid, shard_id, replicas, alloc),
+            None => {
+                shards.push(unassigned(uuid, shard_id, true));
+                for _ in 0..replicas {
+                    shards.push(unassigned(uuid, shard_id, false));
+                }
+            }
+        }
+    }
+    sort_shards_canonically(&mut shards);
+    shards
+}
+
+fn push_unit_shards(
+    shards: &mut Vec<ShardRouting>,
+    uuid: IndexUuid,
+    shard_id: ShardId,
+    replicas: usize,
+    alloc: &IndexAllocation,
+) {
     let term = PrimaryTerm::new(alloc.primary_term);
     // A copy that is being moved keeps serving, and shows as relocating, until the move is
     // finished. Its successor is not listed as a copy of its own.
     let relocating = |node: &NodeId| alloc.moves.iter().any(|m| m.from == *node);
     let successor = |node: &NodeId| alloc.moves.iter().any(|m| m.to == *node);
     let primary_state = |node: &NodeId| {
-        if relocating(node) {
+        if alloc.converting.contains(node) {
+            ShardState::Initializing
+        } else if relocating(node) {
             ShardState::Relocating
         } else {
             ShardState::Started
@@ -1015,38 +1248,30 @@ pub(crate) fn derive_shards(
     };
     sources.truncate(replicas);
 
-    let per_shard = replicas.saturating_add(1);
-    let mut shards =
-        Vec::with_capacity((settings.number_of_shards as usize).saturating_mul(per_shard));
-    for shard_idx in 0..settings.number_of_shards {
-        let shard_id = ShardId::new(shard_idx);
-        shards.push(match &alloc.primary {
-            Some(node) => ShardRouting {
+    shards.push(match &alloc.primary {
+        Some(node) => ShardRouting {
+            index_uuid: uuid,
+            shard_id,
+            primary: true,
+            node_id: Some(node.clone()),
+            state: primary_state(node),
+            primary_term: term,
+        },
+        None => unassigned(uuid, shard_id, true),
+    });
+    for slot in 0..replicas {
+        shards.push(match sources.get(slot) {
+            Some((node, state)) => ShardRouting {
                 index_uuid: uuid,
                 shard_id,
-                primary: true,
-                node_id: Some(node.clone()),
-                state: primary_state(node),
+                primary: false,
+                node_id: Some((*node).clone()),
+                state: *state,
                 primary_term: term,
             },
-            None => unassigned(uuid, shard_id, true),
+            None => unassigned(uuid, shard_id, false),
         });
-        for slot in 0..replicas {
-            shards.push(match sources.get(slot) {
-                Some((node, state)) => ShardRouting {
-                    index_uuid: uuid,
-                    shard_id,
-                    primary: false,
-                    node_id: Some((*node).clone()),
-                    state: *state,
-                    primary_term: term,
-                },
-                None => unassigned(uuid, shard_id, false),
-            });
-        }
     }
-    sort_shards_canonically(&mut shards);
-    shards
 }
 
 fn unassigned(index_uuid: IndexUuid, shard_id: ShardId, primary: bool) -> ShardRouting {
@@ -1060,14 +1285,17 @@ fn unassigned(index_uuid: IndexUuid, shard_id: ShardId, primary: bool) -> ShardR
     }
 }
 
-fn with_plan(
+fn with_unit_plans(
     meta: &IndexMetadata,
     replicas: u32,
-    allocation: IndexAllocation,
+    all: Vec<IndexAllocation>,
 ) -> Arc<IndexMetadata> {
+    let mut iter = all.into_iter();
+    let allocation = iter.next().unwrap_or_default();
+    let shard_allocations: Vec<IndexAllocation> = iter.collect();
     let mut settings = meta.settings.clone();
     settings.number_of_replicas = replicas;
-    let shards = derive_shards(meta.uuid, &settings, &allocation);
+    let shards = derive_shards_units(meta.uuid, &settings, &allocation, &shard_allocations);
     Arc::new(IndexMetadata {
         uuid: meta.uuid,
         name: meta.name.clone(),
@@ -1075,6 +1303,7 @@ fn with_plan(
         mapping: meta.mapping.clone(),
         shards: Arc::from(shards.as_slice()),
         allocation,
+        shard_allocations,
     })
 }
 
@@ -1092,28 +1321,42 @@ enum Planner<'a> {
 }
 
 impl Planner<'_> {
-    /// The replicas and the allocation of `meta` after a change that made `cur` of its
+    /// The replicas and the allocation of `unit` of `meta` after a change that made `cur` of its
     /// allocation.
-    fn reconcile(&mut self, meta: &IndexMetadata, cur: &IndexAllocation) -> (u32, IndexAllocation) {
+    fn reconcile_unit(
+        &mut self,
+        meta: &IndexMetadata,
+        unit: u32,
+        cur: &IndexAllocation,
+    ) -> (u32, IndexAllocation) {
         match self {
             Self::Legacy(placement) => {
                 let replicas = meta.settings.number_of_replicas;
                 (replicas, placement.reconcile(cur, replicas))
             }
             Self::Spread(placement) => {
-                let subject = placement.subject_of(meta);
-                let next = placement.reconcile(&subject, &meta.allocation, cur);
+                let subject = placement.subject_of_unit(meta, unit);
+                let old = meta.unit_allocation(unit).unwrap_or(cur);
+                let next = placement.reconcile(&subject, old, cur);
                 (subject.replicas, next)
             }
         }
     }
 
-    fn node_left(&mut self, meta: &IndexMetadata, node: &NodeId) -> IndexAllocation {
+    fn node_left_unit(
+        &mut self,
+        meta: &IndexMetadata,
+        unit: u32,
+        node: &NodeId,
+    ) -> IndexAllocation {
+        let Some(cur) = meta.unit_allocation(unit) else {
+            return IndexAllocation::default();
+        };
         match self {
-            Self::Legacy(placement) => placement.node_left(&meta.allocation, node),
+            Self::Legacy(placement) => placement.node_left(cur, node),
             Self::Spread(placement) => {
-                let subject = placement.subject_of(meta);
-                placement.node_left(&subject, &meta.allocation, node)
+                let subject = placement.subject_of_unit(meta, unit);
+                placement.node_left(&subject, cur, node)
             }
         }
     }
@@ -1155,32 +1398,75 @@ impl ClusterState {
         }
     }
 
-    /// Builds the metadata of a new index with the allocation computed from this state.
+    /// Whether this state describes a cluster rather than a single standalone node.
+    #[must_use]
+    pub fn is_clustered_state(&self) -> bool {
+        self.nodes.len() > 1 || self.placement_version > 0
+    }
+
+    /// Builds the metadata of a whole (single-unit) index from this state.
+    ///
+    /// Never reads [`SPLIT_INDICES_ENABLED`]: only explicit split deltas pass `force_split = true`
+    /// to [`Self::new_index_metadata_with_layout`].
     pub(crate) fn new_index_metadata(
+        &self,
+        uuid: IndexUuid,
+        name: String,
+        settings: IndexSettings,
+        mapping: IndexMapping,
+    ) -> Arc<IndexMetadata> {
+        self.new_index_metadata_with_layout(uuid, name, settings, mapping, false)
+    }
+
+    /// Builds the metadata of a new index, optionally forcing per-shard layout (e.g. when
+    /// restoring a split-index snapshot).
+    pub(crate) fn new_index_metadata_with_layout(
         &self,
         uuid: IndexUuid,
         name: String,
         mut settings: IndexSettings,
         mapping: IndexMapping,
+        force_split: bool,
     ) -> Arc<IndexMetadata> {
-        let none = IndexAllocation::default();
-        let allocation = match self.planner(&self.nodes, &self.data_order, &self.indices) {
-            Planner::Legacy(_) if self.data_order.is_empty() => none,
-            Planner::Legacy(mut placement) => {
-                placement.reconcile(&none, settings.number_of_replicas)
-            }
-            Planner::Spread(mut placement) => {
-                let subject = placement.subject(
-                    settings.number_of_shards,
-                    settings.number_of_replicas,
-                    settings.number_of_replicas,
-                    &settings.extra,
-                );
-                settings.number_of_replicas = subject.replicas;
-                placement.reconcile(&subject, &none, &none)
-            }
+        let unit_count = if force_split && settings.number_of_shards > 1 {
+            settings.number_of_shards
+        } else {
+            1
         };
-        let shards = derive_shards(uuid, &settings, &allocation);
+        let extra_len = (unit_count - 1) as usize;
+        let none = IndexAllocation::default();
+        let (allocation, shard_allocations) =
+            match self.planner(&self.nodes, &self.data_order, &self.indices) {
+                Planner::Legacy(_) if self.data_order.is_empty() => {
+                    (none.clone(), vec![none; extra_len])
+                }
+                Planner::Legacy(mut placement) => {
+                    let alloc = placement.reconcile(&none, settings.number_of_replicas);
+                    let mut extra = Vec::with_capacity(extra_len);
+                    for _ in 1..unit_count {
+                        extra.push(placement.reconcile(&none, settings.number_of_replicas));
+                    }
+                    (alloc, extra)
+                }
+                Planner::Spread(mut placement) => {
+                    let subject = placement.subject(
+                        uuid,
+                        false,
+                        settings.number_of_shards,
+                        settings.number_of_replicas,
+                        settings.number_of_replicas,
+                        &settings.extra,
+                    );
+                    settings.number_of_replicas = subject.replicas;
+                    let alloc = placement.reconcile(&subject, &none, &none);
+                    let mut extra = Vec::with_capacity(extra_len);
+                    for _ in 1..unit_count {
+                        extra.push(placement.reconcile(&subject, &none, &none));
+                    }
+                    (alloc, extra)
+                }
+            };
+        let shards = derive_shards_units(uuid, &settings, &allocation, &shard_allocations);
         Arc::new(IndexMetadata {
             uuid,
             name,
@@ -1188,6 +1474,7 @@ impl ClusterState {
             mapping,
             shards: Arc::from(shards.as_slice()),
             allocation,
+            shard_allocations,
         })
     }
 
@@ -1198,50 +1485,87 @@ impl ClusterState {
         all
     }
 
-    /// Plans every index of `base` for `nodes` and `order`, then moves copies to even out the
-    /// load; returns the new index map when anything changed.
+    /// Plans every allocation unit of `base` for `nodes` and `order`, then moves copies to even
+    /// out the unit load; returns the new index map when anything changed.
     fn plan_all(
         &self,
         nodes: &BTreeMap<NodeId, Arc<ClusterNode>>,
         order: &[NodeId],
         base: &CoarseMap<IndexUuid, Arc<IndexMetadata>>,
     ) -> Option<CoarseMap<IndexUuid, Arc<IndexMetadata>>> {
+        self.plan_all_inner(nodes, order, base).0
+    }
+
+    fn plan_all_inner(
+        &self,
+        nodes: &BTreeMap<NodeId, Arc<ClusterNode>>,
+        order: &[NodeId],
+        base: &CoarseMap<IndexUuid, Arc<IndexMetadata>>,
+    ) -> (Option<CoarseMap<IndexUuid, Arc<IndexMetadata>>>, StepReport) {
         if base.is_empty() {
-            return None;
+            return (None, StepReport::default());
         }
         let mut placement = self.placement(nodes, order, base);
         let mut metas: Vec<&Arc<IndexMetadata>> = base.values().collect();
         metas.sort_by_key(|m| m.uuid);
-        let mut work: Vec<Work> = metas
-            .into_iter()
-            .map(|meta| Work {
-                meta: Arc::clone(meta),
-                subject: placement.subject_of(meta),
-                alloc: meta.allocation.clone(),
-            })
-            .collect();
+        let mut work: Vec<Work> = Vec::with_capacity(metas.len());
+        for meta in metas {
+            for (unit, alloc) in meta.unit_allocations() {
+                work.push(Work {
+                    key: ShardKey::new(meta.uuid, unit),
+                    meta: Arc::clone(meta),
+                    subject: placement.subject_of_unit(meta, unit),
+                    alloc: alloc.clone(),
+                });
+            }
+        }
         for w in &mut work {
-            // Most indices are where they belong; planning them again would give the same.
+            #[cfg(test)]
+            {
+                placement.steps.units_visited += 1;
+            }
+            // Most units are where they belong; planning them again would give the same.
             if placement.settled(w) {
                 continue;
             }
-            let next = placement.reconcile(&w.subject, &w.meta.allocation, &w.meta.allocation);
+            let Some(old) = w.meta.unit_allocation(w.key.shard) else {
+                continue;
+            };
+            let next = placement.reconcile(&w.subject, old, old);
             w.alloc = next;
         }
         placement.rebalance(&mut work);
         let mut next: Option<CoarseMap<IndexUuid, Arc<IndexMetadata>>> = None;
-        for w in work {
-            if w.alloc != w.meta.allocation
-                || w.subject.replicas != w.meta.settings.number_of_replicas
-            {
-                next.get_or_insert_with(|| base.clone())
-                    .insert(w.meta.uuid, with_plan(&w.meta, w.subject.replicas, w.alloc));
+        let mut start = 0usize;
+        while start < work.len() {
+            let uuid = work[start].key.uuid;
+            let mut end = start + 1;
+            while end < work.len() && work[end].key.uuid == uuid {
+                end += 1;
             }
+            let slice = &work[start..end];
+            let meta = &slice[0].meta;
+            let replicas = slice[0].subject.replicas;
+            let changed = replicas != meta.settings.number_of_replicas
+                || slice.iter().any(|w| {
+                    meta.unit_allocation(w.key.shard)
+                        .is_none_or(|old| w.alloc != *old)
+                });
+            if changed {
+                let all: Vec<IndexAllocation> = slice.iter().map(|w| w.alloc.clone()).collect();
+                next.get_or_insert_with(|| base.clone())
+                    .insert(uuid, with_unit_plans(meta, replicas, all));
+            }
+            start = end;
         }
-        next
+        #[cfg(test)]
+        let steps = placement.steps;
+        #[cfg(not(test))]
+        let steps = ();
+        (next, steps)
     }
 
-    /// Re-places every index; returns the new index map when anything changed.
+    /// Re-places every unit; returns the new index map when anything changed.
     fn reconcile_all(
         &self,
         nodes: &BTreeMap<NodeId, Arc<ClusterNode>>,
@@ -1253,16 +1577,26 @@ impl ClusterState {
         let mut planner = self.planner(nodes, order, &self.indices);
         let mut next: Option<CoarseMap<IndexUuid, Arc<IndexMetadata>>> = None;
         for meta in self.indices_in_order() {
-            let (replicas, alloc) = planner.reconcile(meta, &meta.allocation);
-            if alloc != meta.allocation {
+            let mut changed = false;
+            let mut replicas = meta.settings.number_of_replicas;
+            let mut all = Vec::with_capacity(meta.unit_count() as usize);
+            for (unit, old_alloc) in meta.unit_allocations() {
+                let (next_replicas, alloc) = planner.reconcile_unit(meta, unit, old_alloc);
+                replicas = next_replicas;
+                if alloc != *old_alloc {
+                    changed = true;
+                }
+                all.push(alloc);
+            }
+            if changed {
                 next.get_or_insert_with(|| (*self.indices).clone())
-                    .insert(meta.uuid, with_plan(meta, replicas, alloc));
+                    .insert(meta.uuid, with_unit_plans(meta, replicas, all));
             }
         }
         next
     }
 
-    /// This state with every index placed again, for a change that can alter the answer of the
+    /// This state with every unit placed again, for a change that can alter the answer of the
     /// planner (settings, a new or removed index, a moved copy). 1.0.0 did no such pass.
     pub(crate) fn replanned(mut self) -> Self {
         if self.placement_version == 0 {
@@ -1274,6 +1608,20 @@ impl ClusterState {
             self.indices = Arc::new(indices);
         }
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replanned_counted(mut self) -> (Self, PlanSteps) {
+        if self.placement_version == 0 {
+            return (self, PlanSteps::default());
+        }
+        let nodes = Arc::clone(&self.nodes);
+        let order = Arc::clone(&self.data_order);
+        let (indices, steps) = self.plan_all_inner(&nodes, &order, &self.indices);
+        if let Some(indices) = indices {
+            self.indices = Arc::new(indices);
+        }
+        (self, steps)
     }
 
     fn membership_transition(
@@ -1401,7 +1749,7 @@ impl ClusterState {
         )
     }
 
-    /// Raises the term of every index whose primary is on `node`, where the planner has not
+    /// Raises the term of every unit whose primary is on `node`, where the planner has not
     /// already done so.
     fn raise_terms_of(
         &self,
@@ -1409,20 +1757,35 @@ impl ClusterState {
         planned: &mut Option<CoarseMap<IndexUuid, Arc<IndexMetadata>>>,
     ) {
         for meta in self.indices_in_order() {
-            if meta.allocation.primary.as_ref() != Some(node) {
+            let has_primary = meta
+                .unit_allocations()
+                .any(|(_, alloc)| alloc.primary.as_ref() == Some(node));
+            if !has_primary {
                 continue;
             }
             let indices = planned.get_or_insert_with(|| (*self.indices).clone());
             let Some(now) = indices.get(&meta.uuid) else {
                 continue;
             };
-            if now.allocation.primary_term != meta.allocation.primary_term {
-                continue;
+            let mut all = now.clone_unit_allocations();
+            let mut changed = false;
+            for (unit, old_alloc) in meta.unit_allocations() {
+                if old_alloc.primary.as_ref() != Some(node) {
+                    continue;
+                }
+                let Some(cur) = all.get_mut(unit as usize) else {
+                    continue;
+                };
+                if cur.primary_term != old_alloc.primary_term {
+                    continue;
+                }
+                cur.primary_term = cur.primary_term.saturating_add(1);
+                changed = true;
             }
-            let mut allocation = now.allocation.clone();
-            allocation.primary_term = allocation.primary_term.saturating_add(1);
-            let raised = with_plan(now, now.settings.number_of_replicas, allocation);
-            indices.insert(meta.uuid, raised);
+            if changed {
+                let raised = with_unit_plans(now, now.settings.number_of_replicas, all);
+                indices.insert(meta.uuid, raised);
+            }
         }
     }
 
@@ -1444,11 +1807,19 @@ impl ClusterState {
         let mut planner = self.planner(&nodes, &self.data_order, &self.indices);
         let mut next: Option<CoarseMap<IndexUuid, Arc<IndexMetadata>>> = None;
         for meta in self.indices_in_order() {
-            let alloc = planner.node_left(meta, &node_id);
-            if alloc != meta.allocation {
+            let mut changed = false;
+            let mut all = Vec::with_capacity(meta.unit_count() as usize);
+            for (unit, old_alloc) in meta.unit_allocations() {
+                let alloc = planner.node_left_unit(meta, unit, &node_id);
+                if alloc != *old_alloc {
+                    changed = true;
+                }
+                all.push(alloc);
+            }
+            if changed {
                 next.get_or_insert_with(|| (*self.indices).clone()).insert(
                     meta.uuid,
-                    with_plan(meta, meta.settings.number_of_replicas, alloc),
+                    with_unit_plans(meta, meta.settings.number_of_replicas, all),
                 );
             }
         }
@@ -1477,27 +1848,37 @@ impl ClusterState {
         let mut nodes = (*self.nodes).clone();
         nodes.remove(&node_id);
 
-        // Drop the node from every index; an index with no other in-sync copy blocks the release.
+        // Drop the node from every unit; a unit with no other in-sync copy blocks the release.
         let mut planner = self.planner(&self.nodes, &self.data_order, &self.indices);
         let mut stripped: Option<CoarseMap<IndexUuid, Arc<IndexMetadata>>> = None;
         for meta in self.indices_in_order() {
-            let mut alloc = planner.node_left(meta, &node_id);
-            if alloc.in_sync.contains(&node_id) {
-                return Err(QuorixError::IllegalArgument {
-                    reason: format!(
-                        "node [{node_id}] holds the only in-sync copy of index [{}]",
-                        meta.name
-                    ),
-                });
+            let mut changed = false;
+            let mut all = Vec::with_capacity(meta.unit_count() as usize);
+            for (unit, old_alloc) in meta.unit_allocations() {
+                let mut alloc = planner.node_left_unit(meta, unit, &node_id);
+                if alloc.in_sync.contains(&node_id) {
+                    let which = if meta.is_split() {
+                        format!("shard [{unit}] of index [{}]", meta.name)
+                    } else {
+                        format!("index [{}]", meta.name)
+                    };
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!("node [{node_id}] holds the only in-sync copy of {which}"),
+                    });
+                }
+                alloc.wanted.retain(|n| *n != node_id);
+                alloc.moves.retain(|m| m.from != node_id && m.to != node_id);
+                if alloc != *old_alloc {
+                    changed = true;
+                }
+                all.push(alloc);
             }
-            alloc.wanted.retain(|n| *n != node_id);
-            alloc.moves.retain(|m| m.from != node_id && m.to != node_id);
-            if alloc != meta.allocation {
+            if changed {
                 stripped
                     .get_or_insert_with(|| (*self.indices).clone())
                     .insert(
                         meta.uuid,
-                        with_plan(meta, meta.settings.number_of_replicas, alloc),
+                        with_unit_plans(meta, meta.settings.number_of_replicas, all),
                     );
             }
         }
@@ -1513,16 +1894,24 @@ impl ClusterState {
         self.membership_transition(nodes, order, indices, delta)
     }
 
-    /// The state with the allocation of one index replaced and every index planned again.
-    fn index_transition(
+    /// The state with the allocation of one unit replaced and every unit planned again.
+    fn index_unit_transition(
         &self,
         meta: &IndexMetadata,
+        unit: u32,
         replicas: u32,
         allocation: IndexAllocation,
         delta: ClusterStateDelta,
     ) -> QuorixResult<StateTransition> {
+        let mut all = meta.clone_unit_allocations();
+        let Some(slot) = all.get_mut(unit as usize) else {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("shard [{unit}] does not exist in index [{}]", meta.name),
+            });
+        };
+        *slot = allocation;
         let mut indices = (*self.indices).clone();
-        indices.insert(meta.uuid, with_plan(meta, replicas, allocation));
+        indices.insert(meta.uuid, with_unit_plans(meta, replicas, all));
         let version = self.next_state_version()?;
         let next_state = ClusterState {
             state_version: version,
@@ -1532,17 +1921,32 @@ impl ClusterState {
         Ok(self.changed_transition(next_state.replanned(), delta))
     }
 
+    fn require_shard_placement(&self, shard: u32) -> QuorixResult<()> {
+        if shard > 0 && self.placement_version < SHARD_PLACEMENT_VERSION {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "shard-level copy changes require placement version [{SHARD_PLACEMENT_VERSION}], cluster runs [{}]",
+                    self.placement_version
+                ),
+            });
+        }
+        Ok(())
+    }
+
     pub(super) fn apply_copy_event(
         &self,
         index_uuid: IndexUuid,
+        shard: u32,
         node_id: NodeId,
         primary_term: u64,
         started: bool,
         recovery_id: Option<u64>,
     ) -> QuorixResult<StateTransition> {
+        self.require_shard_placement(shard)?;
         let delta = if started {
             ClusterStateDelta::CopyStarted {
                 index_uuid,
+                shard,
                 node_id: node_id.clone(),
                 primary_term,
                 recovery_id,
@@ -1550,6 +1954,7 @@ impl ClusterState {
         } else {
             ClusterStateDelta::CopyFailed {
                 index_uuid,
+                shard,
                 node_id: node_id.clone(),
                 primary_term,
             }
@@ -1557,13 +1962,12 @@ impl ClusterState {
         let Some(meta) = self.indices.get(&index_uuid) else {
             return Err(index_not_found(index_uuid));
         };
-        let conflict = |reason: String| QuorixError::VersionConflict {
-            index: meta.name.clone(),
-            index_uuid: Some(index_uuid.to_string()),
-            shard: None,
-            reason,
+        let Some(alloc) = meta.unit_allocation(shard) else {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("shard [{shard}] does not exist in index [{}]", meta.name),
+            });
         };
-        let alloc = &meta.allocation;
+        let conflict = |reason: String| conflicting_unit(meta, shard, reason);
         if primary_term != alloc.primary_term {
             return Err(conflict(format!(
                 "primary term {primary_term} of node [{node_id}] is not the current term {}",
@@ -1573,6 +1977,9 @@ impl ClusterState {
 
         let mut next = alloc.clone();
         if started {
+            if alloc.is_converting() {
+                return Err(conflict("index is converting its shard layout".to_owned()));
+            }
             if alloc.in_sync.contains(&node_id) {
                 return Ok(self.unchanged_transition(delta));
             }
@@ -1605,62 +2012,100 @@ impl ClusterState {
                     "the last in-sync copy cannot be failed".to_owned(),
                 ));
             }
+            if alloc.is_converting()
+                && !alloc
+                    .in_sync
+                    .iter()
+                    .any(|n| *n != node_id && !alloc.converting.contains(n))
+            {
+                return Err(conflict(
+                    "cannot fail a copy while no other ready copy exists during conversion"
+                        .to_owned(),
+                ));
+            }
             next.in_sync.retain(|n| *n != node_id);
+            next.converting.retain(|n| *n != node_id);
         }
 
         let mut planner = self.planner(&self.nodes, &self.data_order, &self.indices);
-        let (replicas, next) = planner.reconcile(meta, &next);
-        self.index_transition(meta, replicas, next, delta)
+        let (replicas, next) = planner.reconcile_unit(meta, shard, &next);
+        self.index_unit_transition(meta, shard, replicas, next, delta)
     }
 
-    /// Moves the copy of an index from one node to another (reroute `move`).
+    /// Moves the copy of one unit of an index from one node to another (reroute `move`).
     pub(super) fn apply_move_copy(
         &self,
         index_uuid: IndexUuid,
+        shard: u32,
         from_node: NodeId,
         to_node: NodeId,
     ) -> QuorixResult<StateTransition> {
         self.require_placement()?;
+        self.require_shard_placement(shard)?;
         let delta = ClusterStateDelta::MoveCopy {
             index_uuid,
+            shard,
             from_node: from_node.clone(),
             to_node: to_node.clone(),
         };
         let Some(meta) = self.indices.get(&index_uuid) else {
             return Err(index_not_found(index_uuid));
         };
+        let Some(alloc) = meta.unit_allocation(shard) else {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("shard [{shard}] does not exist in index [{}]", meta.name),
+            });
+        };
+        if alloc.is_converting() {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("index [{}] is converting its shard layout", meta.name),
+            });
+        }
         let mut placement = self.placement(&self.nodes, &self.data_order, &self.indices);
-        let subject = placement.subject_of(meta);
+        let subject = placement.subject_of_unit(meta, shard);
         let next = placement
-            .move_copy(&subject, &meta.allocation, &from_node, &to_node)
+            .move_copy(&subject, alloc, &from_node, &to_node)
             .map_err(|reason| QuorixError::IllegalArgument {
                 reason: format!("cannot move the copy of index [{}]: {reason}", meta.name),
             })?;
-        self.index_transition(meta, subject.replicas, next, delta)
+        self.index_unit_transition(meta, shard, subject.replicas, next, delta)
     }
 
-    /// Cancels a move that involves `node_id` (reroute `cancel`).
+    /// Cancels a move on `shard` that involves `node_id` (reroute `cancel`).
     pub(super) fn apply_cancel_move(
         &self,
         index_uuid: IndexUuid,
+        shard: u32,
         node_id: NodeId,
     ) -> QuorixResult<StateTransition> {
         self.require_placement()?;
+        self.require_shard_placement(shard)?;
         let delta = ClusterStateDelta::CancelMove {
             index_uuid,
+            shard,
             node_id: node_id.clone(),
         };
         let Some(meta) = self.indices.get(&index_uuid) else {
             return Err(index_not_found(index_uuid));
         };
+        let Some(alloc) = meta.unit_allocation(shard) else {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("shard [{shard}] does not exist in index [{}]", meta.name),
+            });
+        };
+        if alloc.is_converting() {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("index [{}] is converting its shard layout", meta.name),
+            });
+        }
         let mut placement = self.placement(&self.nodes, &self.data_order, &self.indices);
-        let subject = placement.subject_of(meta);
+        let subject = placement.subject_of_unit(meta, shard);
         let next = placement
-            .cancel_move(&subject, &meta.allocation, &node_id)
+            .cancel_move(&subject, alloc, &node_id)
             .map_err(|reason| QuorixError::IllegalArgument {
                 reason: format!("cannot cancel the move of index [{}]: {reason}", meta.name),
             })?;
-        self.index_transition(meta, subject.replicas, next, delta)
+        self.index_unit_transition(meta, shard, subject.replicas, next, delta)
     }
 
     /// Deltas that 1.0.0 does not know change nothing until every node knows them.
@@ -1673,25 +2118,32 @@ impl ClusterState {
         Ok(())
     }
 
-    /// The index for a change its primary of term `primary_term` asks for.
-    fn index_of_term(
+    /// The index and unit allocation for a change its primary of term `primary_term` asks for.
+    fn unit_of_term(
         &self,
         index_uuid: IndexUuid,
+        shard: u32,
         primary_term: u64,
-    ) -> QuorixResult<&Arc<IndexMetadata>> {
+    ) -> QuorixResult<(&Arc<IndexMetadata>, &IndexAllocation)> {
         let Some(meta) = self.indices.get(&index_uuid) else {
             return Err(index_not_found(index_uuid));
         };
-        if meta.allocation.primary.is_none() || meta.allocation.primary_term != primary_term {
-            return Err(conflicting(
+        let Some(alloc) = meta.unit_allocation(shard) else {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("shard [{shard}] does not exist in index [{}]", meta.name),
+            });
+        };
+        if alloc.primary.is_none() || alloc.primary_term != primary_term {
+            return Err(conflicting_unit(
                 meta,
+                shard,
                 format!(
                     "primary term {primary_term} is not the current term {}",
-                    meta.allocation.primary_term
+                    alloc.primary_term
                 ),
             ));
         }
-        Ok(meta)
+        Ok((meta, alloc))
     }
 
     /// Ends a move: the source goes away, and when it is the primary the target takes over
@@ -1700,13 +2152,16 @@ impl ClusterState {
     pub(super) fn apply_move_finished(
         &self,
         index_uuid: IndexUuid,
+        shard: u32,
         primary_term: u64,
         source: NodeId,
         target: NodeId,
     ) -> QuorixResult<StateTransition> {
         self.require_placement()?;
+        self.require_shard_placement(shard)?;
         let delta = ClusterStateDelta::MoveFinished {
             index_uuid,
+            shard,
             primary_term,
             source: source.clone(),
             target: target.clone(),
@@ -1714,7 +2169,11 @@ impl ClusterState {
         let Some(meta) = self.indices.get(&index_uuid) else {
             return Err(index_not_found(index_uuid));
         };
-        let alloc = &meta.allocation;
+        let Some(alloc) = meta.unit_allocation(shard) else {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("shard [{shard}] does not exist in index [{}]", meta.name),
+            });
+        };
         let listed = alloc
             .moves
             .iter()
@@ -1737,11 +2196,12 @@ impl ClusterState {
                 return Ok(self.unchanged_transition(delta));
             }
         }
-        let meta = self.index_of_term(index_uuid, primary_term)?;
-        let mut next = meta.allocation.clone();
+        let (meta, alloc) = self.unit_of_term(index_uuid, shard, primary_term)?;
+        let mut next = alloc.clone();
         let Some(listed) = listed.filter(|_| next.in_sync.contains(&target)) else {
-            return Err(conflicting(
+            return Err(conflicting_unit(
                 meta,
+                shard,
                 format!("no finished copy moves from node [{source}] to node [{target}]"),
             ));
         };
@@ -1752,32 +2212,40 @@ impl ClusterState {
             next.primary_term = next.primary_term.saturating_add(1);
         }
         let mut planner = self.planner(&self.nodes, &self.data_order, &self.indices);
-        let (replicas, next) = planner.reconcile(meta, &next);
-        self.index_transition(meta, replicas, next, delta)
+        let (replicas, next) = planner.reconcile_unit(meta, shard, &next);
+        self.index_unit_transition(meta, shard, replicas, next, delta)
     }
 
-    /// Lists every recovering copy of the index anew, so that a `CopyStarted` of a recovery
+    /// Lists every recovering copy of a unit anew, so that a `CopyStarted` of a recovery
     /// that began before is refused.
     pub(super) fn apply_renew_recoveries(
         &self,
         index_uuid: IndexUuid,
+        shard: u32,
         primary_term: u64,
     ) -> QuorixResult<StateTransition> {
         self.require_placement()?;
+        self.require_shard_placement(shard)?;
         let delta = ClusterStateDelta::RenewRecoveries {
             index_uuid,
+            shard,
             primary_term,
         };
-        let meta = self.index_of_term(index_uuid, primary_term)?;
-        if meta.allocation.recovering.is_empty() {
+        let (meta, alloc) = self.unit_of_term(index_uuid, shard, primary_term)?;
+        if alloc.recovering.is_empty() {
             return Ok(self.unchanged_transition(delta));
         }
-        let mut next = meta.allocation.clone();
-        next.recovery_ids.clear();
+        let mut all = meta.clone_unit_allocations();
+        let Some(slot) = all.get_mut(shard as usize) else {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("shard [{shard}] does not exist in index [{}]", meta.name),
+            });
+        };
+        slot.recovery_ids.clear();
         let mut indices = (*self.indices).clone();
         indices.insert(
             meta.uuid,
-            with_plan(meta, meta.settings.number_of_replicas, next),
+            with_unit_plans(meta, meta.settings.number_of_replicas, all),
         );
         let version = self.next_state_version()?;
         let next_state = ClusterState {
@@ -1789,9 +2257,9 @@ impl ClusterState {
     }
 
     /// Switches the cluster to `version`. `nodes` are the ones the leader found to know it; a
-    /// node that joined in between refuses the change. What the state says about the version
-    /// of each node is not looked at: a replica that read a snapshot of a 1.0.0 leader does
-    /// not have it.
+    /// node that joined in between refuses the change. From version 0 to 1, the stored node
+    /// versions are ignored because a replica that read a 1.0.0 snapshot lacks them; for higher
+    /// switches, every known node in the state must already report at least `version`.
     pub(super) fn apply_set_placement_version(
         &self,
         version: u32,
@@ -1804,9 +2272,16 @@ impl ClusterState {
         if version <= self.placement_version {
             return Ok(self.unchanged_transition(delta));
         }
-        if version > PLACEMENT_VERSION {
+        if version > SHARD_PLACEMENT_VERSION {
             return Err(QuorixError::IllegalArgument {
                 reason: format!("placement version [{version}] is not known to this node"),
+            });
+        }
+        if self.placement_version == 0 && version > PLACEMENT_VERSION {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "switch to placement version [{PLACEMENT_VERSION}] before [{version}]"
+                ),
             });
         }
         if let Some(other) = self.nodes.keys().find(|id| !nodes.contains(id)) {
@@ -1814,13 +2289,30 @@ impl ClusterState {
                 reason: format!("node [{other}] is not known to support the placement version"),
             });
         }
-        // Replicas may hold different versions and process ids of a node (see above); from
-        // here on they agree. Every node announces its id again.
+        if self.placement_version > 0
+            && let Some(old) = self
+                .nodes
+                .values()
+                .find(|node| node.placement_version < version)
+        {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "node [{}] reports placement version [{}], below [{version}]",
+                    old.name, old.placement_version
+                ),
+            });
+        }
         let mut all = (*self.nodes).clone();
         for node in all.values_mut() {
             let node = Arc::make_mut(node);
-            node.placement_version = version;
-            node.process_id.clear();
+            if self.placement_version == 0 {
+                // Replicas may hold different versions and process ids until version 1; from
+                // here on they agree, so avoid a needless term bump on later switches.
+                node.placement_version = version;
+                node.process_id.clear();
+            } else {
+                node.placement_version = node.placement_version.max(version);
+            }
         }
         let next_state = ClusterState {
             state_version: self.next_state_version()?,
@@ -1829,6 +2321,156 @@ impl ClusterState {
             ..self.clone()
         };
         Ok(self.changed_transition(next_state.replanned(), delta))
+    }
+
+    /// Converts a whole index into one allocation unit per logical shard in place, keeping the
+    /// same copies, primary, and primary term on every unit and marking every in-sync node as
+    /// converting until its local files are ready.
+    ///
+    /// Does not read `SPLIT_INDICES_ENABLED`: the proposing node decides, and the state checks
+    /// only that placement version 2 is committed.
+    pub(super) fn apply_convert_layout(
+        &self,
+        index_uuid: IndexUuid,
+        primary_term: u64,
+    ) -> QuorixResult<StateTransition> {
+        if self.placement_version < SHARD_PLACEMENT_VERSION {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "converting an index layout requires placement version [{SHARD_PLACEMENT_VERSION}], cluster runs [{}]",
+                    self.placement_version
+                ),
+            });
+        }
+        let delta = ClusterStateDelta::ConvertLayout {
+            index_uuid,
+            primary_term,
+        };
+        let Some(meta) = self.indices.get(&index_uuid) else {
+            return Err(index_not_found(index_uuid));
+        };
+        if meta.is_split() {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("index [{}] is already split into shards", meta.name),
+            });
+        }
+        if meta.settings.number_of_shards <= 1 {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "index [{}] has only [{}] shard; nothing to convert",
+                    meta.name, meta.settings.number_of_shards
+                ),
+            });
+        }
+        if meta
+            .settings
+            .extra
+            .get("index.state")
+            .is_some_and(|v| v == "close")
+        {
+            return Err(QuorixError::IndexClosed {
+                index: meta.name.clone(),
+                index_uuid: meta.uuid.to_hyphenated_string(),
+            });
+        }
+        let alloc = &meta.allocation;
+        if alloc.is_moving() || !alloc.recovering.is_empty() || alloc.is_converting() {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "index [{}] cannot be converted while a copy is moving, recovering, or converting",
+                    meta.name
+                ),
+            });
+        }
+        if alloc.primary.is_none() || alloc.primary_term != primary_term {
+            return Err(conflicting_unit(
+                meta,
+                0,
+                format!(
+                    "primary term {primary_term} is not the current term {}",
+                    alloc.primary_term
+                ),
+            ));
+        }
+        let mut unit_alloc = alloc.clone();
+        unit_alloc.moves.clear();
+        unit_alloc.recovering.clear();
+        unit_alloc.recovery_ids.clear();
+        unit_alloc.converting = unit_alloc.in_sync.clone();
+        let all = vec![unit_alloc; meta.settings.number_of_shards as usize];
+        let mut indices = (*self.indices).clone();
+        indices.insert(
+            meta.uuid,
+            with_unit_plans(meta, meta.settings.number_of_replicas, all),
+        );
+        let next_state = ClusterState {
+            state_version: self.next_state_version()?,
+            indices: Arc::new(indices),
+            ..self.clone()
+        };
+        // Skip `replanned()` so every unit stays on the same nodes while files are converted.
+        Ok(self.changed_transition(next_state, delta))
+    }
+
+    /// Marks `node_id`'s local shard files ready after `ConvertLayout`. Repeat-safe: returns
+    /// unchanged when `node_id` is no longer listed as converting on any unit.
+    pub(super) fn apply_conversion_ready(
+        &self,
+        index_uuid: IndexUuid,
+        node_id: NodeId,
+    ) -> QuorixResult<StateTransition> {
+        if self.placement_version < SHARD_PLACEMENT_VERSION {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "conversion ready requires placement version [{SHARD_PLACEMENT_VERSION}], cluster runs [{}]",
+                    self.placement_version
+                ),
+            });
+        }
+        let delta = ClusterStateDelta::ConversionReady {
+            index_uuid,
+            node_id: node_id.clone(),
+        };
+        let Some(meta) = self.indices.get(&index_uuid) else {
+            return Err(index_not_found(index_uuid));
+        };
+        if !meta.is_split() {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!("index [{}] is not split into shards", meta.name),
+            });
+        }
+        let any_converting = meta.unit_allocations().any(|(_, alloc)| {
+            alloc.in_sync.contains(&node_id) && alloc.converting.contains(&node_id)
+        });
+        if !any_converting {
+            return Ok(self.unchanged_transition(delta));
+        }
+        let mut all = meta.clone_unit_allocations();
+        let mut any_left = false;
+        for alloc in &mut all {
+            if alloc.in_sync.contains(&node_id) {
+                alloc.converting.retain(|n| *n != node_id);
+            }
+            if !alloc.converting.is_empty() {
+                any_left = true;
+            }
+        }
+        let mut indices = (*self.indices).clone();
+        indices.insert(
+            meta.uuid,
+            with_unit_plans(meta, meta.settings.number_of_replicas, all),
+        );
+        let next_state = ClusterState {
+            state_version: self.next_state_version()?,
+            indices: Arc::new(indices),
+            ..self.clone()
+        };
+        let next_state = if any_left {
+            next_state
+        } else {
+            next_state.replanned()
+        };
+        Ok(self.changed_transition(next_state, delta))
     }
 
     /// Gives every copy that is recovering and has no id the id of this state.
@@ -1841,14 +2483,8 @@ impl ClusterState {
             .indices
             .values()
             .filter(|meta| {
-                let a = &meta.allocation;
-                a.recovery_ids.len() != a.recovering.len()
-                    || !a.recovering.iter().all(|n| a.recovery_ids.contains_key(n))
-                    || !a
-                        .recovering
-                        .iter()
-                        .all(|n| a.copied_from.get(n) == a.primary.as_ref())
-                    || !a.copied_from.keys().all(|n| a.copies().any(|c| c == n))
+                meta.unit_allocations()
+                    .any(|(_, alloc)| unit_needs_stamp(alloc))
             })
             .map(|meta| meta.uuid)
             .collect();
@@ -1861,60 +2497,98 @@ impl ClusterState {
                 continue;
             };
             let meta = Arc::make_mut(meta);
-            let a = &mut meta.allocation;
-            a.recovery_ids.retain(|node, _| a.recovering.contains(node));
-            for node in &a.recovering {
-                a.recovery_ids.entry(node.clone()).or_insert(version);
+            if unit_needs_stamp(&meta.allocation) {
+                stamp_allocation(&mut meta.allocation, version);
             }
-            let kept: Vec<NodeId> = a.copies().cloned().collect();
-            a.copied_from.retain(|node, _| kept.contains(node));
-            for node in &a.recovering {
-                match &a.primary {
-                    Some(primary) => a.copied_from.insert(node.clone(), primary.clone()),
-                    None => a.copied_from.remove(node),
-                };
+            for alloc in &mut meta.shard_allocations {
+                if unit_needs_stamp(alloc) {
+                    stamp_allocation(alloc, version);
+                }
             }
         }
     }
 
-    /// Re-places one index after its settings changed. The settings come back with the replica
-    /// count that `auto_expand_replicas` asks for.
+    /// Re-places all units of one index after its settings changed. The settings come back with
+    /// the replica count that `auto_expand_replicas` asks for.
     pub(crate) fn replan_index(
         &self,
         meta: &IndexMetadata,
         mut settings: IndexSettings,
-    ) -> (IndexSettings, IndexAllocation, Vec<ShardRouting>) {
-        let allocation = if self.data_order.is_empty() {
-            meta.allocation.clone()
+    ) -> (
+        IndexSettings,
+        IndexAllocation,
+        Vec<IndexAllocation>,
+        Vec<ShardRouting>,
+    ) {
+        let (unit0, rest) = if self.data_order.is_empty() {
+            (meta.allocation.clone(), meta.shard_allocations.clone())
         } else if self.placement_version == 0 {
             // 1.0.0 placed an index again only when its replica count changed.
             if settings.number_of_replicas == meta.settings.number_of_replicas {
-                meta.allocation.clone()
+                (meta.allocation.clone(), meta.shard_allocations.clone())
             } else {
-                LegacyPlacement::new(&self.nodes, &self.data_order, &self.indices)
-                    .reconcile(&meta.allocation, settings.number_of_replicas)
+                let unit0 = LegacyPlacement::new(&self.nodes, &self.data_order, &self.indices)
+                    .reconcile(&meta.allocation, settings.number_of_replicas);
+                (unit0, meta.shard_allocations.clone())
             }
         } else {
             let mut placement = self.placement(&self.nodes, &self.data_order, &self.indices);
-            let subject = placement.subject(
-                settings.number_of_shards,
-                settings.number_of_replicas,
-                meta.settings.number_of_replicas,
-                &settings.extra,
-            );
-            settings.number_of_replicas = subject.replicas;
-            placement.reconcile(&subject, &meta.allocation, &meta.allocation)
+            let orig_replicas = settings.number_of_replicas;
+            let mut planned_replicas = orig_replicas;
+            let mut all = Vec::with_capacity(meta.unit_count() as usize);
+            for (unit, alloc) in meta.unit_allocations() {
+                let subject = placement.subject(
+                    meta.uuid,
+                    meta.is_split(),
+                    meta.unit_shards(unit),
+                    orig_replicas,
+                    meta.settings.number_of_replicas,
+                    &settings.extra,
+                );
+                planned_replicas = subject.replicas;
+                all.push(placement.reconcile(&subject, alloc, alloc));
+            }
+            settings.number_of_replicas = planned_replicas;
+            let mut iter = all.into_iter();
+            let unit0 = iter.next().unwrap_or_default();
+            let rest = iter.collect();
+            (unit0, rest)
         };
-        let shards = derive_shards(meta.uuid, &settings, &allocation);
-        (settings, allocation, shards)
+        let shards = derive_shards_units(meta.uuid, &settings, &unit0, &rest);
+        (settings, unit0, rest, shards)
     }
 }
 
-fn conflicting(meta: &IndexMetadata, reason: String) -> QuorixError {
+fn unit_needs_stamp(a: &IndexAllocation) -> bool {
+    a.recovery_ids.len() != a.recovering.len()
+        || !a.recovering.iter().all(|n| a.recovery_ids.contains_key(n))
+        || !a
+            .recovering
+            .iter()
+            .all(|n| a.copied_from.get(n) == a.primary.as_ref())
+        || !a.copied_from.keys().all(|n| a.copies().any(|c| c == n))
+}
+
+fn stamp_allocation(a: &mut IndexAllocation, version: u64) {
+    a.recovery_ids.retain(|node, _| a.recovering.contains(node));
+    for node in &a.recovering {
+        a.recovery_ids.entry(node.clone()).or_insert(version);
+    }
+    let kept: Vec<NodeId> = a.copies().cloned().collect();
+    a.copied_from.retain(|node, _| kept.contains(node));
+    for node in &a.recovering {
+        match &a.primary {
+            Some(primary) => a.copied_from.insert(node.clone(), primary.clone()),
+            None => a.copied_from.remove(node),
+        };
+    }
+}
+
+fn conflicting_unit(meta: &IndexMetadata, shard: u32, reason: String) -> QuorixError {
     QuorixError::VersionConflict {
         index: meta.name.clone(),
         index_uuid: Some(meta.uuid.to_string()),
-        shard: None,
+        shard: meta.is_split().then_some(shard),
         reason,
     }
 }

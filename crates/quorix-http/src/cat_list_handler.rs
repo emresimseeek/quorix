@@ -596,7 +596,7 @@ fn segment_cells(
         .map(|(name, seg)| {
             let prirep = if view
                 .index(&name)
-                .is_none_or(|i| i.allocation.primary.as_ref() == Some(&view.local.id))
+                .is_none_or(|i| i.unit_allocation(0).primary.as_ref() == Some(&view.local.id))
             {
                 "p"
             } else {

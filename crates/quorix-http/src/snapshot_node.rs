@@ -9,14 +9,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hyper::{Response, StatusCode};
-use quorix_common::IndexUuid;
+use quorix_common::{IndexUuid, ShardKey};
 use quorix_plugins::{SnapshotError, SnapshotFileRef};
 use serde_json::Value;
 
 use crate::cluster_service::NODE_CALL_HEADER;
 use crate::engine::SingleNodeEngine;
 use crate::server::{FullBytesBody, HttpRequestContext};
-use crate::snapshot_backend::{copy_local_index, restore_local_index};
+use crate::snapshot_backend::{copy_local_unit, restore_local_unit};
 use crate::snapshot_handler::{json_resp, snap_err_resp};
 
 /// How long a node waits for the new index of a restore to appear in its engine.
@@ -73,6 +73,17 @@ pub(crate) async fn dispatch_node_call(
         Ok(repo) => repo,
         Err(err) => return Some(snap_err_resp(&SnapshotError::from(err))),
     };
+    let shard = match ctx.query.extra.get("shard") {
+        None => 0,
+        Some(raw) => match raw.parse::<u32>() {
+            Ok(n) => n,
+            Err(_) => {
+                return Some(snap_err_resp(&SnapshotError::Invalid(
+                    "invalid shard number".to_owned(),
+                )));
+            }
+        },
+    };
     if let Some(text) = copy {
         let Ok(uuid) = text.parse::<IndexUuid>() else {
             return Some(snap_err_resp(&SnapshotError::Invalid(
@@ -85,10 +96,12 @@ pub(crate) async fn dispatch_node_call(
             .index_by_uuid(&uuid)
             .map(|m| m.name.clone())
             .unwrap_or_default();
-        return Some(match copy_local_index(engine, &repo, &uuid, &name).await {
-            Ok(up) => json_resp(200, up.to_value().to_string()),
-            Err(err) => snap_err_resp(&err),
-        });
+        return Some(
+            match copy_local_unit(engine, &repo, ShardKey::new(uuid, shard), &name).await {
+                Ok(up) => json_resp(200, up.to_value().to_string()),
+                Err(err) => snap_err_resp(&err),
+            },
+        );
     }
     let text = restore?;
     let Ok(uuid) = text.parse::<IndexUuid>() else {
@@ -97,7 +110,14 @@ pub(crate) async fn dispatch_node_call(
         )));
     };
     Some(
-        match restore_call(engine, &repo, uuid, &ctx.effective_body).await {
+        match restore_call(
+            engine,
+            &repo,
+            ShardKey::new(uuid, shard),
+            &ctx.effective_body,
+        )
+        .await
+        {
             Ok(()) => json_resp(200, "{\"acknowledged\":true}".to_owned()),
             Err(err) => snap_err_resp(&err),
         },
@@ -107,7 +127,7 @@ pub(crate) async fn dispatch_node_call(
 async fn restore_call(
     engine: &Arc<SingleNodeEngine>,
     repo: &quorix_plugins::SnapshotRepository,
-    uuid: IndexUuid,
+    key: ShardKey,
     body: &[u8],
 ) -> Result<(), SnapshotError> {
     let value: Value = serde_json::from_slice(body)
@@ -116,6 +136,14 @@ async fn restore_call(
         .get("index")
         .and_then(Value::as_str)
         .ok_or_else(|| SnapshotError::Invalid("restore call: index".to_owned()))?;
+    let shard = match value.get("shard") {
+        None | Some(Value::Null) => key.shard,
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| SnapshotError::Invalid("restore call: shard".to_owned()))?,
+    };
+    let target_key = ShardKey::new(key.uuid, shard);
     let commit = value
         .get("commit")
         .and_then(Value::as_str)
@@ -131,14 +159,14 @@ async fn restore_call(
     }
     // The node learns of the new index from the cluster state; its files go in once it has it.
     let mut waited = Duration::ZERO;
-    while !engine.has_local_copy(uuid) {
+    while !engine.has_local_shard(target_key) {
         if waited >= COPY_WAIT {
             return Err(SnapshotError::Store(format!(
-                "index [{name}] did not appear on this node"
+                "index [{name}] shard [{shard}] did not appear on this node"
             )));
         }
         tokio::time::sleep(COPY_POLL).await;
         waited += COPY_POLL;
     }
-    restore_local_index(engine, repo, name, &commit, &files).await
+    restore_local_unit(engine, repo, name, shard, &commit, &files).await
 }

@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use hyper::body::Bytes;
-use quorix_common::{IndexUuid, QuorixError, QuorixResult, ReplicationFault, SegmentUlid};
+use quorix_common::{
+    IndexUuid, QuorixError, QuorixResult, ReplicationFault, SegmentUlid, ShardKey,
+};
 use quorix_index::LiveDocs;
 
 use crate::SingleNodeEngine;
@@ -111,6 +113,8 @@ pub struct RecoveredIndexData {
     pub name: String,
     /// Index UUID.
     pub uuid: IndexUuid,
+    /// Shard number (0 for a whole index).
+    pub shard: u32,
     /// Shard directory chosen via `path.data` striping.
     pub shard_dir: PathBuf,
     /// Flushed `.qseg` segments `(ulid, path, byte_len, file_xxh3_128)` for zero-copy mmap recovery.
@@ -135,7 +139,7 @@ pub struct RecoveredIndexData {
 pub struct RecoveryTarget {
     engine: Arc<SingleNodeEngine>,
     name: String,
-    uuid: IndexUuid,
+    key: ShardKey,
     store: Option<Box<dyn RecoveryStore>>,
     stage: RecoveryStage,
 }
@@ -144,13 +148,13 @@ impl RecoveryTarget {
     pub(crate) fn new(
         engine: Arc<SingleNodeEngine>,
         name: String,
-        uuid: IndexUuid,
+        key: ShardKey,
         store: Box<dyn RecoveryStore>,
     ) -> Self {
         Self {
             engine,
             name,
-            uuid,
+            key,
             store: Some(store),
             stage: RecoveryStage::Receiving,
         }
@@ -180,7 +184,7 @@ impl RecoveryTarget {
     /// then has to start again.
     pub fn buffer_ops(&self, ops: Vec<ReplicatedOp>) -> QuorixResult<()> {
         let term = ops.iter().map(|op| op.primary_term).max().unwrap_or(0);
-        self.engine.buffer_recovery_ops(&self.uuid, term, ops)
+        self.engine.buffer_recovery_ops(self.key, term, ops)
     }
 
     /// Checks and seals the files, replaces the old copy, opens the index and applies the
@@ -204,7 +208,7 @@ impl RecoveryTarget {
         restored: bool,
     ) -> QuorixResult<()> {
         if self.stage == RecoveryStage::Receiving {
-            self.engine.check_recovery_buffer(&self.uuid)?;
+            self.engine.check_recovery_buffer(self.key)?;
             if restored {
                 self.store()?.seal_restored(commit, files)?;
             } else {
@@ -213,12 +217,12 @@ impl RecoveryTarget {
             self.stage = RecoveryStage::Sealed;
         }
         if self.stage == RecoveryStage::Sealed {
-            self.engine.install_recovered_copy(&self.name, &self.uuid)?;
+            self.engine.install_recovered_copy(&self.name, self.key)?;
             // The new directory is the live one now; nothing is left for the store to clean.
             self.store = None;
             self.stage = RecoveryStage::Open;
         }
-        self.engine.drain_recovery_buffer(&self.name, &self.uuid)?;
+        self.engine.drain_recovery_buffer(&self.name, self.key)?;
         self.stage = RecoveryStage::Done;
         Ok(())
     }
@@ -229,11 +233,11 @@ impl Drop for RecoveryTarget {
         match self.stage {
             RecoveryStage::Done => {}
             // The files are in place: the engine keeps the new copy and drops what was buffered.
-            RecoveryStage::Open => self.engine.abandon_recovery(&self.uuid, false),
+            RecoveryStage::Open => self.engine.abandon_recovery(self.key, false),
             RecoveryStage::Receiving | RecoveryStage::Sealed => {
                 // The store removes the new directory when it goes.
                 self.store = None;
-                self.engine.abandon_recovery(&self.uuid, true);
+                self.engine.abandon_recovery(self.key, true);
             }
         }
     }

@@ -16,7 +16,61 @@ pub(super) enum Rerouted {
     },
 }
 
+/// Result of running ingest pipelines before routing a document to its shard primary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutedPipelineOutput {
+    /// Resulting target index (may have been rewritten by the pipeline).
+    pub index: String,
+    /// Resulting document id (may have been rewritten or set by the pipeline).
+    pub id: Option<String>,
+    /// Resulting routing value (may have been rewritten or set by the pipeline).
+    pub routing: Option<String>,
+    /// Rewritten JSON `_source` bytes.
+    pub source: Vec<u8>,
+    /// `true` when a processor dropped the document.
+    pub dropped: bool,
+}
+
 impl SingleNodeEngine {
+    /// Runs the resolved initial and final ingest pipelines for a write before shard routing,
+    /// using the engine's neural inference provider and pipeline execution path. Returns
+    /// `Ok(None)` when no pipeline applies.
+    pub fn run_ingest_pipeline(
+        &self,
+        index: &str,
+        id: Option<&str>,
+        routing: Option<&str>,
+        source: &[u8],
+        override_pipeline: Option<&str>,
+    ) -> QuorixResult<Option<RoutedPipelineOutput>> {
+        let (initial, final_p) = self.resolve_ingest_pipelines(index, override_pipeline);
+        if initial.is_none() && final_p.is_none() {
+            return Ok(None);
+        }
+        let state = self.store.current_state();
+        let mut doc = crate::ingest::IngestDoc::from_json_source(
+            index.to_owned(),
+            id.map(str::to_owned),
+            routing.map(str::to_owned),
+            source,
+        )?;
+        let neural = self.effective_neural_provider();
+        let dropped = crate::ingest::PipelineExecutor::execute_chain_with_neural(
+            &state,
+            initial.as_deref(),
+            final_p.as_deref(),
+            &mut doc,
+            Some(neural.as_ref()),
+        )?;
+        Ok(Some(RoutedPipelineOutput {
+            index: doc.index.clone(),
+            id: doc.id.clone(),
+            routing: doc.routing.clone(),
+            source: doc.source_to_json_bytes(),
+            dropped,
+        }))
+    }
+
     /// The refusal of a write with `require_alias` to `index`, which is no alias.
     fn require_alias_refusal(&self, index: &str) -> QuorixResult<()> {
         if self.store.current_state().alias(index).is_some() {
@@ -41,7 +95,8 @@ impl SingleNodeEngine {
         source: &[u8],
         opts: &WriteOptions,
     ) -> QuorixResult<Option<Rerouted>> {
-        if opts.pipeline.as_deref() == Some("_none") && !opts.require_alias {
+        if opts.pipeline_done || (opts.pipeline.as_deref() == Some("_none") && !opts.require_alias)
+        {
             return Ok(None);
         }
         let state = self.store.current_state();

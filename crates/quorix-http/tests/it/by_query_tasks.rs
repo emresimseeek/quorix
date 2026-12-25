@@ -515,15 +515,20 @@ struct LogCounter {
 }
 
 impl NodePersistence for LogCounter {
-    fn on_index_created(&self, _index: &str, _uuid: IndexUuid) -> QuorixResult<()> {
+    fn on_index_created(&self, _index: &str, _key: quorix_common::ShardKey) -> QuorixResult<()> {
         Ok(())
     }
 
-    fn on_index_deleted(&self, _index: &str, _uuid: IndexUuid) -> QuorixResult<()> {
+    fn on_index_deleted(&self, _index: &str, _key: quorix_common::ShardKey) -> QuorixResult<()> {
         Ok(())
     }
 
-    fn on_wal_record(&self, _index: &str, _uuid: IndexUuid, _op: &WalOp<'_>) -> QuorixResult<()> {
+    fn on_wal_record(
+        &self,
+        _index: &str,
+        _key: quorix_common::ShardKey,
+        _op: &WalOp<'_>,
+    ) -> QuorixResult<()> {
         self.alone.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -531,7 +536,7 @@ impl NodePersistence for LogCounter {
     fn on_wal_records_batch(
         &self,
         _index: &str,
-        _uuid: IndexUuid,
+        _key: quorix_common::ShardKey,
         _primary_term: u64,
         records: Vec<WalBatchEntry>,
     ) -> QuorixResult<()> {
@@ -542,7 +547,7 @@ impl NodePersistence for LogCounter {
     fn on_segment_flushed(
         &self,
         _index: &str,
-        _uuid: IndexUuid,
+        _key: quorix_common::ShardKey,
         _ulid: SegmentUlid,
         _doc_count: u32,
         _qseg_bytes: &[u8],
@@ -557,7 +562,7 @@ impl NodePersistence for LogCounter {
     fn on_segments_replaced(
         &self,
         _index: &str,
-        _uuid: IndexUuid,
+        _key: quorix_common::ShardKey,
         _active_segments: &[(SegmentUlid, u32, u64, u128)],
         _max_seq_no: u64,
         _primary_term: u64,

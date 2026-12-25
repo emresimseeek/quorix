@@ -15,14 +15,14 @@ use openraft::type_config::async_runtime::WatchReceiver;
 use openraft::vote::RaftLeaderId;
 use openraft::{Config, LogId, Membership, SnapshotPolicy};
 use quorix_common::{
-    ClusterStateDelta, IndexMapping, IndexMetadata, IndexSettings, IndexUuid, MetadataStore,
-    PrimaryTerm, ShardId, ShardRouting, ShardState,
+    ClusterStateDelta, IndexAllocation, IndexMapping, IndexMetadata, IndexSettings, IndexUuid,
+    MetadataStore, PrimaryTerm, ShardId, ShardRouting, ShardState,
 };
 use quorix_raft::{
     BootstrapAction, ClusterBootstrapConfig, DEFAULT_INDICES_PER_CHUNK, QuorixRaftNode,
     QuorixRaftStateMachine, QuorixRaftTypeConfig, SNAPSHOT_FILENAME, SerializableClusterState,
     SnapshotChunk, SnapshotChunkReceiver, SnapshotChunkSender, SnapshotStreamConfig,
-    bootstrap_cluster_node, ensure_fresh_for_bootstrap,
+    bootstrap_cluster_node, check_snapshot_placement_version, ensure_fresh_for_bootstrap,
 };
 use quorix_storage::{
     AlignedBuf, OpenFlags, PAGE_SIZE, RandomReadWrite, SimStorageIo, StorageIo, SyncMode,
@@ -62,6 +62,7 @@ fn make_compact_index(i: u64) -> IndexMetadata {
         mapping: IndexMapping::default(),
         shards: Arc::from([shard]),
         allocation: Default::default(),
+        shard_allocations: Vec::new(),
     }
 }
 
@@ -118,7 +119,7 @@ pub(crate) async fn write_sim_file(storage: &SimStorageIo, path: &Path, data: &[
 #[test]
 fn a_snapshot_with_a_placement_version_has_the_other_magic_and_reads_back() {
     let mut cluster_state = make_cluster_state(uuid_from_u64(7), "placed", 3);
-    for (version, magic) in [(0, b"QSC1"), (1, b"QSC2")] {
+    for (version, magic) in [(0, b"QSC1"), (1, b"QSC2"), (2, b"QSC2")] {
         cluster_state.placement_version = version;
         let (bytes, _) = SnapshotChunkSender::from_parts(
             "placed".to_owned(),
@@ -146,7 +147,8 @@ fn a_snapshot_with_a_placement_version_has_the_other_magic_and_reads_back() {
 #[tokio::test]
 async fn a_snapshot_of_a_later_placement_version_is_not_opened() {
     let mut cluster_state = make_cluster_state(uuid_from_u64(8), "later", 1);
-    cluster_state.placement_version = quorix_common::PLACEMENT_VERSION + 1;
+    cluster_state.placement_version =
+        quorix_common::reported_placement_version(quorix_common::SPLIT_INDICES_ENABLED) + 1;
     let (bytes, _) = SnapshotChunkSender::from_parts(
         "later".to_owned(),
         None,
@@ -170,6 +172,103 @@ async fn a_snapshot_of_a_later_placement_version_is_not_opened() {
     assert!(
         refused.to_string().contains("placement version"),
         "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn a_snapshot_with_marker_two_is_refused_by_a_binary_that_knows_one() {
+    let mut cluster_state = make_cluster_state(uuid_from_u64(9), "shards", 1);
+    cluster_state.placement_version = quorix_common::SHARD_PLACEMENT_VERSION;
+    cluster_state.indices[0].settings = IndexSettings::new(2, 0);
+    cluster_state.indices[0].shard_allocations = vec![IndexAllocation {
+        primary_term: 3,
+        ..IndexAllocation::default()
+    }];
+    let (bytes, _) = SnapshotChunkSender::from_parts(
+        "shards".to_owned(),
+        None,
+        &StoredMembershipOf::<QuorixRaftTypeConfig>::default(),
+        &BTreeMap::new(),
+        1,
+        Some(&cluster_state),
+        SnapshotStreamConfig::default(),
+    )
+    .expect("sender")
+    .encode_all_framed()
+    .expect("encodes");
+
+    let refused = check_snapshot_placement_version(&bytes, quorix_common::PLACEMENT_VERSION)
+        .expect_err("marker 2 must be refused when max known is 1");
+    assert!(
+        refused.to_string().contains("placement version [2]"),
+        "{refused}"
+    );
+    assert!(refused.to_string().contains("[1]"), "{refused}");
+
+    let storage = Arc::new(SimStorageIo::new());
+    let dir = PathBuf::from("/shards-v2");
+    storage.create_dir_all(&dir).expect("create_dir_all");
+    write_sim_file(storage.as_ref(), &dir.join(SNAPSHOT_FILENAME), &bytes).await;
+
+    // Default open has the split-indices switch off (limit 1), so it refuses marker 2.
+    let refused_open = QuorixRaftStateMachine::open(Arc::clone(&storage), dir.clone())
+        .await
+        .err()
+        .expect("switch-off binary must refuse marker 2");
+    assert!(
+        refused_open.to_string().contains("placement version [2]"),
+        "{refused_open}"
+    );
+
+    // An explicit limit of 2 opens marker 2 and preserves shard_allocations.
+    let opened = QuorixRaftStateMachine::open_with_max_placement_version(
+        Arc::clone(&storage),
+        dir.clone(),
+        uuid_from_u64(9),
+        "shards",
+        quorix_common::SHARD_PLACEMENT_VERSION,
+    )
+    .await
+    .expect("limit 2 opens marker 2")
+    .current_state();
+    assert_eq!(
+        opened.placement_version,
+        quorix_common::SHARD_PLACEMENT_VERSION
+    );
+    let idx = opened.index_by_name("idx-00000").expect("index");
+    assert_eq!(idx.shard_allocations.len(), 1);
+    assert_eq!(idx.shard_allocations[0].primary_term, 3);
+
+    // A marker above the explicit limit (3 > 2) is refused too.
+    cluster_state.placement_version = quorix_common::SHARD_PLACEMENT_VERSION + 1;
+    let (v3_bytes, _) = SnapshotChunkSender::from_parts(
+        "shards-v3".to_owned(),
+        None,
+        &StoredMembershipOf::<QuorixRaftTypeConfig>::default(),
+        &BTreeMap::new(),
+        1,
+        Some(&cluster_state),
+        SnapshotStreamConfig::default(),
+    )
+    .expect("sender")
+    .encode_all_framed()
+    .expect("encodes");
+    let v3_dir = PathBuf::from("/shards-v3");
+    storage.create_dir_all(&v3_dir).expect("create_dir_all");
+    write_sim_file(storage.as_ref(), &v3_dir.join(SNAPSHOT_FILENAME), &v3_bytes).await;
+    let refused_v3 = QuorixRaftStateMachine::open_with_max_placement_version(
+        storage,
+        v3_dir,
+        uuid_from_u64(9),
+        "shards-v3",
+        quorix_common::SHARD_PLACEMENT_VERSION,
+    )
+    .await
+    .err()
+    .expect("limit 2 must refuse marker 3");
+    assert!(
+        refused_v3.to_string().contains("placement version [3]"),
+        "{refused_v3}"
     );
 }
 

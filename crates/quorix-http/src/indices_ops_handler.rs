@@ -191,6 +191,9 @@ pub async fn dispatch_indices_extended(
         "indices.shrink" => Some(op_shrink(engine, ctx).await),
         "indices.split" => Some(op_split(engine, ctx).await),
         "indices.clone" => Some(op_clone(engine, ctx).await),
+        "indices.convert_shards" => {
+            Some(crate::convert_shards::op_convert_shards(engine, ctx).await)
+        }
         "indices.forcemerge" => Some(op_forcemerge(engine, ctx).await),
         "indices.clear_cache" => Some(op_clear_cache(engine, ctx).await),
         "indices.recovery" => Some(op_recovery(engine, ctx).await),
@@ -411,8 +414,7 @@ async fn op_forcemerge(
         crate::cluster_view::ClusterView::of(&eng).retain_held(&mut targets);
         eng.forcemerge_indices(&targets, max_num_segments, only_expunge_deletes, flush)?;
         let view = crate::cluster_view::ClusterView::of(&eng);
-        view.retain_counted(&mut targets);
-        let counts = view.health(Some(&targets)).counts;
+        let counts = view.local_primary_counts(&targets);
         let (total, ok) = if primary_only {
             (counts.active_primary, counts.active_primary)
         } else {
@@ -745,61 +747,74 @@ async fn op_segments(
     })
     .await?;
     let view = crate::cluster_view::ClusterView::of(engine);
-    let total = infos
-        .iter()
-        .filter_map(|info| view.index(&info.index))
-        .map(|index| u64::from(index.number_of_shards))
-        .sum();
+    let held_names: Vec<String> = infos.iter().map(|i| i.index.clone()).collect();
+    let counts = view.local_primary_counts(&held_names);
+    let total = counts.active + counts.initializing + counts.unassigned;
+    let successful = counts.active;
     let local_id = view.local.id.clone();
     let mut out = Vec::with_capacity(256);
     out.push(b'{');
-    write_shards_header(&mut out, total, total);
+    write_shards_header(&mut out, total, successful);
     out.extend_from_slice(b",\"indices\":{");
     for (i, idx) in infos.iter().enumerate() {
-        let is_primary = view
-            .index(&idx.index)
-            .is_none_or(|index| index.allocation.primary.as_ref() == Some(&local_id));
         if i > 0 {
             out.push(b',');
         }
         write_key(&mut out, &idx.index);
-        out.extend_from_slice(
-            b"{\"shards\":{\"0\":[{\"routing\":{\"state\":\"STARTED\",\"primary\":",
-        );
-        write_bool(&mut out, is_primary);
-        out.extend_from_slice(b",\"node\":");
-        write_json_str(&mut out, local_id.as_str());
-        out.extend_from_slice(b"},\"num_committed_segments\":");
-        write_u64(&mut out, idx.segments.len() as u64);
-        out.extend_from_slice(b",\"num_search_segments\":");
-        write_u64(&mut out, idx.segments.len() as u64);
-        out.extend_from_slice(b",\"segments\":{");
-        for (si, seg) in idx.segments.iter().enumerate() {
-            if si > 0 {
+        out.extend_from_slice(b"{\"shards\":{");
+        let index_view = view.index(&idx.index);
+        let held_shards: Vec<(u32, bool)> = match index_view {
+            Some(index) if index.is_split() => index
+                .routing
+                .iter()
+                .filter(|r| r.node_id.as_ref() == Some(&local_id))
+                .map(|r| (r.shard_id.as_u32(), r.primary))
+                .collect(),
+            Some(index) => vec![(0, index.allocation.primary.as_ref() == Some(&local_id))],
+            None => vec![(0, true)],
+        };
+        for (slot, (shard_id, is_primary)) in held_shards.iter().enumerate() {
+            if slot > 0 {
                 out.push(b',');
             }
-            write_key(&mut out, &segment_name(si as u64));
-            out.extend_from_slice(b"{\"generation\":");
-            write_u64(&mut out, si as u64);
-            out.extend_from_slice(b",\"num_docs\":");
-            write_u64(&mut out, seg.num_docs);
-            out.extend_from_slice(b",\"deleted_docs\":");
-            write_u64(&mut out, seg.deleted_docs);
-            out.extend_from_slice(b",\"size_in_bytes\":");
-            write_u64(&mut out, seg.size_in_bytes);
-            out.extend_from_slice(b",\"memory_in_bytes\":");
-            write_u64(&mut out, seg.memory_in_bytes);
-            out.extend_from_slice(b",\"committed\":");
-            write_bool(&mut out, seg.committed);
-            out.extend_from_slice(b",\"search\":");
-            write_bool(&mut out, seg.search);
-            out.extend_from_slice(b",\"version\":");
-            write_json_str(&mut out, &seg.version);
-            out.extend_from_slice(b",\"compound\":");
-            write_bool(&mut out, seg.compound);
-            out.push(b'}');
+            write_key(&mut out, &shard_id.to_string());
+            out.extend_from_slice(b"[{\"routing\":{\"state\":\"STARTED\",\"primary\":");
+            write_bool(&mut out, *is_primary);
+            out.extend_from_slice(b",\"node\":");
+            write_json_str(&mut out, local_id.as_str());
+            out.extend_from_slice(b"},\"num_committed_segments\":");
+            write_u64(&mut out, idx.segments.len() as u64);
+            out.extend_from_slice(b",\"num_search_segments\":");
+            write_u64(&mut out, idx.segments.len() as u64);
+            out.extend_from_slice(b",\"segments\":{");
+            for (si, seg) in idx.segments.iter().enumerate() {
+                if si > 0 {
+                    out.push(b',');
+                }
+                write_key(&mut out, &segment_name(si as u64));
+                out.extend_from_slice(b"{\"generation\":");
+                write_u64(&mut out, si as u64);
+                out.extend_from_slice(b",\"num_docs\":");
+                write_u64(&mut out, seg.num_docs);
+                out.extend_from_slice(b",\"deleted_docs\":");
+                write_u64(&mut out, seg.deleted_docs);
+                out.extend_from_slice(b",\"size_in_bytes\":");
+                write_u64(&mut out, seg.size_in_bytes);
+                out.extend_from_slice(b",\"memory_in_bytes\":");
+                write_u64(&mut out, seg.memory_in_bytes);
+                out.extend_from_slice(b",\"committed\":");
+                write_bool(&mut out, seg.committed);
+                out.extend_from_slice(b",\"search\":");
+                write_bool(&mut out, seg.search);
+                out.extend_from_slice(b",\"version\":");
+                write_json_str(&mut out, &seg.version);
+                out.extend_from_slice(b",\"compound\":");
+                write_bool(&mut out, seg.compound);
+                out.push(b'}');
+            }
+            out.extend_from_slice(b"}}]");
         }
-        out.extend_from_slice(b"}}]}}");
+        out.extend_from_slice(b"}}");
     }
     out.extend_from_slice(b"}}");
     Ok(ok_json(StatusCode::OK, out))
@@ -876,8 +891,9 @@ async fn op_shard_stores(
             }
             write_key(&mut out, &shard.to_string());
             out.extend_from_slice(b"{\"stores\":[");
+            let alloc = index.unit_allocation(shard);
             let mut first = true;
-            for node_id in &index.allocation.in_sync {
+            for node_id in &alloc.in_sync {
                 let Some(node) = view.node(node_id) else {
                     continue;
                 };
@@ -899,7 +915,7 @@ async fn op_shard_stores(
                     &crate::cluster_report::allocation_id(index, shard, node_id),
                 );
                 out.extend_from_slice(b",\"allocation\":");
-                let kind = if index.allocation.primary.as_ref() == Some(node_id) {
+                let kind = if alloc.primary.as_ref() == Some(node_id) {
                     "primary"
                 } else {
                     "replica"
@@ -1477,8 +1493,7 @@ async fn op_upgrade(
         let view = crate::cluster_view::ClusterView::of(&eng);
         view.retain_held(&mut targets);
         let infos = eng.upgrade_info(&targets)?;
-        view.retain_counted(&mut targets);
-        let counts = view.health(Some(&targets)).counts;
+        let counts = view.local_primary_counts(&targets);
         Ok((infos, counts))
     })
     .await?;

@@ -5,7 +5,10 @@
 //! tell apart (an old term, a missing mapping, operations that are no longer kept) travels in
 //! the answer as a [`Fault`]; anything else is an error of the call.
 
-use quorix_common::{IndexUuid, NodeId, QuorixError, ReplicationFault};
+use quorix_common::{
+    IndexUuid, NodeId, QuorixError, QuorixResult, ReplicationFault, SHARD_PLACEMENT_VERSION,
+    ShardKey,
+};
 use quorix_http::{Bytes, OpKind, ReplicatedOp};
 use quorix_transport::NodeCallError;
 
@@ -45,7 +48,7 @@ pub const MAX_READ_BYTES: u32 = 4 * 1024 * 1024;
 /// Largest answer of the small calls (checkpoints, start, finalize, release).
 pub const MAX_SMALL_ANSWER_BYTES: usize = 8 * 1024 * 1024;
 
-/// Which index a message is about.
+/// Which index (and shard unit) a message is about.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct IndexRef {
     /// 16 bytes of the index uuid.
@@ -54,15 +57,25 @@ pub struct IndexRef {
     /// Index name, for messages and logs; the uuid decides.
     #[prost(string, tag = "2")]
     pub name: String,
+    /// Shard unit within the index (`0` for a whole index; omitted on the wire when `0`).
+    #[prost(uint32, tag = "3")]
+    pub shard: u32,
 }
 
 impl IndexRef {
-    /// The reference to an index.
+    /// The reference to a whole index (shard `0`).
     #[must_use]
     pub fn new(uuid: &IndexUuid, name: &str) -> Self {
+        Self::for_shard(ShardKey::whole(*uuid), name)
+    }
+
+    /// The reference to one shard unit of an index.
+    #[must_use]
+    pub fn for_shard(key: ShardKey, name: &str) -> Self {
         Self {
-            uuid: uuid.as_bytes().to_vec(),
+            uuid: key.uuid.as_bytes().to_vec(),
             name: name.to_owned(),
+            shard: key.shard,
         }
     }
 
@@ -72,6 +85,46 @@ impl IndexRef {
             .map(IndexUuid::from_bytes)
             .map_err(|_| bad_message("an index uuid must have 16 bytes"))
     }
+
+    /// The shard key, or a 400 error for a malformed index uuid.
+    pub fn shard_key(&self) -> Result<ShardKey, NodeCallError> {
+        Ok(ShardKey::new(self.uuid()?, self.shard))
+    }
+}
+
+/// Builds an [`IndexRef`] for `key`, refusing shard > 0 below placement version 2 so an older
+/// node that ignores tag 3 can never receive a message meant for another shard.
+pub fn index_ref_for_placement(
+    key: ShardKey,
+    name: &str,
+    placement_version: u32,
+) -> QuorixResult<IndexRef> {
+    if key.shard > 0 && placement_version < SHARD_PLACEMENT_VERSION {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!(
+                "cannot address shard [{}] of [{name}] below placement version [{SHARD_PLACEMENT_VERSION}]",
+                key.shard
+            ),
+        });
+    }
+    Ok(IndexRef::for_shard(key, name))
+}
+
+/// Refuses messages naming shard > 0 when the cluster has not switched to placement version 2.
+pub fn require_shard_for_placement(
+    key: ShardKey,
+    name: &str,
+    placement_version: u32,
+) -> QuorixResult<()> {
+    if key.shard > 0 && placement_version < SHARD_PLACEMENT_VERSION {
+        return Err(QuorixError::IllegalArgument {
+            reason: format!(
+                "shard [{}] of [{name}] requires placement version [{SHARD_PLACEMENT_VERSION}]",
+                key.shard
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Kind of an operation.
@@ -634,6 +687,9 @@ pub struct WriteOpsRequest {
     /// Longest time the primary may take, in milliseconds.
     #[prost(uint64, tag = "12")]
     pub timeout_ms: u64,
+    /// `true` when `id` was generated before routing so the primary keeps the auto-id fast path.
+    #[prost(bool, tag = "13")]
+    pub generated_id: bool,
 }
 
 /// Answer of `write.ops`.
@@ -796,7 +852,51 @@ mod tests {
         let reference = IndexRef {
             uuid: vec![1, 2, 3],
             name: "x".to_owned(),
+            shard: 0,
         };
         assert!(reference.uuid().is_err());
+    }
+
+    #[test]
+    fn index_ref_omits_shard_zero_and_decodes_legacy_messages_as_shard_zero() {
+        #[derive(Clone, PartialEq, prost::Message)]
+        struct OldIndexRef {
+            #[prost(bytes = "vec", tag = "1")]
+            uuid: Vec<u8>,
+            #[prost(string, tag = "2")]
+            name: String,
+        }
+
+        let uuid = IndexUuid::from_bytes([9; 16]);
+        let old = OldIndexRef {
+            uuid: uuid.as_bytes().to_vec(),
+            name: "logs".to_owned(),
+        };
+        let old_bytes = encode_message(&old);
+
+        let whole = IndexRef::new(&uuid, "logs");
+        assert_eq!(encode_message(&whole), old_bytes);
+        let decoded_whole: IndexRef = decode_message(&old_bytes).expect("decode old");
+        assert_eq!(
+            decoded_whole.shard_key().expect("key"),
+            ShardKey::whole(uuid)
+        );
+
+        let split = IndexRef::for_shard(ShardKey::new(uuid, 2), "logs");
+        let split_bytes = encode_message(&split);
+        assert_ne!(split_bytes, old_bytes);
+        let decoded_split: IndexRef = decode_message(&split_bytes).expect("decode split");
+        assert_eq!(
+            decoded_split.shard_key().expect("key"),
+            ShardKey::new(uuid, 2)
+        );
+        // An older node reading a message with tag 3 ignores the unknown field.
+        let as_old: OldIndexRef = decode_message(&split_bytes).expect("old ignores tag 3");
+        assert_eq!(as_old, old);
+
+        // Sending shard > 0 is refused below placement version 2.
+        assert!(index_ref_for_placement(ShardKey::new(uuid, 1), "logs", 1).is_err());
+        assert!(index_ref_for_placement(ShardKey::whole(uuid), "logs", 1).is_ok());
+        assert!(index_ref_for_placement(ShardKey::new(uuid, 1), "logs", 2).is_ok());
     }
 }

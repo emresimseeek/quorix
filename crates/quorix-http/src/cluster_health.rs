@@ -605,6 +605,7 @@ mod tests {
             state
                 .apply_delta_pure(quorix_common::ClusterStateDelta::CopyStarted {
                     index_uuid: uuid,
+                    shard: 0,
                     node_id: recovering,
                     primary_term: term,
                     recovery_id: None,

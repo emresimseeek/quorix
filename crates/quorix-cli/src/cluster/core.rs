@@ -80,6 +80,16 @@ impl MethodTable {
     }
 }
 
+/// Hook invoked by `CoreClusterService::convert_shards` to drive in-place shard conversion.
+pub type ConvertHook = Arc<
+    dyn Fn(
+            String,
+            quorix_http::cluster_service::ConvertProgress,
+        ) -> BoxFuture<'static, QuorixResult<bool>>
+        + Send
+        + Sync,
+>;
+
 /// Everything a clustered node runs with.
 pub struct ClusterCore {
     /// Settings of the node.
@@ -104,6 +114,8 @@ pub struct ClusterCore {
     pub gate: OnceLock<Arc<dyn CallGate>>,
     /// Client of the internal HTTP listener, set when the listener is bound.
     pub local_http: OnceLock<LocalHttp>,
+    /// Drives in-place shard conversion on unit-0 primaries once registered at startup.
+    pub convert_hook: OnceLock<ConvertHook>,
     /// Sends state changes to the leader.
     pub forwarder: NodeCallDeltaForwarder,
     /// Logger.
@@ -258,7 +270,9 @@ impl ClusterCore {
             version,
             attributes: std::collections::BTreeMap::new(),
             present: true,
-            placement_version: quorix_common::PLACEMENT_VERSION,
+            placement_version: quorix_common::reported_placement_version(
+                quorix_common::SPLIT_INDICES_ENABLED,
+            ),
             process_id: IndexUuid::generate(&mut OsRng::new()).to_hyphenated_string(),
         };
         let rpc = RaftRpcServer::new(raft.raft().clone(), raft.leader_contact_handle());
@@ -275,6 +289,7 @@ impl ClusterCore {
             methods: MethodTable::default(),
             gate: OnceLock::new(),
             local_http: OnceLock::new(),
+            convert_hook: OnceLock::new(),
             forwarder,
             logger,
             shutting_down: AtomicBool::new(false),
@@ -497,21 +512,20 @@ fn outbound_ip(target: SocketAddr) -> Option<IpAddr> {
     (!ip.is_unspecified()).then_some(ip)
 }
 
-/// `true` when `state` names `me` primary of an index for which `applied` does not.
+/// `true` when `state` names `me` primary of a shard unit for which `applied` does not.
 fn primaries_missing(state: &ClusterState, applied: Option<&ClusterState>, me: &NodeId) -> bool {
     if applied.is_some_and(|applied| applied.state_version >= state.state_version) {
         return false;
     }
-    let mine = |meta: &quorix_common::IndexMetadata| meta.allocation.primary.as_ref() == Some(me);
-    state
-        .indices
-        .values()
-        .filter(|meta| mine(meta))
-        .any(|meta| {
-            applied
-                .and_then(|applied| applied.index_by_uuid(&meta.uuid))
-                .is_none_or(|known| !mine(known))
+    state.indices.values().any(|meta| {
+        meta.unit_allocations().any(|(unit, alloc)| {
+            alloc.primary.as_ref() == Some(me)
+                && applied
+                    .and_then(|applied| applied.index_by_uuid(&meta.uuid))
+                    .and_then(|known| known.unit_allocation(unit))
+                    .is_none_or(|known| known.primary.as_ref() != Some(me))
         })
+    })
 }
 
 #[cfg(test)]
@@ -568,5 +582,23 @@ mod tests {
             },
         );
         assert!(!primaries_missing(&later, Some(&created), &me));
+
+        // Shard 1 primary on `me` counts even when shard 0 is on another node.
+        let mut split = created.clone();
+        let meta = std::sync::Arc::make_mut(
+            std::sync::Arc::make_mut(&mut split.indices)
+                .get_mut(&IndexUuid::from_bytes([2; 16]))
+                .expect("index"),
+        );
+        meta.allocation.primary = Some(other.clone());
+        meta.shard_allocations = vec![quorix_common::IndexAllocation {
+            primary_term: 1,
+            primary: Some(me.clone()),
+            in_sync: vec![me.clone()],
+            ..Default::default()
+        }];
+        split.state_version += 1;
+        assert!(primaries_missing(&split, Some(&created), &me));
+        assert!(!primaries_missing(&split, Some(&split), &me));
     }
 }

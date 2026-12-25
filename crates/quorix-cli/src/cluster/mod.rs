@@ -8,6 +8,7 @@ pub mod boot;
 pub mod call_limits;
 pub mod calls;
 pub mod checkpoint_sync;
+pub mod convert_shards;
 pub mod copy_outcomes;
 pub mod core;
 pub mod discovery;

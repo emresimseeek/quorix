@@ -798,8 +798,16 @@ impl SingleNodeEngine {
             let id = req.id.as_deref().unwrap_or("null");
             format!("termvectors [{name}][{id}]: routing [null]")
         })?;
-        let shard = self.shard(index)?;
         let routing = self.read_routing(index, req.routing.as_deref())?;
+        let shard = if req.inline_doc.is_some() {
+            self.shard(index)?
+        } else {
+            self.shard_for_doc(
+                index,
+                req.id.as_deref().unwrap_or_default(),
+                routing.as_deref(),
+            )?
+        };
         let sec = self.index_security(sec, &shard.name);
         let limited = !sec.hides_nothing();
         // Field rules alone, without the rights of a user, only choose the fields of the answer.
@@ -809,6 +817,7 @@ impl SingleNodeEngine {
             crate::indices_ops::check_read_allowed(&state.metadata)?;
             Arc::clone(&state.metadata)
         };
+        let split = self.unit_count_for(&meta) > 1;
         let mut result = TermVectorsResult {
             index: shard.name.clone(),
             id: req.id.clone(),
@@ -824,7 +833,7 @@ impl SingleNodeEngine {
             crate::routing_ops::check_read(&meta, id, routing.as_deref())?;
             // Rules are applied to segments: a user with rules sees refreshed documents only.
             let doc = if by_segments {
-                self.get_limited_doc(&shard.name, id, &sec)?
+                self.get_limited_doc_with_routing(&shard.name, id, routing.as_deref(), &sec)?
             } else {
                 let mut state = Self::lock(&shard);
                 // The hidden fields are dropped below; the whole source is never handed out.
@@ -832,12 +841,13 @@ impl SingleNodeEngine {
                 Self::read_locked(&shard, &mut state, id, req.realtime, &internal)?
             };
             let Some(doc) = doc.filter(|doc| {
-                !crate::routing_ops::misrouted(
-                    &meta,
-                    id,
-                    doc.routing.as_deref(),
-                    routing.as_deref(),
-                )
+                split
+                    || !crate::routing_ops::misrouted(
+                        &meta,
+                        id,
+                        doc.routing.as_deref(),
+                        routing.as_deref(),
+                    )
             }) else {
                 return Ok(result);
             };
@@ -847,7 +857,7 @@ impl SingleNodeEngine {
                 return Err(failed(&QuorixError::VersionConflict {
                     index: shard.name.clone(),
                     index_uuid: Some(meta.uuid.to_string()),
-                    shard: Some(quorix_common::ShardId::new(0)),
+                    shard: Some(quorix_common::ShardId::new(shard.key.shard)),
                     reason: format!(
                         "[{id}]: version conflict, current version [{}] is different than the one provided [{expected}]",
                         doc.version

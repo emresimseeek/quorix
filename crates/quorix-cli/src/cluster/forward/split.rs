@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use quorix_common::{ClusterState, NodeId};
 use quorix_http::cluster_service::{NodeHttpRequest, NodeHttpResponse};
-use quorix_http::{FullBytesBody, HttpRequestContext, Response};
+use quorix_http::{FullBytesBody, HttpRequestContext, Response, error_response};
 use quorix_transport::NodeCallError;
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
@@ -17,7 +17,7 @@ use tokio::time::Instant;
 
 use super::http_parts::{node_request, percent_encode, to_response};
 use super::merge::{avg_as_stats, merge_count, merge_field_caps, merge_search};
-use super::placement::{IndexCopies, copies_of, has_alias_filter, read_node};
+use super::placement::{IndexCopies, copies_of, has_alias_filter, read_node, read_node_for_unit};
 use super::steps::Search;
 use super::{ForwardingHandler, READ_WAIT, call_node_http, error_of, is_present};
 use crate::cluster::core::ClusterCore;
@@ -1004,21 +1004,102 @@ impl ForwardingHandler {
     }
 
     async fn mget_split(&self, ctx: &HttpRequestContext) -> Option<Response<FullBytesBody>> {
+        if let Err(denied) = ctx.security_context.check_cluster("indices:data/read/mget") {
+            return Some(error_response(&denied));
+        }
         let body: Value = serde_json::from_slice(&ctx.body).ok()?;
-        let docs = body.get("docs")?.as_array()?.clone();
         let path_index = ctx.matched.param("index").map(str::to_owned);
-        // The node of every document; documents of one index go to one node.
+        let default_routing = ctx.query.extra.get("routing").map(String::as_str);
+        let docs: Vec<Value> = if let Some(arr) = body.get("docs").and_then(Value::as_array) {
+            arr.clone()
+        } else if let Some(ids) = body.get("ids").and_then(Value::as_array)
+            && let Some(ref idx) = path_index
+        {
+            let state = self.core.state();
+            if !state.index_by_name(idx).is_some_and(|m| m.is_split()) {
+                return None;
+            }
+            ids.iter()
+                .map(|id| {
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("_index".to_owned(), Value::String(idx.clone()));
+                    obj.insert("_id".to_owned(), id.clone());
+                    if let Some(r) = default_routing {
+                        obj.insert("routing".to_owned(), Value::String(r.to_owned()));
+                    }
+                    Value::Object(obj)
+                })
+                .collect()
+        } else {
+            return None;
+        };
+        // The node of every document; whole indices share one node, split indices route per unit.
         let mut targets: Vec<(NodeId, String)> = Vec::with_capacity(docs.len());
+        let mut errors: BTreeMap<usize, Value> = BTreeMap::new();
         {
             let state = self.core.state();
             let mut chosen: BTreeMap<String, NodeId> = BTreeMap::new();
-            for doc in &docs {
+            let rotate = self.rotate.fetch_add(1, Ordering::Relaxed);
+            for (pos, doc) in docs.iter().enumerate() {
                 let index = doc
                     .get("_index")
                     .and_then(Value::as_str)
                     .map(str::to_owned)
                     .or_else(|| path_index.clone())
                     .unwrap_or_default();
+                let split_meta = (!index.is_empty())
+                    .then(|| state.index_by_name(&index))
+                    .flatten()
+                    .filter(|meta| meta.is_split());
+                if let Some(meta) = split_meta {
+                    if let Err(err) = super::placement::check_mget_item_rights(
+                        &state,
+                        &ctx.security_context,
+                        &index,
+                    ) {
+                        errors.insert(
+                            pos,
+                            json!({
+                                "_index": index,
+                                "_id": doc.get("_id").cloned().unwrap_or(Value::Null),
+                                "error": {"type": err.error_type(), "reason": err.to_string()},
+                            }),
+                        );
+                        targets.push((self.me().clone(), index));
+                        continue;
+                    }
+                    let id = doc.get("_id").and_then(Value::as_str).unwrap_or("");
+                    let routing = doc
+                        .get("routing")
+                        .or_else(|| doc.get("_routing"))
+                        .and_then(Value::as_str)
+                        .or(default_routing);
+                    if let Err(err) = super::repeat::check_split_read_routing(meta, id, routing) {
+                        errors.insert(
+                            pos,
+                            json!({
+                                "_index": index,
+                                "_id": doc.get("_id").cloned().unwrap_or(Value::Null),
+                                "error": {"type": err.error_type(), "reason": err.to_string()},
+                            }),
+                        );
+                        targets.push((self.me().clone(), index));
+                        continue;
+                    }
+                    let unit = meta.unit_of(id, routing);
+                    let node = read_node_for_unit(
+                        self.me(),
+                        &state,
+                        meta,
+                        unit,
+                        rotate,
+                        |n| is_present(&state, n),
+                        &[],
+                    )
+                    .unwrap_or_else(|| self.me().clone());
+                    targets.push((node, index));
+                    continue;
+                }
                 let node = match chosen.get(&index) {
                     Some(node) => node.clone(),
                     None => {
@@ -1035,13 +1116,15 @@ impl ForwardingHandler {
                 targets.push((node, index));
             }
         }
-        if targets.iter().all(|(n, _)| n == self.me()) {
+        if errors.is_empty() && targets.iter().all(|(n, _)| n == self.me()) {
             return None;
         }
         let base = node_request(ctx, Self::call_timeout(Instant::now() + READ_WAIT));
         let mut groups: BTreeMap<NodeId, Vec<usize>> = BTreeMap::new();
         for (position, (node, _)) in targets.iter().enumerate() {
-            groups.entry(node.clone()).or_default().push(position);
+            if !errors.contains_key(&position) {
+                groups.entry(node.clone()).or_default().push(position);
+            }
         }
         let mut requests = Vec::new();
         for (node, positions) in &groups {
@@ -1056,6 +1139,9 @@ impl ForwardingHandler {
         }
         let results = call_all(&self.core, requests).await;
         let mut items: Vec<Option<Value>> = vec![None; docs.len()];
+        for (pos, err_item) in errors {
+            items[pos] = Some(err_item);
+        }
         for ((_, positions), result) in groups.iter().zip(results) {
             let answered: Option<Vec<Value>> = match &result {
                 Ok(answer) if (200..300).contains(&answer.status) => {

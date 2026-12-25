@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 use hyper::body::Bytes;
 use quorix_common::{
-    IndexUuid, LocalWalMetadataStore, QuorixError, QuorixResult, SegmentUlid, ThreadPoolRegistry,
+    IndexUuid, LocalWalMetadataStore, QuorixError, QuorixResult, SegmentUlid, ShardKey,
+    ThreadPoolRegistry,
 };
 use quorix_http::replication::{OpKind, ReplicatedOp};
 use quorix_http::{
@@ -38,15 +39,15 @@ impl RecoveryStore for EmptyStore {
 struct Double;
 
 impl NodePersistence for Double {
-    fn on_index_created(&self, _index: &str, _uuid: IndexUuid) -> QuorixResult<()> {
+    fn on_index_created(&self, _index: &str, _key: ShardKey) -> QuorixResult<()> {
         Ok(())
     }
 
-    fn on_index_deleted(&self, _index: &str, _uuid: IndexUuid) -> QuorixResult<()> {
+    fn on_index_deleted(&self, _index: &str, _key: ShardKey) -> QuorixResult<()> {
         Ok(())
     }
 
-    fn on_wal_record(&self, _index: &str, _uuid: IndexUuid, _op: &WalOp<'_>) -> QuorixResult<()> {
+    fn on_wal_record(&self, _index: &str, _key: ShardKey, _op: &WalOp<'_>) -> QuorixResult<()> {
         Ok(())
     }
 
@@ -54,7 +55,7 @@ impl NodePersistence for Double {
     fn on_segment_flushed(
         &self,
         _index: &str,
-        _uuid: IndexUuid,
+        _key: ShardKey,
         _ulid: SegmentUlid,
         _doc_count: u32,
         _qseg_bytes: &[u8],
@@ -66,18 +67,15 @@ impl NodePersistence for Double {
         Ok(())
     }
 
-    fn begin_recovery(
-        &self,
-        _index: &str,
-        _uuid: IndexUuid,
-    ) -> QuorixResult<Box<dyn RecoveryStore>> {
+    fn begin_recovery(&self, _index: &str, _key: ShardKey) -> QuorixResult<Box<dyn RecoveryStore>> {
         Ok(Box::new(EmptyStore))
     }
 
-    fn install_recovered(&self, index: &str, uuid: IndexUuid) -> QuorixResult<RecoveredIndexData> {
+    fn install_recovered(&self, index: &str, key: ShardKey) -> QuorixResult<RecoveredIndexData> {
         Ok(RecoveredIndexData {
             name: index.to_owned(),
-            uuid,
+            uuid: key.uuid,
+            shard: key.shard,
             shard_dir: std::path::PathBuf::new(),
             segment_paths: Vec::new(),
             live_docs: std::collections::BTreeMap::new(),

@@ -23,7 +23,7 @@ impl Replicator {
                 let term = tracker.term();
                 let deadline = Instant::now() + this.settings.write_timeout;
                 match this
-                    .commit_copy_failed_at(tracker.uuid(), &node, term, deadline)
+                    .commit_copy_failed_at(tracker.key(), &node, term, deadline)
                     .await
                 {
                     Ok(version) => tracker.failure_committed(&node, version),

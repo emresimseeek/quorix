@@ -11,7 +11,8 @@ use tokio::task::JoinSet;
 
 use super::apply_frames::{ApplyHead, send_frames};
 use super::copy_outcomes::{CopyReport, settle};
-use super::repl_wire::IndexRef;
+use super::engine_port::ShardEngineOps;
+use super::repl_wire::index_ref_for_placement;
 use super::replicator::Replicator;
 use super::tracker::{NO_CHECKPOINT, ShardTracker};
 
@@ -62,13 +63,14 @@ impl Default for ShardSync {
 impl Replicator {
     pub(super) fn sync_for(&self, tracker: &ShardTracker) -> Arc<ShardSync> {
         let mut syncs = self.syncs.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(found) = syncs.get(&tracker.uuid()) {
+        let key = tracker.key();
+        if let Some(found) = syncs.get(&key) {
             return Arc::clone(found);
         }
-        // Indices that are gone leave their record behind; clear them when a new one comes.
-        syncs.retain(|uuid, _| self.trackers.get(uuid).is_some());
+        // Units that are gone leave their record behind; clear them when a new one comes.
+        syncs.retain(|k, _| self.trackers.get(k).is_some());
         let sync = Arc::new(ShardSync::new());
-        syncs.insert(tracker.uuid(), Arc::clone(&sync));
+        syncs.insert(key, Arc::clone(&sync));
         sync
     }
 
@@ -114,8 +116,15 @@ impl Replicator {
         if targets.global_checkpoint <= sync.sent() {
             return true;
         }
+        let Ok(index) = index_ref_for_placement(
+            tracker.key(),
+            tracker.name(),
+            self.core.state().placement_version,
+        ) else {
+            return false;
+        };
         let head = Arc::new(ApplyHead {
-            index: IndexRef::new(&tracker.uuid(), tracker.name()),
+            index,
             primary_term: targets.term,
             state_version: targets.state_version,
             global_checkpoint: targets.global_checkpoint,
@@ -170,9 +179,10 @@ impl Replicator {
             return;
         }
         let engine = Arc::clone(&self.engine);
-        let uuid = tracker.uuid();
+        let key = tracker.key();
         let _ =
-            tokio::task::spawn_blocking(move || engine.set_global_checkpoint(&uuid, global)).await;
+            tokio::task::spawn_blocking(move || engine.shard_set_global_checkpoint(key, global))
+                .await;
     }
 }
 

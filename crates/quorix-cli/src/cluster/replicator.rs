@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use quorix_common::{
-    ClusterStateDelta, IndexUuid, NodeId, QuorixError, QuorixResult, ReplicationFault,
+    ClusterStateDelta, IndexUuid, NodeId, QuorixError, QuorixResult, ReplicationFault, ShardKey,
 };
 use quorix_http::replication::{OpBatch, ReplicationHook, ShardAck, WritePermit};
 use quorix_http::{CopyFailure, SingleNodeEngine};
@@ -28,7 +28,8 @@ use super::blocking::{block_on, in_place};
 use super::checkpoint_sync::ShardSync;
 use super::copy_outcomes::{CopyReport, settle};
 use super::core::ClusterCore;
-use super::repl_wire::IndexRef;
+use super::engine_port::ShardEngineOps;
+use super::repl_wire::index_ref_for_placement;
 use super::tracker::{ShardTracker, TrackerRefusal, Trackers};
 use super::write_gate::{ActiveShards, active_enough, check_lease};
 use super::write_settings::{effective_active_shards, stored_value};
@@ -111,7 +112,7 @@ pub struct Replicator {
     pub trackers: Arc<Trackers>,
     pub runtime: Handle,
     pub settings: ReplicationSettings,
-    pub(super) syncs: Mutex<HashMap<IndexUuid, Arc<ShardSync>>>,
+    pub(super) syncs: Mutex<HashMap<ShardKey, Arc<ShardSync>>>,
     this: Weak<Replicator>,
 }
 
@@ -163,9 +164,10 @@ impl Replicator {
             ));
         };
         let recovering_listed = tracker.recovering_copies().len();
+        let key = tracker.key();
         let frames = Arc::new(split_frames(&batch.ops, self.settings.max_apply_bytes));
         let head = Arc::new(ApplyHead {
-            index: IndexRef::new(&batch.uuid, &batch.index),
+            index: index_ref_for_placement(key, &batch.index, self.core.state().placement_version)?,
             primary_term: targets.term,
             state_version: targets.state_version,
             global_checkpoint: targets.global_checkpoint,
@@ -236,7 +238,7 @@ impl Replicator {
                 ],
             );
             let version = match self
-                .commit_copy_failed_at(batch.uuid, &node, targets.term, deadline)
+                .commit_copy_failed_at(key, &node, targets.term, deadline)
                 .await
             {
                 Ok(version) => version,
@@ -271,7 +273,7 @@ impl Replicator {
                 ],
             );
             match self
-                .fail_joining_copy(batch.uuid, &node, targets.term, deadline)
+                .fail_joining_copy(key, &node, targets.term, deadline)
                 .await
             {
                 Ok(version) => tracker.mark_failed(&node, version),
@@ -315,19 +317,21 @@ impl Replicator {
     /// with the failure.
     async fn fail_joining_copy(
         &self,
-        uuid: IndexUuid,
+        key: ShardKey,
         node: &NodeId,
         term: u64,
         deadline: Instant,
     ) -> QuorixResult<u64> {
         let delta = if self.core.state().placement_version > 0 {
             ClusterStateDelta::RenewRecoveries {
-                index_uuid: uuid,
+                index_uuid: key.uuid,
+                shard: key.shard,
                 primary_term: term,
             }
         } else {
             ClusterStateDelta::CopyStarted {
-                index_uuid: uuid,
+                index_uuid: key.uuid,
+                shard: key.shard,
                 node_id: node.clone(),
                 primary_term: term,
                 recovery_id: None,
@@ -345,19 +349,19 @@ impl Replicator {
             Ok(_) | Err(QuorixError::VersionConflict { .. }) => {}
             Err(err) => return Err(err),
         }
-        self.commit_copy_failed_at(uuid, node, term, deadline).await
+        self.commit_copy_failed_at(key, node, term, deadline).await
     }
 
     /// Commits `CopyFailed` for `node` in term `term`, retrying over leader changes until
     /// `deadline`.
     pub async fn commit_copy_failed(
         &self,
-        uuid: IndexUuid,
+        key: ShardKey,
         node: &NodeId,
         term: u64,
         deadline: Instant,
     ) -> QuorixResult<()> {
-        self.commit_copy_failed_at(uuid, node, term, deadline)
+        self.commit_copy_failed_at(key, node, term, deadline)
             .await
             .map(|_| ())
     }
@@ -365,7 +369,7 @@ impl Replicator {
     /// [`Self::commit_copy_failed`] that returns the version of the state with the change.
     pub async fn commit_copy_failed_at(
         &self,
-        uuid: IndexUuid,
+        key: ShardKey,
         node: &NodeId,
         term: u64,
         deadline: Instant,
@@ -377,7 +381,8 @@ impl Replicator {
             });
         }
         let delta = ClusterStateDelta::CopyFailed {
-            index_uuid: uuid,
+            index_uuid: key.uuid,
+            shard: key.shard,
             node_id: node.clone(),
             primary_term: term,
         };
@@ -396,13 +401,17 @@ impl Replicator {
         wanted: ActiveShards,
         wait: Duration,
     ) -> QuorixResult<()> {
-        let uuid = tracker.uuid();
+        let key = tracker.key();
         let active = |t: &ShardTracker| 1 + t.in_sync_copies().len() as u64;
         let total = |t: &ShardTracker| {
-            self.core.state().index_by_uuid(&uuid).map_or_else(
-                || active(t) + t.recovering_copies().len() as u64,
-                |meta| (meta.allocation.in_sync.len() + meta.allocation.recovering.len()) as u64,
-            )
+            self.core
+                .state()
+                .index_by_uuid(&key.uuid)
+                .and_then(|meta| meta.unit_allocation(key.shard))
+                .map_or_else(
+                    || active(t) + t.recovering_copies().len() as u64,
+                    |alloc| (alloc.in_sync.len() + alloc.recovering.len()) as u64,
+                )
         };
         let met = tracker.wait_until(wait, |t| active_enough(wanted, active(t), total(t)));
         if met {
@@ -410,10 +419,11 @@ impl Replicator {
         }
         Err(QuorixError::UnavailableShards {
             index: index.to_owned(),
-            index_uuid: Some(uuid.to_string()),
-            shard: None,
+            index_uuid: Some(key.uuid.to_string()),
+            shard: Some(key.shard),
             reason: format!(
-                "[{index}][0] Not enough active copies to meet shard count of [{}] (have {}, needed {}). Timeout: [{:?}]",
+                "[{index}][{}] Not enough active copies to meet shard count of [{}] (have {}, needed {}). Timeout: [{:?}]",
+                key.shard,
                 match wanted {
                     ActiveShards::All => "all".to_owned(),
                     ActiveShards::Count(n) => n.to_string(),
@@ -431,39 +441,31 @@ impl Replicator {
         let global = tracker.global_checkpoint();
         if global >= 0 {
             // The engine caps it at its own local checkpoint.
-            let _ = self.engine.set_global_checkpoint(&tracker.uuid(), global);
+            let _ = self
+                .engine
+                .shard_set_global_checkpoint(tracker.key(), global);
         }
         if let Some(this) = self.this.upgrade() {
             this.spawn_checkpoint_sync(tracker);
         }
     }
-}
 
-impl ReplicationHook for Replicator {
-    fn begin_write(
+    /// Starts a write on shard unit `key` on this node.
+    pub fn begin_write_shard(
         &self,
-        uuid: &IndexUuid,
-        index: &str,
-        wait_for_active_shards: Option<&str>,
-    ) -> QuorixResult<WritePermit> {
-        self.begin_write_within(uuid, index, wait_for_active_shards, None)
-    }
-
-    fn begin_write_within(
-        &self,
-        uuid: &IndexUuid,
+        key: ShardKey,
         index: &str,
         wait_for_active_shards: Option<&str>,
         timeout: Option<Duration>,
     ) -> QuorixResult<WritePermit> {
         let wait = timeout.unwrap_or(self.settings.write_timeout);
-        let Some(tracker) = self.trackers.get(uuid) else {
+        let Some(tracker) = self.trackers.get(&key) else {
             return Err(not_primary(index));
         };
         let setting = self
             .core
             .state()
-            .index_by_uuid(uuid)
+            .index_by_uuid(&key.uuid)
             .and_then(|meta| stored_value(&meta.settings.extra).map(str::to_owned));
         let wanted = effective_active_shards(wait_for_active_shards, setting.as_deref())?;
         // A write that can start at once does not leave the thread it runs on; one that has to
@@ -485,21 +487,63 @@ impl ReplicationHook for Replicator {
         })
     }
 
-    fn replicate(&self, batch: OpBatch) -> QuorixResult<ShardAck> {
-        // A batch of no-ops for burned sequence numbers can come for an index that this request
+    /// Replicates `batch` for shard unit `key`.
+    pub fn replicate_shard(&self, key: ShardKey, batch: OpBatch) -> QuorixResult<ShardAck> {
+        // A batch of no-ops for burned sequence numbers can come for a shard that this request
         // did not write to; it needs no permit, only an active tracker.
-        let Some(tracker) = self.trackers.get(&batch.uuid) else {
+        let Some(tracker) = self.trackers.get(&key) else {
             return Err(unconfirmed(
                 &batch.index,
-                "this node has no tracker for the index",
+                "this node has no tracker for the shard",
             ));
         };
-        if let Ok(checkpoints) = self.engine.checkpoints(&batch.uuid) {
+        if let Ok(checkpoints) = self.engine.shard_checkpoints(key) {
             tracker.record_primary_checkpoint(checkpoints.local);
         }
         let result = block_on(&self.runtime, self.replicate_to_copies(&tracker, batch));
         self.after_replication(&tracker);
         result
+    }
+}
+
+impl ReplicationHook for Replicator {
+    fn begin_write(
+        &self,
+        uuid: &IndexUuid,
+        index: &str,
+        wait_for_active_shards: Option<&str>,
+    ) -> QuorixResult<WritePermit> {
+        self.begin_write_within(uuid, index, wait_for_active_shards, None)
+    }
+
+    fn begin_write_within(
+        &self,
+        uuid: &IndexUuid,
+        index: &str,
+        wait_for_active_shards: Option<&str>,
+        timeout: Option<Duration>,
+    ) -> QuorixResult<WritePermit> {
+        self.begin_write_shard(
+            ShardKey::whole(*uuid),
+            index,
+            wait_for_active_shards,
+            timeout,
+        )
+    }
+
+    fn begin_write_shard(
+        &self,
+        key: ShardKey,
+        index: &str,
+        wait_for_active_shards: Option<&str>,
+        timeout: Option<Duration>,
+    ) -> QuorixResult<WritePermit> {
+        Self::begin_write_shard(self, key, index, wait_for_active_shards, timeout)
+    }
+
+    fn replicate(&self, batch: OpBatch) -> QuorixResult<ShardAck> {
+        let key = batch.key;
+        self.replicate_shard(key, batch)
     }
 }
 

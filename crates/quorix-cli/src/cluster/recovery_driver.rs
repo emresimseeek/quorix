@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use quorix_common::{
-    ClusterState, IndexMetadata, IndexUuid, NodeId, QuorixError, QuorixResult, ReplicationFault,
+    ClusterState, IndexMetadata, NodeId, QuorixError, QuorixResult, ReplicationFault, ShardKey,
 };
 use quorix_http::{RecoveryFile, RecoveryTarget, ReplicatedOp, SingleNodeEngine};
 use tokio::sync::watch;
@@ -20,7 +20,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 use super::core::ClusterCore;
-use super::engine_port::EnginePort;
+use super::engine_port::{EnginePort, ShardEngineOps};
 use super::recovery::{
     BACKOFF_MAX, BACKOFF_MIN, RecoveryProgress, RecoverySettings, RecoveryStageKind,
 };
@@ -30,8 +30,8 @@ use super::repl_calls::{
     call_recovery_start,
 };
 use super::repl_wire::{
-    FaultKind, IndexRef, MAX_APPLY_BYTES, OpsRequest, RecoveryFinalizeRequest, RecoveryReadRequest,
-    RecoveryReleaseRequest, RecoveryStartRequest, ops_from_wire,
+    FaultKind, MAX_APPLY_BYTES, OpsRequest, RecoveryFinalizeRequest, RecoveryReadRequest,
+    RecoveryReleaseRequest, RecoveryStartRequest, index_ref_for_placement, ops_from_wire,
 };
 use super::replica_apply::{ApplyJob, EngineApplier, Work, apply_with_state, blocking_with_state};
 
@@ -148,7 +148,7 @@ impl From<CopyCallError> for TryEnd {
 
 /// Everything one try knows about its copy.
 struct Attempt {
-    uuid: IndexUuid,
+    key: ShardKey,
     name: String,
     meta: Arc<IndexMetadata>,
     primary: NodeId,
@@ -171,7 +171,7 @@ pub struct RecoveryDriver {
     pub engine: Arc<SingleNodeEngine>,
     pub port: Arc<dyn EnginePort>,
     pub settings: RecoverySettings,
-    runs: Mutex<HashMap<IndexUuid, Arc<Run>>>,
+    runs: Mutex<HashMap<ShardKey, Arc<Run>>>,
     throttle: Throttle,
     active: AtomicUsize,
     kicks: watch::Sender<u64>,
@@ -199,16 +199,16 @@ impl RecoveryDriver {
         })
     }
 
-    fn runs(&self) -> MutexGuard<'_, HashMap<IndexUuid, Arc<Run>>> {
+    fn runs(&self) -> MutexGuard<'_, HashMap<ShardKey, Arc<Run>>> {
         self.runs.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// The recoveries that run or wait, with their progress, sorted by index name.
+    /// The recoveries that run or wait, with their progress, sorted by index name and shard.
     #[must_use]
     pub fn progress(&self) -> Vec<RecoveryProgress> {
         let mut all: Vec<RecoveryProgress> =
             self.runs().values().map(|run| run.snapshot()).collect();
-        all.sort_by(|a, b| a.index.cmp(&b.index));
+        all.sort_by(|a, b| a.index.cmp(&b.index).then(a.shard.cmp(&b.shard)));
         all
     }
 
@@ -254,20 +254,22 @@ impl RecoveryDriver {
 
     /// The copies that this node has to recover: the ones the engine reports as pending and the
     /// ones the state lists as recovering here (a copy that was failed keeps its old files).
-    async fn candidates(&self) -> Vec<(IndexUuid, String)> {
+    async fn candidates(&self) -> Vec<(ShardKey, String)> {
         let port = Arc::clone(&self.port);
         let pending = tokio::task::spawn_blocking(move || port.pending_recoveries())
             .await
             .unwrap_or_default();
         let state = self.core.state();
         let me = &self.core.node_id;
-        let mut all: Vec<(IndexUuid, String)> = pending
+        let mut all: Vec<(ShardKey, String)> = pending
             .into_iter()
-            .map(|(uuid, name, _term)| (uuid, name))
+            .map(|(key, name, _term)| (key, name))
             .collect();
         for meta in state.indices.values() {
-            if meta.allocation.recovering.contains(me) {
-                all.push((meta.uuid, meta.name.clone()));
+            for (unit, alloc) in meta.unit_allocations() {
+                if alloc.recovering.contains(me) {
+                    all.push((ShardKey::new(meta.uuid, unit), meta.name.clone()));
+                }
             }
         }
         all.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
@@ -283,15 +285,16 @@ impl RecoveryDriver {
         if *shutdown.borrow() {
             return;
         }
-        for (uuid, name) in self.candidates().await {
+        for (key, name) in self.candidates().await {
             let run = {
                 let mut runs = self.runs();
-                if runs.contains_key(&uuid) {
+                if runs.contains_key(&key) {
                     continue;
                 }
                 let run = Arc::new(Run {
                     progress: Mutex::new(RecoveryProgress {
-                        uuid,
+                        uuid: key.uuid,
+                        shard: key.shard,
                         index: name,
                         stage: RecoveryStageKind::Queued,
                         files_total: 0,
@@ -301,32 +304,32 @@ impl RecoveryDriver {
                         attempt: 0,
                     }),
                 });
-                runs.insert(uuid, Arc::clone(&run));
+                runs.insert(key, Arc::clone(&run));
                 run
             };
             let driver = Arc::clone(self);
             let shutdown = shutdown.clone();
             tasks.spawn(async move {
-                driver.run(uuid, Arc::clone(&run), shutdown).await;
-                driver.runs().remove(&uuid);
+                driver.run(key, Arc::clone(&run), shutdown).await;
+                driver.runs().remove(&key);
                 driver.kicks.send_modify(|count| *count += 1);
             });
         }
     }
 
-    /// The metadata of `uuid` while the state wants this node to get a copy of it.
-    fn wanted(&self, state: &ClusterState, uuid: &IndexUuid) -> Option<Arc<IndexMetadata>> {
+    /// The metadata of `key` while the state wants this node to get a copy of it.
+    fn wanted(&self, state: &ClusterState, key: ShardKey) -> Option<Arc<IndexMetadata>> {
         let me = &self.core.node_id;
-        let meta = state.index_by_uuid(uuid)?;
-        let allocation = &meta.allocation;
+        let meta = state.index_by_uuid(&key.uuid)?;
+        let allocation = meta.unit_allocation(key.shard)?;
         let wanted = allocation.recovering.contains(me)
-            || (allocation.in_sync.contains(me) && !self.engine.has_local_copy(*uuid));
+            || (allocation.in_sync.contains(me) && !self.engine.shard_has_local_copy(key));
         wanted.then(|| Arc::clone(meta))
     }
 
     /// The primary to recover from, if there is one that is not this node.
-    fn source_of(&self, state: &ClusterState, meta: &IndexMetadata) -> Option<NodeId> {
-        let primary = meta.allocation.primary.clone()?;
+    fn source_of(&self, state: &ClusterState, meta: &IndexMetadata, shard: u32) -> Option<NodeId> {
+        let primary = meta.unit_allocation(shard)?.primary.clone()?;
         if primary == self.core.node_id {
             return None;
         }
@@ -374,7 +377,7 @@ impl RecoveryDriver {
     /// The life of the recovery of one copy.
     async fn run(
         self: &Arc<Self>,
-        uuid: IndexUuid,
+        key: ShardKey,
         run: Arc<Run>,
         mut shutdown: watch::Receiver<bool>,
     ) {
@@ -388,11 +391,14 @@ impl RecoveryDriver {
             versions.borrow_and_update();
             kicks.borrow_and_update();
             let state = self.core.state();
-            let Some(meta) = self.wanted(&state, &uuid) else {
+            let Some(meta) = self.wanted(&state, key) else {
+                return;
+            };
+            let Some(term) = meta.unit_allocation(key.shard).map(|a| a.primary_term) else {
                 return;
             };
             let live = self.live_settings();
-            let source = self.source_of(&state, &meta);
+            let source = self.source_of(&state, &meta, key.shard);
             let begun = match (&source, live.enable.allows_replica_recovery()) {
                 (Some(_), true) => self.try_begin(live.concurrent),
                 _ => None,
@@ -414,9 +420,9 @@ impl RecoveryDriver {
                 progress.attempt
             };
             let attempt = Arc::new(Attempt {
-                uuid,
+                key,
                 name: meta.name.clone(),
-                term: meta.allocation.primary_term,
+                term,
                 meta,
                 primary,
                 run: Arc::clone(&run),
@@ -426,7 +432,7 @@ impl RecoveryDriver {
             drop(slot);
             match ended {
                 Ok(()) => {
-                    self.wait_until_in_sync(&uuid, &mut versions, &mut shutdown)
+                    self.wait_until_in_sync(key, &mut versions, &mut shutdown)
                         .await;
                     run.stage(RecoveryStageKind::Done);
                     return;
@@ -438,6 +444,7 @@ impl RecoveryDriver {
                         "recovery_failed",
                         &[
                             ("index", &attempt.name),
+                            ("shard", &attempt.key.shard.to_string()),
                             ("attempt", &attempt_no.to_string()),
                             ("error", &err.to_string()),
                         ],
@@ -457,7 +464,7 @@ impl RecoveryDriver {
     /// shows it so that the same copy is not started again from a stale view.
     async fn wait_until_in_sync(
         &self,
-        uuid: &IndexUuid,
+        key: ShardKey,
         versions: &mut watch::Receiver<u64>,
         shutdown: &mut watch::Receiver<bool>,
     ) {
@@ -467,8 +474,9 @@ impl RecoveryDriver {
                 versions.borrow_and_update();
                 let state = self.core.state();
                 let done = state
-                    .index_by_uuid(uuid)
-                    .is_none_or(|meta| !meta.allocation.recovering.contains(&me));
+                    .index_by_uuid(&key.uuid)
+                    .and_then(|meta| meta.unit_allocation(key.shard))
+                    .is_none_or(|alloc| !alloc.recovering.contains(&me));
                 if done {
                     return;
                 }
@@ -495,9 +503,11 @@ impl RecoveryDriver {
         attempt.run.stage(RecoveryStageKind::Init);
         let engine = Arc::clone(&self.engine);
         let meta = Arc::clone(&attempt.meta);
-        let target = tokio::task::spawn_blocking(move || engine.recovery_target(&meta))
-            .await
-            .map_err(|err| blocking_failed(&err))??;
+        let shard = attempt.key.shard;
+        let target =
+            tokio::task::spawn_blocking(move || engine.shard_recovery_target(&meta, shard))
+                .await
+                .map_err(|err| blocking_failed(&err))??;
         let target = Arc::new(Mutex::new(target));
         let ended = self.transfer(attempt, &target, shutdown).await;
         self.dispose(target).await;
@@ -538,17 +548,18 @@ impl RecoveryDriver {
             return Err(TryEnd::Gone);
         }
         let state = self.core.state();
-        let Some(meta) = self.wanted(&state, &attempt.uuid) else {
+        let Some(meta) = self.wanted(&state, attempt.key) else {
             return Err(TryEnd::Gone);
         };
-        if meta.allocation.primary.as_ref() != Some(&attempt.primary)
-            || meta.allocation.primary_term != attempt.term
-        {
+        let Some(alloc) = meta.unit_allocation(attempt.key.shard) else {
+            return Err(TryEnd::Gone);
+        };
+        if alloc.primary.as_ref() != Some(&attempt.primary) || alloc.primary_term != attempt.term {
             return Err(TryEnd::Failed(QuorixError::Replication {
                 fault: ReplicationFault::NotPrimary,
                 reason: format!(
-                    "the primary of [{}] changed during its recovery",
-                    attempt.name
+                    "the primary of [{}][{}] changed during its recovery",
+                    attempt.name, attempt.key.shard
                 ),
             }));
         }
@@ -567,12 +578,14 @@ impl RecoveryDriver {
                 .await
                 .map_err(|err| blocking_failed(&err))??
         };
+        let state = self.core.state();
+        let index = index_ref_for_placement(attempt.key, &attempt.name, state.placement_version)?;
         let request = RecoveryStartRequest {
-            index: Some(IndexRef::new(&attempt.uuid, &attempt.name)),
+            index: Some(index),
             primary_term: attempt.term,
             target: self.core.node_id.as_str().to_owned(),
             existing_files: existing.iter().map(Into::into).collect(),
-            state_version: self.core.state().state_version,
+            state_version: state.state_version,
         };
         let started = call_recovery_start(
             &self.core.network,
@@ -627,9 +640,14 @@ impl RecoveryDriver {
         strict: bool,
     ) -> Result<(), TryEnd> {
         let mut above = above;
+        let index = index_ref_for_placement(
+            attempt.key,
+            &attempt.name,
+            self.core.state().placement_version,
+        )?;
         loop {
             let request = OpsRequest {
-                index: Some(IndexRef::new(&attempt.uuid, &attempt.name)),
+                index: Some(index.clone()),
                 primary_term: attempt.term,
                 above_seq_no: above,
                 max_bytes: MAX_APPLY_BYTES as u64,
@@ -828,7 +846,7 @@ impl RecoveryDriver {
         let mut versions = self.core.raft.subscribe_state_version();
         for _ in 0..FINALIZE_ROUNDS {
             self.check_wanted(attempt, shutdown)?;
-            let local = self.engine.checkpoints(&attempt.uuid)?.local;
+            let local = self.engine.shard_checkpoints(attempt.key)?.local;
             let request = RecoveryFinalizeRequest {
                 recovery_id: recovery_id.to_vec(),
                 local_checkpoint: local,
@@ -853,7 +871,7 @@ impl RecoveryDriver {
                 &mut versions,
                 None,
                 ApplyJob {
-                    uuid: attempt.uuid,
+                    key: attempt.key,
                     term: attempt.term,
                     ops,
                     // The primary may have shown these operations already, and searches reach
@@ -877,9 +895,14 @@ impl RecoveryDriver {
     async fn pull_ops(&self, attempt: &Attempt, above: i64) -> Result<Vec<ReplicatedOp>, TryEnd> {
         let mut all = Vec::new();
         let mut above = above;
+        let index = index_ref_for_placement(
+            attempt.key,
+            &attempt.name,
+            self.core.state().placement_version,
+        )?;
         loop {
             let request = OpsRequest {
-                index: Some(IndexRef::new(&attempt.uuid, &attempt.name)),
+                index: Some(index.clone()),
                 primary_term: attempt.term,
                 above_seq_no: above,
                 max_bytes: MAX_APPLY_BYTES as u64,

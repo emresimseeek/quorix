@@ -360,9 +360,7 @@ fn matches_any_pattern(name: &str, filter: Option<&str>) -> bool {
 /// are not successful (as in OpenSearch).
 fn write_shards_header(out: &mut Vec<u8>, engine: &SingleNodeEngine, names: &[String]) {
     let view = crate::cluster_view::ClusterView::of(engine);
-    let mut counted = names.to_vec();
-    view.retain_counted(&mut counted);
-    let counts = view.health(Some(&counted)).counts;
+    let counts = view.local_primary_counts(names);
     out.extend_from_slice(b"\"_shards\":{\"total\":");
     write_u64(out, counts.active + counts.initializing + counts.unassigned);
     out.extend_from_slice(b",\"successful\":");
@@ -1734,40 +1732,63 @@ impl<F> AdminHttpHandler<F> {
         let node_id = self.engine.local_node().id.to_string();
         let max = data.max_seq_no.max(0);
         let checkpoint = data.local_checkpoint.max(0);
-        let mut copy = vec![(
-            "routing".to_owned(),
-            Obj::new(h)
-                .s("state", "STARTED")
-                .b("primary", true)
-                .s("node", &node_id)
-                .j("relocating_node", Json::Null)
-                .done(),
-        )];
-        copy.extend(crate::stats_model::render_sections(data, opts));
-        copy.push((
-            "commit".to_owned(),
-            Obj::new(h)
-                .s("id", &commit_id_of(name))
-                .u("generation", data.flush_total + 1)
-                .j(
-                    "user_data",
-                    Obj::new(h)
-                        .s("local_checkpoint", &data.local_checkpoint.to_string())
-                        .s("max_seq_no", &data.max_seq_no.to_string())
-                        .done(),
-                )
-                .u("num_docs", data.docs_count)
-                .done(),
-        ));
-        copy.push((
-            "seq_no".to_owned(),
-            Obj::new(h)
-                .i("max_seq_no", max)
-                .i("local_checkpoint", checkpoint)
-                .i("global_checkpoint", checkpoint)
-                .done(),
-        ));
-        Json::Obj(vec![("0".to_owned(), Json::Arr(vec![Json::Obj(copy)]))])
+        let make_copy = |primary: bool, state: &str| {
+            let mut copy = vec![(
+                "routing".to_owned(),
+                Obj::new(h)
+                    .s("state", state)
+                    .b("primary", primary)
+                    .s("node", &node_id)
+                    .j("relocating_node", Json::Null)
+                    .done(),
+            )];
+            copy.extend(crate::stats_model::render_sections(data, opts));
+            copy.push((
+                "commit".to_owned(),
+                Obj::new(h)
+                    .s("id", &commit_id_of(name))
+                    .u("generation", data.flush_total + 1)
+                    .j(
+                        "user_data",
+                        Obj::new(h)
+                            .s("local_checkpoint", &data.local_checkpoint.to_string())
+                            .s("max_seq_no", &data.max_seq_no.to_string())
+                            .done(),
+                    )
+                    .u("num_docs", data.docs_count)
+                    .done(),
+            ));
+            copy.push((
+                "seq_no".to_owned(),
+                Obj::new(h)
+                    .i("max_seq_no", max)
+                    .i("local_checkpoint", checkpoint)
+                    .i("global_checkpoint", checkpoint)
+                    .done(),
+            ));
+            Json::Obj(copy)
+        };
+        let view = crate::cluster_view::ClusterView::of(&self.engine);
+        if let Some(index) = view.index(name).filter(|i| i.is_split()) {
+            let mut entries = Vec::new();
+            for routing in index
+                .routing
+                .iter()
+                .filter(|r| r.node_id.as_ref() == Some(&view.local.id))
+            {
+                entries.push((
+                    routing.shard_id.as_u32().to_string(),
+                    Json::Arr(vec![make_copy(routing.primary, routing.state.as_str())]),
+                ));
+            }
+            if !entries.is_empty() {
+                return Json::Obj(entries);
+            }
+        }
+        Json::Obj(vec![(
+            "0".to_owned(),
+            Json::Arr(vec![make_copy(true, "STARTED")]),
+        )])
     }
 
     async fn op_indices_analyze(&self, ctx: &HttpRequestContext) -> QuorixResult<Resp> {

@@ -221,6 +221,7 @@ fn a_node_that_left_keeps_its_copy_until_the_state_places_it_elsewhere() {
     };
     commit(ClusterStateDelta::CopyStarted {
         index_uuid: uuid,
+        shard: 0,
         node_id: peer.clone(),
         primary_term: term,
         recovery_id: None,

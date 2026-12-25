@@ -232,6 +232,8 @@ fn write_options(
         wait_for_active_shards: params.get("wait_for_active_shards").cloned(),
         timeout: request_timeout(params)?,
         require_alias: false,
+        generated_id: false,
+        pipeline_done: false,
     })
 }
 
@@ -386,16 +388,25 @@ impl<F> CoreHttpHandler<F> {
         let index = required_param(ctx, "index")?;
         crate::remote_clusters::refuse_remote_write(&index)?;
         let id = ctx.matched.param("id").map(str::to_owned);
+        let pipeline_done = ctx
+            .headers
+            .contains_key(crate::cluster_service::PIPELINE_DONE_HEADER);
+        let generated_id = ctx
+            .headers
+            .contains_key(crate::cluster_service::GENERATED_ID_HEADER);
         let mut opts = WriteOptions {
             user: Some(ctx.security_context.clone()),
+            generated_id,
+            pipeline_done,
             ..write_options(&ctx.query.extra, force_create)?
         };
         // A pipeline can change the index: the engine checks the alias for the final index.
-        if ctx
-            .query
-            .extra
-            .get("pipeline")
-            .is_some_and(|name| name != "_none")
+        if !pipeline_done
+            && ctx
+                .query
+                .extra
+                .get("pipeline")
+                .is_some_and(|name| name != "_none")
         {
             opts.require_alias = param_bool(&ctx.query.extra, "require_alias", false)?;
         } else {
@@ -460,7 +471,14 @@ impl<F> CoreHttpHandler<F> {
         let snap = blocking(move || {
             let mut reads = reads;
             reads.prepare(&engine, &i2, &d2)?;
-            match engine.get_doc_with_security(&i2, &d2, realtime, refresh, &sec)? {
+            match engine.get_doc_with_routing(
+                &i2,
+                &d2,
+                reads.routing.as_deref(),
+                realtime,
+                refresh,
+                &sec,
+            )? {
                 Some(snap) => reads.visible(&engine, snap),
                 None => Ok(None),
             }
@@ -516,7 +534,14 @@ impl<F> CoreHttpHandler<F> {
         let snap = blocking(move || {
             let mut reads = reads;
             reads.prepare(&engine, &i2, &d2)?;
-            match engine.get_doc_with_security(&i2, &d2, realtime, refresh, &sec)? {
+            match engine.get_doc_with_routing(
+                &i2,
+                &d2,
+                reads.routing.as_deref(),
+                realtime,
+                refresh,
+                &sec,
+            )? {
                 Some(snap) => reads.visible(&engine, snap),
                 None => Ok(None),
             }
@@ -642,6 +667,19 @@ impl<F> CoreHttpHandler<F> {
         let sec = ctx.security_context.clone();
         let default_source = source_filter_from_params(&ctx.query.extra, SourceFilter::None);
         let error_trace = ctx.query.error_trace;
+        let pipeline_done = ctx
+            .headers
+            .contains_key(crate::cluster_service::PIPELINE_DONE_HEADER);
+        let generated_ids: BTreeSet<usize> = ctx
+            .headers
+            .get(crate::cluster_service::GENERATED_IDS_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(|raw| {
+                raw.split(',')
+                    .filter_map(|s| s.trim().parse::<usize>().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
         let body = blocking(move || {
             execute_bulk(
                 &engine,
@@ -656,6 +694,8 @@ impl<F> CoreHttpHandler<F> {
                 &sec,
                 &default_source,
                 error_trace,
+                pipeline_done,
+                &generated_ids,
             )
         })
         .await?;
@@ -2161,9 +2201,9 @@ impl SearchRun<'_> {
         );
         if hit_count > 0 {
             let took = fetch_started.elapsed();
-            for shard in &scope.snapshot.shards {
+            scope.for_each_shard(|shard| {
                 shard.stats.on_fetch(took, &scope.stats_groups);
-            }
+            });
         }
         Ok(())
     }
@@ -2527,18 +2567,30 @@ impl SearchRun<'_> {
         Ok(())
     }
 
-    /// Limits a result to the first `limit` matching documents.
+    /// Limits a result to the first `limit` matching documents per shard unit.
     fn terminate_after(
         &self,
         request: &SearchRequest,
         limit: u64,
         result: &mut crate::engine::EngineSearchResult,
     ) -> QuorixResult<()> {
+        let cap = usize::try_from(limit).unwrap_or(usize::MAX);
+        if self.scope.has_unit_groups() {
+            let Some(mut limited) = self
+                .engine
+                .terminate_after_units(self.scope, request, cap, self.sec)?
+            else {
+                return Ok(());
+            };
+            limited.aggregations_json = result.aggregations_json.take();
+            limited.terminated_early = true;
+            *result = limited;
+            return Ok(());
+        }
         let exceeded_total = result.response.total_hits.value > limit;
         if !exceeded_total && result.response.hits.len() as u64 <= limit {
             return Ok(());
         }
-        let cap = usize::try_from(limit).unwrap_or(usize::MAX);
         if !request.sort.is_empty() {
             let first_ids =
                 self.engine
@@ -2600,9 +2652,9 @@ impl Drop for ScrollState {
             return;
         }
         let lifetime = self.created.elapsed();
-        for shard in &self.scope.snapshot.shards {
+        self.scope.for_each_shard(|shard| {
             shard.stats.on_scroll_freed(lifetime);
-        }
+        });
     }
 }
 
@@ -3205,7 +3257,12 @@ fn run_search_as(
             )
         },
     );
-    let (open_scope, exec_scope) = if can_match.kept.len() == scope.indices.len() {
+    let (open_scope, exec_scope) = if let Some(kept_units) = &can_match.kept_units {
+        (
+            Arc::new(open_scope.restrict_units(kept_units)),
+            Arc::new(scope.restrict_units(kept_units)),
+        )
+    } else if can_match.kept.len() == scope.indices.len() {
         (open_scope, Arc::clone(&scope))
     } else {
         (
@@ -3273,11 +3330,10 @@ fn run_search_as(
         let suggest_started = std::time::Instant::now();
         let (suggest_json, suggest_failures) =
             engine.suggest_json(&scope, suggest, typed_keys, &request.source_filter, sec)?;
-        for shard in &scope.snapshot.shards {
-            shard
-                .stats
-                .on_suggest(suggest_started.elapsed(), &scope.stats_groups);
-        }
+        let suggest_took = suggest_started.elapsed();
+        scope.for_each_shard(|shard| {
+            shard.stats.on_suggest(suggest_took, &scope.stats_groups);
+        });
         result.suggest_json = Some(suggest_json);
         result.failures.extend(suggest_failures);
     }
@@ -3802,44 +3858,59 @@ struct ItemMark {
     /// Offset after the last byte of the item.
     end: usize,
     index: String,
+    key: Option<quorix_common::ShardKey>,
+    wrote_wal: bool,
     action: &'static str,
     id: String,
     /// Answer of the write itself (a node without copies answers `1/1/0`).
     ack: crate::replication::ShardAck,
 }
 
-/// Fills the `_shards` of the written items. An index whose replication failed turns its items
-/// into errors: the documents stay on this node, but the write is not confirmed. Returns the
-/// answer and whether any item failed that way.
+/// Fills the `_shards` of the written items. Each item reads only its own unit's WAL error or
+/// replication ack so one failing unit never turns sibling units' items into errors.
 fn with_shard_answers(
     results: Vec<u8>,
     marks: &[ItemMark],
-    acks: &crate::engine::BatchAcks,
+    flushed: &crate::engine::FlushOutcome,
     state: &quorix_common::ClusterState,
 ) -> (Vec<u8>, bool) {
     let mut out = Vec::with_capacity(results.len() + marks.len() * 48);
     let mut cursor = 0usize;
     let mut failed = false;
+    let write_err = |out: &mut Vec<u8>, mark: &ItemMark, err: &QuorixError| {
+        out.push(b'{');
+        write_key(out, mark.action);
+        out.push(b'{');
+        write_key(out, "_index");
+        write_json_str(out, &mark.index);
+        out.push(b',');
+        write_key(out, "_id");
+        write_json_str(out, &mark.id);
+        out.extend_from_slice(b",\"status\":");
+        let mut err_json = Vec::new();
+        let status = write_quorix_error(&mut err_json, err);
+        write_u64(out, u64::from(status));
+        out.extend_from_slice(b",\"error\":");
+        out.extend_from_slice(&err_json);
+        out.extend_from_slice(b"}}");
+    };
     for mark in marks {
-        match acks.get(&mark.index) {
+        if mark.wrote_wal
+            && let Some(key) = mark.key
+            && let Some(err) = flushed.wal_errors.get(&key)
+        {
+            failed = true;
+            out.extend_from_slice(&results[cursor..mark.start]);
+            write_err(&mut out, mark, err);
+            cursor = mark.end;
+            continue;
+        }
+        let unit_ack = mark.key.and_then(|key| flushed.acks.get(&key));
+        match unit_ack {
             Some(Err(err)) => {
                 failed = true;
                 out.extend_from_slice(&results[cursor..mark.start]);
-                out.push(b'{');
-                write_key(&mut out, mark.action);
-                out.push(b'{');
-                write_key(&mut out, "_index");
-                write_json_str(&mut out, &mark.index);
-                out.push(b',');
-                write_key(&mut out, "_id");
-                write_json_str(&mut out, &mark.id);
-                out.extend_from_slice(b",\"status\":");
-                let mut err_json = Vec::new();
-                let status = write_quorix_error(&mut err_json, err);
-                write_u64(&mut out, u64::from(status));
-                out.extend_from_slice(b",\"error\":");
-                out.extend_from_slice(&err_json);
-                out.extend_from_slice(b"}}");
+                write_err(&mut out, mark, err);
             }
             Some(Ok(ack)) => {
                 out.extend_from_slice(&results[cursor..mark.shards_at]);
@@ -3899,6 +3970,8 @@ fn execute_bulk(
     sec: &SecurityContext,
     default_source: &SourceFilter,
     error_trace: bool,
+    pipeline_done: bool,
+    generated_ids: &BTreeSet<usize>,
 ) -> QuorixResult<Vec<u8>> {
     let started = Instant::now();
     // Pass 1: zero-DOM NDJSON framing + last-key-wins dedup. Malformed framing fails the whole
@@ -4058,25 +4131,27 @@ fn execute_bulk(
         type PipelineCache<'a> =
             hashbrown::HashMap<(&'a str, Option<&'a str>), (Option<String>, Option<String>)>;
         let mut pipeline_cache: PipelineCache<'_> = hashbrown::HashMap::new();
-        for (i, item) in items.iter().enumerate() {
-            if item.parse_error.is_some()
-                || preprocessed[i].is_some()
-                || !matches!(item.op, BulkOp::Index | BulkOp::Create)
-            {
-                continue;
-            }
-            let Some(index) = item.index.as_deref().or(default_index) else {
-                continue;
-            };
-            let override_p = item.pipeline.as_deref().or(default_pipeline);
-            let (initial, final_p) = pipeline_cache
-                .entry((index, override_p))
-                .or_insert_with(|| engine.resolve_ingest_pipelines(index, override_p));
-            if initial.is_some() || final_p.is_some() {
-                groups
-                    .entry((initial.clone(), final_p.clone()))
-                    .or_default()
-                    .push(i);
+        if !pipeline_done {
+            for (i, item) in items.iter().enumerate() {
+                if item.parse_error.is_some()
+                    || preprocessed[i].is_some()
+                    || !matches!(item.op, BulkOp::Index | BulkOp::Create)
+                {
+                    continue;
+                }
+                let Some(index) = item.index.as_deref().or(default_index) else {
+                    continue;
+                };
+                let override_p = item.pipeline.as_deref().or(default_pipeline);
+                let (initial, final_p) = pipeline_cache
+                    .entry((index, override_p))
+                    .or_insert_with(|| engine.resolve_ingest_pipelines(index, override_p));
+                if initial.is_some() || final_p.is_some() {
+                    groups
+                        .entry((initial.clone(), final_p.clone()))
+                        .or_default()
+                        .push(i);
+                }
             }
         }
         if !groups.is_empty() {
@@ -4146,17 +4221,19 @@ fn execute_bulk(
     // the remaining items fall back to the sequential write path.
     let mut results: Vec<u8> = Vec::with_capacity(items.len() * 160);
     let mut errors = false;
-    let mut touched: BTreeSet<String> = BTreeSet::new();
     let mut wal_batch = crate::engine::WriteBatch {
         wait_for_active_shards,
         timeout,
         ..Default::default()
     };
-    let mut precomputed: Vec<Option<QuorixResult<WriteOutcome>>> =
-        (0..items.len()).map(|_| None).collect();
+    let mut precomputed: Vec<
+        Option<(QuorixResult<WriteOutcome>, Option<quorix_common::ShardKey>)>,
+    > = (0..items.len()).map(|_| None).collect();
     {
-        let mut raw_targets: hashbrown::HashMap<&str, Option<Arc<crate::engine::BulkIndexTarget>>> =
-            hashbrown::HashMap::new();
+        let mut raw_targets: hashbrown::HashMap<
+            &str,
+            Option<Vec<Arc<crate::engine::BulkIndexTarget>>>,
+        > = hashbrown::HashMap::new();
         let mut candidate = vec![false; items.len()];
         let mut sequential_ids: hashbrown::HashSet<&str> = hashbrown::HashSet::new();
         // Pass A: identify fast-path candidates and collect `_id`s touched by sequential ops so
@@ -4181,7 +4258,7 @@ fn execute_bulk(
                 let index = item_index.expect("eligible index present");
                 let target_opt = raw_targets
                     .entry(index)
-                    .or_insert_with(|| engine.prepare_bulk_target(index).ok().flatten());
+                    .or_insert_with(|| engine.prepare_bulk_targets(index).ok().flatten());
                 if target_opt.is_some() && bulk_item_concurrency(item).is_ok() {
                     candidate[idx] = true;
                     continue;
@@ -4191,9 +4268,12 @@ fn execute_bulk(
                 sequential_ids.insert(id);
             }
         }
-        // Pass B: group candidates by resolved shard, skipping ids shared with sequential items.
-        let mut fast_groups: BTreeMap<String, (Arc<crate::engine::BulkIndexTarget>, Vec<usize>)> =
-            BTreeMap::new();
+        // Pass B: group candidates by resolved shard unit, generating auto ids before routing.
+        let mut auto_ids: Vec<Option<quorix_index::id_index::FlakeId>> = vec![None; items.len()];
+        let mut fast_groups: BTreeMap<
+            quorix_common::ShardKey,
+            (Arc<crate::engine::BulkIndexTarget>, Vec<usize>),
+        > = BTreeMap::new();
         for (idx, item) in items.iter().enumerate() {
             if !candidate[idx] {
                 continue;
@@ -4208,12 +4288,42 @@ fn execute_bulk(
                 .as_deref()
                 .or(default_index)
                 .expect("candidate index present");
-            let Some(Some(target)) = raw_targets.get(index) else {
+            let Some(Some(targets)) = raw_targets.get(index) else {
                 continue;
             };
+            let target = if targets[0].unit_count <= 1 {
+                match targets.iter().find(|t| t.shard.key.shard == 0).cloned() {
+                    Some(t) => t,
+                    None => {
+                        precomputed[idx] = Some((
+                            Err(QuorixError::NoLocalCopy {
+                                index: format!("{index}[0]"),
+                            }),
+                            None,
+                        ));
+                        continue;
+                    }
+                }
+            } else {
+                let picked = if let Some(id) = item.id.as_deref() {
+                    crate::engine::SingleNodeEngine::pick_bulk_target(targets, id, None)
+                } else {
+                    let flake = targets[0].shard.pool.next_auto_id();
+                    auto_ids[idx] = Some(flake);
+                    let id_str = flake.to_base64_url_string();
+                    crate::engine::SingleNodeEngine::pick_bulk_target(targets, &id_str, None)
+                };
+                match picked {
+                    Ok(t) => t,
+                    Err(err) => {
+                        precomputed[idx] = Some((Err(err), None));
+                        continue;
+                    }
+                }
+            };
             fast_groups
-                .entry(target.shard.name.clone())
-                .or_insert_with(|| (Arc::clone(target), Vec::new()))
+                .entry(target.shard.key)
+                .or_insert_with(|| (target, Vec::new()))
                 .1
                 .push(idx);
         }
@@ -4241,6 +4351,8 @@ fn execute_bulk(
                 inputs.push(crate::engine::BulkIndexInput {
                     source: item.source_loc.slice(payload, &extra_sources),
                     id: item.id.as_deref().map(std::borrow::Cow::Borrowed),
+                    auto_id: auto_ids[idx],
+                    generated_id: generated_ids.contains(&idx),
                     create_only: item.op == BulkOp::Create,
                     if_seq_no: item.if_seq_no,
                     if_primary_term: item.if_primary_term,
@@ -4265,7 +4377,7 @@ fn execute_bulk(
                         })
                     }
                 };
-                precomputed[idx] = Some(result);
+                precomputed[idx] = Some((result, Some(target.shard.key)));
             }
         }
     }
@@ -4283,6 +4395,8 @@ fn execute_bulk(
         results.push(b'{');
         write_key(&mut results, action);
         let mut update_get: Option<Vec<u8>> = None;
+        let mut item_key: Option<quorix_common::ShardKey> = None;
+        let mut item_wrote_wal = false;
         let outcome: QuorixResult<WriteOutcome> = if let Some(ref parse_reason) = item.parse_error {
             errors = true;
             let err_index = index.unwrap_or("");
@@ -4337,9 +4451,13 @@ fn execute_bulk(
             results.extend_from_slice(b"}}");
             results.push(b'}');
             continue;
-        } else if let Some(result) = precomputed[i].take() {
+        } else if let Some((result, key)) = precomputed[i].take() {
+            item_key = key;
+            item_wrote_wal = result.is_ok();
             result
         } else {
+            wal_batch.last_key = None;
+            wal_batch.last_wal_key = None;
             match index {
                 None => Err(QuorixError::ActionRequestValidation {
                     reason: "Validation Failed: 1: index is missing;".to_owned(),
@@ -4368,6 +4486,8 @@ fn execute_bulk(
                                     refresh: RefreshPolicy::None,
                                     routing: eff_routing,
                                     pipeline: Some("_none".to_owned()),
+                                    pipeline_done: true,
+                                    generated_id: generated_ids.contains(&i),
                                     user: None,
                                     wait_for_active_shards: None,
                                     timeout: None,
@@ -4395,6 +4515,8 @@ fn execute_bulk(
                                 .pipeline
                                 .clone()
                                 .or_else(|| default_pipeline.map(str::to_owned)),
+                            pipeline_done,
+                            generated_id: generated_ids.contains(&i),
                             user: sec.access.is_some().then(|| sec.clone()),
                             wait_for_active_shards: None,
                             timeout: None,
@@ -4474,9 +4596,6 @@ fn execute_bulk(
         };
         match outcome {
             Ok(o) => {
-                if !touched.contains(&o.index) {
-                    touched.insert(o.index.clone());
-                }
                 results.push(b'{');
                 write_key(&mut results, "_index");
                 write_json_str(&mut results, &o.index);
@@ -4519,6 +4638,8 @@ fn execute_bulk(
                         shards_at,
                         end: results.len() + 1,
                         index: o.index.clone(),
+                        key: item_key.or_else(|| wal_batch.last_key.take()),
+                        wrote_wal: item_wrote_wal || wal_batch.last_wal_key.take().is_some(),
                         action,
                         id: o.id.clone(),
                         ack: o.shards.clone(),
@@ -4579,20 +4700,31 @@ fn execute_bulk(
         results.push(b'}');
     }
 
-    // Group-commit all buffered WAL entries (one fsync per touched index) before refreshing/responding.
+    // Group-commit all buffered WAL entries (one fsync per touched shard unit) before refreshing/responding.
+    let touched_units = std::mem::take(&mut wal_batch.touched);
     wal_batch.refresh = refresh.refreshes();
-    let acks = engine.flush_wal_batch(wal_batch)?;
+    let flushed = engine.flush_wal_batch(wal_batch)?;
     let (results, replication_failed) = with_shard_answers(
         results,
         &marks,
-        &acks,
+        &flushed,
         &engine.metadata_store().current_state(),
     );
     errors |= replication_failed;
 
     if refresh.refreshes() {
-        for index in &touched {
-            match engine.refresh_index(index) {
+        for (index, unit) in &touched_units {
+            if flushed.wal_errors.keys().any(|k| {
+                engine
+                    .metadata_store()
+                    .current_state()
+                    .index_by_uuid(&k.uuid)
+                    .is_some_and(|m| m.name == *index)
+                    && k.shard == *unit
+            }) {
+                continue;
+            }
+            match engine.refresh_unit(index, *unit) {
                 Ok(()) | Err(QuorixError::IndexNotFound { .. }) => {}
                 Err(err) => return Err(err),
             }
@@ -4624,8 +4756,16 @@ fn execute_bulk(
 // ---------------------------------------------------------------------------------------------
 
 impl<F: HttpHandler> HttpHandler for CoreHttpHandler<F> {
-    fn handle(&self, ctx: HttpRequestContext) -> BoxFuture<'_, Resp> {
+    fn handle(&self, mut ctx: HttpRequestContext) -> BoxFuture<'_, Resp> {
         Box::pin(async move {
+            if !self.engine.search_steps_enabled() {
+                ctx.headers
+                    .remove(crate::cluster_service::GENERATED_ID_HEADER);
+                ctx.headers
+                    .remove(crate::cluster_service::GENERATED_IDS_HEADER);
+                ctx.headers
+                    .remove(crate::cluster_service::PIPELINE_DONE_HEADER);
+            }
             let route = ctx.matched.route;
             if route.namespace != "core" {
                 return self.fallback.handle(ctx).await;

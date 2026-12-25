@@ -49,6 +49,7 @@ mod cluster_settings;
 mod cluster_stats;
 mod cluster_view;
 pub mod compression;
+pub mod convert_shards;
 pub mod core_extra_handler;
 pub mod core_handler;
 pub mod data_stream_handler;

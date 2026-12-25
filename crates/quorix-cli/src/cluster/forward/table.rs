@@ -75,6 +75,7 @@ const BY_QUERY: &[&str] = &["delete_by_query", "update_by_query", "reindex"];
 const FAN_OUT: &[&str] = &[
     "indices.segments",
     "indices.recovery",
+    "indices.stats",
     "indices.refresh",
     "indices.flush",
     "indices.forcemerge",
@@ -132,7 +133,7 @@ fn is_read_method(method: &str) -> bool {
 pub fn decide(view: &RequestView<'_>) -> Plan {
     let group = view.group;
     let indices = view.index.map(str::to_owned);
-    if DOC_WRITES.contains(&group) {
+    if DOC_WRITES.contains(&group) || group == "indices.convert_shards" {
         return match view.index {
             Some(target) => Plan::Primary {
                 target: target.to_owned(),

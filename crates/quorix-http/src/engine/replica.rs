@@ -27,6 +27,16 @@ pub(super) fn no_local_copy_error(uuid: &IndexUuid) -> QuorixError {
     }
 }
 
+pub(super) fn no_local_key_error(key: ShardKey) -> QuorixError {
+    if key.shard == 0 {
+        no_local_copy_error(&key.uuid)
+    } else {
+        QuorixError::NoLocalCopy {
+            index: format!("{}[{}]", key.uuid.to_hyphenated_string(), key.shard),
+        }
+    }
+}
+
 fn seq_of(seq_no: u64) -> QuorixResult<SeqNo> {
     SeqNo::new(seq_no)
 }
@@ -66,6 +76,7 @@ impl SingleNodeEngine {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .values()
+            .flatten()
             .cloned()
             .collect();
         for shard in shards {
@@ -82,15 +93,32 @@ impl SingleNodeEngine {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .values()
+            .filter_map(|units| units.first())
             .find(|shard| shard.uuid == *uuid)
             .cloned()
             .ok_or_else(|| no_local_copy_error(uuid))
     }
 
+    pub(super) fn shard_by_key(&self, key: ShardKey) -> QuorixResult<Arc<IndexShard>> {
+        self.indices
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .flatten()
+            .find(|shard| shard.key == key)
+            .cloned()
+            .ok_or_else(|| no_local_key_error(key))
+    }
+
     /// Raises the primary term of the index; a lower term is ignored. The term is persisted
     /// with the next commit. Returns the term the index has afterwards.
     pub fn set_primary_term(&self, uuid: &IndexUuid, term: u64) -> QuorixResult<u64> {
-        let shard = self.shard_by_uuid(uuid)?;
+        self.set_primary_term_of(ShardKey::whole(*uuid), term)
+    }
+
+    /// Raises the primary term of one shard unit; a lower term is ignored.
+    pub fn set_primary_term_of(&self, key: ShardKey, term: u64) -> QuorixResult<u64> {
+        let shard = self.shard_by_key(key)?;
         self.raise_shard_term(&shard, term)?;
         Ok(shard.repl.term())
     }
@@ -121,7 +149,7 @@ impl SingleNodeEngine {
             // The values are written with the next commit; a failure here only delays that.
             let _ = p.on_checkpoints(
                 &shard.name,
-                shard.uuid,
+                shard.key,
                 shard.repl.term(),
                 shard.repl.global(),
             );
@@ -131,7 +159,12 @@ impl SingleNodeEngine {
     /// Local checkpoint, global checkpoint, highest sequence number and primary term of the
     /// copy of `uuid`.
     pub fn checkpoints(&self, uuid: &IndexUuid) -> QuorixResult<Checkpoints> {
-        let shard = self.shard_by_uuid(uuid)?;
+        self.checkpoints_of(ShardKey::whole(*uuid))
+    }
+
+    /// Local checkpoint, global checkpoint, highest sequence number and primary term of `key`.
+    pub fn checkpoints_of(&self, key: ShardKey) -> QuorixResult<Checkpoints> {
+        let shard = self.shard_by_key(key)?;
         let vmap = shard.pool.live_version_map();
         Ok(Checkpoints {
             local: vmap.local_checkpoint().as_i64(),
@@ -144,7 +177,12 @@ impl SingleNodeEngine {
     /// Raises the global checkpoint, never above the local one. The operations up to it are
     /// no longer kept. The value is persisted with the next commit.
     pub fn set_global_checkpoint(&self, uuid: &IndexUuid, global: i64) -> QuorixResult<()> {
-        let shard = self.shard_by_uuid(uuid)?;
+        self.set_global_checkpoint_of(ShardKey::whole(*uuid), global)
+    }
+
+    /// Raises the global checkpoint of `key`, never above its local checkpoint.
+    pub fn set_global_checkpoint_of(&self, key: ShardKey, global: i64) -> QuorixResult<()> {
+        let shard = self.shard_by_key(key)?;
         let local = shard.pool.live_version_map().local_checkpoint().as_i64();
         let global = global.min(local);
         if let Some(raised) = shard.repl.raise_global(global) {
@@ -157,7 +195,12 @@ impl SingleNodeEngine {
     /// The operations above `seq_no` that this copy keeps (all of them above the global
     /// checkpoint), in sequence order. Fails when `seq_no` is below what is still kept.
     pub fn ops_above(&self, uuid: &IndexUuid, seq_no: i64) -> QuorixResult<Vec<ReplicatedOp>> {
-        let shard = self.shard_by_uuid(uuid)?;
+        self.ops_above_of(ShardKey::whole(*uuid), seq_no)
+    }
+
+    /// The operations above `seq_no` retained for `key`.
+    pub fn ops_above_of(&self, key: ShardKey, seq_no: i64) -> QuorixResult<Vec<ReplicatedOp>> {
+        let shard = self.shard_by_key(key)?;
         let retained = shard.repl.lock_retained();
         retained.above(seq_no)
     }
@@ -170,7 +213,17 @@ impl SingleNodeEngine {
         seq_no: i64,
         max_bytes: usize,
     ) -> QuorixResult<(Vec<ReplicatedOp>, bool)> {
-        let shard = self.shard_by_uuid(uuid)?;
+        self.ops_page_above_of(ShardKey::whole(*uuid), seq_no, max_bytes)
+    }
+
+    /// A page of [`Self::ops_above_of`] for `key`.
+    pub fn ops_page_above_of(
+        &self,
+        key: ShardKey,
+        seq_no: i64,
+        max_bytes: usize,
+    ) -> QuorixResult<(Vec<ReplicatedOp>, bool)> {
+        let shard = self.shard_by_key(key)?;
         let retained = shard.repl.lock_retained();
         retained.above_page(seq_no, max_bytes)
     }
@@ -178,7 +231,12 @@ impl SingleNodeEngine {
     /// A new primary closes every hole up to its highest sequence number with a no-op of
     /// `term`, writes them to its log, and returns them for the other copies.
     pub fn fill_gaps(&self, uuid: &IndexUuid, term: u64) -> QuorixResult<Vec<ReplicatedOp>> {
-        let shard = self.shard_by_uuid(uuid)?;
+        self.fill_gaps_of(ShardKey::whole(*uuid), term)
+    }
+
+    /// Closes every hole in `key` up to its highest sequence number with a no-op of `term`.
+    pub fn fill_gaps_of(&self, key: ShardKey, term: u64) -> QuorixResult<Vec<ReplicatedOp>> {
+        let shard = self.shard_by_key(key)?;
         self.raise_shard_term(&shard, term)?;
         let term = shard.repl.term();
         let vmap = shard.pool.live_version_map();
@@ -212,12 +270,13 @@ impl SingleNodeEngine {
         let Some(hook) = self.replication_hook.get() else {
             return self.check_local_active_copies(batch, shard, opts);
         };
-        if batch.permits.contains_key(&shard.name) {
+        if batch.permits.contains_key(&shard.key) {
+            batch.last_key = Some(shard.key);
             return Ok(());
         }
         batch.timeout = opts.timeout.or(batch.timeout);
-        let permit = hook.begin_write_within(
-            &shard.uuid,
+        let permit = hook.begin_write_shard(
+            shard.key,
             &shard.name,
             opts.wait_for_active_shards
                 .as_deref()
@@ -238,7 +297,8 @@ impl SingleNodeEngine {
             });
         }
         self.raise_shard_term(shard, permit.term)?;
-        batch.permits.insert(shard.name.clone(), permit);
+        batch.permits.insert(shard.key, permit);
+        batch.last_key = Some(shard.key);
         Ok(())
     }
 
@@ -364,19 +424,22 @@ impl SingleNodeEngine {
         defer_wal: bool,
     ) {
         if defer_wal && self.persistence.is_some() {
+            batch.last_key = Some(shard.key);
+            batch.last_wal_key = Some(shard.key);
             let entry = batch
                 .wal
-                .entry(shard.name.clone())
-                .or_insert_with(|| (shard.uuid, op.primary_term.max(1), Vec::new()));
+                .entry(shard.key)
+                .or_insert_with(|| (shard.name.clone(), op.primary_term.max(1), Vec::new()));
             entry.1 = entry.1.max(op.primary_term.max(1));
             entry.2.push(wal_entry(&op));
         }
         if self.replication_hook.get().is_some() {
+            batch.last_key = Some(shard.key);
             shard.repl.lock_retained().insert(op.clone());
             batch
                 .ops
-                .entry(shard.name.clone())
-                .or_insert_with(|| (shard.uuid, Vec::new()))
+                .entry(shard.key)
+                .or_insert_with(|| (shard.name.clone(), Vec::new()))
                 .1
                 .push(op);
         }
@@ -391,7 +454,7 @@ impl SingleNodeEngine {
             if let Some(p) = &self.persistence {
                 // The record of the failed write may be in the log already; the no-op that
                 // follows it wins at replay. A log that cannot take it fails the next write.
-                let _ = p.on_wal_record(&shard.name, shard.uuid, &wal_entry(&op).as_op());
+                let _ = p.on_wal_record(&shard.name, shard.key, &wal_entry(&op).as_op());
             }
             if self.replication_hook.get().is_some() {
                 shard.repl.lock_retained().insert(op.clone());
@@ -405,6 +468,14 @@ impl SingleNodeEngine {
     /// releases the permits. The result of an index is its [`ShardAck`] or the error of the
     /// replication. A node without a hook returns an empty map.
     pub(crate) fn replicate_batch(&self, batch: WriteBatch) -> BatchAcks {
+        self.replicate_batch_excluding(batch, &BTreeMap::new())
+    }
+
+    pub(crate) fn replicate_batch_excluding(
+        &self,
+        batch: WriteBatch,
+        wal_errors: &BTreeMap<ShardKey, QuorixError>,
+    ) -> BatchAcks {
         let Some(hook) = self.replication_hook.get() else {
             return BatchAcks::new();
         };
@@ -421,54 +492,59 @@ impl SingleNodeEngine {
                 .read()
                 .unwrap_or_else(|p| p.into_inner())
                 .values()
+                .flatten()
                 .cloned()
                 .collect();
             for shard in shards {
+                if wal_errors.contains_key(&shard.key) {
+                    continue;
+                }
                 let noops = std::mem::take(&mut *shard.repl.lock_noops());
                 if noops.is_empty() {
                     continue;
                 }
                 self.pending_noops.fetch_sub(noops.len(), Ordering::AcqRel);
-                ops.entry(shard.name.clone())
-                    .or_insert_with(|| (shard.uuid, Vec::new()))
+                ops.entry(shard.key)
+                    .or_insert_with(|| (shard.name.clone(), Vec::new()))
                     .1
                     .extend(noops);
             }
         }
         // A write that made no operation (a delete of a missing document, a conflict) answered
         // from this node's own view. The copies still get to refuse it: one that knows a newer
-        // primary term shows that this node is deposed.
-        let mut fences = std::collections::BTreeSet::<String>::new();
-        for name in permits.keys() {
-            if ops.get(name).is_none_or(|(_, list)| list.is_empty())
-                && let Some(shard) = self
-                    .indices
-                    .read()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .get(name)
+        // primary term shows that this node is deposed. Fence each permitted unit individually so
+        // a WAL error on one unit never suppresses fencing on sibling units.
+        let mut fences = std::collections::BTreeSet::<ShardKey>::new();
+        for &key in permits.keys() {
+            if wal_errors.contains_key(&key) {
+                continue;
+            }
+            if !ops.get(&key).is_some_and(|(_, list)| !list.is_empty())
+                && let Ok(shard) = self.shard_by_key(key)
             {
-                ops.insert(name.clone(), (shard.uuid, Vec::new()));
-                fences.insert(name.clone());
+                ops.insert(key, (shard.name.clone(), Vec::new()));
+                fences.insert(key);
             }
         }
         let mut acks = BatchAcks::new();
-        for (index, (uuid, mut list)) in ops {
-            if list.is_empty() && !fences.contains(&index) {
+        for (key, (index, mut list)) in ops {
+            if wal_errors.contains_key(&key) {
+                continue;
+            }
+            if list.is_empty() && !fences.contains(&key) {
                 continue;
             }
             list.sort_by_key(|op| op.seq_no);
             let primary_term = list.iter().map(|op| op.primary_term).max().unwrap_or(1);
-            acks.insert(
-                index.clone(),
-                hook.replicate(OpBatch {
-                    index,
-                    uuid,
-                    primary_term,
-                    ops: list,
-                    refresh,
-                    timeout,
-                }),
-            );
+            let res = hook.replicate(OpBatch {
+                index,
+                key,
+                primary_term,
+                ops: list,
+                refresh,
+                timeout,
+            });
+            acks.insert(key, res);
         }
         drop(permits);
         acks
@@ -483,9 +559,13 @@ impl SingleNodeEngine {
         refresh: bool,
     ) -> QuorixResult<WriteOutcome> {
         batch.refresh |= refresh;
+        let written_key = batch.last_key;
         let acks = self.replicate_batch(batch);
         let mut outcome = result?;
-        match acks.get(&outcome.index) {
+        let ack = written_key
+            .and_then(|key| acks.get(&key))
+            .or_else(|| acks.values().next());
+        match ack {
             Some(Ok(ack)) => outcome.shards = ack.clone(),
             Some(Err(err)) => return Err(err.clone()),
             None => {}
@@ -510,9 +590,9 @@ impl SingleNodeEngine {
         }
         let records: Vec<WalBatchEntry> = ops.iter().map(wal_entry).collect();
         if shard.translog_async.load(Ordering::Relaxed) {
-            p.on_wal_records_batch_async(&shard.name, shard.uuid, term, records)
+            p.on_wal_records_batch_async(&shard.name, shard.key, term, records)
         } else {
-            p.on_wal_records_batch(&shard.name, shard.uuid, term, records)
+            p.on_wal_records_batch(&shard.name, shard.key, term, records)
         }
     }
 
@@ -535,20 +615,31 @@ impl SingleNodeEngine {
         ops: Vec<ReplicatedOp>,
         refresh: bool,
     ) -> QuorixResult<ReplicaCheckpoints> {
-        match self.buffer_if_recovering(uuid, primary_term, ops) {
-            Ok(answer) => answer,
-            Err(ops) => self.apply_replicated_now(uuid, primary_term, ops, refresh),
-        }
+        self.apply_replicated_ops_of(ShardKey::whole(*uuid), primary_term, ops, refresh)
     }
 
-    pub(super) fn apply_replicated_now(
+    /// Applies operations of the primary to the shard unit `key`.
+    pub fn apply_replicated_ops_of(
         &self,
-        uuid: &IndexUuid,
+        key: ShardKey,
         primary_term: u64,
         ops: Vec<ReplicatedOp>,
         refresh: bool,
     ) -> QuorixResult<ReplicaCheckpoints> {
-        let shard = self.shard_by_uuid(uuid)?;
+        match self.buffer_if_recovering(key, primary_term, ops) {
+            Ok(answer) => answer,
+            Err(ops) => self.apply_replicated_now_of(key, primary_term, ops, refresh),
+        }
+    }
+
+    pub(super) fn apply_replicated_now_of(
+        &self,
+        key: ShardKey,
+        primary_term: u64,
+        ops: Vec<ReplicatedOp>,
+        refresh: bool,
+    ) -> QuorixResult<ReplicaCheckpoints> {
+        let shard = self.shard_by_key(key)?;
         let term = ops
             .iter()
             .map(|op| op.primary_term)
@@ -902,7 +993,30 @@ impl SingleNodeEngine {
         ops: Vec<ReplicatedOp>,
         complete_holes: bool,
     ) -> QuorixResult<()> {
-        let shard = self.shard(index)?;
+        self.finish_unit_recovery(
+            index,
+            0,
+            committed_max_seq_no,
+            primary_term,
+            global_checkpoint,
+            ops,
+            complete_holes,
+        )
+    }
+
+    /// Finishes the recovery of one physical shard unit whose segments were restored.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_unit_recovery(
+        &self,
+        index: &str,
+        unit: u32,
+        committed_max_seq_no: i64,
+        primary_term: u64,
+        global_checkpoint: Option<i64>,
+        ops: Vec<ReplicatedOp>,
+        complete_holes: bool,
+    ) -> QuorixResult<()> {
+        let shard = self.shard_unit(index, unit)?;
         let vmap = shard.pool.live_version_map();
         shard.repl.raise_term(primary_term.max(1));
         let mut by_seq: BTreeMap<u64, ReplicatedOp> = BTreeMap::new();

@@ -462,13 +462,19 @@ async fn keep_membership(core: &Arc<ClusterCore>, shutdown: &mut watch::Receiver
 
 /// The placement version the cluster can be raised to: the highest one that every node it
 /// knows, also the ones that are down, has said it supports, when that is above the current one.
+/// Steps from 0 to 1 first so replicas that loaded a 1.0.0 snapshot agree on node versions.
 fn next_placement_version(state: &ClusterState) -> Option<u32> {
-    state
+    let lowest = state
         .nodes
         .values()
         .map(|node| node.placement_version)
-        .min()
-        .filter(|lowest| *lowest > state.placement_version)
+        .min()?;
+    let target = if state.placement_version == 0 {
+        lowest.min(quorix_common::PLACEMENT_VERSION)
+    } else {
+        lowest.min(quorix_common::SHARD_PLACEMENT_VERSION)
+    };
+    (target > state.placement_version).then_some(target)
 }
 
 /// Raises the placement version of the cluster once every node supports a higher one.
@@ -555,6 +561,34 @@ mod tests {
         assert_eq!(next_placement_version(&state), Some(1));
         state.placement_version = 1;
         assert_eq!(next_placement_version(&state), None);
+
+        let mut all_v2 = ClusterState::empty(IndexUuid::from_bytes([2; 16]), "c2");
+        for (name, raft_id) in [("a", 1u64), ("b", 2u64)] {
+            let node = ClusterNode {
+                id: NodeId::new(name).expect("id"),
+                raft_id,
+                name: name.to_owned(),
+                control_addr: format!("{name}:9301"),
+                data_addr: format!("{name}:9300"),
+                http_addr: format!("{name}:9200"),
+                roles: vec!["cluster_manager".to_owned()],
+                version: "1".to_owned(),
+                attributes: Default::default(),
+                present: true,
+                placement_version: quorix_common::SHARD_PLACEMENT_VERSION,
+                process_id: String::new(),
+            };
+            let delta = ClusterStateDelta::NodeJoined { node };
+            all_v2 = all_v2.apply_delta_pure(delta).expect("joins").next_state;
+        }
+        assert_eq!(next_placement_version(&all_v2), Some(1));
+        all_v2.placement_version = 1;
+        assert_eq!(
+            next_placement_version(&all_v2),
+            Some(quorix_common::SHARD_PLACEMENT_VERSION)
+        );
+        all_v2.placement_version = quorix_common::SHARD_PLACEMENT_VERSION;
+        assert_eq!(next_placement_version(&all_v2), None);
     }
 
     #[test]

@@ -128,7 +128,9 @@ fn need(group: &str) -> Need {
         "indices.validate_query" => Indices(&["indices:admin/validate/query"]),
         "indices.analyze" => Indices(&["indices:admin/analyze"]),
         "indices.resolve_index" => Indices(&["indices:admin/resolve/index"]),
-        "indices.shrink" | "indices.split" | "indices.clone" => Indices(&["indices:admin/resize"]),
+        "indices.shrink" | "indices.split" | "indices.clone" | "indices.convert_shards" => {
+            Indices(&["indices:admin/resize"])
+        }
         "indices.rollover" => Indices(&["indices:admin/rollover"]),
         "indices.create_data_stream" => Indices(&["indices:admin/data_stream/create"]),
         "indices.delete_data_stream" => Indices(&["indices:admin/data_stream/delete"]),
@@ -511,6 +513,10 @@ fn authorize_body(
             engine.check_no_index_rules(sec, index, "Resize")?;
             let target = ctx.matched.param("target").unwrap_or_default();
             sec.check_index(CREATE_INDEX, &[target])
+        }
+        "indices.convert_shards" => {
+            let index = ctx.matched.param("index").unwrap_or_default();
+            engine.check_no_index_rules(sec, index, "Resize")
         }
         "indices.rollover" => {
             let alias = ctx.matched.param("alias").unwrap_or_default();

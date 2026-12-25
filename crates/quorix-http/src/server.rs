@@ -2215,6 +2215,12 @@ async fn handle_request<H: HttpHandler + ?Sized>(
                 headers.insert(crate::cluster_service::NODE_USER_HEADER, user);
             }
         }
+        let node_call = security.node_call_verified(&headers);
+        if !node_identity && !node_call {
+            headers.remove(crate::cluster_service::GENERATED_ID_HEADER);
+            headers.remove(crate::cluster_service::GENERATED_IDS_HEADER);
+            headers.remove(crate::cluster_service::PIPELINE_DONE_HEADER);
+        }
         if security_mode == crate::security_gate::HttpSecurityMode::Enforced {
             // Never trust client-supplied identity headers in enforced security mode.
             for name in [

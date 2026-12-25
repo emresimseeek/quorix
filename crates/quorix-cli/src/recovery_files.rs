@@ -8,7 +8,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use quorix_common::{QuorixError, QuorixResult};
+use quorix_common::{QuorixError, QuorixResult, ShardKey};
 use quorix_http::{Bytes, CommitPin, RecoveryFile, RecoveryStore};
 use quorix_storage::{
     CommitMeta, SegmentPinSet, commit_meta_filename, decode_commit_meta, encode_commit_meta,
@@ -262,15 +262,15 @@ pub(crate) fn pin_latest_commit(
 /// The recoveries that run on this node. While one runs it owns the directories of its copy, so
 /// nobody else completes a swap or removes the directory it fills.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct RunningRecoveries(Arc<Mutex<BTreeSet<[u8; 16]>>>);
+pub(crate) struct RunningRecoveries(Arc<Mutex<BTreeSet<ShardKey>>>);
 
 impl RunningRecoveries {
-    fn set(&self) -> std::sync::MutexGuard<'_, BTreeSet<[u8; 16]>> {
+    fn set(&self) -> std::sync::MutexGuard<'_, BTreeSet<ShardKey>> {
         self.0.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    pub(crate) fn contains(&self, shard_uuid: &[u8; 16]) -> bool {
-        self.set().contains(shard_uuid)
+    pub(crate) fn contains(&self, key: &ShardKey) -> bool {
+        self.set().contains(key)
     }
 }
 
@@ -279,22 +279,27 @@ pub(crate) struct DiskRecoveryStore {
     running: RunningRecoveries,
     live: PathBuf,
     new: PathBuf,
+    key: ShardKey,
     shard_uuid: [u8; 16],
+    split_shard_count: Option<u32>,
 }
 
 impl DiskRecoveryStore {
     pub(crate) fn begin(
         live: PathBuf,
-        shard_uuid: [u8; 16],
+        key: ShardKey,
         running: &RunningRecoveries,
+        split_shard_count: Option<u32>,
     ) -> QuorixResult<Self> {
         let store = Self {
             running: running.clone(),
             new: recovering_dir(&live),
             live,
-            shard_uuid,
+            key,
+            shard_uuid: *key.uuid.as_bytes(),
+            split_shard_count,
         };
-        store.running.set().insert(shard_uuid);
+        store.running.set().insert(key);
         let new = &store.new;
         match std::fs::remove_dir_all(new) {
             Ok(()) => {}
@@ -451,6 +456,11 @@ impl DiskRecoveryStore {
         std::fs::rename(&tmp_path, &commit_path)?;
         std::fs::create_dir_all(self.new.join("wal"))?;
         sync_dir(&self.new.join("wal"))?;
+        // Write `SPLIT_UNIT` before `RECOVERY_SEALED` so the directory never becomes visible as
+        // a split shard without its marker, regardless of where a crash happens during the swap.
+        if let Some(number_of_shards) = self.split_shard_count {
+            crate::split_files::write_split_unit_marker(&self.new, number_of_shards)?;
+        }
         sync_dir(&self.new)?;
         let marker = self.new.join(SEALED_MARKER);
         std::fs::write(&marker, b"")?;
@@ -467,7 +477,7 @@ impl Drop for DiskRecoveryStore {
     fn drop(&mut self) {
         // Nothing is left after a swap; an abandoned recovery leaves nothing behind.
         let _ = std::fs::remove_dir_all(&self.new);
-        self.running.set().remove(&self.shard_uuid);
+        self.running.set().remove(&self.key);
     }
 }
 
@@ -588,5 +598,100 @@ mod tests {
         let live = base("nothing");
         assert!(!complete_swap(&live).expect("swap"));
         assert!(!live.exists());
+    }
+
+    #[test]
+    fn split_unit_marker_is_durable_before_seal_and_survives_every_swap_crash_point() {
+        use crate::split_files::{DiskShardLayout, SPLIT_UNIT_MARKER, inspect_index_layout};
+
+        let make_live = |tag: &str| {
+            let root = std::env::temp_dir()
+                .join(format!("quorix-split-swap-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).expect("root");
+            root
+        };
+        let put_split_dir = |path: &Path, id: &str, sealed: bool| {
+            std::fs::create_dir_all(path).expect("dir");
+            std::fs::write(path.join("id"), id).expect("id");
+            std::fs::write(path.join(SPLIT_UNIT_MARKER), b"3\n").expect("split marker");
+            if sealed {
+                std::fs::write(path.join(SEALED_MARKER), b"").expect("sealed");
+            }
+        };
+
+        // 1. Crash after SPLIT_UNIT written in .recovering, before RECOVERY_SEALED: old stays.
+        let root = make_live("before-seal");
+        let live = root.join("0");
+        dir_with(&live, "old", false);
+        put_split_dir(&recovering_dir(&live), "new", false);
+        assert!(!complete_swap(&live).expect("swap"));
+        assert_eq!(content(&live).as_deref(), Some("old"));
+        assert!(!recovering_dir(&live).exists());
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 2. Crash after RECOVERY_SEALED, before moving live aside: new replaces live with marker.
+        let root = make_live("after-seal");
+        let live = root.join("0");
+        dir_with(&live, "old", false);
+        put_split_dir(&recovering_dir(&live), "new", true);
+        assert!(complete_swap(&live).expect("swap"));
+        assert_eq!(content(&live).as_deref(), Some("new"));
+        assert_eq!(
+            inspect_index_layout(&root).expect("layout"),
+            DiskShardLayout::Split {
+                recorded_shards: Some(3),
+                highest_shard: 0
+            }
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 3. Crash after moving live to .replaced, before moving .recovering to live.
+        let root = make_live("after-move-old");
+        let live = root.join("0");
+        dir_with(&replaced_dir(&live), "old", false);
+        put_split_dir(&recovering_dir(&live), "new", true);
+        assert!(complete_swap(&live).expect("swap"));
+        assert_eq!(content(&live).as_deref(), Some("new"));
+        assert_eq!(
+            inspect_index_layout(&root).expect("layout"),
+            DiskShardLayout::Split {
+                recorded_shards: Some(3),
+                highest_shard: 0
+            }
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 4. Crash after moving .recovering to live, before removing .replaced.
+        let root = make_live("after-move-new");
+        let live = root.join("0");
+        put_split_dir(&live, "new", true);
+        dir_with(&replaced_dir(&live), "old", false);
+        assert!(!complete_swap(&live).expect("swap"));
+        assert_eq!(content(&live).as_deref(), Some("new"));
+        assert!(!replaced_dir(&live).exists());
+        assert_eq!(
+            inspect_index_layout(&root).expect("layout"),
+            DiskShardLayout::Split {
+                recorded_shards: Some(3),
+                highest_shard: 0
+            }
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 5. Crash after removing .replaced, before removing RECOVERY_SEALED.
+        let root = make_live("before-unseal");
+        let live = root.join("0");
+        put_split_dir(&live, "new", true);
+        assert!(!complete_swap(&live).expect("swap"));
+        assert!(!live.join(SEALED_MARKER).exists());
+        assert_eq!(
+            inspect_index_layout(&root).expect("layout"),
+            DiskShardLayout::Split {
+                recorded_shards: Some(3),
+                highest_shard: 0
+            }
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

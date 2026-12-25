@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use crate::server_process;
 use quorix_cli::{CliArgs, NodeConfig, stripe_shard_dir};
+use quorix_common::{IndexUuid, ShardKey};
 use serde_json::Value;
 
 struct TempDir {
@@ -242,7 +243,7 @@ fn sigterm_during_active_bulk_drains_cleanly_and_recovers_all_acked_docs() {
     let mut idx_d1 = None;
     for i in 0..64 {
         let name = format!("events-{i}");
-        let p = stripe_shard_dir(&disks, &name, "u");
+        let p = stripe_shard_dir(&disks, &name, ShardKey::whole(IndexUuid::NIL));
         if idx_d0.is_none() && p.starts_with(&dir0) {
             idx_d0 = Some(name);
         } else if idx_d1.is_none() && p.starts_with(&dir1) {

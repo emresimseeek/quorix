@@ -64,6 +64,8 @@ mod security_api_145_ops;
 mod security_enforced_http;
 mod security_freshness_http;
 mod setting_values;
+mod shard_search;
+mod shard_units;
 mod signed_zero_range_sqs;
 mod snapshot_http;
 mod sql_ppl_api_25_ops;

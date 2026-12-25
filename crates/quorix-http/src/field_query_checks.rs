@@ -716,6 +716,7 @@ mod tests {
             mapping: quorix_common::IndexMapping::default(),
             shards: std::sync::Arc::from([]),
             allocation: Default::default(),
+            shard_allocations: Vec::new(),
         };
         for (name, ft) in [
             ("d", FieldType::Date),

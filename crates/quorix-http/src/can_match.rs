@@ -35,7 +35,9 @@ pub(crate) struct CanMatchPlan {
     /// Positions in the original scope that must be searched (always non-empty when the input
     /// scope is non-empty).
     pub kept: Vec<usize>,
-    /// Number of shards skipped because their index cannot match.
+    /// Kept shard-unit positions when the scope has unit groups and at least one unit was skipped.
+    pub kept_units: Option<Vec<usize>>,
+    /// Number of shards skipped because their index or unit cannot match.
     pub skipped: u32,
 }
 
@@ -352,6 +354,7 @@ pub(crate) fn filter_scope(
 ) -> CanMatchPlan {
     let all_kept = || CanMatchPlan {
         kept: (0..scope.indices.len()).collect(),
+        kept_units: None,
         skipped: 0,
     };
     if scope.indices.is_empty() {
@@ -388,6 +391,65 @@ pub(crate) fn filter_scope(
         });
     if threshold >= input.total_shards {
         return all_kept();
+    }
+    if scope.has_unit_groups() {
+        let group_count = scope.group_count();
+        let mut kept_units = Vec::with_capacity(group_count);
+        let mut skipped_units = Vec::new();
+        for group in 0..group_count {
+            let target = scope.group_target(group);
+            let index_name = &scope.indices[target];
+            if hides_something(sec, index_name) {
+                kept_units.push(group);
+                continue;
+            }
+            let mapping = state.index_by_name(index_name).map(|meta| &meta.mapping);
+            if mapping.is_some_and(|m| mapping_has_nested(&m.fields)) {
+                kept_units.push(group);
+                continue;
+            }
+            let range = scope.group_segment_range(group);
+            let view = IndexView {
+                segments: scope.snapshot.segments[range.clone()]
+                    .iter()
+                    .map(|s| s.as_ref())
+                    .collect(),
+                readers: scope.snapshot.readers[range]
+                    .iter()
+                    .map(|r| r.as_ref())
+                    .collect(),
+                mapping,
+                sec,
+            };
+            let cannot_match =
+                (rewritable && view.disjoint(input.query)) || after_cursor_excludes(&view, input);
+            if cannot_match {
+                skipped_units.push(group);
+            } else {
+                kept_units.push(group);
+            }
+        }
+        if skipped_units.is_empty() {
+            return all_kept();
+        }
+        if kept_units.is_empty()
+            && let Some(first) = skipped_units.first().copied()
+        {
+            kept_units.push(first);
+            skipped_units.remove(0);
+        }
+        let mut kept = Vec::new();
+        for &group in &kept_units {
+            let target = scope.group_target(group);
+            if kept.last().copied() != Some(target) {
+                kept.push(target);
+            }
+        }
+        return CanMatchPlan {
+            kept,
+            kept_units: Some(kept_units),
+            skipped: (skipped_units.len() as u32).min(input.total_shards.saturating_sub(1)),
+        };
     }
     let mut kept = Vec::with_capacity(scope.indices.len());
     let mut skipped_positions = Vec::new();
@@ -437,6 +499,7 @@ pub(crate) fn filter_scope(
     }
     CanMatchPlan {
         kept,
+        kept_units: None,
         skipped: skipped.min(input.total_shards.saturating_sub(1)),
     }
 }

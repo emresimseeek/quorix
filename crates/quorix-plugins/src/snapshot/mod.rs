@@ -16,11 +16,12 @@ pub use data::{
 };
 pub use engine::{
     CreateSnapshotRequest, InMemoryIndex, InMemorySnapshotCluster, RestoreNote, RestoreRequest,
-    RestoreResult, RestoredDataStream, RestoredIndexData, SnapshotClusterBackend, SnapshotEngine,
-    SnapshotError, SnapshotIndexMeta, SnapshotState, xxh3_128_digest, xxh3_128_hex,
+    RestoreResult, RestoredDataStream, RestoredIndexData, RestoredUnitData, SnapshotClusterBackend,
+    SnapshotEngine, SnapshotError, SnapshotIndexMeta, SnapshotState, xxh3_128_digest, xxh3_128_hex,
 };
 pub use manifest::{
-    SnapshotDataStream, SnapshotFailure, SnapshotIndexRecord, SnapshotManifest, SnapshotStats,
+    SnapshotDataStream, SnapshotFailure, SnapshotIndexLayout, SnapshotIndexRecord,
+    SnapshotManifest, SnapshotStats, SnapshotUnitRecord,
 };
 pub use repo::{
     RepositoryCleanupResult, RepositoryError, RepositoryRegistry, RepositoryType,

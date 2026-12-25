@@ -3,6 +3,7 @@
 mod cli_lifecycle;
 mod cluster_aggs;
 mod cluster_by_query_auth;
+mod cluster_convert;
 mod cluster_jobs;
 mod cluster_jobs_secure;
 mod cluster_nodes;
@@ -20,4 +21,6 @@ mod migrate_snapshot_shadow;
 mod periodic_refresh;
 mod security_and_tls_cli;
 mod server_process;
+mod shard_units;
 mod snapshot_data;
+mod split_files;

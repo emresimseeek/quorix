@@ -182,7 +182,30 @@ impl SingleNodeEngine {
         id: &str,
         sec: &SecurityContext,
     ) -> QuorixResult<Option<DocSnapshot>> {
-        let scope = Arc::new(self.open_targets(&[index.to_owned()])?);
+        self.get_limited_doc_with_routing(index, id, None, sec)
+    }
+
+    /// Like [`Self::get_limited_doc`], restricting split indices to the routed shard unit.
+    pub(crate) fn get_limited_doc_with_routing(
+        &self,
+        index: &str,
+        id: &str,
+        routing: Option<&str>,
+        sec: &SecurityContext,
+    ) -> QuorixResult<Option<DocSnapshot>> {
+        let mut resolved = ResolvedTarget {
+            indices: vec![index.to_owned()],
+            ..ResolvedTarget::default()
+        };
+        let shard = self.shard_for_doc(index, id, routing)?;
+        let meta = Self::lock(&shard).metadata.clone();
+        if self.unit_count_for(&meta) > 1 {
+            resolved.index_shards.insert(
+                shard.name.clone(),
+                std::collections::BTreeSet::from([shard.key.shard]),
+            );
+        }
+        let scope = Arc::new(self.open_search_scope(resolved)?);
         let (scope, sec) = self.limit_scope(scope, sec)?;
         for segment in scope.snapshot.segments.iter().rev() {
             let Some(entry) = segment.id_primary_index(&sec).lookup(id) else {

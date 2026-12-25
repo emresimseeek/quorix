@@ -7,7 +7,7 @@
 //! targets at segment 0 (`_all`, `_none`, comma-separated lists, dotted system
 //! indices, and cross-cluster `remote:index` patterns).
 
-mod percent;
+pub(crate) mod percent;
 pub mod routes_table;
 
 use std::borrow::Cow;

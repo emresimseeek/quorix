@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use quorix_common::outbound_tls::{OutboundSettings, OutboundTls};
 use quorix_common::{
-    IndexBufferSetting, MemoryProfile, PoolConfig, QuorixError, QuorixResult,
+    IndexBufferSetting, MemoryProfile, PoolConfig, QuorixError, QuorixResult, ShardKey,
     ThreadPoolRegistryConfig, parse_memory_limit_override,
 };
 use quorix_security::{HotReloadCertResolver, HttpTlsConfig, ReloadCertsReport};
@@ -2076,8 +2076,9 @@ pub fn format_bytes(bytes: u64) -> String {
 }
 
 /// Computes a deterministic shard data directory across `path.data` disks for `index_name`.
+/// All shards of an index stay on the same disk so hard-link conversion never crosses filesystems.
 #[must_use]
-pub fn stripe_shard_dir(path_data: &[PathBuf], index_name: &str, uuid_hex: &str) -> PathBuf {
+pub fn stripe_shard_dir(path_data: &[PathBuf], index_name: &str, key: ShardKey) -> PathBuf {
     let disk_idx = if path_data.len() <= 1 {
         0
     } else {
@@ -2088,8 +2089,8 @@ pub fn stripe_shard_dir(path_data: &[PathBuf], index_name: &str, uuid_hex: &str)
         .join("nodes")
         .join("0")
         .join("indices")
-        .join(uuid_hex)
-        .join("0")
+        .join(key.uuid.to_hyphenated_string())
+        .join(key.shard.to_string())
 }
 
 /// Returns the cluster metadata directory path (`path.data[0]/nodes/0/_state`).
@@ -2377,8 +2378,11 @@ discovery.seed_hosts:
         let disks = vec![PathBuf::from("/d0"), PathBuf::from("/d1")];
         let mut hit_d0 = false;
         let mut hit_d1 = false;
+        let uuid = quorix_common::IndexUuid::from_bytes([1u8; 16]);
         for i in 0..32 {
-            let dir = stripe_shard_dir(&disks, &format!("idx-{i}"), "uuid");
+            let key = ShardKey::new(uuid, i);
+            let dir = stripe_shard_dir(&disks, &format!("idx-{i}"), key);
+            assert!(dir.ends_with(format!("{}/{i}", uuid.to_hyphenated_string())));
             if dir.starts_with("/d0") {
                 hit_d0 = true;
             }

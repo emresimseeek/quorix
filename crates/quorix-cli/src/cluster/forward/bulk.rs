@@ -3,6 +3,8 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
+use quorix_common::{NodeId, ShardKey};
+
 use super::json_scan::{replace_strings, scan_strings};
 use super::repeat::update_repeats;
 
@@ -154,6 +156,286 @@ pub fn parse_actions(body: &str, path_index: Option<&str>) -> Option<Vec<Action>
         });
     }
     Some(actions)
+}
+
+/// Reads a string or numeric metadata field (such as `_id`, `routing`, or `pipeline`) from one
+/// bulk action line. Called only when a bulk request touches a split index so unsplit hot paths
+/// pay zero extra parsing or allocation.
+#[must_use]
+pub fn action_meta_value(line: &str, op: &str, key: &str) -> Option<String> {
+    let mut found_str: Option<String> = None;
+    scan_strings(line, |found| {
+        if found.path.as_slice() == [op, key] {
+            found_str = Some(found.value.to_owned());
+        }
+    });
+    if found_str.is_some() {
+        return found_str;
+    }
+    if !line.contains(key) {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    match value.get(op)?.get(key)? {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// Returns a rewritten action line (with trailing newline) updating `_index`, `_id`, and
+/// `routing` as requested, and optionally removing `pipeline`.
+#[must_use]
+pub fn rewrite_action_line(
+    line: &str,
+    op: &str,
+    index: Option<&str>,
+    id: Option<&str>,
+    routing: Option<&str>,
+    strip_pipeline: bool,
+) -> Option<String> {
+    let mut value: serde_json::Value = serde_json::from_str(line).ok()?;
+    let obj = value.get_mut(op)?.as_object_mut()?;
+    if let Some(index) = index {
+        obj.insert(
+            "_index".to_owned(),
+            serde_json::Value::String(index.to_owned()),
+        );
+    }
+    if let Some(id) = id {
+        obj.insert("_id".to_owned(), serde_json::Value::String(id.to_owned()));
+    }
+    match routing {
+        Some(routing) => {
+            obj.insert(
+                "routing".to_owned(),
+                serde_json::Value::String(routing.to_owned()),
+            );
+        }
+        None if strip_pipeline => {
+            obj.remove("routing");
+        }
+        None => {}
+    }
+    if strip_pipeline {
+        obj.remove("pipeline");
+    }
+    let mut encoded = serde_json::to_string(&value).ok()?;
+    encoded.push('\n');
+    Some(encoded)
+}
+
+/// `true` when a split-index action line without an `_id` allows generating one before routing.
+#[must_use]
+pub fn split_line_takes_id(line: &str, pipeline_ran: bool) -> bool {
+    let blocked = [
+        "\"version\"",
+        "\"version_type\"",
+        "\"if_seq_no\"",
+        "\"if_primary_term\"",
+    ];
+    if blocked.iter().any(|key| line.contains(key)) {
+        return false;
+    }
+    pipeline_ran || !line.contains("\"pipeline\"")
+}
+
+/// Reads a boolean metadata field (such as `require_alias`) from one bulk action line without
+/// parsing JSON when the key is absent.
+#[must_use]
+pub fn action_bool_value(line: &str, op: &str, key: &str) -> Option<bool> {
+    if !line.contains(key) {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    match value.get(op)?.get(key)? {
+        serde_json::Value::Bool(b) => Some(*b),
+        serde_json::Value::String(s) => match s.as_str() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Validates split-bulk actions up front, matching `doc_checks::validate_bulk_items`, so a
+/// missing `_index`, missing `_id` on `update`/`delete`, or overlong `_id` rejects the whole
+/// request before any pipeline or shard write runs.
+pub fn validate_split_bulk_items(text: &str, actions: &[Action]) -> Result<(), String> {
+    const MAX_ID_BYTES: usize = 512;
+    let mut errors: Vec<String> = Vec::new();
+    for action in actions {
+        if action.index.is_none() {
+            errors.push("index is missing".to_owned());
+        }
+        let line = text.get(action.line.clone()).unwrap_or("");
+        let id = action_meta_value(line, action.op, "_id");
+        match id.as_deref() {
+            None if matches!(action.op, "update" | "delete") => {
+                errors.push("id is missing".to_owned());
+            }
+            Some(id) if id.len() > MAX_ID_BYTES => {
+                errors.push(format!(
+                    "id [{id}] is too long, must be no longer than {MAX_ID_BYTES} bytes but was: {}",
+                    id.len()
+                ));
+            }
+            _ => {}
+        }
+    }
+    if errors.is_empty() {
+        return Ok(());
+    }
+    let mut reason = String::from("Validation Failed: ");
+    for (n, error) in errors.iter().enumerate() {
+        reason.push_str(&format!("{}: {error};", n + 1));
+    }
+    Err(reason)
+}
+
+/// Builds a bulk body from `positions`, substituting rewritten action lines and rewritten
+/// `_source` lines (from pre-routing ingest pipelines).
+#[must_use]
+pub fn assemble_with_sources(
+    body: &str,
+    actions: &[Action],
+    positions: impl IntoIterator<Item = usize>,
+    lines: &BTreeMap<usize, String>,
+    sources: &BTreeMap<usize, Vec<u8>>,
+) -> Vec<u8> {
+    let positions: Vec<usize> = positions.into_iter().collect();
+    let capacity: usize = positions
+        .iter()
+        .filter_map(|p| actions.get(*p).map(|a| (*p, a)))
+        .map(|(p, action)| {
+            let line_len = lines.get(&p).map_or_else(|| action.line.len(), String::len);
+            let src_len = if action.op == "delete" {
+                0
+            } else {
+                sources.get(&p).map_or_else(
+                    || action.range.end.saturating_sub(action.line.end),
+                    Vec::len,
+                )
+            };
+            line_len + src_len + 2
+        })
+        .sum();
+    let mut out = Vec::with_capacity(capacity);
+    for p in positions {
+        let Some(action) = actions.get(p) else {
+            continue;
+        };
+        match lines.get(&p) {
+            Some(line) => {
+                out.extend_from_slice(line.as_bytes());
+                if !line.ends_with('\n') {
+                    out.push(b'\n');
+                }
+            }
+            None => {
+                if let Some(line) = body.get(action.line.clone()) {
+                    out.extend_from_slice(line.as_bytes());
+                    if !line.ends_with('\n') {
+                        out.push(b'\n');
+                    }
+                }
+            }
+        }
+        if action.op == "delete" {
+            continue;
+        }
+        match sources.get(&p) {
+            Some(source) => {
+                out.extend_from_slice(source);
+                if !source.ends_with(b"\n") {
+                    out.push(b'\n');
+                }
+            }
+            None => {
+                if let Some(text) = body.get(action.line.end..action.range.end) {
+                    out.extend_from_slice(text.as_bytes());
+                    if !text.ends_with('\n') {
+                        out.push(b'\n');
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Bulk answer item for a document dropped by an ingest pipeline before routing.
+#[must_use]
+pub fn dropped_item(action: &Action, index: &str, id: &str) -> String {
+    format!(
+        "{{\"{}\":{{\"_index\":{},\"_id\":{},\"_version\":0,\"result\":\"noop\",\"_shards\":{{\"total\":1,\"successful\":1,\"failed\":0}},\"_seq_no\":-1,\"_primary_term\":0,\"status\":200}}}}",
+        action.op,
+        json_string(index),
+        json_string(id),
+    )
+}
+
+/// Key of one ordered sharded bulk queue: shard unit and primary node.
+pub type ShardedQueueKey = (Option<ShardKey>, NodeId);
+
+/// One contiguous sub-batch inside a shard queue sharing the same `pipeline_ran` header flag.
+pub type ShardedBatch = (bool, Vec<(usize, Option<ShardKey>)>);
+
+/// Groups routed bulk actions by `(shard_key, primary_node)` in ascending request order and splits
+/// each queue into maximal contiguous runs of equal `pipeline_ran` so actions on the same shard
+/// unit never execute concurrently across pipeline boundaries.
+#[must_use]
+pub fn group_sharded_actions(
+    routed: &[(usize, Option<ShardKey>, NodeId, bool)],
+) -> Vec<(ShardedQueueKey, Vec<ShardedBatch>)> {
+    let mut queues: BTreeMap<ShardedQueueKey, Vec<ShardedBatch>> = BTreeMap::new();
+    for &(pos, key, ref node, pipeline_ran) in routed {
+        let waves = queues.entry((key, node.clone())).or_default();
+        match waves.last_mut() {
+            Some((last_ran, items)) if *last_ran == pipeline_ran => {
+                items.push((pos, key));
+            }
+            _ => {
+                waves.push((pipeline_ran, vec![(pos, key)]));
+            }
+        }
+    }
+    queues.into_iter().collect()
+}
+
+/// Returns which positions in `sent` may safely be retried after an unclear transport error.
+///
+/// An action is not retried if a later action in the same batch targets the same `(shard_key, id)`
+/// and cannot repeat, so retrying the earlier action would revert the later one. When a pipeline
+/// ran on an action, only its post-pipeline `eff_id` counts.
+#[must_use]
+pub fn unclear_retry_mask(
+    actions: &[Action],
+    eff_id: &[Option<String>],
+    pipeline_ran: &std::collections::BTreeSet<usize>,
+    sent: &[(usize, Option<ShardKey>)],
+) -> Vec<bool> {
+    let mut retry = vec![false; sent.len()];
+    let mut blocked: std::collections::BTreeSet<(Option<ShardKey>, &str)> =
+        std::collections::BTreeSet::new();
+    for (i, &(p, target_key)) in sent.iter().enumerate().rev() {
+        let action = &actions[p];
+        let id_opt = eff_id[p].as_deref();
+        let has_id = if pipeline_ran.contains(&p) {
+            id_opt.is_some()
+        } else {
+            id_opt.is_some() || action.id == ActionId::Given
+        };
+        let can_repeat = action.repeats && has_id;
+        let doc_key = id_opt.map(|id| (target_key, id));
+        if can_repeat && doc_key.is_none_or(|k| !blocked.contains(&k)) {
+            retry[i] = true;
+        } else if let Some(k) = doc_key {
+            blocked.insert(k);
+        }
+    }
+    retry
 }
 
 /// Body made of the actions at `positions`, in that order. Every action ends with a line break.
@@ -453,6 +735,171 @@ mod tests {
         assert!(item.contains("\"status\":503"));
         assert!(item_failed(&item));
         assert!(merge(0, &[item]).contains("\"errors\":true"));
+    }
+
+    #[test]
+    fn sharded_bulk_helpers_preserve_same_doc_order_and_rewrite_fields() {
+        use quorix_common::IndexUuid;
+
+        let body = "{\"index\":{\"_index\":\"s\",\"_id\":\"1\",\"routing\":\"r\",\"pipeline\":\"p\"}}\n{\"x\":1}\n{\"update\":{\"_index\":\"s\",\"_id\":\"1\",\"routing\":\"r\"}}\n{\"doc\":{\"x\":2}}\n{\"index\":{\"_index\":\"s\",\"_id\":7}}\n{\"x\":3}\n";
+        let actions = parse_actions(body, None).expect("parsed");
+        assert_eq!(
+            action_meta_value(&body[actions[0].line.clone()], "index", "routing").as_deref(),
+            Some("r")
+        );
+        assert_eq!(
+            action_meta_value(&body[actions[0].line.clone()], "index", "pipeline").as_deref(),
+            Some("p")
+        );
+        assert_eq!(
+            action_meta_value(&body[actions[2].line.clone()], "index", "_id").as_deref(),
+            Some("7")
+        );
+        let rewritten = rewrite_action_line(
+            &body[actions[0].line.clone()],
+            "index",
+            Some("s2"),
+            Some("id-9"),
+            Some("r2"),
+            true,
+        )
+        .expect("rewritten");
+        assert!(!rewritten.contains("\"pipeline\""));
+        assert!(rewritten.contains("\"_index\":\"s2\""));
+        assert!(rewritten.contains("\"_id\":\"id-9\""));
+        assert!(rewritten.contains("\"routing\":\"r2\""));
+        assert!(!split_line_takes_id(
+            "{\"index\":{\"pipeline\":\"p\"}}",
+            false
+        ));
+        assert!(split_line_takes_id(
+            "{\"index\":{\"pipeline\":\"p\"}}",
+            true
+        ));
+
+        let mut lines = BTreeMap::new();
+        lines.insert(0, rewritten);
+        let mut sources = BTreeMap::new();
+        sources.insert(0, b"{\"x\":99}".to_vec());
+        let assembled = String::from_utf8(assemble_with_sources(
+            body,
+            &actions,
+            [0, 1],
+            &lines,
+            &sources,
+        ))
+        .expect("utf8");
+        assert!(assembled.contains("{\"x\":99}\n"));
+        assert!(assembled.contains("{\"doc\":{\"x\":2}}\n"));
+
+        let k0 = Some(ShardKey::new(IndexUuid::from_bytes([1; 16]), 0));
+        let k1 = Some(ShardKey::new(IndexUuid::from_bytes([1; 16]), 1));
+        let n1 = NodeId::new("n1").unwrap();
+        let n2 = NodeId::new("n2").unwrap();
+        let queues = group_sharded_actions(&[
+            (0, k0, n1.clone(), true),
+            (1, k1, n2.clone(), false),
+            (2, k0, n1.clone(), true),
+        ]);
+        assert_eq!(queues.len(), 2);
+        let q0 = &queues.iter().find(|((k, _), _)| *k == k0).unwrap().1;
+        assert_eq!(q0.len(), 1);
+        assert!(q0[0].0);
+        let g0: Vec<usize> = q0[0].1.iter().map(|(p, _)| *p).collect();
+        assert_eq!(g0, vec![0, 2]);
+        assert!(dropped_item(&actions[0], "s", "1").contains("\"result\":\"noop\""));
+
+        // Mixed pipeline_ran on one shard splits into sequential waves instead of parallel groups.
+        let mixed = group_sharded_actions(&[
+            (0, k0, n1.clone(), true),
+            (1, k0, n1.clone(), false),
+            (2, k0, n1.clone(), true),
+        ]);
+        assert_eq!(mixed.len(), 1);
+        let waves = &mixed[0].1;
+        assert_eq!(waves.len(), 3);
+        assert_eq!(
+            waves.iter().map(|(ran, _)| *ran).collect::<Vec<_>>(),
+            vec![true, false, true]
+        );
+        // Duplicate key uses last-key-wins.
+        assert_eq!(
+            action_meta_value(
+                "{\"index\":{\"routing\":\"first\",\"routing\":\"last\"}}",
+                "index",
+                "routing"
+            )
+            .as_deref(),
+            Some("last")
+        );
+    }
+
+    #[test]
+    fn unclear_retry_mask_prevents_reverting_later_script_and_cleared_id() {
+        let k0 = Some(ShardKey::new(IndexUuid::from_bytes([1; 16]), 0));
+        let body = concat!(
+            "{\"index\":{\"_index\":\"s\",\"_id\":\"1\"}}\n{\"x\":1}\n",
+            "{\"update\":{\"_index\":\"s\",\"_id\":\"1\"}}\n{\"script\":\"ctx._source.x++\"}\n",
+            "{\"index\":{\"_index\":\"s\",\"_id\":\"2\"}}\n{\"x\":2}\n",
+            "{\"index\":{\"_index\":\"s\",\"_id\":\"3\"}}\n{\"x\":3}\n",
+        );
+        let actions = parse_actions(body, None).expect("parsed");
+        let eff_id = vec![
+            Some("1".to_owned()),
+            Some("1".to_owned()),
+            Some("2".to_owned()),
+            None,
+        ];
+        let mut ran = std::collections::BTreeSet::new();
+        ran.insert(3);
+        let mask = unclear_retry_mask(
+            &actions,
+            &eff_id,
+            &ran,
+            &[(0, k0), (1, k0), (2, k0), (3, k0)],
+        );
+        assert_eq!(mask, vec![false, false, true, false]);
+    }
+
+    #[test]
+    fn split_bulk_validation_and_bool_meta_reject_bad_items_up_front() {
+        assert_eq!(
+            action_bool_value(
+                "{\"index\":{\"require_alias\":true}}",
+                "index",
+                "require_alias"
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            action_bool_value(
+                "{\"index\":{\"require_alias\":\"false\"}}",
+                "index",
+                "require_alias"
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            action_bool_value("{\"index\":{}}", "index", "require_alias"),
+            None
+        );
+
+        let body = concat!("{\"index\":{}}\n{}\n", "{\"delete\":{\"_index\":\"s\"}}\n",);
+        let actions = parse_actions(body, None).expect("parsed");
+        let err = validate_split_bulk_items(body, &actions).expect_err("must fail");
+        assert_eq!(
+            err,
+            "Validation Failed: 1: index is missing;2: id is missing;"
+        );
+
+        let long_id = "x".repeat(513);
+        let long_body = format!("{{\"index\":{{\"_index\":\"s\",\"_id\":\"{long_id}\"}}}}\n{{}}\n");
+        let long_actions = parse_actions(&long_body, None).expect("parsed");
+        assert!(
+            validate_split_bulk_items(&long_body, &long_actions)
+                .unwrap_err()
+                .contains("is too long")
+        );
     }
 
     #[test]

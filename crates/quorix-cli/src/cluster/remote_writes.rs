@@ -4,18 +4,23 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use quorix_common::{
-    ClusterState, MetadataStore, NodeId, QuorixError, QuorixResult, ReplicationFault,
+    ClusterState, MetadataStore, NodeId, OsRng, QuorixError, QuorixResult, ReplicationFault,
+    ShardKey, SystemClock,
 };
 use quorix_http::remote_write::{RemoteWrite, RemoteWriter};
 use quorix_http::{Bytes, WriteOutcome};
+use quorix_index::FlakeIdGenerator;
 use tokio::runtime::Handle;
 use tokio::time::Instant;
 
 use super::blocking::block_on;
 use super::core::ClusterCore;
-use super::forward::placement::{WriteTarget, write_target};
+use super::forward::placement::{UnitWriteTarget, write_index, write_target_unit};
+use super::forward::repeat::check_split_write_routing;
 use super::repl_calls::{CopyCallError, call_write_ops};
-use super::repl_wire::{FaultKind, IndexRef, WriteKind, WriteOpsReply, WriteOpsRequest};
+use super::repl_wire::{
+    FaultKind, WriteKind, WriteOpsReply, WriteOpsRequest, index_ref_for_placement,
+};
 use super::settings::WRITE_TIMEOUT;
 use super::write_forward::{WriteForwardService, refresh_text, result_of, shards_of};
 
@@ -29,6 +34,7 @@ pub struct RemoteWrites {
     here: Weak<WriteForwardService>,
     runtime: Handle,
     timeout: Duration,
+    ids: FlakeIdGenerator<SystemClock, OsRng>,
 }
 
 impl RemoteWrites {
@@ -44,16 +50,29 @@ impl RemoteWrites {
             here: Arc::downgrade(here),
             runtime,
             timeout: WRITE_TIMEOUT,
+            ids: FlakeIdGenerator::system(),
         })
     }
 
     async fn send(&self, write: &RemoteWrite<'_>) -> QuorixResult<WriteOutcome> {
         let deadline = Instant::now() + write.opts.timeout.unwrap_or(self.timeout);
         let mut versions = self.core.raft.subscribe();
+        let mut generated_id: Option<String> = None;
         loop {
             let state = self.core.state();
-            let (index, node, uuid) = self.target_of(&state, write.index)?;
+            let resolved_id = match write.id {
+                Some(id) => Some(id),
+                None => generated_id.as_deref(),
+            };
+            let (index, node, key, split, generated) =
+                self.target_of(&state, write, resolved_id, &mut generated_id)?;
+            let id_for_wire = match (write.id, generated_id.as_deref()) {
+                (Some(id), _) => Some(id),
+                (None, Some(id)) => Some(id),
+                (None, None) => None,
+            };
             let remaining = deadline.saturating_duration_since(Instant::now());
+            let index_ref = index_ref_for_placement(key, &index, state.placement_version)?;
             let refused = if node == self.core.node_id {
                 // The state says this node is the primary, but its engine refused the write: it
                 // was behind the state. The write runs here as soon as the engine follows.
@@ -61,14 +80,16 @@ impl RemoteWrites {
                 let Some(here) = self.here.upgrade() else {
                     return Err(not_primary(&index));
                 };
-                let request = request_of(write, &index, uuid, remaining);
+                let request =
+                    request_of_with_ref(write, id_for_wire, generated, index_ref, remaining, split);
                 match here.write_ops(request, deadline).await {
                     Ok(reply) => return outcome_of(&reply, &index),
                     Err(err) if refused_here(&err) => err,
                     Err(err) => return Err(err),
                 }
             } else {
-                let request = request_of(write, &index, uuid, remaining);
+                let request =
+                    request_of_with_ref(write, id_for_wire, generated, index_ref, remaining, split);
                 match call_write_ops(&self.core.network, &node, &request, remaining).await {
                     Ok(reply) => return outcome_of(&reply, &index),
                     Err(err) if not_executed(&err) => err.into_error(),
@@ -83,35 +104,73 @@ impl RemoteWrites {
         }
     }
 
-    /// Concrete index, the node of its primary and the uuid of the index that `name` leads to.
+    /// Concrete index, primary node, shard key, whether the index is split, and whether an auto id
+    /// was generated before routing.
     fn target_of(
         &self,
         state: &ClusterState,
-        name: &str,
-    ) -> QuorixResult<(String, NodeId, quorix_common::IndexUuid)> {
-        let usable = |node: &NodeId| state.node(node).is_some_and(|n| n.present);
-        match write_target(state, name, usable) {
-            WriteTarget::Primary { index, node } => {
-                let uuid = state
-                    .index_by_name(&index)
-                    .map(|meta| meta.uuid)
-                    .ok_or_else(|| QuorixError::IndexNotFound {
-                        index: index.clone(),
-                        index_uuid: None,
-                    })?;
-                Ok((index, node, uuid))
+        write: &RemoteWrite<'_>,
+        existing_id: Option<&str>,
+        generated_id: &mut Option<String>,
+    ) -> QuorixResult<(String, NodeId, ShardKey, bool, bool)> {
+        let name = write.index;
+        let index = match write_index(state, name) {
+            None => {
+                return Err(QuorixError::IndexNotFound {
+                    index: name.to_owned(),
+                    index_uuid: None,
+                });
             }
-            WriteTarget::Unassigned { index } => Err(QuorixError::UnavailableShards {
+            Some(Err(())) => {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!(
+                        "no write index is defined for alias [{name}]; the write index may be explicitly disabled using is_write_index=false or the alias points to multiple indices without one being designated as a write index"
+                    ),
+                });
+            }
+            Some(Ok(index)) => index,
+        };
+        let meta = state
+            .index_by_name(&index)
+            .ok_or_else(|| QuorixError::IndexNotFound {
+                index: index.clone(),
+                index_uuid: None,
+            })?;
+        let split = meta.is_split();
+        let (unit, generated) = if split {
+            let routing = write.opts.routing.as_deref();
+            let id = match existing_id {
+                Some(id) => id,
+                None if write.source.is_some() => {
+                    let id = self.ids.next_id().to_string();
+                    generated_id.insert(id).as_str()
+                }
+                None => "",
+            };
+            check_split_write_routing(meta, id, routing)?;
+            (meta.unit_of(id, routing), generated_id.is_some())
+        } else {
+            (0, false)
+        };
+        let usable = |node: &NodeId| state.node(node).is_some_and(|n| n.present);
+        match write_target_unit(state, name, unit, usable) {
+            UnitWriteTarget::Primary {
+                index,
+                uuid,
+                unit,
+                node,
+            } => Ok((index, node, ShardKey::new(uuid, unit), split, generated)),
+            UnitWriteTarget::Unassigned { index, unit } => Err(QuorixError::UnavailableShards {
                 index,
                 index_uuid: None,
-                shard: None,
+                shard: split.then_some(unit),
                 reason: "primary shard is not active".to_owned(),
             }),
-            WriteTarget::Missing => Err(QuorixError::IndexNotFound {
+            UnitWriteTarget::Missing => Err(QuorixError::IndexNotFound {
                 index: name.to_owned(),
                 index_uuid: None,
             }),
-            WriteTarget::Ambiguous => Err(QuorixError::IllegalArgument {
+            UnitWriteTarget::Ambiguous => Err(QuorixError::IllegalArgument {
                 reason: format!(
                     "no write index is defined for alias [{name}]; the write index may be explicitly disabled using is_write_index=false or the alias points to multiple indices without one being designated as a write index"
                 ),
@@ -155,21 +214,25 @@ fn not_executed(err: &CopyCallError) -> bool {
     }
 }
 
-fn request_of(
+fn request_of_with_ref(
     write: &RemoteWrite<'_>,
-    index: &str,
-    uuid: quorix_common::IndexUuid,
+    id: Option<&str>,
+    generated_id: bool,
+    index: super::repl_wire::IndexRef,
     remaining: Duration,
+    _split: bool,
 ) -> WriteOpsRequest {
     let kind = match write.source {
         None => WriteKind::Delete,
-        Some(_) if write.opts.create_only || write.id.is_none() => WriteKind::Create,
+        Some(_) if write.opts.create_only || write.id.is_none() || generated_id => {
+            WriteKind::Create
+        }
         Some(_) => WriteKind::Index,
     };
     WriteOpsRequest {
-        index: Some(IndexRef::new(&uuid, index)),
+        index: Some(index),
         kind: kind as i32,
-        id: write.id.unwrap_or_default().to_owned(),
+        id: id.unwrap_or_default().to_owned(),
         source: Bytes::copy_from_slice(write.source.unwrap_or_default()),
         routing: write.opts.routing.clone(),
         if_seq_no: write.opts.if_seq_no,
@@ -179,7 +242,25 @@ fn request_of(
         wait_for_active_shards: write.opts.wait_for_active_shards.clone(),
         refresh: refresh_text(write.opts.refresh).to_owned(),
         timeout_ms: u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX),
+        generated_id,
     }
+}
+
+#[cfg(test)]
+fn request_of(
+    write: &RemoteWrite<'_>,
+    index: &str,
+    uuid: quorix_common::IndexUuid,
+    remaining: Duration,
+) -> WriteOpsRequest {
+    request_of_with_ref(
+        write,
+        write.id,
+        false,
+        super::repl_wire::IndexRef::new(&uuid, index),
+        remaining,
+        false,
+    )
 }
 
 fn outcome_of(reply: &WriteOpsReply, index: &str) -> QuorixResult<WriteOutcome> {

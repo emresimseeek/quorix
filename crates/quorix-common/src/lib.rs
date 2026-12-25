@@ -60,9 +60,11 @@ pub use metadata::{
     KnnCompressionLevel, KnnDataType, KnnEngine, KnnMethodName, KnnMethodParameters, KnnMethodSpec,
     KnnSpaceType, KnnVectorConfig, KnnVectorMode, LegacyIndexTemplate, LocalWalMetadataStore,
     MAX_CLUSTER_NODES, MappingGroupRejection, MappingRejectionReason, MappingRootUpdate,
-    MetadataStore, PLACEMENT_VERSION, PutMappingDelta, ShardRouting, ShardState, StateTransition,
-    TemplateBody, WalRecoveryStats, patterns_actually_overlap, patterns_overlap,
-    stage_mapping_group, validate_alias_name, wildcard_match,
+    MetadataStore, PLACEMENT_VERSION, PutMappingDelta, SHARD_PLACEMENT_VERSION,
+    SPLIT_INDICES_ENABLED, ShardRouting, ShardState, StateTransition, TemplateBody,
+    WalRecoveryStats, patterns_actually_overlap, patterns_overlap, reported_placement_version,
+    should_split_new_index, should_split_new_index_with, stage_mapping_group, validate_alias_name,
+    wildcard_match,
 };
 pub use routing::{
     ShardMath, bit_mixer_mix64, calculate_partitioned_shard_id, calculate_shard_id,

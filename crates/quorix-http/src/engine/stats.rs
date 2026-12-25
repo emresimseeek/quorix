@@ -50,94 +50,105 @@ fn term_bytes(readers: &[Arc<QsegSegmentReader>], field: &str) -> u64 {
 }
 
 impl SingleNodeEngine {
-    /// The statistics of the local copy of `name`.
+    /// The statistics of all local shard units of `name`.
     pub(crate) fn stats_data(&self, name: &str, with_fields: bool) -> QuorixResult<StatsData> {
-        let shard = self.shard(name)?;
-        let state = Self::lock(&shard);
-        let (docs_count, docs_deleted) = Self::searchable_docs(&shard);
-        let vmap = shard.pool.live_version_map();
-        let c = &shard.stats;
-        let load = |a: &AtomicU64| a.load(Ordering::Relaxed);
-        let ms = |a: &AtomicU64| load(a) / 1_000_000;
-        let mut data = StatsData {
-            docs_count,
-            docs_deleted,
-            store_bytes: state.store_size_bytes,
-            index_total: load(&shard.index_total),
-            index_millis: ms(&c.index_nanos),
-            index_failed: load(&c.index_failed),
-            delete_total: load(&shard.delete_total),
-            delete_millis: ms(&c.delete_nanos),
-            noop_update: load(&c.noop_update),
-            last_index_ms: load(&c.last_index_ms),
-            get_exists: load(&c.get_exists),
-            get_exists_millis: ms(&c.get_exists_nanos),
-            get_missing: load(&c.get_missing),
-            get_missing_millis: ms(&c.get_missing_nanos),
-            query_total: load(&shard.search_total),
-            query_millis: ms(&c.query_nanos),
-            query_failed: load(&c.query_failed),
-            fetch_total: load(&c.fetch_total),
-            fetch_millis: ms(&c.fetch_nanos),
-            suggest_total: load(&c.suggest_total),
-            suggest_millis: ms(&c.suggest_nanos),
-            scroll_total: load(&c.scroll_total),
-            scroll_millis: ms(&c.scroll_nanos),
-            groups: c.group_snapshot(),
-            refresh_total: load(&shard.refresh_total),
-            refresh_millis: ms(&c.refresh_nanos),
-            flush_total: load(&shard.flush_total),
-            flush_periodic: load(&c.flush_periodic),
-            flush_millis: ms(&c.flush_nanos),
-            warmer_total: load(&c.warmer_total),
-            warmer_millis: ms(&c.warmer_nanos),
-            merge_total: load(&c.merge_total),
-            merge_millis: ms(&c.merge_nanos),
-            merge_docs: load(&c.merge_docs),
-            merge_bytes: load(&c.merge_bytes),
-            merge_current: load(&c.merge_current),
-            merge_current_docs: load(&c.merge_current_docs),
-            merge_current_bytes: load(&c.merge_current_bytes),
-            request_cache_hits: load(&c.request_cache_hits),
-            request_cache_misses: load(&c.request_cache_misses),
-            request_cache_bytes: self.request_cache_bytes_of(shard.uuid),
-            segments_count: state.segments.len() as u64,
-            translog_ops: load(&c.translog_ops),
-            translog_bytes: load(&c.translog_bytes),
-            translog_age_ms: c.translog_age_ms(),
-            max_seq_no: vmap.max_seq_no().as_i64(),
-            local_checkpoint: vmap.local_checkpoint().as_i64(),
-            ..StatsData::default()
-        };
-        if !state.segments.is_empty() {
-            data.file_sizes.insert(
-                "qseg".to_owned(),
-                FileSize {
-                    size_in_bytes: state.store_size_bytes,
-                    description: "Immutable segment file".to_owned(),
+        let units = self.shard_units(name)?;
+        let mut total: Option<StatsData> = None;
+        for (idx, shard) in units.iter().enumerate() {
+            let state = Self::lock(shard);
+            let (docs_count, docs_deleted) = Self::searchable_docs(shard);
+            let vmap = shard.pool.live_version_map();
+            let c = &shard.stats;
+            let load = |a: &AtomicU64| a.load(Ordering::Relaxed);
+            let ms = |a: &AtomicU64| load(a) / 1_000_000;
+            let mut data = StatsData {
+                docs_count,
+                docs_deleted,
+                store_bytes: state.store_size_bytes,
+                index_total: load(&shard.index_total),
+                index_millis: ms(&c.index_nanos),
+                index_failed: load(&c.index_failed),
+                delete_total: load(&shard.delete_total),
+                delete_millis: ms(&c.delete_nanos),
+                noop_update: load(&c.noop_update),
+                last_index_ms: load(&c.last_index_ms),
+                get_exists: load(&c.get_exists),
+                get_exists_millis: ms(&c.get_exists_nanos),
+                get_missing: load(&c.get_missing),
+                get_missing_millis: ms(&c.get_missing_nanos),
+                query_total: load(&shard.search_total),
+                query_millis: ms(&c.query_nanos),
+                query_failed: load(&c.query_failed),
+                fetch_total: load(&c.fetch_total),
+                fetch_millis: ms(&c.fetch_nanos),
+                suggest_total: load(&c.suggest_total),
+                suggest_millis: ms(&c.suggest_nanos),
+                scroll_total: load(&c.scroll_total),
+                scroll_millis: ms(&c.scroll_nanos),
+                groups: c.group_snapshot(),
+                refresh_total: load(&shard.refresh_total),
+                refresh_millis: ms(&c.refresh_nanos),
+                flush_total: load(&shard.flush_total),
+                flush_periodic: load(&c.flush_periodic),
+                flush_millis: ms(&c.flush_nanos),
+                warmer_total: load(&c.warmer_total),
+                warmer_millis: ms(&c.warmer_nanos),
+                merge_total: load(&c.merge_total),
+                merge_millis: ms(&c.merge_nanos),
+                merge_docs: load(&c.merge_docs),
+                merge_bytes: load(&c.merge_bytes),
+                merge_current: load(&c.merge_current),
+                merge_current_docs: load(&c.merge_current_docs),
+                merge_current_bytes: load(&c.merge_current_bytes),
+                request_cache_hits: load(&c.request_cache_hits),
+                request_cache_misses: load(&c.request_cache_misses),
+                request_cache_bytes: if idx == 0 {
+                    self.request_cache_bytes_of(shard.uuid)
+                } else {
+                    0
                 },
-            );
-        }
-        if with_fields {
-            let readers = shard.readers.snapshot();
-            let loaded = c.fielddata_field_names();
-            let mut completion = Vec::new();
-            visit_fields("", &state.metadata.mapping.fields, &mut |path, field| {
-                if field.field_type == FieldType::Completion {
-                    completion.push(path.to_owned());
+                segments_count: state.segments.len() as u64,
+                translog_ops: load(&c.translog_ops),
+                translog_bytes: load(&c.translog_bytes),
+                translog_age_ms: c.translog_age_ms(),
+                max_seq_no: vmap.max_seq_no().as_i64(),
+                local_checkpoint: vmap.local_checkpoint().as_i64(),
+                ..StatsData::default()
+            };
+            if !state.segments.is_empty() {
+                data.file_sizes.insert(
+                    "qseg".to_owned(),
+                    FileSize {
+                        size_in_bytes: state.store_size_bytes,
+                        description: "Immutable segment file".to_owned(),
+                    },
+                );
+            }
+            if with_fields {
+                let readers = shard.readers.snapshot();
+                let loaded = c.fielddata_field_names();
+                let mut completion = Vec::new();
+                visit_fields("", &state.metadata.mapping.fields, &mut |path, field| {
+                    if field.field_type == FieldType::Completion {
+                        completion.push(path.to_owned());
+                    }
+                });
+                drop(state);
+                for field in loaded {
+                    let bytes = term_bytes(&readers, &field);
+                    data.fielddata.insert(field, bytes);
                 }
-            });
-            drop(state);
-            for field in loaded {
-                let bytes = term_bytes(&readers, &field);
-                data.fielddata.insert(field, bytes);
+                for field in completion {
+                    let bytes = term_bytes(&readers, &field);
+                    data.completion.insert(field, bytes);
+                }
             }
-            for field in completion {
-                let bytes = term_bytes(&readers, &field);
-                data.completion.insert(field, bytes);
+            match &mut total {
+                Some(acc) => acc.add(&data),
+                None => total = Some(data),
             }
         }
-        Ok(data)
+        Ok(total.unwrap_or_default())
     }
 }
 

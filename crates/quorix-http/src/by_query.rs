@@ -2919,9 +2919,12 @@ fn drain_pages(
             }
             // One write of the log per page, as for `_bulk`. Also after an error: the documents
             // before it are written.
-            let acks = engine.flush_wal_batch(std::mem::take(&mut batch.writes))?;
+            let flushed = engine.flush_wal_batch(std::mem::take(&mut batch.writes))?;
             written?;
-            for ack in acks.into_values() {
+            if let Some(err) = flushed.wal_errors.into_values().next() {
+                return Err(err);
+            }
+            for ack in flushed.acks.into_values() {
                 ack?;
             }
         }

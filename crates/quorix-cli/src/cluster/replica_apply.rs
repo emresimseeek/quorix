@@ -7,12 +7,13 @@
 
 use std::sync::Arc;
 
-use quorix_common::{IndexUuid, QuorixError, QuorixResult, ReplicationFault};
+use quorix_common::{QuorixError, QuorixResult, ReplicationFault, ShardKey};
 use quorix_http::{ReplicaCheckpoints, ReplicatedOp, SingleNodeEngine};
 use tokio::sync::{Semaphore, watch};
 use tokio::time::{Instant, timeout_at};
 
 use super::core::ClusterCore;
+use super::engine_port::ShardEngineOps;
 
 /// What an apply did on the copy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,8 +28,8 @@ pub struct Applied {
 
 /// One batch to apply.
 pub struct ApplyJob {
-    /// Index of the copy.
-    pub uuid: IndexUuid,
+    /// Shard unit of the copy.
+    pub key: ShardKey,
     /// Term of the primary that sent the operations.
     pub term: u64,
     /// The operations.
@@ -88,17 +89,17 @@ pub struct EngineApplier {
 impl Applier for EngineApplier {
     fn apply_once(&self, job: ApplyJob) -> QuorixResult<Applied> {
         let ApplyJob {
-            uuid,
+            key,
             term,
             ops,
             refresh,
             global_checkpoint,
         } = job;
         let had_ops = !ops.is_empty();
-        let empty_for_recovery = !had_ops && self.engine.is_recovering(&uuid);
+        let empty_for_recovery = !had_ops && self.engine.shard_is_recovering(key);
         let checkpoints = self
             .engine
-            .apply_replicated_ops(&uuid, term, ops, refresh)?;
+            .shard_apply_replicated_ops(key, term, ops, refresh)?;
         let buffered = empty_for_recovery || (had_ops && is_buffer_answer(&checkpoints));
         if buffered {
             return Ok(Applied {
@@ -109,11 +110,13 @@ impl Applier for EngineApplier {
         }
         if global_checkpoint >= 0 {
             // Only trims what is kept for a promotion; the next batch carries the value again.
-            let _ = self.engine.set_global_checkpoint(&uuid, global_checkpoint);
+            let _ = self
+                .engine
+                .shard_set_global_checkpoint(key, global_checkpoint);
         }
         let known_term = self
             .engine
-            .checkpoints(&uuid)
+            .shard_checkpoints(key)
             .map_or(term, |known| known.primary_term);
         Ok(Applied {
             checkpoints,
@@ -213,7 +216,7 @@ pub async fn apply_with_state<A: Applier>(
     let worker = Arc::clone(applier);
     let work: Work<Applied> = Arc::new(move || {
         worker.apply_once(ApplyJob {
-            uuid: job.uuid,
+            key: job.key,
             term: job.term,
             ops: job.ops.clone(),
             refresh: job.refresh,
@@ -231,7 +234,7 @@ mod tests {
     use std::sync::Mutex;
     use std::time::Duration;
 
-    use quorix_common::OsRng;
+    use quorix_common::{IndexUuid, OsRng};
 
     use super::*;
 
@@ -244,7 +247,7 @@ mod tests {
 
     fn job() -> ApplyJob {
         ApplyJob {
-            uuid: IndexUuid::generate(&mut OsRng::new()),
+            key: ShardKey::whole(IndexUuid::generate(&mut OsRng::new())),
             term: 1,
             ops: vec![ReplicatedOp::no_op(0, 1)],
             refresh: false,

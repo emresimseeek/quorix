@@ -10,14 +10,14 @@ use std::sync::Arc;
 
 use quorix_common::{PrimaryTerm, QuorixError, QuorixRng, SegmentUlid, SeqNo, SimRng};
 use quorix_storage::{
-    AlignedBufPool, CommitMeta, GroupCommitConfig, NoPinnedSegments, OpenFlags, PAGE_SIZE,
-    QSEG_FORMAT_VERSION, QSEG_MAGIC, QSEG_TRAILER_LEN, QSEG_TRAILER_MAGIC,
-    QsegHeaderTrailerVerifier, RandomReadWrite, SIM_PAGE_SIZE, SIM_SECTOR_SIZE,
+    AlignedBufPool, CommitMeta, GroupCommitConfig, GroupCommitWal, NoPinnedSegments, OpenFlags,
+    PAGE_SIZE, QSEG_FORMAT_VERSION, QSEG_MAGIC, QSEG_TRAILER_LEN, QSEG_TRAILER_MAGIC,
+    QsegHeaderTrailerVerifier, RandomReadWrite, RetireStats, SIM_PAGE_SIZE, SIM_SECTOR_SIZE,
     SIM_SECTORS_PER_PAGE, SegmentFileRef, ShardCommitManager, SimFaultConfig, SimFaultKind,
     SimFaultOp, SimFaultRule, SimStorageIo, StorageIo, SyncMode, WAL_BLOCK_SIZE, WalRecord,
     WalReplayOptions, WalSegmentPool, WalSegmentPoolConfig, WalWriter, commit_meta_filename,
     commit_meta_temp_filename, crc32c, encode_commit_meta, encode_records, is_orphan_temp_filename,
-    is_wal_alloc_temp_filename, recover_shard, wal_alloc_temp_filename,
+    is_wal_alloc_temp_filename, recover_shard, replay_wal_dir, wal_alloc_temp_filename,
 };
 use xxhash_rust::xxh3::Xxh3;
 
@@ -1672,5 +1672,378 @@ fn sim_storage_io_determinism_torn_512b_sectors_and_block_reordering() {
             saw_reordered_blocks,
             "expected out-of-order block persistence"
         );
+    });
+}
+
+fn lazy_wal_record(seq: u64, term: u64, id: &str, payload: Vec<u8>) -> WalRecord {
+    WalRecord::index(
+        SeqNo::new(seq).expect("seq"),
+        PrimaryTerm::new(term),
+        1,
+        None,
+        id,
+        payload,
+    )
+}
+
+#[test]
+fn lazy_wal_open_creates_no_file_and_stops_cleanly() {
+    run_current_thread(async {
+        let io = Arc::new(SimStorageIo::new());
+        let buf_pool = AlignedBufPool::with_capacity(4);
+        let wal_dir = PathBuf::from("/lazy_empty/wal");
+        let shard_dir = PathBuf::from("/lazy_empty");
+        io.create_dir_all(&wal_dir).expect("mkdir");
+        let shard = [0xA1; 16];
+        let seg_size = (WAL_BLOCK_SIZE * 2) as u64;
+
+        let pool = Arc::new(
+            WalSegmentPool::new(
+                Arc::clone(&io),
+                Arc::clone(&buf_pool),
+                wal_dir.clone(),
+                WalSegmentPoolConfig::default().with_segment_size(seg_size),
+            )
+            .expect("pool"),
+        );
+        let cfg = GroupCommitConfig::new(shard)
+            .with_initial_wal_gen(5)
+            .with_segment_size(seg_size)
+            .with_max_frame_bytes(WAL_BLOCK_SIZE);
+
+        let writer = WalWriter::open(Arc::clone(&pool), cfg)
+            .await
+            .expect("open writer");
+        assert!(io.read_dir(&wal_dir).await.expect("read_dir").is_empty());
+        assert_eq!(pool.stats().allocated_fresh, 0);
+        assert_eq!(pool.stats().reused_recycled, 0);
+        assert!(!writer.active_segment_reused());
+        writer.sync_active().await.expect("sync empty");
+        assert_eq!(
+            writer.retire_before(5).await.expect("retire at active"),
+            RetireStats::default()
+        );
+        assert!(matches!(
+            writer.retire_before(6).await,
+            Err(QuorixError::IllegalArgument { .. })
+        ));
+        drop(writer);
+
+        let gc_shutdown = GroupCommitWal::open(Arc::clone(&pool), cfg)
+            .await
+            .expect("open gc shutdown");
+        gc_shutdown.shutdown().await.expect("shutdown empty");
+        let gc_drop = GroupCommitWal::open(Arc::clone(&pool), cfg)
+            .await
+            .expect("open gc drop");
+        drop(gc_drop);
+        assert!(io.read_dir(&wal_dir).await.expect("read_dir").is_empty());
+
+        // A recorded min_wal_gen whose file never came into being replays cleanly as empty.
+        let verifier = QsegHeaderTrailerVerifier::new(Arc::clone(&buf_pool));
+        let commit_mgr = ShardCommitManager::new(
+            Arc::clone(&io),
+            Arc::clone(&buf_pool),
+            shard_dir.clone(),
+            shard,
+            None,
+        );
+        let meta = CommitMeta::new(
+            1,
+            shard,
+            PrimaryTerm::INITIAL,
+            SeqNo::NO_OPS_PERFORMED,
+            SeqNo::NO_OPS_PERFORMED,
+            5,
+            Vec::new(),
+        );
+        commit_mgr
+            .commit_next(&meta, &[], None, &NoPinnedSegments)
+            .await
+            .expect("commit");
+        let recovered = recover_shard(
+            io.as_ref(),
+            &buf_pool,
+            &shard_dir,
+            &wal_dir,
+            shard,
+            &verifier,
+            WalReplayOptions::default(),
+        )
+        .await
+        .expect("recover empty");
+        assert!(recovered.wal_replay.is_clean());
+        assert!(recovered.wal_replay.entries.is_empty());
+        assert!(recovered.wal_replay.segments.is_empty());
+    });
+}
+
+#[test]
+fn lazy_wal_failed_first_create_leaves_writer_usable_and_survives_power_loss() {
+    let cases = [
+        (
+            "prealloc_enospc",
+            SimFaultRule::one_shot(SimFaultOp::PreallocateZeroed, SimFaultKind::NoSpace),
+        ),
+        (
+            "rename_eio",
+            SimFaultRule::one_shot(SimFaultOp::AtomicRename, SimFaultKind::Io),
+        ),
+        (
+            "fsync_dir_eio",
+            SimFaultRule::one_shot(SimFaultOp::FsyncDir, SimFaultKind::Io),
+        ),
+        (
+            "first_write_eio",
+            SimFaultRule::one_shot(SimFaultOp::WriteAt, SimFaultKind::Io),
+        ),
+    ];
+
+    for (idx, (label, rule)) in cases.into_iter().enumerate() {
+        // Sub-check A: retry on the same live WalWriter instance succeeds durably.
+        let rule_a = rule.clone();
+        run_current_thread(async move {
+            let io = Arc::new(SimStorageIo::new());
+            let buf_pool = AlignedBufPool::with_capacity(4);
+            let wal_dir = PathBuf::from(format!("/lazy_fail_{label}_retry/wal"));
+            io.create_dir_all(&wal_dir).expect("mkdir");
+            let shard = [0xB0u8.wrapping_add(idx as u8); 16];
+            let seg_size = (WAL_BLOCK_SIZE * 2) as u64;
+
+            let pool = Arc::new(
+                WalSegmentPool::new(
+                    Arc::clone(&io),
+                    Arc::clone(&buf_pool),
+                    wal_dir.clone(),
+                    WalSegmentPoolConfig::default().with_segment_size(seg_size),
+                )
+                .expect("pool"),
+            );
+            let cfg = GroupCommitConfig::new(shard)
+                .with_segment_size(seg_size)
+                .with_max_frame_bytes(WAL_BLOCK_SIZE);
+            let mut writer = WalWriter::open(Arc::clone(&pool), cfg).await.expect("open");
+
+            let r1 = lazy_wal_record(0, 1, "r1", b"first".to_vec());
+            io.inject_fault(rule_a);
+            assert!(
+                writer
+                    .append_records(1, std::slice::from_ref(&r1))
+                    .await
+                    .is_err(),
+                "{label}: injected fault must fail the first write"
+            );
+            assert_eq!(writer.last_committed_lsn(), None);
+            assert_eq!(writer.current_offset(), 0);
+            assert_eq!(writer.segment_rotations(), 0);
+
+            let r2 = lazy_wal_record(1, 1, "r2", b"retry".to_vec());
+            let receipt = writer
+                .append_records(1, std::slice::from_ref(&r2))
+                .await
+                .expect("retry on same writer succeeds");
+            assert_eq!(receipt.start_wal_gen, 1);
+            assert_eq!(writer.segment_rotations(), 0);
+
+            let _ = io.simulate_power_loss(200 + idx as u64);
+            let after_retry = replay_wal_dir(
+                io.as_ref(),
+                &buf_pool,
+                &wal_dir,
+                shard,
+                1,
+                WalReplayOptions::default(),
+            )
+            .await
+            .expect("replay after retry");
+            assert!(after_retry.is_clean(), "{label}: replay must be clean");
+            assert_eq!(after_retry.into_records(), vec![r2]);
+        });
+
+        // Sub-check B: power loss immediately after the failed write never exposes it.
+        run_current_thread(async move {
+            let io = Arc::new(SimStorageIo::new());
+            let buf_pool = AlignedBufPool::with_capacity(4);
+            let wal_dir = PathBuf::from(format!("/lazy_fail_{label}_crash/wal"));
+            io.create_dir_all(&wal_dir).expect("mkdir");
+            let shard = [0xC0u8.wrapping_add(idx as u8); 16];
+            let seg_size = (WAL_BLOCK_SIZE * 2) as u64;
+
+            let pool = Arc::new(
+                WalSegmentPool::new(
+                    Arc::clone(&io),
+                    Arc::clone(&buf_pool),
+                    wal_dir.clone(),
+                    WalSegmentPoolConfig::default().with_segment_size(seg_size),
+                )
+                .expect("pool"),
+            );
+            let cfg = GroupCommitConfig::new(shard)
+                .with_segment_size(seg_size)
+                .with_max_frame_bytes(WAL_BLOCK_SIZE);
+            let mut writer = WalWriter::open(Arc::clone(&pool), cfg).await.expect("open");
+
+            let r1 = lazy_wal_record(0, 1, "r1", b"first".to_vec());
+            io.inject_fault(rule);
+            assert!(
+                writer
+                    .append_records(1, std::slice::from_ref(&r1))
+                    .await
+                    .is_err(),
+                "{label}: injected fault must fail the first write"
+            );
+            drop(writer);
+            let _ = io.simulate_power_loss(100 + idx as u64);
+            let crashed_replay = replay_wal_dir(
+                io.as_ref(),
+                &buf_pool,
+                &wal_dir,
+                shard,
+                1,
+                WalReplayOptions::default(),
+            )
+            .await
+            .expect("replay after failed first write");
+            assert!(
+                crashed_replay.entries.is_empty(),
+                "{label}: failed write must not be recovered"
+            );
+            pool.cleanup_orphan_temps().await.expect("cleanup");
+            let entries = io.read_dir(&wal_dir).await.expect("read_dir");
+            assert!(
+                !entries.iter().any(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(is_wal_alloc_temp_filename)
+                }),
+                "{label}: no orphan temp files after cleanup"
+            );
+        });
+    }
+}
+
+#[test]
+fn lazy_wal_retire_before_without_active_file_preserves_recycled_and_replays_cleanly() {
+    run_current_thread(async {
+        let io = Arc::new(SimStorageIo::new());
+        let buf_pool = AlignedBufPool::with_capacity(4);
+        let wal_dir = PathBuf::from("/lazy_retire/wal");
+        io.create_dir_all(&wal_dir).expect("mkdir");
+        let shard = [0xC4; 16];
+        let seg_size = WAL_BLOCK_SIZE as u64;
+
+        let pool = Arc::new(
+            WalSegmentPool::new(
+                Arc::clone(&io),
+                Arc::clone(&buf_pool),
+                wal_dir.clone(),
+                WalSegmentPoolConfig::default()
+                    .with_segment_size(seg_size)
+                    .with_max_recycled_segments(2),
+            )
+            .expect("pool"),
+        );
+        let cfg = GroupCommitConfig::new(shard)
+            .with_segment_size(seg_size)
+            .with_max_frame_bytes(WAL_BLOCK_SIZE);
+        let mut writer = WalWriter::open(Arc::clone(&pool), cfg).await.expect("open");
+
+        let r1 = lazy_wal_record(0, 1, "g1", b"one".to_vec());
+        let r2 = lazy_wal_record(1, 1, "g2", b"two".to_vec());
+        writer
+            .append_records(1, std::slice::from_ref(&r1))
+            .await
+            .expect("g1");
+        writer
+            .append_records(1, std::slice::from_ref(&r2))
+            .await
+            .expect("g2");
+        assert_eq!(writer.current_wal_gen(), 2);
+
+        // Retire gen 1 into the recycle pool; gen 2 stays active.
+        assert_eq!(
+            writer.retire_before(2).await.expect("retire g1").recycled,
+            1
+        );
+        assert_eq!(
+            pool.list_active_segments()
+                .await
+                .expect("active")
+                .iter()
+                .map(|(g, _)| *g)
+                .collect::<Vec<_>>(),
+            vec![2]
+        );
+        drop(writer);
+        let _ = io.simulate_power_loss(301);
+
+        // Reopen lazily at gen 3 with no file created for gen 3.
+        let pool2 = Arc::new(
+            WalSegmentPool::new(
+                Arc::clone(&io),
+                Arc::clone(&buf_pool),
+                wal_dir.clone(),
+                WalSegmentPoolConfig::default()
+                    .with_segment_size(seg_size)
+                    .with_max_recycled_segments(2),
+            )
+            .expect("pool2"),
+        );
+        pool2.cleanup_orphan_temps().await.expect("reload recycled");
+        let mut writer2 = WalWriter::open(
+            Arc::clone(&pool2),
+            cfg.with_initial_wal_gen(3).with_initial_lsn(1),
+        )
+        .await
+        .expect("reopen lazy");
+        assert_eq!(pool2.stats().recycled_available, 1);
+
+        // Retire gen 2 while gen 3 still has no file; both recycled slots hold retired files.
+        let retired = writer2.retire_before(3).await.expect("retire g2");
+        assert_eq!(retired.recycled, 1);
+        assert!(
+            pool2
+                .list_active_segments()
+                .await
+                .expect("no active")
+                .is_empty()
+        );
+        assert_eq!(pool2.stats().recycled_available, 2);
+
+        let empty_replay = replay_wal_dir(
+            io.as_ref(),
+            &buf_pool,
+            &wal_dir,
+            shard,
+            3,
+            WalReplayOptions::default(),
+        )
+        .await
+        .expect("replay empty");
+        assert!(empty_replay.is_clean());
+        assert!(empty_replay.entries.is_empty());
+
+        // First write in gen 3 reuses a recycled file and survives power loss.
+        let r3 = lazy_wal_record(2, 1, "g3", b"three".to_vec());
+        let receipt = writer2
+            .append_records(1, std::slice::from_ref(&r3))
+            .await
+            .expect("append g3");
+        assert_eq!(receipt.start_wal_gen, 3);
+        assert!(writer2.active_segment_reused());
+
+        let _ = io.simulate_power_loss(302);
+        let final_replay = replay_wal_dir(
+            io.as_ref(),
+            &buf_pool,
+            &wal_dir,
+            shard,
+            3,
+            WalReplayOptions::default(),
+        )
+        .await
+        .expect("final replay");
+        assert!(final_replay.is_clean());
+        assert_eq!(final_replay.into_records(), vec![r3]);
     });
 }

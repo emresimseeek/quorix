@@ -43,15 +43,31 @@ impl CopySizes {
         self.sizes.get(&(index.to_owned(), node.clone())).copied()
     }
 
-    /// Size of the primary copies of `index` (each shard shows the same numbers because a copy
-    /// holds the whole index).
+    /// Size of the primary copies of `index` (each shard shows the same numbers for a whole index;
+    /// for a split index sums unique primary nodes until per-shard sizes are reported by the engine).
     pub(crate) fn primary(&self, index: &IndexView) -> CopySize {
-        index
-            .allocation
-            .primary
-            .as_ref()
-            .and_then(|node| self.get(&index.name, node))
-            .unwrap_or_default()
+        if !index.is_split() {
+            return index
+                .allocation
+                .primary
+                .as_ref()
+                .and_then(|node| self.get(&index.name, node))
+                .unwrap_or_default();
+        }
+        let mut seen = Vec::new();
+        let mut sum = CopySize::default();
+        for (_, alloc) in index.unit_allocations() {
+            if let Some(node) = &alloc.primary
+                && !seen.contains(&node)
+                && let Some(size) = self.get(&index.name, node)
+            {
+                seen.push(node);
+                sum.docs += size.docs;
+                sum.deleted += size.deleted;
+                sum.store += size.store;
+            }
+        }
+        sum
     }
 
     /// Sum over every copy of `index` that answered.
@@ -104,13 +120,16 @@ pub(crate) async fn get_from_owners(
     let view = ClusterView::of(engine);
     let mut owners: BTreeMap<NodeId, Vec<String>> = BTreeMap::new();
     for name in names {
-        if let Some(index) = view.index(name)
-            && let Some(primary) = &index.allocation.primary
-        {
-            owners
-                .entry(primary.clone())
-                .or_default()
-                .push(percent_encode(name));
+        if let Some(index) = view.index(name) {
+            for (_, alloc) in index.unit_allocations() {
+                if let Some(primary) = &alloc.primary {
+                    let list = owners.entry(primary.clone()).or_default();
+                    let encoded = percent_encode(name);
+                    if !list.contains(&encoded) {
+                        list.push(encoded);
+                    }
+                }
+            }
         }
     }
     let cluster = engine.cluster();
@@ -282,7 +301,7 @@ fn relocation_target(index: &IndexView, routing: &ShardRouting) -> Option<NodeId
         return None;
     }
     index
-        .allocation
+        .unit_allocation(routing.shard_id.as_u32())
         .moves()
         .into_iter()
         .find(|(old, _)| *old == from)
@@ -346,7 +365,8 @@ pub(crate) fn shard_rows(
                 cells.push(("store", unit(size.store)));
             }
             if routing.node_id.is_none() {
-                let reason = if routing.primary || index.allocation.in_sync.is_empty() {
+                let alloc = index.unit_allocation(routing.shard_id.as_u32());
+                let reason = if routing.primary || alloc.in_sync.is_empty() {
                     "INDEX_CREATED"
                 } else {
                     "NODE_LEFT"
@@ -511,13 +531,24 @@ pub(crate) fn allocation_rows(
                     .iter()
                     .filter(|routing| routing.node_id.as_ref() == Some(&node.id))
                     .count();
-                let arriving = index
-                    .allocation
-                    .moves()
-                    .iter()
-                    .filter(|(_, to)| **to == node.id)
-                    .count();
-                held + arriving * index.number_of_shards as usize
+                let arriving: usize = index
+                    .unit_allocations()
+                    .map(|(unit, alloc)| {
+                        let count = alloc
+                            .moves()
+                            .iter()
+                            .filter(|(_, to)| **to == node.id)
+                            .count();
+                        let weight = if index.is_split() {
+                            1
+                        } else {
+                            let _ = unit;
+                            index.number_of_shards as usize
+                        };
+                        count * weight
+                    })
+                    .sum();
+                held + arriving
             })
             .sum();
         rows.push(row_of(
@@ -562,13 +593,10 @@ pub(crate) fn copy_source<'a>(
     routing: &ShardRouting,
 ) -> Option<&'a Arc<ClusterNode>> {
     let target = routing.node_id.as_ref()?;
-    let source = match index.allocation.copied_from.get(target) {
+    let alloc = index.unit_allocation(routing.shard_id.as_u32());
+    let source = match alloc.copied_from.get(target) {
         Some(source) => Some(source),
-        None => index
-            .allocation
-            .primary
-            .as_ref()
-            .filter(|_| !routing.primary),
+        None => alloc.primary.as_ref().filter(|_| !routing.primary),
     };
     source.and_then(|id| view.node(id))
 }
@@ -697,7 +725,11 @@ fn write_routing_entry(out: &mut Vec<u8>, index: &IndexView, routing: &ShardRout
             out.push(b'}');
         }
         None => {
-            let reason = if index.allocation.in_sync.is_empty() {
+            let reason = if index
+                .unit_allocation(routing.shard_id.as_u32())
+                .in_sync
+                .is_empty()
+            {
                 "INDEX_CREATED"
             } else {
                 "NODE_LEFT"
@@ -796,7 +828,7 @@ pub(crate) fn write_term_and_sync(out: &mut Vec<u8>, index: &IndexView) {
             out.push(b',');
         }
         write_key(out, &shard.to_string());
-        write_u64(out, index.allocation.primary_term);
+        write_u64(out, index.unit_allocation(shard).primary_term);
     }
     out.extend_from_slice(b"},\"in_sync_allocations\":{");
     for shard in 0..index.number_of_shards {
@@ -805,7 +837,7 @@ pub(crate) fn write_term_and_sync(out: &mut Vec<u8>, index: &IndexView) {
         }
         write_key(out, &shard.to_string());
         out.push(b'[');
-        for (j, node) in index.allocation.in_sync.iter().enumerate() {
+        for (j, node) in index.unit_allocation(shard).in_sync.iter().enumerate() {
             if j > 0 {
                 out.push(b',');
             }

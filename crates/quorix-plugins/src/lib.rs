@@ -181,13 +181,14 @@ pub use snapshot::{
     CHUNK_BYTES, ChunkRef, CreateSnapshotRequest, InMemoryIndex, InMemorySnapshotCluster,
     RepositoryCleanupResult, RepositoryError, RepositoryRegistry, RepositoryType,
     RepositoryVerifyResult, RestoreNote, RestoreRequest, RestoreResult, RestoreSink,
-    RestoredDataStream, RestoredIndexData, SM_API_OPERATIONS, SNAPSHOT_API_OPERATIONS, ShardFile,
-    SmDeletionPolicy, SmEngine, SmError, SmExplainEntry, SmExtra, SmHost, SmPolicy, SmRunReport,
-    SmSchedule, SmSnapshotInfo, SmTickReport, SnapshotClusterBackend, SnapshotDataStream,
-    SnapshotEngine, SnapshotError, SnapshotFailure, SnapshotFileRef, SnapshotIndexMeta,
-    SnapshotIndexRecord, SnapshotManifest, SnapshotRepository, SnapshotShardSource, SnapshotState,
-    SnapshotStats, UploadedIndex, VerifiedNode, format_java_date, restore_files, sm_job_id,
-    upload_shard, xxh3_128_digest, xxh3_128_hex,
+    RestoredDataStream, RestoredIndexData, RestoredUnitData, SM_API_OPERATIONS,
+    SNAPSHOT_API_OPERATIONS, ShardFile, SmDeletionPolicy, SmEngine, SmError, SmExplainEntry,
+    SmExtra, SmHost, SmPolicy, SmRunReport, SmSchedule, SmSnapshotInfo, SmTickReport,
+    SnapshotClusterBackend, SnapshotDataStream, SnapshotEngine, SnapshotError, SnapshotFailure,
+    SnapshotFileRef, SnapshotIndexLayout, SnapshotIndexMeta, SnapshotIndexRecord, SnapshotManifest,
+    SnapshotRepository, SnapshotShardSource, SnapshotState, SnapshotStats, SnapshotUnitRecord,
+    UploadedIndex, VerifiedNode, format_java_date, restore_files, sm_job_id, upload_shard,
+    xxh3_128_digest, xxh3_128_hex,
 };
 #[cfg(feature = "plugin-wasm")]
 pub use wasm::{
