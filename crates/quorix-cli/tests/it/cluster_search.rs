@@ -402,7 +402,10 @@ async fn scrolls_and_points_in_time_over_three_nodes_page_like_one_node() {
         json!({"size": 5, "aggs": {"by": {"terms": {"field": "k"}}, "most":
             {"max": {"field": "n"}}}}),
     ] {
-        let (wanted, _) = pages(&solo, &search.to_string()).await;
+        let (wanted, solo_id) = pages(&solo, &search.to_string()).await;
+        let close = json!({"scroll_id": [solo_id]}).to_string();
+        let closed = ok(&solo, None, "DELETE", "/_search/scroll", &close).await;
+        assert_eq!(closed["num_freed"], 1, "{closed}");
         let (answer, id) = pages(node, &search.to_string()).await;
         assert_eq!(answer, wanted, "{search}");
 
@@ -459,6 +462,9 @@ async fn scrolls_and_points_in_time_over_three_nodes_page_like_one_node() {
     let body = search(&pit, None);
     let (status, answer) = send(node, None, "POST", "/_search", &body, &[]).await;
     assert_eq!(status, 404, "{answer}");
+    let close = json!({"pit_id": [wanted_pit]}).to_string();
+    let closed = ok(&solo, None, "DELETE", "/_search/point_in_time", &close).await;
+    assert_eq!(closed["pits"][0]["successful"], true, "{closed}");
 
     cluster.shutdown().await;
     stop(solo).await;
