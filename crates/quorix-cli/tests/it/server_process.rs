@@ -6,7 +6,13 @@ use std::process::{Child, Command, Stdio};
 
 /// Starts the binary and returns it with the port it listens on, as its log names it.
 pub fn start(config_path: &Path) -> (Child, u16) {
+    start_with_env(config_path, &[])
+}
+
+/// Like [`start`], with more variables in the environment of the server.
+pub fn start_with_env(config_path: &Path, env: &[(&str, &str)]) -> (Child, u16) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_quorix"))
+        .envs(env.iter().copied())
         .args([
             "--config",
             config_path.to_str().expect("utf-8 config path"),

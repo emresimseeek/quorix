@@ -416,6 +416,154 @@ impl SearchPipelineDefinition {
         })
     }
 
+    /// Rewrites safe 1.0.8 defaults and stringified numbers into the explicit form that 1.0.7
+    /// parses without changing behavior. Only replaces `definition_json` when a rewrite applies.
+    pub fn canonicalize_for_107(&mut self) {
+        let Ok(mut root) = sonic_rs::from_str::<sonic_rs::Value>(&self.definition_json) else {
+            return;
+        };
+        let Some(phase_arr) = root
+            .as_object_mut()
+            .and_then(|obj| obj.get_mut(&"phase_results_processors"))
+            .and_then(sonic_rs::Value::as_array_mut)
+        else {
+            return;
+        };
+        let mut changed = false;
+        for entry in phase_arr.iter_mut() {
+            let Some(entry_obj) = entry.as_object_mut() else {
+                continue;
+            };
+            if let Some(cfg) = entry_obj
+                .get_mut(&"normalization-processor")
+                .and_then(sonic_rs::Value::as_object_mut)
+            {
+                if let Some(norm) = cfg
+                    .get_mut(&"normalization")
+                    .and_then(sonic_rs::Value::as_object_mut)
+                {
+                    if norm.get(&"technique").is_none_or(sonic_rs::Value::is_null) {
+                        norm.insert("technique", sonic_rs::Value::from("min_max"));
+                        changed = true;
+                    }
+                    let is_min_max = norm
+                        .get(&"technique")
+                        .and_then(sonic_rs::Value::as_str)
+                        .is_none_or(|t| t == "min_max");
+                    if is_min_max
+                        && let Some(lbs) = norm
+                            .get_mut(&"parameters")
+                            .and_then(sonic_rs::Value::as_object_mut)
+                            .and_then(|p| p.get_mut(&"lower_bounds"))
+                            .and_then(sonic_rs::Value::as_array_mut)
+                    {
+                        for lb in lbs.iter_mut() {
+                            if let Some(lb_obj) = lb.as_object_mut()
+                                && let Some(ms) = lb_obj.get(&"min_score")
+                            {
+                                let replacement = if ms.is_null() {
+                                    Some(f64::from(DEFAULT_LOWER_BOUND_SCORE))
+                                } else if let Some(s) = ms.as_str() {
+                                    if s.trim().is_empty() {
+                                        Some(f64::from(DEFAULT_LOWER_BOUND_SCORE))
+                                    } else {
+                                        s.trim().parse::<f32>().ok().map(f64::from)
+                                    }
+                                } else {
+                                    None
+                                };
+                                if let Some(num) = replacement
+                                    && let Some(val) = sonic_rs::Value::new_f64(num)
+                                {
+                                    lb_obj.insert("min_score", val);
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(comb) = cfg
+                    .get_mut(&"combination")
+                    .and_then(sonic_rs::Value::as_object_mut)
+                    && comb.get(&"technique").is_none_or(sonic_rs::Value::is_null)
+                {
+                    comb.insert("technique", sonic_rs::Value::from("arithmetic_mean"));
+                    changed = true;
+                }
+            } else if let Some(cfg) = entry_obj
+                .get_mut(&"score-ranker-processor")
+                .and_then(sonic_rs::Value::as_object_mut)
+            {
+                if cfg.get(&"combination").is_none_or(sonic_rs::Value::is_null) {
+                    let mut comb = sonic_rs::Object::new();
+                    comb.insert("technique", sonic_rs::Value::from("rrf"));
+                    cfg.insert("combination", sonic_rs::Value::from(comb));
+                    changed = true;
+                } else if let Some(comb) = cfg
+                    .get_mut(&"combination")
+                    .and_then(sonic_rs::Value::as_object_mut)
+                {
+                    if comb.get(&"technique").is_none_or(sonic_rs::Value::is_null) {
+                        comb.insert("technique", sonic_rs::Value::from("rrf"));
+                        changed = true;
+                    }
+                    if let Some(s) = comb.get(&"rank_constant").and_then(sonic_rs::Value::as_str)
+                        && let Ok(n) = s.trim().parse::<u64>()
+                    {
+                        comb.insert("rank_constant", sonic_rs::Value::from(n));
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed && let Ok(serialized) = sonic_rs::to_string(&root) {
+            self.definition_json = serialized;
+        }
+    }
+
+    /// Returns a short description if this pipeline uses a 1.0.8-only form that 1.0.7 cannot
+    /// parse on startup or state replication.
+    #[must_use]
+    pub fn requires_108_reason(&self) -> Option<&'static str> {
+        for proc in &self.response_processors {
+            if let ResponseProcessor::Rerank { kind, .. } = proc {
+                match kind {
+                    RerankKind::ByField { .. } => {
+                        return Some("[rerank] with [by_field]");
+                    }
+                    RerankKind::MlOpenSearch { model_id, .. } if model_id.trim().is_empty() => {
+                        return Some("[rerank] with empty [ml_opensearch.model_id]");
+                    }
+                    RerankKind::MlOpenSearch { .. } => {}
+                }
+            }
+        }
+        let has_zscore = self.phase_results_processors.iter().any(|proc| {
+            matches!(
+                proc,
+                PhaseResultsProcessor::NormalizationProcessor {
+                    normalization: NormalizationTechnique::ZScore,
+                    ..
+                }
+            )
+        });
+        for proc in &self.phase_results_processors {
+            if let PhaseResultsProcessor::NormalizationProcessor {
+                normalization: NormalizationTechnique::Rrf,
+                ..
+            } = proc
+            {
+                return Some("[normalization-processor] with normalization technique [rrf]");
+            }
+        }
+        if has_zscore && zscore_has_107_incompatible_lower_bounds(&self.definition_json) {
+            return Some(
+                "[normalization-processor] with [z_score] and incompatible [parameters.lower_bounds]",
+            );
+        }
+        None
+    }
+
     /// Executes all `request_processors` in order against `request`.
     pub fn execute_request_processors(
         &self,
@@ -859,6 +1007,68 @@ struct RawScoreRankerProcessor<'a> {
     common: ProcessorCommon,
     #[serde(default, borrow)]
     combination: Option<RawCombinationSection<'a>>,
+}
+
+fn zscore_has_107_incompatible_lower_bounds(definition_json: &str) -> bool {
+    let Ok(root) = sonic_rs::from_str::<sonic_rs::Value>(definition_json) else {
+        return false;
+    };
+    let Some(arr) = root
+        .as_object()
+        .and_then(|o| o.get(&"phase_results_processors"))
+        .and_then(sonic_rs::Value::as_array)
+    else {
+        return false;
+    };
+    for entry in arr.iter() {
+        let Some(cfg) = entry
+            .as_object()
+            .and_then(|o| o.get(&"normalization-processor"))
+            .and_then(sonic_rs::Value::as_object)
+        else {
+            continue;
+        };
+        let Some(norm) = cfg
+            .get(&"normalization")
+            .and_then(sonic_rs::Value::as_object)
+        else {
+            continue;
+        };
+        if norm.get(&"technique").and_then(sonic_rs::Value::as_str) != Some("z_score") {
+            continue;
+        }
+        let Some(params) = norm.get(&"parameters").and_then(sonic_rs::Value::as_object) else {
+            if norm.get(&"parameters").is_some_and(|p| !p.is_null()) {
+                return true;
+            }
+            continue;
+        };
+        let Some(lbs) = params.get(&"lower_bounds") else {
+            continue;
+        };
+        if lbs.is_null() {
+            continue;
+        }
+        let Some(lb_arr) = lbs.as_array() else {
+            return true;
+        };
+        for item in lb_arr.iter() {
+            let Some(item_obj) = item.as_object() else {
+                return true;
+            };
+            if let Some(ms) = item_obj.get(&"min_score")
+                && !ms.is_null()
+            {
+                let Some(n) = ms.as_f64() else {
+                    return true;
+                };
+                if !n.is_finite() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn parse_raw_json_object<'a>(

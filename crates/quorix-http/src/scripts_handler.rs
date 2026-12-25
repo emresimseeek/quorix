@@ -300,7 +300,7 @@ fn op_put_script(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> Qu
 
 fn op_get_script(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
     let id = required_param(ctx, "id")?;
-    if let Some(record) = engine.get_stored_script(&id) {
+    if let Some(record) = engine.try_get_stored_script(&id)? {
         let mut out = Vec::with_capacity(record.source.len() + id.len() + 96);
         out.push(b'{');
         write_key(&mut out, "_id");

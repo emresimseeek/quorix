@@ -70,7 +70,7 @@ pub async fn dispatch_core_extra(
         "create_pit" => Some(op_create_pit(engine, ctx).await),
         "delete_pit" => Some(op_delete_pit(engine, ctx).await),
         "get_all_pits" => Some(op_get_all_pits(engine)),
-        "delete_all_pits" => Some(op_delete_all_pits(engine)),
+        "delete_all_pits" => Some(op_delete_all_pits(engine, ctx).await),
 
         // Search Shards API (4 ops)
         "search_shards" => Some(op_search_shards(engine, ctx)),
@@ -303,7 +303,23 @@ async fn op_clear_scroll(
         return Err(validation_failed("no scroll ids specified"));
     }
     if ids.iter().any(|id| id == "_all") {
-        let drained = engine.remote_scroll_contexts().take_all();
+        let drained = if engine.is_security_enforced() {
+            let allow_all = sec.allows_cluster("*");
+            let owner = crate::remote_search::ContextOwner {
+                user: &sec.principal.username,
+                tenant: &sec.tenant,
+                security_epoch: sec.security_epoch,
+                node: "",
+            };
+            engine.remote_scroll_contexts().take_all_authorized(
+                owner,
+                allow_all,
+                std::time::Instant::now(),
+                "scroll",
+            )?
+        } else {
+            engine.remote_scroll_contexts().take_all()
+        };
         let (remote_ok, remote_freed) =
             crate::remote_clusters::close_drained_scroll_states(engine, drained).await;
         let out = engine.clear_all_scroll_ids();
@@ -523,6 +539,7 @@ async fn op_delete_pit(
                 let sec_for_local = sec.clone();
                 let ok = crate::remote_clusters::delete_remote_pit_with_local(
                     engine,
+                    id,
                     &cursor,
                     &sec,
                     move |local_id| async move {
@@ -565,13 +582,33 @@ fn op_get_all_pits(engine: &Arc<SingleNodeEngine>) -> QuorixResult<Resp> {
     json_ok(StatusCode::OK, json!({ "pits": pits }))
 }
 
-fn op_delete_all_pits(engine: &Arc<SingleNodeEngine>) -> QuorixResult<Resp> {
+async fn op_delete_all_pits(
+    engine: &Arc<SingleNodeEngine>,
+    ctx: &HttpRequestContext,
+) -> QuorixResult<Resp> {
+    let sec = &ctx.security_context;
+    let drained = if engine.is_security_enforced() {
+        let allow_all = sec.allows_cluster("*");
+        let owner = crate::remote_search::ContextOwner {
+            user: &sec.principal.username,
+            tenant: &sec.tenant,
+            security_epoch: sec.security_epoch,
+            node: "",
+        };
+        engine.remote_pit_contexts().take_all_authorized(
+            owner,
+            allow_all,
+            std::time::Instant::now(),
+            "pit",
+        )?
+    } else {
+        engine.remote_pit_contexts().take_all()
+    };
+    let mut pits = crate::remote_clusters::close_drained_pit_states(engine, drained).await;
     let out = engine.delete_all_pit_ids();
-    let pits: Vec<Value> = out
-        .pits
-        .iter()
-        .map(|p| json!({ "pit_id": p.pit_id, "successful": p.successful }))
-        .collect();
+    for p in &out.pits {
+        pits.push(json!({ "pit_id": p.pit_id, "successful": p.successful }));
+    }
     json_ok(StatusCode::OK, json!({ "pits": pits }))
 }
 

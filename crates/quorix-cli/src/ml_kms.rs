@@ -46,19 +46,37 @@ pub fn ml_node_roles_from_config(roles: &[String]) -> MlNodeRoleSet {
     out
 }
 
+/// A key provider and where its key comes from.
+pub struct LoadedMlKms {
+    /// Wraps and unwraps the keys of connector credentials.
+    pub kms: Arc<dyn MlKms>,
+    /// The key file of a standalone node, when that is the source of the key and the file does not
+    /// exist yet. `None` for a key from the settings or the environment.
+    pub missing_file: Option<PathBuf>,
+}
+
+impl LoadedMlKms {
+    fn ready(kms: impl MlKms + 'static) -> Self {
+        Self {
+            kms: Arc::new(kms),
+            missing_file: None,
+        }
+    }
+}
+
 /// Loads the ML connector KMS provider according to node configuration and mode.
 pub fn load_ml_kms(
     explicit_keystore_path: Option<&Path>,
     state_dir: &Path,
     is_clustered: bool,
-) -> QuorixResult<Option<Arc<dyn MlKms>>> {
+) -> QuorixResult<Option<LoadedMlKms>> {
     let env_keystore = std::env::var_os("QUORIX_ML_KEYSTORE_PATH")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
     let keystore_path = explicit_keystore_path.or(env_keystore.as_deref());
     if let Some(path) = keystore_path {
         let ks = LocalNodeKeystore::load_file(path)?;
-        return Ok(Some(Arc::new(RaftKeystoreMlKms(Arc::new(ks)))));
+        return Ok(Some(LoadedMlKms::ready(RaftKeystoreMlKms(Arc::new(ks)))));
     }
 
     if let Ok(raw_key) = std::env::var("QUORIX_ML_MASTER_KEY") {
@@ -72,7 +90,7 @@ pub fn load_ml_kms(
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| DEFAULT_MASTER_KEK_ID.to_owned());
             let ks = LocalNodeKeystore::with_static_kek(kek_id, *key_bytes, RaftAlg::Aes256Gcm);
-            return Ok(Some(Arc::new(RaftKeystoreMlKms(Arc::new(ks)))));
+            return Ok(Some(LoadedMlKms::ready(RaftKeystoreMlKms(Arc::new(ks)))));
         }
     }
 
@@ -80,12 +98,15 @@ pub fn load_ml_kms(
         let path = state_dir.join(STANDALONE_ML_KEYSTORE_NAME);
         if path.exists() {
             let ks = LocalNodeKeystore::load_file(&path)?;
-            return Ok(Some(Arc::new(RaftKeystoreMlKms(Arc::new(ks)))));
+            return Ok(Some(LoadedMlKms::ready(RaftKeystoreMlKms(Arc::new(ks)))));
         }
-        return Ok(Some(Arc::new(LazyFileKeystoreMlKms {
-            path,
-            loaded: Mutex::new(None),
-        })));
+        return Ok(Some(LoadedMlKms {
+            missing_file: Some(path.clone()),
+            kms: Arc::new(LazyFileKeystoreMlKms {
+                path,
+                loaded: Mutex::new(None),
+            }),
+        }));
     }
 
     Ok(None)

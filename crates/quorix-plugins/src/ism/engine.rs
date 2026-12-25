@@ -1310,6 +1310,9 @@ impl ManagedIndex {
 #[derive(Default)]
 struct EngineState {
     policies: BTreeMap<String, IsmPolicy>,
+    /// Raw entries for policies that could not be parsed by this version; kept unchanged for
+    /// replication and re-export.
+    unreadable_policies: BTreeMap<String, (JsonValue, String)>,
     /// The user who created or last changed each policy.
     policy_users: BTreeMap<String, JobUser>,
     managed: BTreeMap<String, ManagedIndex>,
@@ -1454,7 +1457,8 @@ impl IsmEngine {
     #[must_use]
     pub fn export_state(&self) -> String {
         let state = self.lock_state();
-        let mut policies = Vec::with_capacity(state.policies.len());
+        let mut policies =
+            Vec::with_capacity(state.policies.len() + state.unreadable_policies.len());
         for policy in state.policies.values() {
             let mut entry = JsonValue::object();
             entry.insert("seq_no", JsonValue::u64(policy.seq_no));
@@ -1465,6 +1469,9 @@ impl IsmEngine {
             }
             policies.push(entry);
         }
+        for (raw_entry, _) in state.unreadable_policies.values() {
+            policies.push(raw_entry.clone());
+        }
         let managed: Vec<JsonValue> = state.managed.values().map(ManagedIndex::to_json).collect();
         let mut root = JsonValue::object();
         root.insert("policies", JsonValue::Array(policies));
@@ -1473,24 +1480,40 @@ impl IsmEngine {
     }
 
     /// Replaces all policies and managed indices with state produced by
-    /// [`Self::export_state`]. Nothing is changed when the input is invalid.
+    /// [`Self::export_state`]. Nothing is changed when the input envelope itself is invalid;
+    /// individual unreadable policy entries are kept raw and logged as warnings.
     pub fn import_state(&self, raw: &str) -> Result<(), String> {
         let root = parse_json(raw)?;
         let mut policies = BTreeMap::new();
+        let mut unreadable_policies = BTreeMap::new();
         let mut policy_users = BTreeMap::new();
-        for entry in root
+        for (idx, entry) in root
             .get("policies")
             .and_then(JsonValue::as_array)
             .ok_or("missing [policies]")?
+            .iter()
+            .enumerate()
         {
             let doc = entry.get("policy").ok_or("policy entry without [policy]")?;
-            let mut policy = IsmPolicy::from_json_with_id(doc, None, 0)?;
-            policy.seq_no = entry.get_u64("seq_no").unwrap_or(0);
-            policy.primary_term = entry.get_u64("primary_term").unwrap_or(1);
-            if let Some(user) = entry.get_str("user").and_then(JobUser::from_text) {
-                policy_users.insert(policy.policy_id.clone(), user);
+            match IsmPolicy::from_json_with_id(doc, None, 0) {
+                Ok(mut policy) => {
+                    policy.seq_no = entry.get_u64("seq_no").unwrap_or(0);
+                    policy.primary_term = entry.get_u64("primary_term").unwrap_or(1);
+                    if let Some(user) = entry.get_str("user").and_then(JobUser::from_text) {
+                        policy_users.insert(policy.policy_id.clone(), user);
+                    }
+                    policies.insert(policy.policy_id.clone(), policy);
+                }
+                Err(err) => {
+                    let id = doc
+                        .get_str("policy_id")
+                        .map_or_else(|| format!("__unreadable_{idx}"), str::to_owned);
+                    eprintln!(
+                        "quorix: warning: ISM policy [{id}] cannot be read by this version and was kept raw: {err}"
+                    );
+                    unreadable_policies.insert(id, (entry.clone(), err));
+                }
             }
-            policies.insert(policy.policy_id.clone(), policy);
         }
         let mut managed = BTreeMap::new();
         for entry in root
@@ -1503,9 +1526,28 @@ impl IsmEngine {
         }
         let mut state = self.lock_state();
         state.policies = policies;
+        state.unreadable_policies = unreadable_policies;
         state.policy_users = policy_users;
         state.managed = managed;
         Ok(())
+    }
+
+    /// Returns the parse error if `policy_id` was preserved raw because this version cannot read it.
+    #[must_use]
+    pub fn unreadable_policy_error(&self, policy_id: &str) -> Option<String> {
+        self.lock_state()
+            .unreadable_policies
+            .get(policy_id)
+            .map(|(_, err)| err.clone())
+    }
+
+    /// Removes an unreadable raw policy entry if present.
+    #[must_use]
+    pub fn remove_unreadable_policy(&self, policy_id: &str) -> bool {
+        self.lock_state()
+            .unreadable_policies
+            .remove(policy_id)
+            .is_some()
     }
 
     /// Returns all policies sorted by policy id.
@@ -1626,6 +1668,7 @@ impl IsmEngine {
             policy.primary_term = 1;
         }
         policy.last_updated_time_ms = now;
+        state.unreadable_policies.remove(id);
         state.policies.insert(id.to_owned(), policy.clone());
         match user {
             Some(user) => {

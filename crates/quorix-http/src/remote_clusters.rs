@@ -7,8 +7,9 @@ pub mod cursors;
 pub mod merge;
 
 pub use self::cursors::{
-    LocalClearFn, RemoteScrollState, clear_remote_scroll_with_local, close_drained_scroll_states,
-    decode_cross_pit_for_access, delete_remote_pit_with_local, execute_create_pit_with_local,
+    LocalClearFn, RemotePitState, RemoteScrollState, clear_remote_scroll_with_local,
+    close_drained_pit_states, close_drained_scroll_states, decode_cross_pit_for_access,
+    delete_remote_pit_with_local, execute_create_pit_with_local, execute_create_pit_with_options,
     execute_pit_search_with_local, execute_scroll_page_with_local, extract_cross_pit_id,
     pit_remote_access_targets,
 };

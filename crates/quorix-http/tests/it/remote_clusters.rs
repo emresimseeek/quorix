@@ -1852,3 +1852,454 @@ async fn remote_dls_fls_and_local_pit_authz_enforced() {
     local.shutdown().await;
     remote.shutdown().await;
 }
+
+#[tokio::test]
+async fn remote_only_scroll_and_pit_enforce_owner_and_reject_tampered_cursors() {
+    let remote = Node::start(HttpSecurityMode::Enforced).await;
+    seed_user(
+        &remote,
+        "rem_admin",
+        "pass",
+        json!({
+            "cluster_permissions": ["*"],
+            "index_permissions": [{"index_patterns": ["*"], "allowed_actions": ["*"]}]
+        }),
+    );
+    seed_user(
+        &remote,
+        "rem_reader",
+        "pass",
+        json!({
+            "cluster_permissions": ["indices:data/read/scroll", "indices:data/read/scroll/clear"],
+            "index_permissions": [{
+                "index_patterns": ["ritems"],
+                "allowed_actions": [
+                    "indices:data/read/search",
+                    "indices:data/read/point_in_time/create",
+                    "indices:data/read/point_in_time/delete"
+                ]
+            }]
+        }),
+    );
+    let r_admin = basic_auth("rem_admin", "pass");
+    assert_eq!(
+        remote
+            .send(
+                Method::PUT,
+                "/ritems",
+                r#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#,
+                Some(&r_admin),
+            )
+            .await
+            .status,
+        StatusCode::OK
+    );
+    for (id, n) in [("r1", 10), ("r2", 20), ("r3", 30)] {
+        assert_eq!(
+            remote
+                .send(
+                    Method::PUT,
+                    &format!("/ritems/_doc/{id}?refresh=true"),
+                    &json!({"n": n}).to_string(),
+                    Some(&r_admin),
+                )
+                .await
+                .status,
+            StatusCode::CREATED
+        );
+    }
+
+    // Start local node with Basic users, API keys, and static bearer tokens.
+    let engine = SingleNodeEngine::new().expect("engine");
+    let config = HttpServerConfig::default()
+        .with_bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .with_security_mode(HttpSecurityMode::Enforced)
+        .with_header_read_timeout(Duration::from_secs(5));
+    let info = NodeHandshakeInfo::default();
+    let server = QuorixHttpServer::bind(config, breakers())
+        .await
+        .expect("bind")
+        .with_security_store(Arc::clone(engine.security_config_store()))
+        .with_observability_engine(Arc::clone(&engine))
+        .with_api_key("k1", "s1", "svc_a", vec!["rem_role".to_owned()])
+        .with_api_key("k2", "s2", "svc_b", vec!["rem_role".to_owned()])
+        .with_bearer_token("tok-a-secret", "tok_a", vec!["rem_role".to_owned()])
+        .with_bearer_token("tok-b-secret", "tok_b", vec!["rem_role".to_owned()]);
+    let local_addr = server.local_addr();
+    let handler = Arc::new(UnifiedHttpHandler::new(Arc::clone(&engine), info));
+    let handle = server.start(handler);
+    let local = Node {
+        addr: local_addr,
+        engine,
+        handle: Some(handle),
+    };
+    local.engine.remote_cluster_runtime().set_alias_credentials(
+        "rem",
+        RemoteClusterCredentials {
+            username: Some("rem_reader".to_owned()),
+            password: Some("pass".to_owned()),
+        },
+    );
+    local
+        .engine
+        .register_static_remote_cluster(RemoteClusterConfig::new(
+            "rem",
+            vec![remote.addr.to_string()],
+        ))
+        .expect("reg rem");
+    let rem_role = json!({
+        "cluster_permissions": [
+            "indices:data/read/scroll",
+            "indices:data/read/scroll/clear",
+            "indices:data/read/msearch"
+        ],
+        "index_permissions": [{
+            "index_patterns": ["rem:*"],
+            "allowed_actions": [
+                "indices:data/read/search",
+                "indices:data/read/point_in_time/create",
+                "indices:data/read/point_in_time/delete"
+            ]
+        }]
+    });
+    local
+        .engine
+        .security_config_store()
+        .upsert_resource("roles", "rem_role", rem_role.clone(), "system")
+        .expect("rem_role");
+    seed_user(&local, "alice", "pass", rem_role.clone());
+    seed_user(&local, "bob", "pass", rem_role);
+    let alice = basic_auth("alice", "pass");
+    let bob = basic_auth("bob", "pass");
+    let key_a = format!(
+        "ApiKey {}",
+        quorix_http::xcontent::base64::encode_base64(b"k1:s1")
+    );
+    let key_b = format!(
+        "ApiKey {}",
+        quorix_http::xcontent::base64::encode_base64(b"k2:s2")
+    );
+    let tok_a = "Bearer tok-a-secret";
+    let tok_b = "Bearer tok-b-secret";
+
+    // 1) Single-remote scroll: client ID carries no raw remote ID (`r` empty, `cb` set).
+    let s1 = local
+        .send(
+            Method::POST,
+            "/rem:ritems/_search?scroll=2m",
+            r#"{"size":1,"sort":[{"n":"asc"}]}"#,
+            Some(&alice),
+        )
+        .await;
+    assert_eq!(s1.status, StatusCode::OK, "{}", s1.text());
+    let sid = s1.json()["_scroll_id"].as_str().expect("sid").to_owned();
+    let decoded = quorix_http::cross_cursor::CrossId::decode(&sid, 64).expect("decode sid");
+    assert!(decoded.r.is_empty(), "raw remote id exposed: {decoded:?}");
+    assert!(decoded.cb.is_some(), "missing owner key: {decoded:?}");
+
+    // Bob (same permissions) is refused on page read, single delete, and _all delete.
+    assert_eq!(
+        local
+            .send(
+                Method::POST,
+                "/_search/scroll",
+                &json!({"scroll_id": sid, "scroll": "2m"}).to_string(),
+                Some(&bob),
+            )
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        local
+            .send(
+                Method::DELETE,
+                "/_search/scroll",
+                &json!({"scroll_id": [sid]}).to_string(),
+                Some(&bob),
+            )
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        local
+            .send(Method::DELETE, "/_search/scroll/_all", "", Some(&bob))
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+
+    // Crafted cursor omitting `cb` or injecting `r` is refused with 403; unknown `cb` is 404.
+    let crafted_no_cb = quorix_http::cross_cursor::CrossId {
+        r: vec![quorix_http::cross_cursor::RemoteContext {
+            a: "rem".to_owned(),
+            c: "forged".to_owned(),
+            i: vec!["ritems".to_owned()],
+            s: 1,
+        }],
+        ..quorix_http::cross_cursor::CrossId::default()
+    }
+    .encode();
+    let mut injected = decoded.clone();
+    injected.r.push(quorix_http::cross_cursor::RemoteContext {
+        a: "rem".to_owned(),
+        c: "forged".to_owned(),
+        i: vec!["ritems".to_owned()],
+        s: 1,
+    });
+    let unknown_cb = quorix_http::cross_cursor::CrossId {
+        cb: Some("00000000000000000000000000000000".to_owned()),
+        ..quorix_http::cross_cursor::CrossId::default()
+    }
+    .encode();
+    for bad in [crafted_no_cb.as_str(), &injected.encode()] {
+        assert_eq!(
+            local
+                .send(
+                    Method::POST,
+                    "/_search/scroll",
+                    &json!({"scroll_id": bad, "scroll": "2m"}).to_string(),
+                    Some(&alice),
+                )
+                .await
+                .status,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            local
+                .send(
+                    Method::DELETE,
+                    "/_search/scroll",
+                    &json!({"scroll_id": [bad]}).to_string(),
+                    Some(&alice),
+                )
+                .await
+                .status,
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(
+        local
+            .send(
+                Method::POST,
+                "/_search/scroll",
+                &json!({"scroll_id": unknown_cb, "scroll": "2m"}).to_string(),
+                Some(&alice),
+            )
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+
+    // Alice can still continue and delete her own scroll; both sides end at zero contexts.
+    let s2 = local
+        .send(
+            Method::POST,
+            "/_search/scroll",
+            &json!({"scroll_id": sid, "scroll": "2m"}).to_string(),
+            Some(&alice),
+        )
+        .await;
+    assert_eq!(s2.status, StatusCode::OK, "{}", s2.text());
+    assert_eq!(s2.json()["hits"]["hits"][0]["_id"], "r2");
+    assert_eq!(
+        local
+            .send(
+                Method::DELETE,
+                "/_search/scroll",
+                &json!({"scroll_id": [sid]}).to_string(),
+                Some(&alice),
+            )
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(local.engine.remote_scroll_context_count(), 0);
+    assert_eq!(remote.engine.search_contexts().active_scroll_count(), 0);
+
+    // 2) Remote-only PIT: client ID carries no raw remote ID (`r` empty, `cb` set).
+    let p1 = local
+        .send(
+            Method::POST,
+            "/rem:ritems/_search/point_in_time?keep_alive=2m",
+            "",
+            Some(&alice),
+        )
+        .await;
+    assert_eq!(p1.status, StatusCode::OK, "{}", p1.text());
+    let pit_id = p1.json()["pit_id"].as_str().expect("pit_id").to_owned();
+    let pdec = quorix_http::cross_cursor::CrossId::decode(&pit_id, 64).expect("decode pit");
+    assert!(pdec.r.is_empty(), "raw remote pit exposed: {pdec:?}");
+    assert!(pdec.cb.is_some(), "missing pit owner key: {pdec:?}");
+
+    // Bob is refused on _search, _msearch, DELETE one, and DELETE _all.
+    let pit_body =
+        json!({"size": 1, "pit": {"id": pit_id, "keep_alive": "2m"}, "sort": [{"n": "asc"}]})
+            .to_string();
+    let msearch_body = format!("{{}}\n{pit_body}\n");
+    assert_eq!(
+        local
+            .send(Method::POST, "/_search", &pit_body, Some(&bob))
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    let mbob = local
+        .send(Method::POST, "/_msearch", &msearch_body, Some(&bob))
+        .await;
+    assert_eq!(mbob.status, StatusCode::OK, "{}", mbob.text());
+    assert_eq!(mbob.json()["responses"][0]["status"], 403);
+    assert_eq!(
+        local
+            .send(
+                Method::DELETE,
+                "/_search/point_in_time",
+                &json!({"pit_id": [pit_id]}).to_string(),
+                Some(&bob),
+            )
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        local
+            .send(
+                Method::DELETE,
+                "/_search/point_in_time/_all",
+                "",
+                Some(&bob)
+            )
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        local
+            .send(
+                Method::POST,
+                "/_search",
+                &json!({"pit": {"id": crafted_no_cb, "keep_alive": "2m"}}).to_string(),
+                Some(&alice),
+            )
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        local
+            .send(
+                Method::POST,
+                "/_search",
+                &json!({"pit": {"id": unknown_cb, "keep_alive": "2m"}}).to_string(),
+                Some(&alice),
+            )
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+
+    // Alice still reads via _search and _msearch and clears her PIT cleanly.
+    let malice = local
+        .send(Method::POST, "/_msearch", &msearch_body, Some(&alice))
+        .await;
+    assert_eq!(malice.status, StatusCode::OK, "{}", malice.text());
+    assert_eq!(malice.json()["responses"][0]["status"], 200);
+    assert_eq!(
+        local
+            .send(
+                Method::DELETE,
+                "/_search/point_in_time",
+                &json!({"pit_id": [pit_id]}).to_string(),
+                Some(&alice),
+            )
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(local.engine.remote_pit_context_count(), 0);
+    assert_eq!(remote.engine.search_contexts().active_pit_count(), 0);
+
+    // 3) API keys and static bearer tokens enforce the same owner binding.
+    for (owner_hdr, other_hdr) in [(key_a.as_str(), key_b.as_str()), (tok_a, tok_b)] {
+        let sc = local
+            .send(
+                Method::POST,
+                "/rem:ritems/_search?scroll=2m",
+                r#"{"size":1,"sort":[{"n":"asc"}]}"#,
+                Some(owner_hdr),
+            )
+            .await;
+        assert_eq!(sc.status, StatusCode::OK, "{}", sc.text());
+        let sc_id = sc.json()["_scroll_id"].as_str().expect("sid").to_owned();
+        assert_eq!(
+            local
+                .send(
+                    Method::POST,
+                    "/_search/scroll",
+                    &json!({"scroll_id": sc_id, "scroll": "2m"}).to_string(),
+                    Some(other_hdr),
+                )
+                .await
+                .status,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            local
+                .send(
+                    Method::DELETE,
+                    "/_search/scroll",
+                    &json!({"scroll_id": [sc_id]}).to_string(),
+                    Some(owner_hdr),
+                )
+                .await
+                .status,
+            StatusCode::OK
+        );
+    }
+
+    // 4) Secured single-remote scrolls count into `max_open_scroll_context`.
+    local
+        .engine
+        .search_contexts()
+        .set_max_open_scroll_contexts(1);
+    let one = local
+        .send(
+            Method::POST,
+            "/rem:ritems/_search?scroll=2m",
+            r#"{"size":1,"sort":[{"n":"asc"}]}"#,
+            Some(&alice),
+        )
+        .await;
+    assert_eq!(one.status, StatusCode::OK, "{}", one.text());
+    let one_id = one.json()["_scroll_id"].as_str().expect("sid").to_owned();
+    assert_eq!(
+        local
+            .send(
+                Method::POST,
+                "/rem:ritems/_search?scroll=2m",
+                r#"{"size":1,"sort":[{"n":"asc"}]}"#,
+                Some(&bob),
+            )
+            .await
+            .status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        local
+            .send(
+                Method::DELETE,
+                "/_search/scroll",
+                &json!({"scroll_id": [one_id]}).to_string(),
+                Some(&alice),
+            )
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(local.engine.remote_scroll_context_count(), 0);
+    assert_eq!(remote.engine.search_contexts().active_scroll_count(), 0);
+
+    local.shutdown().await;
+    remote.shutdown().await;
+}

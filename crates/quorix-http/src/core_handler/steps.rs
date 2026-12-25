@@ -23,9 +23,7 @@ use crate::remote_search::{
     ContextOwner, DfsNeeds, DfsReply, DfsStep, FetchReply, FetchStep, HybridMergeSpec, MergeSpec,
     PEER_HEADER, QueryReply, QueryStep, STEP_HEADER, ScrollStep, decode,
 };
-use crate::search_dsl::{
-    ParsedSearch, parse_search_request_with_limit, rewrite_stored_scripts_in_body,
-};
+use crate::search_dsl::{ParsedSearch, parse_search_request_with_limit};
 
 /// What the query step keeps on a data node until its fetch step.
 pub(crate) struct HeldSearch {
@@ -1039,12 +1037,7 @@ fn plan_at(
     }
     let ignore = param_bool(params, "ignore_unavailable", false).ok()?;
     let allow = param_bool(params, "allow_no_indices", true).ok()?;
-    let initial_scripts = rewrite_stored_scripts_in_body(body, &|id| {
-        engine
-            .get_stored_script(id)
-            .map(|record| (record.lang, record.source))
-    })
-    .ok()?;
+    let initial_scripts = crate::search_dsl::rewrite_stored_scripts(engine, body).ok()?;
     let rollup = crate::rollup_search::prepare(
         engine,
         expr,

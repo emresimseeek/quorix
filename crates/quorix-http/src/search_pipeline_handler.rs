@@ -42,7 +42,7 @@ fn op_put_pipeline(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> 
             reason: "missing search pipeline id path parameter".to_owned(),
         })?
         .to_owned();
-    let def = match SearchPipelineDefinition::parse(&id, ctx.effective_body.as_ref()) {
+    let mut def = match SearchPipelineDefinition::parse(&id, ctx.effective_body.as_ref()) {
         Ok(def) => def,
         Err(err @ QuorixError::Parsing { .. }) => {
             // A definition with unknown or malformed parts is a `parse_exception`.
@@ -55,6 +55,23 @@ fn op_put_pipeline(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> 
         }
         Err(err) => return Err(err),
     };
+    def.canonicalize_for_107();
+    if let Some(feature) = def.requires_108_reason() {
+        let state = engine.metadata_store().current_state();
+        if let Some(old_node) = state
+            .nodes
+            .values()
+            .find(|n| !quorix_common::node_supports_108_features(n))
+        {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "Cannot create search pipeline [{id}] using {feature} while node [{}] does not support 1.0.8 features ({}=true)",
+                    old_node.id,
+                    quorix_common::COMPAT_108_ATTR
+                ),
+            });
+        }
+    }
     engine.put_search_pipeline(def)?;
     Ok(json_response(
         StatusCode::OK,
@@ -63,14 +80,24 @@ fn op_put_pipeline(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> 
 }
 
 fn op_get_pipeline(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
-    let all = engine.list_search_pipelines();
+    let all: Vec<(String, String)> = {
+        let mut entries: BTreeMap<String, String> = engine
+            .list_search_pipelines()
+            .into_iter()
+            .map(|def| (def.id.clone(), def.definition_json.clone()))
+            .collect();
+        for (id, raw) in engine.list_unreadable_search_pipelines() {
+            entries.entry(id).or_insert(raw);
+        }
+        entries.into_iter().collect()
+    };
     let raw_id = ctx.matched.param("id");
-    let mut matched: BTreeMap<String, Arc<SearchPipelineDefinition>> = BTreeMap::new();
+    let mut matched: BTreeMap<String, String> = BTreeMap::new();
 
     match raw_id {
         None | Some("") | Some("_all") | Some("*") => {
-            for def in all {
-                matched.insert(def.id.clone(), def);
+            for (id, raw) in all {
+                matched.insert(id, raw);
             }
         }
         Some(expr) => {
@@ -81,14 +108,14 @@ fn op_get_pipeline(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> 
                 .collect();
             let has_wildcard = parts.iter().any(|p| p.contains('*'));
             for part in &parts {
-                for def in &all {
+                for (id, raw) in &all {
                     let hit = if part.contains('*') {
-                        wildcard_match(part, &def.id)
+                        wildcard_match(part, id)
                     } else {
-                        def.id.as_str() == *part
+                        id.as_str() == *part
                     };
                     if hit {
-                        matched.insert(def.id.clone(), Arc::clone(def));
+                        matched.insert(id.clone(), raw.clone());
                     }
                 }
             }
@@ -103,12 +130,24 @@ fn op_get_pipeline(engine: &Arc<SingleNodeEngine>, ctx: &HttpRequestContext) -> 
 
     let mut out = Vec::with_capacity(matched.len() * 128 + 4);
     out.push(b'{');
-    for (i, (id, def)) in matched.iter().enumerate() {
-        if i > 0 {
+    let mut wrote = false;
+    for (id, raw) in &matched {
+        let valid_json = sonic_rs::from_str::<serde::de::IgnoredAny>(raw).is_ok();
+        if !valid_json {
+            if matched.len() == 1 && raw_id.is_some_and(|p| !p.contains('*')) {
+                return Err(QuorixError::StorageCorruption {
+                    reason: format!("search pipeline [{id}] is not valid JSON"),
+                    caused_by: None,
+                });
+            }
+            continue;
+        }
+        if wrote {
             out.push(b',');
         }
+        wrote = true;
         write_key(&mut out, id);
-        out.extend_from_slice(def.definition_json.as_bytes());
+        out.extend_from_slice(raw.as_bytes());
     }
     out.push(b'}');
     Ok(json_response(StatusCode::OK, Bytes::from(out)))

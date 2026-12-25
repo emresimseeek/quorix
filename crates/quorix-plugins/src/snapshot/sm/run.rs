@@ -600,7 +600,7 @@ impl SmEngine {
             .policies
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let items: Vec<serde_json::Value> = guard
+        let mut items: Vec<serde_json::Value> = guard
             .values()
             .map(|rec| {
                 let body = serde_json::from_str::<serde_json::Value>(&rec.policy.to_json())
@@ -622,6 +622,14 @@ impl SmEngine {
                 })
             })
             .collect();
+        for (raw_item, _) in self
+            .unreadable_policies
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+        {
+            items.push(raw_item.clone());
+        }
         serde_json::json!({ "policies": items }).to_string()
     }
 
@@ -629,10 +637,12 @@ impl SmEngine {
     ///
     /// # Errors
     ///
-    /// Returns a message when the state cannot be read; nothing changes then.
+    /// Returns a message when the state envelope itself cannot be read; nothing changes then.
+    /// Individual unreadable policies are kept raw and logged as warnings.
     pub fn import_state(&self, raw: &str) -> Result<(), String> {
         let root: serde_json::Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
         let mut restored = std::collections::BTreeMap::new();
+        let mut unreadable = std::collections::BTreeMap::new();
         for item in root
             .get("policies")
             .and_then(serde_json::Value::as_array)
@@ -640,11 +650,20 @@ impl SmEngine {
         {
             let name = item["name"].as_str().ok_or("policy without name")?;
             let body = item["body"].as_str().ok_or("policy without body")?;
-            let mut policy = SmPolicy::from_json(
+            let mut policy = match SmPolicy::from_json(
                 name,
                 body.as_bytes(),
                 item["last_updated"].as_u64().unwrap_or(0),
-            )?;
+            ) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!(
+                        "quorix: warning: SM policy [{name}] cannot be read by this version and was kept raw: {err}"
+                    );
+                    unreadable.insert(name.to_owned(), (item.clone(), err));
+                    continue;
+                }
+            };
             policy.seq_no = item["seq_no"].as_u64().unwrap_or(0);
             policy.primary_term = item["primary_term"].as_u64().unwrap_or(1);
             policy.last_updated_time_ms = item["last_updated"].as_u64().unwrap_or(0);
@@ -679,6 +698,10 @@ impl SmEngine {
             .policies
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = restored;
+        *self
+            .unreadable_policies
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = unreadable;
         Ok(())
     }
 }

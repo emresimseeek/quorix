@@ -787,3 +787,109 @@ async fn rerank_ext_by_field_msearch_scroll_and_pit() {
 
     node.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compat_108_gate_and_107_canonicalization_for_search_pipelines() {
+    use quorix_common::{ClusterNode, ClusterStateDelta, HISTORY_PLACEMENT_VERSION, NodeId};
+
+    let engine = SingleNodeEngine::new().expect("engine");
+    // Simulate a rolling update with a 1.0.7 node lacking `compat_108`.
+    engine
+        .metadata_store()
+        .apply_delta_sync(ClusterStateDelta::NodeJoined {
+            node: ClusterNode {
+                id: NodeId::new("node-107").expect("id"),
+                raft_id: 2,
+                name: "node-107".to_owned(),
+                control_addr: "127.0.0.1:9301".to_owned(),
+                data_addr: "127.0.0.1:9300".to_owned(),
+                http_addr: "127.0.0.1:9200".to_owned(),
+                roles: vec!["cluster_manager".to_owned(), "data".to_owned()],
+                version: "3.10.1".to_owned(),
+                attributes: std::collections::BTreeMap::new(),
+                present: true,
+                placement_version: HISTORY_PLACEMENT_VERSION,
+                process_id: String::new(),
+            },
+        })
+        .expect("join 1.0.7 node");
+    let config = HttpServerConfig::default()
+        .with_bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .with_header_read_timeout(Duration::from_secs(5));
+    let info = config.handshake.clone();
+    let server = QuorixHttpServer::bind(config, breakers())
+        .await
+        .expect("bind");
+    let addr = server.local_addr();
+    let handle = server.start(Arc::new(UnifiedHttpHandler::new(engine, info)));
+    let node = Node {
+        addr,
+        handle: Some(handle),
+    };
+
+    for (name, body) in [
+        (
+            "rr-by-field",
+            r#"{"response_processors":[{"rerank":{"by_field":{"target_field":"n","keep_previous_score":true}}}]}"#,
+        ),
+        (
+            "rr-empty-model",
+            r#"{"response_processors":[{"rerank":{"ml_opensearch":{"model_id":"   "},"context":{"document_fields":["t"]}}}]}"#,
+        ),
+        (
+            "norm-rrf",
+            r#"{"phase_results_processors":[{"normalization-processor":{"normalization":{"technique":"rrf"},"combination":{"technique":"arithmetic_mean"}}}]}"#,
+        ),
+        (
+            "z-bad-lb",
+            r#"{"phase_results_processors":[{"normalization-processor":{"normalization":{"technique":"z_score","parameters":{"lower_bounds":"nope"}}}}]}"#,
+        ),
+    ] {
+        let (st, resp) = node
+            .send(Method::PUT, &format!("/_search/pipeline/{name}"), body)
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{name}: {resp}");
+        assert!(
+            resp.to_string().contains(quorix_common::COMPAT_108_ATTR),
+            "{name}: {resp}"
+        );
+    }
+
+    // Forms that 1.0.7 reads cleanly (or after safe canonicalization) are accepted.
+    let (st, resp) = node
+        .send(
+            Method::PUT,
+            "/_search/pipeline/norm-defaults",
+            r#"{"phase_results_processors":[{"normalization-processor":{"normalization":{"parameters":{"lower_bounds":[{"mode":"clip","min_score":"0.2"}]}},"combination":{}}}]}"#,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    let (st, got) = node
+        .send(Method::GET, "/_search/pipeline/norm-defaults", "")
+        .await;
+    assert_eq!(st, StatusCode::OK, "{got}");
+    let norm = &got["norm-defaults"]["phase_results_processors"][0]["normalization-processor"];
+    assert_eq!(norm["normalization"]["technique"], "min_max");
+    assert_eq!(norm["combination"]["technique"], "arithmetic_mean");
+    assert!(norm["normalization"]["parameters"]["lower_bounds"][0]["min_score"].is_number());
+
+    let (st, resp) = node
+        .send(
+            Method::PUT,
+            "/_search/pipeline/rrf-defaults",
+            r#"{"phase_results_processors":[{"score-ranker-processor":{}}]}"#,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    let (st, got) = node
+        .send(Method::GET, "/_search/pipeline/rrf-defaults", "")
+        .await;
+    assert_eq!(st, StatusCode::OK, "{got}");
+    assert_eq!(
+        got["rrf-defaults"]["phase_results_processors"][0]["score-ranker-processor"]["combination"]
+            ["technique"],
+        "rrf"
+    );
+
+    node.shutdown().await;
+}

@@ -190,12 +190,6 @@ async fn weak_bootstrap_password_is_rejected() {
 #[tokio::test]
 async fn corrupt_persisted_documents_fail_startup() {
     for (kind, id, value) in [
-        ("stored_script", "bad", "{not json"),
-        (
-            "search_pipeline",
-            "bad",
-            "{\"request_processors\":\"nope\"}",
-        ),
         ("cluster_settings", "persistent", "[1,2]"),
         ("security", "internalusers", "{not json"),
         (
@@ -204,7 +198,6 @@ async fn corrupt_persisted_documents_fail_startup() {
             "{\"epoch\":1,\"value\":\"not an object\"}",
         ),
         ("plugin_state", "ism", "{broken"),
-        ("plugin_state", "no-such-plugin", "{}"),
         ("ml_state", "all", "{broken"),
     ] {
         let dir = TempDir::new("corrupt");
@@ -227,6 +220,79 @@ async fn corrupt_persisted_documents_fail_startup() {
         );
         assert!(!err.to_string().is_empty(), "{kind}: error needs a message");
     }
+}
+
+#[tokio::test]
+async fn unreadable_definitions_survive_startup_and_fail_on_use() {
+    let future_pipeline = r#"{"response_processors":[{"rerank":{"future_kind":{"x":1}}}]}"#;
+    let dir = TempDir::new("unreadable-defs");
+    {
+        let store =
+            LocalWalMetadataStore::open(dir.wal(), IndexUuid::from_bytes(UUID), "durable-cfg")
+                .unwrap();
+        for (kind, id, value) in [
+            ("stored_script", "bad-script", "{not json"),
+            ("search_pipeline", "future-pipe", future_pipeline),
+            (
+                "knn_model",
+                "future-model",
+                "{\"model_id\":\"future-model\"}",
+            ),
+            ("query_datasource", "future-ds", "{\"name\":\"future-ds\"}"),
+            (
+                "snapshot_repository",
+                "future-repo",
+                "{\"type\":\"future_store\",\"settings\":{}}",
+            ),
+            ("plugin_state", "no-such-plugin", "{\"raw\":true}"),
+        ] {
+            store
+                .apply_delta_sync(ClusterStateDelta::PutCustom {
+                    kind: kind.to_owned(),
+                    id: id.to_owned(),
+                    value: value.to_owned(),
+                })
+                .unwrap();
+        }
+    }
+    let engine = open_engine(&dir.wal()).expect("startup must keep unreadable definitions raw");
+    engine
+        .restore_snapshot_repositories()
+        .expect("unreadable snapshot repo must stay raw");
+    let state = engine.metadata_store().current_state();
+    assert_eq!(
+        state.custom_value("search_pipeline", "future-pipe"),
+        Some(future_pipeline)
+    );
+    assert_eq!(
+        state.custom_value("stored_script", "bad-script"),
+        Some("{not json")
+    );
+    assert_eq!(
+        state.custom_value("plugin_state", "no-such-plugin"),
+        Some("{\"raw\":true}")
+    );
+    assert!(engine.try_get_search_pipeline("future-pipe").is_err());
+    assert!(engine.try_get_stored_script("bad-script").is_err());
+    assert!(engine.get_knn_model("future-model").is_err());
+    assert!(
+        engine
+            .unreadable_snapshot_repo_error("future-repo")
+            .is_some()
+    );
+    assert_eq!(
+        engine.list_unreadable_search_pipelines(),
+        vec![("future-pipe".to_owned(), future_pipeline.to_owned())]
+    );
+    // Deleting still cleans them up.
+    engine.delete_search_pipeline("future-pipe").unwrap();
+    assert!(
+        engine
+            .metadata_store()
+            .current_state()
+            .custom_value("search_pipeline", "future-pipe")
+            .is_none()
+    );
 }
 
 #[tokio::test]

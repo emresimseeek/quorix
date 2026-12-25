@@ -361,6 +361,7 @@ async fn remote_http_connector_bridge_e2e_pipeline() {
             version: "1".to_owned(),
             protocol: ConnectorProtocol::Http,
             parameters: BTreeMap::new(),
+            client_config: None,
             actions: vec![ConnectorAction {
                 action_type: ActionType::Predict,
                 method: HttpMethod::Post,

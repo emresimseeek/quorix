@@ -77,6 +77,7 @@ fn connector_redacts_credentials_on_get_and_search() {
         version: "1".to_owned(),
         protocol: ConnectorProtocol::Http,
         parameters: BTreeMap::new(),
+        client_config: None,
         actions: vec![ConnectorAction {
             action_type: ActionType::Predict,
             method: HttpMethod::Post,

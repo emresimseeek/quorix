@@ -3397,11 +3397,16 @@ pub struct SingleNodeEngine {
     pub(crate) index_analyzers: RwLock<BTreeMap<String, Arc<AnalyzerRegistry>>>,
     pub(crate) knn_cache: Arc<quorix_index::KnnGraphCache>,
     pub(crate) knn_models: RwLock<BTreeMap<String, crate::knn_handler::KnnModelRecord>>,
+    pub(crate) unreadable_knn_models: RwLock<BTreeMap<String, (String, String)>>,
     pub(crate) search_pipelines:
         RwLock<BTreeMap<String, Arc<quorix_search::SearchPipelineDefinition>>>,
+    pub(crate) unreadable_search_pipelines: RwLock<BTreeMap<String, (String, String)>>,
     pub(crate) search_contexts: Arc<SnapshotContextRegistry>,
     pub(crate) script_cache: Arc<quorix_search::quorix_painless::ScriptCache>,
     pub(crate) stored_scripts: RwLock<BTreeMap<String, crate::scripts_handler::StoredScriptRecord>>,
+    pub(crate) unreadable_stored_scripts: RwLock<BTreeMap<String, (String, String)>>,
+    pub(crate) unreadable_datasources: RwLock<BTreeMap<String, (String, String)>>,
+    pub(crate) unreadable_snapshot_repos: RwLock<BTreeMap<String, (String, String)>>,
     pub(crate) neural_stats: Arc<crate::neural_handler::NeuralStats>,
     pub(crate) embedding_provider: RwLock<Option<Arc<dyn quorix_query::EmbeddingProvider>>>,
     pub(crate) neural_provider: RwLock<Option<Arc<dyn quorix_search::NeuralInferenceProvider>>>,
@@ -3415,6 +3420,8 @@ pub struct SingleNodeEngine {
     pub(crate) remote_scroll_contexts: crate::remote_search::Contexts<
         Arc<tokio::sync::Mutex<crate::remote_clusters::RemoteScrollState>>,
     >,
+    pub(crate) remote_pit_contexts:
+        crate::remote_search::Contexts<crate::remote_clusters::RemotePitState>,
     /// Open point-in-time SQL/PPL remote scan contexts waiting for page or close steps.
     pub(crate) sql_scan_steps: crate::remote_search::Contexts<crate::sql_remote::SqlScanContext>,
     /// Time that the searches this node received spent in their phases.
@@ -4061,12 +4068,17 @@ impl SingleNodeEngine {
                 quorix_common::MemoryProfile::Balanced,
             )),
             knn_models: RwLock::new(BTreeMap::new()),
+            unreadable_knn_models: RwLock::new(BTreeMap::new()),
             search_pipelines: RwLock::new(BTreeMap::new()),
+            unreadable_search_pipelines: RwLock::new(BTreeMap::new()),
             search_contexts: Arc::new(SnapshotContextRegistry::new(
                 SnapshotRegistryConfig::default(),
             )),
             script_cache: Arc::new(quorix_search::quorix_painless::ScriptCache::new()),
             stored_scripts: RwLock::new(BTreeMap::new()),
+            unreadable_stored_scripts: RwLock::new(BTreeMap::new()),
+            unreadable_datasources: RwLock::new(BTreeMap::new()),
+            unreadable_snapshot_repos: RwLock::new(BTreeMap::new()),
             neural_stats: Arc::new(crate::neural_handler::NeuralStats::default()),
             embedding_provider: RwLock::new(None),
             neural_provider: RwLock::new(None),
@@ -4074,6 +4086,7 @@ impl SingleNodeEngine {
             replication_hook: std::sync::OnceLock::new(),
             node_steps: crate::remote_search::Contexts::default(),
             remote_scroll_contexts: crate::remote_search::Contexts::default(),
+            remote_pit_contexts: crate::remote_search::Contexts::default(),
             sql_scan_steps: crate::remote_search::Contexts::default(),
             request_stats: crate::request_phases::RequestStats::default(),
             node_steps_enabled: std::sync::atomic::AtomicBool::new(false),
@@ -13251,6 +13264,7 @@ impl SingleNodeEngine {
         let now = std::time::Instant::now();
         self.node_steps.sweep(now);
         self.remote_scroll_contexts.sweep(now);
+        self.remote_pit_contexts.sweep(now);
         self.sql_scan_steps.sweep(now);
     }
 
@@ -13267,6 +13281,19 @@ impl SingleNodeEngine {
     #[must_use]
     pub fn remote_scroll_context_count(&self) -> usize {
         self.remote_scroll_contexts.len()
+    }
+
+    /// Returns the coordinator-held remote PIT owner record table.
+    pub(crate) fn remote_pit_contexts(
+        &self,
+    ) -> &crate::remote_search::Contexts<crate::remote_clusters::RemotePitState> {
+        &self.remote_pit_contexts
+    }
+
+    /// Returns the number of open coordinator-held remote PIT owner records.
+    #[must_use]
+    pub fn remote_pit_context_count(&self) -> usize {
+        self.remote_pit_contexts.len()
     }
 
     /// How long the context of a query step waits for its fetch step.
@@ -15972,6 +15999,17 @@ impl SingleNodeEngine {
         &self,
         model_id: &str,
     ) -> QuorixResult<crate::knn_handler::KnnModelRecord> {
+        if let Some((_, err)) = self
+            .unreadable_knn_models
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(model_id)
+        {
+            return Err(QuorixError::StorageCorruption {
+                reason: format!("k-NN model [{model_id}] cannot be read by this version: {err}"),
+                caused_by: None,
+            });
+        }
         let models = self.knn_models.read().unwrap_or_else(|p| p.into_inner());
         models
             .get(model_id)
@@ -16083,6 +16121,69 @@ impl SingleNodeEngine {
             .unwrap_or_else(|p| p.into_inner())
             .get(id)
             .cloned()
+    }
+
+    /// Returns a stored script by ID, failing if the stored definition cannot be read by this
+    /// version.
+    pub fn try_get_stored_script(
+        &self,
+        id: &str,
+    ) -> QuorixResult<Option<crate::scripts_handler::StoredScriptRecord>> {
+        if let Some((_, err)) = self
+            .unreadable_stored_scripts
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(id)
+        {
+            return Err(QuorixError::StorageCorruption {
+                reason: format!("stored script [{id}] cannot be read by this version: {err}"),
+                caused_by: None,
+            });
+        }
+        Ok(self.get_stored_script(id))
+    }
+
+    /// Returns a search pipeline by ID, failing if the stored definition cannot be read by this
+    /// version.
+    pub fn try_get_search_pipeline(
+        &self,
+        id: &str,
+    ) -> QuorixResult<Option<Arc<quorix_search::SearchPipelineDefinition>>> {
+        if let Some((_, err)) = self
+            .unreadable_search_pipelines
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(id)
+        {
+            return Err(QuorixError::StorageCorruption {
+                reason: format!("search pipeline [{id}] cannot be read by this version: {err}"),
+                caused_by: None,
+            });
+        }
+        Ok(self.get_search_pipeline(id))
+    }
+
+    /// Lists `(id, raw_json)` pairs of search pipelines kept raw because this version cannot parse
+    /// them.
+    #[must_use]
+    pub fn list_unreadable_search_pipelines(&self) -> Vec<(String, String)> {
+        self.unreadable_search_pipelines
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|(id, (raw, _))| (id.clone(), raw.clone()))
+            .collect()
+    }
+
+    /// Returns the parse error for a snapshot repository that was kept raw because this version
+    /// could not register it.
+    #[must_use]
+    pub fn unreadable_snapshot_repo_error(&self, name: &str) -> Option<String> {
+        self.unreadable_snapshot_repos
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(name)
+            .map(|(_, err)| err.clone())
     }
 
     /// Lists all registered search pipelines in deterministic ID order.

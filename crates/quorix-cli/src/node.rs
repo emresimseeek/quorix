@@ -259,24 +259,19 @@ impl QuorixNode {
             &state_dir,
             config.is_clustered(),
         ) {
-            Ok(Some(kms)) => {
-                if !config.is_clustered()
-                    && config.ml_keystore_path.is_none()
-                    && !state_dir
-                        .join(crate::ml_kms::STANDALONE_ML_KEYSTORE_NAME)
-                        .exists()
-                    && engine.ml_state().has_encrypted_connectors()
+            Ok(Some(loaded)) => {
+                if let Some(path) = loaded
+                    .missing_file
+                    .filter(|_| engine.ml_state().has_encrypted_connectors())
                 {
                     let msg = format!(
                         "ML keystore [{}] is missing while encrypted connector credentials exist; restore the original keystore or recreate connector credentials",
-                        state_dir
-                            .join(crate::ml_kms::STANDALONE_ML_KEYSTORE_NAME)
-                            .display()
+                        path.display()
                     );
                     logger.error("quorix-cli", "ml_keystore_missing", &[("error", &msg)]);
                     engine.ml_runtime().set_kms_error(msg);
                 } else {
-                    engine.set_ml_kms(kms);
+                    engine.set_ml_kms(loaded.kms);
                 }
             }
             Ok(None) => {}
@@ -1050,6 +1045,7 @@ fn register_alone(
         quorix_common::ML_ENCRYPTED_CREDENTIALS_ATTR.to_owned(),
         "true".to_owned(),
     );
+    attributes.insert(quorix_common::COMPAT_108_ATTR.to_owned(), "true".to_owned());
     let node = ClusterNode {
         id: node_id.clone(),
         raft_id: ClusterNode::raft_id_for(node_id),

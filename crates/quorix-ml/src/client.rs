@@ -1,9 +1,9 @@
 //! Async pure-Rust HTTP/1.1 client with SSRF checks, AWS SigV4 signing, bounded retries,
 //! concurrency limiting, and a per-client circuit breaker.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -11,15 +11,15 @@ use hyper::body::{Body, Bytes, Frame};
 use hyper::header::{HeaderName, HeaderValue};
 use hyper::{Method, Request};
 use hyper_util::rt::TokioIo;
-use quorix_common::outbound_tls::OutboundTls;
+use quorix_common::outbound_tls::{OutboundTls, OutboundTlsConfig, VerificationMode};
 use quorix_common::{QuorixError, QuorixResult};
 use serde_json::Value;
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 
 use crate::connector::{
-    ActionType, Connector, ConnectorProtocol, HttpMethod, render_json_body_template,
-    render_template,
+    ActionType, Connector, ConnectorClientConfig, ConnectorProtocol, HttpMethod,
+    RetryBackoffPolicy, render_json_body_template, render_template,
 };
 use crate::credentials::{ConnectorCredentials, KeyEncryptionProvider, NodeRoleSet};
 use crate::functions::{apply_post_process, apply_pre_process, apply_rerank_pre_process};
@@ -227,12 +227,161 @@ pub struct ConnectorResponse {
     pub attempts: u32,
 }
 
+/// Computes the retry delay matching OpenSearch 3.10.1 `BackoffPolicy`.
+///
+/// `retry_index` is zero-based (`0` for the first retry after the initial attempt fails).
+/// `next_rand` receives an exclusive upper bound `bound >= 1` and returns a sample in `0..bound`.
+#[must_use]
+pub fn compute_retry_backoff(
+    policy: RetryBackoffPolicy,
+    base_delay_ms: u64,
+    retry_timeout_seconds: u64,
+    retry_index: u32,
+    mut next_rand: impl FnMut(u64) -> u64,
+) -> Duration {
+    match policy {
+        RetryBackoffPolicy::Constant => Duration::from_millis(base_delay_ms),
+        RetryBackoffPolicy::ExponentialEqualJitter => {
+            let max_delay_ms = retry_timeout_seconds.saturating_mul(1000);
+            let exp_shift = retry_index.min(30);
+            let exp_delay = (1u64 << exp_shift)
+                .saturating_mul(base_delay_ms)
+                .min(max_delay_ms);
+            let half = exp_delay / 2;
+            let bound = half.saturating_add(1);
+            let jitter = next_rand(bound) % bound;
+            Duration::from_millis(half.saturating_add(jitter))
+        }
+        RetryBackoffPolicy::ExponentialFullJitter => {
+            let cap = i32::MAX as u64;
+            let current_delay = base_delay_ms
+                .saturating_mul(1u64 << retry_index.min(31))
+                .min(cap)
+                .max(1);
+            let jitter = next_rand(current_delay) % current_delay;
+            Duration::from_millis(jitter.saturating_add(1))
+        }
+    }
+}
+
+/// Pure retry state machine matching OpenSearch 3.10.1 `RetryableAction` + `RemoteConnectorExecutor`.
+#[derive(Debug, Clone)]
+pub struct RetrySchedule {
+    policy: RetryBackoffPolicy,
+    base_delay_ms: u64,
+    retry_timeout: Duration,
+    max_retry_times: i32,
+    retry_on_timeout: bool,
+    retries_attempted: u32,
+    node_fallback: Option<(Duration, Duration)>,
+}
+
+impl RetrySchedule {
+    /// Builds a schedule from a connector's `client_config`.
+    #[must_use]
+    pub fn from_client_config(cc: &ConnectorClientConfig) -> Self {
+        Self {
+            policy: cc.retry_backoff_policy,
+            base_delay_ms: cc.retry_backoff_millis.max(1) as u64,
+            retry_timeout: Duration::from_secs(cc.retry_timeout_seconds.max(0) as u64),
+            max_retry_times: cc.max_retry_times,
+            retry_on_timeout: true,
+            retries_attempted: 0,
+            node_fallback: None,
+        }
+    }
+
+    /// Builds a schedule from the node-level [`RemoteClientConfig`] when a connector omits
+    /// `client_config`.
+    #[must_use]
+    pub fn from_node_config(cfg: &RemoteClientConfig) -> Self {
+        Self {
+            policy: RetryBackoffPolicy::Constant,
+            base_delay_ms: cfg.base_backoff.as_millis() as u64,
+            retry_timeout: Duration::MAX,
+            max_retry_times: i32::try_from(cfg.max_retries).unwrap_or(i32::MAX),
+            retry_on_timeout: cfg.retry_on_timeout,
+            retries_attempted: 0,
+            node_fallback: Some((cfg.base_backoff, cfg.max_backoff)),
+        }
+    }
+
+    /// Returns the number of retry decisions consumed so far (1-based after the first failure).
+    #[must_use]
+    pub const fn retries_attempted(&self) -> u32 {
+        self.retries_attempted
+    }
+
+    /// Decides whether to retry after a failed attempt and returns the delay before the next try.
+    ///
+    /// Returns `None` when the failure is non-retryable, `max_retry_times` is exhausted, or
+    /// `elapsed >= retry_timeout`.
+    pub fn next_delay(
+        &mut self,
+        retryable: bool,
+        is_timeout: bool,
+        elapsed: Duration,
+        next_rand: impl FnMut(u64) -> u64,
+    ) -> Option<Duration> {
+        if !retryable || (is_timeout && !self.retry_on_timeout) {
+            return None;
+        }
+        let retry_index = self.retries_attempted;
+        self.retries_attempted = self.retries_attempted.saturating_add(1);
+        if self.max_retry_times != -1
+            && i64::from(self.retries_attempted) > i64::from(self.max_retry_times)
+        {
+            return None;
+        }
+        if elapsed >= self.retry_timeout {
+            return None;
+        }
+        if let Some((base, max)) = self.node_fallback {
+            let shift = retry_index.min(16);
+            let mult = 1u32 << shift;
+            return Some(base.saturating_mul(mult).min(max));
+        }
+        Some(compute_retry_backoff(
+            self.policy,
+            self.base_delay_ms,
+            self.retry_timeout.as_secs(),
+            retry_index,
+            next_rand,
+        ))
+    }
+}
+
+fn next_jitter_u64(bound: u64) -> u64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    if bound <= 1 {
+        return 0;
+    }
+    static SEED: OnceLock<AtomicU64> = OnceLock::new();
+    let state = SEED.get_or_init(|| {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(0x9e37_79b9_7f4a_7c15);
+        AtomicU64::new(h.finish())
+    });
+    let mut x = state.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x = x ^ (x >> 31);
+    x % bound
+}
+
+type ConnectorLimitMap = HashMap<String, (usize, Arc<Semaphore>)>;
+
 /// Pure-Rust async HTTP/1.1 remote ML/LLM connector execution client.
 #[derive(Clone)]
 pub struct RemoteConnectorClient {
     config: RemoteClientConfig,
     live_limits: Arc<RwLock<(SsrfPolicy, usize)>>,
     semaphore: Arc<Semaphore>,
+    connector_semaphores: Arc<RwLock<ConnectorLimitMap>>,
+    skip_ssl_tls: Arc<OnceLock<OutboundTls>>,
     breaker: Arc<CircuitBreaker>,
     fixed_amz_date: Option<String>,
 }
@@ -252,9 +401,56 @@ impl RemoteConnectorClient {
             config,
             live_limits,
             semaphore: Arc::new(Semaphore::new(max_conc)),
+            connector_semaphores: Arc::new(RwLock::new(HashMap::new())),
+            skip_ssl_tls: Arc::new(OnceLock::new()),
             breaker: Arc::new(CircuitBreaker::new(threshold, reset)),
             fixed_amz_date: None,
         }
+    }
+
+    /// Removes the cached per-connector concurrency limiter when a connector or inline-connector
+    /// model is deleted.
+    pub fn remove_connector_limit(&self, connector_id: &str) {
+        self.connector_semaphores
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(connector_id);
+    }
+
+    fn connector_semaphore(&self, connector_id: &str, max_connection: usize) -> Arc<Semaphore> {
+        let cap = max_connection.max(1);
+        if let Some((existing_cap, sem)) = self
+            .connector_semaphores
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(connector_id)
+            && *existing_cap == cap
+        {
+            return Arc::clone(sem);
+        }
+        let mut guard = self
+            .connector_semaphores
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((existing_cap, sem)) = guard.get(connector_id)
+            && *existing_cap == cap
+        {
+            return Arc::clone(sem);
+        }
+        let sem = Arc::new(Semaphore::new(cap));
+        guard.insert(connector_id.to_owned(), (cap, Arc::clone(&sem)));
+        sem
+    }
+
+    fn skip_ssl_tls(&self) -> QuorixResult<OutboundTls> {
+        if let Some(tls) = self.skip_ssl_tls.get() {
+            return Ok(tls.clone());
+        }
+        let tls = OutboundTls::new(&OutboundTlsConfig {
+            verification_mode: VerificationMode::None,
+            ..OutboundTlsConfig::default()
+        })?;
+        Ok(self.skip_ssl_tls.get_or_init(|| tls).clone())
     }
 
     /// Updates the SSRF policy and response-size limit in place across all clones without
@@ -363,17 +559,35 @@ impl RemoteConnectorClient {
         credentials: crate::credentials::ConnectorCredentials,
         merged_params: BTreeMap<String, Value>,
     ) -> QuorixResult<ConnectorResponse> {
+        let client_cfg = connector.config.client_config.as_ref();
+        if let Some(cc) = client_cfg {
+            cc.validate()?;
+            if cc.max_retry_times != 0 && cc.retry_backoff_millis < 1 {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!(
+                        "Initial delay was less than 1 millisecond: {}ms",
+                        cc.retry_backoff_millis
+                    ),
+                });
+            }
+        }
+
         validate_url_runtime_params(&action.url, &connector.config.parameters, &merged_params)?;
 
         let rendered_url = render_template(&action.url, &merged_params, &credentials)?;
         let (initial_policy, _) = self.current_policy_and_max_bytes();
         let (parsed_url, _) = initial_policy.validate_url_for_request(&rendered_url)?;
 
+        let skip_ssl = client_cfg.is_some_and(|cc| cc.skip_ssl_verification);
         let tls = if parsed_url.scheme == "https" {
-            Some(match &self.config.tls {
-                Some(tls) => tls.clone(),
-                None => OutboundTls::shared()?,
-            })
+            if skip_ssl {
+                Some(self.skip_ssl_tls()?)
+            } else {
+                Some(match &self.config.tls {
+                    Some(tls) => tls.clone(),
+                    None => OutboundTls::shared()?,
+                })
+            }
         } else {
             None
         };
@@ -416,6 +630,29 @@ impl RemoteConnectorClient {
             }
         }
 
+        // Fail fast before waiting on a per-connector slot when the node circuit breaker is open.
+        if self.breaker.state() == CircuitBreakerState::Open {
+            return Err(QuorixError::CircuitBreaking {
+                reason: "remote ML connector circuit breaker is open".to_owned(),
+                bytes_wanted: 1,
+                bytes_limit: 0,
+                durability: Some("TRANSIENT".to_owned()),
+            });
+        }
+        // Enforce the connector's max_connection before taking a node-wide slot so a slow
+        // connector cannot starve other connectors, while the node semaphore stays in force above it.
+        let _connector_permit = if let Some(cc) = client_cfg {
+            let sem = self.connector_semaphore(&connector.id, cc.max_connection.max(1) as usize);
+            Some(
+                sem.acquire_owned()
+                    .await
+                    .map_err(|_| QuorixError::RejectedExecution {
+                        reason: "remote ML connector semaphore closed".to_owned(),
+                    })?,
+            )
+        } else {
+            None
+        };
         let _permit =
             self.semaphore
                 .acquire()
@@ -423,39 +660,84 @@ impl RemoteConnectorClient {
                 .map_err(|_| QuorixError::RejectedExecution {
                     reason: "remote ML connector semaphore closed".to_owned(),
                 })?;
-        // Re-check circuit breaker after acquiring a permit so queued requests fail fast once tripped.
+        // Re-check circuit breaker after acquiring permits so queued requests fail fast once tripped.
         let _probe = self.breaker.acquire_probe()?;
 
         let body_template = Bytes::from(body_bytes);
-        let max_attempts = self.config.max_retries.saturating_add(1);
-        let mut last_err: Option<QuorixError> = None;
+        let mut retry_schedule = match client_cfg {
+            Some(cc) => RetrySchedule::from_client_config(cc),
+            None => RetrySchedule::from_node_config(&self.config),
+        };
+        let timeouts = client_cfg.map(|cc| {
+            (
+                Duration::from_secs(cc.connection_timeout.max(1) as u64),
+                Duration::from_secs(cc.read_timeout.max(1) as u64),
+            )
+        });
+        let started_at = Instant::now();
+        let mut attempt: u32 = 0;
 
-        for attempt in 1..=max_attempts {
+        loop {
+            attempt = attempt.saturating_add(1);
             // Re-read the live SSRF policy and size limit on every attempt so runtime flips to
             // `private_ip_enabled=false` take effect immediately for retries too.
             let (live_policy, live_max_response_bytes) = self.current_policy_and_max_bytes();
             let (_, live_private_matched) = live_policy.validate_url_for_request(&rendered_url)?;
             let live_private_explicit = live_policy.matches_explicit_private_pattern(&parsed_url);
-            match tokio::time::timeout(
-                self.config.timeout,
-                send_http1_request(
-                    action.method,
-                    &parsed_url.host,
-                    parsed_url.port,
-                    &parsed_url.host_header(),
-                    &parsed_url.request_target(),
-                    &headers,
-                    body_template.clone(),
-                    &live_policy,
-                    live_private_matched,
-                    live_private_explicit,
-                    live_max_response_bytes,
-                    tls.as_ref(),
-                ),
-            )
-            .await
-            {
-                Ok(Ok((status, raw_body))) => {
+            let outcome = match timeouts {
+                Some((connect_timeout, read_timeout)) => {
+                    send_http1_request_split_timeouts(
+                        action.method,
+                        &parsed_url.host,
+                        parsed_url.port,
+                        &parsed_url.host_header(),
+                        &parsed_url.request_target(),
+                        &headers,
+                        body_template.clone(),
+                        &live_policy,
+                        live_private_matched,
+                        live_private_explicit,
+                        live_max_response_bytes,
+                        tls.as_ref(),
+                        connect_timeout,
+                        read_timeout,
+                        &connector.id,
+                    )
+                    .await
+                }
+                None => match tokio::time::timeout(
+                    self.config.timeout,
+                    send_http1_request(
+                        action.method,
+                        &parsed_url.host,
+                        parsed_url.port,
+                        &parsed_url.host_header(),
+                        &parsed_url.request_target(),
+                        &headers,
+                        body_template.clone(),
+                        &live_policy,
+                        live_private_matched,
+                        live_private_explicit,
+                        live_max_response_bytes,
+                        tls.as_ref(),
+                    ),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(QuorixError::Timeout {
+                        reason: format!(
+                            "remote ML connector [{}] timed out after {:?}",
+                            connector.id, self.config.timeout
+                        ),
+                    }),
+                },
+            };
+
+            match outcome {
+                Ok(raw_resp) => {
+                    let status = raw_resp.status;
+                    let raw_body = raw_resp.body;
                     if (200..300).contains(&status) {
                         self.breaker.record_success();
                         let raw_json = serde_json::from_slice::<Value>(&raw_body).ok();
@@ -472,6 +754,25 @@ impl RemoteConnectorClient {
                             attempts: attempt,
                         });
                     }
+                    if raw_resp.amz_throttled {
+                        let err = QuorixError::Typed {
+                            status,
+                            error_type: "remote_connector_throttling_exception".to_owned(),
+                            reason: "Error from remote service: The request was denied due to remote server throttling. To change the retry policy and behavior, please update the connector client_config.".to_owned(),
+                            caused_by: None,
+                        };
+                        if let Some(delay) = retry_schedule.next_delay(
+                            true,
+                            false,
+                            started_at.elapsed(),
+                            next_jitter_u64,
+                        ) {
+                            tokio::time::sleep(delay).await;
+                            continue;
+                        }
+                        self.breaker.record_failure();
+                        return Err(err);
+                    }
                     let sanitized_body = sanitize_error_body(
                         &raw_body,
                         self.config.error_body_preview_bytes,
@@ -486,76 +787,59 @@ impl RemoteConnectorClient {
                         } else {
                             format!("Error from remote service: {sanitized_body}")
                         };
-                        last_err = Some(QuorixError::ServiceUnavailable { reason });
-                        if attempt < max_attempts {
-                            tokio::time::sleep(self.backoff_for_attempt(attempt)).await;
+                        let err = QuorixError::ServiceUnavailable { reason };
+                        if let Some(delay) = retry_schedule.next_delay(
+                            true,
+                            false,
+                            started_at.elapsed(),
+                            next_jitter_u64,
+                        ) {
+                            tokio::time::sleep(delay).await;
                             continue;
                         }
                         self.breaker.record_failure();
-                    } else {
-                        // Non-retryable 4xx/3xx error does not trip the circuit breaker.
-                        let reason = if (300..400).contains(&status) {
-                            format!(
-                                "remote ML connector [{}] received HTTP redirect {status}; redirects are not followed",
-                                connector.id
-                            )
-                        } else if sanitized_body.is_empty() {
-                            format!(
-                                "remote ML connector [{}] returned non-retryable HTTP {status}",
-                                connector.id
-                            )
-                        } else {
-                            format!(
-                                "remote ML connector [{}] returned non-retryable HTTP {status}: {sanitized_body}",
-                                connector.id
-                            )
-                        };
-                        return Err(QuorixError::IllegalArgument { reason });
-                    }
-                }
-                Ok(Err(err)) => {
-                    let is_ssrf = matches!(err, QuorixError::Forbidden { .. });
-                    if is_ssrf {
                         return Err(err);
                     }
-                    last_err = Some(err);
-                    if attempt < max_attempts {
-                        tokio::time::sleep(self.backoff_for_attempt(attempt)).await;
-                        continue;
-                    }
-                    self.breaker.record_failure();
+                    // Non-retryable 4xx/3xx error does not trip the circuit breaker.
+                    let reason = if (300..400).contains(&status) {
+                        format!(
+                            "remote ML connector [{}] received HTTP redirect {status}; redirects are not followed",
+                            connector.id
+                        )
+                    } else if sanitized_body.is_empty() {
+                        format!(
+                            "remote ML connector [{}] returned non-retryable HTTP {status}",
+                            connector.id
+                        )
+                    } else {
+                        format!(
+                            "remote ML connector [{}] returned non-retryable HTTP {status}: {sanitized_body}",
+                            connector.id
+                        )
+                    };
+                    return Err(QuorixError::IllegalArgument { reason });
                 }
-                Err(_) => {
-                    last_err = Some(QuorixError::Timeout {
-                        reason: format!(
-                            "remote ML connector [{}] timed out after {:?}",
-                            connector.id, self.config.timeout
-                        ),
-                    });
-                    if self.config.retry_on_timeout && attempt < max_attempts {
-                        tokio::time::sleep(self.backoff_for_attempt(attempt)).await;
+                Err(err) => {
+                    let is_timeout = matches!(err, QuorixError::Timeout { .. });
+                    let is_retryable =
+                        matches!(err, QuorixError::Io { .. } | QuorixError::Timeout { .. });
+                    if !is_retryable {
+                        return Err(err);
+                    }
+                    if let Some(delay) = retry_schedule.next_delay(
+                        true,
+                        is_timeout,
+                        started_at.elapsed(),
+                        next_jitter_u64,
+                    ) {
+                        tokio::time::sleep(delay).await;
                         continue;
                     }
                     self.breaker.record_failure();
-                    if !self.config.retry_on_timeout {
-                        break;
-                    }
+                    return Err(err);
                 }
             }
         }
-
-        Err(last_err.unwrap_or_else(|| QuorixError::ServiceUnavailable {
-            reason: format!("remote ML connector [{}] failed", connector.id),
-        }))
-    }
-
-    fn backoff_for_attempt(&self, attempt: u32) -> Duration {
-        let shift = attempt.saturating_sub(1).min(16);
-        let mult = 1u32 << shift;
-        self.config
-            .base_backoff
-            .saturating_mul(mult)
-            .min(self.config.max_backoff)
     }
 }
 
@@ -689,21 +973,19 @@ async fn connect_first_allowed_addr(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn send_http1_request(
-    method: HttpMethod,
+struct RawHttpResponse {
+    status: u16,
+    amz_throttled: bool,
+    body: Vec<u8>,
+}
+
+async fn connect_tcp_allowed(
     host: &str,
     port: u16,
-    host_header: &str,
-    request_target: &str,
-    headers: &BTreeMap<String, String>,
-    body: Bytes,
     ssrf_policy: &SsrfPolicy,
     private_pattern_matched: bool,
     private_explicit_matched: bool,
-    max_response_bytes: usize,
-    tls: Option<&OutboundTls>,
-) -> QuorixResult<(u16, Vec<u8>)> {
+) -> QuorixResult<TcpStream> {
     // Resolve host and validate every resolved IP against SSRF policy before connecting.
     let addrs: Vec<_> = tokio::net::lookup_host((host, port))
         .await
@@ -718,14 +1000,38 @@ async fn send_http1_request(
             caused_by: None,
         });
     }
-    let stream = connect_first_allowed_addr(
+    connect_first_allowed_addr(
         &addrs,
         ssrf_policy,
         private_pattern_matched,
         private_explicit_matched,
     )
-    .await?;
+    .await
+}
 
+#[allow(clippy::too_many_arguments)]
+async fn send_http1_request(
+    method: HttpMethod,
+    host: &str,
+    port: u16,
+    host_header: &str,
+    request_target: &str,
+    headers: &BTreeMap<String, String>,
+    body: Bytes,
+    ssrf_policy: &SsrfPolicy,
+    private_pattern_matched: bool,
+    private_explicit_matched: bool,
+    max_response_bytes: usize,
+    tls: Option<&OutboundTls>,
+) -> QuorixResult<RawHttpResponse> {
+    let stream = connect_tcp_allowed(
+        host,
+        port,
+        ssrf_policy,
+        private_pattern_matched,
+        private_explicit_matched,
+    )
+    .await?;
     match tls {
         Some(tls) => {
             let secure = tls
@@ -761,6 +1067,107 @@ async fn send_http1_request(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn send_http1_request_split_timeouts(
+    method: HttpMethod,
+    host: &str,
+    port: u16,
+    host_header: &str,
+    request_target: &str,
+    headers: &BTreeMap<String, String>,
+    body: Bytes,
+    ssrf_policy: &SsrfPolicy,
+    private_pattern_matched: bool,
+    private_explicit_matched: bool,
+    max_response_bytes: usize,
+    tls: Option<&OutboundTls>,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+    connector_id: &str,
+) -> QuorixResult<RawHttpResponse> {
+    let connect_deadline = tokio::time::Instant::now() + connect_timeout;
+    let stream = match tokio::time::timeout_at(
+        connect_deadline,
+        connect_tcp_allowed(
+            host,
+            port,
+            ssrf_policy,
+            private_pattern_matched,
+            private_explicit_matched,
+        ),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(err)) => return Err(err),
+        Err(_) => {
+            return Err(QuorixError::Timeout {
+                reason: format!(
+                    "remote ML connector [{connector_id}] connection timed out after {connect_timeout:?}"
+                ),
+            });
+        }
+    };
+    let read_res = match tls {
+        Some(tls) => {
+            let secure = match tokio::time::timeout_at(connect_deadline, tls.connect(stream, host))
+                .await
+            {
+                Ok(Ok(secure)) => secure,
+                Ok(Err(err)) => {
+                    return Err(QuorixError::Io {
+                        reason: format!("TLS handshake with [{host}] failed: {err}"),
+                        caused_by: None,
+                    });
+                }
+                Err(_) => {
+                    return Err(QuorixError::Timeout {
+                        reason: format!(
+                            "remote ML connector [{connector_id}] connection timed out after {connect_timeout:?}"
+                        ),
+                    });
+                }
+            };
+            tokio::time::timeout(
+                read_timeout,
+                exchange(
+                    secure,
+                    method,
+                    host_header,
+                    request_target,
+                    headers,
+                    body,
+                    max_response_bytes,
+                ),
+            )
+            .await
+        }
+        None => {
+            tokio::time::timeout(
+                read_timeout,
+                exchange(
+                    stream,
+                    method,
+                    host_header,
+                    request_target,
+                    headers,
+                    body,
+                    max_response_bytes,
+                ),
+            )
+            .await
+        }
+    };
+    match read_res {
+        Ok(res) => res,
+        Err(_) => Err(QuorixError::Timeout {
+            reason: format!(
+                "remote ML connector [{connector_id}] read timed out after {read_timeout:?}"
+            ),
+        }),
+    }
+}
+
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
@@ -778,7 +1185,7 @@ async fn exchange<IO>(
     headers: &BTreeMap<String, String>,
     body: Bytes,
     max_response_bytes: usize,
-) -> QuorixResult<(u16, Vec<u8>)>
+) -> QuorixResult<RawHttpResponse>
 where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -837,6 +1244,12 @@ where
         })?;
 
     let status = resp.status().as_u16();
+    let amz_throttled = resp
+        .headers()
+        .get_all("x-amzn-errortype")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|s| s.starts_with("ThrottlingException"));
     let mut collected = Vec::new();
     let mut resp_body = resp.body_mut();
 
@@ -859,7 +1272,11 @@ where
         }
     }
 
-    Ok((status, collected))
+    Ok(RawHttpResponse {
+        status,
+        amz_throttled,
+        body: collected,
+    })
 }
 
 struct SimpleBytesBody {

@@ -14,10 +14,11 @@ use std::time::Duration;
 
 use quorix_common::{QuorixError, QuorixResult};
 use quorix_plugins::quorix_ml::{
-    ActionType, AeadAlgorithm, Connector, ConnectorAction, ConnectorConfig, ConnectorCredentials,
-    ConnectorProtocol, EncryptedCredentialStore, HttpMethod, KeyEncryptionProvider,
-    ML_CONNECTOR_ALLOWED_ROLES, NodeRoleSet, RemoteClientConfig, RemoteConnectorClient, SsrfPolicy,
-    extract_embeddings, extract_similarity_scores, extract_sparse_weights_batch,
+    ActionType, AeadAlgorithm, Connector, ConnectorAction, ConnectorClientConfig, ConnectorConfig,
+    ConnectorCredentials, ConnectorProtocol, EncryptedCredentialStore, HttpMethod,
+    KeyEncryptionProvider, ML_CONNECTOR_ALLOWED_ROLES, NodeRoleSet, RemoteClientConfig,
+    RemoteConnectorClient, SsrfPolicy, extract_embeddings, extract_similarity_scores,
+    extract_sparse_weights_batch,
 };
 use quorix_search::NeuralInferenceProvider;
 use serde_json::{Value, json};
@@ -727,6 +728,11 @@ pub(crate) fn parse_connector_config(body: &Value) -> QuorixResult<ConnectorConf
         });
     }
 
+    let client_config = match body.get("client_config") {
+        None => None,
+        Some(raw) => Some(ConnectorClientConfig::parse_value(raw)?),
+    };
+
     let config = ConnectorConfig {
         name,
         description,
@@ -734,9 +740,31 @@ pub(crate) fn parse_connector_config(body: &Value) -> QuorixResult<ConnectorConf
         protocol,
         parameters,
         actions,
+        client_config,
     };
     config.validate()?;
     Ok(config)
+}
+
+/// Writes normalized `client_config` (all OpenSearch 3.10.1 defaults materialized) into a stored
+/// connector JSON object, or removes it when `config.client_config` is `None`.
+pub(crate) fn write_normalized_client_config(
+    target: &mut serde_json::Map<String, Value>,
+    config: &ConnectorConfig,
+) -> QuorixResult<()> {
+    match &config.client_config {
+        Some(cc) => {
+            let cc_val = serde_json::to_value(cc).map_err(|err| QuorixError::Internal {
+                reason: format!("failed to serialize connector client_config: {err}"),
+                caused_by: None,
+            })?;
+            target.insert("client_config".to_owned(), cc_val);
+        }
+        None => {
+            target.remove("client_config");
+        }
+    }
+    Ok(())
 }
 
 /// Validates and extracts plaintext credentials from a connector create/update body.
@@ -866,6 +894,36 @@ pub(crate) fn connector_from_stored(cid: &str, raw: &Value) -> QuorixResult<Conn
     })
 }
 
+fn resolve_connector_from_model(
+    state: &MlHttpState,
+    model_id: &str,
+    model: &Value,
+) -> QuorixResult<Connector> {
+    if let Some(connector_id) = model
+        .get("connector_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        let raw_conn = state
+            .get_connector_raw(connector_id)
+            .ok_or_else(|| QuorixError::Typed {
+                status: 404,
+                error_type: "status_exception".to_owned(),
+                reason: format!(
+                    "Failed to find connector with the provided connector id: {connector_id}"
+                ),
+                caused_by: None,
+            })?;
+        return connector_from_stored(connector_id, &raw_conn);
+    }
+    if let Some(inline_conn) = model.get("connector").filter(|v| v.is_object()) {
+        return connector_from_stored(&format!("{model_id}::inline"), inline_conn);
+    }
+    Err(QuorixError::IllegalArgument {
+        reason: format!("Remote model [{model_id}] is missing connector_id"),
+    })
+}
+
 /// Resolves a model and its encrypted connector from `state` without holding locks across I/O.
 fn resolve_remote_connector(
     state: &MlHttpState,
@@ -884,24 +942,7 @@ fn resolve_remote_connector(
     if !algo.eq_ignore_ascii_case("REMOTE") {
         return Err(quorix_search::model_unavailable_error(model_id));
     }
-    let connector_id = model
-        .get("connector_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| QuorixError::IllegalArgument {
-            reason: format!("Remote model [{model_id}] is missing connector_id"),
-        })?;
-    let raw_conn = state
-        .get_connector_raw(connector_id)
-        .ok_or_else(|| QuorixError::Typed {
-            status: 404,
-            error_type: "status_exception".to_owned(),
-            reason: format!(
-                "Failed to find connector with the provided connector id: {connector_id}"
-            ),
-            caused_by: None,
-        })?;
-    let connector = connector_from_stored(connector_id, &raw_conn)?;
+    let connector = resolve_connector_from_model(state, model_id, &model)?;
     Ok((model, connector))
 }
 
@@ -1361,24 +1402,7 @@ fn prepare_predict_http(
     if !algo.eq_ignore_ascii_case("REMOTE") {
         return Err(quorix_search::model_unavailable_error(model_id));
     }
-    let connector_id = model
-        .get("connector_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| QuorixError::IllegalArgument {
-            reason: format!("Remote model [{model_id}] is missing connector_id"),
-        })?;
-    let raw_conn = state
-        .get_connector_raw(connector_id)
-        .ok_or_else(|| QuorixError::Typed {
-            status: 404,
-            error_type: "status_exception".to_owned(),
-            reason: format!(
-                "Failed to find connector with the provided connector id: {connector_id}"
-            ),
-            caused_by: None,
-        })?;
-    let connector = connector_from_stored(connector_id, &raw_conn)?;
+    let connector = resolve_connector_from_model(state, model_id, &model)?;
 
     let mut params = BTreeMap::new();
     if let Some(obj) = body.as_object() {

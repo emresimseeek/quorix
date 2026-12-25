@@ -726,3 +726,78 @@ fn rerank_by_field_reorders_mutates_and_validates() {
         "The field mapping to rerank by [nope] is not Numerical, instead of type [String]"
     ));
 }
+
+#[test]
+fn search_pipeline_canonicalize_for_107_and_requires_108_reason() {
+    use sonic_rs::JsonValueTrait;
+    let mut norm = SearchPipelineDefinition::parse(
+        "n",
+        br#"{"phase_results_processors":[{"normalization-processor":{"normalization":{"parameters":{"lower_bounds":[{"mode":"clip","min_score":"0.25"},{"mode":"ignore","min_score":null}]}},"combination":{}}}]}"#,
+    )
+    .expect("parse");
+    assert_eq!(norm.requires_108_reason(), None);
+    norm.canonicalize_for_107();
+    let v: sonic_rs::Value = sonic_rs::from_str(&norm.definition_json).expect("json");
+    let np = &v["phase_results_processors"][0]["normalization-processor"];
+    assert_eq!(np["normalization"]["technique"].as_str(), Some("min_max"));
+    assert_eq!(
+        np["combination"]["technique"].as_str(),
+        Some("arithmetic_mean")
+    );
+    assert_eq!(
+        np["normalization"]["parameters"]["lower_bounds"][0]["min_score"].as_f64(),
+        Some(0.25)
+    );
+    assert_eq!(
+        np["normalization"]["parameters"]["lower_bounds"][1]["min_score"].as_f64(),
+        Some(0.0)
+    );
+
+    let mut sr = SearchPipelineDefinition::parse(
+        "s",
+        br#"{"phase_results_processors":[{"score-ranker-processor":{"combination":{"rank_constant":"45"}}}]}"#,
+    )
+    .expect("parse");
+    assert_eq!(sr.requires_108_reason(), None);
+    sr.canonicalize_for_107();
+    let sv: sonic_rs::Value = sonic_rs::from_str(&sr.definition_json).expect("json");
+    let comb = &sv["phase_results_processors"][0]["score-ranker-processor"]["combination"];
+    assert_eq!(comb["technique"].as_str(), Some("rrf"));
+    assert_eq!(comb["rank_constant"].as_u64(), Some(45));
+
+    for (id, body, want_some) in [
+        (
+            "bf",
+            br#"{"response_processors":[{"rerank":{"by_field":{"target_field":"n","keep_previous_score":true}}}]}"#.as_slice(),
+            true,
+        ),
+        (
+            "empty-ml",
+            br#"{"response_processors":[{"rerank":{"ml_opensearch":{"model_id":" "},"context":{"document_fields":["t"]}}}]}"#.as_slice(),
+            true,
+        ),
+        (
+            "rrf-norm",
+            br#"{"phase_results_processors":[{"normalization-processor":{"normalization":{"technique":"rrf"},"combination":{"technique":"arithmetic_mean"}}}]}"#.as_slice(),
+            true,
+        ),
+        (
+            "z-bad",
+            br#"{"phase_results_processors":[{"normalization-processor":{"normalization":{"technique":"z_score","parameters":{"lower_bounds":[{"min_score":"bad"}]}}}}]}"#.as_slice(),
+            true,
+        ),
+        (
+            "ok-ml",
+            br#"{"response_processors":[{"rerank":{"ml_opensearch":{"model_id":"m1"},"context":{}}}]}"#.as_slice(),
+            false,
+        ),
+        (
+            "ok-z",
+            br#"{"phase_results_processors":[{"normalization-processor":{"normalization":{"technique":"z_score"},"combination":{"technique":"arithmetic_mean"}}}]}"#.as_slice(),
+            false,
+        ),
+    ] {
+        let pipe = SearchPipelineDefinition::parse(id, body).expect(id);
+        assert_eq!(pipe.requires_108_reason().is_some(), want_some, "{id}");
+    }
+}

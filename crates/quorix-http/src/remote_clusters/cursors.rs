@@ -64,11 +64,13 @@ pub type LocalFuture = Pin<Box<dyn Future<Output = QuorixResult<Vec<u8>>> + Send
 pub type LocalClearFn =
     Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
-/// One stream participating in a multi-cluster HTTP scroll lookahead buffer.
+/// One stream participating in a multi-cluster HTTP scroll lookahead buffer or secured
+/// single-remote passthrough scroll.
 #[derive(Debug)]
 pub struct ScrollStream {
     is_local: bool,
     alias: String,
+    patterns: Vec<String>,
     scroll_id: Option<String>,
     skip_unavailable: bool,
     shards: u64,
@@ -77,12 +79,14 @@ pub struct ScrollStream {
     failed: bool,
 }
 
-/// Coordinator-held lookahead buffer for a multi-cluster scroll over HTTP(S).
+/// Coordinator-held lookahead buffer for a multi-cluster scroll over HTTP(S), or owner-bound
+/// state for a single-remote passthrough scroll when security is enforced.
 ///
 /// Each participating cluster keeps at most `size` unconsumed hits in `buffer`, so k-way merging
 /// yields every document once in global order without gaps or duplicates.
 #[derive(Debug)]
 pub struct RemoteScrollState {
+    passthrough: bool,
     parts: Vec<ScrollStream>,
     sort_keys: Vec<SortKey>,
     size: usize,
@@ -94,6 +98,29 @@ pub struct RemoteScrollState {
     failures: Vec<Value>,
     keep_alive: String,
     timeout: Duration,
+}
+
+/// Coordinator-held owner record for a cross-cluster or remote-only PIT when security is enforced.
+#[derive(Debug, Clone)]
+pub struct RemotePitState {
+    remotes: Vec<RemoteContext>,
+    local_id: Option<String>,
+    local_expr: Option<String>,
+    local_shards: u64,
+    total_clusters: u64,
+    skipped_clusters: u64,
+    keep_alive: Duration,
+}
+
+impl RemotePitState {
+    /// Returns all remote `(alias, pit_id)` pairs stored in this record.
+    #[must_use]
+    pub fn open_remote_ids(&self) -> Vec<(String, String)> {
+        self.remotes
+            .iter()
+            .map(|r| (r.a.clone(), r.c.clone()))
+            .collect()
+    }
 }
 
 impl RemoteScrollState {
@@ -307,6 +334,37 @@ pub async fn close_drained_scroll_states(
     (succeeded, freed)
 }
 
+/// Closes all remote PIT IDs owned by drained `RemotePitState` entries (used by
+/// `DELETE /_search/point_in_time/_all`).
+pub async fn close_drained_pit_states(
+    engine: &Arc<SingleNodeEngine>,
+    states: Vec<RemotePitState>,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    for state in states {
+        let mut ok = true;
+        for (alias, id) in state.open_remote_ids() {
+            if let Some(cfg) = engine.remote_clusters().get(&alias) {
+                match delete_one_remote(engine, &cfg, CursorKind::Pit, &id).await {
+                    Ok((part_ok, _, _)) => ok &= part_ok,
+                    Err(_) => ok = false,
+                }
+            }
+        }
+        if let Some(local_id) = state.local_id
+            && !crate::cross_cursor::is_cross(&local_id)
+            && !crate::cross_cursor::has_node_prefix(&local_id)
+        {
+            let sec = SecurityContext::unrestricted();
+            ok &= engine
+                .delete_pit_ids(&[local_id], &sec)
+                .is_ok_and(|res| res.pits.iter().all(|p| p.successful));
+        }
+        out.push(json!({ "pit_id": "_remote", "successful": ok }));
+    }
+    out
+}
+
 #[derive(Debug)]
 struct ZeroRanker;
 
@@ -432,6 +490,7 @@ fn owner_for(sec: &SecurityContext) -> ContextOwner<'_> {
 }
 
 fn check_remote_scroll_limit(engine: &SingleNodeEngine) -> QuorixResult<()> {
+    engine.remote_scroll_contexts().sweep(Instant::now());
     let max_open = engine.search_contexts().max_open_scroll_contexts();
     let active = engine
         .search_contexts()
@@ -445,6 +504,60 @@ fn check_remote_scroll_limit(engine: &SingleNodeEngine) -> QuorixResult<()> {
         });
     }
     Ok(())
+}
+
+fn check_remote_pit_limit(engine: &SingleNodeEngine) -> QuorixResult<()> {
+    engine.remote_pit_contexts().sweep(Instant::now());
+    let max_open = engine.search_contexts().max_pit_contexts();
+    let active = engine
+        .search_contexts()
+        .active_pit_count()
+        .saturating_add(engine.remote_pit_contexts().len());
+    if active >= max_open {
+        return Err(QuorixError::RejectedExecution {
+            reason: format!(
+                "Trying to create too many point in time contexts. Must be less than or equal to: [{max_open}]."
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn check_secure_cursor_shape(engine: &SingleNodeEngine, cursor: &CrossId) -> QuorixResult<()> {
+    if engine.is_security_enforced() && (!cursor.r.is_empty() || cursor.cb.is_none()) {
+        return Err(QuorixError::Forbidden {
+            reason: "No user in reader context".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn remote_targets_from_streams(
+    engine: &SingleNodeEngine,
+    parts: &[ScrollStream],
+) -> QuorixResult<Vec<RemoteTarget>> {
+    let mut targets = Vec::with_capacity(parts.len());
+    for part in parts {
+        if part.is_local {
+            continue;
+        }
+        let cfg = engine.remote_clusters().get(&part.alias).ok_or_else(|| {
+            illegal(format!(
+                "no remote cluster configured with alias [{}]",
+                part.alias
+            ))
+        })?;
+        let patterns = if part.patterns.is_empty() {
+            vec!["*".to_owned()]
+        } else {
+            part.patterns.clone()
+        };
+        targets.push(RemoteTarget {
+            config: cfg,
+            patterns,
+        });
+    }
+    Ok(targets)
 }
 
 fn remote_targets_from_contexts(
@@ -521,7 +634,8 @@ where
     let keep_alive = params.get("scroll").cloned().unwrap_or_default();
     let keep_dur = parse_keep_alive_duration(&keep_alive)?;
     let total_clusters = split.remotes.len() + usize::from(split.has_local);
-    if total_clusters > 1 {
+    let security_on = engine.is_security_enforced();
+    if total_clusters > 1 || security_on {
         check_remote_scroll_limit(engine)?;
     }
 
@@ -678,7 +792,7 @@ where
         });
     }
 
-    // Single remote cluster passthrough (no local buffer required).
+    // Single remote cluster passthrough (no local buffer required when security is off).
     if total_clusters == 1
         && local_val.is_none()
         && let Some((target, mut val)) = remote_answers.pop()
@@ -698,18 +812,75 @@ where
             })?
             .to_owned();
         let shards = count_shards_total(&val);
-        let client_id = CrossId {
-            r: vec![RemoteContext {
-                a: target.config.alias.clone(),
-                c: remote_id,
-                i: target.patterns,
-                s: shards,
-            }],
-            tc: 1,
-            sc: 0,
-            ..CrossId::default()
-        }
-        .encode();
+        let client_id = if security_on {
+            let default_timeout = engine
+                .default_search_timeout()
+                .unwrap_or(super::DEFAULT_TIMEOUT);
+            let state = Arc::new(Mutex::new(RemoteScrollState {
+                passthrough: true,
+                parts: vec![ScrollStream {
+                    is_local: false,
+                    alias: target.config.alias.clone(),
+                    patterns: target.patterns,
+                    scroll_id: Some(remote_id),
+                    skip_unavailable: target.config.skip_unavailable,
+                    shards,
+                    buffer: VecDeque::new(),
+                    exhausted: false,
+                    failed: false,
+                }],
+                sort_keys: Vec::new(),
+                size: 0,
+                total_hits: Value::Null,
+                max_score: None,
+                shards_total: shards,
+                shards_skipped: 0,
+                shards_failed: 0,
+                failures: Vec::new(),
+                keep_alive: keep_alive.clone(),
+                timeout: default_timeout,
+            }));
+            let max_open = engine.search_contexts().max_open_scroll_contexts();
+            let already_open = engine.search_contexts().active_scroll_count();
+            let cb = match engine.remote_scroll_contexts().open_with_limit(
+                owner_for(sec),
+                keep_dur,
+                Instant::now(),
+                already_open,
+                max_open,
+                |limit| {
+                    format!(
+                        "Trying to create too many scroll contexts. Must be less than or equal to: [{limit}]. This limit can be set by changing the [search.max_open_scroll_context] setting."
+                    )
+                },
+                state,
+            ) {
+                Ok(id) => id,
+                Err(err) => {
+                    guard.cleanup_now().await;
+                    return Err(err);
+                }
+            };
+            CrossId {
+                cn: coordinator_node.map(str::to_owned),
+                cb: Some(cb),
+                ..CrossId::default()
+            }
+            .encode()
+        } else {
+            CrossId {
+                r: vec![RemoteContext {
+                    a: target.config.alias.clone(),
+                    c: remote_id,
+                    i: target.patterns,
+                    s: shards,
+                }],
+                tc: 1,
+                sc: 0,
+                ..CrossId::default()
+            }
+            .encode()
+        };
         if let Some(obj) = val.as_object_mut() {
             obj.insert("_scroll_id".to_owned(), json!(client_id));
             obj.insert("_clusters".to_owned(), clusters);
@@ -741,6 +912,7 @@ where
         parts.push(ScrollStream {
             is_local: true,
             alias: String::new(),
+            patterns: Vec::new(),
             scroll_id: sid,
             skip_unavailable: false,
             shards: local_shards,
@@ -778,6 +950,7 @@ where
         parts.push(ScrollStream {
             is_local: false,
             alias: target.config.alias,
+            patterns: target.patterns,
             scroll_id: Some(sid),
             skip_unavailable: target.config.skip_unavailable,
             shards,
@@ -836,6 +1009,7 @@ where
     // page 1!). Double-check: yes! Every non-exhausted cluster returned `window.size` hits on page 1.
 
     let state = Arc::new(Mutex::new(RemoteScrollState {
+        passthrough: false,
         parts,
         sort_keys: keys,
         size: window.size,
@@ -849,30 +1023,55 @@ where
         timeout: default_timeout,
     }));
 
-    let cb =
-        match engine
-            .remote_scroll_contexts()
-            .open(owner_for(sec), keep_dur, Instant::now(), state)
-        {
-            Ok(id) => id,
-            Err(err) => {
-                guard.cleanup_now().await;
-                return Err(err);
-            }
-        };
+    let own_local_scroll = local_ctx_id.as_deref().is_some_and(|id| {
+        !crate::cross_cursor::is_cross(id) && !crate::cross_cursor::has_node_prefix(id)
+    });
+    let max_open = engine.search_contexts().max_open_scroll_contexts();
+    let already_open = engine
+        .search_contexts()
+        .active_scroll_count()
+        .saturating_sub(usize::from(own_local_scroll));
+    let cb = match engine.remote_scroll_contexts().open_with_limit(
+        owner_for(sec),
+        keep_dur,
+        Instant::now(),
+        already_open,
+        max_open,
+        |limit| {
+            format!(
+                "Trying to create too many scroll contexts. Must be less than or equal to: [{limit}]. This limit can be set by changing the [search.max_open_scroll_context] setting."
+            )
+        },
+        state,
+    ) {
+        Ok(id) => id,
+        Err(err) => {
+            guard.cleanup_now().await;
+            return Err(err);
+        }
+    };
 
-    let client_id = CrossId {
-        r: remote_contexts,
-        lc: local_ctx_id,
-        le: split.local_expr.clone(),
-        ls: local_shards,
-        cn: coordinator_node.map(str::to_owned),
-        cb: Some(cb),
-        tc: total_clusters as u64,
-        sc: skipped_clusters as u64,
-        ..CrossId::default()
-    }
-    .encode();
+    let client_id = if security_on {
+        CrossId {
+            cn: coordinator_node.map(str::to_owned),
+            cb: Some(cb),
+            ..CrossId::default()
+        }
+        .encode()
+    } else {
+        CrossId {
+            r: remote_contexts,
+            lc: local_ctx_id,
+            le: split.local_expr.clone(),
+            ls: local_shards,
+            cn: coordinator_node.map(str::to_owned),
+            cb: Some(cb),
+            tc: total_clusters as u64,
+            sc: skipped_clusters as u64,
+            ..CrossId::default()
+        }
+        .encode()
+    };
 
     let mut out = json!({
         "_scroll_id": client_id,
@@ -945,8 +1144,7 @@ where
     F: Fn(String, Option<String>) -> Fut,
     Fut: Future<Output = QuorixResult<Vec<u8>>>,
 {
-    let targets = remote_targets_from_contexts(engine, &cursor.r)?;
-    authorize_remote_targets(sec, crate::access::SEARCH, &targets)?;
+    check_secure_cursor_shape(engine, cursor)?;
     let keep_dur = match keep_alive {
         Some(ka) => {
             check_scroll_keep_alive(engine, ka)?;
@@ -955,8 +1153,10 @@ where
         None => None,
     };
 
-    // Case 1: stateless single remote cluster passthrough.
+    // Case 1: stateless single remote cluster passthrough (only when security is disabled).
     if cursor.cb.is_none() {
+        let targets = remote_targets_from_contexts(engine, &cursor.r)?;
+        authorize_remote_targets(sec, crate::access::SEARCH, &targets)?;
         let rc = cursor.r.first().ok_or_else(|| context_missing(id))?;
         let cfg = engine
             .remote_clusters()
@@ -1036,18 +1236,136 @@ where
         }
     }
 
-    // Case 2: multi-cluster k-way merge buffer.
+    // Case 2: owner-checked coordinator record (secured single-remote passthrough or multi-cluster).
     let cb = cursor.cb.as_deref().ok_or_else(|| context_missing(id))?;
     let owner = owner_for(sec);
     let now = Instant::now();
+    let peek_arc = engine
+        .remote_scroll_contexts()
+        .get_checked_auth(cb, owner, None, now, "scroll")?;
+    {
+        let state = peek_arc.lock().await;
+        let targets = remote_targets_from_streams(engine, &state.parts)?;
+        authorize_remote_targets(sec, crate::access::SEARCH, &targets)?;
+    }
     let state_arc = match keep_dur {
-        Some(dur) => engine
+        Some(dur) => {
+            engine
+                .remote_scroll_contexts()
+                .get_checked_auth(cb, owner, Some(dur), now, "scroll")?
+        }
+        None => engine
             .remote_scroll_contexts()
-            .get_checked(cb, owner, dur, now)?,
-        None => engine.remote_scroll_contexts().take(cb, owner, now)?,
+            .take_checked_auth(cb, owner, now, "scroll")?,
     };
 
     let mut state = state_arc.lock().await;
+    if state.passthrough {
+        let Some(part) = state.parts.first_mut() else {
+            return Err(context_missing(id));
+        };
+        let alias = part.alias.clone();
+        let shards = part.shards;
+        let skip_unavailable = part.skip_unavailable;
+        let remote_id = part.scroll_id.clone().ok_or_else(|| context_missing(id))?;
+        let cfg = engine
+            .remote_clusters()
+            .get(&alias)
+            .ok_or_else(|| context_missing(id))?;
+        let mut req_body = json!({ "scroll_id": remote_id });
+        if let Some(ka) = keep_alive {
+            req_body["scroll"] = json!(ka);
+            state.keep_alive = ka.to_owned();
+        }
+        let body_bytes = serde_json::to_vec(&req_body).unwrap_or_default();
+        let (connect_timeout, socket_timeout) =
+            resolve_timeouts(engine, &BTreeMap::new(), None, &cfg);
+        let budget = AtomicUsize::new(engine.remote_cluster_runtime().max_response_bytes());
+        return match call_remote_json_for_cursor(
+            engine.remote_clusters(),
+            engine.remote_cluster_runtime(),
+            &cfg,
+            "POST",
+            "/_search/scroll",
+            Some(&body_bytes),
+            connect_timeout,
+            socket_timeout,
+            &budget,
+        )
+        .await
+        {
+            Ok(mut val) => {
+                prefix_search_response(&alias, &mut val);
+                if let Some(obj) = val.as_object_mut() {
+                    obj.remove("_clusters");
+                    if keep_alive.is_some() {
+                        let next_id = obj
+                            .get("_scroll_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or(&remote_id)
+                            .to_owned();
+                        state.parts[0].scroll_id = Some(next_id);
+                        obj.insert("_scroll_id".to_owned(), json!(id));
+                    } else {
+                        state.parts[0].scroll_id = None;
+                        obj.remove("_scroll_id");
+                    }
+                }
+                serde_json::to_vec(&val).map_err(|err| QuorixError::Internal {
+                    reason: format!("failed to serialize scroll page: {err}"),
+                    caused_by: None,
+                })
+            }
+            Err(err) if skip_unavailable && err.is_unavailable() => {
+                let err_val = err.into_error();
+                let mut out = json!({
+                    "took": 0,
+                    "timed_out": false,
+                    "_shards": {
+                        "total": shards,
+                        "successful": 0,
+                        "skipped": 0,
+                        "failed": shards,
+                        "failures": [shard_failure_json(&alias, &err_val)],
+                    },
+                    "hits": {
+                        "total": {"value": 0, "relation": "eq"},
+                        "max_score": null,
+                        "hits": []
+                    }
+                });
+                if keep_alive.is_some() {
+                    out["_scroll_id"] = json!(id);
+                }
+                serde_json::to_vec(&out).map_err(|err| QuorixError::Internal {
+                    reason: format!("failed to serialize skipped scroll page: {err}"),
+                    caused_by: None,
+                })
+            }
+            Err(err) if err.is_not_found() => {
+                if keep_dur.is_some() {
+                    let _ = engine.remote_scroll_contexts().take_checked_auth(
+                        cb,
+                        owner,
+                        Instant::now(),
+                        "scroll",
+                    );
+                }
+                Err(context_missing(id))
+            }
+            Err(err) => {
+                if keep_dur.is_some() {
+                    let _ = engine.remote_scroll_contexts().take_checked_auth(
+                        cb,
+                        owner,
+                        Instant::now(),
+                        "scroll",
+                    );
+                }
+                Err(err.into_error())
+            }
+        };
+    }
     if let Some(ka) = keep_alive {
         state.keep_alive = ka.to_owned();
     }
@@ -1301,7 +1619,7 @@ where
 /// Returns `(succeeded, num_freed, saw_missing)`.
 pub async fn clear_remote_scroll_with_local<F, Fut>(
     engine: &Arc<SingleNodeEngine>,
-    _id: &str,
+    id: &str,
     cursor: &CrossId,
     sec: &SecurityContext,
     local_clear_fn: F,
@@ -1310,36 +1628,71 @@ where
     F: FnOnce(String) -> Fut,
     Fut: Future<Output = (bool, u64, bool)>,
 {
-    let targets = remote_targets_from_contexts(engine, &cursor.r)?;
-    authorize_remote_targets(sec, crate::access::SEARCH, &targets)?;
-
-    let (remotes, local_id) = if let Some(cb) = cursor.cb.as_deref() {
-        match engine
+    check_secure_cursor_shape(engine, cursor)?;
+    let (remotes, local_id) = if engine.is_security_enforced() {
+        let cb = cursor.cb.as_deref().ok_or_else(|| context_missing(id))?;
+        let owner = owner_for(sec);
+        let now = Instant::now();
+        let peek_arc = match engine
             .remote_scroll_contexts()
-            .take(cb, owner_for(sec), Instant::now())
+            .get_checked_auth(cb, owner, None, now, "scroll")
         {
-            Ok(state_arc) => {
-                let mut state = state_arc.lock().await;
-                let remotes = state.open_remote_ids();
-                let local = state.open_local_id();
-                for part in &mut state.parts {
-                    part.scroll_id = None;
-                }
-                (remotes, local)
-            }
-            Err(_) => {
-                return Ok((true, 0, true));
-            }
+            Ok(arc) => arc,
+            Err(QuorixError::ResourceNotFound { .. }) => return Ok((true, 0, true)),
+            Err(err) => return Err(err),
+        };
+        {
+            let state = peek_arc.lock().await;
+            let targets = remote_targets_from_streams(engine, &state.parts)?;
+            authorize_remote_targets(sec, crate::access::SEARCH, &targets)?;
         }
+        let state_arc = match engine
+            .remote_scroll_contexts()
+            .take_checked_auth(cb, owner, now, "scroll")
+        {
+            Ok(arc) => arc,
+            Err(QuorixError::ResourceNotFound { .. }) => return Ok((true, 0, true)),
+            Err(err) => return Err(err),
+        };
+        let mut state = state_arc.lock().await;
+        let remotes = state.open_remote_ids();
+        let local = state.open_local_id();
+        for part in &mut state.parts {
+            part.scroll_id = None;
+        }
+        (remotes, local)
     } else {
-        (
-            cursor
-                .r
-                .iter()
-                .map(|r| (r.a.clone(), r.c.clone()))
-                .collect(),
-            cursor.lc.clone(),
-        )
+        let targets = remote_targets_from_contexts(engine, &cursor.r)?;
+        authorize_remote_targets(sec, crate::access::SEARCH, &targets)?;
+
+        if let Some(cb) = cursor.cb.as_deref() {
+            match engine
+                .remote_scroll_contexts()
+                .take(cb, owner_for(sec), Instant::now())
+            {
+                Ok(state_arc) => {
+                    let mut state = state_arc.lock().await;
+                    let remotes = state.open_remote_ids();
+                    let local = state.open_local_id();
+                    for part in &mut state.parts {
+                        part.scroll_id = None;
+                    }
+                    (remotes, local)
+                }
+                Err(_) => {
+                    return Ok((true, 0, true));
+                }
+            }
+        } else {
+            (
+                cursor
+                    .r
+                    .iter()
+                    .map(|r| (r.a.clone(), r.c.clone()))
+                    .collect(),
+                cursor.lc.clone(),
+            )
+        }
     };
 
     let mut set = JoinSet::new();
@@ -1392,6 +1745,36 @@ where
     F: FnOnce(Option<String>, Vec<u8>, BTreeMap<String, String>) -> Fut,
     Fut: Future<Output = QuorixResult<Vec<u8>>>,
 {
+    execute_create_pit_with_options(
+        engine,
+        split,
+        body,
+        params,
+        sec,
+        None,
+        local_fn,
+        local_clear,
+    )
+    .await
+}
+
+/// Same as [`execute_create_pit_with_local`] with an explicit coordinating node ID (`cn`) for
+/// multi-node owner record lookup when security is enforced.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_create_pit_with_options<F, Fut>(
+    engine: &Arc<SingleNodeEngine>,
+    split: &super::SplitTargets,
+    body: &[u8],
+    params: &BTreeMap<String, String>,
+    sec: &SecurityContext,
+    coordinator_node: Option<&str>,
+    local_fn: F,
+    local_clear: Option<LocalClearFn>,
+) -> QuorixResult<Vec<u8>>
+where
+    F: FnOnce(Option<String>, Vec<u8>, BTreeMap<String, String>) -> Fut,
+    Fut: Future<Output = QuorixResult<Vec<u8>>>,
+{
     authorize_remote_targets(
         sec,
         "indices:data/read/point_in_time/create",
@@ -1420,6 +1803,11 @@ where
             reason: "Validation Failed: 1: keep alive not specified;".to_owned(),
         })?;
     check_pit_keep_alive(engine, &keep_alive)?;
+    let keep_dur = parse_keep_alive_duration(&keep_alive)?;
+    let security_on = engine.is_security_enforced();
+    if security_on {
+        check_remote_pit_limit(engine)?;
+    }
 
     let allow_partial = params
         .get("allow_partial_pit_creation")
@@ -1620,16 +2008,61 @@ where
     }
 
     let total_clusters = split.remotes.len() + usize::from(split.has_local);
-    let client_id = CrossId {
-        r: remote_contexts,
-        lc: local_pit_id,
-        le: split.local_expr.clone(),
-        ls: local_shards,
-        tc: total_clusters as u64,
-        sc: skipped_clusters as u64,
-        ..CrossId::default()
-    }
-    .encode();
+    let client_id = if security_on {
+        let own_local_pit = local_pit_id.as_deref().is_some_and(|id| {
+            !crate::cross_cursor::is_cross(id) && !crate::cross_cursor::has_node_prefix(id)
+        });
+        let state = RemotePitState {
+            remotes: remote_contexts,
+            local_id: local_pit_id,
+            local_expr: split.local_expr.clone(),
+            local_shards,
+            total_clusters: total_clusters as u64,
+            skipped_clusters: skipped_clusters as u64,
+            keep_alive: keep_dur,
+        };
+        let max_open = engine.search_contexts().max_pit_contexts();
+        let already_open = engine
+            .search_contexts()
+            .active_pit_count()
+            .saturating_sub(usize::from(own_local_pit));
+        let cb = match engine.remote_pit_contexts().open_with_limit(
+            owner_for(sec),
+            keep_dur,
+            Instant::now(),
+            already_open,
+            max_open,
+            |limit| {
+                format!(
+                    "Trying to create too many point in time contexts. Must be less than or equal to: [{limit}]."
+                )
+            },
+            state,
+        ) {
+            Ok(id) => id,
+            Err(err) => {
+                guard.cleanup_now().await;
+                return Err(err);
+            }
+        };
+        CrossId {
+            cn: coordinator_node.map(str::to_owned),
+            cb: Some(cb),
+            ..CrossId::default()
+        }
+        .encode()
+    } else {
+        CrossId {
+            r: remote_contexts,
+            lc: local_pit_id,
+            le: split.local_expr.clone(),
+            ls: local_shards,
+            tc: total_clusters as u64,
+            sc: skipped_clusters as u64,
+            ..CrossId::default()
+        }
+        .encode()
+    };
 
     if creation_time == u64::MAX {
         creation_time = super::now_unix_ms();
@@ -1669,7 +2102,31 @@ where
     F: Fn(Vec<u8>, BTreeMap<String, String>) -> Fut + Clone + Send + Sync + 'static,
     Fut: Future<Output = QuorixResult<Vec<u8>>> + Send + 'static,
 {
-    let targets = remote_targets_from_contexts(engine, &cursor.r)?;
+    check_secure_cursor_shape(engine, cursor)?;
+    let stored_cursor;
+    let effective_cursor = if engine.is_security_enforced() {
+        let cb = cursor.cb.as_deref().ok_or_else(|| context_missing(id))?;
+        let state = engine.remote_pit_contexts().get_checked_auth(
+            cb,
+            owner_for(sec),
+            None,
+            Instant::now(),
+            "pit",
+        )?;
+        stored_cursor = CrossId {
+            r: state.remotes,
+            lc: state.local_id,
+            le: state.local_expr,
+            ls: state.local_shards,
+            tc: state.total_clusters,
+            sc: state.skipped_clusters,
+            ..CrossId::default()
+        };
+        &stored_cursor
+    } else {
+        cursor
+    };
+    let targets = remote_targets_from_contexts(engine, &effective_cursor.r)?;
     authorize_remote_targets(sec, crate::access::SEARCH, &targets)?;
     let parsed_body: Value = if body.trim_ascii().is_empty() {
         json!({})
@@ -1682,10 +2139,34 @@ where
         })?
     };
 
-    let has_local = cursor.lc.is_some();
-    let total_clusters = cursor.r.len() + usize::from(has_local);
+    let has_local = effective_cursor.lc.is_some();
+    let total_clusters = effective_cursor.r.len() + usize::from(has_local);
     let validated_collapse =
         validate_remote_search_body(engine, expr, body, &parsed_body, params, total_clusters)?;
+
+    if engine.is_security_enforced()
+        && let Some(cb) = cursor.cb.as_deref()
+    {
+        let override_dur = match parsed_body
+            .pointer("/pit/keep_alive")
+            .and_then(Value::as_str)
+        {
+            Some(ka) => Some(parse_keep_alive_duration(ka)?),
+            None => None,
+        };
+        engine.remote_pit_contexts().update_checked_auth(
+            cb,
+            owner_for(sec),
+            Instant::now(),
+            "pit",
+            |st| {
+                if let Some(d) = override_dur {
+                    st.keep_alive = st.keep_alive.max(d);
+                }
+                Some(st.keep_alive)
+            },
+        )?;
+    }
 
     let pit_obj = parsed_body.get("pit").cloned().unwrap_or_else(|| json!({}));
     let original_query = encode_query_params(params, &[]);
@@ -1733,7 +2214,7 @@ where
     let (mut val, skipped_clusters) = run_pit_round(
         engine,
         id,
-        cursor,
+        effective_cursor,
         &targets,
         &pit_obj,
         &merge_spec,
@@ -1762,7 +2243,7 @@ where
         expand_pit_collapse_inner_hits(
             engine,
             id,
-            cursor,
+            effective_cursor,
             &targets,
             &pit_obj,
             &collapse.spec.field,
@@ -1912,6 +2393,7 @@ where
 /// Deletes a cross-cluster PIT across all remote clusters and the local cluster.
 pub async fn delete_remote_pit_with_local<F, Fut>(
     engine: &Arc<SingleNodeEngine>,
+    id: &str,
     cursor: &CrossId,
     sec: &SecurityContext,
     local_delete_fn: F,
@@ -1920,11 +2402,38 @@ where
     F: FnOnce(String) -> Fut,
     Fut: Future<Output = bool>,
 {
-    let targets = remote_targets_from_contexts(engine, &cursor.r)?;
-    authorize_remote_targets(sec, "indices:data/read/point_in_time/delete", &targets)?;
+    check_secure_cursor_shape(engine, cursor)?;
+    let (remotes, local_id) = if engine.is_security_enforced() {
+        let cb = cursor.cb.as_deref().ok_or_else(|| context_missing(id))?;
+        let owner = owner_for(sec);
+        let now = Instant::now();
+        let state = match engine
+            .remote_pit_contexts()
+            .get_checked_auth(cb, owner, None, now, "pit")
+        {
+            Ok(state) => state,
+            Err(QuorixError::ResourceNotFound { .. }) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        let targets = remote_targets_from_contexts(engine, &state.remotes)?;
+        authorize_remote_targets(sec, "indices:data/read/point_in_time/delete", &targets)?;
+        let taken = match engine
+            .remote_pit_contexts()
+            .take_checked_auth(cb, owner, now, "pit")
+        {
+            Ok(state) => state,
+            Err(QuorixError::ResourceNotFound { .. }) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        (taken.remotes, taken.local_id)
+    } else {
+        let targets = remote_targets_from_contexts(engine, &cursor.r)?;
+        authorize_remote_targets(sec, "indices:data/read/point_in_time/delete", &targets)?;
+        (cursor.r.clone(), cursor.lc.clone())
+    };
 
     let mut set = JoinSet::new();
-    for rc in cursor.r.clone() {
+    for rc in remotes {
         let eng = Arc::clone(engine);
         set.spawn(async move {
             let Some(cfg) = eng.remote_clusters().get(&rc.a) else {
@@ -1938,7 +2447,7 @@ where
     }
 
     let mut ok = true;
-    if let Some(local_id) = cursor.lc.clone() {
+    if let Some(local_id) = local_id {
         ok &= local_delete_fn(local_id).await;
     }
     while let Some(joined) = set.join_next().await {

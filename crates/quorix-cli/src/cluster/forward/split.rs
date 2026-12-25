@@ -2383,6 +2383,17 @@ async fn call_local_kind(
                 .await
                 .map_err(|err| call_error(&err))?;
             if (200..300).contains(&answer.status) {
+                if kind == Kind::Search
+                    && fwd_params.contains_key("scroll")
+                    && let Ok(text) = std::str::from_utf8(&answer.body)
+                    && let Some(prefixed) = super::cursor_ids::prefix_answer(
+                        text,
+                        super::cursor_ids::IdKind::Scroll,
+                        &node,
+                    )
+                {
+                    return Ok(prefixed.into_bytes());
+                }
                 Ok(answer.body.to_vec())
             } else {
                 let value: Value = serde_json::from_slice(&answer.body).unwrap_or_else(|_| {

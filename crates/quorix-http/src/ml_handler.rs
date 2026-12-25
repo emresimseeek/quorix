@@ -308,13 +308,23 @@ impl MlHttpState {
             .swap(false, Ordering::AcqRel)
     }
 
-    /// Returns `true` if any stored connector contains envelope-encrypted credentials.
+    /// Returns `true` if any stored connector or inline model connector contains
+    /// envelope-encrypted credentials.
     #[must_use]
     pub fn has_encrypted_connectors(&self) -> bool {
-        self.connectors
+        let standalone = self
+            .connectors
             .read()
             .ok()
-            .is_some_and(|g| g.values().any(|v| v.get("encrypted_credentials").is_some()))
+            .is_some_and(|g| g.values().any(|v| v.get("encrypted_credentials").is_some()));
+        standalone
+            || self.models.read().ok().is_some_and(|g| {
+                g.values().any(|m| {
+                    m.get("connector")
+                        .and_then(|c| c.get("encrypted_credentials"))
+                        .is_some()
+                })
+            })
     }
 
     /// Writes the state through `persist` when it changed since the last durable write; on
@@ -436,6 +446,17 @@ fn redact_connector(value: &Value) -> Value {
         obj.remove("credential");
         obj.remove("encrypted_credentials");
         obj.remove("legacy_credential_dropped");
+    }
+    cloned
+}
+
+fn redact_model(value: &Value) -> Value {
+    let mut cloned = value.clone();
+    if let Some(obj) = cloned.as_object_mut()
+        && let Some(conn) = obj.get("connector").filter(|v| v.is_object())
+    {
+        let redacted = redact_connector(conn);
+        obj.insert("connector".to_owned(), redacted);
     }
     cloned
 }
@@ -1141,6 +1162,7 @@ fn handle_ml(
             let mut stored = body;
             if let Some(obj) = stored.as_object_mut() {
                 obj.remove("credential");
+                crate::ml_runtime::write_normalized_client_config(obj, &config)?;
                 obj.insert("encrypted_credentials".to_owned(), encrypted_json);
                 obj.insert("connector_id".to_owned(), json!(cid));
                 obj.insert("owner".to_owned(), json!(sec.principal.username));
@@ -1247,6 +1269,9 @@ fn handle_ml(
             let config = crate::ml_runtime::parse_connector_config(&candidate)?;
             let policy = engine.ml_runtime().ssrf_policy();
             crate::ml_runtime::validate_connector_urls(&config, &policy)?;
+            if let Some(dst) = candidate.as_object_mut() {
+                crate::ml_runtime::write_normalized_client_config(dst, &config)?;
+            }
             if has_new_cred {
                 check_cluster_supports_encrypted_credentials(engine)?;
                 let plaintext_creds = crate::ml_runtime::parse_connector_credentials(&body)?;
@@ -1311,6 +1336,8 @@ fn handle_ml(
                 });
             }
             guard.remove(cid);
+            drop(guard);
+            engine.ml_runtime().client().remove_connector_limit(cid);
             ok_json_value(StatusCode::OK, json!({ "_id": cid, "result": "deleted" }))
         }
 
@@ -1353,8 +1380,70 @@ fn handle_ml(
                     ),
                 });
             }
+            let has_connector_id = body
+                .get("connector_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            let inline_connector_input = match body.get("connector") {
+                None | Some(Value::Null) => None,
+                Some(raw) => {
+                    if !raw.is_object() {
+                        return Err(QuorixError::Typed {
+                            status: 400,
+                            error_type: "parsing_exception".to_owned(),
+                            reason: "Failed to parse object: expected object for [connector]"
+                                .to_owned(),
+                            caused_by: None,
+                        });
+                    }
+                    if has_connector_id {
+                        return Err(QuorixError::IllegalArgument {
+                            reason: "Cannot specify both [connector_id] and [connector]".to_owned(),
+                        });
+                    }
+                    if raw.get("encrypted_credentials").is_some() {
+                        return Err(QuorixError::IllegalArgument {
+                            reason: "field [encrypted_credentials] is reserved and cannot be supplied by clients".to_owned(),
+                        });
+                    }
+                    check_cluster_supports_encrypted_credentials(engine)?;
+                    let plaintext_creds = crate::ml_runtime::parse_connector_credentials(raw)?;
+                    let config = crate::ml_runtime::parse_connector_config(raw)?;
+                    let policy = engine.ml_runtime().ssrf_policy();
+                    crate::ml_runtime::validate_connector_urls(&config, &policy)?;
+                    Some((raw.clone(), plaintext_creds, config))
+                }
+            };
             let mid = state.next_id("model");
             let now = now_ms();
+            let stored_inline_connector = match inline_connector_input {
+                Some((mut inline_raw, plaintext_creds, config)) => {
+                    let inline_id = format!("{mid}::inline");
+                    let encrypted = crate::ml_runtime::seal_connector_credentials(
+                        &inline_id,
+                        &plaintext_creds,
+                        engine.ml_runtime(),
+                        1,
+                    )?;
+                    let encrypted_json =
+                        serde_json::to_value(&encrypted).map_err(|err| QuorixError::Internal {
+                            reason: format!(
+                                "failed to serialize encrypted connector credentials: {err}"
+                            ),
+                            caused_by: None,
+                        })?;
+                    if let Some(obj) = inline_raw.as_object_mut() {
+                        obj.remove("credential");
+                        crate::ml_runtime::write_normalized_client_config(obj, &config)?;
+                        obj.insert("encrypted_credentials".to_owned(), encrypted_json);
+                        obj.insert("owner".to_owned(), json!(sec.principal.username));
+                        obj.insert("created_time".to_owned(), json!(now));
+                        obj.insert("last_updated_time".to_owned(), json!(now));
+                    }
+                    Some(inline_raw)
+                }
+                None => None,
+            };
             let algo = body
                 .get("function_name")
                 .or_else(|| body.get("algorithm"))
@@ -1368,7 +1457,7 @@ fn handle_ml(
             } else {
                 ("REGISTERED", json!([]))
             };
-            let model = json!({
+            let mut model = json!({
                 "model_id": mid,
                 "name": body.get("name").and_then(Value::as_str).unwrap_or("unnamed-model"),
                 "model_group_id": body.get("model_group_id").cloned().unwrap_or(Value::Null),
@@ -1385,6 +1474,11 @@ fn handle_ml(
                 "created_time": now,
                 "last_updated_time": now
             });
+            if let Some(inline_conn) = stored_inline_connector
+                && let Some(obj) = model.as_object_mut()
+            {
+                obj.insert("connector".to_owned(), inline_conn);
+            }
             if let Ok(mut g) = state.models.write() {
                 g.insert(mid.clone(), model);
             }
@@ -1411,7 +1505,7 @@ fn handle_ml(
                 .map(|g| {
                     g.values()
                         .filter(|m| is_model_accessible(state, m, &sec))
-                        .cloned()
+                        .map(redact_model)
                         .collect()
                 })
                 .unwrap_or_default();
@@ -1431,7 +1525,7 @@ fn handle_ml(
                     caused_by: None,
                 })?;
             check_model_access(state, mid, &model, &sec)?;
-            ok_json_value(StatusCode::OK, model)
+            ok_json_value(StatusCode::OK, redact_model(&model))
         }
         "ml.update_model.0" => {
             let mid = param(ctx, "model_id");
@@ -1467,6 +1561,11 @@ fn handle_ml(
                         "User [name={}] cannot attach connector [{cid}] to model [{mid}]",
                         sec.principal.username
                     ),
+                });
+            }
+            if body.get("connector").is_some() || body.get("encrypted_credentials").is_some() {
+                return Err(QuorixError::IllegalArgument {
+                    reason: "Updating inline connector on a model is not supported; use a standalone connector instead".to_owned(),
                 });
             }
             let current = state
@@ -1508,6 +1607,11 @@ fn handle_ml(
                 caused_by: None,
             })?;
             guard.remove(mid).ok_or_else(|| not_found("model", mid))?;
+            drop(guard);
+            engine
+                .ml_runtime()
+                .client()
+                .remove_connector_limit(&format!("{mid}::inline"));
             ok_json_value(StatusCode::OK, json!({ "_id": mid, "result": "deleted" }))
         }
         "ml.deploy_model.0" | "ml.load_model.0" => {

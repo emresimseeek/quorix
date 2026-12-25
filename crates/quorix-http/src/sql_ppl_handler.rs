@@ -1108,6 +1108,17 @@ fn datasource_name_param(ctx: &HttpRequestContext) -> QuorixResult<&str> {
 
 fn op_datasource_get(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
     let name = datasource_name_param(ctx)?;
+    if let Some((_, err)) = engine
+        .unreadable_datasources
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(name)
+    {
+        return Err(QuorixError::StorageCorruption {
+            reason: format!("query datasource [{name}] cannot be read by this version: {err}"),
+            caused_by: None,
+        });
+    }
     let Some(record) = engine.sql_ppl_service.datasources.get(name) else {
         return Err(QuorixError::ResourceNotFound {
             resource_type: "datasource".to_owned(),
@@ -1146,7 +1157,13 @@ fn op_datasource_update(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> 
 
 fn op_datasource_delete(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
     let name = datasource_name_param(ctx)?;
-    if !engine.sql_ppl_service.datasources.delete(name) {
+    let removed_unreadable = engine
+        .unreadable_datasources
+        .write()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(name)
+        .is_some();
+    if !engine.sql_ppl_service.datasources.delete(name) && !removed_unreadable {
         return Err(QuorixError::ResourceNotFound {
             resource_type: "datasource".to_owned(),
             resource_id: name.to_owned(),

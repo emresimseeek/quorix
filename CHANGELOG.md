@@ -9,8 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.0.8] - 2026-12-26
 
-Nodes can be updated one after the other, and a cluster can go back to 1.0.7. A connector with a credential that was entered
-in 1.0.8 has to be entered again after going back.
+Nodes can be updated one after the other, and a cluster can go back to 1.0.7. Before going back, search pipelines of a kind
+that 1.0.7 does not know have to be deleted; [deploy/README.md](deploy/README.md) names them under "Back to 1.0.7". A node
+with 1.0.8 starts although it cannot read a pipeline, script, model or policy of a newer version.
 
 ### Added
 
@@ -26,7 +27,8 @@ in 1.0.8 has to be entered again after going back.
   `_plugins/_ml/models/{id}/_predict` send the text to the endpoint of the connector and work with its answer. The built-in
   `connector.pre_process.*` and `connector.post_process.*` functions and Painless scripts are supported.
   - The credentials of a connector are stored encrypted. A single node makes its key file by itself. In a cluster every node
-    needs the same key (`plugins.ml_commons.keystore_path` or `QUORIX_ML_MASTER_KEY`), and every node has to run 1.0.8;
+    needs the same key (`plugins.ml_commons.keystore_path`, `QUORIX_ML_MASTER_KEY` or `ml.masterKeySecret` of the Helm
+    chart), and every node has to run 1.0.8;
     before that, a connector with a credential is refused. A credential that was entered in an older version has to be
     entered again.
   - `plugins.ml_commons.trusted_connector_endpoints_regex` and `plugins.ml_commons.connector.private_ip_enabled` have the
@@ -47,6 +49,7 @@ in 1.0.8 has to be entered again after going back.
 
 ### Fixed
 
+- ML connectors now parse, validate, store, return, and apply `client_config` (`max_connection`, `connection_timeout`, `read_timeout`, `retry_backoff_millis`, `retry_timeout_seconds`, `max_retry_times`, `retry_backoff_policy`, and per-connector `skip_ssl_verification`), including inline connectors on `models/_register`; unsupported `mutual_tls_enabled: true` and `keystore_type` are rejected with HTTP 400 ([#130](https://github.com/emresimseeek/quorix/issues/130)).
 - ISM, Snapshot Management, Rollup, Transform, and Notifications REST responses now match OpenSearch 3.10.1 shapes and errors:
   - `PUT /_plugins/_ism/policies/{id}` returns the double-nested `"policy": {"policy": ...}` envelope and echoes the requested `schema_version` (defaulting to `1` on `PUT` and `31` on `GET`/list), empty `ism_template` serializes as `null`, `7d`/`14d` durations no longer collapse to weeks, list entries omit `_version` and support `size`/`from`/`sortField`/`sortOrder`/`queryString`, `DELETE` rejects unrecognized query parameters and returns the full config-index delete envelope, policy validation/JSON/conflict errors match OpenSearch types and messages, and `/_plugins/_ism/{add,remove,change_policy,retry,explain}` match missing-parameter/missing-policy/missing-index errors, `index_uuid` on failures, and `validate_action`/`show_policy` options.
   - Legacy `/_opendistro/_ism/*` and `/_opendistro/_rollup/*` routes now reach plugin handlers instead of being intercepted by the SQL/PPL legacy check.

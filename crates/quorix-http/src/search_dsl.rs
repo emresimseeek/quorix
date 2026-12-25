@@ -2638,6 +2638,27 @@ fn names_a_stored_script(body: &[u8]) -> bool {
     body.windows(4).any(|w| w == b"\"id\"") && body.windows(7).any(|w| w == b"script\"")
 }
 
+/// Rewrites stored-script references in `body` using `engine`, failing if a referenced script
+/// was kept raw because this version cannot read it.
+pub(crate) fn rewrite_stored_scripts(
+    engine: &crate::engine::SingleNodeEngine,
+    body: &[u8],
+) -> QuorixResult<Option<Vec<u8>>> {
+    let err_slot = std::cell::RefCell::new(None);
+    let rewritten =
+        rewrite_stored_scripts_in_body(body, &|id| match engine.try_get_stored_script(id) {
+            Ok(record) => record.map(|r| (r.lang, r.source)),
+            Err(err) => {
+                err_slot.borrow_mut().get_or_insert(err);
+                None
+            }
+        })?;
+    if let Some(err) = err_slot.into_inner() {
+        return Err(err);
+    }
+    Ok(rewritten)
+}
+
 /// Rewrites stored-script `{"id": "...", "params": {...}}` objects in a search request body
 /// into inline `{"source": "...", "lang": "...", "params": {...}}` specs so the query/script
 /// engines can compile them.

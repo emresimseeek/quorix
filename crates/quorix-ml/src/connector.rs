@@ -89,6 +89,303 @@ pub struct ConnectorAction {
     pub post_process_function: Option<String>,
 }
 
+/// Retry backoff strategy matching OpenSearch `RetryBackoffPolicy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetryBackoffPolicy {
+    /// Fixed delay equal to `retry_backoff_millis`.
+    #[default]
+    Constant,
+    /// Exponential backoff with equal jitter capped at `retry_timeout_seconds`.
+    ExponentialEqualJitter,
+    /// Exponential backoff with full jitter capped at `i32::MAX` milliseconds.
+    ExponentialFullJitter,
+}
+
+impl RetryBackoffPolicy {
+    /// Returns the lowercase wire name used in OpenSearch responses.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Constant => "constant",
+            Self::ExponentialEqualJitter => "exponential_equal_jitter",
+            Self::ExponentialFullJitter => "exponential_full_jitter",
+        }
+    }
+
+    /// Parses a policy name case-insensitively, matching OpenSearch `RetryBackoffPolicy.from`.
+    pub fn parse_str(value: &str) -> QuorixResult<Self> {
+        match value.to_ascii_uppercase().as_str() {
+            "CONSTANT" => Ok(Self::Constant),
+            "EXPONENTIAL_EQUAL_JITTER" => Ok(Self::ExponentialEqualJitter),
+            "EXPONENTIAL_FULL_JITTER" => Ok(Self::ExponentialFullJitter),
+            _ => Err(QuorixError::IllegalArgument {
+                reason: "Unsupported retry backoff policy".to_owned(),
+            }),
+        }
+    }
+}
+
+/// Default `client_config.max_connection` in OpenSearch 3.10.1.
+pub const DEFAULT_MAX_CONNECTION: i32 = 30;
+/// Default `client_config.connection_timeout` (seconds) in OpenSearch 3.10.1.
+pub const DEFAULT_CONNECTION_TIMEOUT_SECS: i32 = 30;
+/// Default `client_config.read_timeout` (seconds) in OpenSearch 3.10.1.
+pub const DEFAULT_READ_TIMEOUT_SECS: i32 = 30;
+/// Default `client_config.retry_backoff_millis` in OpenSearch 3.10.1.
+pub const DEFAULT_RETRY_BACKOFF_MILLIS: i32 = 200;
+/// Default `client_config.retry_timeout_seconds` in OpenSearch 3.10.1.
+pub const DEFAULT_RETRY_TIMEOUT_SECONDS: i32 = 30;
+/// Default `client_config.max_retry_times` in OpenSearch 3.10.1 (`0` means one attempt total).
+pub const DEFAULT_MAX_RETRY_TIMES: i32 = 0;
+/// Default `client_config.retry_backoff_policy` in OpenSearch 3.10.1.
+pub const DEFAULT_RETRY_BACKOFF_POLICY: RetryBackoffPolicy = RetryBackoffPolicy::Constant;
+/// Default `client_config.skip_ssl_verification` in OpenSearch 3.10.1.
+pub const DEFAULT_SKIP_SSL_VERIFICATION: bool = false;
+/// Default `client_config.mutual_tls_enabled` in OpenSearch 3.10.1.
+pub const DEFAULT_MUTUAL_TLS_ENABLED: bool = false;
+
+const fn default_max_connection() -> i32 {
+    DEFAULT_MAX_CONNECTION
+}
+
+const fn default_connection_timeout() -> i32 {
+    DEFAULT_CONNECTION_TIMEOUT_SECS
+}
+
+const fn default_read_timeout() -> i32 {
+    DEFAULT_READ_TIMEOUT_SECS
+}
+
+const fn default_retry_backoff_millis() -> i32 {
+    DEFAULT_RETRY_BACKOFF_MILLIS
+}
+
+const fn default_retry_timeout_seconds() -> i32 {
+    DEFAULT_RETRY_TIMEOUT_SECONDS
+}
+
+const fn default_max_retry_times() -> i32 {
+    DEFAULT_MAX_RETRY_TIMES
+}
+
+/// Per-connector HTTP client, timeout, retry, and TLS configuration matching OpenSearch 3.10.1
+/// `ConnectorClientConfig`.
+///
+/// Field declaration order matches OpenSearch's `toXContent` output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectorClientConfig {
+    /// Maximum concurrent outbound requests for this connector (still bounded by node limit).
+    #[serde(default = "default_max_connection")]
+    pub max_connection: i32,
+    /// Connect and TLS handshake timeout in seconds.
+    #[serde(default = "default_connection_timeout")]
+    pub connection_timeout: i32,
+    /// Response read timeout in seconds.
+    #[serde(default = "default_read_timeout")]
+    pub read_timeout: i32,
+    /// Initial retry backoff delay in milliseconds.
+    #[serde(default = "default_retry_backoff_millis")]
+    pub retry_backoff_millis: i32,
+    /// Overall retry timeout budget in seconds from the start of the call.
+    #[serde(default = "default_retry_timeout_seconds")]
+    pub retry_timeout_seconds: i32,
+    /// Maximum retries after the first attempt (`0` = no retries, `-1` = retry until timeout).
+    #[serde(default = "default_max_retry_times")]
+    pub max_retry_times: i32,
+    /// Backoff delay strategy for retries.
+    #[serde(default)]
+    pub retry_backoff_policy: RetryBackoffPolicy,
+    /// Whether TLS certificate verification is disabled for this connector only.
+    #[serde(default)]
+    pub skip_ssl_verification: bool,
+    /// Whether mutual TLS is enabled (unsupported; setting `true` is rejected with HTTP 400).
+    #[serde(default)]
+    pub mutual_tls_enabled: bool,
+    /// Client keystore type (unsupported; non-null values are rejected with HTTP 400).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keystore_type: Option<String>,
+}
+
+impl Default for ConnectorClientConfig {
+    fn default() -> Self {
+        Self {
+            max_connection: DEFAULT_MAX_CONNECTION,
+            connection_timeout: DEFAULT_CONNECTION_TIMEOUT_SECS,
+            read_timeout: DEFAULT_READ_TIMEOUT_SECS,
+            retry_backoff_millis: DEFAULT_RETRY_BACKOFF_MILLIS,
+            retry_timeout_seconds: DEFAULT_RETRY_TIMEOUT_SECONDS,
+            max_retry_times: DEFAULT_MAX_RETRY_TIMES,
+            retry_backoff_policy: DEFAULT_RETRY_BACKOFF_POLICY,
+            skip_ssl_verification: DEFAULT_SKIP_SSL_VERIFICATION,
+            mutual_tls_enabled: DEFAULT_MUTUAL_TLS_ENABLED,
+            keystore_type: None,
+        }
+    }
+}
+
+impl ConnectorClientConfig {
+    /// Parses a REST `client_config` JSON value with OpenSearch 3.10.1 defaults and validation.
+    pub fn parse_value(value: &Value) -> QuorixResult<Self> {
+        let Some(map) = value.as_object() else {
+            let token = match value {
+                Value::Null => "VALUE_NULL",
+                Value::Bool(_) => "VALUE_BOOLEAN",
+                Value::Number(_) => "VALUE_NUMBER",
+                Value::String(_) => "VALUE_STRING",
+                Value::Array(_) => "START_ARRAY",
+                Value::Object(_) => "START_OBJECT",
+            };
+            return Err(QuorixError::Typed {
+                status: 400,
+                error_type: "parsing_exception".to_owned(),
+                reason: format!(
+                    "Failed to parse object: expecting token of type [START_OBJECT] but found [{token}]"
+                ),
+                caused_by: None,
+            });
+        };
+
+        let mut cfg = Self::default();
+        for (field, raw) in map {
+            match field.as_str() {
+                "max_connection" => cfg.max_connection = parse_client_i32(field, raw)?,
+                "connection_timeout" => cfg.connection_timeout = parse_client_i32(field, raw)?,
+                "read_timeout" => cfg.read_timeout = parse_client_i32(field, raw)?,
+                "retry_backoff_millis" => cfg.retry_backoff_millis = parse_client_i32(field, raw)?,
+                "retry_timeout_seconds" => {
+                    cfg.retry_timeout_seconds = parse_client_i32(field, raw)?;
+                }
+                "max_retry_times" => cfg.max_retry_times = parse_client_i32(field, raw)?,
+                "retry_backoff_policy" => {
+                    let text = raw.as_str().ok_or_else(|| QuorixError::IllegalArgument {
+                        reason: "Unsupported retry backoff policy".to_owned(),
+                    })?;
+                    cfg.retry_backoff_policy = RetryBackoffPolicy::parse_str(text)?;
+                }
+                "skip_ssl_verification" => cfg.skip_ssl_verification = parse_client_bool(raw)?,
+                "mutual_tls_enabled" => cfg.mutual_tls_enabled = parse_client_bool(raw)?,
+                "keystore_type" => match raw {
+                    Value::Null => cfg.keystore_type = None,
+                    Value::String(s) => cfg.keystore_type = Some(s.clone()),
+                    other => {
+                        return Err(QuorixError::IllegalArgument {
+                            reason: format!(
+                                "client_config.keystore_type must be a string or null, found [{other}]"
+                            ),
+                        });
+                    }
+                },
+                _ => {
+                    // Match OpenSearch ConnectorClientConfig.parse(): skip unknown fields.
+                }
+            }
+        }
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Validates supported options and numeric bounds for this client configuration.
+    pub fn validate(&self) -> QuorixResult<()> {
+        if self.mutual_tls_enabled {
+            return Err(QuorixError::IllegalArgument {
+                reason: "client_config.mutual_tls_enabled is not supported".to_owned(),
+            });
+        }
+        if self.keystore_type.is_some() {
+            return Err(QuorixError::IllegalArgument {
+                reason: "client_config.keystore_type is not supported because mutual TLS is not supported"
+                    .to_owned(),
+            });
+        }
+        if self.max_connection < 1 {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "client_config.max_connection must be >= 1, got {}",
+                    self.max_connection
+                ),
+            });
+        }
+        if self.connection_timeout < 1 {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "client_config.connection_timeout must be >= 1, got {}",
+                    self.connection_timeout
+                ),
+            });
+        }
+        if self.read_timeout < 1 {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "client_config.read_timeout must be >= 1, got {}",
+                    self.read_timeout
+                ),
+            });
+        }
+        if self.retry_backoff_millis < 1 {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "client_config.retry_backoff_millis must be >= 1, got {}",
+                    self.retry_backoff_millis
+                ),
+            });
+        }
+        if self.retry_timeout_seconds < 0 {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "client_config.retry_timeout_seconds must be >= 0, got {}",
+                    self.retry_timeout_seconds
+                ),
+            });
+        }
+        if self.max_retry_times < -1 {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "client_config.max_retry_times must be >= -1, got {}",
+                    self.max_retry_times
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+fn parse_client_i32(field: &str, raw: &Value) -> QuorixResult<i32> {
+    match raw {
+        Value::Number(n) => n
+            .as_i64()
+            .and_then(|v| i32::try_from(v).ok())
+            .ok_or_else(|| QuorixError::IllegalArgument {
+                reason: format!("Failed to parse value [{raw}] for client_config.{field}"),
+            }),
+        Value::String(s) => s.parse::<i32>().map_err(|_| QuorixError::Typed {
+            status: 400,
+            error_type: "number_format_exception".to_owned(),
+            reason: format!("For input string: \"{s}\""),
+            caused_by: None,
+        }),
+        other => Err(QuorixError::IllegalArgument {
+            reason: format!("Failed to parse value [{other}] for client_config.{field}"),
+        }),
+    }
+}
+
+fn parse_client_bool(raw: &Value) -> QuorixResult<bool> {
+    match raw {
+        Value::Bool(b) => Ok(*b),
+        Value::String(s) if s == "true" => Ok(true),
+        Value::String(s) if s == "false" => Ok(false),
+        Value::String(s) => Err(QuorixError::IllegalArgument {
+            reason: format!("Failed to parse value [{s}] as only [true] or [false] are allowed."),
+        }),
+        other => Err(QuorixError::IllegalArgument {
+            reason: format!(
+                "Failed to parse value [{other}] as only [true] or [false] are allowed."
+            ),
+        }),
+    }
+}
+
 /// Non-secret configuration defining a remote ML/LLM connector blueprint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectorConfig {
@@ -108,6 +405,9 @@ pub struct ConnectorConfig {
     pub parameters: BTreeMap<String, Value>,
     /// Actions supported by this connector.
     pub actions: Vec<ConnectorAction>,
+    /// Optional HTTP client, timeout, retry, and TLS configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_config: Option<ConnectorClientConfig>,
 }
 
 fn default_version() -> String {
@@ -143,6 +443,9 @@ impl ConnectorConfig {
                     reason: format!("connector [{}] action URL must not be empty", self.name),
                 });
             }
+        }
+        if let Some(ref cc) = self.client_config {
+            cc.validate()?;
         }
         Ok(())
     }
@@ -218,6 +521,7 @@ impl Connector {
             protocol: self.config.protocol.clone(),
             parameters: self.config.parameters.clone(),
             actions: self.config.actions.clone(),
+            client_config: self.config.client_config.clone(),
             credential: self.credentials.metadata_view(),
         }
     }
@@ -253,6 +557,9 @@ pub struct ConnectorView {
     pub parameters: BTreeMap<String, Value>,
     /// Configured actions.
     pub actions: Vec<ConnectorAction>,
+    /// Optional HTTP client configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_config: Option<ConnectorClientConfig>,
     /// Redacted credential metadata only.
     pub credential: BTreeMap<String, CredentialMetadataView>,
 }

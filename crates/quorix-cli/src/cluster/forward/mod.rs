@@ -145,6 +145,28 @@ impl ForwardingHandler {
             return Self::unavailable(format!("raft state machine stopped: {fatal}"));
         }
         if self.is_forwarded(&ctx) {
+            if ctx
+                .headers
+                .remove(cross_cursor::REMOTE_SCROLL_OWNER_HEADER)
+                .is_some()
+            {
+                return match ctx.matched.route.operation_group {
+                    "scroll" => self.handle_forwarded_remote_scroll(ctx).await,
+                    "clear_scroll" => self.handle_forwarded_remote_scroll_clear(ctx).await,
+                    _ => self.inner.handle(ctx).await,
+                };
+            }
+            if ctx
+                .headers
+                .remove(cross_cursor::REMOTE_PIT_OWNER_HEADER)
+                .is_some()
+            {
+                return match ctx.matched.route.operation_group {
+                    "search" => self.handle_forwarded_remote_pit_search(ctx).await,
+                    "delete_pit" => self.handle_forwarded_remote_pit_delete(ctx).await,
+                    _ => self.inner.handle(ctx).await,
+                };
+            }
             return self.inner.handle(ctx).await;
         }
         // Only a node may ask for a step of a search or mark pre-routed writes.
@@ -153,6 +175,8 @@ impl ForwardingHandler {
         ctx.headers.remove(UNITS_HEADER);
         ctx.headers.remove(FILTERS_HEADER);
         ctx.headers.remove(SQL_STEP_HEADER);
+        ctx.headers.remove(cross_cursor::REMOTE_SCROLL_OWNER_HEADER);
+        ctx.headers.remove(cross_cursor::REMOTE_PIT_OWNER_HEADER);
         ctx.headers.remove(repeat::GENERATED_ID_HEADER);
         ctx.headers.remove(repeat::GENERATED_IDS_HEADER);
         ctx.headers.remove(repeat::PIPELINE_DONE_HEADER);

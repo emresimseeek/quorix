@@ -621,6 +621,7 @@ pub struct SmEngine {
     lock_store: Arc<dyn JobLockStore>,
     node_id: NodeId,
     policies: RwLock<BTreeMap<String, ManagedSmRecord>>,
+    unreadable_policies: RwLock<BTreeMap<String, (serde_json::Value, String)>>,
 }
 
 impl fmt::Debug for SmEngine {
@@ -660,6 +661,7 @@ impl SmEngine {
             lock_store,
             node_id,
             policies: RwLock::new(BTreeMap::new()),
+            unreadable_policies: RwLock::new(BTreeMap::new()),
         }
     }
 
@@ -669,6 +671,18 @@ impl SmEngine {
     ///
     /// Returns [`SmError::AlreadyExists`] if a policy with the same name exists.
     pub fn create_policy(&self, policy: SmPolicy) -> Result<SmPolicy, SmError> {
+        if let Some(err) = self
+            .unreadable_policies
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&policy.name)
+            .map(|(_, e)| e.clone())
+        {
+            return Err(SmError::Invalid(format!(
+                "snapshot management policy [{}] exists but cannot be read by this version: {err}; delete it first",
+                policy.name
+            )));
+        }
         let mut guard = self
             .policies
             .write()
@@ -732,6 +746,16 @@ impl SmEngine {
     ///
     /// Returns [`SmError::NotFound`] if not present.
     pub fn get_policy(&self, name: &str) -> Result<SmPolicy, SmError> {
+        if let Some((_, err)) = self
+            .unreadable_policies
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(name)
+        {
+            return Err(SmError::Invalid(format!(
+                "snapshot management policy [{name}] cannot be read by this version: {err}"
+            )));
+        }
         self.policies
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1094,6 +1118,20 @@ impl SmEngine {
                                 policy.seq_no.saturating_add(2),
                                 policy.seq_no.saturating_add(1),
                                 policy.primary_term
+                            );
+                            PluginResponse::json(200, body.into_bytes())
+                        }
+                        Err(SmError::NotFound(_))
+                            if self
+                                .unreadable_policies
+                                .write()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .remove(name)
+                                .is_some() =>
+                        {
+                            let body = format!(
+                                "{{\"_index\":\".opendistro-ism-config\",\"_id\":\"{}-sm-policy\",\"result\":\"deleted\",\"forced_refresh\":true}}",
+                                escape_json(name),
                             );
                             PluginResponse::json(200, body.into_bytes())
                         }

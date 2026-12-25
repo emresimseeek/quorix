@@ -46,8 +46,8 @@ use crate::search_dsl::{
     ParsedSearch, TopHitKey, TopHitsExtras, apply_typed_keys_to_aggregations,
     enrich_top_hits_in_aggregations, inject_top_hits_index_in_aggregations,
     parse_count_request_with_limit, parse_msearch_items, parse_search_request_with_limit,
-    rewrite_stored_scripts_in_body, source_filter_from_params, write_count_response, write_hits,
-    write_msearch_error, write_search_response,
+    source_filter_from_params, write_count_response, write_hits, write_msearch_error,
+    write_search_response,
 };
 use crate::server::{
     FullBytesBody, HttpHandler, HttpRequestContext, error_envelope_response, error_response,
@@ -620,11 +620,8 @@ impl<F> CoreHttpHandler<F> {
         let mut opts = write_options(&ctx.query.extra, false)?;
         opts.user = Some(ctx.security_context.clone());
         crate::doc_checks::require_alias(&self.engine, &ctx.query.extra, &index)?;
-        let rewritten = rewrite_stored_scripts_in_body(&ctx.effective_body, &|id| {
-            self.engine
-                .get_stored_script(id)
-                .map(|record| (record.lang, record.source))
-        })?;
+        let rewritten =
+            crate::search_dsl::rewrite_stored_scripts(&self.engine, &ctx.effective_body)?;
         let update_body = rewritten.as_deref().unwrap_or(&ctx.effective_body);
         let (request, body_filter) = parse_update_body(update_body)?;
         let mut request = request;
@@ -2057,7 +2054,7 @@ pub(super) fn active_search_pipeline(
     match id {
         Some(id) if id != "_none" => {
             engine
-                .get_search_pipeline(&id)
+                .try_get_search_pipeline(&id)?
                 .map(Some)
                 .ok_or_else(|| QuorixError::IllegalArgument {
                     reason: format!("Pipeline {id} is not defined"),
@@ -3026,11 +3023,7 @@ pub(crate) fn precheck_search(
     body: &[u8],
     params: &BTreeMap<String, String>,
 ) -> QuorixResult<bool> {
-    let rewritten_body = rewrite_stored_scripts_in_body(body, &|id| {
-        engine
-            .get_stored_script(id)
-            .map(|record| (record.lang, record.source))
-    })?;
+    let rewritten_body = crate::search_dsl::rewrite_stored_scripts(engine, body)?;
     let effective_body = rewritten_body.as_deref().unwrap_or(body);
     let parsed =
         parse_search_request_with_limit(effective_body, params, engine.bool_max_clause_count())?;
@@ -3169,11 +3162,7 @@ fn run_search_as_with_filters(
         _ => None,
     };
     let expr = dated.as_deref().or(expr);
-    let rewritten_body = rewrite_stored_scripts_in_body(body, &|id| {
-        engine
-            .get_stored_script(id)
-            .map(|record| (record.lang, record.source))
-    })?;
+    let rewritten_body = crate::search_dsl::rewrite_stored_scripts(engine, body)?;
     let rollup = if step.is_none() {
         crate::rollup_search::prepare(
             engine,

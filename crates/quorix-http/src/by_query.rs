@@ -686,7 +686,7 @@ fn resolve_stored_script(engine: &SingleNodeEngine, value: Value) -> QuorixResul
     let Some(id) = map.get("id").and_then(Value::as_str) else {
         return Ok(value);
     };
-    let Some(record) = engine.get_stored_script(id) else {
+    let Some(record) = engine.try_get_stored_script(id)? else {
         return Err(QuorixError::ResourceNotFound {
             resource_type: "script".to_owned(),
             resource_id: id.to_owned(),
@@ -1481,11 +1481,7 @@ fn prepare_cluster(
             }
         }
     }
-    let rewritten = crate::search_dsl::rewrite_stored_scripts_in_body(&plan.search_body, &|id| {
-        engine
-            .get_stored_script(id)
-            .map(|record| (record.lang, record.source))
-    })?;
+    let rewritten = crate::search_dsl::rewrite_stored_scripts(engine, &plan.search_body)?;
     let parsed = crate::search_dsl::parse_search_request_with_limit(
         rewritten.as_deref().unwrap_or(&plan.search_body),
         &plan.search_params,
@@ -1601,11 +1597,7 @@ fn prepare(engine: &SingleNodeEngine, sec: &SecurityContext, plan: &Plan) -> Quo
         }
     }
 
-    let rewritten = crate::search_dsl::rewrite_stored_scripts_in_body(&plan.search_body, &|id| {
-        engine
-            .get_stored_script(id)
-            .map(|record| (record.lang, record.source))
-    })?;
+    let rewritten = crate::search_dsl::rewrite_stored_scripts(engine, &plan.search_body)?;
     let parsed = crate::search_dsl::parse_search_request_with_limit(
         rewritten.as_deref().unwrap_or(&plan.search_body),
         &plan.search_params,

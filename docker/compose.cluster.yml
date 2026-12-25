@@ -28,6 +28,8 @@ x-quorix-cluster: &quorix-cluster
   cluster.name: quorix-cluster
   discovery.seed_hosts: quorix-1,quorix-2,quorix-3
   cluster.initial_cluster_manager_nodes: quorix-1,quorix-2,quorix-3
+  # Encrypts the credentials of model connectors; needed only for these (see deploy/README.md).
+  QUORIX_ML_MASTER_KEY: ${QUORIX_ML_MASTER_KEY:-}
 
 services:
   quorix-1:

@@ -10,6 +10,7 @@ mod cat_list_ops;
 mod ccr_wlm_cluster_nodes_http;
 mod cluster_allocator_dangling_http;
 mod cluster_settings_http;
+mod connector_client_config;
 mod core_crud_bulk_search;
 mod crash_doubles;
 mod data_streams_and_rollover;

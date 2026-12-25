@@ -33,6 +33,13 @@ for want in 'path.repo:' 'claimName: backup' 'mountPath: "/var/lib/quorix/snapsh
   echo "$out" | grep -qF "$want" || { echo "output does not contain: $want" >&2; exit 1; }
 done
 
+echo "== the key for the credentials of connectors"
+if helm template quorix /chart --set replicaCount=3 | grep -q 'QUORIX_ML_MASTER_KEY'; then
+  echo "the default output names a key for connectors" >&2; exit 1
+fi
+helm template quorix /chart --set replicaCount=3 --set ml.masterKeySecret.name=ml-key | grep -A4 'QUORIX_ML_MASTER_KEY' \
+  | grep -q 'name: ml-key' || { echo "the secret with the key is not used" >&2; exit 1; }
+
 refused() {
   want=$1; shift
   echo "== must be refused: $*"

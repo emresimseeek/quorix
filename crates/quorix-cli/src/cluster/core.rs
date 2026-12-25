@@ -269,6 +269,7 @@ impl ClusterCore {
             quorix_common::ML_ENCRYPTED_CREDENTIALS_ATTR.to_owned(),
             "true".to_owned(),
         );
+        attributes.insert(quorix_common::COMPAT_108_ATTR.to_owned(), "true".to_owned());
         let base_node = ClusterNode {
             id: node_id.clone(),
             raft_id,

@@ -242,19 +242,32 @@ impl SingleNodeEngine {
     ///
     /// Call after the allowed `path.repo` locations have been configured, because file-system
     /// repositories are validated against them. A repository that can no longer be registered
-    /// aborts startup with its name in the message.
+    /// is kept raw with a warning and fails only when used.
     pub fn restore_snapshot_repositories(&self) -> QuorixResult<()> {
         let state = self.store.current_state();
         for (name, raw) in state.custom_entries(KIND_SNAPSHOT_REPOSITORY) {
-            self.snapshot_engine
+            match self
+                .snapshot_engine
                 .repositories()
                 .create_from_json(name, raw.as_bytes())
-                .map_err(|e| QuorixError::StorageCorruption {
-                    reason: format!(
-                        "persisted snapshot repository [{name}] cannot be registered: {e:?}"
-                    ),
-                    caused_by: None,
-                })?;
+            {
+                Ok(_) => {
+                    self.unreadable_snapshot_repos
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(name);
+                }
+                Err(e) => {
+                    let msg = format!("{e:?}");
+                    eprintln!(
+                        "quorix: warning: snapshot repository [{name}] cannot be registered by this version and was kept raw: {msg}"
+                    );
+                    self.unreadable_snapshot_repos
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(name.to_owned(), (raw.to_owned(), msg));
+                }
+            }
         }
         Ok(())
     }

@@ -105,6 +105,13 @@ spec:
                   name: {{ .Values.security.adminPasswordSecret.name }}
                   key: {{ .Values.security.adminPasswordSecret.key }}
             {{- end }}
+            {{- if .Values.ml.masterKeySecret.name }}
+            - name: QUORIX_ML_MASTER_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.ml.masterKeySecret.name }}
+                  key: {{ .Values.ml.masterKeySecret.key }}
+            {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.network.httpPort }}

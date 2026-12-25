@@ -369,10 +369,10 @@ impl PluginRegistry {
                 .map(Arc::clone)
         };
         let Some(plugin) = plugin else {
-            return Err(QuorixError::StorageCorruption {
-                reason: format!("persisted state exists for unknown plugin [{name}]"),
-                caused_by: None,
-            });
+            eprintln!(
+                "quorix: warning: persisted state for unknown plugin [{name}] was kept raw and ignored"
+            );
+            return Ok(());
         };
         plugin
             .import_state(state)

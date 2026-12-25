@@ -98,6 +98,18 @@ pub fn node_supports_encrypted_ml_credentials(node: &ClusterNode) -> bool {
         .is_some_and(|v| v == "true")
 }
 
+/// Node attribute key advertised by nodes supporting 1.0.8 persisted definitions that 1.0.7
+/// cannot parse (such as `rerank.by_field` and `normalization.technique: "rrf"`).
+pub const COMPAT_108_ATTR: &str = "compat_108";
+
+/// Returns whether `node` reports support for 1.0.8-only persisted definitions.
+#[must_use]
+pub fn node_supports_108_features(node: &ClusterNode) -> bool {
+    node.attributes
+        .get(COMPAT_108_ATTR)
+        .is_some_and(|v| v == "true")
+}
+
 /// Switch enabling split-index placement version reporting and per-shard engines for new indices.
 pub const SPLIT_INDICES_ENABLED: bool = true;
 

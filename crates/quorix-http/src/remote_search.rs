@@ -513,6 +513,230 @@ impl<T> Contexts<T> {
         Ok(entry.value.clone())
     }
 
+    /// Holds `value` until it is taken or `keep` has passed, enforcing `max_open` against
+    /// `already_open + self.len()`. Returns its unguessable 128-bit hex key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuorixError::RejectedExecution`] if the combined count reaches `max_open`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_limit(
+        &self,
+        owner: ContextOwner<'_>,
+        keep: Duration,
+        now: Instant,
+        already_open: usize,
+        max_open: usize,
+        limit_msg: impl FnOnce(usize) -> String,
+        value: T,
+    ) -> QuorixResult<String> {
+        let mut bytes = [0u8; 16];
+        OsRng::new().fill_bytes(&mut bytes);
+        let id = u128::from_le_bytes(bytes);
+        let expired;
+        {
+            let mut held = self.lock();
+            expired = take_expired(&mut held, now);
+            if already_open.saturating_add(held.len()) >= max_open {
+                drop(held);
+                drop(expired);
+                return Err(QuorixError::RejectedExecution {
+                    reason: limit_msg(max_open),
+                });
+            }
+            held.insert(
+                id,
+                Held {
+                    user: owner.user.to_owned(),
+                    tenant: owner.tenant.clone(),
+                    security_epoch: owner.security_epoch,
+                    node: owner.node.to_owned(),
+                    expires: now + keep,
+                    value,
+                },
+            );
+        }
+        drop(expired);
+        Ok(format!("{id:032x}"))
+    }
+
+    /// Returns a clone of context `id` after verifying `owner`, optionally extending its expiry.
+    /// Missing or expired IDs return `404 ResourceNotFound`; owner mismatches return `403 Forbidden`
+    /// without removing or extending the context.
+    pub fn get_checked_auth(
+        &self,
+        id: &str,
+        owner: ContextOwner<'_>,
+        keep: Option<Duration>,
+        now: Instant,
+        resource: &str,
+    ) -> QuorixResult<T>
+    where
+        T: Clone,
+    {
+        let missing = || QuorixError::ResourceNotFound {
+            resource_type: "search_context".to_owned(),
+            resource_id: id.to_owned(),
+            reason: format!("No search context found for id [{id}]"),
+        };
+        let number = u128::from_str_radix(id, 16).map_err(|_| missing())?;
+        let mut held = self.lock();
+        let expired = match held.get(&number) {
+            None => return Err(missing()),
+            Some(entry) if entry.expires <= now => held.remove(&number),
+            Some(_) => None,
+        };
+        if expired.is_some() {
+            drop(held);
+            drop(expired);
+            return Err(missing());
+        }
+        let entry = held.get_mut(&number).ok_or_else(missing)?;
+        if entry.user != owner.user
+            || entry.tenant != *owner.tenant
+            || entry.security_epoch != owner.security_epoch
+            || entry.node != owner.node
+        {
+            return Err(QuorixError::Forbidden {
+                reason: format!(
+                    "principal [{}] in tenant [{:?}] is not authorized to access {resource} [{id}]",
+                    owner.user, owner.tenant
+                ),
+            });
+        }
+        if let Some(dur) = keep {
+            entry.expires = now + dur;
+        }
+        Ok(entry.value.clone())
+    }
+
+    /// Extends the expiry of context `id` (and updates `value` via `update`) after verifying
+    /// `owner`. Missing/expired IDs return `404`; owner mismatches return `403`.
+    pub fn update_checked_auth<F>(
+        &self,
+        id: &str,
+        owner: ContextOwner<'_>,
+        now: Instant,
+        resource: &str,
+        update: F,
+    ) -> QuorixResult<()>
+    where
+        F: FnOnce(&mut T) -> Option<Duration>,
+    {
+        let missing = || QuorixError::ResourceNotFound {
+            resource_type: "search_context".to_owned(),
+            resource_id: id.to_owned(),
+            reason: format!("No search context found for id [{id}]"),
+        };
+        let number = u128::from_str_radix(id, 16).map_err(|_| missing())?;
+        let mut held = self.lock();
+        let expired = match held.get(&number) {
+            None => return Err(missing()),
+            Some(entry) if entry.expires <= now => held.remove(&number),
+            Some(_) => None,
+        };
+        if expired.is_some() {
+            drop(held);
+            drop(expired);
+            return Err(missing());
+        }
+        let entry = held.get_mut(&number).ok_or_else(missing)?;
+        if entry.user != owner.user
+            || entry.tenant != *owner.tenant
+            || entry.security_epoch != owner.security_epoch
+            || entry.node != owner.node
+        {
+            return Err(QuorixError::Forbidden {
+                reason: format!(
+                    "principal [{}] in tenant [{:?}] is not authorized to access {resource} [{id}]",
+                    owner.user, owner.tenant
+                ),
+            });
+        }
+        if let Some(dur) = update(&mut entry.value) {
+            entry.expires = now + dur;
+        }
+        Ok(())
+    }
+
+    /// Removes and returns context `id` after verifying `owner`. Missing/expired IDs return
+    /// `404 ResourceNotFound`; owner mismatches return `403 Forbidden` without removing it.
+    pub fn take_checked_auth(
+        &self,
+        id: &str,
+        owner: ContextOwner<'_>,
+        now: Instant,
+        resource: &str,
+    ) -> QuorixResult<T> {
+        let missing = || QuorixError::ResourceNotFound {
+            resource_type: "search_context".to_owned(),
+            resource_id: id.to_owned(),
+            reason: format!("No search context found for id [{id}]"),
+        };
+        let number = u128::from_str_radix(id, 16).map_err(|_| missing())?;
+        let mut held = self.lock();
+        let expired = match held.get(&number) {
+            None => return Err(missing()),
+            Some(entry) if entry.expires <= now => held.remove(&number),
+            Some(_) => None,
+        };
+        if expired.is_some() {
+            drop(held);
+            drop(expired);
+            return Err(missing());
+        }
+        let Some(entry) = held.get(&number) else {
+            return Err(missing());
+        };
+        if entry.user != owner.user
+            || entry.tenant != *owner.tenant
+            || entry.security_epoch != owner.security_epoch
+            || entry.node != owner.node
+        {
+            return Err(QuorixError::Forbidden {
+                reason: format!(
+                    "principal [{}] in tenant [{:?}] is not authorized to delete {resource} [{id}]",
+                    owner.user, owner.tenant
+                ),
+            });
+        }
+        held.remove(&number).map(|h| h.value).ok_or_else(missing)
+    }
+
+    /// Sweeps expired contexts and drains all remaining ones if `allow_all` is `true` or every
+    /// active entry matches `owner`. Otherwise returns `403 Forbidden` without removing anything.
+    pub fn take_all_authorized(
+        &self,
+        owner: ContextOwner<'_>,
+        allow_all: bool,
+        now: Instant,
+        resource: &str,
+    ) -> QuorixResult<Vec<T>> {
+        let mut held = self.lock();
+        let expired = take_expired(&mut held, now);
+        if !allow_all
+            && let Some((&id, _)) = held.iter().find(|(_, entry)| {
+                entry.user != owner.user
+                    || entry.tenant != *owner.tenant
+                    || entry.security_epoch != owner.security_epoch
+                    || entry.node != owner.node
+            })
+        {
+            drop(held);
+            drop(expired);
+            return Err(QuorixError::Forbidden {
+                reason: format!(
+                    "principal [{}] in tenant [{:?}] is not authorized to delete {resource} [{id:032x}]",
+                    owner.user, owner.tenant
+                ),
+            });
+        }
+        let out = held.drain().map(|(_, h)| h.value).collect();
+        drop(held);
+        drop(expired);
+        Ok(out)
+    }
+
     /// Frees the contexts whose time has passed.
     pub fn sweep(&self, now: Instant) {
         let expired = take_expired(&mut self.lock(), now);
@@ -1063,5 +1287,92 @@ mod tests {
         let out = merge_hybrid(&spec, &["a".to_owned(), "b".to_owned()], &[&r1, &r2])
             .expect("merge_hybrid");
         assert_eq!(out.merged.total.value, 4);
+    }
+
+    #[test]
+    fn context_auth_checks_owner_expiry_all_and_limit() {
+        let contexts: Contexts<String> = Contexts::default();
+        let now = Instant::now();
+        let tenant = Tenant::Global;
+        let alice = ContextOwner {
+            user: "alice",
+            tenant: &tenant,
+            security_epoch: 1,
+            node: "",
+        };
+        let bob = ContextOwner {
+            user: "bob",
+            tenant: &tenant,
+            security_epoch: 1,
+            node: "",
+        };
+        let stale_epoch = ContextOwner {
+            user: "alice",
+            tenant: &tenant,
+            security_epoch: 2,
+            node: "",
+        };
+
+        let k1 = contexts
+            .open_with_limit(
+                alice,
+                Duration::from_secs(60),
+                now,
+                0,
+                1,
+                |limit| format!("limit {limit}"),
+                "remote-1".to_owned(),
+            )
+            .expect("open k1");
+        assert!(matches!(
+            contexts.open_with_limit(
+                bob,
+                Duration::from_secs(60),
+                now,
+                0,
+                1,
+                |limit| format!("limit {limit}"),
+                "remote-2".to_owned(),
+            ),
+            Err(QuorixError::RejectedExecution { .. })
+        ));
+        assert!(matches!(
+            contexts.get_checked_auth(&k1, bob, Some(Duration::from_secs(120)), now, "scroll"),
+            Err(QuorixError::Forbidden { .. })
+        ));
+        assert!(matches!(
+            contexts.get_checked_auth(&k1, stale_epoch, None, now, "scroll"),
+            Err(QuorixError::Forbidden { .. })
+        ));
+        assert!(matches!(
+            contexts.take_checked_auth(&k1, bob, now, "scroll"),
+            Err(QuorixError::Forbidden { .. })
+        ));
+        assert!(matches!(
+            contexts.take_all_authorized(bob, false, now, "scroll"),
+            Err(QuorixError::Forbidden { .. })
+        ));
+        // Context survived every rejected attempt and still answers Alice.
+        assert_eq!(
+            contexts
+                .get_checked_auth(&k1, alice, Some(Duration::from_secs(120)), now, "scroll")
+                .expect("alice reads"),
+            "remote-1"
+        );
+        contexts
+            .update_checked_auth(&k1, alice, now + Duration::from_secs(90), "scroll", |_| {
+                Some(Duration::from_secs(60))
+            })
+            .expect("extended expiry still valid");
+        // Missing / invalid keys return 404; expired keys are evicted and return 404.
+        assert!(matches!(
+            contexts.get_checked_auth("not-hex", alice, None, now, "scroll"),
+            Err(QuorixError::ResourceNotFound { .. })
+        ));
+        assert!(matches!(
+            contexts.get_checked_auth(&k1, alice, None, now + Duration::from_secs(200), "scroll"),
+            Err(QuorixError::ResourceNotFound { .. })
+        ));
+        assert!(contexts.is_empty());
     }
 }

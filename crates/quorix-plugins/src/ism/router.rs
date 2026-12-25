@@ -384,6 +384,13 @@ impl IsmPluginRouter {
     }
 
     fn handle_get_policy(&self, policy_id: &str) -> PluginResponse {
+        if let Some(err) = self.engine.unreadable_policy_error(policy_id) {
+            return error_response(
+                400,
+                "illegal_argument_exception",
+                &format!("policy [{policy_id}] cannot be read by this version: {err}"),
+            );
+        }
         match self.engine.get_policy(policy_id) {
             Some(policy) => json_response(200, &policy.to_envelope_json()),
             None => error_response(404, "status_exception", "Policy not found"),
@@ -422,6 +429,16 @@ impl IsmPluginRouter {
                 body.insert("_shards", shards);
                 body.insert("_seq_no", JsonValue::u64(policy.seq_no.saturating_add(1)));
                 body.insert("_primary_term", JsonValue::u64(policy.primary_term));
+                json_response(200, &body)
+            }
+            Err(QuorixError::ResourceNotFound { .. })
+                if self.engine.remove_unreadable_policy(policy_id) =>
+            {
+                let mut body = JsonValue::object();
+                body.insert("_index", JsonValue::string(".opendistro-ism-config"));
+                body.insert("_id", JsonValue::string(policy_id));
+                body.insert("result", JsonValue::string("deleted"));
+                body.insert("forced_refresh", JsonValue::Bool(true));
                 json_response(200, &body)
             }
             Err(QuorixError::ResourceNotFound { .. }) => error_response(

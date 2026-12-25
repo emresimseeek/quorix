@@ -93,6 +93,15 @@ security:
     name: ""
     key: password
 
+# Connectors to remote models.
+ml:
+  # Secret holding the key that encrypts the credentials of connectors (32 bytes, base64 or hex), read
+  # as QUORIX_ML_MASTER_KEY. A cluster (replicaCount of 3 or more) needs it before a connector with a
+  # credential can be created; a single node makes its own key file when it is empty.
+  masterKeySecret:
+    name: ""
+    key: key
+
 # Cluster only (replicaCount of 3 or more).
 cluster:
   # Port of the bulk and search traffic between nodes and port of the control traffic (voting,

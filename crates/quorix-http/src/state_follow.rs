@@ -932,14 +932,29 @@ impl SingleNodeEngine {
                 .stored_scripts
                 .write()
                 .unwrap_or_else(|p| p.into_inner());
+            let mut bad = self
+                .unreadable_stored_scripts
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
             for id in &scripts.removed {
                 map.remove(*id);
+                bad.remove(*id);
             }
             for (id, raw) in &scripts.upserts {
-                map.insert(
-                    (*id).to_owned(),
-                    crate::durable_state::stored_script_from_json(id, raw)?,
-                );
+                match crate::durable_state::stored_script_from_json(id, raw) {
+                    Ok(record) => {
+                        bad.remove(*id);
+                        map.insert((*id).to_owned(), record);
+                    }
+                    Err(err) => {
+                        map.remove(*id);
+                        let msg = err.to_string();
+                        eprintln!(
+                            "quorix: warning: stored script [{id}] cannot be read by this version and was kept raw: {msg}"
+                        );
+                        bad.insert((*id).to_owned(), ((*raw).to_owned(), msg));
+                    }
+                }
             }
         }
         if !pipelines.upserts.is_empty() || !pipelines.removed.is_empty() {
@@ -947,13 +962,29 @@ impl SingleNodeEngine {
                 .search_pipelines
                 .write()
                 .unwrap_or_else(|p| p.into_inner());
+            let mut bad = self
+                .unreadable_search_pipelines
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
             for id in &pipelines.removed {
                 map.remove(*id);
+                bad.remove(*id);
             }
             for (id, raw) in &pipelines.upserts {
-                let def = quorix_search::SearchPipelineDefinition::parse(*id, raw.as_bytes())
-                    .map_err(|err| corrupt("search pipeline", id, err))?;
-                map.insert((*id).to_owned(), Arc::new(def));
+                match quorix_search::SearchPipelineDefinition::parse(*id, raw.as_bytes()) {
+                    Ok(def) => {
+                        bad.remove(*id);
+                        map.insert((*id).to_owned(), Arc::new(def));
+                    }
+                    Err(err) => {
+                        map.remove(*id);
+                        let msg = err.to_string();
+                        eprintln!(
+                            "quorix: warning: search pipeline [{id}] cannot be read by this version and was kept raw: {msg}"
+                        );
+                        bad.insert((*id).to_owned(), ((*raw).to_owned(), msg));
+                    }
+                }
             }
         }
         Ok(())
@@ -975,11 +1006,29 @@ impl SingleNodeEngine {
             return Ok(());
         }
         let mut map = self.knn_models.write().unwrap_or_else(|p| p.into_inner());
+        let mut bad = self
+            .unreadable_knn_models
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
         for id in &models.removed {
             map.remove(*id);
+            bad.remove(*id);
         }
         for (id, raw) in &models.upserts {
-            map.insert((*id).to_owned(), knn_model_from_json(id, raw)?);
+            match knn_model_from_json(id, raw) {
+                Ok(model) => {
+                    bad.remove(*id);
+                    map.insert((*id).to_owned(), model);
+                }
+                Err(err) => {
+                    map.remove(*id);
+                    let msg = err.to_string();
+                    eprintln!(
+                        "quorix: warning: k-NN model [{id}] cannot be read by this version and was kept raw: {msg}"
+                    );
+                    bad.insert((*id).to_owned(), ((*raw).to_owned(), msg));
+                }
+            }
         }
         Ok(())
     }
@@ -1073,6 +1122,10 @@ impl SingleNodeEngine {
             {
                 store.delete(name);
             }
+            self.unreadable_datasources
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(*name);
         }
         for (name, raw) in &sources.upserts {
             let own = self
@@ -1080,15 +1133,37 @@ impl SingleNodeEngine {
                 .own
                 .consume(&custom_key(KIND_DATASOURCE, name), Some(raw));
             if own {
+                self.unreadable_datasources
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(*name);
                 continue;
             }
-            let value: Value =
-                serde_json::from_str(raw).map_err(|_| QuorixError::StorageCorruption {
-                    reason: format!("the replicated query datasource [{name}] is not valid JSON"),
-                    caused_by: None,
-                })?;
-            let record = crate::sql_ppl_handler::parse_datasource_record(&value)?;
-            store.upsert(record);
+            let parsed = serde_json::from_str::<Value>(raw)
+                .map_err(|err| err.to_string())
+                .and_then(|value| {
+                    crate::sql_ppl_handler::parse_datasource_record(&value)
+                        .map_err(|err| err.to_string())
+                });
+            match parsed {
+                Ok(record) => {
+                    self.unreadable_datasources
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(*name);
+                    store.upsert(record);
+                }
+                Err(msg) => {
+                    store.delete(name);
+                    eprintln!(
+                        "quorix: warning: query datasource [{name}] cannot be read by this version and was kept raw: {msg}"
+                    );
+                    self.unreadable_datasources
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert((*name).to_owned(), ((*raw).to_owned(), msg));
+                }
+            }
         }
         Ok(())
     }
@@ -1117,20 +1192,40 @@ impl SingleNodeEngine {
                 // A repository that is not registered here is already gone.
                 let _ = registry.delete(name);
             }
+            self.unreadable_snapshot_repos
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(*name);
         }
         for (name, raw) in &repositories.upserts {
             let own = self
                 .follow
                 .own
                 .consume(&custom_key(KIND_SNAPSHOT_REPOSITORY, name), Some(raw));
-            if !own {
-                registry
-                    .create_from_json(name, raw.as_bytes())
-                    .map_err(|err| QuorixError::IllegalArgument {
-                        reason: format!(
-                            "snapshot repository [{name}] cannot be registered: {err:?}"
-                        ),
-                    })?;
+            if own {
+                self.unreadable_snapshot_repos
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(*name);
+                continue;
+            }
+            match registry.create_from_json(name, raw.as_bytes()) {
+                Ok(_) => {
+                    self.unreadable_snapshot_repos
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(*name);
+                }
+                Err(err) => {
+                    let msg = format!("{err:?}");
+                    eprintln!(
+                        "quorix: warning: snapshot repository [{name}] cannot be registered by this version and was kept raw: {msg}"
+                    );
+                    self.unreadable_snapshot_repos
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert((*name).to_owned(), ((*raw).to_owned(), msg));
+                }
             }
         }
         Ok(())

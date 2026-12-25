@@ -307,10 +307,16 @@ impl SnapshotContextRegistry {
         self.max_open_scrolls.store(max, Ordering::Relaxed);
     }
 
-    /// Returns the live limit of open scroll contexts (`search.max_open_scroll_context`).
+    /// Returns the configured limit of open scroll contexts (`search.max_open_scroll_context`).
     #[must_use]
     pub fn max_open_scroll_contexts(&self) -> usize {
         self.max_open_scrolls.load(Ordering::Relaxed)
+    }
+
+    /// Returns the configured limit of open PIT contexts (`max_pit_contexts`).
+    #[must_use]
+    pub const fn max_pit_contexts(&self) -> usize {
+        self.config.max_pit_contexts
     }
 
     /// Returns the current timestamp in milliseconds from the registry clock.
