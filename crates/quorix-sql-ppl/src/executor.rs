@@ -109,6 +109,28 @@ impl QuorixSqlExecutor {
         Ok(provider)
     }
 
+    /// Registers a table backed by a remote per-unit Arrow batch source.
+    pub fn register_remote_table(
+        &self,
+        index_name: &str,
+        source: Arc<dyn crate::remote_scan::RemoteUnitSource>,
+        query: Option<Query>,
+        query_dsl: Option<Vec<u8>>,
+    ) -> DfResult<Arc<QuorixTableProvider>> {
+        let mut provider = QuorixTableProvider::from_remote(source);
+        if let Some(q) = query {
+            provider = provider.with_query(q);
+        }
+        if let Some(dsl) = query_dsl {
+            provider = provider.with_base_query_dsl(dsl);
+        }
+        let provider = Arc::new(provider);
+        self.record_dotted_fields(&provider);
+        self.ctx
+            .register_table(index_name, Arc::clone(&provider) as Arc<_>)?;
+        Ok(provider)
+    }
+
     fn record_dotted_fields(&self, provider: &Arc<QuorixTableProvider>) {
         self.providers
             .lock()

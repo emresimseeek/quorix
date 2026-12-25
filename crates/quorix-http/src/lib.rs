@@ -180,6 +180,7 @@ pub mod snapshot_handler;
 mod snapshot_node;
 mod sort_unmapped;
 pub mod sql_ppl_handler;
+pub mod sql_remote;
 mod state_follow;
 mod stats_counters;
 mod stats_model;

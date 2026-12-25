@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+use quorix_common::{BreakerKind, CircuitBreakerRegistry, MemoryReservation, QuorixResult};
+
 use datafusion::arrow::array::{
     Array, ArrayRef, BooleanArray, Date32Array, Date64Array, DictionaryArray, Float32Array,
     Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, LargeStringArray, ListArray,
@@ -739,6 +741,7 @@ struct CursorEntry {
     total_rows: usize,
     expires_at: Instant,
     keep_alive: Duration,
+    _reservation: Option<MemoryReservation>,
 }
 
 /// Thread-safe JDBC cursor pagination manager.
@@ -771,16 +774,50 @@ impl SqlCursorManager {
         fetch_size: usize,
         keep_alive: Duration,
     ) -> (Option<String>, Vec<RecordBatch>, usize) {
+        self.create_cursor_inner(batches, fetch_size, keep_alive, None)
+            .unwrap_or((None, Vec::new(), 0))
+    }
+
+    /// Like [`Self::create_cursor`], reserving memory for the remaining buffered pages against
+    /// `breaker` ([`BreakerKind::Request`]) until the cursor is exhausted, closed, or expires.
+    pub fn create_cursor_bounded(
+        &self,
+        batches: Vec<RecordBatch>,
+        fetch_size: usize,
+        keep_alive: Duration,
+        breaker: &CircuitBreakerRegistry,
+    ) -> QuorixResult<(Option<String>, Vec<RecordBatch>, usize)> {
+        self.create_cursor_inner(batches, fetch_size, keep_alive, Some(breaker))
+    }
+
+    fn create_cursor_inner(
+        &self,
+        batches: Vec<RecordBatch>,
+        fetch_size: usize,
+        keep_alive: Duration,
+        breaker: Option<&CircuitBreakerRegistry>,
+    ) -> QuorixResult<(Option<String>, Vec<RecordBatch>, usize)> {
         let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
         if fetch_size == 0 || total_rows <= fetch_size {
-            return (None, batches, total_rows);
+            return Ok((None, batches, total_rows));
         }
 
         let pages = slice_batches_into_pages(&batches, fetch_size);
         let first_page = pages.first().cloned().into_iter().collect();
         if pages.len() <= 1 {
-            return (None, first_page, total_rows);
+            return Ok((None, first_page, total_rows));
         }
+
+        let reservation = match breaker {
+            Some(b) => {
+                let held_bytes: u64 = pages[1..]
+                    .iter()
+                    .map(|p| u64::try_from(p.get_array_memory_size()).unwrap_or(u64::MAX))
+                    .fold(0u64, u64::saturating_add);
+                Some(b.reserve(BreakerKind::Request, held_bytes)?)
+            }
+            None => None,
+        };
 
         let id_num = self.next_id.fetch_add(1, Ordering::Relaxed);
         let cursor_id = format!("n:quorix-cursor-{id_num:016x}");
@@ -796,9 +833,10 @@ impl SqlCursorManager {
                 total_rows,
                 expires_at: now + keep_alive,
                 keep_alive,
+                _reservation: reservation,
             },
         );
-        (Some(cursor_id), first_page, total_rows)
+        Ok((Some(cursor_id), first_page, total_rows))
     }
 
     /// Advances an active cursor and returns `(page_batches, next_cursor, total_rows)`.

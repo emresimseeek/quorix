@@ -13,6 +13,7 @@ mod cluster_safety;
 mod cluster_search;
 mod cluster_snapshot;
 mod cluster_spread;
+mod cluster_sql;
 mod cluster_support;
 mod double_crash_recovery;
 mod migrate_cli;

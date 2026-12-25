@@ -193,17 +193,19 @@ impl PplExecutor {
                     let scan_provider =
                         QuorixTableProvider::new(segments.clone(), security.clone(), mv);
                     scan_provider.set_doc_value_fields(doc_value_fields);
-                    scan_provider
-                        .build_scan_exec(None, &[], None)
-                        .map_err(df_to_quorix_error)?
+                    Arc::new(
+                        scan_provider
+                            .build_scan_exec(None, &[], None)
+                            .map_err(df_to_quorix_error)?,
+                    ) as Arc<dyn ExecutionPlan>
                 } else {
                     entry.provider.set_doc_value_fields(doc_value_fields);
                     entry
                         .provider
-                        .build_scan_exec(None, &[], None)
+                        .build_exec(None, &[], None)
                         .map_err(df_to_quorix_error)?
                 };
-                Ok(Arc::new(exec))
+                Ok(exec)
             }
             PplLogicalPlan::Filter {
                 input, predicate, ..

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- SQL and PPL queries now run over indices whose shards or tables live on different nodes, streaming per-unit Arrow IPC pages over point-in-time scan contexts with DLS/FLS enforcement, circuit breaker limits, cancellation cleanup, copy failover before a unit's first page, cursor support, and remote scan reporting in `_explain`.
 - Cross-cluster search over HTTP(S) (`alias:pattern`, wildcard aliases, `-alias:*`, date math preserved): `_search` (with `_clusters`, `skip_unavailable`, `ccs_minimize_roundtrips=true`, `alias:index` in hits, inner hits and `top_hits`, and mergeable aggregations), `_msearch`, `_count`, `_field_caps`, `_resolve/index`, and live connection status in `_remote/info`. Runtime `cluster.remote.*` updates sync into the registry with a closed-by-default `cluster.remote.allowlist`, config/env-only credentials, redirect refusal, response size limits, sanitized remote errors, and `alias:index` caller authorization; `scroll`, PIT, writes, `ccs_minimize_roundtrips=false`, and non-mergeable aggregations over multiple clusters are refused ([#64](https://github.com/emresimseeek/quorix/issues/64)).
 - A scroll and a point in time work over indices on different nodes. A node that is gone fails
   only its own shards, with `search_context_missing_exception`.

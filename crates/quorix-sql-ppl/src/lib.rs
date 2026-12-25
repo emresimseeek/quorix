@@ -5,6 +5,7 @@ pub mod executor;
 pub mod field_order;
 pub mod ppl;
 pub mod ppl_exec;
+pub mod remote_scan;
 pub mod scan;
 pub mod sql;
 
@@ -14,6 +15,7 @@ pub use api::{
     arrow_type_to_opensearch_ppl, explain_ppl_plan, explain_sql_plan, serialize_batches,
     serialize_batches_ppl,
 };
+pub use datafusion::arrow;
 pub use executor::{QuorixSqlExecutor, collect_sql_multi_value_fields};
 pub use ppl::{
     DurationUnit, MultiValueDemand, PplCommand, PplExpr, PplIrExpr, PplJoinType, PplLiteral,
@@ -25,8 +27,16 @@ pub use ppl_exec::{
     JoinAppendExec, LookupExec, MvExpandExec, ParseGrokRexExec, ParseGrokRexKind, PplExecutor,
     SpathExec, StreamStatsExec, TopRareExec, TopRareMode, extract_quorix_error,
 };
+pub use remote_scan::{
+    DEFAULT_SCAN_PAGE_ROWS, MAX_SCAN_PAGE_BYTES, OpenCursorList, OpenedUnit, RemoteScanExec,
+    RemoteUnitSource, ScanCursor, ScanOpenRequest, ScanPage, TableExplainSource, UnitSpec,
+    align_batch_to_schema, annotate_explain_sources, collect_ppl_tables, collect_sql_tables,
+    combine_query_dsl, decode_ipc_page, encode_ipc_page, format_explain_units,
+    is_retryable_copy_error, query_to_dsl_json, quorix_to_df_err,
+};
 pub use scan::{
-    QuorixScanExec, QuorixTableProvider, SCORE_COLUMN_NAME, discover_schema, field_type_to_arrow,
+    QuorixScanExec, QuorixTableProvider, SCORE_COLUMN_NAME, build_record_batch_from_docs,
+    collect_matching_docs_on_segment, discover_schema, field_type_to_arrow,
     keyword_dictionary_type, translate_expr_to_query,
 };
 pub use sql::{

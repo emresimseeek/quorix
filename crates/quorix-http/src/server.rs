@@ -2220,6 +2220,7 @@ async fn handle_request<H: HttpHandler + ?Sized>(
             headers.remove(crate::cluster_service::GENERATED_ID_HEADER);
             headers.remove(crate::cluster_service::GENERATED_IDS_HEADER);
             headers.remove(crate::cluster_service::PIPELINE_DONE_HEADER);
+            headers.remove(crate::sql_remote::SQL_STEP_HEADER);
         }
         if security_mode == crate::security_gate::HttpSecurityMode::Enforced {
             // Never trust client-supplied identity headers in enforced security mode.

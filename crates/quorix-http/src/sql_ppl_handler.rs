@@ -11,10 +11,12 @@ use std::time::Instant;
 use hyper::body::Bytes;
 use hyper::header::CONTENT_TYPE;
 use hyper::{Response, StatusCode};
-use quorix_common::{BreakerLimits, CircuitBreakerRegistry, QuorixError, QuorixResult};
+use quorix_common::{CancellationToken, QuorixError, QuorixResult};
 use quorix_plugins::quorix_sql_ppl::{
-    DatasourceRecord, OutputFormat, PplExecutor, QuorixSqlExecutor, collect_sql_multi_value_fields,
-    explain_ppl_plan, explain_sql_plan, parse_and_lower, parse_and_lower_ppl, serialize_batches,
+    DatasourceRecord, LogicalPlan, OutputFormat, PplExecutor, PplLogicalPlan, QuorixSqlExecutor,
+    QuorixTableProvider, annotate_explain_sources, collect_ppl_tables,
+    collect_sql_multi_value_fields, collect_sql_tables, explain_ppl_plan, explain_sql_plan,
+    extract_quorix_error, parse_and_lower, parse_and_lower_ppl, serialize_batches,
     serialize_batches_ppl,
 };
 use serde_json::{Value, json};
@@ -223,7 +225,7 @@ pub fn match_sql_ppl_extra_route(method: HttpMethod, path: &str) -> Option<Match
 
 /// Dispatches all 25 SQL, PPL, and query datasource operations.
 pub(crate) async fn dispatch_sql_ppl(
-    engine: &SingleNodeEngine,
+    engine: &Arc<SingleNodeEngine>,
     ctx: &HttpRequestContext,
 ) -> Option<QuorixResult<Resp>> {
     if ctx.matched.route.path_template.starts_with("/_opendistro/") {
@@ -237,14 +239,17 @@ pub(crate) async fn dispatch_sql_ppl(
             json!({ "error": reason }),
         )));
     }
+    if let Some(step) = crate::sql_remote::SqlStepKind::from_headers(&ctx.headers) {
+        return Some(Ok(crate::sql_remote::handle_step(engine, ctx, step).await));
+    }
     let result = match ctx.matched.route.operation_group {
         "sql.query" => op_sql_query(engine, ctx).await,
-        "sql.explain" => op_sql_explain(ctx),
+        "sql.explain" => op_sql_explain(engine, ctx),
         "sql.close" => op_sql_close(engine, ctx),
         "sql.get_stats" | "sql.post_stats" => return Some(Ok(op_sql_stats(engine))),
         "sql.settings" => op_settings_update(engine, ctx),
         "ppl.query" => op_ppl_query(engine, ctx).await,
-        "ppl.explain" => op_ppl_explain(ctx),
+        "ppl.explain" => op_ppl_explain(engine, ctx),
         "ppl.get_stats" | "ppl.post_stats" => return Some(Ok(op_ppl_stats(engine))),
         "ppl.settings" => op_settings_update(engine, ctx),
         "query.datasources_create" => op_datasource_create(engine, ctx),
@@ -327,6 +332,28 @@ fn map_sql_ppl_error_response(err: &QuorixError, is_ppl: bool) -> Resp {
                 sql_ppl_error_response(StatusCode::BAD_REQUEST, "IllegalArgumentException", reason)
             }
         }
+        QuorixError::Timeout { .. }
+        | QuorixError::TaskCancelled { .. }
+        | QuorixError::NoLocalCopy { .. }
+        | QuorixError::NoShardAvailable { .. }
+        | QuorixError::ServiceUnavailable { .. } => sql_ppl_error_response(
+            StatusCode::from_u16(err.to_envelope().status)
+                .unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
+            err.error_type(),
+            &err.to_string(),
+        ),
+        QuorixError::ResourceNotFound { resource_type, .. }
+            if matches!(
+                resource_type.as_str(),
+                "sql_scan_context" | "search_context"
+            ) =>
+        {
+            sql_ppl_error_response(
+                StatusCode::from_u16(err.to_envelope().status).unwrap_or(StatusCode::NOT_FOUND),
+                err.error_type(),
+                &err.to_string(),
+            )
+        }
         other => sql_ppl_error_response(
             StatusCode::from_u16(other.to_envelope().status).unwrap_or(StatusCode::BAD_REQUEST),
             "IllegalArgumentException",
@@ -369,7 +396,81 @@ fn resolve_format(ctx: &HttpRequestContext, body: &Value) -> QuorixResult<Output
         .map_err(|reason| QuorixError::IllegalArgument { reason })
 }
 
-async fn op_sql_query(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
+fn resolve_sql_timeout(ctx: &HttpRequestContext) -> std::time::Duration {
+    ctx.query
+        .extra
+        .get("timeout")
+        .and_then(|raw| {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            if let Some(ms) = trimmed.strip_suffix("ms") {
+                ms.trim()
+                    .parse::<u64>()
+                    .ok()
+                    .map(std::time::Duration::from_millis)
+            } else if let Some(s) = trimmed.strip_suffix('s') {
+                s.trim()
+                    .parse::<u64>()
+                    .ok()
+                    .map(std::time::Duration::from_secs)
+            } else if let Some(m) = trimmed.strip_suffix('m') {
+                m.trim()
+                    .parse::<u64>()
+                    .ok()
+                    .map(|v| std::time::Duration::from_secs(v.saturating_mul(60)))
+            } else if let Some(h) = trimmed.strip_suffix('h') {
+                h.trim()
+                    .parse::<u64>()
+                    .ok()
+                    .map(|v| std::time::Duration::from_secs(v.saturating_mul(3600)))
+            } else {
+                trimmed
+                    .parse::<u64>()
+                    .ok()
+                    .map(std::time::Duration::from_secs)
+            }
+        })
+        .filter(|d| !d.is_zero())
+        .unwrap_or(crate::sql_remote::DEFAULT_SQL_TIMEOUT)
+}
+
+fn collect_ppl_scan_mv(plan: &PplLogicalPlan, out: &mut BTreeSet<String>) {
+    match plan {
+        PplLogicalPlan::Scan {
+            multi_value_fields, ..
+        } => out.extend(multi_value_fields.iter().cloned()),
+        PplLogicalPlan::Join { left, right, .. } | PplLogicalPlan::Append { left, right } => {
+            collect_ppl_scan_mv(left, out);
+            collect_ppl_scan_mv(right, out);
+        }
+        PplLogicalPlan::Lookup { input, .. }
+        | PplLogicalPlan::Filter { input, .. }
+        | PplLogicalPlan::Project { input, .. }
+        | PplLogicalPlan::Rename { input, .. }
+        | PplLogicalPlan::Eval { input, .. }
+        | PplLogicalPlan::Stats { input, .. }
+        | PplLogicalPlan::EventStats { input, .. }
+        | PplLogicalPlan::StreamStats { input, .. }
+        | PplLogicalPlan::Sort { input, .. }
+        | PplLogicalPlan::Head { input, .. }
+        | PplLogicalPlan::Top { input, .. }
+        | PplLogicalPlan::Rare { input, .. }
+        | PplLogicalPlan::Dedup { input, .. }
+        | PplLogicalPlan::FillNull { input, .. }
+        | PplLogicalPlan::Parse { input, .. }
+        | PplLogicalPlan::Grok { input, .. }
+        | PplLogicalPlan::Rex { input, .. }
+        | PplLogicalPlan::Patterns { input, .. }
+        | PplLogicalPlan::Spath { input, .. }
+        | PplLogicalPlan::MvExpand { input, .. } => collect_ppl_scan_mv(input, out),
+        PplLogicalPlan::Explain { plan } => collect_ppl_scan_mv(plan, out),
+        PplLogicalPlan::Describe { .. } => {}
+    }
+}
+
+async fn op_sql_query(
+    engine: &Arc<SingleNodeEngine>,
+    ctx: &HttpRequestContext,
+) -> QuorixResult<Resp> {
     let started = Instant::now();
     let settings = engine.sql_ppl_service.settings();
     if !settings.sql_enabled {
@@ -444,56 +545,191 @@ async fn op_sql_query(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> Qu
     };
     let mv_fields: BTreeSet<String> = collect_sql_multi_value_fields(&plan);
 
-    let filter_query = if let Some(filter_val) = body.get("filter") {
-        let filter_bytes =
-            serde_json::to_vec(filter_val).map_err(|e| QuorixError::IllegalArgument {
-                reason: format!("Invalid SQL filter DSL: {e}"),
-            })?;
-        Some(quorix_query::parse_query_dsl_bytes(&filter_bytes)?)
+    let (filter_bytes, filter_query) = if let Some(filter_val) = body.get("filter") {
+        let bytes = serde_json::to_vec(filter_val).map_err(|e| QuorixError::IllegalArgument {
+            reason: format!("Invalid SQL filter DSL: {e}"),
+        })?;
+        let parsed = quorix_query::parse_query_dsl_bytes(&bytes)?;
+        (Some(bytes), Some(parsed))
     } else {
-        None
+        (None, None)
     };
 
-    let executor = QuorixSqlExecutor::new();
-    let mut index_tables = engine.index_tables(&query, &ctx.security_context)?;
-    let security = index_tables.sec.clone();
-    for (name, segments) in std::mem::take(&mut index_tables.tables) {
-        let reg_res = if let Some(ref fq) = filter_query {
-            executor.register_index_with_query(
-                &name,
-                segments,
-                security.clone(),
-                mv_fields.clone(),
-                fq.clone(),
-            )
-        } else {
-            executor.register_index(&name, segments, security.clone(), mv_fields.clone())
-        };
-        reg_res.map_err(|e| QuorixError::IllegalArgument {
-            reason: e.to_string(),
-        })?;
-    }
+    let referenced_tables = collect_sql_tables(&plan);
+    let show_tables = matches!(plan, LogicalPlan::ShowTables { .. });
+    let plan_patterns = if matches!(
+        plan,
+        LogicalPlan::ShowTables { .. } | LogicalPlan::DescribeTables { pattern: None }
+    ) {
+        None
+    } else {
+        Some(referenced_tables.as_slice())
+    };
+    let cluster_plan =
+        crate::sql_remote::plan_cluster_tables(engine, plan_patterns, &ctx.security_context)?;
+    let use_remote = cluster_plan.as_ref().is_some_and(|p| p.any_remote);
 
-    let batches = match executor.execute_sql(&query).await {
-        Ok(b) => b,
-        Err(e) => {
+    let executor = QuorixSqlExecutor::new();
+    let batches = if use_remote {
+        let cluster_plan = cluster_plan.expect("checked above");
+        let target_indices: Vec<String> = cluster_plan
+            .tables
+            .iter()
+            .map(|t| match t {
+                crate::sql_remote::PlannedTable::Local { name }
+                | crate::sql_remote::PlannedTable::Remote { name, .. } => name.clone(),
+            })
+            .collect();
+        let cancel = CancellationToken::with_timeout(resolve_sql_timeout(ctx));
+        let mut spec =
+            quorix_search::TaskSpec::new("indices:data/read/sql").with_cancel_token(cancel);
+        spec.target_indices = target_indices;
+        let task_guard = crate::by_query::registry().register(spec, &ctx.security_context);
+        let mut active_scans =
+            crate::sql_remote::ActiveRemoteScans::new(task_guard.token().clone());
+
+        let reg_outcome: QuorixResult<()> = async {
+            for table in &cluster_plan.tables {
+                match table {
+                    crate::sql_remote::PlannedTable::Local { name } => {
+                        let (segments, security) = crate::sql_remote::local_table_segments(
+                            engine,
+                            name,
+                            &ctx.security_context,
+                        )?;
+                        let reg_res = if let Some(ref fq) = filter_query {
+                            executor.register_index_with_query(
+                                name,
+                                segments,
+                                security,
+                                mv_fields.clone(),
+                                fq.clone(),
+                            )
+                        } else {
+                            executor.register_index(name, segments, security, mv_fields.clone())
+                        };
+                        reg_res.map_err(|e| QuorixError::IllegalArgument {
+                            reason: e.to_string(),
+                        })?;
+                    }
+                    crate::sql_remote::PlannedTable::Remote { name, units } => {
+                        let source = if show_tables {
+                            crate::sql_remote::ClusterUnitSource::stub(
+                                Arc::clone(engine),
+                                name.clone(),
+                                units.clone(),
+                                ctx.security_context.clone(),
+                                task_guard.token().clone(),
+                            )
+                        } else {
+                            crate::sql_remote::ClusterUnitSource::open_with_schema(
+                                Arc::clone(engine),
+                                name.clone(),
+                                units.clone(),
+                                ctx.security_context.clone(),
+                                mv_fields.clone(),
+                                &ctx.headers,
+                                task_guard.token().clone(),
+                            )
+                            .await?
+                        };
+                        active_scans.register(Arc::clone(&source));
+                        executor
+                            .register_remote_table(
+                                name,
+                                source,
+                                filter_query.clone(),
+                                filter_bytes.clone(),
+                            )
+                            .map_err(|e| QuorixError::IllegalArgument {
+                                reason: e.to_string(),
+                            })?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(err) = reg_outcome {
+            active_scans.close_all().await;
             engine
                 .sql_ppl_service
                 .sql_stats
                 .record(started.elapsed(), false);
-            let error = QuorixError::IllegalArgument {
-                reason: e.to_string(),
+            return Err(cluster_plan.explain_error(&referenced_tables, &ctx.security_context, err));
+        }
+
+        let exec_res = executor.execute_sql(&query).await;
+        active_scans.close_all().await;
+        match exec_res {
+            Ok(b) => b,
+            Err(e) => {
+                engine
+                    .sql_ppl_service
+                    .sql_stats
+                    .record(started.elapsed(), false);
+                let error = extract_quorix_error(&e).cloned().unwrap_or_else(|| {
+                    QuorixError::IllegalArgument {
+                        reason: e.to_string(),
+                    }
+                });
+                return Err(cluster_plan.explain_error(
+                    &referenced_tables,
+                    &ctx.security_context,
+                    error,
+                ));
+            }
+        }
+    } else {
+        let mut index_tables = engine.index_tables(&query, &ctx.security_context)?;
+        let security = index_tables.sec.clone();
+        for (name, segments) in std::mem::take(&mut index_tables.tables) {
+            let reg_res = if let Some(ref fq) = filter_query {
+                executor.register_index_with_query(
+                    &name,
+                    segments,
+                    security.clone(),
+                    mv_fields.clone(),
+                    fq.clone(),
+                )
+            } else {
+                executor.register_index(&name, segments, security.clone(), mv_fields.clone())
             };
-            return Err(index_tables.explain_error(&query, error));
+            reg_res.map_err(|e| QuorixError::IllegalArgument {
+                reason: e.to_string(),
+            })?;
+        }
+
+        match executor.execute_sql(&query).await {
+            Ok(b) => b,
+            Err(e) => {
+                engine
+                    .sql_ppl_service
+                    .sql_stats
+                    .record(started.elapsed(), false);
+                let error = extract_quorix_error(&e).cloned().unwrap_or_else(|| {
+                    QuorixError::IllegalArgument {
+                        reason: e.to_string(),
+                    }
+                });
+                if let Some(ref cp) = cluster_plan
+                    && !cp.hidden.is_empty()
+                {
+                    return Err(cp.explain_error(&referenced_tables, &ctx.security_context, error));
+                }
+                return Err(index_tables.explain_error(&query, error));
+            }
         }
     };
 
     let (cursor, page_batches, total) = if fetch_size > 0 {
-        engine.sql_ppl_service.cursors.create_cursor(
+        let breakers = engine.breakers();
+        engine.sql_ppl_service.cursors.create_cursor_bounded(
             batches,
             fetch_size,
             settings.cursor_keep_alive(),
-        )
+            &breakers,
+        )?
     } else {
         let total: usize = batches.iter().map(|b| b.num_rows()).sum();
         (None, batches, total)
@@ -625,7 +861,7 @@ fn substitute_sql_parameters(query: &str, params: &[Value]) -> QuorixResult<Stri
     })
 }
 
-fn op_sql_explain(ctx: &HttpRequestContext) -> QuorixResult<Resp> {
+fn op_sql_explain(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
     let body = parse_body_json(ctx)?;
     let Some(query) = body.get("query").and_then(Value::as_str) else {
         return Err(QuorixError::IllegalArgument {
@@ -635,10 +871,11 @@ fn op_sql_explain(ctx: &HttpRequestContext) -> QuorixResult<Resp> {
     let plan = parse_and_lower(query).map_err(|e| QuorixError::IllegalArgument {
         reason: e.to_string(),
     })?;
-    Ok(json_val_response(
-        StatusCode::OK,
-        explain_sql_plan(&plan, Some(&format!("{plan:?}"))),
-    ))
+    let mut explained = explain_sql_plan(&plan, Some(&format!("{plan:?}")));
+    let tables = collect_sql_tables(&plan);
+    let sources = crate::sql_remote::explain_sources(engine, &tables, &ctx.security_context);
+    annotate_explain_sources(&mut explained, &sources);
+    Ok(json_val_response(StatusCode::OK, explained))
 }
 
 fn op_sql_close(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
@@ -663,7 +900,10 @@ fn op_sql_stats(engine: &SingleNodeEngine) -> Resp {
     )
 }
 
-async fn op_ppl_query(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
+async fn op_ppl_query(
+    engine: &Arc<SingleNodeEngine>,
+    ctx: &HttpRequestContext,
+) -> QuorixResult<Resp> {
     let started = Instant::now();
     let settings = engine.sql_ppl_service.settings();
     if !settings.ppl_enabled {
@@ -688,29 +928,132 @@ async fn op_ppl_query(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> Qu
         });
     };
 
-    let breaker = Arc::new(CircuitBreakerRegistry::from_limits(BreakerLimits {
-        parent: 256 * 1024 * 1024,
-        request: 256 * 1024 * 1024,
-        in_flight_requests: 256 * 1024 * 1024,
-        fielddata: 256 * 1024 * 1024,
-        knn: 256 * 1024 * 1024,
-        script: 256 * 1024 * 1024,
-    }));
-    let mut executor = PplExecutor::new(breaker);
-    let mut index_tables = engine.index_tables(query, &ctx.security_context)?;
-    let security = index_tables.sec.clone();
-    for (name, segments) in std::mem::take(&mut index_tables.tables) {
-        executor.register_index(&name, segments, security.clone(), BTreeSet::new());
-    }
-
-    let batches = match executor.execute(query, &security).await {
-        Ok(b) => b,
+    let ppl_plan = match parse_and_lower_ppl(query) {
+        Ok(plan) => plan,
         Err(e) => {
             engine
                 .sql_ppl_service
                 .ppl_stats
                 .record(started.elapsed(), false);
-            return Err(index_tables.explain_error(query, e));
+            return Err(QuorixError::Parsing {
+                reason: e.to_string(),
+                line: None,
+                col: None,
+                caused_by: None,
+            });
+        }
+    };
+    let mut mv_fields = BTreeSet::new();
+    collect_ppl_scan_mv(&ppl_plan, &mut mv_fields);
+    let referenced_tables = collect_ppl_tables(&ppl_plan);
+    let cluster_plan = crate::sql_remote::plan_cluster_tables(
+        engine,
+        Some(referenced_tables.as_slice()),
+        &ctx.security_context,
+    )?;
+    let use_remote = cluster_plan.as_ref().is_some_and(|p| p.any_remote);
+
+    let breaker = Arc::new(engine.breakers());
+    let mut executor = PplExecutor::new(breaker);
+    let batches = if use_remote {
+        let cluster_plan = cluster_plan.expect("checked above");
+        let target_indices: Vec<String> = cluster_plan
+            .tables
+            .iter()
+            .map(|t| match t {
+                crate::sql_remote::PlannedTable::Local { name }
+                | crate::sql_remote::PlannedTable::Remote { name, .. } => name.clone(),
+            })
+            .collect();
+        let cancel = CancellationToken::with_timeout(resolve_sql_timeout(ctx));
+        let mut spec =
+            quorix_search::TaskSpec::new("indices:data/read/ppl").with_cancel_token(cancel);
+        spec.target_indices = target_indices;
+        let task_guard = crate::by_query::registry().register(spec, &ctx.security_context);
+        let mut active_scans =
+            crate::sql_remote::ActiveRemoteScans::new(task_guard.token().clone());
+
+        let reg_outcome: QuorixResult<()> = async {
+            for table in &cluster_plan.tables {
+                match table {
+                    crate::sql_remote::PlannedTable::Local { name } => {
+                        let (segments, security) = crate::sql_remote::local_table_segments(
+                            engine,
+                            name,
+                            &ctx.security_context,
+                        )?;
+                        executor.register_index(name, segments, security, BTreeSet::new());
+                    }
+                    crate::sql_remote::PlannedTable::Remote { name, units } => {
+                        let source = crate::sql_remote::ClusterUnitSource::open_with_schema(
+                            Arc::clone(engine),
+                            name.clone(),
+                            units.clone(),
+                            ctx.security_context.clone(),
+                            mv_fields.clone(),
+                            &ctx.headers,
+                            task_guard.token().clone(),
+                        )
+                        .await?;
+                        active_scans.register(Arc::clone(&source));
+                        executor.register_provider(
+                            name,
+                            Arc::new(QuorixTableProvider::from_remote(source)),
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(err) = reg_outcome {
+            active_scans.close_all().await;
+            engine
+                .sql_ppl_service
+                .ppl_stats
+                .record(started.elapsed(), false);
+            return Err(cluster_plan.explain_error(&referenced_tables, &ctx.security_context, err));
+        }
+
+        let exec_res = executor
+            .execute_plan(&ppl_plan, &ctx.security_context)
+            .await;
+        active_scans.close_all().await;
+        match exec_res {
+            Ok(b) => b,
+            Err(e) => {
+                engine
+                    .sql_ppl_service
+                    .ppl_stats
+                    .record(started.elapsed(), false);
+                return Err(cluster_plan.explain_error(
+                    &referenced_tables,
+                    &ctx.security_context,
+                    e,
+                ));
+            }
+        }
+    } else {
+        let mut index_tables = engine.index_tables(query, &ctx.security_context)?;
+        let security = index_tables.sec.clone();
+        for (name, segments) in std::mem::take(&mut index_tables.tables) {
+            executor.register_index(&name, segments, security.clone(), BTreeSet::new());
+        }
+
+        match executor.execute_plan(&ppl_plan, &security).await {
+            Ok(b) => b,
+            Err(e) => {
+                engine
+                    .sql_ppl_service
+                    .ppl_stats
+                    .record(started.elapsed(), false);
+                if let Some(ref cp) = cluster_plan
+                    && !cp.hidden.is_empty()
+                {
+                    return Err(cp.explain_error(&referenced_tables, &ctx.security_context, e));
+                }
+                return Err(index_tables.explain_error(query, e));
+            }
         }
     };
     let total: usize = batches.iter().map(|b| b.num_rows()).sum();
@@ -722,7 +1065,7 @@ async fn op_ppl_query(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> Qu
     Ok(typed_response(StatusCode::OK, &ct, payload))
 }
 
-fn op_ppl_explain(ctx: &HttpRequestContext) -> QuorixResult<Resp> {
+fn op_ppl_explain(engine: &SingleNodeEngine, ctx: &HttpRequestContext) -> QuorixResult<Resp> {
     let body = parse_body_json(ctx)?;
     let Some(query) = body.get("query").and_then(Value::as_str) else {
         return Err(QuorixError::IllegalArgument {
@@ -732,10 +1075,11 @@ fn op_ppl_explain(ctx: &HttpRequestContext) -> QuorixResult<Resp> {
     let plan = parse_and_lower_ppl(query).map_err(|e| QuorixError::IllegalArgument {
         reason: e.to_string(),
     })?;
-    Ok(json_val_response(
-        StatusCode::OK,
-        explain_ppl_plan(&plan, Some(&format!("{plan:?}"))),
-    ))
+    let mut explained = explain_ppl_plan(&plan, Some(&format!("{plan:?}")));
+    let tables = collect_ppl_tables(&plan);
+    let sources = crate::sql_remote::explain_sources(engine, &tables, &ctx.security_context);
+    annotate_explain_sources(&mut explained, &sources);
+    Ok(json_val_response(StatusCode::OK, explained))
 }
 
 fn op_ppl_stats(engine: &SingleNodeEngine) -> Resp {

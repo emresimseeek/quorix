@@ -442,6 +442,37 @@ impl<T> Contexts<T> {
         held.remove(&number).map(|h| h.value).ok_or_else(missing)
     }
 
+    /// Returns a clone of context `id` owned by `owner` and extends its expiry by `keep`.
+    pub fn get_checked(
+        &self,
+        id: &str,
+        owner: ContextOwner<'_>,
+        keep: Duration,
+        now: Instant,
+    ) -> QuorixResult<T>
+    where
+        T: Clone,
+    {
+        let missing = || QuorixError::ResourceNotFound {
+            resource_type: "search_context".to_owned(),
+            reason: format!("No search context found for id [{id}]"),
+            resource_id: id.to_owned(),
+        };
+        let number = u128::from_str_radix(id, 16).map_err(|_| missing())?;
+        let mut held = self.lock();
+        let entry = held.get_mut(&number).ok_or_else(missing)?;
+        if entry.user != owner.user
+            || entry.tenant != *owner.tenant
+            || entry.security_epoch != owner.security_epoch
+            || entry.node != owner.node
+            || entry.expires <= now
+        {
+            return Err(missing());
+        }
+        entry.expires = now + keep;
+        Ok(entry.value.clone())
+    }
+
     /// Frees the contexts whose time has passed.
     pub fn sweep(&self, now: Instant) {
         let expired = take_expired(&mut self.lock(), now);

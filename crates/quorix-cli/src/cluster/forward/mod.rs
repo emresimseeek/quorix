@@ -31,6 +31,7 @@ use quorix_common::{
 };
 use quorix_http::cluster_service::{NodeHttpRequest, NodeHttpResponse};
 use quorix_http::remote_search::{PEER_HEADER, STEP_HEADER, UNITS_HEADER};
+use quorix_http::sql_remote::SQL_STEP_HEADER;
 use quorix_http::{FullBytesBody, HttpHandler, HttpRequestContext, Response, error_response};
 use quorix_index::{FlakeIdGenerator, resolve_template};
 use quorix_transport::NodeCallError;
@@ -139,6 +140,7 @@ impl ForwardingHandler {
         ctx.headers.remove(STEP_HEADER);
         ctx.headers.remove(PEER_HEADER);
         ctx.headers.remove(UNITS_HEADER);
+        ctx.headers.remove(SQL_STEP_HEADER);
         ctx.headers.remove(repeat::GENERATED_ID_HEADER);
         ctx.headers.remove(repeat::GENERATED_IDS_HEADER);
         ctx.headers.remove(repeat::PIPELINE_DONE_HEADER);
@@ -926,9 +928,6 @@ impl ForwardingHandler {
                 };
             }
         }
-        if let Some(refusal) = self.refuse_split_across_nodes(group, expr.as_deref(), &ctx.body) {
-            return refusal;
-        }
         let deadline = Instant::now() + READ_WAIT;
         let request = node_request(&ctx, Self::call_timeout(deadline));
         let me = self.me().clone();
@@ -966,70 +965,6 @@ impl ForwardingHandler {
             })
             .await;
         self.finish(ctx, outcome, cursor).await
-    }
-
-    fn refuse_split_across_nodes(
-        &self,
-        group: &str,
-        _expr: Option<&str>,
-        body: &[u8],
-    ) -> Option<Response<FullBytesBody>> {
-        if !self.core.has_cluster() {
-            return None;
-        }
-        let state = self.core.state();
-        if matches!(group, "sql.query" | "ppl.query") {
-            let query = serde_json::from_slice::<serde_json::Value>(body)
-                .ok()
-                .and_then(|v| {
-                    v.get("query")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned)
-                })?;
-            let referenced = sql_ppl_tables(&query);
-            let mut split_across = Vec::new();
-            for (name, uuid) in state.indices_by_name.iter() {
-                if !referenced
-                    .iter()
-                    .any(|t| quorix_common::wildcard_match(t, &name.to_ascii_lowercase()))
-                {
-                    continue;
-                }
-                let Some(meta) = state.index_by_uuid(uuid).filter(|m| m.is_split()) else {
-                    continue;
-                };
-                let copies = copies_of(&state, Some(name));
-                let unit_copies = copies_for_all_units(&state, &copies);
-                if read_node(
-                    self.me(),
-                    &unit_copies,
-                    &state.data_order,
-                    0,
-                    |n| is_present(&state, n),
-                    &[],
-                )
-                .is_none()
-                {
-                    split_across.push(meta.name.clone());
-                }
-            }
-            if !split_across.is_empty() {
-                let reason = format!(
-                    "SQL and PPL queries cannot be executed over split index [{}] whose shards \
-                     live on different nodes",
-                    split_across.join(", ")
-                );
-                let error_type = if group == "sql.query" {
-                    "SQLFeatureNotSupportedException"
-                } else {
-                    "illegal_argument_exception"
-                };
-                let (status, value) = steps::error_body(400, error_type, &reason);
-                return Some(split::json_response(status, &value));
-            }
-            return None;
-        }
-        None
     }
 
     async fn route_split_doc_read(
@@ -2300,27 +2235,6 @@ fn dropped_write_response(index: &str, id: &str) -> Response<FullBytesBody> {
     )
 }
 
-fn sql_ppl_tables(query: &str) -> Vec<String> {
-    let lower = query.to_ascii_lowercase();
-    let mut tables = Vec::new();
-    for command in lower.split(['|', ';']) {
-        let mut in_tables = false;
-        let words = command
-            .split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.' | '-' | '*')))
-            .filter(|word| !word.is_empty());
-        for word in words {
-            match word {
-                "from" | "join" | "source" | "index" | "describe" | "show" => in_tables = true,
-                "where" | "on" | "using" | "group" | "having" | "order" | "limit" | "select"
-                | "union" | "and" | "or" | "by" => in_tables = false,
-                _ if in_tables => tables.push(word.to_owned()),
-                _ => {}
-            }
-        }
-    }
-    tables
-}
-
 fn is_doc_read_group(group: &str) -> bool {
     matches!(
         group,
@@ -2487,12 +2401,13 @@ fn is_not_run(answer: &NodeHttpResponse) -> bool {
 }
 
 /// Requests whose target indices are in the body, which is not read here.
-const BODY_TARGETED: [&str; 5] = [
+const BODY_TARGETED: [&str; 6] = [
     "msearch",
     "msearch_template",
     "mget",
     "mtermvectors",
     "sql.query",
+    "ppl.query",
 ];
 
 /// The indices that the body of a multi-document or multi-search request names, `None` when it
@@ -2522,6 +2437,18 @@ fn body_indices(group: &str, body: &[u8]) -> Option<String> {
                 let header: serde_json::Value = serde_json::from_str(header).ok()?;
                 add(header.get("index")?);
             }
+        }
+        "sql.query" => {
+            let doc: serde_json::Value = serde_json::from_slice(body).ok()?;
+            let query = doc.get("query")?.as_str()?;
+            let plan = quorix_plugins::quorix_sql_ppl::parse_and_lower(query).ok()?;
+            names = quorix_plugins::quorix_sql_ppl::collect_sql_tables(&plan);
+        }
+        "ppl.query" => {
+            let doc: serde_json::Value = serde_json::from_slice(body).ok()?;
+            let query = doc.get("query")?.as_str()?;
+            let plan = quorix_plugins::quorix_sql_ppl::parse_and_lower_ppl(query).ok()?;
+            names = quorix_plugins::quorix_sql_ppl::collect_ppl_tables(&plan);
         }
         _ => return None,
     }
@@ -2670,6 +2597,18 @@ mod tests {
         assert_eq!(body_indices("mget", br#"{"docs":[{"_id":"1"}]}"#), None);
         assert_eq!(body_indices("mget", br#"{"ids":["1"]}"#), None);
         assert_eq!(body_indices("sql.query", b"{}"), None);
+        assert_eq!(
+            body_indices(
+                "sql.query",
+                br#"{"query":"SELECT a.id FROM t_b a JOIN t_a b ON a.id = b.id"}"#
+            )
+            .as_deref(),
+            Some("t_a,t_b")
+        );
+        assert_eq!(
+            body_indices("ppl.query", br#"{"query":"source=orders | stats count()"}"#).as_deref(),
+            Some("orders")
+        );
     }
 
     #[test]

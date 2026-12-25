@@ -170,15 +170,23 @@ pub fn discover_schema(
     Arc::new(Schema::new(arrow_fields))
 }
 
-/// DataFusion [`TableProvider`] wrapping Quorix immutable `.qseg` segments.
+/// Table backing store: immutable local `.qseg` segments or a remote per-unit batch source.
+enum TableSource {
+    Local(Vec<Arc<dyn SegmentReader>>),
+    Remote(Arc<dyn crate::remote_scan::RemoteUnitSource>),
+}
+
+/// DataFusion [`TableProvider`] wrapping Quorix immutable `.qseg` segments or a remote per-unit
+/// batch source.
 ///
 /// Enforces fail-closed [`SecurityContext`] (DLS/FLS/masking) on schema discovery,
 /// filter pushdown, statistics reporting, and execution.
 pub struct QuorixTableProvider {
-    segments: Vec<Arc<dyn SegmentReader>>,
+    source: TableSource,
     security: SecurityContext,
     multi_value_fields: BTreeSet<String>,
     base_query: Option<Query>,
+    base_query_dsl: Option<Vec<u8>>,
     analyzers: Arc<AnalyzerRegistry>,
     schema: SchemaRef,
     doc_value_fields: RwLock<BTreeSet<String>>,
@@ -186,12 +194,20 @@ pub struct QuorixTableProvider {
 
 impl fmt::Debug for QuorixTableProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (is_remote, segment_count) = match &self.source {
+            TableSource::Local(segments) => (false, segments.len()),
+            TableSource::Remote(remote) => (true, remote.units().len()),
+        };
         f.debug_struct("QuorixTableProvider")
-            .field("segment_count", &self.segments.len())
+            .field("remote", &is_remote)
+            .field("segment_or_unit_count", &segment_count)
             .field("has_dls", &self.security.has_dls())
             .field("has_fls", &self.security.has_fls())
             .field("multi_value_fields", &self.multi_value_fields)
-            .field("has_base_query", &self.base_query.is_some())
+            .field(
+                "has_base_query",
+                &(self.base_query.is_some() || self.base_query_dsl.is_some()),
+            )
             .field("schema", &self.schema)
             .finish()
     }
@@ -207,10 +223,11 @@ impl QuorixTableProvider {
     ) -> Self {
         let schema = discover_schema(&segments, &security, &multi_value_fields);
         Self {
-            segments,
+            source: TableSource::Local(segments),
             security,
             multi_value_fields,
             base_query: None,
+            base_query_dsl: None,
             analyzers: Arc::new(AnalyzerRegistry::default()),
             schema,
             doc_value_fields: RwLock::new(BTreeSet::new()),
@@ -227,10 +244,29 @@ impl QuorixTableProvider {
         schema: SchemaRef,
     ) -> Self {
         Self {
-            segments,
+            source: TableSource::Local(segments),
             security,
             multi_value_fields,
             base_query: None,
+            base_query_dsl: None,
+            analyzers: Arc::new(AnalyzerRegistry::default()),
+            schema,
+            doc_value_fields: RwLock::new(BTreeSet::new()),
+        }
+    }
+
+    /// Creates a [`QuorixTableProvider`] backed by a remote per-unit Arrow batch source.
+    #[must_use]
+    pub fn from_remote(source: Arc<dyn crate::remote_scan::RemoteUnitSource>) -> Self {
+        let security = source.security().clone();
+        let multi_value_fields = source.multi_value_fields().clone();
+        let schema = source.schema();
+        Self {
+            source: TableSource::Remote(source),
+            security,
+            multi_value_fields,
+            base_query: None,
+            base_query_dsl: None,
             analyzers: Arc::new(AnalyzerRegistry::default()),
             schema,
             doc_value_fields: RwLock::new(BTreeSet::new()),
@@ -243,6 +279,19 @@ impl QuorixTableProvider {
     pub fn with_query(mut self, query: Query) -> Self {
         self.base_query = Some(query);
         self
+    }
+
+    /// Attaches raw OpenSearch Query DSL JSON bytes forwarded to remote scan units.
+    #[must_use]
+    pub fn with_base_query_dsl(mut self, query_dsl: Vec<u8>) -> Self {
+        self.base_query_dsl = Some(query_dsl);
+        self
+    }
+
+    /// Returns `true` when this table scans units over a remote batch source.
+    #[must_use]
+    pub fn is_remote(&self) -> bool {
+        matches!(self.source, TableSource::Remote(_))
     }
 
     /// Overrides the analyzer registry used when executing pushed-down full-text queries.
@@ -292,20 +341,36 @@ impl QuorixTableProvider {
         })
     }
 
-    /// Builds a [`QuorixScanExec`] directly for inspection (e.g., checking `partition_statistics`).
-    pub fn build_scan_exec(
+    fn compute_source_fields(&self, projected_schema: &SchemaRef) -> BTreeSet<String> {
+        let doc_value_fields = self
+            .doc_value_fields
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        projected_schema
+            .fields()
+            .iter()
+            .filter(|f| {
+                matches!(f.data_type(), DataType::Float64)
+                    && f.metadata()
+                        .get("quorix.field_type")
+                        .is_some_and(|t| t == "scaled_float" || t == "half_float")
+                    && !doc_value_fields.contains(f.name())
+            })
+            .map(|f| f.name().clone())
+            .collect()
+    }
+
+    fn project_and_push_filters(
         &self,
         projection: Option<&[usize]>,
         filters: &[Expr],
-        limit: Option<usize>,
-    ) -> DfResult<QuorixScanExec> {
+    ) -> DfResult<(SchemaRef, Vec<Query>)> {
         let projected_schema = match projection {
             Some(indices) => Arc::new(self.schema.project(indices).map_err(|e| {
                 DataFusionError::ArrowError(Box::new(e), Some("projection failed".to_owned()))
             })?),
             None => Arc::clone(&self.schema),
         };
-
         let mut pushed_filters = Vec::new();
         for expr in filters {
             if !self.is_pushable(expr) {
@@ -315,30 +380,28 @@ impl QuorixTableProvider {
                 pushed_filters.push(q);
             }
         }
+        Ok((projected_schema, pushed_filters))
+    }
 
-        let effective_query = combine_queries(self.base_query.as_ref(), &pushed_filters);
-
-        let source_fields: BTreeSet<String> = {
-            let doc_value_fields = self
-                .doc_value_fields
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            projected_schema
-                .fields()
-                .iter()
-                .filter(|f| {
-                    matches!(f.data_type(), DataType::Float64)
-                        && f.metadata()
-                            .get("quorix.field_type")
-                            .is_some_and(|t| t == "scaled_float" || t == "half_float")
-                        && !doc_value_fields.contains(f.name())
-                })
-                .map(|f| f.name().clone())
-                .collect()
+    /// Builds a [`QuorixScanExec`] directly for inspection (e.g., checking `partition_statistics`).
+    pub fn build_scan_exec(
+        &self,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> DfResult<QuorixScanExec> {
+        let TableSource::Local(ref segments) = self.source else {
+            return Err(DataFusionError::Execution(
+                "cannot build local QuorixScanExec for a remote table".to_owned(),
+            ));
         };
+        let (projected_schema, pushed_filters) =
+            self.project_and_push_filters(projection, filters)?;
+        let effective_query = combine_queries(self.base_query.as_ref(), &pushed_filters);
+        let source_fields = self.compute_source_fields(&projected_schema);
 
         Ok(QuorixScanExec::new(
-            self.segments.clone(),
+            segments.clone(),
             self.security.clone(),
             self.multi_value_fields.clone(),
             projected_schema,
@@ -347,6 +410,44 @@ impl QuorixTableProvider {
             limit,
         )
         .with_source_fields(source_fields))
+    }
+
+    /// Builds either [`QuorixScanExec`] (local tables) or
+    /// [`crate::remote_scan::RemoteScanExec`] (tables with remote units).
+    pub fn build_exec(
+        &self,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        match &self.source {
+            TableSource::Local(_) => {
+                Ok(Arc::new(self.build_scan_exec(projection, filters, limit)?)
+                    as Arc<dyn ExecutionPlan>)
+            }
+            TableSource::Remote(remote) => {
+                let (projected_schema, pushed_filters) =
+                    self.project_and_push_filters(projection, filters)?;
+                let pushed_only = if self.base_query_dsl.is_some() {
+                    combine_queries(None, &pushed_filters)
+                } else {
+                    combine_queries(self.base_query.as_ref(), &pushed_filters)
+                };
+                let query_dsl = crate::remote_scan::combine_query_dsl(
+                    self.base_query_dsl.as_deref(),
+                    pushed_only.as_ref(),
+                );
+                let source_fields = self.compute_source_fields(&projected_schema);
+                Ok(Arc::new(crate::remote_scan::RemoteScanExec::new(
+                    Arc::clone(remote),
+                    projected_schema,
+                    query_dsl,
+                    self.multi_value_fields.clone(),
+                    source_fields,
+                    limit,
+                )) as Arc<dyn ExecutionPlan>)
+            }
+        }
     }
 }
 
@@ -391,11 +492,8 @@ impl TableProvider for QuorixTableProvider {
         'life3: 'async_trait,
         Self: 'async_trait,
     {
-        let res = self.build_scan_exec(projection, filters, limit);
-        Box::pin(async move {
-            let exec = res?;
-            Ok(Arc::new(exec) as Arc<dyn ExecutionPlan>)
-        })
+        let res = self.build_exec(projection, filters, limit);
+        Box::pin(async move { res })
     }
 }
 
@@ -557,57 +655,69 @@ impl QuorixScanExec {
         seg: &dyn SegmentReader,
         limit: Option<usize>,
     ) -> DfResult<Vec<(u32, f32)>> {
-        if let Some(ref query) = self.pushed_query {
-            let res = execute_query_on_segment(
-                query,
-                seg,
-                &self.security,
-                &self.analyzers,
-                QueryExecOptions::default(),
-            )
+        collect_matching_docs_on_segment(
+            seg,
+            &self.security,
+            self.pushed_query.as_ref(),
+            &self.analyzers,
+            limit,
+        )
+    }
+}
+
+/// Collects matching `(doc_id, score)` rows from `seg` honoring block-join root filtering and
+/// fail-closed [`SecurityContext`] enforcement.
+pub fn collect_matching_docs_on_segment(
+    seg: &dyn SegmentReader,
+    sec: &SecurityContext,
+    pushed_query: Option<&Query>,
+    analyzers: &AnalyzerRegistry,
+    limit: Option<usize>,
+) -> DfResult<Vec<(u32, f32)>> {
+    if let Some(query) = pushed_query {
+        let res = execute_query_on_segment(query, seg, sec, analyzers, QueryExecOptions::default())
             .map_err(|e| DataFusionError::Execution(format!("quorix-query failed: {e}")))?;
 
-            let bj = seg.block_join(&self.security);
-            let root_bits = bj.as_ref().and_then(|b| b.parent_bitset(0));
-            let mut out: Vec<(u32, f32)> = res
-                .hits
-                .into_iter()
-                .filter(|hit| root_bits.is_none_or(|pb| pb.is_parent(hit.doc_id)))
-                .map(|hit| (hit.doc_id, hit.score))
-                .collect();
-            if let Some(max) = limit {
-                out.truncate(max);
-            }
-            return Ok(out);
-        }
-
-        let live = seg.effective_live_docs(&self.security);
-        let bj = seg.block_join(&self.security);
+        let bj = seg.block_join(sec);
         let root_bits = bj.as_ref().and_then(|b| b.parent_bitset(0));
-        let priv_token =
-            InternalSystemPrivilege::acquire_audited_internal("quorix-sql-ppl::scan_live_docs");
-        let doc_count = seg.doc_count_internal(&priv_token);
-        let mut out = Vec::new();
-        let mut cursor = 0_u32;
-        while let Some(doc) = live.next_live(cursor) {
-            if doc >= doc_count {
+        let mut out: Vec<(u32, f32)> = res
+            .hits
+            .into_iter()
+            .filter(|hit| root_bits.is_none_or(|pb| pb.is_parent(hit.doc_id)))
+            .map(|hit| (hit.doc_id, hit.score))
+            .collect();
+        if let Some(max) = limit {
+            out.truncate(max);
+        }
+        return Ok(out);
+    }
+
+    let live = seg.effective_live_docs(sec);
+    let bj = seg.block_join(sec);
+    let root_bits = bj.as_ref().and_then(|b| b.parent_bitset(0));
+    let priv_token =
+        InternalSystemPrivilege::acquire_audited_internal("quorix-sql-ppl::scan_live_docs");
+    let doc_count = seg.doc_count_internal(&priv_token);
+    let mut out = Vec::new();
+    let mut cursor = 0_u32;
+    while let Some(doc) = live.next_live(cursor) {
+        if doc >= doc_count {
+            break;
+        }
+        if root_bits.is_none_or(|pb| pb.is_parent(doc)) {
+            out.push((doc, 1.0_f32));
+            if let Some(max) = limit
+                && out.len() >= max
+            {
                 break;
             }
-            if root_bits.is_none_or(|pb| pb.is_parent(doc)) {
-                out.push((doc, 1.0_f32));
-                if let Some(max) = limit
-                    && out.len() >= max
-                {
-                    break;
-                }
-            }
-            match doc.checked_add(1) {
-                Some(next) => cursor = next,
-                None => break,
-            }
         }
-        Ok(out)
+        match doc.checked_add(1) {
+            Some(next) => cursor = next,
+            None => break,
+        }
     }
+    Ok(out)
 }
 
 impl DisplayAs for QuorixScanExec {
@@ -676,6 +786,19 @@ impl ExecutionPlan for QuorixScanExec {
         let stream = MemoryStream::try_new(batches, schema, None)?;
         Ok(Box::pin(stream))
     }
+}
+
+/// Builds a single Arrow [`RecordBatch`] from matched `(doc_id, score)` rows on `seg`,
+/// strictly passing `&SecurityContext` to every `SegmentReader` / `ScopedDocValues` access.
+pub fn build_record_batch_from_docs(
+    seg: &dyn SegmentReader,
+    sec: &SecurityContext,
+    schema: &SchemaRef,
+    multi_value_fields: &BTreeSet<String>,
+    source_fields: &BTreeSet<String>,
+    docs: &[(u32, f32)],
+) -> DfResult<RecordBatch> {
+    build_record_batch(seg, sec, schema, multi_value_fields, source_fields, docs)
 }
 
 /// Builds a single Arrow [`RecordBatch`] from matched `(doc_id, score)` rows on `seg`,

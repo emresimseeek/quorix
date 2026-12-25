@@ -3270,6 +3270,8 @@ pub struct SingleNodeEngine {
     pub(crate) replication_hook: std::sync::OnceLock<Arc<dyn ReplicationHook>>,
     /// Query steps of searches that another node received, waiting for their fetch step.
     pub(crate) node_steps: crate::remote_search::Contexts<Box<crate::core_handler::HeldSearch>>,
+    /// Open point-in-time SQL/PPL remote scan contexts waiting for page or close steps.
+    pub(crate) sql_scan_steps: crate::remote_search::Contexts<crate::sql_remote::SqlScanContext>,
     /// Time that the searches this node received spent in their phases.
     request_stats: crate::request_phases::RequestStats,
     /// Set on a node of a cluster, which answers the steps of a search.
@@ -3608,6 +3610,14 @@ impl SingleNodeEngine {
         *self.breakers.write().unwrap_or_else(|e| e.into_inner()) = breakers;
     }
 
+    /// Returns a cloned handle to the node's circuit breaker registry.
+    pub(crate) fn breakers(&self) -> CircuitBreakerRegistry {
+        self.breakers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub(crate) fn breaker_registry(&self) -> CircuitBreakerRegistry {
         let registry = self
             .breakers
@@ -3852,6 +3862,7 @@ impl SingleNodeEngine {
             dangling_indices: Arc::new(quorix_cluster::DanglingIndicesManager::new()),
             replication_hook: std::sync::OnceLock::new(),
             node_steps: crate::remote_search::Contexts::default(),
+            sql_scan_steps: crate::remote_search::Contexts::default(),
             request_stats: crate::request_phases::RequestStats::default(),
             node_steps_enabled: std::sync::atomic::AtomicBool::new(false),
             remote_writer: std::sync::OnceLock::new(),
@@ -11418,9 +11429,11 @@ impl SingleNodeEngine {
         self.node_steps_enabled.load(Ordering::Acquire)
     }
 
-    /// Frees the search contexts whose fetch step never came.
+    /// Frees the search and SQL/PPL scan contexts whose keep-alive has passed.
     pub fn sweep_search_steps(&self) {
-        self.node_steps.sweep(std::time::Instant::now());
+        let now = std::time::Instant::now();
+        self.node_steps.sweep(now);
+        self.sql_scan_steps.sweep(now);
     }
 
     /// How long the context of a query step waits for its fetch step.
