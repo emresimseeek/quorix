@@ -210,8 +210,14 @@ impl Inner {
             .fold(self.primary_local, i64::min)
     }
 
-    /// Raises the global checkpoint to the computed one; returns the new value when it rose.
+    /// Raises the global checkpoint to the computed one while this node is actively serving as
+    /// primary; returns the new value when it rose. Outside `Phase::Active`, `in_sync` is empty
+    /// or stale, so computing the minimum would wrongly advance global to `primary_local` and
+    /// trim operations still needed by lagging copies.
     fn raise_global(&mut self) -> Option<i64> {
+        if self.phase != Phase::Active {
+            return None;
+        }
         let computed = self.computed_global();
         (computed > self.global).then(|| {
             self.global = computed;
@@ -704,6 +710,13 @@ impl ShardTracker {
     #[must_use]
     pub fn is_converting(&self) -> bool {
         !self.lock().converting.is_empty()
+    }
+
+    /// `true` when the shard is active and neither write-blocked nor converting.
+    #[must_use]
+    pub fn can_begin_write(&self) -> bool {
+        let inner = self.lock();
+        inner.phase == Phase::Active && inner.blocked == 0 && inner.converting.is_empty()
     }
 
     /// `true` while this node is the active primary of `term`.
@@ -1541,5 +1554,47 @@ mod tests {
             meta.shard_allocations[0].in_sync,
             vec![node("c"), node("b")]
         );
+    }
+
+    #[test]
+    fn global_checkpoint_does_not_rise_while_not_active() {
+        let tracker = ShardTracker::new(IndexUuid::from_bytes([9; 16]), "ta", node("a"));
+        let term1 = alloc(1, "a", &["a", "b"], &[]);
+        tracker.apply_state(&term1, 1);
+        tracker.activate(1, &term1, 1, 10, 10).expect("activate 1");
+        tracker.record_checkpoint(&node("b"), 10);
+        assert_eq!(tracker.global_checkpoint(), 10);
+
+        // Entering Promoting clears `in_sync`; lingering writes or reports must not advance
+        // the global checkpoint past what copy `b` holds.
+        let term2 = alloc(2, "a", &["a", "b"], &[]);
+        assert_eq!(
+            tracker.apply_state(&term2, 2),
+            StateEffect::NeedsPromotion { term: 2 }
+        );
+        assert_eq!(tracker.phase(), Phase::Promoting);
+        assert_eq!(tracker.record_primary_checkpoint(15), None);
+        assert_eq!(tracker.record_checkpoint(&node("b"), 15), None);
+        assert_eq!(tracker.mark_failed(&node("b"), 2), None);
+        assert_eq!(tracker.global_checkpoint(), 10);
+
+        // Activating term 2 with `b` still at 10 keeps `b` in sync and global at 10.
+        tracker.activate(2, &term2, 2, 15, 10).expect("activate 2");
+        assert_eq!(tracker.record_checkpoint(&node("b"), 10), None);
+        assert_eq!(tracker.global_checkpoint(), 10);
+        assert_eq!(tracker.in_sync_copies(), vec![(node("b"), 10)]);
+
+        // Suspended and Idle must not raise global either.
+        tracker.suspend();
+        assert_eq!(tracker.phase(), Phase::Suspended);
+        assert_eq!(tracker.record_primary_checkpoint(20), None);
+        assert_eq!(tracker.record_checkpoint(&node("b"), 20), None);
+        assert_eq!(tracker.mark_failed(&node("b"), 3), None);
+        assert_eq!(tracker.global_checkpoint(), 10);
+
+        tracker.retire();
+        assert_eq!(tracker.phase(), Phase::Idle);
+        assert_eq!(tracker.record_primary_checkpoint(25), None);
+        assert_eq!(tracker.global_checkpoint(), 10);
     }
 }

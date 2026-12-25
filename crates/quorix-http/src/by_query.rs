@@ -2909,6 +2909,11 @@ fn drain_pages(
             }
             written?;
         } else {
+            let page_timeout = plan
+                .write_timeout
+                .unwrap_or(crate::active_shards::DEFAULT_WRITE_TIMEOUT);
+            batch.writes.deadline = Some(std::time::Instant::now() + page_timeout);
+            batch.writes.timeout = plan.write_timeout;
             for doc in &page.docs[..take] {
                 if worker.cancel.is_cancelled() {
                     break;
@@ -2919,14 +2924,18 @@ fn drain_pages(
                 }
             }
             // One write of the log per page, as for `_bulk`. Also after an error: the documents
-            // before it are written.
-            let flushed = engine.flush_wal_batch(std::mem::take(&mut batch.writes))?;
+            // before it are written. Include any partial flushes made while releasing permits to
+            // wait on another shard.
+            let mut flushes = std::mem::take(&mut batch.writes.flushes);
+            flushes.push(engine.flush_wal_batch(std::mem::take(&mut batch.writes))?);
             written?;
-            if let Some(err) = flushed.wal_errors.into_values().next() {
-                return Err(err);
-            }
-            for ack in flushed.acks.into_values() {
-                ack?;
+            for flushed in flushes {
+                if let Some(err) = flushed.wal_errors.into_values().next() {
+                    return Err(err);
+                }
+                for ack in flushed.acks.into_values() {
+                    ack?;
+                }
             }
         }
         outcome.dest_indices.append(&mut batch.dest_indices);

@@ -70,14 +70,15 @@ pub use wal::{
     PlannedWalFrame, ReplayedEntry, RetireStats, SOURCE_CODEC_RAW_UTF8, SegmentReplayReport,
     TruncationReason, WAL_ALLOC_TEMP_PREFIX, WAL_ALLOC_TEMP_SUFFIX, WAL_BLOCK_SIZE,
     WAL_FRAME_HEADER_LEN, WAL_MAGIC, WAL_RECYCLE_PREFIX, WAL_SEGMENT_PREFIX, WAL_SEGMENT_SUFFIX,
-    WAL_TRAILER_LEN, WalCodecError, WalCommitReceipt, WalFrameContext, WalFrameHeader,
-    WalFrameLayout, WalFrameMeta, WalOpType, WalPoolStats, WalRecord, WalReplayError,
-    WalReplayOptions, WalReplayReader, WalReplayResult, WalSegmentPool, WalSegmentPoolConfig,
-    WalSource, WalTruncation, WalWriteCursor, WalWriter, crc32c, crc32c_update, decode_frame,
-    decode_records, encode_frame_into_aligned_buf, encode_frame_into_slice, encode_frame_to_vec,
-    encode_records, frame_xxh3_64, is_wal_alloc_temp_filename, parse_wal_recycle_filename,
-    parse_wal_segment_filename, replay_slices, replay_wal_dir, wal_alloc_temp_filename,
-    wal_recycle_filename, wal_segment_filename,
+    WAL_TRAILER_LEN, WalCodecError, WalCommitReceipt, WalCommitWaiter, WalFrameContext,
+    WalFrameHeader, WalFrameLayout, WalFrameMeta, WalOpType, WalPoolStats, WalRecord,
+    WalReplayError, WalReplayOptions, WalReplayReader, WalReplayResult, WalSegmentPool,
+    WalSegmentPoolConfig, WalSource, WalTruncation, WalWriteCursor, WalWriter, crc32c,
+    crc32c_update, decode_frame, decode_records, encode_frame_into_aligned_buf,
+    encode_frame_into_slice, encode_frame_to_vec, encode_records, frame_xxh3_64,
+    is_wal_alloc_temp_filename, parse_wal_recycle_filename, parse_wal_segment_filename,
+    replay_slices, replay_wal_dir, wal_alloc_temp_filename, wal_recycle_filename,
+    wal_segment_filename,
 };
 
 /// Canonical crate identifier for diagnostics and workspace checks.

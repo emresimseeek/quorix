@@ -3997,6 +3997,8 @@ struct ItemMark {
     end: usize,
     index: String,
     key: Option<quorix_common::ShardKey>,
+    /// Index into the list of flush outcomes (partial flushes followed by the final one).
+    flush_gen: usize,
     wrote_wal: bool,
     action: &'static str,
     id: String,
@@ -4004,12 +4006,12 @@ struct ItemMark {
     ack: crate::replication::ShardAck,
 }
 
-/// Fills the `_shards` of the written items. Each item reads only its own unit's WAL error or
-/// replication ack so one failing unit never turns sibling units' items into errors.
+/// Fills the `_shards` of the written items. Each item reads only its own flush generation's WAL
+/// error or replication ack so one failing unit or later flush never alters sibling items' answers.
 fn with_shard_answers(
     results: Vec<u8>,
     marks: &[ItemMark],
-    flushed: &crate::engine::FlushOutcome,
+    flushes: &[crate::engine::FlushOutcome],
     state: &quorix_common::ClusterState,
 ) -> (Vec<u8>, bool) {
     let mut out = Vec::with_capacity(results.len() + marks.len() * 48);
@@ -4033,8 +4035,10 @@ fn with_shard_answers(
         out.extend_from_slice(b"}}");
     };
     for mark in marks {
+        let flushed = flushes.get(mark.flush_gen);
         if mark.wrote_wal
             && let Some(key) = mark.key
+            && let Some(flushed) = flushed
             && let Some(err) = flushed.wal_errors.get(&key)
         {
             failed = true;
@@ -4043,7 +4047,9 @@ fn with_shard_answers(
             cursor = mark.end;
             continue;
         }
-        let unit_ack = mark.key.and_then(|key| flushed.acks.get(&key));
+        let unit_ack = mark
+            .key
+            .and_then(|key| flushed.and_then(|f| f.acks.get(&key)));
         match unit_ack {
             Some(Err(err)) => {
                 failed = true;
@@ -4356,11 +4362,19 @@ fn execute_bulk(
     let mut wal_batch = crate::engine::WriteBatch {
         wait_for_active_shards,
         timeout,
+        deadline: Some(
+            std::time::Instant::now()
+                + timeout.unwrap_or(crate::active_shards::DEFAULT_WRITE_TIMEOUT),
+        ),
+        refresh: refresh.refreshes(),
         ..Default::default()
     };
-    let mut precomputed: Vec<
-        Option<(QuorixResult<WriteOutcome>, Option<quorix_common::ShardKey>)>,
-    > = (0..items.len()).map(|_| None).collect();
+    type PrecomputedItem = (
+        QuorixResult<WriteOutcome>,
+        Option<quorix_common::ShardKey>,
+        usize,
+    );
+    let mut precomputed: Vec<Option<PrecomputedItem>> = (0..items.len()).map(|_| None).collect();
     {
         let mut raw_targets: hashbrown::HashMap<
             &str,
@@ -4432,6 +4446,7 @@ fn execute_bulk(
                                 index: format!("{index}[0]"),
                             }),
                             None,
+                            0,
                         ));
                         continue;
                     }
@@ -4448,7 +4463,7 @@ fn execute_bulk(
                 match picked {
                     Ok(t) => t,
                     Err(err) => {
-                        precomputed[idx] = Some((Err(err), None));
+                        precomputed[idx] = Some((Err(err), None, 0));
                         continue;
                     }
                 }
@@ -4497,7 +4512,7 @@ fn execute_bulk(
                 continue;
             }
             let outcomes = engine.bulk_index_documents(&target, &inputs, Some(&mut wal_batch));
-            for (&idx, outcome) in group_indices.iter().zip(outcomes) {
+            for (&idx, (outcome, flush_gen)) in group_indices.iter().zip(outcomes) {
                 let result = match outcome {
                     crate::engine::BulkIndexOutcome::Indexed { outcome, .. }
                     | crate::engine::BulkIndexOutcome::Done(outcome) => Ok(outcome),
@@ -4509,7 +4524,7 @@ fn execute_bulk(
                         })
                     }
                 };
-                precomputed[idx] = Some((result, Some(target.shard.key)));
+                precomputed[idx] = Some((result, Some(target.shard.key), flush_gen));
             }
         }
     }
@@ -4537,6 +4552,7 @@ fn execute_bulk(
         let mut update_get: Option<Vec<u8>> = None;
         let mut item_key: Option<quorix_common::ShardKey> = None;
         let mut item_wrote_wal = false;
+        let item_flush_gen;
         let outcome: QuorixResult<WriteOutcome> = if let Some(ref parse_reason) = item.parse_error {
             errors = true;
             let err_index = index.unwrap_or("");
@@ -4591,14 +4607,15 @@ fn execute_bulk(
             results.extend_from_slice(b"}}");
             results.push(b'}');
             continue;
-        } else if let Some((result, key)) = precomputed[i].take() {
+        } else if let Some((result, key, flush_gen)) = precomputed[i].take() {
             item_key = key;
             item_wrote_wal = result.is_ok();
+            item_flush_gen = flush_gen;
             result
         } else {
             wal_batch.last_key = None;
             wal_batch.last_wal_key = None;
-            match index {
+            let seq_result = match index {
                 None => Err(QuorixError::ActionRequestValidation {
                     reason: "Validation Failed: 1: index is missing;".to_owned(),
                 }),
@@ -4767,7 +4784,9 @@ fn execute_bulk(
                         }
                     }
                 }
-            }
+            };
+            item_flush_gen = wal_batch.flushes.len();
+            seq_result
         };
         match outcome {
             Ok(o) => {
@@ -4814,6 +4833,7 @@ fn execute_bulk(
                         end: results.len() + 1,
                         index: o.index.clone(),
                         key: item_key.or_else(|| wal_batch.last_key.take()),
+                        flush_gen: item_flush_gen,
                         wrote_wal: item_wrote_wal || wal_batch.last_wal_key.take().is_some(),
                         action,
                         id: o.id.clone(),
@@ -4880,27 +4900,31 @@ fn execute_bulk(
         results.push(b'}');
     }
 
-    // Group-commit all buffered WAL entries (one fsync per touched shard unit) before refreshing/responding.
+    // Group-commit all remaining buffered WAL entries (one fsync per touched shard unit)
+    // before refreshing/responding, keeping outcomes of any earlier partial flushes.
+    let mut flushes = std::mem::take(&mut wal_batch.flushes);
     let touched_units = std::mem::take(&mut wal_batch.touched);
     wal_batch.refresh = refresh.refreshes();
-    let flushed = engine.flush_wal_batch(wal_batch)?;
+    flushes.push(engine.flush_wal_batch(wal_batch)?);
     let (results, replication_failed) = with_shard_answers(
         results,
         &marks,
-        &flushed,
+        &flushes,
         &engine.metadata_store().current_state(),
     );
     errors |= replication_failed;
 
     if refresh.refreshes() {
         for (index, unit) in &touched_units {
-            if flushed.wal_errors.keys().any(|k| {
-                engine
-                    .metadata_store()
-                    .current_state()
-                    .index_by_uuid(&k.uuid)
-                    .is_some_and(|m| m.name == *index)
-                    && k.shard == *unit
+            if flushes.iter().any(|flushed| {
+                flushed.wal_errors.keys().any(|k| {
+                    engine
+                        .metadata_store()
+                        .current_state()
+                        .index_by_uuid(&k.uuid)
+                        .is_some_and(|m| m.name == *index)
+                        && k.shard == *unit
+                })
             }) {
                 continue;
             }
@@ -5216,5 +5240,237 @@ mod shard_answer_tests {
         drop(seen);
         let retained1 = engine.ops_above_of(key1, -1).expect("retained unit 1");
         assert!(retained1.iter().any(|op| op.id == id1));
+    }
+
+    #[test]
+    fn bulk_over_two_shards_flushes_first_waits_for_second_and_keeps_per_flush_answers() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use quorix_common::{IndexUuid, ShardKey, ShardMath};
+
+        type ReplicatedCall = (ShardKey, Vec<(String, u64)>, bool);
+
+        struct State {
+            events: Vec<String>,
+            replicated: Vec<ReplicatedCall>,
+            unit0_replicates: usize,
+            unit1_blocked_once: bool,
+        }
+
+        struct Guard(Arc<AtomicUsize>, Arc<AtomicBool>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+                self.1.store(true, Ordering::Release);
+            }
+        }
+
+        struct TwoShardHook {
+            unit0: ShardKey,
+            unit1: ShardKey,
+            live_permits: Arc<AtomicUsize>,
+            unit0_first_dropped: Arc<AtomicBool>,
+            state: Mutex<State>,
+        }
+
+        impl crate::replication::ReplicationHook for TwoShardHook {
+            fn begin_write(
+                &self,
+                _uuid: &IndexUuid,
+                _index: &str,
+                _wait_for_active_shards: Option<&str>,
+            ) -> QuorixResult<crate::replication::WritePermit> {
+                Ok(crate::replication::WritePermit {
+                    term: 1,
+                    guard: Box::new(()),
+                })
+            }
+
+            fn begin_write_shard(
+                &self,
+                key: ShardKey,
+                index: &str,
+                _wait_for_active_shards: Option<&str>,
+                timeout: Option<std::time::Duration>,
+            ) -> QuorixResult<crate::replication::WritePermit> {
+                let held = self.live_permits.load(Ordering::Acquire);
+                let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                let label = if key == self.unit0 { "u0" } else { "u1" };
+                st.events
+                    .push(format!("begin:{label}:{timeout:?}:held={held}"));
+                if key == self.unit1
+                    && timeout == Some(std::time::Duration::ZERO)
+                    && !st.unit1_blocked_once
+                {
+                    st.unit1_blocked_once = true;
+                    return Err(QuorixError::UnavailableShards {
+                        index: index.to_owned(),
+                        index_uuid: Some(key.uuid.to_string()),
+                        shard: Some(quorix_common::ShardId::new(key.shard)),
+                        reason: "primary shard is not active (state: Promoting); timeout while waiting for it".to_owned(),
+                    });
+                }
+                if key == self.unit1 && timeout.is_some_and(|d| !d.is_zero()) {
+                    // Simulate a promotion drain on unit 0: it completes only when unit 0's
+                    // first permit has already been released.
+                    assert_eq!(
+                        held, 0,
+                        "must release unit 0 permit before waiting on unit 1"
+                    );
+                    assert!(
+                        self.unit0_first_dropped.load(Ordering::Acquire),
+                        "unit 0 permit must be dropped before waiting on unit 1"
+                    );
+                }
+                self.live_permits.fetch_add(1, Ordering::AcqRel);
+                let dropped_flag = if key == self.unit0 {
+                    Arc::clone(&self.unit0_first_dropped)
+                } else {
+                    Arc::new(AtomicBool::new(false))
+                };
+                Ok(crate::replication::WritePermit {
+                    term: 1,
+                    guard: Box::new(Guard(Arc::clone(&self.live_permits), dropped_flag)),
+                })
+            }
+
+            fn replicate(
+                &self,
+                batch: crate::replication::OpBatch,
+            ) -> QuorixResult<crate::replication::ShardAck> {
+                let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                let label = if batch.key == self.unit0 { "u0" } else { "u1" };
+                let ops: Vec<(String, u64)> = batch
+                    .ops
+                    .iter()
+                    .map(|op| (op.id.clone(), op.seq_no))
+                    .collect();
+                st.events
+                    .push(format!("replicate:{label}:refresh={}", batch.refresh));
+                st.replicated.push((batch.key, ops, batch.refresh));
+                if batch.key == self.unit0 {
+                    st.unit0_replicates += 1;
+                    if st.unit0_replicates == 1 {
+                        return Ok(crate::replication::ShardAck {
+                            total: 2,
+                            successful: 2,
+                            failed: Vec::new(),
+                        });
+                    }
+                    // Second flush of the same shard fails: must NOT overwrite the first item.
+                    return Err(QuorixError::ServiceUnavailable {
+                        reason: "second flush lost primary".to_owned(),
+                    });
+                }
+                Ok(crate::replication::ShardAck::single())
+            }
+        }
+
+        let engine = SingleNodeEngine::new().expect("engine");
+        engine.enable_multi_shard_for_test("split_wait");
+        engine
+            .create_index(
+                "split_wait",
+                br#"{"settings":{"number_of_shards":2,"number_of_replicas":0}}"#,
+            )
+            .expect("create");
+        let meta = engine.get_index_metadata("split_wait").expect("meta");
+        let math = ShardMath {
+            routing_num_shards: meta.settings.routing_num_shards,
+            routing_factor: meta.settings.routing_factor,
+            partition_size: 1,
+        };
+        let u0_ids: Vec<String> = (0..10_000)
+            .map(|i| format!("a-{i}"))
+            .filter(|s| math.doc_shard(s, None) == 0)
+            .take(2)
+            .collect();
+        let u1_id = (0..10_000)
+            .map(|i| format!("b-{i}"))
+            .find(|s| math.doc_shard(s, None) == 1)
+            .expect("u1 id");
+        let unit0 = ShardKey::new(meta.uuid, 0);
+        let unit1 = ShardKey::new(meta.uuid, 1);
+        let hook = Arc::new(TwoShardHook {
+            unit0,
+            unit1,
+            live_permits: Arc::new(AtomicUsize::new(0)),
+            unit0_first_dropped: Arc::new(AtomicBool::new(false)),
+            state: Mutex::new(State {
+                events: Vec::new(),
+                replicated: Vec::new(),
+                unit0_replicates: 0,
+                unit1_blocked_once: false,
+            }),
+        });
+        engine
+            .set_replication_hook(Arc::clone(&hook) as Arc<dyn crate::replication::ReplicationHook>)
+            .expect("hook");
+
+        // Item 0 (unit 0) and item 1 (unit 1) take the fast path in shard order, so unit 0 runs
+        // first, then unit 1 hits the closed check, flushes unit 0, waits, and writes unit 1.
+        // Item 2 (unit 0, routed update) runs in pass 2, flushing unit 0 a second time.
+        let body = format!(
+            "{{\"index\":{{\"_id\":\"{}\"}}}}\n{{\"v\":1}}\n\
+             {{\"index\":{{\"_id\":\"{u1_id}\"}}}}\n{{\"v\":2}}\n\
+             {{\"update\":{{\"_id\":\"{}\",\"routing\":\"{}\"}}}}\n{{\"doc\":{{\"v\":3}},\"doc_as_upsert\":true}}\n",
+            u0_ids[0], u0_ids[1], u0_ids[1]
+        );
+        let raw = execute_bulk(
+            &engine,
+            &Bytes::from(body),
+            Some("split_wait"),
+            None,
+            None,
+            RefreshPolicy::Immediate,
+            false,
+            None,
+            Some(std::time::Duration::from_secs(30)),
+            &SecurityContext::unrestricted(),
+            &SourceFilter::None,
+            false,
+            false,
+            false,
+            &BTreeSet::new(),
+        )
+        .expect("bulk");
+        let json: serde_json::Value = serde_json::from_slice(&raw).expect("json");
+        assert_eq!(json["errors"], true);
+        let items = json["items"].as_array().expect("items");
+        assert_eq!(items.len(), 3);
+        // Item 0 keeps the ack from partial flush 0 (2/2) despite unit 0 failing in flush 1.
+        assert_eq!(items[0]["index"]["status"], 201);
+        assert_eq!(items[0]["index"]["_shards"]["successful"], 2);
+        // Item 1 succeeds after unit 1 opens.
+        assert_eq!(items[1]["index"]["status"], 201);
+        // Item 2 gets the error from flush 1.
+        assert_eq!(items[2]["update"]["status"], 503);
+        assert!(
+            items[2]["update"]["error"]["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("second flush lost primary"))
+        );
+
+        let st = hook.state.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(st.unit0_replicates, 2);
+        assert_eq!(st.replicated.len(), 3);
+        assert!(st.events[0].starts_with("begin:u0:Some(") && st.events[0].ends_with(":held=0"));
+        assert_eq!(st.events[1], "begin:u1:Some(0ns):held=1");
+        assert_eq!(st.events[2], "replicate:u0:refresh=true");
+        assert!(st.events[3].starts_with("begin:u1:Some(") && st.events[3].ends_with(":held=0"));
+        // Per-shard order: u0 item 0 replicated in flush 0 before u0 item 2 in flush 1.
+        assert_eq!(st.replicated[0].0, unit0);
+        assert_eq!(st.replicated[0].1[0].0, u0_ids[0]);
+        assert!(st.replicated[0].2);
+        let u0_second = st
+            .replicated
+            .iter()
+            .skip(1)
+            .find(|(k, _, _)| *k == unit0)
+            .expect("second u0 replicate");
+        assert_eq!(u0_second.1[0].0, u0_ids[1]);
+        assert!(u0_second.1[0].1 > st.replicated[0].1[0].1);
+        assert_eq!(hook.live_permits.load(Ordering::Acquire), 0);
     }
 }

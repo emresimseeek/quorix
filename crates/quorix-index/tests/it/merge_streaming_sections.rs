@@ -408,7 +408,7 @@ fn build_segment(spec: &SegmentSpec<'_>) -> Arc<QsegReader> {
 #[test]
 fn merged_sections_match_one_shot_sections_for_live_documents() {
     // Segment A: doc 2 is deleted and holds the only "z"; segment B re-uses id "k1" with a newer
-    // seq_no, so A's "k1" survives only as a superseded location.
+    // seq_no, so A's "k1" is an older copy that the merge drops.
     let big = 3_000u32;
     let a = SegmentSpec {
         ulid: ulid(1),
@@ -446,15 +446,14 @@ fn merged_sections_match_one_shot_sections_for_live_documents() {
     else {
         panic!("expected a merged segment");
     };
-    assert_eq!(live_doc_count, 6);
+    assert_eq!(live_doc_count, 5);
     let (bytes, _) = writer.into_bytes().unwrap();
     let merged = QsegReader::open_slice(MmapSlice::from_memory(Arc::from(bytes))).unwrap();
 
-    // Live docs in merged order: A0 A1 A3 B0 B1 B2.
-    let keywords: Vec<Option<&str>> =
-        vec![Some("b"), Some("a"), Some("a"), Some("c"), Some("a"), None];
-    let numbers: Vec<Option<i64>> = vec![Some(10), None, Some(7), None, Some(100), Some(3)];
-    let mut dv = DocValuesSectionWriter::new(6).unwrap();
+    // Live docs in merged order: A0 A3 B0 B1 B2.
+    let keywords: Vec<Option<&str>> = vec![Some("b"), Some("a"), Some("c"), Some("a"), None];
+    let numbers: Vec<Option<i64>> = vec![Some(10), Some(7), None, Some(100), Some(3)];
+    let mut dv = DocValuesSectionWriter::new(5).unwrap();
     dv.add_sorted_keyword_column(FieldId::new(KEYWORD_FIELD), &keywords)
         .unwrap();
     dv.add_i64_column(FieldId::new(NUMBER_FIELD), &numbers)
@@ -469,9 +468,8 @@ fn merged_sections_match_one_shot_sections_for_live_documents() {
     let old_to_new = |seg: usize, doc: u32| -> Option<u32> {
         match (seg, doc) {
             (0, 0) => Some(0),
-            (0, 1) => Some(1),
-            (0, 3) => Some(2),
-            (1, d) => Some(3 + d),
+            (0, 3) => Some(1),
+            (1, d) => Some(2 + d),
             _ => None,
         }
     };
@@ -496,10 +494,10 @@ fn merged_sections_match_one_shot_sections_for_live_documents() {
     let mut expected_ids = IdPrimaryIndexWriter::new();
     for (id, doc, seq_no) in [
         ("k0", 0u32, 0u64),
-        ("k1", 3, 10),
-        ("k3", 2, 3),
-        ("k5", 4, 11),
-        ("k6", 5, 12),
+        ("k1", 2, 10),
+        ("k3", 1, 3),
+        ("k5", 3, 11),
+        ("k6", 4, 12),
     ] {
         expected_ids
             .add(
@@ -513,5 +511,5 @@ fn merged_sections_match_one_shot_sections_for_live_documents() {
         expected_ids.finish().unwrap().as_slice()
     );
     let reader = IdPrimaryIndexReader::from_qseg(&merged).unwrap();
-    assert_eq!(reader.lookup("k1").unwrap().doc_id, 3);
+    assert_eq!(reader.lookup("k1").unwrap().doc_id, 2);
 }

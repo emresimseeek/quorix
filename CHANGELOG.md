@@ -25,6 +25,12 @@ New multi-shard indices are split into one engine per shard; during a rolling up
   documents are cleaned when their segments are merged (`POST /{index}/_forcemerge?max_num_segments=1` does it at once).
 - A write that waited while its primary moved to another node could be missing on a replica. The new primary now waits for
   such writes first.
+- A write waiting for active copies or a multi-shard `_bulk` request holding a write permit for one shard while waiting on
+  another could stall write drains (during promotion, recovery, move finish, or shard conversion). Writes no longer hold an
+  in-flight slot while waiting for active copies, replication waits stop at once when the shard leaves its term, a
+  multi-shard batch flushes and releases held permits before waiting on a blocked shard under one shared request deadline
+  (reporting per-operation outcomes across partial flushes), and the global checkpoint no longer advances while a shard is
+  not active.
 - A forwarded request whose caller has gone is no longer run afterwards, so a retried write is not overwritten by its
   first attempt.
 - When a node restarts, requests that already run on a connection to it are no longer cut off.
@@ -42,6 +48,8 @@ New multi-shard indices are split into one engine per shard; during a rolling up
 - PPL aggregations now type-check at plan time (rejecting unknown functions and invalid `SUM`/`AVG` types with `400`, supporting typed `MIN`/`MAX` on text, boolean, and timestamp and `AVG` on timestamp), omit unused structural-conflict columns when output is limited or explicitly excluded, and format dates cast to text in mixed columns as UTC `yyyy-MM-dd HH:mm:ss[.fraction]`.
 - `_cluster/stats`, `_stats`, `_segments`, `_recovery`, and `_cat/{shards,indices,recovery}` now report per-shard counts and placement for split indices, and maintenance operations target each shard's primary and copies.
 - `_split`, `_shrink`, `_clone`, and data stream rollover now work across nodes for split indices in a cluster, including splitting a one-shard index into a split target.
+- Small `_bulk` requests no longer wait 2 ms for extra companions before syncing the WAL, cutting single-client latency without reducing durability ([#118](https://github.com/emresimseeek/quorix/issues/118)).
+- Multi-shard `_bulk` requests now enqueue all touched shards' WAL records before waiting for disk syncs so syncs overlap across shards and across blocking storage workers without reducing durability ([#119](https://github.com/emresimseeek/quorix/issues/119)).
 
 ## [1.0.5] - 2026-12-25
 

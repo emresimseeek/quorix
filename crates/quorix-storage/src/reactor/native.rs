@@ -95,11 +95,26 @@ pub struct NativeStorageIo {
 impl NativeStorageIo {
     /// Probes the host platform and initializes the optimal native storage backend.
     ///
-    /// - On Linux: attempts `LinuxUringStorageIo::probe_and_new`; on `EPERM` or `ENOSYS`, emits
-    ///   one structured diagnostic line to stderr and transparently falls back to
-    ///   [`BlockingStorageIo`] with [`Self::fallback_reason`] populated.
-    /// - On macOS: initializes [`BlockingStorageIo`] using `F_NOCACHE` and `F_FULLFSYNC`.
+    /// Uses `config.worker_count` for whichever backend is selected. Call
+    /// [`Self::new_with_blocking_workers`] to size the blocking pool separately when `io_uring`
+    /// is unavailable or on macOS.
     pub fn new(config: ReactorConfig) -> QuorixResult<Self> {
+        Self::new_with_blocking_workers(config, config.worker_count)
+    }
+
+    /// Probes the host platform and initializes the optimal native storage backend, using
+    /// `blocking_worker_count` threads when [`BlockingStorageIo`] is selected.
+    ///
+    /// - On Linux: attempts `LinuxUringStorageIo::probe_and_new` with `config`; on `EPERM` or
+    ///   `ENOSYS`, emits one structured diagnostic line to stderr and transparently falls back to
+    ///   [`BlockingStorageIo`] with `blocking_worker_count` workers and [`Self::fallback_reason`]
+    ///   populated.
+    /// - On macOS: initializes [`BlockingStorageIo`] with `blocking_worker_count` workers using
+    ///   `F_NOCACHE` and `F_FULLFSYNC`.
+    pub fn new_with_blocking_workers(
+        config: ReactorConfig,
+        blocking_worker_count: usize,
+    ) -> QuorixResult<Self> {
         #[cfg(target_os = "linux")]
         {
             match LinuxUringStorageIo::probe_and_new(config) {
@@ -111,7 +126,8 @@ impl NativeStorageIo {
                     raw_os_error,
                     source,
                 }) => {
-                    let blocking = BlockingStorageIo::new(config)?;
+                    let blocking_cfg = config.with_worker_count(blocking_worker_count);
+                    let blocking = BlockingStorageIo::new(blocking_cfg)?;
                     let line = format_seccomp_fallback_diagnostic(
                         raw_os_error,
                         &source.to_string(),
@@ -128,7 +144,8 @@ impl NativeStorageIo {
         }
         #[cfg(target_os = "macos")]
         {
-            let blocking = BlockingStorageIo::new(config)?;
+            let blocking_cfg = config.with_worker_count(blocking_worker_count);
+            let blocking = BlockingStorageIo::new(blocking_cfg)?;
             Ok(Self {
                 backend: NativeBackend::Blocking(blocking),
                 fallback_reason: None,
@@ -136,9 +153,13 @@ impl NativeStorageIo {
         }
     }
 
-    /// Initializes [`NativeStorageIo`] using [`ReactorConfig::default`].
+    /// Initializes [`NativeStorageIo`] using [`ReactorConfig::default`] and
+    /// [`ReactorConfig::default_blocking_worker_count`] for blocking backends.
     pub fn default_new() -> QuorixResult<Self> {
-        Self::new(ReactorConfig::default())
+        Self::new_with_blocking_workers(
+            ReactorConfig::default(),
+            ReactorConfig::default_blocking_worker_count(),
+        )
     }
 
     /// Bypasses Linux `io_uring` probing and initializes [`BlockingStorageIo`] directly.

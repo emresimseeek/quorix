@@ -2,16 +2,16 @@
 //! [`quorix_storage::NativeStorageIo`], `AlignedBufPool`, recycled `O_DIRECT` WAL segments,
 //! `.qseg` file persistence, and atomic `commit_<gen:016x>.qmeta` commits.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 
 use quorix_common::{PrimaryTerm, QuorixError, QuorixResult, SegmentUlid, SeqNo, ShardKey};
 pub use quorix_http::RecoveredIndexData;
 use quorix_http::{
     Bytes, CommitPin, NO_SEQ_NO_COVERAGE, NodePersistence, OpKind, RecoveryStore, ReplicatedOp,
-    SegmentFileStore, WalBatchEntry, WalOp, WalOpKind,
+    SegmentFileStore, ShardWalBatch, WalBatchEntry, WalOp, WalOpKind,
 };
 use quorix_index::{
     LiveDocs, MAX_DEL_FILE_BYTES, QsegWriteSummary, QsegWriter, del_filename, parse_del_filename,
@@ -37,85 +37,10 @@ pub const DEFAULT_MAX_RECYCLED_WAL_SEGMENTS: usize = 2;
 /// Default CLI WAL segment size (`4 MiB` for fast local/CI allocation while still 4KB-aligned).
 pub const DEFAULT_WAL_SEGMENT_BYTES: u64 = 4 * 1024 * 1024;
 
-struct WalGroupCommit {
-    state: Mutex<WalGroupCommitState>,
-    cv: Condvar,
-}
-
-struct WalGroupCommitState {
-    flushing: bool,
-    next_ticket: u64,
-    completed_ticket: u64,
-    pending_term: u64,
-    pending_records: Vec<WalRecord>,
-    /// Per-batch errors: `(min_ticket_inclusive, max_ticket_inclusive, remaining_followers, err)`.
-    batch_errors: VecDeque<(u64, u64, usize, String)>,
-}
-
-impl WalGroupCommit {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(WalGroupCommitState {
-                flushing: false,
-                next_ticket: 1,
-                completed_ticket: 0,
-                pending_term: 0,
-                pending_records: Vec::new(),
-                batch_errors: VecDeque::new(),
-            }),
-            cv: Condvar::new(),
-        }
-    }
-
-    fn take_error_for_ticket(state: &mut WalGroupCommitState, ticket: u64) -> Option<String> {
-        let pos = state
-            .batch_errors
-            .iter()
-            .position(|(min_t, max_t, _, _)| ticket >= *min_t && ticket <= *max_t)?;
-        let err = state.batch_errors[pos].3.clone();
-        state.batch_errors[pos].2 = state.batch_errors[pos].2.saturating_sub(1);
-        if state.batch_errors[pos].2 == 0 {
-            state.batch_errors.remove(pos);
-        }
-        Some(err)
-    }
-}
-
-struct FlushLeaderGuard<'a> {
-    gc: &'a WalGroupCommit,
-    active: bool,
-}
-
-impl Drop for FlushLeaderGuard<'_> {
-    fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
-        let mut st = self.gc.state.lock().unwrap_or_else(|p| p.into_inner());
-        let last_ticket = st.next_ticket.saturating_sub(1);
-        if last_ticket > st.completed_ticket {
-            let min_ticket = st.completed_ticket.saturating_add(1);
-            let remaining = (last_ticket - min_ticket + 1) as usize;
-            st.batch_errors.push_back((
-                min_ticket,
-                last_ticket,
-                remaining,
-                "WAL group commit leader aborted unexpectedly".to_owned(),
-            ));
-            st.completed_ticket = last_ticket;
-        }
-        st.pending_records.clear();
-        st.pending_term = 0;
-        st.flushing = false;
-        self.gc.cv.notify_all();
-    }
-}
-
 struct ShardDiskHandle {
     shard_dir: PathBuf,
     shard_uuid: [u8; 16],
     wal: Arc<GroupCommitWal<NativeStorageIo>>,
-    wal_gc: Arc<WalGroupCommit>,
     next_commit_gen: u64,
     active_wal_gen: u64,
     /// Segment files written through the shard's [`SegmentFileStore`] that no commit references
@@ -224,6 +149,25 @@ fn replicated_op(rec: &WalRecord) -> Option<ReplicatedOp> {
 /// replayed yet. The sort is stable, so records of equal sequence number keep their WAL order.
 fn sort_wal_records_by_seq(records: &mut [ReplicatedOp]) {
     records.sort_by_key(|record| record.seq_no);
+}
+
+/// Encodes a batch of [`WalBatchEntry`] values sharing request buffers and returns their max seq.
+fn encode_wal_batch_entries(
+    effective_term: u64,
+    records: Vec<WalBatchEntry>,
+) -> QuorixResult<(Vec<WalRecord>, i64)> {
+    let mut wal_records = Vec::with_capacity(records.len());
+    let mut batch_max_seq_no = i64::MIN;
+    for entry in records {
+        let mut op = entry.as_op();
+        op.primary_term = op.primary_term.max(effective_term);
+        // Shares the request buffer slice instead of copying it into the WAL record.
+        let source = WalSource::from_shared(entry.canonical_source.clone());
+        let record = wal_record(&op, source)?;
+        batch_max_seq_no = batch_max_seq_no.max(record.seq_no.as_i64());
+        wal_records.push(record);
+    }
+    Ok((wal_records, batch_max_seq_no))
 }
 
 /// Oldest WAL generation that has to be kept for a commit that covers every sequence number up to
@@ -671,7 +615,6 @@ impl DiskNodePersistence {
                 shard_dir,
                 shard_uuid,
                 wal,
-                wal_gc: Arc::new(WalGroupCommit::new()),
                 next_commit_gen,
                 active_wal_gen: initial_wal_gen,
                 uncommitted: UncommittedSegments::default(),
@@ -773,7 +716,6 @@ impl DiskNodePersistence {
                 shard_dir,
                 shard_uuid,
                 wal,
-                wal_gc: Arc::new(WalGroupCommit::new()),
                 next_commit_gen: 1,
                 active_wal_gen: 1,
                 uncommitted: UncommittedSegments::default(),
@@ -1121,7 +1063,7 @@ impl NodePersistence for DiskNodePersistence {
         if !self.ensure_shard(index, key)? {
             return Ok(());
         }
-        let (wal_handle, gc) = {
+        let wal_handle = {
             let shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
             let Some(h) = shards.get(&key) else {
                 return Err(QuorixError::Internal {
@@ -1129,112 +1071,117 @@ impl NodePersistence for DiskNodePersistence {
                     caused_by: None,
                 });
             };
-            (h.wal.clone(), h.wal_gc.clone())
+            h.wal.clone()
         };
 
         let effective_term = primary_term.max(1);
-        let mut wal_records = Vec::with_capacity(records.len());
-        for entry in records {
-            let mut op = entry.as_op();
-            op.primary_term = op.primary_term.max(effective_term);
-            // Shares the request buffer slice instead of copying it into the WAL record.
-            let source = WalSource::from_shared(entry.canonical_source.clone());
-            wal_records.push(wal_record(&op, source)?);
+        let (wal_records, batch_max_seq_no) = encode_wal_batch_entries(effective_term, records)?;
+
+        // Delegate directly to GroupCommitWal: it coalesces concurrent same-term appends while a
+        // Dsync write is in flight without imposing an artificial linger delay on single callers.
+        {
+            let mut shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(h) = shards.get_mut(&key) {
+                h.reserve_wal_append(batch_max_seq_no);
+            }
         }
-
-        const WAL_COALESCE_MIN_RECORDS: usize = 512;
-        const WAL_COALESCE_WAIT: std::time::Duration = std::time::Duration::from_millis(2);
-
-        let (my_ticket, is_leader) = {
-            let mut st = gc.state.lock().unwrap_or_else(|p| p.into_inner());
-            let ticket = st.next_ticket;
-            st.next_ticket = st.next_ticket.saturating_add(1);
-            st.pending_term = st.pending_term.max(effective_term);
-            let prev_len = st.pending_records.len();
-            st.pending_records.extend(wal_records);
-            if st.flushing {
-                if prev_len < WAL_COALESCE_MIN_RECORDS
-                    && st.pending_records.len() >= WAL_COALESCE_MIN_RECORDS
-                {
-                    gc.cv.notify_all();
-                }
-                (ticket, false)
-            } else {
-                st.flushing = true;
-                (ticket, true)
-            }
-        };
-
-        if !is_leader {
-            let mut st = gc.state.lock().unwrap_or_else(|p| p.into_inner());
-            while st.completed_ticket < my_ticket {
-                st = gc.cv.wait(st).unwrap_or_else(|p| p.into_inner());
-            }
-            if let Some(reason) = WalGroupCommit::take_error_for_ticket(&mut st, my_ticket) {
-                return Err(QuorixError::Internal {
-                    reason,
-                    caused_by: None,
-                });
-            }
-            return Ok(());
+        let receipt = self.block_on(wal_handle.append_batch(effective_term, wal_records))?;
+        let mut shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(h) = shards.get_mut(&key) {
+            h.note_wal_append(receipt.start_wal_gen, receipt.end_wal_gen, batch_max_seq_no);
         }
+        Ok(())
+    }
 
-        let mut guard = FlushLeaderGuard {
-            gc: &gc,
-            active: true,
-        };
-        let mut my_result: QuorixResult<()> = Ok(());
-
-        loop {
-            let (mut batch, term, batch_min_ticket, batch_max_ticket) = {
-                let mut st = gc.state.lock().unwrap_or_else(|p| p.into_inner());
-                if st.pending_records.is_empty() {
-                    st.flushing = false;
-                    guard.active = false;
-                    gc.cv.notify_all();
-                    break;
+    fn on_wal_records_batches(
+        &self,
+        batches: Vec<ShardWalBatch>,
+    ) -> BTreeMap<ShardKey, QuorixError> {
+        let mut errors = BTreeMap::new();
+        if batches.is_empty() {
+            return errors;
+        }
+        let mut prepared = Vec::with_capacity(batches.len());
+        for batch in batches {
+            if batch.records.is_empty() {
+                continue;
+            }
+            match self.ensure_shard(&batch.index, batch.key) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(err) => {
+                    errors.insert(batch.key, err);
+                    continue;
                 }
-                if st.pending_records.len() < WAL_COALESCE_MIN_RECORDS {
-                    let deadline = std::time::Instant::now() + WAL_COALESCE_WAIT;
-                    while st.pending_records.len() < WAL_COALESCE_MIN_RECORDS {
-                        let Some(remaining) =
-                            deadline.checked_duration_since(std::time::Instant::now())
-                        else {
-                            break;
-                        };
-                        if remaining.is_zero() {
-                            break;
-                        }
-                        let (next_st, timeout) = gc
-                            .cv
-                            .wait_timeout(st, remaining)
-                            .unwrap_or_else(|p| p.into_inner());
-                        st = next_st;
-                        if timeout.timed_out() {
-                            break;
-                        }
-                    }
-                }
-                let batch = std::mem::take(&mut st.pending_records);
-                let term = st.pending_term.max(1);
-                st.pending_term = 0;
-                let min_t = st.completed_ticket.saturating_add(1);
-                let max_t = st.next_ticket.saturating_sub(1);
-                (batch, term, min_t, max_t)
+            }
+            let wal_handle = {
+                let shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
+                let Some(h) = shards.get(&batch.key) else {
+                    errors.insert(
+                        batch.key,
+                        QuorixError::Internal {
+                            reason: format!("missing WAL handle for index [{}]", batch.index),
+                            caused_by: None,
+                        },
+                    );
+                    continue;
+                };
+                h.wal.clone()
             };
-
-            batch.sort_unstable_by_key(|r| r.seq_no.as_i64());
-            let batch_max_seq_no = batch.last().map_or(i64::MIN, |r| r.seq_no.as_i64());
-            {
-                let mut shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
-                if let Some(h) = shards.get_mut(&key) {
-                    h.reserve_wal_append(batch_max_seq_no);
+            let effective_term = batch.primary_term.max(1);
+            match encode_wal_batch_entries(effective_term, batch.records) {
+                Ok((wal_records, batch_max_seq_no)) => {
+                    prepared.push((
+                        batch.key,
+                        wal_handle,
+                        effective_term,
+                        batch_max_seq_no,
+                        wal_records,
+                    ));
+                }
+                Err(err) => {
+                    errors.insert(batch.key, err);
                 }
             }
-            let append_res = self.block_on(wal_handle.append_batch(term, batch));
-            let err_msg = match append_res {
+        }
+        if prepared.is_empty() {
+            return errors;
+        }
+        // Reserve every shard's seq range before any append starts so concurrent commits never
+        // advance the WAL floor past an in-flight batch. No lock is held while awaiting disk I/O.
+        {
+            let mut shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
+            for (key, _, _, batch_max_seq_no, _) in &prepared {
+                if let Some(h) = shards.get_mut(key) {
+                    h.reserve_wal_append(*batch_max_seq_no);
+                }
+            }
+        }
+        let (submit_errors, outcomes) = self.block_on(async move {
+            let mut submit_errors = Vec::new();
+            let mut pending = Vec::with_capacity(prepared.len());
+            // Enqueue every touched shard before awaiting any sync so all shard writers run
+            // concurrently and overlapping requests coalesce on each shard's queue.
+            for (key, wal_handle, effective_term, batch_max_seq_no, wal_records) in prepared {
+                match wal_handle.submit_batch(effective_term, wal_records).await {
+                    Ok(waiter) => pending.push((key, batch_max_seq_no, wal_handle, waiter)),
+                    Err(err) => submit_errors.push((key, err)),
+                }
+            }
+            // Wait for every submitted shard even if an earlier shard fails.
+            let mut outcomes = Vec::with_capacity(pending.len());
+            for (key, batch_max_seq_no, _wal_handle, waiter) in pending {
+                outcomes.push((key, batch_max_seq_no, waiter.wait().await));
+            }
+            (submit_errors, outcomes)
+        });
+        for (key, err) in submit_errors {
+            errors.insert(key, err);
+        }
+        let mut shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
+        for (key, batch_max_seq_no, res) in outcomes {
+            match res {
                 Ok(receipt) => {
-                    let mut shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
                     if let Some(h) = shards.get_mut(&key) {
                         h.note_wal_append(
                             receipt.start_wal_gen,
@@ -1242,37 +1189,13 @@ impl NodePersistence for DiskNodePersistence {
                             batch_max_seq_no,
                         );
                     }
-                    None
                 }
                 Err(err) => {
-                    let msg = err.to_string();
-                    if my_ticket >= batch_min_ticket && my_ticket <= batch_max_ticket {
-                        my_result = Err(err);
-                    }
-                    Some(msg)
-                }
-            };
-
-            let mut st = gc.state.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(msg) = err_msg {
-                let total_waiters = batch_max_ticket.saturating_sub(batch_min_ticket) + 1;
-                let leader_in_batch =
-                    u64::from(my_ticket >= batch_min_ticket && my_ticket <= batch_max_ticket);
-                let remaining_followers = total_waiters.saturating_sub(leader_in_batch) as usize;
-                if remaining_followers > 0 {
-                    st.batch_errors.push_back((
-                        batch_min_ticket,
-                        batch_max_ticket,
-                        remaining_followers,
-                        msg,
-                    ));
+                    errors.insert(key, err);
                 }
             }
-            st.completed_ticket = batch_max_ticket;
-            gc.cv.notify_all();
         }
-
-        my_result
+        errors
     }
 
     fn on_wal_records_batch_async(
@@ -3251,6 +3174,174 @@ mod tests {
             .recover_index("split-lost", missing_key)
             .expect("existing split unit dir recovers");
         persistence.shutdown_all_wals().expect("shutdown");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wal_batch_tracks_unsorted_max_seq_and_recovers_terms() {
+        let dir = std::env::temp_dir().join(format!(
+            "quorix-wal-batch-order-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let io = Arc::new(NativeStorageIo::default_new().expect("native io"));
+        let make = || {
+            DiskNodePersistence::new(
+                Arc::clone(&io),
+                AlignedBufPool::new(),
+                tokio::runtime::Handle::current(),
+                vec![dir.clone()],
+                1024 * 1024,
+            )
+        };
+        let key = ShardKey::whole(IndexUuid::from_bytes([0x77; 16]));
+        let entry = |seq_no: u64, term: u64, id: &str| WalBatchEntry {
+            seq_no,
+            primary_term: term,
+            version: seq_no + 1,
+            kind: WalOpKind::Index,
+            routing: None,
+            doc_id: id.to_owned(),
+            canonical_source: br#"{"ok":true}"#.to_vec().into(),
+        };
+
+        let p1 = make();
+        p1.on_index_created("logs", key).expect("create index");
+        p1.on_wal_records_batch("logs", key, 1, vec![entry(5, 1, "d5"), entry(2, 1, "d2")])
+            .expect("term 1 batch");
+        p1.on_wal_records_batch("logs", key, 2, vec![entry(6, 2, "d6")])
+            .expect("term 2 batch");
+        {
+            let shards = p1.shards.lock().expect("shards");
+            let handle = shards.get(&key).expect("handle");
+            assert_eq!(handle.wal_gen_max_seq.values().copied().max(), Some(6));
+            assert_eq!(handle.wal_gen_max_seq.get(&1).copied(), Some(6));
+        }
+        p1.shutdown_all_wals().expect("shutdown p1");
+
+        let p2 = make();
+        let recovered = p2.recover_index("logs", key).expect("recover p2");
+        let got: Vec<(u64, u64, &str)> = recovered
+            .wal_records
+            .iter()
+            .map(|r| (r.seq_no, r.primary_term, r.id.as_str()))
+            .collect();
+        assert_eq!(got, vec![(2, 1, "d2"), (5, 1, "d5"), (6, 2, "d6")]);
+        p2.shutdown_all_wals().expect("shutdown p2");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wal_records_batches_isolates_failure_and_recovers_all_valid_shards() {
+        let dir = std::env::temp_dir().join(format!(
+            "quorix-wal-batches-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let io = Arc::new(
+            NativeStorageIo::new_with_blocking_workers(quorix_storage::ReactorConfig::default(), 4)
+                .expect("native io"),
+        );
+        let make = || {
+            DiskNodePersistence::new(
+                Arc::clone(&io),
+                AlignedBufPool::new(),
+                tokio::runtime::Handle::current(),
+                vec![dir.clone()],
+                1024 * 1024,
+            )
+        };
+        let uuid = IndexUuid::from_bytes([0x88; 16]);
+        let key0 = ShardKey::new(uuid, 0);
+        let key1 = ShardKey::new(uuid, 1);
+        let key2 = ShardKey::new(uuid, 2);
+        let entry = |seq_no: u64, id: &str| WalBatchEntry {
+            seq_no,
+            primary_term: 1,
+            version: seq_no + 1,
+            kind: WalOpKind::Index,
+            routing: None,
+            doc_id: id.to_owned(),
+            canonical_source: br#"{"ok":true}"#.to_vec().into(),
+        };
+
+        let p1 = make();
+        p1.on_index_created("logs", key0).expect("create shard 0");
+        p1.on_index_created("logs", key2).expect("create shard 2");
+        // Block shard 1 creation by placing a regular file where its directory would be created.
+        let shard1_dir = p1.shard_dir_for("logs", key1);
+        std::fs::create_dir_all(shard1_dir.parent().expect("parent")).expect("parent dir");
+        std::fs::write(&shard1_dir, b"not a directory").expect("block shard1 dir");
+
+        let errors = p1.on_wal_records_batches(vec![
+            ShardWalBatch {
+                index: "logs".to_owned(),
+                key: key0,
+                primary_term: 1,
+                records: vec![entry(1, "s0-1"), entry(2, "s0-2")],
+            },
+            ShardWalBatch {
+                index: "logs".to_owned(),
+                key: key1,
+                primary_term: 1,
+                records: vec![entry(1, "s1-1")],
+            },
+            ShardWalBatch {
+                index: "logs".to_owned(),
+                key: key2,
+                primary_term: 1,
+                records: vec![entry(3, "s2-3"), entry(1, "s2-1")],
+            },
+        ]);
+        assert_eq!(errors.len(), 1);
+        assert!(errors.contains_key(&key1));
+        {
+            let shards = p1.shards.lock().expect("shards");
+            assert_eq!(
+                shards
+                    .get(&key0)
+                    .expect("s0")
+                    .wal_gen_max_seq
+                    .get(&1)
+                    .copied(),
+                Some(2)
+            );
+            assert_eq!(
+                shards
+                    .get(&key2)
+                    .expect("s2")
+                    .wal_gen_max_seq
+                    .get(&1)
+                    .copied(),
+                Some(3)
+            );
+        }
+        p1.shutdown_all_wals().expect("shutdown p1");
+
+        let p2 = make();
+        let rec0 = p2.recover_index("logs", key0).expect("recover s0");
+        let rec2 = p2.recover_index("logs", key2).expect("recover s2");
+        assert_eq!(
+            rec0.wal_records
+                .iter()
+                .map(|r| (r.seq_no, r.id.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(1, "s0-1"), (2, "s0-2")]
+        );
+        assert_eq!(
+            rec2.wal_records
+                .iter()
+                .map(|r| (r.seq_no, r.id.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(1, "s2-1"), (3, "s2-3")]
+        );
+        p2.shutdown_all_wals().expect("shutdown p2");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

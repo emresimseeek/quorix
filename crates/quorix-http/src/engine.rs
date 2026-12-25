@@ -242,6 +242,20 @@ impl WalBatchEntry {
     }
 }
 
+/// One shard unit's sequence-ordered WAL records passed to
+/// [`NodePersistence::on_wal_records_batches`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShardWalBatch {
+    /// Index name owning the shard unit.
+    pub index: String,
+    /// Target shard key.
+    pub key: ShardKey,
+    /// Primary term for the batch.
+    pub primary_term: u64,
+    /// WAL entries sorted by ascending `seq_no`.
+    pub records: Vec<WalBatchEntry>,
+}
+
 /// `index.default_pipeline` and `index.final_pipeline` of the merged settings of a template.
 fn template_pipelines(settings_json: &str) -> (Option<String>, Option<String>) {
     let Ok(serde_json::Value::Object(settings)) = serde_json::from_str(settings_json) else {
@@ -283,6 +297,10 @@ pub(crate) struct WriteBatch {
     pub(crate) wait_for_active_shards: Option<String>,
     /// `timeout` of the request, for the writes that carry none of their own.
     pub(crate) timeout: Option<std::time::Duration>,
+    /// Shared deadline across all shard waits in this request.
+    pub(crate) deadline: Option<std::time::Instant>,
+    /// Outcomes of partial flushes performed when waiting for another shard released permits.
+    pub(crate) flushes: Vec<FlushOutcome>,
     /// Outcome of the check of the active copies per index, on a node without other copies.
     pub(crate) active_checks: BTreeMap<String, QuorixResult<()>>,
 }
@@ -341,6 +359,30 @@ pub trait NodePersistence: Send + Sync {
             self.on_wal_record(index, key, &op)?;
         }
         Ok(())
+    }
+
+    /// Persists WAL batches for multiple shard units and returns only after every batch has
+    /// completed.
+    ///
+    /// Implementations should enqueue every shard's records before awaiting durability so disk
+    /// syncs overlap across shards. Failures are reported per [`ShardKey`] without failing sibling
+    /// shards. Defaults to calling [`Self::on_wal_records_batch`] sequentially.
+    fn on_wal_records_batches(
+        &self,
+        batches: Vec<ShardWalBatch>,
+    ) -> BTreeMap<ShardKey, QuorixError> {
+        let mut errors = BTreeMap::new();
+        for batch in batches {
+            if let Err(err) = self.on_wal_records_batch(
+                &batch.index,
+                batch.key,
+                batch.primary_term,
+                batch.records,
+            ) {
+                errors.insert(batch.key, err);
+            }
+        }
+        errors
     }
 
     /// Tells the persistence the primary term and global checkpoint of a replicated shard. They
@@ -8058,12 +8100,14 @@ impl SingleNodeEngine {
     /// `DwptPool::index_document` concurrently across the long-lived `write` pool workers (no
     /// `ShardState` lock held), then commits state/pending/WAL metadata in item order. Documents
     /// that discover new dynamic mapping fields fall back to the sequential path.
+    /// Each outcome is paired with the flush generation in `wal_batch.flushes` that will report
+    /// its WAL error and replication ack.
     pub(crate) fn bulk_index_documents(
         &self,
         target: &Arc<BulkIndexTarget>,
         inputs: &[BulkIndexInput<'_>],
         mut wal_batch: Option<&mut WriteBatch>,
-    ) -> Vec<BulkIndexOutcome> {
+    ) -> Vec<(BulkIndexOutcome, usize)> {
         // Each worker needs enough documents to amortize the hand-off, and concurrent bulk
         // requests already saturate the shard's DWPT slots: fanning every small request out to
         // all cores only oversubscribes threads that then queue on DWPT checkout.
@@ -8084,7 +8128,7 @@ impl SingleNodeEngine {
         {
             return inputs
                 .iter()
-                .map(|_| BulkIndexOutcome::Failed(err.clone()))
+                .map(|_| (BulkIndexOutcome::Failed(err.clone()), 0))
                 .collect();
         }
         let in_flight = BULK_REQUESTS_IN_FLIGHT.fetch_add(1, Ordering::AcqRel) + 1;
@@ -8198,7 +8242,7 @@ impl SingleNodeEngine {
 
         // Fallback sequential writes for dynamic-mapping documents, then WAL batch queuing /
         // response outcomes in original item order.
-        let mut resolved: Vec<BulkIndexOutcome> = Vec::with_capacity(outcomes.len());
+        let mut resolved: Vec<(BulkIndexOutcome, usize)> = Vec::with_capacity(outcomes.len());
         for (input, outcome) in inputs.iter().zip(outcomes) {
             match outcome {
                 BulkIndexOutcome::NeedsSequential => {
@@ -8226,10 +8270,14 @@ impl SingleNodeEngine {
                         &opts,
                         wal_batch.as_deref_mut(),
                     );
-                    resolved.push(match result {
-                        Ok(outcome) => BulkIndexOutcome::Done(outcome),
-                        Err(err) => BulkIndexOutcome::Failed(err),
-                    });
+                    let flush_gen = wal_batch.as_deref().map_or(0, |b| b.flushes.len());
+                    resolved.push((
+                        match result {
+                            Ok(outcome) => BulkIndexOutcome::Done(outcome),
+                            Err(err) => BulkIndexOutcome::Failed(err),
+                        },
+                        flush_gen,
+                    ));
                 }
                 other => {
                     if let BulkIndexOutcome::Indexed {
@@ -8237,7 +8285,7 @@ impl SingleNodeEngine {
                         auto_flushed_bytes,
                     } = other
                     {
-                        if let Some(batch) = wal_batch.as_deref_mut() {
+                        let flush_gen = if let Some(batch) = wal_batch.as_deref_mut() {
                             batch
                                 .touched
                                 .insert((target.shard.name.clone(), target.shard.key.shard));
@@ -8249,13 +8297,19 @@ impl SingleNodeEngine {
                                 None,
                                 true,
                             );
-                        }
-                        resolved.push(BulkIndexOutcome::Indexed {
-                            outcome: out,
-                            auto_flushed_bytes,
-                        });
+                            batch.flushes.len()
+                        } else {
+                            0
+                        };
+                        resolved.push((
+                            BulkIndexOutcome::Indexed {
+                                outcome: out,
+                                auto_flushed_bytes,
+                            },
+                            flush_gen,
+                        ));
                     } else {
-                        resolved.push(other);
+                        resolved.push((other, 0));
                     }
                 }
             }
@@ -8606,26 +8660,77 @@ impl SingleNodeEngine {
     pub(crate) fn flush_wal_batch(&self, mut batch: WriteBatch) -> QuorixResult<FlushOutcome> {
         let wal = std::mem::take(&mut batch.wal);
         let mut wal_errors = BTreeMap::new();
-        if let Some(p) = &self.persistence {
-            for (key, (index, primary_term, mut records)) in wal {
-                if records.is_empty() {
-                    continue;
+        if let Some(p) = &self.persistence
+            && !wal.is_empty()
+        {
+            if wal.len() == 1 {
+                let (key, (index, primary_term, mut records)) =
+                    wal.into_iter().next().expect("single wal entry");
+                if !records.is_empty() {
+                    let async_durability = self
+                        .indices
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&index)
+                        .and_then(|units| units.iter().find(|s| s.key.shard == key.shard))
+                        .is_some_and(|shard| shard.translog_async.load(Ordering::Relaxed));
+                    records.sort_unstable_by_key(|entry| entry.seq_no);
+                    let appended = if async_durability {
+                        p.on_wal_records_batch_async(&index, key, primary_term, records)
+                    } else {
+                        p.on_wal_records_batch(&index, key, primary_term, records)
+                    };
+                    if let Err(err) = appended {
+                        wal_errors.insert(key, err);
+                    }
                 }
-                records.sort_unstable_by_key(|entry| entry.seq_no);
-                let async_durability = self
-                    .indices
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&index)
-                    .and_then(|units| units.iter().find(|s| s.key.shard == key.shard))
-                    .is_some_and(|shard| shard.translog_async.load(Ordering::Relaxed));
-                let appended = if async_durability {
-                    p.on_wal_records_batch_async(&index, key, primary_term, records)
-                } else {
-                    p.on_wal_records_batch(&index, key, primary_term, records)
-                };
-                if let Err(err) = appended {
-                    wal_errors.insert(key, err);
+            } else {
+                let mut durable = Vec::with_capacity(wal.len());
+                let mut async_batches = Vec::new();
+                // Read translog durability flags under one short lock; never hold `indices` during I/O.
+                {
+                    let indices = self.indices.read().unwrap_or_else(|e| e.into_inner());
+                    for (key, (index, primary_term, records)) in wal {
+                        if records.is_empty() {
+                            continue;
+                        }
+                        let async_durability = indices
+                            .get(&index)
+                            .and_then(|units| units.iter().find(|s| s.key.shard == key.shard))
+                            .is_some_and(|shard| shard.translog_async.load(Ordering::Relaxed));
+                        let target = ShardWalBatch {
+                            index,
+                            key,
+                            primary_term,
+                            records,
+                        };
+                        if async_durability {
+                            async_batches.push(target);
+                        } else {
+                            durable.push(target);
+                        }
+                    }
+                }
+                for mut b in async_batches {
+                    b.records.sort_unstable_by_key(|entry| entry.seq_no);
+                    if let Err(err) =
+                        p.on_wal_records_batch_async(&b.index, b.key, b.primary_term, b.records)
+                    {
+                        wal_errors.insert(b.key, err);
+                    }
+                }
+                for b in &mut durable {
+                    b.records.sort_unstable_by_key(|entry| entry.seq_no);
+                }
+                if durable.len() == 1 {
+                    let b = durable.pop().expect("single durable batch");
+                    if let Err(err) =
+                        p.on_wal_records_batch(&b.index, b.key, b.primary_term, b.records)
+                    {
+                        wal_errors.insert(b.key, err);
+                    }
+                } else if durable.len() > 1 {
+                    wal_errors.extend(p.on_wal_records_batches(durable));
                 }
             }
         }
@@ -17463,7 +17568,7 @@ mod tests {
         assert!(
             outcomes
                 .iter()
-                .all(|o| !matches!(o, BulkIndexOutcome::Failed(_)))
+                .all(|(o, _)| !matches!(o, BulkIndexOutcome::Failed(_)))
         );
         let shard = engine.shard("t").expect("shard");
         assert!(
@@ -17547,7 +17652,7 @@ mod tests {
                         assert!(
                             outcomes
                                 .iter()
-                                .all(|o| !matches!(o, BulkIndexOutcome::Failed(_)))
+                                .all(|(o, _)| !matches!(o, BulkIndexOutcome::Failed(_)))
                         );
                     }
                     writers_left.fetch_sub(1, Ordering::AcqRel);
@@ -18778,7 +18883,7 @@ mod tests {
         assert!(
             outcomes
                 .iter()
-                .all(|o| !matches!(o, BulkIndexOutcome::Failed(_)))
+                .all(|(o, _)| !matches!(o, BulkIndexOutcome::Failed(_)))
         );
         let shard = engine.shard("t").expect("shard");
         let flushes = shard.pool.stats().auto_flushes;

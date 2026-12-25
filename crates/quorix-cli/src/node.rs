@@ -151,7 +151,10 @@ impl QuorixNode {
         let node_id = load_or_create_node_id(&state_dir)?;
         let cluster_uuid_path = state_dir.join("cluster_uuid");
         let cluster_uuid = load_or_create_cluster_uuid(&cluster_uuid_path)?;
-        let io = Arc::new(NativeStorageIo::new(ReactorConfig::default())?);
+        let io = Arc::new(NativeStorageIo::new_with_blocking_workers(
+            ReactorConfig::default(),
+            ReactorConfig::default_blocking_worker_count(),
+        )?);
         let (engine_store, cluster_core) = if config.is_clustered() {
             let parts = boot::open(
                 &config,

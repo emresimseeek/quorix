@@ -27,8 +27,8 @@ use quorix_http::cluster_service::{
     StandaloneCluster,
 };
 use quorix_http::engine::{
-    DEFAULT_INDEXING_BUFFER_BYTES, EngineMetadataStore, NodePersistence, SyncMetadataStore,
-    WalBatchEntry, WalOp, WriteOptions,
+    DEFAULT_INDEXING_BUFFER_BYTES, EngineMetadataStore, NodePersistence, ShardWalBatch,
+    SyncMetadataStore, WalBatchEntry, WalOp, WriteOptions,
 };
 use quorix_http::replication::{OpBatch, ReplicationHook, ShardAck, WritePermit};
 use quorix_http::{
@@ -822,6 +822,232 @@ async fn flush_wal_batch_acknowledges_durable_unit_and_fails_broken_unit() {
     // while `with_shard_answers` returns 500 (never 201) for the broken unit's items above.
     let replicated = hook.replicated_ids.lock().expect("lock").clone();
     assert_eq!(replicated, vec![id_u0, id_u1]);
+}
+
+struct BarrierWalPersistence {
+    single_calls: std::sync::atomic::AtomicUsize,
+    batch_calls: std::sync::atomic::AtomicUsize,
+    barrier: Arc<std::sync::Barrier>,
+    shard2_entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    shard2_release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl NodePersistence for BarrierWalPersistence {
+    fn on_index_created(&self, _index: &str, _key: ShardKey) -> QuorixResult<()> {
+        Ok(())
+    }
+
+    fn on_index_deleted(&self, _index: &str, _key: ShardKey) -> QuorixResult<()> {
+        Ok(())
+    }
+
+    fn on_wal_record(&self, _index: &str, _key: ShardKey, _op: &WalOp<'_>) -> QuorixResult<()> {
+        Ok(())
+    }
+
+    fn on_wal_records_batch(
+        &self,
+        _index: &str,
+        _key: ShardKey,
+        _primary_term: u64,
+        _records: Vec<WalBatchEntry>,
+    ) -> QuorixResult<()> {
+        self.single_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn on_wal_records_batches(
+        &self,
+        batches: Vec<ShardWalBatch>,
+    ) -> BTreeMap<ShardKey, QuorixError> {
+        self.batch_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut errors = BTreeMap::new();
+        let mut shard2_entered = self.shard2_entered.lock().expect("entered lock").take();
+        let results: Vec<(ShardKey, QuorixResult<()>)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = batches
+                .into_iter()
+                .map(|batch| {
+                    let barrier = Arc::clone(&self.barrier);
+                    let release = Arc::clone(&self.shard2_release);
+                    let entered_tx = if batch.key.shard == 2 {
+                        shard2_entered.take()
+                    } else {
+                        None
+                    };
+                    scope.spawn(move || {
+                        // All 3 shard syncs must reach the barrier together before any returns.
+                        barrier.wait();
+                        if batch.key.shard == 1 {
+                            return (
+                                batch.key,
+                                Err(QuorixError::Io {
+                                    reason: "injected wal sync failure on shard 1".to_owned(),
+                                    caused_by: None,
+                                }),
+                            );
+                        }
+                        if batch.key.shard == 2 {
+                            if let Some(tx) = entered_tx {
+                                let _ = tx.send(());
+                            }
+                            let (lock, cv) = &*release;
+                            let mut open = lock.lock().expect("release lock");
+                            while !*open {
+                                open = cv.wait(open).expect("release wait");
+                            }
+                        }
+                        (batch.key, Ok(()))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("wal barrier thread"))
+                .collect()
+        });
+        for (key, res) in results {
+            if let Err(err) = res {
+                errors.insert(key, err);
+            }
+        }
+        errors
+    }
+
+    fn on_segment_flushed(
+        &self,
+        _index: &str,
+        _key: ShardKey,
+        _ulid: SegmentUlid,
+        _doc_count: u32,
+        _qseg_bytes: &[u8],
+        _file_xxh3_128: u128,
+        _active_segments: &[(SegmentUlid, u32, u64, u128)],
+        _max_seq_no: u64,
+        _primary_term: u64,
+    ) -> QuorixResult<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn flush_wal_batch_overlaps_shards_waits_for_all_and_isolates_failure() {
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let persistence = Arc::new(BarrierWalPersistence {
+        single_calls: std::sync::atomic::AtomicUsize::new(0),
+        batch_calls: std::sync::atomic::AtomicUsize::new(0),
+        barrier: Arc::new(std::sync::Barrier::new(3)),
+        shard2_entered: Mutex::new(Some(entered_tx)),
+        shard2_release: Arc::clone(&release),
+    });
+    let store = Arc::new(LocalWalMetadataStore::in_memory(
+        IndexUuid::from_bytes([4; 16]),
+        "wal-concurrent",
+    ));
+    let pools = Arc::new(ThreadPoolRegistry::with_default_for_cores(2).expect("pools"));
+    let engine = SingleNodeEngine::with_engine_store_and_persistence(
+        EngineMetadataStore::from_local(store),
+        pools,
+        DEFAULT_INDEXING_BUFFER_BYTES,
+        Some(Arc::clone(&persistence) as Arc<dyn NodePersistence>),
+    )
+    .expect("engine");
+    let hook = Arc::new(RecordingHook {
+        replicated_ids: Mutex::new(Vec::new()),
+    });
+    engine
+        .set_replication_hook(Arc::clone(&hook) as Arc<dyn ReplicationHook>)
+        .expect("hook");
+    engine.enable_multi_shard_for_test("wal3");
+
+    let node = Arc::new(start_node_with_engine(Arc::clone(&engine)).await);
+    assert_eq!(
+        node.send(
+            "PUT",
+            "/wal3",
+            r#"{"settings":{"number_of_shards":3,"number_of_replicas":1}}"#,
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let math = shard_math_of(&engine, "wal3");
+    let id_u0_single = id_for_unit(math, 0, "single0");
+    let id_u0 = id_for_unit(math, 0, "ok0");
+    let id_u1 = id_for_unit(math, 1, "bad1");
+    let id_u2 = id_for_unit(math, 2, "ok2");
+
+    // Single-shard bulk stays on `on_wal_records_batch` directly.
+    let single_bulk = format!("{{\"index\":{{\"_id\":\"{id_u0_single}\"}}}}\n{{\"v\":0}}\n");
+    let (single_status, single_resp) = node.send("POST", "/wal3/_bulk", &single_bulk).await;
+    assert_eq!(single_status, StatusCode::OK);
+    assert_eq!(single_resp["errors"], false);
+    assert_eq!(
+        persistence
+            .single_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert_eq!(
+        persistence
+            .batch_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    hook.replicated_ids.lock().expect("lock").clear();
+
+    let bulk = format!(
+        concat!(
+            "{{\"index\":{{\"_id\":\"{u0}\"}}}}\n{{\"v\":0}}\n",
+            "{{\"index\":{{\"_id\":\"{u1}\"}}}}\n{{\"v\":1}}\n",
+            "{{\"index\":{{\"_id\":\"{u2}\"}}}}\n{{\"v\":2}}\n",
+        ),
+        u0 = id_u0,
+        u1 = id_u1,
+        u2 = id_u2,
+    );
+    let bulk_node = Arc::clone(&node);
+    let bulk_task = tokio::spawn(async move { bulk_node.send("POST", "/wal3/_bulk", &bulk).await });
+
+    // Shard 2 only signals after all 3 shards entered the barrier together.
+    entered_rx.await.expect("all 3 shards reached barrier");
+    assert!(
+        !bulk_task.is_finished(),
+        "bulk response must wait until every shard sync completes"
+    );
+    assert!(
+        hook.replicated_ids.lock().expect("lock").is_empty(),
+        "replication must not start before every local shard sync finishes"
+    );
+
+    {
+        let (lock, cv) = &*release;
+        *lock.lock().expect("release lock") = true;
+        cv.notify_all();
+    }
+
+    let (status, resp) = bulk_task.await.expect("join bulk task");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(resp["errors"], true);
+    let items = resp["items"].as_array().expect("items");
+    assert_eq!(items[0]["index"]["_id"], id_u0);
+    assert_eq!(items[0]["index"]["status"], 201);
+    assert_eq!(items[1]["index"]["_id"], id_u1);
+    assert_eq!(items[1]["index"]["status"], 500);
+    assert_eq!(items[2]["index"]["_id"], id_u2);
+    assert_eq!(items[2]["index"]["status"], 201);
+    assert_eq!(
+        persistence
+            .batch_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert_eq!(
+        hook.replicated_ids.lock().expect("lock").clone(),
+        vec![id_u0, id_u1, id_u2]
+    );
 }
 
 struct KeyRecordingCopyHook {

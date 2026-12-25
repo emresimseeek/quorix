@@ -228,8 +228,9 @@ pub use engine::{
     DEFAULT_INDEXING_BUFFER_BYTES, DEFAULT_MAX_BUCKETS, DataStreamStats, DocSnapshot,
     EngineCountResult, EngineMetadataStore, EngineSearchResult, IndexStats, IndexSummary,
     MAX_BUCKETS_SETTING, NO_SEQ_NO_COVERAGE, NodePersistence, NodeStats, RefreshPolicy,
-    RolloverOutcome, SingleNodeEngine, SyncMetadataStore, UpdateRequest, WalBatchEntry, WalOp,
-    WalOpKind, WriteActivity, WriteOptions, WriteOutcome, WriteResult, validate_index_name,
+    RolloverOutcome, ShardWalBatch, SingleNodeEngine, SyncMetadataStore, UpdateRequest,
+    WalBatchEntry, WalOp, WalOpKind, WriteActivity, WriteOptions, WriteOutcome, WriteResult,
+    validate_index_name,
 };
 pub use filter_path::{FilterPath, filter_json_response, format_json_pretty};
 pub use handshake::{

@@ -256,6 +256,16 @@ impl SingleNodeEngine {
         shard: &IndexShard,
         opts: &WriteOptions,
     ) -> QuorixResult<()> {
+        self.begin_primary_write_with_clock(batch, shard, opts, &Instant::now)
+    }
+
+    pub(super) fn begin_primary_write_with_clock(
+        &self,
+        batch: &mut WriteBatch,
+        shard: &IndexShard,
+        opts: &WriteOptions,
+        now: &impl Fn() -> Instant,
+    ) -> QuorixResult<()> {
         let detached_err = |name: &str| QuorixError::Replication {
             fault: ReplicationFault::NotPrimary,
             reason: format!(
@@ -272,15 +282,66 @@ impl SingleNodeEngine {
             batch.last_key = Some(shard.key);
             return Ok(());
         }
-        batch.timeout = opts.timeout.or(batch.timeout);
-        let permit = hook.begin_write_shard(
-            shard.key,
-            &shard.name,
-            opts.wait_for_active_shards
+        let req_timeout = opts.timeout.or(batch.timeout);
+        let deadline = *batch.deadline.get_or_insert_with(|| {
+            now() + req_timeout.unwrap_or(crate::active_shards::DEFAULT_WRITE_TIMEOUT)
+        });
+        let remaining = || {
+            let left = deadline.saturating_duration_since(now());
+            match opts.timeout {
+                Some(item_limit) => left.min(item_limit),
+                None => left,
+            }
+        };
+        let permit = if batch.permits.is_empty() {
+            let wait_for_active_shards = opts
+                .wait_for_active_shards
                 .as_deref()
-                .or(batch.wait_for_active_shards.as_deref()),
-            batch.timeout,
-        )?;
+                .or(batch.wait_for_active_shards.as_deref());
+            hook.begin_write_shard(
+                shard.key,
+                &shard.name,
+                wait_for_active_shards,
+                Some(remaining()),
+            )?
+        } else {
+            let try_now = {
+                let wait_for_active_shards = opts
+                    .wait_for_active_shards
+                    .as_deref()
+                    .or(batch.wait_for_active_shards.as_deref());
+                hook.begin_write_shard(
+                    shard.key,
+                    &shard.name,
+                    wait_for_active_shards,
+                    Some(Duration::ZERO),
+                )
+            };
+            match try_now {
+                Ok(permit) => permit,
+                Err(err) if matches!(err, QuorixError::UnavailableShards { .. }) => {
+                    if remaining().is_zero() {
+                        return Err(err);
+                    }
+                    // Finish and release the permits already held before waiting for this shard
+                    // so concurrent promotion, recovery, move, or conversion drains cannot
+                    // deadlock across shards.
+                    self.flush_partial_batch(batch)?;
+                    let wait_for_active_shards = opts
+                        .wait_for_active_shards
+                        .as_deref()
+                        .or(batch.wait_for_active_shards.as_deref());
+                    hook.begin_write_shard(
+                        shard.key,
+                        &shard.name,
+                        wait_for_active_shards,
+                        Some(remaining()),
+                    )?
+                }
+                Err(err) => return Err(err),
+            }
+        };
+        batch.timeout = req_timeout;
         // A layout conversion may detach unit 0 while this writer waited for its permit;
         // drop the permit before writing so nothing lands in a detached shard instance.
         if shard.is_detached() {
@@ -302,6 +363,22 @@ impl SingleNodeEngine {
         self.raise_shard_term(shard, permit.term)?;
         batch.permits.insert(shard.key, permit);
         batch.last_key = Some(shard.key);
+        Ok(())
+    }
+
+    /// Flushes and replicates everything currently held in `batch`, releasing its permits while
+    /// keeping `touched`, `deadline`, `flushes`, and request-wide settings intact.
+    fn flush_partial_batch(&self, batch: &mut WriteBatch) -> QuorixResult<()> {
+        let part = WriteBatch {
+            wal: std::mem::take(&mut batch.wal),
+            ops: std::mem::take(&mut batch.ops),
+            permits: std::mem::take(&mut batch.permits),
+            refresh: batch.refresh,
+            timeout: batch.timeout,
+            ..Default::default()
+        };
+        let flushed = self.flush_wal_batch(part)?;
+        batch.flushes.push(flushed);
         Ok(())
     }
 
@@ -484,7 +561,7 @@ impl SingleNodeEngine {
         };
         let WriteBatch {
             mut ops,
-            permits,
+            mut permits,
             refresh,
             timeout,
             ..
@@ -538,6 +615,7 @@ impl SingleNodeEngine {
                 refresh,
                 timeout,
             });
+            drop(permits.remove(&key));
             acks.insert(key, res);
         }
         drop(permits);

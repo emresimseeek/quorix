@@ -286,3 +286,369 @@ fn quiesce_detaches_and_abandon_recovery_clears_detached() {
     assert!(!shard.is_detached());
     assert!(!shard.merges_stopped.load(Ordering::Acquire));
 }
+
+type RecordedTimeouts = std::sync::Mutex<Vec<(ShardKey, Option<std::time::Duration>)>>;
+
+struct RecordingTimeoutHook {
+    timeouts: Arc<RecordedTimeouts>,
+    fail_second: Option<ShardKey>,
+    replicated: Arc<std::sync::Mutex<Vec<(ShardKey, bool)>>>,
+    first_dropped: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl crate::replication::ReplicationHook for RecordingTimeoutHook {
+    fn begin_write(
+        &self,
+        _uuid: &IndexUuid,
+        _index: &str,
+        _wait_for_active_shards: Option<&str>,
+    ) -> QuorixResult<crate::replication::WritePermit> {
+        Ok(crate::replication::WritePermit {
+            term: 1,
+            guard: Box::new(()),
+        })
+    }
+
+    fn begin_write_shard(
+        &self,
+        key: ShardKey,
+        index: &str,
+        _wait_for_active_shards: Option<&str>,
+        timeout: Option<std::time::Duration>,
+    ) -> QuorixResult<crate::replication::WritePermit> {
+        self.timeouts.lock().expect("lock").push((key, timeout));
+        if self.fail_second == Some(key) {
+            return Err(QuorixError::UnavailableShards {
+                index: index.to_owned(),
+                index_uuid: Some(key.uuid.to_string()),
+                shard: Some(ShardId::new(key.shard)),
+                reason:
+                    "primary shard is not active (state: Promoting); timeout while waiting for it"
+                        .to_owned(),
+            });
+        }
+        Ok(crate::replication::WritePermit {
+            term: 1,
+            guard: Box::new(()),
+        })
+    }
+
+    fn replicate(&self, batch: OpBatch) -> QuorixResult<crate::replication::ShardAck> {
+        let dropped = self
+            .first_dropped
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire));
+        self.replicated
+            .lock()
+            .expect("lock")
+            .push((batch.key, dropped));
+        Ok(crate::replication::ShardAck::single())
+    }
+}
+
+struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Default)]
+struct FlushAndWaitHook {
+    events: Arc<std::sync::Mutex<Vec<String>>>,
+    timeouts: Arc<RecordedTimeouts>,
+    clock: Option<Arc<std::sync::Mutex<Instant>>>,
+    advance_on_replicate: Option<std::time::Duration>,
+    permits_live: Arc<std::sync::atomic::AtomicUsize>,
+    fail_keys: Arc<std::sync::Mutex<std::collections::BTreeSet<ShardKey>>>,
+    fail_once_zero: Arc<std::sync::Mutex<std::collections::BTreeSet<ShardKey>>>,
+}
+
+struct LivePermitGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for LivePermitGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl crate::replication::ReplicationHook for FlushAndWaitHook {
+    fn begin_write(
+        &self,
+        _uuid: &IndexUuid,
+        _index: &str,
+        _wait_for_active_shards: Option<&str>,
+    ) -> QuorixResult<crate::replication::WritePermit> {
+        Ok(crate::replication::WritePermit {
+            term: 1,
+            guard: Box::new(()),
+        })
+    }
+
+    fn begin_write_shard(
+        &self,
+        key: ShardKey,
+        index: &str,
+        _wait_for_active_shards: Option<&str>,
+        timeout: Option<std::time::Duration>,
+    ) -> QuorixResult<crate::replication::WritePermit> {
+        let held = self.permits_live.load(Ordering::Acquire);
+        self.timeouts.lock().expect("lock").push((key, timeout));
+        self.events
+            .lock()
+            .expect("lock")
+            .push(format!("begin:{index}:{timeout:?}:held={held}"));
+        let refuse_zero = timeout == Some(std::time::Duration::ZERO)
+            && self.fail_once_zero.lock().expect("lock").remove(&key);
+        if refuse_zero || self.fail_keys.lock().expect("lock").contains(&key) {
+            return Err(QuorixError::UnavailableShards {
+                index: index.to_owned(),
+                index_uuid: Some(key.uuid.to_string()),
+                shard: Some(ShardId::new(key.shard)),
+                reason:
+                    "primary shard is not active (state: Promoting); timeout while waiting for it"
+                        .to_owned(),
+            });
+        }
+        self.permits_live.fetch_add(1, Ordering::AcqRel);
+        Ok(crate::replication::WritePermit {
+            term: 1,
+            guard: Box::new(LivePermitGuard(Arc::clone(&self.permits_live))),
+        })
+    }
+
+    fn replicate(&self, batch: OpBatch) -> QuorixResult<crate::replication::ShardAck> {
+        if let (Some(clock), Some(step)) = (&self.clock, self.advance_on_replicate) {
+            let mut now = clock.lock().expect("clock");
+            *now += step;
+        }
+        self.events
+            .lock()
+            .expect("lock")
+            .push(format!("replicate:{}", batch.index));
+        Ok(crate::replication::ShardAck::single())
+    }
+}
+
+#[test]
+fn a_blocked_second_shard_flushes_and_releases_the_first_before_waiting() {
+    let engine = SingleNodeEngine::new().expect("engine");
+    let a = engine
+        .create_index(
+            "idx_a",
+            br#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#,
+        )
+        .expect("idx_a")
+        .uuid;
+    let b = engine
+        .create_index(
+            "idx_b",
+            br#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#,
+        )
+        .expect("idx_b")
+        .uuid;
+    let key_a = ShardKey::whole(a);
+    let key_b = ShardKey::whole(b);
+    let shard_a = engine.shard_by_key(key_a).expect("shard a");
+    let shard_b = engine.shard_by_key(key_b).expect("shard b");
+    let hook = Arc::new(FlushAndWaitHook {
+        fail_once_zero: Arc::new(std::sync::Mutex::new([key_b].into_iter().collect())),
+        ..Default::default()
+    });
+    engine
+        .set_replication_hook(Arc::clone(&hook) as Arc<dyn crate::replication::ReplicationHook>)
+        .expect("set hook");
+
+    let t0 = Instant::now();
+    let clock = || t0;
+    let mut batch = WriteBatch {
+        timeout: Some(std::time::Duration::from_secs(12)),
+        ..Default::default()
+    };
+    engine
+        .begin_primary_write_with_clock(&mut batch, &shard_a, &WriteOptions::default(), &clock)
+        .expect("first shard permit");
+    batch
+        .ops
+        .insert(key_a, ("idx_a".to_owned(), vec![op(0, 1)]));
+    engine
+        .begin_primary_write_with_clock(
+            &mut batch,
+            &shard_b,
+            &WriteOptions {
+                timeout: Some(std::time::Duration::from_secs(30)),
+                ..Default::default()
+            },
+            &clock,
+        )
+        .expect("second shard waits after first is flushed and released");
+
+    assert_eq!(batch.flushes.len(), 1);
+    assert!(batch.flushes[0].acks.get(&key_a).is_some_and(Result::is_ok));
+    assert!(!batch.permits.contains_key(&key_a));
+    assert!(batch.permits.contains_key(&key_b));
+    assert_eq!(batch.timeout, Some(std::time::Duration::from_secs(30)));
+    let events = hook.events.lock().expect("lock").clone();
+    assert_eq!(
+        events,
+        vec![
+            "begin:idx_a:Some(12s):held=0",
+            "begin:idx_b:Some(0ns):held=1",
+            "replicate:idx_a",
+            "begin:idx_b:Some(12s):held=0",
+        ]
+    );
+}
+
+#[test]
+fn multiple_closed_shards_share_one_request_deadline() {
+    let engine = SingleNodeEngine::new().expect("engine");
+    let a = engine
+        .create_index("a", br#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#)
+        .expect("a")
+        .uuid;
+    let b = engine
+        .create_index("b", br#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#)
+        .expect("b")
+        .uuid;
+    let c = engine
+        .create_index("c", br#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#)
+        .expect("c")
+        .uuid;
+    let key_a = ShardKey::whole(a);
+    let key_b = ShardKey::whole(b);
+    let key_c = ShardKey::whole(c);
+    let shard_a = engine.shard_by_key(key_a).expect("shard a");
+    let shard_b = engine.shard_by_key(key_b).expect("shard b");
+    let shard_c = engine.shard_by_key(key_c).expect("shard c");
+    let t0 = Instant::now();
+    let clock = Arc::new(std::sync::Mutex::new(t0));
+    let hook = Arc::new(FlushAndWaitHook {
+        clock: Some(Arc::clone(&clock)),
+        advance_on_replicate: Some(std::time::Duration::from_secs(5)),
+        fail_keys: Arc::new(std::sync::Mutex::new([key_b, key_c].into_iter().collect())),
+        ..Default::default()
+    });
+    engine
+        .set_replication_hook(Arc::clone(&hook) as Arc<dyn crate::replication::ReplicationHook>)
+        .expect("set hook");
+
+    let now = || *clock.lock().expect("clock");
+    let mut batch = WriteBatch {
+        timeout: Some(std::time::Duration::from_secs(60)),
+        ..Default::default()
+    };
+    engine
+        .begin_primary_write_with_clock(&mut batch, &shard_a, &WriteOptions::default(), &now)
+        .expect("a ok");
+    batch.ops.insert(key_a, ("a".to_owned(), vec![op(0, 1)]));
+
+    // 20s elapsed before B; flushing A advances the clock another 5s, so B gets only 35s.
+    *clock.lock().expect("clock") = t0 + std::time::Duration::from_secs(20);
+    let err_b = engine
+        .begin_primary_write_with_clock(&mut batch, &shard_b, &WriteOptions::default(), &now)
+        .expect_err("b stays closed");
+    assert!(matches!(err_b, QuorixError::UnavailableShards { .. }));
+    assert_eq!(batch.flushes.len(), 1);
+    assert!(batch.permits.is_empty());
+
+    // Item-level timeout caps wait when smaller than remaining request budget (20s left vs 10s).
+    *clock.lock().expect("clock") = t0 + std::time::Duration::from_secs(40);
+    let err_c1 = engine
+        .begin_primary_write_with_clock(
+            &mut batch,
+            &shard_c,
+            &WriteOptions {
+                timeout: Some(std::time::Duration::from_secs(10)),
+                ..Default::default()
+            },
+            &now,
+        )
+        .expect_err("c stays closed");
+    assert!(matches!(err_c1, QuorixError::UnavailableShards { .. }));
+
+    // Once the shared deadline is exhausted, a fresh permit check gets 0ns immediately and a
+    // second closed shard while holding a permit skips waiting and extra flushing.
+    *clock.lock().expect("clock") = t0 + std::time::Duration::from_secs(60);
+    let err_c2 = engine
+        .begin_primary_write_with_clock(&mut batch, &shard_c, &WriteOptions::default(), &now)
+        .expect_err("c expired");
+    assert!(matches!(err_c2, QuorixError::UnavailableShards { .. }));
+
+    hook.fail_keys.lock().expect("lock").remove(&key_a);
+    engine
+        .begin_primary_write_with_clock(&mut batch, &shard_a, &WriteOptions::default(), &now)
+        .expect("a open at deadline");
+    let err_c3 = engine
+        .begin_primary_write_with_clock(&mut batch, &shard_c, &WriteOptions::default(), &now)
+        .expect_err("c expired while holding a");
+    assert!(matches!(err_c3, QuorixError::UnavailableShards { .. }));
+    assert_eq!(batch.flushes.len(), 1);
+    assert!(batch.permits.contains_key(&key_a));
+
+    assert_eq!(
+        *hook.timeouts.lock().expect("lock"),
+        vec![
+            (key_a, Some(std::time::Duration::from_secs(60))),
+            (key_b, Some(std::time::Duration::ZERO)),
+            (key_b, Some(std::time::Duration::from_secs(35))),
+            (key_c, Some(std::time::Duration::from_secs(10))),
+            (key_c, Some(std::time::Duration::ZERO)),
+            (key_a, Some(std::time::Duration::ZERO)),
+            (key_c, Some(std::time::Duration::ZERO)),
+        ]
+    );
+}
+
+#[test]
+fn replicate_batch_drops_each_shards_permit_as_soon_as_it_finishes() {
+    let engine = SingleNodeEngine::new().expect("engine");
+    let a = engine
+        .create_index("a", br#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#)
+        .expect("a")
+        .uuid;
+    let b = engine
+        .create_index("b", br#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#)
+        .expect("b")
+        .uuid;
+    let (low, high) = if ShardKey::whole(a) < ShardKey::whole(b) {
+        (ShardKey::whole(a), ShardKey::whole(b))
+    } else {
+        (ShardKey::whole(b), ShardKey::whole(a))
+    };
+    let low_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let high_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let replicated = Arc::new(std::sync::Mutex::new(Vec::new()));
+    engine
+        .set_replication_hook(Arc::new(RecordingTimeoutHook {
+            timeouts: Arc::new(std::sync::Mutex::new(Vec::new())),
+            fail_second: None,
+            replicated: Arc::clone(&replicated),
+            first_dropped: Some(Arc::clone(&low_dropped)),
+        }))
+        .expect("set hook");
+
+    let mut batch = WriteBatch::default();
+    batch.permits.insert(
+        low,
+        crate::replication::WritePermit {
+            term: 1,
+            guard: Box::new(DropFlag(Arc::clone(&low_dropped))),
+        },
+    );
+    batch.permits.insert(
+        high,
+        crate::replication::WritePermit {
+            term: 1,
+            guard: Box::new(DropFlag(Arc::clone(&high_dropped))),
+        },
+    );
+    drop(engine.replicate_batch(batch));
+    assert_eq!(
+        *replicated.lock().expect("lock"),
+        vec![(low, false), (high, true)]
+    );
+    assert!(low_dropped.load(Ordering::Acquire));
+    assert!(high_dropped.load(Ordering::Acquire));
+}

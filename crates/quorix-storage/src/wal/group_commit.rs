@@ -676,6 +676,19 @@ impl<S: StorageIo> GroupCommitShared<S> {
     }
 }
 
+/// Handle to a queued WAL append waiting for its durable commit receipt.
+#[derive(Debug)]
+pub struct WalCommitWaiter {
+    rx: oneshot::Receiver<QuorixResult<WalCommitReceipt>>,
+}
+
+impl WalCommitWaiter {
+    /// Awaits the durable commit receipt (or error) of the queued WAL append.
+    pub async fn wait(self) -> QuorixResult<WalCommitReceipt> {
+        self.rx.await.unwrap_or_else(|_| Err(closed_error()))
+    }
+}
+
 /// Lock-free multi-producer, single-consumer group-commit WAL writer.
 ///
 /// Producers enqueue pre-encoded records onto a bounded [`ArrayQueue`] and await per-request
@@ -782,6 +795,16 @@ impl<S: StorageIo + 'static> GroupCommitWal<S> {
         term: u64,
         records: Vec<WalRecord>,
     ) -> QuorixResult<WalCommitReceipt> {
+        self.submit_batch(term, records).await?.wait().await
+    }
+
+    /// Pre-encodes and enqueues a non-empty batch of [`WalRecord`] entries without awaiting the
+    /// disk sync. Call [`WalCommitWaiter::wait`] before acknowledging any record in the batch.
+    pub async fn submit_batch(
+        &self,
+        term: u64,
+        records: Vec<WalRecord>,
+    ) -> QuorixResult<WalCommitWaiter> {
         let (record_count, payload) = encode_batch(&records)?;
         let (reply, rx) = oneshot::channel();
         let mut req = AppendRequest {
@@ -818,7 +841,7 @@ impl<S: StorageIo + 'static> GroupCommitWal<S> {
             }
         }
 
-        rx.await.unwrap_or_else(|_| Err(closed_error()))
+        Ok(WalCommitWaiter { rx })
     }
 
     /// Attempts to submit a single [`WalRecord`] without waiting for queue capacity.
@@ -1737,6 +1760,213 @@ mod tests {
                 vec!["blocker", "t1-a", "t1-b", "t2-a", "t2-big", "final"]
             );
             assert_eq!(buf_pool.stats().checked_out, 0);
+        });
+    }
+
+    #[test]
+    fn group_commit_answers_only_after_dsync_write_completes_or_fails() {
+        run_current_thread(async {
+            let io = Arc::new(MemStorageIo::new());
+            let pool = WalSegmentPool::new(
+                Arc::clone(&io),
+                AlignedBufPool::with_capacity(4),
+                PathBuf::from("/wal"),
+                WalSegmentPoolConfig::default().with_segment_size((WAL_BLOCK_SIZE * 4) as u64),
+            )
+            .expect("pool");
+            let config = GroupCommitConfig::new([0x66; 16])
+                .with_segment_size((WAL_BLOCK_SIZE * 4) as u64)
+                .with_max_frame_bytes(WAL_BLOCK_SIZE)
+                .with_queue_capacity(4)
+                .with_max_linger(Duration::ZERO);
+            let wal = Arc::new(
+                GroupCommitWal::open(Arc::new(pool), config)
+                    .await
+                    .expect("wal"),
+            );
+
+            // First append initializes the segment; clear setup events before asserting write order.
+            wal.append(1, make_record(0, 1, "warmup", b"w".to_vec()))
+                .await
+                .expect("warmup");
+            io.clear_events();
+
+            let ok_gate = io.arm_next_write_pause();
+            let w0 = {
+                let wal = Arc::clone(&wal);
+                tokio::spawn(async move {
+                    wal.append_batch(
+                        1,
+                        vec![
+                            make_record(1, 1, "a", b"1".to_vec()),
+                            make_record(2, 1, "b", b"2".to_vec()),
+                        ],
+                    )
+                    .await
+                })
+            };
+            ok_gate.wait_paused().await;
+            let w1 = {
+                let wal = Arc::clone(&wal);
+                tokio::spawn(async move {
+                    wal.append_batch(1, vec![make_record(3, 1, "c", b"3".to_vec())])
+                        .await
+                })
+            };
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!w0.is_finished(), "caller answered before Dsync write");
+            assert!(
+                !w1.is_finished(),
+                "queued caller answered before Dsync write"
+            );
+            assert!(
+                io.take_events().is_empty(),
+                "write event recorded before pause released"
+            );
+
+            ok_gate.release();
+            let r0 = w0.await.expect("join w0").expect("r0");
+            let r1 = w1.await.expect("join w1").expect("r1");
+            assert_eq!(r0.frame_count, 1);
+            assert_eq!(r1.start_lsn, r0.end_lsn + 1);
+            assert_eq!(
+                io.take_events(),
+                vec![
+                    IoEvent::WriteAt {
+                        path: PathBuf::from("/wal").join(wal_segment_filename(1)),
+                        offset: WAL_BLOCK_SIZE as u64,
+                        len: WAL_BLOCK_SIZE,
+                        sync: SyncMode::Dsync,
+                    },
+                    IoEvent::WriteAt {
+                        path: PathBuf::from("/wal").join(wal_segment_filename(1)),
+                        offset: (WAL_BLOCK_SIZE * 2) as u64,
+                        len: WAL_BLOCK_SIZE,
+                        sync: SyncMode::Dsync,
+                    },
+                ]
+            );
+
+            // Pause the leader so two requests coalesce into one failing Dsync write.
+            let hold_gate = io.arm_next_write_pause();
+            let blocker = {
+                let wal = Arc::clone(&wal);
+                tokio::spawn(async move {
+                    wal.append(1, make_record(4, 1, "hold", b"h".to_vec()))
+                        .await
+                })
+            };
+            hold_gate.wait_paused().await;
+            let f0 = {
+                let wal = Arc::clone(&wal);
+                tokio::spawn(
+                    async move { wal.append(1, make_record(5, 1, "f0", b"x".to_vec())).await },
+                )
+            };
+            let f1 = {
+                let wal = Arc::clone(&wal);
+                tokio::spawn(
+                    async move { wal.append(1, make_record(6, 1, "f1", b"y".to_vec())).await },
+                )
+            };
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            let fail_gate = io.arm_next_write_pause();
+            hold_gate.release();
+            assert!(blocker.await.expect("join blocker").is_ok());
+            fail_gate.wait_paused().await;
+            assert!(!f0.is_finished() && !f1.is_finished());
+            io.fail_next_write(QuorixError::Io {
+                reason: "injected dsync error".to_owned(),
+                caused_by: None,
+            });
+            fail_gate.release();
+            assert!(
+                f0.await.expect("join f0").is_err() && f1.await.expect("join f1").is_err(),
+                "every coalesced waiter must receive the Dsync write error"
+            );
+
+            let owned = Arc::try_unwrap(wal).expect("single Arc owner");
+            owned.shutdown().await.expect("shutdown");
+        });
+    }
+
+    #[test]
+    fn submit_batch_overlaps_two_shards_and_isolates_failure() {
+        run_current_thread(async {
+            let io0 = Arc::new(MemStorageIo::new());
+            let io1 = Arc::new(MemStorageIo::new());
+            let buf_pool = AlignedBufPool::with_capacity(8);
+            let seg_size = (WAL_BLOCK_SIZE * 4) as u64;
+
+            let open_shard = |io: Arc<MemStorageIo>, shard_byte: u8, dir: &'static str| {
+                let buf_pool = Arc::clone(&buf_pool);
+                async move {
+                    let seg_pool = Arc::new(
+                        WalSegmentPool::new(
+                            io,
+                            buf_pool,
+                            PathBuf::from(dir),
+                            WalSegmentPoolConfig::default()
+                                .with_segment_size(seg_size)
+                                .with_max_recycled_segments(1),
+                        )
+                        .expect("pool"),
+                    );
+                    GroupCommitWal::open(
+                        seg_pool,
+                        GroupCommitConfig::new([shard_byte; 16])
+                            .with_segment_size(seg_size)
+                            .with_max_frame_bytes(WAL_BLOCK_SIZE),
+                    )
+                    .await
+                    .expect("open wal")
+                }
+            };
+
+            let wal0 = open_shard(Arc::clone(&io0), 0xA0, "/wal-s0").await;
+            let wal1 = open_shard(Arc::clone(&io1), 0xA1, "/wal-s1").await;
+
+            // Materialize segment files so the pause gates below trap the actual Dsync writes.
+            wal0.append(1, make_record(0, 1, "w0", b"w".to_vec()))
+                .await
+                .expect("warmup wal0");
+            wal1.append(1, make_record(0, 1, "w1", b"w".to_vec()))
+                .await
+                .expect("warmup wal1");
+
+            let gate0 = io0.arm_next_write_pause();
+            let gate1 = io1.arm_next_write_pause();
+
+            // Submit both shards before awaiting either completion.
+            let w0 = wal0
+                .submit_batch(1, vec![make_record(1, 1, "s0", b"ok".to_vec())])
+                .await
+                .expect("submit s0");
+            let w1 = wal1
+                .submit_batch(1, vec![make_record(1, 1, "s1", b"fail".to_vec())])
+                .await
+                .expect("submit s1");
+
+            // Both Dsync writes must be in flight at the same time before either gate is released.
+            gate0.wait_paused().await;
+            gate1.wait_paused().await;
+
+            io1.fail_next_write(QuorixError::Io {
+                reason: "injected shard 1 sync failure".to_owned(),
+                caused_by: None,
+            });
+            gate0.release();
+            gate1.release();
+
+            assert!(w0.wait().await.is_ok());
+            assert!(w1.wait().await.is_err());
+
+            wal0.shutdown().await.expect("shutdown wal0");
+            wal1.shutdown().await.expect("shutdown wal1");
         });
     }
 }

@@ -174,6 +174,9 @@ impl Replicator {
 
     /// Gives the engine of this node the global checkpoint of the tracker.
     pub(super) async fn raise_engine_global(&self, tracker: &ShardTracker) {
+        if tracker.phase() != super::tracker::Phase::Active {
+            return;
+        }
         let global = tracker.global_checkpoint();
         if global < 0 {
             return;
