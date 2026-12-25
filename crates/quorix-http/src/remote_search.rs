@@ -266,6 +266,12 @@ pub struct HybridSubHit {
     pub score: u64,
     /// Slot in the data node's held candidates list (deduplication key within the node).
     pub candidate: u32,
+    /// Sort values aligned with the request sort (populated once per candidate when sorting).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sort: Vec<WireValue>,
+    /// Collapse group key bytes (populated once per candidate when collapsing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<Vec<u8>>,
 }
 
 /// What the query step of one node found.
@@ -513,6 +519,12 @@ impl<T> Contexts<T> {
         drop(expired);
     }
 
+    /// Removes and returns all currently held contexts.
+    pub fn take_all(&self) -> Vec<T> {
+        let mut held = self.lock();
+        held.drain().map(|(_, h)| h.value).collect()
+    }
+
     /// Contexts held now.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -704,6 +716,10 @@ pub struct HybridMergeSpec {
     pub boost: f32,
     /// Optional `min_score` applied to fused scores.
     pub min_score: Option<f32>,
+    /// Sort specification applied after fusion.
+    pub sort: Vec<SortSpec>,
+    /// Whether scores are computed and returned when sorting by a non-score field.
+    pub track_scores: bool,
     /// Total hits tracking mode.
     pub track_total_hits: TrackTotalHits,
     /// Optional `terminate_after` limit.
@@ -757,6 +773,9 @@ pub fn merge_hybrid(
         .map(|(slot, key)| (key, slot))
         .collect();
     let mut part_of_slot: hashbrown::HashMap<usize, usize> = hashbrown::HashMap::new();
+    let mut sort_of_doc: hashbrown::HashMap<(usize, u32), Vec<SortValue>> =
+        hashbrown::HashMap::new();
+    let mut group_of_doc: hashbrown::HashMap<(usize, u32), &[u8]> = hashbrown::HashMap::new();
     let mut subquery_hits: Vec<Vec<quorix_query::HybridDocHit>> =
         Vec::with_capacity(spec.num_queries);
     let depth = spec.fetch_depth.max(1);
@@ -782,6 +801,16 @@ pub fn merge_hybrid(
                     .copied()
                     .unwrap_or(usize::MAX);
                 part_of_slot.entry(slot).or_insert(part);
+                if !sub.sort.is_empty() {
+                    sort_of_doc
+                        .entry((slot, sub.candidate))
+                        .or_insert_with(|| sub.sort.iter().cloned().map(SortValue::from).collect());
+                }
+                if let Some(ref g) = sub.group {
+                    group_of_doc
+                        .entry((slot, sub.candidate))
+                        .or_insert(g.as_slice());
+                }
                 hits.push(quorix_query::HybridDocHit {
                     segment_index: slot,
                     doc_id: sub.candidate,
@@ -799,32 +828,124 @@ pub fn merge_hybrid(
     }
 
     let mut fused = quorix_query::fuse_subquery_hits(&subquery_hits, &spec.fusion, spec.boost)?;
-    if let Some(min_score) = spec.min_score {
-        let threshold = f64::from(min_score);
-        fused.retain(|h| h.score >= threshold);
+    let original_len = fused.len();
+    if spec.from > original_len {
+        return Err(QuorixError::IllegalArgument {
+            reason:
+                "Reached end of search result, increase pagination_depth value to see more results"
+                    .to_owned(),
+        });
+    }
+    let is_score_primary =
+        spec.sort.is_empty() || matches!(spec.sort[0].field, quorix_search::SortField::Score);
+    let use_field_sort = !spec.sort.is_empty() && !is_score_primary;
+    let use_min_score = spec.min_score.is_some() && is_score_primary;
+    if let Some(min_score) = spec.min_score
+        && is_score_primary
+    {
+        fused.retain(|h| (h.score as f32) >= min_score);
     }
 
-    let matched = fused.len() as u64;
-    let max_score = fused.first().map(|h| h.score as f32);
-    let mut total = match spec.track_total_hits {
-        TrackTotalHits::Accurate => TotalHits {
-            value: matched,
-            relation: TotalHitsRelation::Eq,
-        },
-        TrackTotalHits::Count(cap) => {
-            if matched > cap {
-                TotalHits {
-                    value: cap,
-                    relation: TotalHitsRelation::Gte,
-                }
-            } else {
-                TotalHits {
-                    value: matched,
-                    relation: TotalHitsRelation::Eq,
+    let reported_total: u64 = replies.iter().map(|r| r.total).sum();
+    let reported_lower = replies.iter().any(|r| r.total_is_lower);
+    let matched = if reported_total > 0 {
+        reported_total
+    } else {
+        original_len as u64
+    };
+    let max_score = if (use_field_sort && !spec.track_scores) || spec.size == 0 {
+        None
+    } else if fused.is_empty() {
+        Some(0.0_f32)
+    } else {
+        fused.iter().map(|h| h.score as f32).reduce(f32::max)
+    };
+    let mut total = if use_min_score {
+        if fused.len() < original_len {
+            TotalHits {
+                value: fused.len() as u64,
+                relation: TotalHitsRelation::Eq,
+            }
+        } else {
+            TotalHits {
+                value: fused.len() as u64,
+                relation: if reported_lower {
+                    TotalHitsRelation::Gte
+                } else {
+                    TotalHitsRelation::Eq
+                },
+            }
+        }
+    } else {
+        match spec.track_total_hits {
+            TrackTotalHits::Accurate => TotalHits {
+                value: matched,
+                relation: if reported_lower {
+                    TotalHitsRelation::Gte
+                } else {
+                    TotalHitsRelation::Eq
+                },
+            },
+            TrackTotalHits::Count(cap) => {
+                if matched > cap {
+                    TotalHits {
+                        value: cap,
+                        relation: TotalHitsRelation::Gte,
+                    }
+                } else {
+                    TotalHits {
+                        value: matched,
+                        relation: if reported_lower {
+                            TotalHitsRelation::Gte
+                        } else {
+                            TotalHitsRelation::Eq
+                        },
+                    }
                 }
             }
         }
     };
+    if !spec.sort.is_empty() {
+        let specs = effective_sort_specs(&spec.sort);
+        let mut keyed: Vec<(quorix_query::HybridDocHit, Vec<SortValue>)> = fused
+            .into_iter()
+            .map(|h| {
+                let mut keys = sort_of_doc
+                    .remove(&(h.segment_index, h.doc_id))
+                    .unwrap_or_default();
+                if keys.len() < specs.len() {
+                    keys.resize(specs.len(), SortValue::Missing);
+                }
+                for (s, key) in specs.iter().zip(&mut keys) {
+                    if matches!(s.field, quorix_search::SortField::Score) {
+                        *key = SortValue::Score(h.score as f32);
+                    }
+                }
+                (h, keys)
+            })
+            .collect();
+        keyed.sort_by(|(ah, ak), (bh, bk)| {
+            ak.iter()
+                .zip(bk.iter())
+                .zip(&specs)
+                .map(|((x, y), s)| compare_sort_value(x, y, s))
+                .find(|ord| *ord != Ordering::Equal)
+                .unwrap_or_else(|| {
+                    ah.segment_index
+                        .cmp(&bh.segment_index)
+                        .then_with(|| ah.doc_id.cmp(&bh.doc_id))
+                })
+        });
+        fused = keyed.into_iter().map(|(h, _)| h).collect();
+    }
+    if !group_of_doc.is_empty() {
+        let mut seen_groups: HashSet<&[u8]> = HashSet::new();
+        fused.retain(|h| {
+            group_of_doc
+                .get(&(h.segment_index, h.doc_id))
+                .is_none_or(|g| seen_groups.insert(g))
+        });
+    }
     let mut terminated_early = replies.iter().any(|r| r.terminated_early);
     let mut size = spec.size;
     if let Some(limit) = spec.terminate_after.filter(|&limit| limit > 0)
@@ -835,6 +956,7 @@ pub fn merge_hybrid(
         terminated_early = true;
     }
 
+    let hide_scores = use_field_sort && !spec.track_scores;
     let mut page = Vec::new();
     let mut scores = Vec::new();
     for hit in fused.into_iter().skip(spec.from).take(size) {
@@ -843,7 +965,11 @@ pub fn merge_hybrid(
                 part,
                 hit: hit.doc_id,
             });
-            scores.push((hit.score as f32).to_bits());
+            scores.push(if hide_scores {
+                f32::NAN.to_bits()
+            } else {
+                (hit.score as f32).to_bits()
+            });
         }
     }
     Ok(MergedHybrid {
@@ -911,6 +1037,8 @@ mod tests {
             fusion: quorix_query::HybridFusionConfig::default(),
             boost: 1.0,
             min_score: None,
+            sort: Vec::new(),
+            track_scores: false,
             track_total_hits: TrackTotalHits::Accurate,
             terminate_after: None,
         };
@@ -919,6 +1047,8 @@ mod tests {
             shard: 0,
             score: score.to_bits(),
             candidate,
+            sort: Vec::new(),
+            group: None,
         };
         let r1 = reply(
             0,

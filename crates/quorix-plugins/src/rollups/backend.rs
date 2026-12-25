@@ -457,7 +457,7 @@ pub fn field_value<'a>(source: &'a JsonValue, field: &str) -> Option<&'a JsonVal
 #[must_use]
 pub fn field_as_f64(source: &JsonValue, field: &str) -> Option<f64> {
     match field_value(source, field)? {
-        JsonValue::Number(number) if number.is_finite() => Some(*number),
+        JsonValue::Number(number) | JsonValue::Float(number) if number.is_finite() => Some(*number),
         JsonValue::String(text) => text.trim().parse::<f64>().ok().filter(|n| n.is_finite()),
         _ => None,
     }
@@ -468,7 +468,7 @@ pub fn field_as_f64(source: &JsonValue, field: &str) -> Option<f64> {
 pub fn plain_key(value: &JsonValue) -> String {
     match value {
         JsonValue::String(text) => text.clone(),
-        JsonValue::Number(number) => {
+        JsonValue::Number(number) | JsonValue::Float(number) => {
             if number.fract() == 0.0 && number.abs() < 9_007_199_254_740_992.0 {
                 format!("{}", *number as i64)
             } else {
@@ -485,7 +485,9 @@ pub fn plain_key(value: &JsonValue) -> String {
 #[must_use]
 pub fn parse_timestamp_ms(value: &JsonValue) -> Option<i64> {
     match value {
-        JsonValue::Number(number) if number.is_finite() => Some(*number as i64),
+        JsonValue::Number(number) | JsonValue::Float(number) if number.is_finite() => {
+            Some(*number as i64)
+        }
         JsonValue::String(text) => {
             if let Ok(number) = text.trim().parse::<i64>() {
                 return Some(number);

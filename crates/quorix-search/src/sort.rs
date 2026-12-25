@@ -695,6 +695,19 @@ fn extract_window_sort_keys_inner(
                 if geo_spec.points.is_empty() {
                     continue;
                 }
+                // Match OpenSearch 3.10.1 GeoDistanceSortBuilder.build(): the single-point
+                // ascending MIN meter sort delegates to Lucene LatLonDocValuesField.newDistanceSort,
+                // which always computes arc distance even when `distance_type` is `plane`.
+                let effective_distance_type = if spec.nested.is_none()
+                    && spec.mode == SortMode::Min
+                    && geo_spec.unit == quorix_query::GeoDistanceUnit::Meters
+                    && spec.order == SortOrder::Asc
+                    && geo_spec.points.len() == 1
+                {
+                    quorix_query::GeoDistanceType::Arc
+                } else {
+                    geo_spec.distance_type
+                };
                 let mut dist_scratch = Vec::new();
                 dv.for_each_batch_1024_geo_points(
                     base_doc,
@@ -712,7 +725,7 @@ fn extract_window_sort_keys_inner(
                                 dist_scratch.push(geo_distance_meters(
                                     dp,
                                     origin,
-                                    geo_spec.distance_type,
+                                    effective_distance_type,
                                 ));
                             }
                         }

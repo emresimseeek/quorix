@@ -422,7 +422,13 @@ impl ClusterByQuery for NodeByQuery {
                     };
                     match self
                         .runner
-                        .search_in_steps_resolved(&self.base, &search, &copies, &targets)
+                        .search_in_steps_resolved(
+                            &self.base,
+                            &search,
+                            &copies,
+                            &targets,
+                            Some(&self.sec),
+                        )
                         .await
                     {
                         Some(Ok(rendered)) => {
@@ -454,7 +460,12 @@ impl ClusterByQuery for NodeByQuery {
             if super::cross_cursor::is_cross(&scroll_id) {
                 let bytes = self
                     .runner
-                    .scroll_page_with_base(&self.base, &scroll_id, Some(keep_alive))
+                    .scroll_page_with_base(
+                        &self.base,
+                        &scroll_id,
+                        Some(keep_alive),
+                        Some(&self.sec),
+                    )
                     .await
                     .map_err(failed_to_error)?;
                 return parse_cluster_page(&bytes, None);

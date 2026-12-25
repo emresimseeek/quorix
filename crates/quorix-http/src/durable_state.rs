@@ -187,7 +187,15 @@ impl SingleNodeEngine {
             self.ml_state
                 .import_json(raw)
                 .map_err(|e| corrupt("ML state", "all", e))?;
+            if self.ml_state.take_legacy_credential_stripped() {
+                self.store.scrub_custom_records(
+                    KIND_ML_STATE,
+                    "all",
+                    &mut crate::ml_handler::strip_legacy_ml_credentials_json,
+                )?;
+            }
         }
+        let state = self.store.current_state();
         self.load_security_state(&state)?;
         self.load_plugin_state(&state)?;
         self.follow_datasources_of(&state)?;

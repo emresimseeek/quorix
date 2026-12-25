@@ -552,37 +552,42 @@ impl SmEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut policies = Vec::new();
         for name in names.split(',').map(str::trim).filter(|n| !n.is_empty()) {
-            let rec: &ManagedSmRecord = guard
-                .get(name)
-                .ok_or_else(|| super::SmError::NotFound(name.to_owned()))?;
+            let Some(rec): Option<&ManagedSmRecord> = guard.get(name) else {
+                continue;
+            };
             let mut entry = serde_json::Map::new();
             entry.insert("name".to_owned(), serde_json::Value::from(name));
-            entry.insert(
-                "creation".to_owned(),
-                rec.rt
-                    .creation
-                    .explain("CREATION_START", rec.policy.enabled),
-            );
-            if rec.policy.extra.has_deletion {
-                entry.insert(
-                    "deletion".to_owned(),
-                    rec.rt
-                        .deletion
-                        .explain("DELETION_START", rec.policy.enabled),
-                );
-            }
-            entry.insert(
-                "policy_seq_no".to_owned(),
-                serde_json::Value::from(rec.policy.seq_no),
-            );
-            entry.insert(
-                "policy_primary_term".to_owned(),
-                serde_json::Value::from(rec.policy.primary_term),
-            );
             entry.insert(
                 "enabled".to_owned(),
                 serde_json::Value::from(rec.policy.enabled),
             );
+            if rec.policy.enabled
+                || rec.rt.creation.latest.is_some()
+                || rec.rt.deletion.latest.is_some()
+            {
+                entry.insert(
+                    "creation".to_owned(),
+                    rec.rt
+                        .creation
+                        .explain("CREATION_START", rec.policy.enabled),
+                );
+                if rec.policy.extra.has_deletion {
+                    entry.insert(
+                        "deletion".to_owned(),
+                        rec.rt
+                            .deletion
+                            .explain("DELETION_START", rec.policy.enabled),
+                    );
+                }
+                entry.insert(
+                    "policy_seq_no".to_owned(),
+                    serde_json::Value::from(rec.policy.seq_no),
+                );
+                entry.insert(
+                    "policy_primary_term".to_owned(),
+                    serde_json::Value::from(rec.policy.primary_term),
+                );
+            }
             policies.push(serde_json::Value::Object(entry));
         }
         Ok(serde_json::json!({ "policies": policies }).to_string())

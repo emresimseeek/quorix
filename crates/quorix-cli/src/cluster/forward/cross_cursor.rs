@@ -4,17 +4,19 @@
 //! user who opened it, which each node checks with the credentials of the request.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use quorix_common::{NodeId, QuorixError};
 use quorix_http::cluster_service::NodeHttpRequest;
 use quorix_http::core_handler::{Plan, Rendered, plan};
+pub(super) use quorix_http::cross_cursor::is_cross;
+use quorix_http::cross_cursor::{CrossId, MIN_NODE_LIMIT, MIN_REMOTE_LIMIT, NodeContext};
 use quorix_http::remote_search::{
     FILTERS_HEADER, QueryReply, QueryStep, ScrollStep, UNITS_HEADER, encode_index_filters, merge,
 };
 use quorix_http::{FullBytesBody, HttpRequestContext, Response, error_response};
-use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
@@ -29,117 +31,10 @@ use super::steps::{
     Answered, Failed, Lost, Queried, Search, compute_shard_bases, compute_slice_shards, error_body,
     fill, shard_count_of, sort_answered_deterministically, speaks_steps, step_request,
 };
-use super::{ForwardingHandler, READ_WAIT, is_present};
+use super::{ForwardingHandler, READ_WAIT, call_node_http, is_present};
 
 const SCROLL_PATH: &str = "/_search/scroll";
 const PIT_PATH: &str = "/_search/point_in_time";
-
-/// Most shards that one number of an id may count, so that their sum cannot overflow.
-const MAX_SHARDS: u64 = u32::MAX as u64;
-
-/// Contexts that an id may name in a small cluster: nodes leave the state when they are gone,
-/// and the ids made before must still be answered.
-const MIN_NODE_LIMIT: usize = 64;
-
-/// Begins an id that names contexts on several nodes. The ids of one node have no `.`.
-const PREFIX: &str = "m.";
-
-/// The context of one node.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-struct NodeContext {
-    /// The node.
-    n: String,
-    /// The id it made.
-    c: String,
-    /// The indices it answers for.
-    i: Vec<String>,
-    /// Their shards.
-    s: u64,
-    /// Specific physical units held for split indices (empty for whole indices).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    u: BTreeMap<String, Vec<u32>>,
-}
-
-/// What an id over several nodes says.
-#[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-struct CrossId {
-    p: Vec<NodeContext>,
-    /// Every index of the search, in the order that breaks ties.
-    o: Vec<String>,
-    /// Indices that had failed when the search started.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    l: Vec<String>,
-    /// Split units `(index, shard)` that had failed when the search started.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    lu: Vec<(String, u32)>,
-    /// Shards of indices none of whose primaries was allocated.
-    #[serde(default)]
-    u: u64,
-    /// Base `_shard_doc` ordinal per index so pages share identical `_shard_doc` values.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    sb: BTreeMap<String, u32>,
-    /// Full searched shard list per split index when `slice` is active.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    sl: BTreeMap<String, Vec<u32>>,
-    /// What the merge of a scroll page needs of the body.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    b: String,
-    /// What it needs of the parameters.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    q: BTreeMap<String, String>,
-}
-
-const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-
-impl CrossId {
-    fn encode(&self) -> String {
-        let bytes = serde_json::to_vec(self).unwrap_or_default();
-        let mut out = PREFIX.to_owned();
-        for chunk in bytes.chunks(3) {
-            let mut word = [0u8; 4];
-            word[1..=chunk.len()].copy_from_slice(chunk);
-            let word = u32::from_be_bytes(word);
-            for at in 0..=chunk.len() {
-                let six = (word >> (18 - 6 * at)) & 63;
-                out.push(char::from(TABLE[six as usize]));
-            }
-        }
-        out
-    }
-
-    /// `None` for anything that is not such an id. A client can write one by hand, so it may
-    /// name each node only once, and no more than `max_nodes` of them: every entry costs a call.
-    fn decode(id: &str, max_nodes: usize) -> Option<Self> {
-        let text = id.strip_prefix(PREFIX)?.as_bytes();
-        let mut bytes = Vec::with_capacity(text.len() / 4 * 3 + 2);
-        for chunk in text.chunks(4) {
-            if chunk.len() == 1 {
-                return None;
-            }
-            let mut word = 0u32;
-            for (at, &c) in chunk.iter().enumerate() {
-                let six = TABLE.iter().position(|&t| t == c)?;
-                word |= u32::try_from(six).ok()? << (18 - 6 * at);
-            }
-            bytes.extend_from_slice(&word.to_be_bytes()[1..chunk.len()]);
-        }
-        let cursor: Self = serde_json::from_slice(&bytes).ok()?;
-        let mut named = std::collections::BTreeSet::new();
-        let sound = cursor.p.len() <= max_nodes
-            && cursor.u <= MAX_SHARDS
-            && cursor
-                .p
-                .iter()
-                .all(|p| p.s <= MAX_SHARDS && named.insert(p.n.as_str()));
-        sound.then_some(cursor)
-    }
-}
-
-/// Whether `id` claims to name contexts on several nodes. A node may be called `m.x`, so an id
-/// with a node prefix is not one.
-pub(super) fn is_cross(id: &str) -> bool {
-    id.starts_with(PREFIX) && split(id).is_none()
-}
 
 fn missing_context(id: &str) -> Response<FullBytesBody> {
     error_response(&QuorixError::ResourceNotFound {
@@ -261,13 +156,361 @@ pub(super) fn scroll_id(
             params.insert("search_pipeline".to_owned(), "_none".to_owned());
             params
         },
+        ..CrossId::default()
     }
     .encode()
 }
 
 impl ForwardingHandler {
     fn decode_id(&self, id: &str) -> Option<CrossId> {
-        CrossId::decode(id, self.core.state().nodes.len().max(MIN_NODE_LIMIT))
+        let max_nodes = self.core.state().nodes.len().max(MIN_NODE_LIMIT);
+        let max_remotes = self
+            .engine
+            .remote_clusters()
+            .list()
+            .len()
+            .max(MIN_REMOTE_LIMIT);
+        CrossId::decode_with_remotes(id, max_nodes, max_remotes)
+    }
+
+    /// Opens a point in time that targets at least one remote cluster.
+    pub(super) async fn create_pit_with_remotes(
+        &self,
+        ctx: HttpRequestContext,
+        expr: Option<String>,
+    ) -> Response<FullBytesBody> {
+        let params = ctx.query.extra.clone();
+        let ignore = params
+            .get("ignore_unavailable")
+            .is_some_and(|v| v != "false");
+        let allow = params.get("allow_no_indices").is_none_or(|v| v != "false");
+        let split = match quorix_http::remote_clusters::split_targets(
+            self.engine.remote_clusters(),
+            expr.as_deref(),
+            ignore,
+            allow,
+        ) {
+            Ok(split) => split,
+            Err(err) => return error_response(&err),
+        };
+        let base = node_request(&ctx, Self::call_timeout(Instant::now() + READ_WAIT));
+        let core_local = Arc::clone(&self.core);
+        let me_local = self.me().clone();
+        let base_local = base.clone();
+        let core_clear = Arc::clone(&self.core);
+        let me_clear = self.me().clone();
+        let base_clear = base.clone();
+        let local_clear: quorix_http::remote_clusters::LocalClearFn = Arc::new(move |local_id| {
+            let core = Arc::clone(&core_clear);
+            let me = me_clear.clone();
+            let base = base_clear.clone();
+            Box::pin(async move {
+                let req = delete_request(&base, PIT_PATH, "pit_id", &[local_id.as_str()]);
+                let _ = call_node_http(&core, &me, req).await;
+            })
+        });
+        let result = quorix_http::remote_clusters::execute_create_pit_with_local(
+            &self.engine,
+            &split,
+            &ctx.effective_body,
+            &params,
+            &ctx.security_context,
+            move |local_expr, _body, fwd_params| async move {
+                let names = local_expr
+                    .unwrap_or_default()
+                    .split(',')
+                    .filter(|s| !s.is_empty())
+                    .map(percent_encode)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let query = fwd_params
+                    .iter()
+                    .map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v)))
+                    .collect::<Vec<_>>()
+                    .join("&");
+                let mut req = base_local.clone();
+                req.method = "POST".to_owned();
+                req.path = if query.is_empty() {
+                    format!("/{names}/_search/point_in_time")
+                } else {
+                    format!("/{names}/_search/point_in_time?{query}")
+                };
+                req.body = Vec::new().into();
+                let answer = call_node_http(&core_local, &me_local, req)
+                    .await
+                    .map_err(|err| crate::cluster::wire::call_error(&err))?;
+                if (200..300).contains(&answer.status) {
+                    Ok(answer.body.to_vec())
+                } else {
+                    let parsed: Value =
+                        serde_json::from_slice(&answer.body).unwrap_or_else(|_| json!({}));
+                    let error_type = parsed
+                        .pointer("/error/type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("search_phase_execution_exception")
+                        .to_owned();
+                    let reason = parsed
+                        .pointer("/error/reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("failed to create point in time")
+                        .to_owned();
+                    Err(quorix_common::QuorixError::Typed {
+                        status: answer.status,
+                        error_type,
+                        reason,
+                        caused_by: None,
+                    })
+                }
+            },
+            Some(local_clear),
+        )
+        .await;
+        match result {
+            Ok(bytes) => raw_json_response(200, bytes),
+            Err(err) => error_response(&err),
+        }
+    }
+
+    /// Clears a local single-node or cross-node scroll ID via HTTP forwarding.
+    pub(super) async fn clear_local_scroll_id(&self, base: &NodeHttpRequest, local_id: &str) {
+        let req = delete_request(base, SCROLL_PATH, "scroll_id", &[local_id]);
+        let _ = call_node_http(&self.core, self.me(), req).await;
+    }
+
+    async fn clear_local_scroll_id_result(
+        &self,
+        base: &NodeHttpRequest,
+        local_id: &str,
+    ) -> (bool, u64, bool) {
+        let req = delete_request(base, SCROLL_PATH, "scroll_id", &[local_id]);
+        match call_node_http(&self.core, self.me(), req).await {
+            Ok(answer) => {
+                let val: Value = serde_json::from_slice(&answer.body).unwrap_or_default();
+                let ok = val
+                    .get("succeeded")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(answer.status == 200 || answer.status == 404);
+                let freed = val.get("num_freed").and_then(Value::as_u64).unwrap_or(0);
+                let miss = answer.status == 404;
+                (ok, freed, miss)
+            }
+            Err(_) => (false, 0, false),
+        }
+    }
+
+    async fn delete_local_pit_id_result(&self, base: &NodeHttpRequest, local_id: &str) -> bool {
+        let req = delete_request(base, PIT_PATH, "pit_id", &[local_id]);
+        match call_node_http(&self.core, self.me(), req).await {
+            Ok(answer) if answer.status == 200 => {
+                let val: Value = serde_json::from_slice(&answer.body).unwrap_or_default();
+                val["pits"]
+                    .as_array()
+                    .and_then(|list| list.first())
+                    .and_then(|p| p["successful"].as_bool())
+                    .unwrap_or(true)
+            }
+            Ok(answer) if answer.status == 404 => true,
+            _ => false,
+        }
+    }
+
+    async fn run_local_scroll_page(
+        &self,
+        base: &NodeHttpRequest,
+        local_id: &str,
+        keep_alive: Option<String>,
+    ) -> quorix_common::QuorixResult<Vec<u8>> {
+        let mut payload = json!({ "scroll_id": local_id });
+        if let Some(ka) = keep_alive {
+            payload["scroll"] = json!(ka);
+        }
+        let mut req = base.clone();
+        req.method = "POST".to_owned();
+        req.path = SCROLL_PATH.to_owned();
+        req.headers.retain(|(name, _)| {
+            !["content-type", "content-length", "content-encoding"]
+                .iter()
+                .any(|dropped| name.eq_ignore_ascii_case(dropped))
+        });
+        req.headers
+            .push(("content-type".to_owned(), "application/json".to_owned()));
+        req.body = payload.to_string().into_bytes().into();
+        let answer = call_node_http(&self.core, self.me(), req)
+            .await
+            .map_err(|err| crate::cluster::wire::call_error(&err))?;
+        if (200..300).contains(&answer.status) {
+            Ok(answer.body.to_vec())
+        } else {
+            let val: Value = serde_json::from_slice(&answer.body).unwrap_or_default();
+            let error_type = val
+                .pointer("/error/type")
+                .and_then(Value::as_str)
+                .unwrap_or("search_phase_execution_exception")
+                .to_owned();
+            let reason = val
+                .pointer("/error/reason")
+                .and_then(Value::as_str)
+                .unwrap_or("local scroll failed")
+                .to_owned();
+            Err(quorix_common::QuorixError::Typed {
+                status: answer.status,
+                error_type,
+                reason,
+                caused_by: None,
+            })
+        }
+    }
+
+    async fn run_local_pit_page(
+        &self,
+        base: &NodeHttpRequest,
+        body: Vec<u8>,
+        params: BTreeMap<String, String>,
+    ) -> quorix_common::QuorixResult<Vec<u8>> {
+        let query = params
+            .iter()
+            .map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v)))
+            .collect::<Vec<_>>()
+            .join("&");
+        let mut req = base.clone();
+        req.method = "POST".to_owned();
+        req.path = if query.is_empty() {
+            "/_search".to_owned()
+        } else {
+            format!("/_search?{query}")
+        };
+        req.headers.retain(|(name, _)| {
+            !["content-type", "content-length", "content-encoding"]
+                .iter()
+                .any(|dropped| name.eq_ignore_ascii_case(dropped))
+        });
+        req.headers
+            .push(("content-type".to_owned(), "application/json".to_owned()));
+        req.body = body.into();
+        let answer = call_node_http(&self.core, self.me(), req)
+            .await
+            .map_err(|err| crate::cluster::wire::call_error(&err))?;
+        if (200..300).contains(&answer.status) {
+            Ok(answer.body.to_vec())
+        } else {
+            let val: Value = serde_json::from_slice(&answer.body).unwrap_or_default();
+            let error_type = val
+                .pointer("/error/type")
+                .and_then(Value::as_str)
+                .unwrap_or("search_phase_execution_exception")
+                .to_owned();
+            let reason = val
+                .pointer("/error/reason")
+                .and_then(Value::as_str)
+                .unwrap_or("local pit search failed")
+                .to_owned();
+            Err(quorix_common::QuorixError::Typed {
+                status: answer.status,
+                error_type,
+                reason,
+                caused_by: None,
+            })
+        }
+    }
+
+    async fn close_remote_ids(
+        &self,
+        ctx: &HttpRequestContext,
+        kind: IdKind,
+        ids: &[String],
+    ) -> Response<FullBytesBody> {
+        let base = node_request(ctx, Self::call_timeout(Instant::now() + READ_WAIT));
+        let mut entries_pit = Vec::new();
+        let mut succeeded = true;
+        let mut freed = 0u64;
+        let mut missing = false;
+        for id in ids {
+            let Some(cursor) = self.decode_id(id) else {
+                if kind == IdKind::Pit {
+                    entries_pit.push(json!({ "pit_id": id, "successful": true }));
+                } else {
+                    missing = true;
+                }
+                continue;
+            };
+            if cursor.has_remote() {
+                if kind == IdKind::Pit {
+                    let res = quorix_http::remote_clusters::delete_remote_pit_with_local(
+                        &self.engine,
+                        &cursor,
+                        &ctx.security_context,
+                        |local_id| {
+                            let base = base.clone();
+                            async move { self.delete_local_pit_id_result(&base, &local_id).await }
+                        },
+                    )
+                    .await;
+                    match res {
+                        Ok(ok) => entries_pit.push(json!({ "pit_id": id, "successful": ok })),
+                        Err(err) => return error_response(&err),
+                    }
+                } else {
+                    // Forward to the coordinator node holding the scroll buffer if alive.
+                    let owner = cursor
+                        .cn
+                        .as_deref()
+                        .and_then(|name| NodeId::new(name).ok())
+                        .filter(|node| node != self.me() && is_present(&self.core.state(), node));
+                    if let Some(node) = owner {
+                        let req = delete_request(&base, SCROLL_PATH, "scroll_id", &[id.as_str()]);
+                        if let Ok(answer) = call_node_http(&self.core, &node, req).await {
+                            let val: Value =
+                                serde_json::from_slice(&answer.body).unwrap_or_default();
+                            succeeded &= val
+                                .get("succeeded")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(answer.status == 200 || answer.status == 404);
+                            freed = freed.saturating_add(
+                                val.get("num_freed").and_then(Value::as_u64).unwrap_or(0),
+                            );
+                            missing |= answer.status == 404;
+                            continue;
+                        }
+                    }
+                    let res = quorix_http::remote_clusters::clear_remote_scroll_with_local(
+                        &self.engine,
+                        id,
+                        &cursor,
+                        &ctx.security_context,
+                        |local_id| {
+                            let base = base.clone();
+                            async move { self.clear_local_scroll_id_result(&base, &local_id).await }
+                        },
+                    )
+                    .await;
+                    match res {
+                        Ok((ok, n, miss)) => {
+                            succeeded &= ok;
+                            freed = freed.saturating_add(n);
+                            missing |= miss;
+                        }
+                        Err(err) => return error_response(&err),
+                    }
+                }
+            } else if kind == IdKind::Pit {
+                let ok = self.delete_local_pit_id_result(&base, id).await;
+                entries_pit.push(json!({ "pit_id": id, "successful": ok }));
+            } else {
+                let (ok, n, miss) = self.clear_local_scroll_id_result(&base, id).await;
+                succeeded &= ok;
+                freed = freed.saturating_add(n);
+                missing |= miss;
+            }
+        }
+        if kind == IdKind::Pit {
+            json_response(200, &json!({ "pits": entries_pit }))
+        } else {
+            let status = if freed == 0 && missing { 404 } else { 200 };
+            json_response(
+                status,
+                &json!({ "succeeded": succeeded, "num_freed": freed }),
+            )
+        }
     }
 
     /// Answers a cursor request whose ids name contexts on several nodes. `None` for any other.
@@ -287,10 +530,76 @@ impl ForwardingHandler {
             if !every && !ids.iter().any(|id| is_cross(id)) {
                 return None;
             }
+            if !every
+                && ids.iter().any(|id| {
+                    is_cross(id) && self.decode_id(id).is_some_and(|cursor| cursor.has_remote())
+                })
+            {
+                return Some(self.close_remote_ids(ctx, kind, ids).await);
+            }
             return Some(self.close(ctx, kind, ids, every).await);
         }
         let id = ids.iter().find(|id| is_cross(id))?;
+        if let Some(cursor) = self.decode_id(id)
+            && cursor.has_remote()
+        {
+            return Some(self.remote_scroll_page(ctx, id, &cursor).await);
+        }
         Some(self.scroll_page(ctx, id).await)
+    }
+
+    async fn remote_scroll_page(
+        &self,
+        ctx: &HttpRequestContext,
+        id: &str,
+        cursor: &CrossId,
+    ) -> Response<FullBytesBody> {
+        let base = node_request(ctx, Self::call_timeout(Instant::now() + READ_WAIT));
+        let owner = cursor
+            .cn
+            .as_deref()
+            .and_then(|name| NodeId::new(name).ok())
+            .filter(|node| node != self.me() && is_present(&self.core.state(), node));
+        if let Some(node) = owner {
+            return match call_node_http(&self.core, &node, base).await {
+                Ok(answer) => to_response(answer, None),
+                Err(err) => error_response(&crate::cluster::wire::call_error(&err)),
+            };
+        }
+        let body: Value = serde_json::from_slice(&ctx.body).unwrap_or_default();
+        let keep_alive = body["scroll"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| ctx.query.extra.get("scroll").cloned());
+        let core_clear = Arc::clone(&self.core);
+        let me_clear = self.me().clone();
+        let base_clear = base.clone();
+        let local_clear: quorix_http::remote_clusters::LocalClearFn = Arc::new(move |local_id| {
+            let core = Arc::clone(&core_clear);
+            let me = me_clear.clone();
+            let base = base_clear.clone();
+            Box::pin(async move {
+                let req = delete_request(&base, SCROLL_PATH, "scroll_id", &[local_id.as_str()]);
+                let _ = call_node_http(&core, &me, req).await;
+            })
+        });
+        match quorix_http::remote_clusters::execute_scroll_page_with_local(
+            &self.engine,
+            id,
+            cursor,
+            keep_alive.as_deref(),
+            &ctx.security_context,
+            |local_id, ka| {
+                let base = base.clone();
+                async move { self.run_local_scroll_page(&base, &local_id, ka).await }
+            },
+            Some(local_clear),
+        )
+        .await
+        {
+            Ok(bytes) => raw_json_response(200, bytes),
+            Err(err) => error_response(&err),
+        }
     }
 
     /// The next page of a scroll: one step on every node that has a context, one merge, one
@@ -302,7 +611,10 @@ impl ForwardingHandler {
             .map(str::to_owned)
             .or_else(|| ctx.query.extra.get("scroll").cloned());
         let base = node_request(ctx, Self::call_timeout(Instant::now() + READ_WAIT));
-        match self.scroll_page_with_base(&base, id, keep_alive).await {
+        match self
+            .scroll_page_with_base(&base, id, keep_alive, Some(&ctx.security_context))
+            .await
+        {
             Ok(bytes) => raw_json_response(200, bytes),
             Err(error) => failed(error),
         }
@@ -314,6 +626,7 @@ impl ForwardingHandler {
         base: &NodeHttpRequest,
         id: &str,
         keep_alive: Option<String>,
+        sec: Option<&quorix_common::SecurityContext>,
     ) -> Result<Vec<u8>, Failed> {
         let started = Instant::now();
         let missing = || {
@@ -424,6 +737,7 @@ impl ForwardingHandler {
                 queried.answered,
                 out,
                 started,
+                sec,
             )
             .await
         {
@@ -469,8 +783,9 @@ impl ForwardingHandler {
         answered: Vec<Answered>,
         out: Rendered,
         started: Instant,
+        sec: Option<&quorix_common::SecurityContext>,
     ) -> Result<Rendered, Failed> {
-        self.fetched_with_groups(base, search, plan, order, answered, out, started)
+        self.fetched_with_groups(base, search, plan, order, answered, out, started, sec)
             .await
             .map(|(out, _)| out)
     }
@@ -485,6 +800,7 @@ impl ForwardingHandler {
         mut answered: Vec<Answered>,
         mut out: Rendered,
         started: Instant,
+        sec: Option<&quorix_common::SecurityContext>,
     ) -> Result<(Rendered, Vec<Value>), Failed> {
         let deadline = started + READ_WAIT;
         sort_answered_deterministically(&mut answered, order);
@@ -527,9 +843,11 @@ impl ForwardingHandler {
             )
             .await?;
         out.hits = hits;
-        quorix_http::core_handler::apply_response_pipeline(&self.engine, plan, &mut out)
-            .map_err(|err| error_body(err.status_code(), err.error_type(), &err.to_string()))?;
         fill(&mut out, plan, &merged);
+        quorix_http::core_handler::apply_response_pipeline(&self.engine, plan, &mut out, sec)
+            .map_err(|err| {
+                error_body(err.status_code(), err.error_type(), &err.formatted_reason())
+            })?;
         out.took = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         Ok((out, groups))
     }
@@ -772,14 +1090,13 @@ impl ForwardingHandler {
         ))
     }
 
-    /// A search with a point in time over several nodes. `None` for any other search.
+    /// A search with a point in time over several nodes or clusters. `None` for any other search.
     pub(super) async fn pit_search(
         &self,
         ctx: &HttpRequestContext,
         expr: Option<&str>,
     ) -> Option<Response<FullBytesBody>> {
-        // With indices in the path the request is wrong, which the engine says.
-        if expr.is_some() || !ctx.body.windows(5).any(|w| w == b"\"pit\"") {
+        if !ctx.body.windows(5).any(|w| w == b"\"pit\"") {
             return None;
         }
         let mut body: Value = serde_json::from_slice(&ctx.body).ok()?;
@@ -788,12 +1105,58 @@ impl ForwardingHandler {
             .filter(|id| is_cross(id))?
             .to_owned();
         let Some(cursor) = self.decode_id(&id) else {
-            return Some(missing_context(&id));
+            return if expr.is_some() {
+                None
+            } else {
+                Some(missing_context(&id))
+            };
         };
         let base = node_request(ctx, Self::call_timeout(Instant::now() + READ_WAIT));
+        if cursor.has_remote() {
+            let runner = Arc::new(ForwardingHandler {
+                inner: Arc::clone(&self.inner),
+                core: Arc::clone(&self.core),
+                engine: Arc::clone(&self.engine),
+                rotate: std::sync::atomic::AtomicUsize::new(0),
+                ids: quorix_index::FlakeIdGenerator::system(),
+            });
+            let base_fn = base.clone();
+            let result = quorix_http::remote_clusters::execute_pit_search_with_local(
+                &self.engine,
+                &id,
+                &cursor,
+                expr,
+                &ctx.body,
+                &ctx.query.extra,
+                &ctx.security_context,
+                None,
+                move |fwd_body, fwd_params| {
+                    let runner = Arc::clone(&runner);
+                    let base = base_fn.clone();
+                    async move { runner.run_local_pit_page(&base, fwd_body, fwd_params).await }
+                },
+            )
+            .await;
+            return Some(match result {
+                Ok(bytes) => raw_json_response(200, bytes),
+                Err(err) => error_response(&err),
+            });
+        }
+        // With indices in the path the request is wrong, which the engine says.
+        if expr.is_some() {
+            return None;
+        }
         Some(
             match self
-                .pit_page_with_base(&base, &id, &cursor, &mut body, &ctx.query.extra, true)
+                .pit_page_with_base(
+                    &base,
+                    &id,
+                    &cursor,
+                    &mut body,
+                    &ctx.query.extra,
+                    true,
+                    Some(&ctx.security_context),
+                )
                 .await
             {
                 Ok(rendered) => raw_json_response(200, rendered.response()),
@@ -809,6 +1172,7 @@ impl ForwardingHandler {
         id: &str,
         body: &mut Value,
         params: &BTreeMap<String, String>,
+        sec: Option<&quorix_common::SecurityContext>,
     ) -> Result<Rendered, Failed> {
         let Some(cursor) = self.decode_id(id) else {
             return Err(error_body(
@@ -817,10 +1181,50 @@ impl ForwardingHandler {
                 &format!("No search context found for id [{id}]"),
             ));
         };
-        self.pit_page_with_base(base, id, &cursor, body, params, true)
+        self.pit_page_with_base(base, id, &cursor, body, params, true, sec)
             .await
     }
 
+    /// Runs a cross-cluster point-in-time search inside `_msearch` if `id` names remote contexts.
+    pub(super) async fn pit_page_remote_for_msearch(
+        &self,
+        base: &NodeHttpRequest,
+        id: &str,
+        body: &Value,
+        params: &BTreeMap<String, String>,
+        sec: &quorix_common::SecurityContext,
+    ) -> Option<quorix_common::QuorixResult<Vec<u8>>> {
+        let cursor = self.decode_id(id).filter(CrossId::has_remote)?;
+        let runner = Arc::new(ForwardingHandler {
+            inner: Arc::clone(&self.inner),
+            core: Arc::clone(&self.core),
+            engine: Arc::clone(&self.engine),
+            rotate: std::sync::atomic::AtomicUsize::new(0),
+            ids: quorix_index::FlakeIdGenerator::system(),
+        });
+        let base_fn = base.clone();
+        let raw = serde_json::to_vec(body).unwrap_or_default();
+        Some(
+            quorix_http::remote_clusters::execute_pit_search_with_local(
+                &self.engine,
+                id,
+                &cursor,
+                None,
+                &raw,
+                params,
+                sec,
+                Some(200),
+                move |fwd_body, fwd_params| {
+                    let runner = Arc::clone(&runner);
+                    let base = base_fn.clone();
+                    async move { runner.run_local_pit_page(&base, fwd_body, fwd_params).await }
+                },
+            )
+            .await,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn pit_page_with_base(
         &self,
         base: &NodeHttpRequest,
@@ -829,6 +1233,7 @@ impl ForwardingHandler {
         body: &mut Value,
         params: &BTreeMap<String, String>,
         allow_expand: bool,
+        sec: Option<&quorix_common::SecurityContext>,
     ) -> Result<Rendered, Failed> {
         let started = Instant::now();
         let refused = |reason: &str| error_body(400, "illegal_argument_exception", reason);
@@ -853,7 +1258,7 @@ impl ForwardingHandler {
         base.timeout = Self::call_timeout(deadline);
         let raw_bytes = plan.step_body.as_deref().unwrap_or(&bytes);
         let resolved_bytes = self
-            .resolve_doc_refs(&base, &cursor.o, raw_bytes, deadline)
+            .resolve_doc_refs(&base, &cursor.o, raw_bytes, deadline, sec)
             .await?;
         let step_body: Value = match &resolved_bytes {
             Some(updated) => serde_json::from_slice(updated).unwrap_or_else(|_| body.clone()),
@@ -1019,6 +1424,7 @@ impl ForwardingHandler {
                 queried.answered,
                 out,
                 started,
+                sec,
             )
             .await?;
         if !plan.inner.is_empty() {
@@ -1051,6 +1457,7 @@ impl ForwardingHandler {
                         &mut inner_body,
                         &group_params,
                         false,
+                        sec,
                     ))
                     .await?;
                     members.push(format!(
@@ -1400,6 +1807,7 @@ mod tests {
             sl: BTreeMap::from([("events".to_owned(), vec![0, 1, 2])]),
             b: String::new(),
             q: BTreeMap::new(),
+            ..CrossId::default()
         };
         let encoded = id.encode();
         assert!(is_cross(&encoded));

@@ -352,12 +352,8 @@ impl HdrHistogram {
                     for &cnt in &sub[(t_sub + 1)..] {
                         below = below.saturating_add(cnt);
                     }
-                    // Include proportional share of the matching bucket.
-                    let hi_mag = self.bucket_low(exp, t_sub) * (1.0 + 1.0 / (self.sub_len as f64));
-                    let lo_mag = self.bucket_low(exp, t_sub);
-                    let frac = ((hi_mag - value.abs()) / (hi_mag - lo_mag)).clamp(0.0, 1.0);
-                    let in_bucket = (sub[t_sub] as f64 * frac).round() as u64;
-                    below = below.saturating_add(in_bucket);
+                    // Include the full matching bucket to match HDR getPercentileAtOrBelowValue.
+                    below = below.saturating_add(sub[t_sub]);
                     break;
                 } else {
                     break;
@@ -384,11 +380,8 @@ impl HdrHistogram {
                 for &cnt in &sub[..t_sub] {
                     below = below.saturating_add(cnt);
                 }
-                let lo = self.bucket_low(exp, t_sub);
-                let hi = lo * (1.0 + 1.0 / (self.sub_len as f64));
-                let frac = ((value - lo) / (hi - lo)).clamp(0.0, 1.0);
-                let in_bucket = (sub[t_sub] as f64 * frac).round() as u64;
-                below = below.saturating_add(in_bucket);
+                // Include the full matching bucket to match HDR getPercentileAtOrBelowValue.
+                below = below.saturating_add(sub[t_sub]);
                 break;
             } else {
                 break;
@@ -1338,8 +1331,8 @@ mod tests {
         }
         let values = keyed_values(acc.finalize());
         assert_eq!(values["-1.0"], Some(0.0));
-        assert_eq!(values["5.0"], Some(100.0 * 5.0 / 12.0));
-        assert_eq!(values["100.0"], Some(100.0 * 8.0 / 12.0));
+        assert_eq!(values["5.0"], Some(100.0 * 6.0 / 12.0));
+        assert_eq!(values["100.0"], Some(100.0 * 9.0 / 12.0));
         assert_eq!(values["103.0"], Some(100.0));
     }
 

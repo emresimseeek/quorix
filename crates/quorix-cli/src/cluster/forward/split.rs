@@ -825,6 +825,9 @@ impl ForwardingHandler {
             return quorix_http::error_response(&denied);
         }
         let group = ctx.matched.route.operation_group;
+        if group == "create_pit" {
+            return self.create_pit_with_remotes(ctx, expr).await;
+        }
         let kind = match group {
             "search" => Kind::Search,
             "count" => Kind::Count,
@@ -860,6 +863,7 @@ impl ForwardingHandler {
             Ok(split) => split,
             Err(err) => return quorix_http::error_response(&err),
         };
+        let has_scroll = kind == Kind::Search && params.contains_key("scroll");
         let local_stays_here = !split.has_local || {
             let state = self.core.state();
             matches!(
@@ -867,33 +871,65 @@ impl ForwardingHandler {
                 Serving::One(ref n) if n == self.me()
             )
         };
-        if split.remotes.is_empty() || local_stays_here {
+        if split.remotes.is_empty() || (!has_scroll && local_stays_here) {
             return self.run_local(ctx, None).await;
         }
         let base = node_request(&ctx, Self::call_timeout(Instant::now() + READ_WAIT));
-        let runner = ForwardingHandler {
+        let runner = Arc::new(ForwardingHandler {
             inner: Arc::clone(&self.inner),
             core: Arc::clone(&self.core),
             engine: Arc::clone(&self.engine),
             rotate: std::sync::atomic::AtomicUsize::new(0),
             ids: quorix_index::FlakeIdGenerator::system(),
-        };
+        });
         let sec = ctx.security_context.clone();
         let body = ctx.effective_body.to_vec();
         let engine = Arc::clone(&self.engine);
+        let sec_search = sec.clone();
+        let sec_count = sec.clone();
+        let sec_caps = sec.clone();
         let result = match kind {
             Kind::Search => {
-                quorix_http::remote_clusters::execute_search_with_local(
+                let runner_fn = Arc::clone(&runner);
+                let base_fn = base.clone();
+                let runner_clear = Arc::clone(&runner);
+                let base_clear = base.clone();
+                let local_clear: quorix_http::remote_clusters::LocalClearFn =
+                    Arc::new(move |local_id| {
+                        let runner = Arc::clone(&runner_clear);
+                        let base = base_clear.clone();
+                        Box::pin(async move {
+                            runner.clear_local_scroll_id(&base, &local_id).await;
+                        })
+                    });
+                let me_str = self.me().as_str().to_owned();
+                quorix_http::remote_clusters::execute_search_with_options(
                     &engine,
                     &split,
+                    expr.as_deref(),
                     &body,
                     &params,
                     &sec,
                     None,
-                    move |local_expr, fwd_body, fwd_params| async move {
-                        call_local_kind(&runner, kind, &base, local_expr, fwd_body, fwd_params)
+                    self.core.has_cluster().then_some(me_str.as_str()),
+                    move |local_expr, fwd_body, fwd_params| {
+                        let runner = Arc::clone(&runner_fn);
+                        let base = base_fn.clone();
+                        let sec = sec_search.clone();
+                        async move {
+                            call_local_kind(
+                                &runner,
+                                kind,
+                                &base,
+                                local_expr,
+                                fwd_body,
+                                fwd_params,
+                                Some(&sec),
+                            )
                             .await
+                        }
                     },
+                    Some(local_clear),
                 )
                 .await
             }
@@ -904,9 +940,22 @@ impl ForwardingHandler {
                     &body,
                     &params,
                     &sec,
-                    move |local_expr, fwd_body, fwd_params| async move {
-                        call_local_kind(&runner, kind, &base, local_expr, fwd_body, fwd_params)
+                    move |local_expr, fwd_body, fwd_params| {
+                        let runner = Arc::clone(&runner);
+                        let base = base.clone();
+                        let sec = sec_count.clone();
+                        async move {
+                            call_local_kind(
+                                &runner,
+                                kind,
+                                &base,
+                                local_expr,
+                                fwd_body,
+                                fwd_params,
+                                Some(&sec),
+                            )
                             .await
+                        }
                     },
                 )
                 .await
@@ -918,9 +967,22 @@ impl ForwardingHandler {
                     &body,
                     &params,
                     &sec,
-                    move |local_expr, fwd_body, fwd_params| async move {
-                        call_local_kind(&runner, kind, &base, local_expr, fwd_body, fwd_params)
+                    move |local_expr, fwd_body, fwd_params| {
+                        let runner = Arc::clone(&runner);
+                        let base = base.clone();
+                        let sec = sec_caps.clone();
+                        async move {
+                            call_local_kind(
+                                &runner,
+                                kind,
+                                &base,
+                                local_expr,
+                                fwd_body,
+                                fwd_params,
+                                Some(&sec),
+                            )
                             .await
+                        }
                     },
                 )
                 .await
@@ -978,17 +1040,17 @@ impl ForwardingHandler {
         };
         let mut base = node_request(ctx, Self::call_timeout(Instant::now() + READ_WAIT));
         drop_unused_headers(&mut base.headers);
-        let runner = ForwardingHandler {
+        let runner = Arc::new(ForwardingHandler {
             inner: Arc::clone(&self.inner),
             core: Arc::clone(&self.core),
             engine: Arc::clone(&self.engine),
             rotate: std::sync::atomic::AtomicUsize::new(0),
             ids: quorix_index::FlakeIdGenerator::system(),
-        };
+        });
         let result = quorix_http::submit_async_search(
             &self.engine,
             ctx,
-            move |expr, body, mut params, _sec| {
+            move |expr, body, mut params, sec| {
                 Box::pin(async move {
                     params
                         .entry("batched_reduce_size".to_owned())
@@ -998,7 +1060,10 @@ impl ForwardingHandler {
                         params,
                         body: body.to_vec(),
                     };
-                    if let Some(found) = runner.search_in_steps(&base, &search, &copies).await {
+                    if let Some(found) = runner
+                        .search_in_steps(&base, &search, &copies, Some(&sec))
+                        .await
+                    {
                         return found
                             .map(|rendered| rendered.response())
                             .map_err(failed_to_error);
@@ -1085,9 +1150,12 @@ impl ForwardingHandler {
                 body: ctx.effective_body.to_vec(),
             };
             let answer = match kind {
-                Kind::Count => self.count_in_steps(&base, search, &copies).await,
+                Kind::Count => {
+                    self.count_in_steps(&base, search, &copies, Some(&ctx.security_context))
+                        .await
+                }
                 _ => self
-                    .search_in_steps(&base, &search, &copies)
+                    .search_in_steps(&base, &search, &copies, Some(&ctx.security_context))
                     .await
                     .map(|found| found.map(|found| found.response())),
             };
@@ -1232,7 +1300,10 @@ impl ForwardingHandler {
             params: prepared.params,
             body: prepared.body.into_bytes(),
         };
-        if let Some(found) = self.search_in_steps(&base, &search, &copies).await {
+        if let Some(found) = self
+            .search_in_steps(&base, &search, &copies, Some(&ctx.security_context))
+            .await
+        {
             return Some(match found {
                 Ok(rendered) => raw_json_response(200, Self::with_status(rendered.response(), 200)),
                 Err((status, value)) => json_response(status, &value),
@@ -1351,6 +1422,7 @@ impl ForwardingHandler {
                         allowed_expr,
                         body.into_bytes(),
                         params,
+                        Some(&ctx.security_context),
                     )
                     .await;
                     match res {
@@ -1428,6 +1500,7 @@ impl ForwardingHandler {
                         expr.map(str::to_owned),
                         body.clone(),
                         params.clone(),
+                        Some(&ctx.security_context),
                     )
                     .await
                     {
@@ -2024,8 +2097,27 @@ impl ForwardingHandler {
                     let mut step_base = base.clone();
                     step_base.timeout = Self::call_timeout(deadline);
                     let mut own_body = body.clone();
+                    if let Some(res) = self
+                        .pit_page_remote_for_msearch(
+                            &step_base,
+                            pit_id,
+                            &own_body,
+                            params,
+                            &ctx.security_context,
+                        )
+                        .await
+                    {
+                        remote_jobs.spawn(async move { (position, res) });
+                        continue;
+                    }
                     let found = self
-                        .pit_page_for_msearch(&step_base, pit_id, &mut own_body, params)
+                        .pit_page_for_msearch(
+                            &step_base,
+                            pit_id,
+                            &mut own_body,
+                            params,
+                            Some(&ctx.security_context),
+                        )
                         .await;
                     stepped.push((position, found));
                 }
@@ -2037,7 +2129,10 @@ impl ForwardingHandler {
                     // In two steps where the search can; these run one after the other.
                     let mut step_base = base.clone();
                     step_base.timeout = Self::call_timeout(deadline);
-                    if let Some(found) = self.search_in_steps(&step_base, search, copies).await {
+                    if let Some(found) = self
+                        .search_in_steps(&step_base, search, copies, Some(&ctx.security_context))
+                        .await
+                    {
                         stepped.push((position, found));
                         continue;
                     }
@@ -2085,13 +2180,13 @@ impl ForwardingHandler {
                     });
                 }
                 Route::Remote(split, merged_params, body) => {
-                    let runner = ForwardingHandler {
+                    let runner = Arc::new(ForwardingHandler {
                         inner: Arc::clone(&self.inner),
                         core: Arc::clone(&self.core),
                         engine: Arc::clone(&self.engine),
                         rotate: std::sync::atomic::AtomicUsize::new(0),
                         ids: quorix_index::FlakeIdGenerator::system(),
-                    };
+                    });
                     let engine = Arc::clone(&self.engine);
                     let base = base.clone();
                     let permits = Arc::clone(&permits);
@@ -2099,6 +2194,7 @@ impl ForwardingHandler {
                     let merged_params = merged_params.clone();
                     let body = body.clone();
                     let sec = ctx.security_context.clone();
+                    let sec_local = sec.clone();
                     remote_jobs.spawn(async move {
                         let _permit = permits.acquire_owned().await;
                         let res = quorix_http::remote_clusters::execute_search_with_local(
@@ -2108,16 +2204,22 @@ impl ForwardingHandler {
                             &merged_params,
                             &sec,
                             Some(200),
-                            move |local_expr, fwd_body, fwd_params| async move {
-                                call_local_kind(
-                                    &runner,
-                                    Kind::Search,
-                                    &base,
-                                    local_expr,
-                                    fwd_body,
-                                    fwd_params,
-                                )
-                                .await
+                            move |local_expr, fwd_body, fwd_params| {
+                                let runner = Arc::clone(&runner);
+                                let base = base.clone();
+                                let sec = sec_local.clone();
+                                async move {
+                                    call_local_kind(
+                                        &runner,
+                                        Kind::Search,
+                                        &base,
+                                        local_expr,
+                                        fwd_body,
+                                        fwd_params,
+                                        Some(&sec),
+                                    )
+                                    .await
+                                }
                             },
                         )
                         .await;
@@ -2246,6 +2348,7 @@ async fn call_local_kind(
     local_expr: Option<String>,
     fwd_body: Vec<u8>,
     fwd_params: BTreeMap<String, String>,
+    sec: Option<&quorix_common::SecurityContext>,
 ) -> quorix_common::QuorixResult<Vec<u8>> {
     let query = fwd_params
         .iter()
@@ -2296,7 +2399,7 @@ async fn call_local_kind(
                     params: fwd_params.clone(),
                     body: fwd_body.clone(),
                 };
-                if let Some(found) = runner.search_in_steps(base, &search, &copies).await {
+                if let Some(found) = runner.search_in_steps(base, &search, &copies, sec).await {
                     return found
                         .map(|rendered| rendered.response())
                         .map_err(failed_to_error);
@@ -2323,7 +2426,7 @@ async fn call_local_kind(
                     params: fwd_params.clone(),
                     body: fwd_body,
                 };
-                if let Some(found) = runner.count_in_steps(base, search, &copies).await {
+                if let Some(found) = runner.count_in_steps(base, search, &copies, sec).await {
                     return found.map_err(failed_to_error);
                 }
                 parsed

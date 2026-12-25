@@ -234,6 +234,10 @@ impl UncommittedSegments {
             .remove(name);
     }
 
+    fn is_empty(&self) -> bool {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).is_empty()
+    }
+
     /// Forgets the segments and live-docs files a commit just referenced.
     fn committed<'a>(
         &self,
@@ -929,6 +933,10 @@ impl DiskNodePersistence {
         let pins = (uncommitted.clone(), recovery_pins);
         let commit_dir = shard_dir.clone();
         let wal_keep = Arc::clone(&wal_handle);
+        if !uncommitted.is_empty() {
+            // Sync newly renamed .qseg entries once per commit instead of once per segment flush.
+            sync_dir(&shard_dir)?;
+        }
         self.block_on(async move {
             let mut commit_meta = CommitMeta::new(
                 commit_gen,
@@ -1067,6 +1075,9 @@ impl DiskNodePersistence {
             }
         }
 
+        // `write_qseg_file_and_sync_data` does not insert into `uncommitted`, so sync the
+        // directory entry renames here before `commit_manifest` writes `commit_<gen>.qmeta`.
+        sync_dir(&shard_dir)?;
         self.commit_manifest(key, active_segments, max_seq_no, primary_term)
     }
 
@@ -1206,32 +1217,55 @@ impl NodePersistence for DiskNodePersistence {
         if batches.is_empty() {
             return errors;
         }
-        let mut prepared = Vec::with_capacity(batches.len());
-        for batch in batches {
-            if batch.records.is_empty() {
-                continue;
-            }
-            match self.ensure_shard(&batch.index, batch.key) {
-                Ok(true) => {}
-                Ok(false) => continue,
-                Err(err) => {
-                    errors.insert(batch.key, err);
+        // Snapshot already-opened WAL handles under one short lock; only call `ensure_shard`
+        // for keys that have not been opened yet.
+        let mut missing_keys = Vec::new();
+        let mut handles: HashMap<ShardKey, Arc<GroupCommitWal<NativeStorageIo>>> =
+            HashMap::with_capacity(batches.len());
+        {
+            let shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
+            for batch in &batches {
+                if batch.records.is_empty() {
                     continue;
                 }
+                if let Some(h) = shards.get(&batch.key) {
+                    handles.insert(batch.key, h.wal.clone());
+                } else {
+                    missing_keys.push((batch.index.clone(), batch.key));
+                }
             }
-            let wal_handle = {
-                let shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
-                let Some(h) = shards.get(&batch.key) else {
-                    errors.insert(
-                        batch.key,
-                        QuorixError::Internal {
-                            reason: format!("missing WAL handle for index [{}]", batch.index),
-                            caused_by: None,
-                        },
-                    );
+        }
+        for (index, key) in missing_keys {
+            match self.ensure_shard(&index, key) {
+                Ok(true) => {
+                    let shards = self.shards.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(h) = shards.get(&key) {
+                        handles.insert(key, h.wal.clone());
+                    }
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    errors.insert(key, err);
+                }
+            }
+        }
+        let mut prepared = Vec::with_capacity(batches.len());
+        for batch in batches {
+            if batch.records.is_empty() || errors.contains_key(&batch.key) {
+                continue;
+            }
+            let Some(wal_handle) = handles.get(&batch.key).cloned() else {
+                if self.is_deleted(batch.key) {
                     continue;
-                };
-                h.wal.clone()
+                }
+                errors.insert(
+                    batch.key,
+                    QuorixError::Internal {
+                        reason: format!("missing WAL handle for index [{}]", batch.index),
+                        caused_by: None,
+                    },
+                );
+                continue;
             };
             let effective_term = batch.primary_term.max(1);
             match encode_wal_batch_entries(effective_term, batch.records) {
@@ -1913,7 +1947,7 @@ impl ShardSegmentFiles {
         file.sync_data()?;
         drop(file);
         std::fs::rename(tmp, path)?;
-        sync_dir(&self.shard_dir)?;
+        // `commit_manifest` issues one directory sync before writing `commit_<gen>.qmeta`.
         let qseg = quorix_index::qseg::QsegReader::open_path_mmap(path)?;
         summary.path = path.to_path_buf();
         Ok((summary, Arc::new(qseg)))
@@ -2620,6 +2654,47 @@ mod tests {
         );
         assert!(!path.exists());
         assert!(!qseg_temp_path(&path).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn on_wal_records_batches_handles_duplicate_shard_key() {
+        let dir = temp_test_dir("dup-wal-batch-key");
+        let persistence = DiskNodePersistence::new(
+            Arc::new(NativeStorageIo::default_new().expect("native io")),
+            AlignedBufPool::new(),
+            tokio::runtime::Handle::current(),
+            vec![dir.clone()],
+            1024 * 1024,
+        );
+        let key = ShardKey::whole(IndexUuid::from_bytes([12u8; 16]));
+        persistence
+            .on_index_created("logs", key)
+            .expect("create index");
+        let entry = |seq_no: u64, id: &str| WalBatchEntry {
+            seq_no,
+            primary_term: 1,
+            version: 1,
+            kind: WalOpKind::Delete,
+            routing: None,
+            doc_id: id.to_owned(),
+            canonical_source: Default::default(),
+        };
+        let errs = persistence.on_wal_records_batches(vec![
+            ShardWalBatch {
+                index: "logs".to_owned(),
+                key,
+                primary_term: 1,
+                records: vec![entry(0, "a")],
+            },
+            ShardWalBatch {
+                index: "logs".to_owned(),
+                key,
+                primary_term: 1,
+                records: vec![entry(1, "b")],
+            },
+        ]);
+        assert!(errs.is_empty(), "unexpected WAL errors: {errs:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

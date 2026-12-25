@@ -229,12 +229,14 @@ pub(crate) async fn dispatch_sql_ppl(
     engine: &Arc<SingleNodeEngine>,
     ctx: &HttpRequestContext,
 ) -> Option<QuorixResult<Resp>> {
-    if ctx.matched.route.path_template.starts_with("/_opendistro/") {
+    let template = ctx.matched.route.path_template;
+    if template == "/_opendistro/_sql"
+        || template.starts_with("/_opendistro/_sql/")
+        || template == "/_opendistro/_ppl"
+        || template.starts_with("/_opendistro/_ppl/")
+    {
         let method = ctx.matched.route.method.as_str();
-        let reason = format!(
-            "no handler found for uri [{}] and method [{method}]",
-            ctx.matched.route.path_template
-        );
+        let reason = format!("no handler found for uri [{template}] and method [{method}]");
         return Some(Ok(json_val_response(
             StatusCode::BAD_REQUEST,
             json!({ "error": reason }),

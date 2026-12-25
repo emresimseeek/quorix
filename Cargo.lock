@@ -2224,7 +2224,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2347,6 +2347,12 @@ dependencies = [
  "rand 0.9.5",
  "rand_distr",
 ]
+
+[[package]]
+name = "float_eq"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "28a80e3145d8ad11ba0995949bbcf48b9df2be62772b3d351ef017dff6ecb853"
 
 [[package]]
 name = "fnv"
@@ -2794,6 +2800,25 @@ dependencies = [
  "tokio-util",
  "tracing",
 ]
+
+[[package]]
+name = "h3o"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e09e90732a210d62fb37ce0452cac2b999aeff4ebd1998b53cf45290175b39b5"
+dependencies = [
+ "either",
+ "float_eq",
+ "h3o-bit",
+ "libm",
+ "ordered-float",
+]
+
+[[package]]
+name = "h3o-bit"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3b42eb4efef1f96510ae1a33b2682562a677d504641e9903a77bf5c666b9013e"
 
 [[package]]
 name = "half"
@@ -4007,6 +4032,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
+name = "ordered-float"
+version = "5.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f59006ce1e204c30956638535b74d317bca99477b9356dfaec54c37f6f600ab"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
 name = "ort"
 version = "2.0.0-rc.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4401,12 +4435,12 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "quorix-agg"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "criterion",
  "hashbrown 0.17.2",
@@ -4425,7 +4459,7 @@ dependencies = [
 
 [[package]]
 name = "quorix-analysis"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "fancy-regex 0.21.0",
  "fst",
@@ -4445,7 +4479,7 @@ dependencies = [
 
 [[package]]
 name = "quorix-cli"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "mimalloc",
  "openraft",
@@ -4467,11 +4501,12 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "xxhash-rust",
+ "zeroize",
 ]
 
 [[package]]
 name = "quorix-cluster"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "prost",
  "quorix-common",
@@ -4487,7 +4522,7 @@ dependencies = [
 
 [[package]]
 name = "quorix-common"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "arc-swap",
  "bumpalo",
@@ -4508,7 +4543,7 @@ dependencies = [
 
 [[package]]
 name = "quorix-conformance"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "hyper",
  "hyper-util",
@@ -4531,7 +4566,7 @@ dependencies = [
 
 [[package]]
 name = "quorix-http"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "bumpalo",
  "ciborium",
@@ -4564,7 +4599,7 @@ dependencies = [
 
 [[package]]
 name = "quorix-index"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -4591,7 +4626,7 @@ dependencies = [
 
 [[package]]
 name = "quorix-ml"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "candle-core",
  "hyper",
@@ -4612,7 +4647,7 @@ dependencies = [
 
 [[package]]
 name = "quorix-painless"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -4631,7 +4666,7 @@ dependencies = [
 
 [[package]]
 name = "quorix-plugins"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "quorix-cluster",
  "quorix-common",
@@ -4649,9 +4684,10 @@ dependencies = [
 
 [[package]]
 name = "quorix-query"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "criterion",
+ "h3o",
  "hashbrown 0.17.2",
  "icu_segmenter",
  "pulp",
@@ -4668,7 +4704,7 @@ dependencies = [
 
 [[package]]
 name = "quorix-raft"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "arc-swap",
  "futures-core",
@@ -4688,7 +4724,7 @@ dependencies = [
 
 [[package]]
 name = "quorix-search"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "bytes",
  "fst",
@@ -4707,7 +4743,7 @@ dependencies = [
 
 [[package]]
 name = "quorix-security"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "arc-swap",
  "argon2",
@@ -4731,7 +4767,7 @@ dependencies = [
 
 [[package]]
 name = "quorix-sql-ppl"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "datafusion",
  "quorix-agg",
@@ -4746,7 +4782,7 @@ dependencies = [
 
 [[package]]
 name = "quorix-storage"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "criterion",
  "crossbeam-queue",
@@ -4772,7 +4808,7 @@ dependencies = [
 
 [[package]]
 name = "quorix-transport"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "arc-swap",
  "prost",
@@ -4790,7 +4826,7 @@ dependencies = [
 
 [[package]]
 name = "quorix-vector"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "criterion",
  "quorix-common",
@@ -5224,7 +5260,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5281,7 +5317,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5717,7 +5753,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6589,7 +6625,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6839,7 +6875,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "serde",
  "serde_json",

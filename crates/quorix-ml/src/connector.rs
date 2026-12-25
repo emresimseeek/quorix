@@ -311,6 +311,88 @@ pub fn render_template(
     Ok(out)
 }
 
+/// Renders a JSON `request_body` template, JSON-escaping string values inserted inside double
+/// quotes so quotes, backslashes, and newlines in user documents cannot break the JSON payload.
+pub fn render_json_body_template(
+    template: &str,
+    parameters: &BTreeMap<String, Value>,
+    credentials: &ConnectorCredentials,
+) -> QuorixResult<String> {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    let mut in_quotes = false;
+
+    while let Some(start) = rest.find("${") {
+        let prefix = &rest[..start];
+        update_json_quote_state(prefix, &mut in_quotes);
+        out.push_str(prefix);
+        let after_open = &rest[start + 2..];
+        let Some(end) = after_open.find('}') else {
+            return Err(QuorixError::IllegalArgument {
+                reason: "unterminated template placeholder '${' in connector template".to_owned(),
+            });
+        };
+        let token = after_open[..end].trim();
+        if let Some(param_path) = token.strip_prefix("parameters.") {
+            let val = lookup_parameter_path(parameters, param_path).ok_or_else(|| {
+                QuorixError::IllegalArgument {
+                    reason: format!("missing required connector parameter [{param_path}]"),
+                }
+            })?;
+            match (val, in_quotes) {
+                (Value::String(s), true) => push_json_escaped(&mut out, s),
+                (Value::String(s), false) => out.push_str(s),
+                (other, true) => push_json_escaped(&mut out, &other.to_string()),
+                (other, false) => out.push_str(&other.to_string()),
+            }
+        } else if let Some(cred_key) = token.strip_prefix("credential.") {
+            let secret = credentials
+                .get(cred_key)
+                .ok_or_else(|| QuorixError::Forbidden {
+                    reason: format!("missing required connector credential [{cred_key}]"),
+                })?;
+            if in_quotes {
+                push_json_escaped(&mut out, secret);
+            } else {
+                out.push_str(secret);
+            }
+        } else {
+            return Err(QuorixError::IllegalArgument {
+                reason: format!(
+                    "unsupported template placeholder [${{{token}}}]; expected parameters.* or credential.*"
+                ),
+            });
+        }
+        rest = &after_open[end + 1..];
+    }
+
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn update_json_quote_state(segment: &str, in_quotes: &mut bool) {
+    let mut escaped = false;
+    for b in segment.bytes() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = *in_quotes;
+        } else if b == b'"' {
+            *in_quotes = !*in_quotes;
+        }
+    }
+}
+
+fn push_json_escaped(out: &mut String, s: &str) {
+    if let Ok(encoded) = serde_json::to_string(s)
+        && encoded.len() >= 2
+    {
+        out.push_str(&encoded[1..encoded.len() - 1]);
+    }
+}
+
 fn lookup_parameter_path<'a>(
     parameters: &'a BTreeMap<String, Value>,
     path: &str,
@@ -422,36 +504,120 @@ fn eval_segments(current: &Value, segments: &[PathSegment<'_>]) -> Option<Value>
     }
 }
 
-/// Helper to extract a vector of `f32` embedding vectors from a JSONPath result.
+/// Helper to extract a vector of `f32` embedding vectors from raw arrays, provider envelopes
+/// (`embeddings`, `embedding`, `data`), or OpenSearch `TensorData` / `inference_results`.
 #[must_use]
 pub fn extract_embeddings(value: &Value) -> Option<Vec<Vec<f32>>> {
-    let arr = value.as_array()?;
-    if arr.is_empty() {
-        return Some(Vec::new());
-    }
-    if arr[0].is_number() {
-        let single = arr
+    if let Some(arr) = value.as_array() {
+        if arr.is_empty() {
+            return Some(Vec::new());
+        }
+        if arr[0].is_number() {
+            let single = arr
+                .iter()
+                .map(|v| v.as_f64().map(|f| f as f32).filter(|f| f.is_finite()))
+                .collect::<Option<Vec<f32>>>()?;
+            return Some(vec![single]);
+        }
+        let any_indexed = arr
             .iter()
-            .map(|v| v.as_f64().map(|f| f as f32))
-            .collect::<Option<Vec<f32>>>()?;
-        return Some(vec![single]);
+            .any(|item| item.as_object().is_some_and(|o| o.contains_key("index")));
+        if any_indexed {
+            let mut seen = vec![false; arr.len()];
+            let mut ordered: Vec<(usize, Vec<f32>)> = Vec::with_capacity(arr.len());
+            for item in arr {
+                let obj = item.as_object()?;
+                let idx_u64 = obj.get("index").and_then(Value::as_u64)?;
+                let idx = usize::try_from(idx_u64).ok()?;
+                if idx >= arr.len() || seen[idx] {
+                    return None;
+                }
+                seen[idx] = true;
+                let emb = obj.get("embedding")?;
+                let mut nested = extract_embeddings(emb)?;
+                if nested.len() != 1 {
+                    return None;
+                }
+                ordered.push((idx, nested.remove(0)));
+            }
+            ordered.sort_by_key(|(idx, _)| *idx);
+            return Some(ordered.into_iter().map(|(_, vec)| vec).collect());
+        }
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            if let Some(obj) = item.as_object()
+                && let Some(emb) = obj.get("embedding")
+            {
+                let mut nested = extract_embeddings(emb)?;
+                out.append(&mut nested);
+                continue;
+            }
+            let vec_f32 = item
+                .as_array()?
+                .iter()
+                .map(|v| v.as_f64().map(|f| f as f32).filter(|f| f.is_finite()))
+                .collect::<Option<Vec<f32>>>()?;
+            out.push(vec_f32);
+        }
+        return Some(out);
     }
-    let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
-        let vec_f32 = item
-            .as_array()?
-            .iter()
-            .map(|v| v.as_f64().map(|f| f as f32))
-            .collect::<Option<Vec<f32>>>()?;
-        out.push(vec_f32);
+    let obj = value.as_object()?;
+    if let Some(embs) = obj.get("embeddings") {
+        return extract_embeddings(embs);
     }
-    Some(out)
+    if let Some(emb) = obj.get("embedding") {
+        return extract_embeddings(emb);
+    }
+    if let Some(data) = obj.get("data") {
+        return extract_embeddings(data);
+    }
+    if let Some(results) = obj.get("inference_results").and_then(Value::as_array) {
+        let mut out = Vec::new();
+        for res in results {
+            if let Some(outputs) = res.get("output").and_then(Value::as_array) {
+                for output in outputs {
+                    if let Some(mut v) = extract_embeddings(output) {
+                        out.append(&mut v);
+                    }
+                }
+            }
+        }
+        if !out.is_empty() {
+            return Some(out);
+        }
+    }
+    None
 }
 
-/// Helper to extract rerank scores from a JSONPath array result.
+/// Helper to extract rerank scores from a JSONPath array result or object envelope.
 #[must_use]
 pub fn extract_rerank_scores(value: &Value) -> Option<Vec<f64>> {
-    value.as_array()?.iter().map(Value::as_f64).collect()
+    if let Some(arr) = value.as_array() {
+        return arr
+            .iter()
+            .map(|v| {
+                v.as_f64()
+                    .or_else(|| {
+                        v.get("relevance_score")
+                            .or_else(|| v.get("relevanceScore"))
+                            .or_else(|| v.get("score"))
+                            .and_then(Value::as_f64)
+                    })
+                    .filter(|s| s.is_finite() && (*s as f32).is_finite())
+            })
+            .collect();
+    }
+    let obj = value.as_object()?;
+    if let Some(results) = obj.get("results") {
+        return extract_rerank_scores(results);
+    }
+    if let Some(data) = obj.get("data") {
+        return extract_rerank_scores(data);
+    }
+    if let Some(scores) = obj.get("scores") {
+        return extract_rerank_scores(scores);
+    }
+    None
 }
 
 /// Helper to extract sparse term weights (`token -> weight`) from a JSON object result.
@@ -461,7 +627,100 @@ pub fn extract_sparse_weights(value: &Value) -> Option<BTreeMap<String, f32>> {
     let mut out = BTreeMap::new();
     for (k, v) in obj {
         let weight = v.as_f64()? as f32;
+        if !weight.is_finite() {
+            return None;
+        }
         out.insert(k.clone(), weight);
     }
     Some(out)
+}
+
+/// Helper to extract a batch of sparse term-weight maps from raw arrays, `{"responses": [...]}`,
+/// `{"response": [...]}`, or OpenSearch `{"name": "response", "dataAsMap": {"response": [...]}}`.
+#[must_use]
+pub fn extract_sparse_weights_batch(value: &Value) -> Option<Vec<BTreeMap<String, f32>>> {
+    if let Some(arr) = value.as_array() {
+        return arr.iter().map(extract_sparse_weights).collect();
+    }
+    let obj = value.as_object()?;
+    if let Some(data_as_map) = obj.get("dataAsMap").and_then(Value::as_object)
+        && let Some(resp) = data_as_map.get("response")
+    {
+        return extract_sparse_weights_batch(resp);
+    }
+    if let Some(responses) = obj.get("responses") {
+        return extract_sparse_weights_batch(responses);
+    }
+    if let Some(response) = obj.get("response") {
+        return extract_sparse_weights_batch(response);
+    }
+    if let Some(results) = obj.get("inference_results").and_then(Value::as_array) {
+        let mut out = Vec::new();
+        for res in results {
+            if let Some(outputs) = res.get("output").and_then(Value::as_array) {
+                for output in outputs {
+                    if let Some(mut v) = extract_sparse_weights_batch(output) {
+                        out.append(&mut v);
+                    }
+                }
+            }
+        }
+        if !out.is_empty() {
+            return Some(out);
+        }
+    }
+    extract_sparse_weights(value).map(|single| vec![single])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn extract_embeddings_orders_by_index_and_rejects_bad_indices() {
+        let out_of_order = json!({
+            "data": [
+                { "index": 1, "embedding": [2.0, 2.0] },
+                { "index": 0, "embedding": [1.0, 1.0] }
+            ]
+        });
+        assert_eq!(
+            extract_embeddings(&out_of_order),
+            Some(vec![vec![1.0, 1.0], vec![2.0, 2.0]])
+        );
+
+        let dup = json!({
+            "data": [
+                { "index": 0, "embedding": [1.0] },
+                { "index": 0, "embedding": [2.0] }
+            ]
+        });
+        assert!(extract_embeddings(&dup).is_none());
+
+        let oob = json!({
+            "data": [
+                { "index": 0, "embedding": [1.0] },
+                { "index": 3, "embedding": [2.0] }
+            ]
+        });
+        assert!(extract_embeddings(&oob).is_none());
+
+        let mixed = json!({
+            "data": [
+                { "index": 1, "embedding": [1.0] },
+                { "embedding": [2.0] }
+            ]
+        });
+        assert!(extract_embeddings(&mixed).is_none());
+    }
+
+    #[test]
+    fn extract_rerank_scores_rejects_f32_overflow() {
+        let ok = json!({ "results": [{ "relevance_score": 0.75 }] });
+        assert_eq!(extract_rerank_scores(&ok), Some(vec![0.75]));
+
+        let overflow = json!({ "results": [{ "relevance_score": 1e40 }] });
+        assert!(extract_rerank_scores(&overflow).is_none());
+    }
 }

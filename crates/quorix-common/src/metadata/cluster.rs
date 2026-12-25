@@ -86,6 +86,18 @@ pub const PRIMARY_TERM_PLACEMENT_VERSION: u32 = 3;
 /// [`PRIMARY_TERM_PLACEMENT_VERSION`] so 1.0.6 nodes never see version-4 deltas or fields.
 pub const HISTORY_PLACEMENT_VERSION: u32 = 4;
 
+/// Node attribute key advertised by nodes that store ML connector credentials encrypted and
+/// reject legacy plaintext credential records without bumping the cluster placement version.
+pub const ML_ENCRYPTED_CREDENTIALS_ATTR: &str = "ml_encrypted_credentials";
+
+/// Returns whether `node` reports support for encrypted ML connector credentials.
+#[must_use]
+pub fn node_supports_encrypted_ml_credentials(node: &ClusterNode) -> bool {
+    node.attributes
+        .get(ML_ENCRYPTED_CREDENTIALS_ATTR)
+        .is_some_and(|v| v == "true")
+}
+
 /// Switch enabling split-index placement version reporting and per-shard engines for new indices.
 pub const SPLIT_INDICES_ENABLED: bool = true;
 

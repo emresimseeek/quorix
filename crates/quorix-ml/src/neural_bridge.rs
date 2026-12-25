@@ -15,10 +15,9 @@ use serde_json::Value;
 
 use crate::batch::{MicroBatchConfig, MicroBatchScheduler, MicroBatchStats};
 use crate::client::RemoteConnectorClient;
-use crate::connector::{
-    ActionType, Connector, extract_embeddings, extract_rerank_scores, extract_sparse_weights,
-};
+use crate::connector::{ActionType, Connector, extract_embeddings, extract_sparse_weights_batch};
 use crate::credentials::{KeyEncryptionProvider, NodeRoleSet};
+use crate::functions::extract_similarity_scores;
 use crate::local::{LocalInferenceBackend, l2_normalize_in_place};
 
 /// Registered remote connector binding for a logical `model_id`.
@@ -159,10 +158,28 @@ impl QuorixMlNeuralProvider {
                     return tokio::task::block_in_place(|| current.block_on(fut));
                 }
                 _ => {
-                    let handle = self.runtime_handle.clone().unwrap_or(current);
+                    let configured_mt = self.runtime_handle.clone().filter(|h| {
+                        h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+                    });
                     let (tx, rx) = std::sync::mpsc::channel();
                     std::thread::spawn(move || {
-                        let _ = tx.send(handle.block_on(fut));
+                        let res = if let Some(handle) = configured_mt {
+                            handle.block_on(fut)
+                        } else {
+                            match tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                            {
+                                Ok(rt) => rt.block_on(fut),
+                                Err(err) => Err(QuorixError::Internal {
+                                    reason: format!(
+                                        "failed to build ephemeral tokio runtime for neural bridge: {err}"
+                                    ),
+                                    caused_by: None,
+                                }),
+                            }
+                        };
+                        let _ = tx.send(res);
                     });
                     return rx.recv().map_err(|_| QuorixError::Internal {
                         reason: "neural bridge helper thread dropped result".to_owned(),
@@ -265,7 +282,6 @@ impl NeuralInferenceProvider for QuorixMlNeuralProvider {
                     .output
                     .as_ref()
                     .and_then(extract_embeddings)
-                    .or_else(|| resp.raw_json.as_ref().and_then(extract_embeddings))
                     .ok_or_else(|| QuorixError::Parsing {
                         reason: format!(
                             "remote connector [{}] response did not contain embeddings",
@@ -360,7 +376,6 @@ impl NeuralInferenceProvider for QuorixMlNeuralProvider {
                 resp.output
                     .as_ref()
                     .and_then(extract_embeddings)
-                    .or_else(|| resp.raw_json.as_ref().and_then(extract_embeddings))
                     .and_then(|mut v| {
                         if v.is_empty() {
                             None
@@ -427,36 +442,56 @@ impl NeuralInferenceProvider for QuorixMlNeuralProvider {
             let client = self.remote_client.clone();
             let owned = texts.to_vec();
             return self.block_on(async move {
-                let mut out = Vec::with_capacity(owned.len());
-                for text in owned {
-                    let mut params = BTreeMap::new();
-                    params.insert("text".to_owned(), Value::String(text));
-                    let resp = client
-                        .execute(
-                            &binding.connector,
-                            ActionType::Predict,
-                            &params,
-                            binding.caller_roles,
-                            binding.kms.as_ref(),
-                        )
-                        .await?;
-                    let weights = resp
-                        .output
-                        .as_ref()
-                        .and_then(extract_sparse_weights)
-                        .or_else(|| resp.raw_json.as_ref().and_then(extract_sparse_weights))
-                        .ok_or_else(|| QuorixError::Parsing {
-                            reason: format!(
-                                "remote connector [{}] response did not contain sparse weights",
-                                binding.connector.id
-                            ),
-                            line: None,
-                            col: None,
-                            caused_by: None,
-                        })?;
-                    out.push(weights.into_iter().collect());
+                let action = if binding
+                    .connector
+                    .config
+                    .action(ActionType::BatchPredict)
+                    .is_some()
+                {
+                    ActionType::BatchPredict
+                } else {
+                    ActionType::Predict
+                };
+                let mut params = BTreeMap::new();
+                let arr = Value::Array(owned.iter().map(|t| Value::String(t.clone())).collect());
+                params.insert("text_docs".to_owned(), arr.clone());
+                params.insert("texts".to_owned(), arr);
+                if owned.len() == 1 {
+                    params.insert("text".to_owned(), Value::String(owned[0].clone()));
                 }
-                Ok(out)
+                let resp = client
+                    .execute(
+                        &binding.connector,
+                        action,
+                        &params,
+                        binding.caller_roles,
+                        binding.kms.as_ref(),
+                    )
+                    .await?;
+                let maps = resp
+                    .output
+                    .as_ref()
+                    .and_then(extract_sparse_weights_batch)
+                    .ok_or_else(|| QuorixError::Parsing {
+                        reason: format!(
+                            "remote connector [{}] response did not contain sparse weights",
+                            binding.connector.id
+                        ),
+                        line: None,
+                        col: None,
+                        caused_by: None,
+                    })?;
+                if maps.len() != owned.len() {
+                    return Err(QuorixError::IllegalArgument {
+                        reason: format!(
+                            "remote connector [{}] returned {} sparse maps for {} inputs",
+                            binding.connector.id,
+                            maps.len(),
+                            owned.len()
+                        ),
+                    });
+                }
+                Ok(maps.into_iter().map(|m| m.into_iter().collect()).collect())
             });
         }
 
@@ -478,46 +513,29 @@ impl NeuralInferenceProvider for QuorixMlNeuralProvider {
             let q = query.to_owned();
             let docs = documents.to_vec();
             return self.block_on(async move {
-                let mut params = BTreeMap::new();
-                params.insert("query".to_owned(), Value::String(q));
-                params.insert(
-                    "documents".to_owned(),
-                    Value::Array(docs.iter().map(|d| Value::String(d.clone())).collect()),
-                );
+                let has_post_process = binding
+                    .connector
+                    .config
+                    .action(ActionType::Predict)
+                    .and_then(|a| a.post_process_function.as_deref())
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
                 let resp = client
-                    .execute(
+                    .execute_text_similarity(
                         &binding.connector,
                         ActionType::Predict,
-                        &params,
+                        &q,
+                        &docs,
                         binding.caller_roles,
                         binding.kms.as_ref(),
                     )
                     .await?;
-                let scores = resp
-                    .output
-                    .as_ref()
-                    .and_then(extract_rerank_scores)
-                    .or_else(|| resp.raw_json.as_ref().and_then(extract_rerank_scores))
-                    .ok_or_else(|| QuorixError::Parsing {
-                        reason: format!(
-                            "remote connector [{}] response did not contain rerank scores",
-                            binding.connector.id
-                        ),
-                        line: None,
-                        col: None,
-                        caused_by: None,
-                    })?;
-                if scores.len() != docs.len() {
-                    return Err(QuorixError::IllegalArgument {
-                        reason: format!(
-                            "remote connector [{}] returned {} rerank scores for {} documents",
-                            binding.connector.id,
-                            scores.len(),
-                            docs.len()
-                        ),
-                    });
-                }
-                Ok(scores.into_iter().map(|s| s as f32).collect())
+                extract_similarity_scores(
+                    resp.output.as_ref(),
+                    has_post_process,
+                    &binding.connector.id,
+                    docs.len(),
+                )
             });
         }
 
@@ -554,12 +572,7 @@ impl NeuralInferenceProvider for QuorixMlNeuralProvider {
                         binding.kms.as_ref(),
                     )
                     .await?;
-                if let Some(answer) = resp
-                    .output
-                    .as_ref()
-                    .and_then(extract_rag_text)
-                    .or_else(|| resp.raw_json.as_ref().and_then(extract_rag_text))
-                {
+                if let Some(answer) = resp.output.as_ref().and_then(extract_rag_text) {
                     return Ok(answer);
                 }
                 Ok(String::from_utf8_lossy(&resp.raw_body).into_owned())

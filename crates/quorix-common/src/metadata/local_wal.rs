@@ -314,6 +314,82 @@ impl LocalWalMetadataStore {
         Ok(transition.outcome)
     }
 
+    /// Atomically rewrites the WAL file replacing matching `PutCustom { kind, id, value }`
+    /// payloads with `transform(value)`. Duplicate no-op frames created by scrubbing are dropped
+    /// and sequence numbers stay contiguous so the rewritten file remains `WAL_VERSION = 1`.
+    ///
+    /// Returns the number of records whose payload changed.
+    pub fn scrub_custom_records(
+        &self,
+        target_kind: &str,
+        target_id: &str,
+        mut transform: impl FnMut(&str) -> Option<String>,
+    ) -> QuorixResult<usize> {
+        let mut backend = self.commit_lock.lock().map_err(|_| QuorixError::Internal {
+            reason: "metadata WAL commit mutex poisoned".to_owned(),
+            caused_by: None,
+        })?;
+        let WalBackend::File { file, path, offset } = &mut *backend else {
+            return Ok(0);
+        };
+
+        let mut records = read_wal_records(file, *offset)?;
+        let mut changed = 0usize;
+        for record in &mut records {
+            if let ClusterStateDelta::PutCustom { kind, id, value } = &mut record.delta
+                && kind == target_kind
+                && id == target_id
+                && let Some(scrubbed) = transform(value)
+                && scrubbed != *value
+            {
+                *value = scrubbed;
+                changed += 1;
+            }
+        }
+        if changed == 0 {
+            return Ok(0);
+        }
+
+        let current = self.state.load_full();
+        let mut rebuilt = ClusterState::empty(current.cluster_uuid, current.cluster_name.clone());
+        let tmp_path = path.with_extension("qwal.scrub.tmp");
+        let mut tmp = open_new_restricted_file(&tmp_path)?;
+        let mut new_offset = 0u64;
+        for record in records {
+            let transition = rebuilt.apply_delta_pure(record.delta)?;
+            if !transition.mutated {
+                continue;
+            }
+            let out_record = WalRecord {
+                seq: transition.next_state.state_version,
+                delta: transition.canonical_delta,
+            };
+            let frame = encode_wal_frame(&out_record)?;
+            tmp.write_all(&frame)?;
+            new_offset = new_offset.saturating_add(frame.len() as u64);
+            rebuilt = transition.next_state;
+        }
+        tmp.sync_all()?;
+        drop(tmp);
+
+        std::fs::rename(&tmp_path, &*path)?;
+        fsync_parent_dir(path)?;
+        let mut reopened = OpenOptions::new().read(true).write(true).open(&*path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            reopened.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        reopened.seek(SeekFrom::Start(new_offset))?;
+        *file = reopened;
+        *offset = new_offset;
+
+        let new_version = rebuilt.state_version;
+        self.state.store(Arc::new(rebuilt));
+        self.state_version_tx.send_replace(new_version);
+        Ok(changed)
+    }
+
     #[cfg(not(miri))]
     fn ensure_timer_started(&self) -> QuorixResult<()> {
         if self.timer_started.load(Ordering::Acquire) {
@@ -609,6 +685,77 @@ fn epoch_timeout_error(target_epoch: u64, current_epoch: u64, timeout: Duration)
             "timed out after {timeout:?} waiting for security_epoch {target_epoch} (current: {current_epoch})"
         ),
     }
+}
+
+fn open_new_restricted_file(path: &Path) -> QuorixResult<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    Ok(opts.open(path)?)
+}
+
+fn read_wal_records(file: &mut File, valid_end: u64) -> QuorixResult<Vec<WalRecord>> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut records = Vec::new();
+    let mut offset = 0u64;
+    while offset < valid_end {
+        let mut header = [0u8; WAL_HEADER_LEN];
+        file.read_exact(&mut header)?;
+        if header[0..4] != WAL_MAGIC {
+            return Err(QuorixError::StorageCorruption {
+                reason: format!("invalid metadata WAL magic at offset {offset}"),
+                caused_by: None,
+            });
+        }
+        let version = u16::from_le_bytes([header[4], header[5]]);
+        let flags = u16::from_le_bytes([header[6], header[7]]);
+        if version != WAL_VERSION || flags != 0 {
+            return Err(QuorixError::StorageCorruption {
+                reason: format!(
+                    "unsupported metadata WAL header at offset {offset}: version={version}, flags={flags}"
+                ),
+                caused_by: None,
+            });
+        }
+        let payload_len = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
+        if payload_len as usize > MAX_WAL_RECORD_BYTES {
+            return Err(QuorixError::StorageCorruption {
+                reason: format!(
+                    "metadata WAL payload_len {payload_len} at offset {offset} exceeds max {MAX_WAL_RECORD_BYTES}"
+                ),
+                caused_by: None,
+            });
+        }
+        let mut payload = vec![0u8; payload_len as usize];
+        file.read_exact(&mut payload)?;
+        let expected_checksum = u64::from_le_bytes([
+            header[12], header[13], header[14], header[15], header[16], header[17], header[18],
+            header[19],
+        ]);
+        let actual_checksum = compute_frame_checksum(&header[0..12], &payload);
+        if actual_checksum != expected_checksum {
+            return Err(QuorixError::StorageCorruption {
+                reason: format!(
+                    "metadata WAL checksum mismatch at offset {offset}: expected {expected_checksum:#018x}, got {actual_checksum:#018x}"
+                ),
+                caused_by: None,
+            });
+        }
+        let record: WalRecord =
+            serde_json::from_slice(&payload).map_err(|err| QuorixError::StorageCorruption {
+                reason: format!("corrupt metadata WAL record JSON at offset {offset}: {err}"),
+                caused_by: None,
+            })?;
+        offset = offset
+            .saturating_add(WAL_HEADER_LEN as u64)
+            .saturating_add(u64::from(payload_len));
+        records.push(record);
+    }
+    Ok(records)
 }
 
 fn open_or_create_wal_file(path: &Path) -> QuorixResult<(File, bool)> {

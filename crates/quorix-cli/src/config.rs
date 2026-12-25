@@ -523,6 +523,18 @@ pub struct NodeConfig {
     /// `quorix.insecure.allow_remote`: explicit opt-in to listen on a non-loopback address while
     /// security is disabled.
     pub allow_insecure_remote: bool,
+    /// Optional path to a shared node keystore file (`plugins.ml_commons.keystore_path`).
+    pub ml_keystore_path: Option<PathBuf>,
+    /// Node-local default for `plugins.ml_commons.trusted_connector_endpoints_regex`.
+    pub ml_trusted_connector_endpoints_regex: Option<Vec<String>>,
+    /// Node-local default for `plugins.ml_commons.trusted_connector_private_endpoints_regex`.
+    pub ml_trusted_connector_private_endpoints_regex: Option<Vec<String>>,
+    /// Node-local default for `plugins.ml_commons.connector.private_ip_enabled`.
+    pub ml_connector_private_ip_enabled: Option<bool>,
+    /// Node-local default for `plugins.ml_commons.connector.restricted_ip_patterns`.
+    pub ml_connector_restricted_ip_patterns: Option<Vec<String>>,
+    /// Node-local default for `plugins.ml_commons.max_json_size`.
+    pub ml_max_json_size: Option<usize>,
     /// `plugins.security.ssl.http.enabled=false` / `http.tls.enabled=false` was set explicitly,
     /// which allows enforced security over plaintext HTTP.
     pub http_tls_opt_out: bool,
@@ -582,6 +594,12 @@ impl Default for NodeConfig {
             security_enabled: false,
             masking_salt: None,
             allow_insecure_remote: false,
+            ml_keystore_path: None,
+            ml_trusted_connector_endpoints_regex: None,
+            ml_trusted_connector_private_endpoints_regex: None,
+            ml_connector_private_ip_enabled: None,
+            ml_connector_restricted_ip_patterns: None,
+            ml_max_json_size: None,
             http_tls_opt_out: false,
             auto_create_index: None,
             disk_watermarks: DiskWatermarks::default(),
@@ -1630,6 +1648,57 @@ fn apply_setting(cfg: &mut NodeConfig, key: &str, value: YamlValue) -> QuorixRes
             let _ = parse_duration(key, s)?;
             cfg.remote_cluster_initial_connect_timeout = Some(s.trim().to_owned());
         }
+        "plugins.ml_commons.keystore_path" => {
+            cfg.ml_keystore_path = value
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+        }
+        "plugins.ml_commons.trusted_connector_endpoints_regex" => {
+            let pats: Vec<String> = value
+                .into_list()
+                .into_iter()
+                .map(|p| p.trim().to_owned())
+                .filter(|p| !p.is_empty())
+                .collect();
+            cfg.ml_trusted_connector_endpoints_regex = Some(pats);
+        }
+        "plugins.ml_commons.trusted_connector_private_endpoints_regex" => {
+            let pats: Vec<String> = value
+                .into_list()
+                .into_iter()
+                .map(|p| p.trim().to_owned())
+                .filter(|p| !p.is_empty())
+                .collect();
+            cfg.ml_trusted_connector_private_endpoints_regex = Some(pats);
+        }
+        "plugins.ml_commons.connector.private_ip_enabled" => {
+            let s = value.as_str().unwrap_or_default();
+            cfg.ml_connector_private_ip_enabled = Some(parse_bool(key, s)?);
+        }
+        "plugins.ml_commons.connector.restricted_ip_patterns" => {
+            let pats: Vec<String> = value
+                .into_list()
+                .into_iter()
+                .map(|p| p.trim().to_owned())
+                .filter(|p| !p.is_empty())
+                .collect();
+            cfg.ml_connector_restricted_ip_patterns = Some(pats);
+        }
+        "plugins.ml_commons.max_json_size" => {
+            let s = value.as_str().unwrap_or_default();
+            let n = parse_usize(key, s)?;
+            if n == 0 || n > quorix_http::ml_runtime::MAX_ML_RESPONSE_BYTES_LIMIT {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!(
+                        "setting [{key}] must be between 1 and {}",
+                        quorix_http::ml_runtime::MAX_ML_RESPONSE_BYTES_LIMIT
+                    ),
+                });
+            }
+            cfg.ml_max_json_size = Some(n);
+        }
         other if other.starts_with("cluster.remote.") => {
             let rest = &other["cluster.remote.".len()..];
             if let Some((alias, field)) = rest.split_once('.')
@@ -1892,6 +1961,15 @@ fn classify_config_setting(key: &str, value: String) -> ConfigDiagnostic {
         || key.starts_with("transport.tls.")
         || key.starts_with("http.tls.")
         || key.starts_with("cluster.remote.")
+        || matches!(
+            key,
+            "plugins.ml_commons.keystore_path"
+                | "plugins.ml_commons.trusted_connector_endpoints_regex"
+                | "plugins.ml_commons.trusted_connector_private_endpoints_regex"
+                | "plugins.ml_commons.connector.private_ip_enabled"
+                | "plugins.ml_commons.connector.restricted_ip_patterns"
+                | "plugins.ml_commons.max_json_size"
+        )
     {
         let display_value = if is_remote_secret_key(key) {
             "<redacted>".to_owned()
@@ -2004,6 +2082,9 @@ pub fn format_config_diagnostics(report: &ConfigDiagnosticsReport) -> String {
 }
 
 fn is_remote_secret_key(key: &str) -> bool {
+    if key == "plugins.ml_commons.master_key" {
+        return true;
+    }
     key.strip_prefix("cluster.remote.")
         .and_then(|rest| rest.split_once('.'))
         .is_some_and(|(_, field)| {

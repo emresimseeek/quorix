@@ -1107,3 +1107,178 @@ async fn cross_node_search_parity_regressions() {
 
     cluster.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hybrid_search_over_three_nodes_matches_single_node() {
+    let dir = TempDir::new("hybrid-solo");
+    let mut alone = config("s", &dir, Vec::new(), Ports::default());
+    alone.initial_cluster_manager_nodes = vec!["s".to_owned()];
+    let solo = QuorixNode::start(alone).await.expect("start single node");
+    let cluster = Cluster::start("hybrid-spread").await;
+    wait_for("the single node to have a leader", || async {
+        send(&solo, None, "GET", "/_cluster/health", "", &[])
+            .await
+            .0
+            == 200
+    })
+    .await;
+
+    let pipe_mm = json!({
+        "phase_results_processors": [{
+            "normalization-processor": {
+                "normalization": {"technique": "min_max"},
+                "combination": {"technique": "arithmetic_mean", "parameters": {"weights": [0.6, 0.4]}}
+            }
+        }]
+    })
+    .to_string();
+    let pipe_rrf = json!({
+        "phase_results_processors": [{
+            "score-ranker-processor": {
+                "combination": {"technique": "rrf", "rank_constant": 60}
+            }
+        }]
+    })
+    .to_string();
+
+    for target in [
+        &solo,
+        cluster.node("a"),
+        cluster.node("b"),
+        cluster.node("c"),
+    ] {
+        ok(target, None, "PUT", "/_search/pipeline/hyb-mm", &pipe_mm).await;
+        ok(target, None, "PUT", "/_search/pipeline/hyb-rrf", &pipe_rrf).await;
+    }
+
+    async fn fill_pair(node: &QuorixNode) {
+        let docs_a = [
+            ("a1", 30, "g1", "alpha alpha alpha beta", "omega delta"),
+            (
+                "a2",
+                10,
+                "g2",
+                "alpha beta gamma delta",
+                "omega omega omega delta",
+            ),
+            ("a3", 50, "g1", "alpha", "sigma tau"),
+            ("a4", 70, "g3", "zeta eta", "omega omega omega omega delta"),
+        ];
+        let docs_b = [
+            (
+                "b1",
+                20,
+                "g2",
+                "alpha alpha beta gamma",
+                "omega omega delta epsilon",
+            ),
+            ("b2", 40, "g3", "alpha alpha alpha alpha beta", "theta iota"),
+            (
+                "b3",
+                5,
+                "g1",
+                "alpha gamma delta epsilon",
+                "omega gamma delta epsilon",
+            ),
+            ("b4", 60, "g4", "mu nu xi", "omega xi omicron pi rho"),
+        ];
+        for (idx, docs) in [("hyb-a", &docs_a[..]), ("hyb-b", &docs_b[..])] {
+            let mapping = json!({
+                "settings": {"number_of_shards": 1, "number_of_replicas": 0},
+                "mappings": {"properties": {
+                    "title": {"type": "text"},
+                    "body": {"type": "text"},
+                    "group": {"type": "keyword"},
+                    "rank_num": {"type": "integer"}
+                }}
+            });
+            ok(node, None, "PUT", &format!("/{idx}"), &mapping.to_string()).await;
+            let mut bulk = String::new();
+            for (id, rank_num, group, title, body) in docs {
+                bulk.push_str(&format!("{{\"index\":{{\"_id\":\"{id}\"}}}}\n"));
+                bulk.push_str(&format!(
+                    "{{\"rank_num\":{rank_num},\"group\":\"{group}\",\"title\":\"{title}\",\"body\":\"{body}\"}}\n"
+                ));
+            }
+            let done = ok(
+                node,
+                None,
+                "POST",
+                &format!("/{idx}/_bulk?refresh=true"),
+                &bulk,
+            )
+            .await;
+            assert_eq!(done["errors"], false, "{done}");
+        }
+    }
+    fill_pair(&solo).await;
+    fill_pair(cluster.node("a")).await;
+    spread_of(&cluster, &["hyb-a", "hyb-b"]).await;
+
+    let pa = cluster.agreed_primary("hyb-a").expect("primary of hyb-a");
+    let pb = cluster.agreed_primary("hyb-b").expect("primary of hyb-b");
+    let coord_name = ["a", "b", "c"]
+        .into_iter()
+        .find(|n| *n != pa && *n != pb)
+        .unwrap_or("a");
+    let coord = cluster.node(coord_name);
+
+    let queries = json!([
+        {"match": {"title": "alpha"}},
+        {"match": {"body": "omega"}}
+    ]);
+    let cases = [
+        (
+            "hyb-mm",
+            json!({"size": 10, "query": {"hybrid": {"queries": queries}}}),
+        ),
+        (
+            "hyb-rrf",
+            json!({"size": 10, "query": {"hybrid": {"queries": queries}}}),
+        ),
+        (
+            "hyb-mm",
+            json!({"size": 5, "sort": [{"rank_num": "asc"}], "query": {"hybrid": {"queries": queries}}}),
+        ),
+        (
+            "hyb-mm",
+            json!({"size": 5, "collapse": {"field": "group"}, "query": {"hybrid": {"queries": queries}}}),
+        ),
+        (
+            "hyb-mm",
+            json!({"from": 2, "size": 3, "query": {"hybrid": {"pagination_depth": 3, "queries": queries}}}),
+        ),
+        (
+            "hyb-mm",
+            json!({"from": 1, "size": 2, "query": {"hybrid": {"queries": queries}}}),
+        ),
+    ];
+
+    for (pipe, body) in &cases[..5] {
+        let path = format!("/hyb-a,hyb-b/_search?search_pipeline={pipe}");
+        let (ws, mut wanted) = send(&solo, None, "POST", &path, &body.to_string(), &[]).await;
+        let (st, mut answer) = send(coord, None, "POST", &path, &body.to_string(), &[]).await;
+        comparable(&mut wanted);
+        comparable(&mut answer);
+        assert_eq!(st, ws, "coord={coord_name} {path} {body}: {answer}");
+        assert_eq!(answer, wanted, "coord={coord_name} {path} {body}");
+    }
+    let (pipe, body) = &cases[5];
+    let path = format!("/hyb-a,hyb-b/_search?search_pipeline={pipe}");
+    let (ws, wanted) = send(&solo, None, "POST", &path, &body.to_string(), &[]).await;
+    let (st, answer) = send(coord, None, "POST", &path, &body.to_string(), &[]).await;
+    assert_eq!(st, 400, "{answer}");
+    assert_eq!(st, ws, "{answer}");
+    assert_eq!(answer["error"]["type"], wanted["error"]["type"], "{answer}");
+    assert_eq!(
+        answer["error"]["reason"], wanted["error"]["reason"],
+        "{answer}"
+    );
+    assert_eq!(
+        answer["error"]["root_cause"][0]["reason"], wanted["error"]["root_cause"][0]["reason"],
+        "{answer}"
+    );
+
+    cluster.shutdown().await;
+    stop(solo).await;
+}

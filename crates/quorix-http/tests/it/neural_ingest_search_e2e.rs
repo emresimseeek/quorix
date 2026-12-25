@@ -354,7 +354,7 @@ async fn full_neural_ingest_hybrid_rerank_and_rag_e2e() {
                 "score-ranker-processor": {
                     "combination": {
                         "technique": "rrf",
-                        "parameters": { "rank_constant": 60 }
+                        "rank_constant": 60
                     }
                 }
             }
@@ -401,7 +401,8 @@ async fn full_neural_ingest_hybrid_rerank_and_rag_e2e() {
                     }
                 ]
             }
-        }
+        },
+        "ext": { "rerank": { "query_context": { "query_text": "rust vector search" } } }
     });
     let (st, resp) = node
         .send(
@@ -716,7 +717,7 @@ async fn semantic_field_dense_sparse_chunking_errors_and_fls() {
     assert_eq!(unknown_err["error"]["type"], "runtime_exception");
     assert_eq!(
         unknown_err["error"]["reason"],
-        "Failed to fetch model [no-such-model]: Fail to find model"
+        "Failed to fetch model [no-such-model]: Failed to find model with the provided model id: no-such-model"
     );
 
     let (st, _) = node
@@ -1534,7 +1535,15 @@ async fn no_provider_rejects_semantic_and_ingest_embeddings_with_partial_bulk_an
             Some(r#"{"text_docs":["hello"]}"#),
         )
         .await;
-    assert_model_unavailable(st, &err, &dense_id);
+    assert_eq!(st, StatusCode::BAD_REQUEST, "body={err}");
+    assert_eq!(err["error"]["type"], "illegal_argument_exception");
+    assert!(
+        err["error"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("missing connector_id"),
+        "body={err}"
+    );
 
     let (st, err) = node
         .send(
@@ -1543,7 +1552,15 @@ async fn no_provider_rejects_semantic_and_ingest_embeddings_with_partial_bulk_an
             Some(r#"{"text_docs":["hello"]}"#),
         )
         .await;
-    assert_model_unavailable(st, &err, &dense_id);
+    assert_eq!(st, StatusCode::BAD_REQUEST, "body={err}");
+    assert_eq!(err["error"]["type"], "illegal_argument_exception");
+    assert!(
+        err["error"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("missing connector_id"),
+        "body={err}"
+    );
 
     node.shutdown().await;
 }
@@ -1713,7 +1730,9 @@ async fn no_provider_rejects_neural_queries_and_keeps_existing_vectors_readable(
         .send(
             Method::POST,
             "/sem_dense_q/_search?search_pipeline=sp_rerank",
-            Some(r#"{"query":{"match_all":{}}}"#),
+            Some(
+                r#"{"query":{"match_all":{}},"ext":{"rerank":{"query_context":{"query_text":"rust"}}}}"#,
+            ),
         )
         .await;
     assert_model_unavailable(st, &err, &dense_id);
@@ -1741,7 +1760,9 @@ async fn no_provider_rejects_neural_queries_and_keeps_existing_vectors_readable(
         .send(
             Method::POST,
             "/sem_dense_q/_search?search_pipeline=sp_rerank_ignore",
-            Some(r#"{"query":{"match_all":{}}}"#),
+            Some(
+                r#"{"query":{"match_all":{}},"ext":{"rerank":{"query_context":{"query_text":"rust"}}}}"#,
+            ),
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{ok}");

@@ -182,6 +182,24 @@ pub trait ReplicationHook: Send + Sync {
     /// Sends the operations to the other copies and waits for them. Called outside all engine
     /// locks, after the local write is durable and before the answer.
     fn replicate(&self, batch: OpBatch) -> QuorixResult<ShardAck>;
+
+    /// Replicates multiple shard batches and returns each shard's outcome.
+    ///
+    /// Implementations should replicate different shards concurrently while dropping each shard's
+    /// permit as soon as that shard finishes.
+    fn replicate_batches(
+        &self,
+        batches: Vec<(OpBatch, Option<WritePermit>)>,
+    ) -> std::collections::BTreeMap<ShardKey, QuorixResult<ShardAck>> {
+        let mut acks = std::collections::BTreeMap::new();
+        for (batch, permit) in batches {
+            let key = batch.key;
+            let res = self.replicate(batch);
+            drop(permit);
+            acks.insert(key, res);
+        }
+        acks
+    }
 }
 
 /// What a copy reports after it applied operations.

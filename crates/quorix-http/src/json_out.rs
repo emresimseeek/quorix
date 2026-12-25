@@ -159,6 +159,16 @@ pub fn write_item_error(out: &mut Vec<u8>, envelope: &OpenSearchErrorEnvelope) {
     out.push(b',');
     write_key(out, "reason");
     write_json_str(out, &body.reason);
+    if let Some(v) = &body.resource_id {
+        out.push(b',');
+        write_key(out, "resource.id");
+        write_json_str(out, v);
+    }
+    if let Some(v) = &body.resource_type {
+        out.push(b',');
+        write_key(out, "resource.type");
+        write_json_str(out, v);
+    }
     if let Some(v) = &body.index_uuid {
         out.push(b',');
         write_key(out, "index_uuid");

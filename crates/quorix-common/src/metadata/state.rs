@@ -1820,7 +1820,7 @@ impl IndexMetadata {
 ///
 /// Uses coarse Copy-on-Write `Arc<CoarseMap<...>>` (`hashbrown::HashMap`) with zero `imbl` /
 /// `MPL-2.0` dependencies.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ClusterState {
     /// Cluster UUID.
     pub cluster_uuid: IndexUuid,
@@ -1859,6 +1859,42 @@ pub struct ClusterState {
     /// How copies are placed: `0` as in 1.0.0, set by `SetPlacementVersion` when every node
     /// knows a newer way. It only grows.
     pub placement_version: u32,
+}
+
+impl std::fmt::Debug for ClusterState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        struct CustomSummary<'a>(&'a CoarseMap<String, Arc<String>>);
+        impl std::fmt::Debug for CustomSummary<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                let mut entries: Vec<(&str, usize)> =
+                    self.0.iter().map(|(k, v)| (k.as_str(), v.len())).collect();
+                entries.sort_unstable_by_key(|(k, _)| *k);
+                let mut map = f.debug_map();
+                for (k, len) in entries {
+                    map.entry(&k, &format_args!("[{len} bytes]"));
+                }
+                map.finish()
+            }
+        }
+        f.debug_struct("ClusterState")
+            .field("cluster_uuid", &self.cluster_uuid)
+            .field("cluster_name", &self.cluster_name)
+            .field("state_version", &self.state_version)
+            .field("cluster_version", &self.cluster_version)
+            .field("security_epoch", &self.security_epoch)
+            .field("indices_count", &self.indices.len())
+            .field("component_templates_count", &self.component_templates.len())
+            .field("index_templates_count", &self.index_templates.len())
+            .field("legacy_templates_count", &self.legacy_templates.len())
+            .field("aliases_count", &self.aliases.len())
+            .field("data_streams_count", &self.data_streams.len())
+            .field("ingest_pipelines_count", &self.ingest_pipelines.len())
+            .field("custom", &CustomSummary(&self.custom))
+            .field("nodes", &self.nodes)
+            .field("data_order", &self.data_order)
+            .field("placement_version", &self.placement_version)
+            .finish()
+    }
 }
 
 impl ClusterState {
@@ -2361,7 +2397,7 @@ impl fmt::Display for MappingGroupRejection {
 }
 
 /// State mutation submitted to [`crate::metadata::MetadataStore::apply_delta`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClusterStateDelta {
     /// Creates a new index with optional initial mapping and explicit shard routings.
     CreateIndex {
@@ -2731,7 +2767,76 @@ pub enum ClusterStateDelta {
     },
 }
 
+impl std::fmt::Debug for ClusterStateDelta {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PutCustom { kind, id, value } => f
+                .debug_struct("PutCustom")
+                .field("kind", kind)
+                .field("id", id)
+                .field("value", &format_args!("[{} bytes]", value.len()))
+                .finish(),
+            Self::DeleteCustom { kind, id } => f
+                .debug_struct("DeleteCustom")
+                .field("kind", kind)
+                .field("id", id)
+                .finish(),
+            other => f
+                .debug_struct("ClusterStateDelta")
+                .field("kind", &other.variant_name())
+                .finish(),
+        }
+    }
+}
+
 impl ClusterStateDelta {
+    /// Returns the short variant name for diagnostics without printing document payloads.
+    #[must_use]
+    pub const fn variant_name(&self) -> &'static str {
+        match self {
+            Self::CreateIndex { .. } => "CreateIndex",
+            Self::CreateSplitIndex { .. } => "CreateSplitIndex",
+            Self::DeleteIndex { .. } => "DeleteIndex",
+            Self::PutMappingDelta(_) => "PutMappingDelta",
+            Self::UpdateSettings { .. } => "UpdateSettings",
+            Self::AdvanceSecurityEpoch { .. } => "AdvanceSecurityEpoch",
+            Self::PutComponentTemplate(_) => "PutComponentTemplate",
+            Self::DeleteComponentTemplate { .. } => "DeleteComponentTemplate",
+            Self::PutIndexTemplate(_) => "PutIndexTemplate",
+            Self::DeleteIndexTemplate { .. } => "DeleteIndexTemplate",
+            Self::PutLegacyTemplate(_) => "PutLegacyTemplate",
+            Self::DeleteLegacyTemplate { .. } => "DeleteLegacyTemplate",
+            Self::UpdateAliases { .. } => "UpdateAliases",
+            Self::CreateDataStream { .. } => "CreateDataStream",
+            Self::CreateSplitDataStream { .. } => "CreateSplitDataStream",
+            Self::RolloverDataStream { .. } => "RolloverDataStream",
+            Self::RolloverSplitDataStream { .. } => "RolloverSplitDataStream",
+            Self::DeleteDataStream { .. } => "DeleteDataStream",
+            Self::PutIngestPipeline(_) => "PutIngestPipeline",
+            Self::DeleteIngestPipeline { .. } => "DeleteIngestPipeline",
+            Self::PutCustom { .. } => "PutCustom",
+            Self::DeleteCustom { .. } => "DeleteCustom",
+            Self::SetClusterUuid { .. } => "SetClusterUuid",
+            Self::NodeJoined { .. } => "NodeJoined",
+            Self::NodeLeft { .. } => "NodeLeft",
+            Self::NodeReleased { .. } => "NodeReleased",
+            Self::CopyStarted { .. } => "CopyStarted",
+            Self::CopyFailed { .. } => "CopyFailed",
+            Self::MoveCopy { .. } => "MoveCopy",
+            Self::CancelMove { .. } => "CancelMove",
+            Self::MoveFinished { .. } => "MoveFinished",
+            Self::RenewRecoveries { .. } => "RenewRecoveries",
+            Self::SetPlacementVersion { .. } => "SetPlacementVersion",
+            Self::ConvertLayout { .. } => "ConvertLayout",
+            Self::ConversionReady { .. } => "ConversionReady",
+            Self::RaisePrimaryTerm { .. } => "RaisePrimaryTerm",
+            Self::AllocateReplica { .. } => "AllocateReplica",
+            Self::AllocatePrimary { .. } => "AllocatePrimary",
+            Self::RerouteBatch { .. } => "RerouteBatch",
+            Self::RollbackConvertLayout { .. } => "RollbackConvertLayout",
+        }
+    }
+
     /// Returns `true` when applying the delta a second time (after a lost answer) succeeds
     /// without changing the state again.
     ///
@@ -5379,5 +5484,31 @@ mod unit_of_tests {
             meta.unit_of("doc-a", Some("tenant-1")),
             meta.shard_math().doc_shard("doc-a", Some("tenant-1"))
         );
+    }
+
+    #[test]
+    fn cluster_state_and_delta_debug_omit_custom_payloads() {
+        let mut state = ClusterState::empty(IndexUuid::from_bytes([9; 16]), "dbg-cluster");
+        let secret = "super-sensitive-custom-payload";
+        let delta = ClusterStateDelta::PutCustom {
+            kind: "ml_state".to_owned(),
+            id: "all".to_owned(),
+            value: secret.to_owned(),
+        };
+        let delta_dbg = format!("{delta:?}");
+        assert!(
+            !delta_dbg.contains(secret),
+            "delta Debug leaked payload: {delta_dbg}"
+        );
+        assert!(delta_dbg.contains("bytes]"));
+
+        state = state.apply_delta_pure(delta).expect("apply").next_state;
+        let state_dbg = format!("{state:?}");
+        assert!(
+            !state_dbg.contains(secret),
+            "state Debug leaked payload: {state_dbg}"
+        );
+        assert!(state_dbg.contains("ml_state/all"));
+        assert!(state_dbg.contains("bytes]"));
     }
 }

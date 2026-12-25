@@ -12,7 +12,7 @@
 # node is limited to 2 GiB of memory, which is also the budget it plans with.
 
 x-quorix-node: &quorix-node
-  image: ${QUORIX_IMAGE:-ghcr.io/emresimseeek/quorix:1.0.7}
+  image: ${QUORIX_IMAGE:-ghcr.io/emresimseeek/quorix:1.0.8}
   restart: unless-stopped
   mem_limit: 2g
   stop_grace_period: 60s

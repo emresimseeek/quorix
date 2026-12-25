@@ -83,6 +83,7 @@ pub trait ShardEngineOps: Send + Sync + 'static {
         routing: Option<&str>,
         source: &[u8],
         override_pipeline: Option<&str>,
+        sec: Option<&quorix_common::SecurityContext>,
     ) -> QuorixResult<Option<RoutedPipelineOutput>>;
 }
 
@@ -197,8 +198,9 @@ impl ShardEngineOps for SingleNodeEngine {
         routing: Option<&str>,
         source: &[u8],
         override_pipeline: Option<&str>,
+        sec: Option<&quorix_common::SecurityContext>,
     ) -> QuorixResult<Option<RoutedPipelineOutput>> {
-        self.run_ingest_pipeline(index, id, routing, source, override_pipeline)
+        self.run_ingest_pipeline(index, id, routing, source, override_pipeline, sec)
     }
 }
 

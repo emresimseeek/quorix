@@ -20,6 +20,7 @@ use quorix_http::{
     FullBytesBody, HttpServerConfig, NodeHandshakeInfo, QuorixHttpServer, ServerHandle,
     SingleNodeEngine, UnifiedHttpHandler,
 };
+use quorix_plugins::quorix_ml::{AeadAlgorithm, MockKmsProvider, RemoteClientConfig, SsrfPolicy};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
@@ -52,6 +53,13 @@ fn breakers() -> CircuitBreakerRegistry {
 
 async fn start_server() -> (ServerHandle, SocketAddr) {
     let engine = SingleNodeEngine::new().expect("single node engine");
+    let kms = Arc::new(MockKmsProvider::new("kek-test", AeadAlgorithm::Aes256Gcm).expect("kms"));
+    engine.set_ml_kms(kms);
+    engine.ml_runtime().set_client_config(RemoteClientConfig {
+        ssrf_policy: SsrfPolicy::for_tests_with_patterns(["^https://api\\.openai\\.com/.*$"])
+            .expect("ssrf"),
+        ..RemoteClientConfig::default()
+    });
     let info = NodeHandshakeInfo::default();
     let handler = Arc::new(UnifiedHttpHandler::new(engine, info));
     let config = HttpServerConfig::default()
@@ -208,12 +216,19 @@ async fn end_to_end_ml_lifecycle_and_rbac_over_http() {
         Some(json!({
             "name": "remote-llm",
             "protocol": "http",
-            "credential": { "api_key": "sk-top-secret-123" }
+            "credential": { "api_key": "sk-top-secret-123" },
+            "actions": [{
+                "action_type": "predict",
+                "method": "POST",
+                "url": "https://api.openai.com/v1/embeddings",
+                "headers": { "Authorization": "Bearer ${credential.api_key}" },
+                "request_body": "{\"input\": ${parameters.input}}"
+            }]
         })),
         &[],
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st, StatusCode::OK, "connector create failed: {conn}");
     let conn_id = conn["connector_id"].as_str().expect("conn_id").to_owned();
 
     let (st, conn_get) = send(
@@ -226,6 +241,7 @@ async fn end_to_end_ml_lifecycle_and_rbac_over_http() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert!(!conn_get.to_string().contains("sk-top-secret-123"));
+    assert!(conn_get.get("encrypted_credentials").is_none());
 
     // 3. Model register -> chunk -> deploy -> predict -> controller -> task.
     let (st, reg) = send(
@@ -332,19 +348,30 @@ async fn end_to_end_ml_lifecycle_and_rbac_over_http() {
         &[],
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
-    let msg_id = exec["message_id"].as_str().expect("message_id").to_owned();
+    assert_eq!(st, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(exec["error"]["type"], "not_implemented_exception");
 
-    let (st, traces) = send(
+    let (st, tool_exec) = send(
         addr,
-        Method::GET,
-        &format!("/_plugins/_ml/memory/message/{msg_id}/traces"),
-        None,
+        Method::POST,
+        "/_plugins/_ml/tools/_execute/ListIndexTool",
+        Some(json!({ "parameters": {} })),
         &[],
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(traces["traces"].as_array().expect("traces").len(), 1);
+    assert_eq!(st, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(tool_exec["error"]["type"], "not_implemented_exception");
+
+    let (st, tp_exec) = send(
+        addr,
+        Method::POST,
+        "/_plugins/_ml/_train_predict/kmeans",
+        Some(json!({ "parameters": {} })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(tp_exec["error"]["type"], "not_implemented_exception");
 
     // 5. Memory containers & agentic memories + profile + stats.
     let (st, mc) = send(

@@ -7,6 +7,7 @@ pub mod blueprints;
 pub mod client;
 pub mod connector;
 pub mod credentials;
+pub mod functions;
 pub mod local;
 pub mod neural_bridge;
 pub mod service;
@@ -25,7 +26,8 @@ pub use client::{
 pub use connector::{
     ActionType, Connector, ConnectorAction, ConnectorConfig, ConnectorProtocol, ConnectorView,
     HttpMethod, extract_embeddings, extract_jsonpath, extract_rerank_scores,
-    extract_sparse_weights, render_template,
+    extract_sparse_weights, extract_sparse_weights_batch, render_json_body_template,
+    render_template,
 };
 pub use credentials::{
     AeadAlgorithm, ConnectorCredentials, CredentialMetadataView, DEK_LEN, EncryptedCredentialStore,
@@ -33,6 +35,10 @@ pub use credentials::{
     NONCE_LEN, NodeRoleSet, SecretRoleScope, TAG_LEN, WrappedDek, ZeroizingDek, ZeroizingSecret,
     build_payload_aad, build_wrap_aad, credential_secret_name, validate_caller_ml_or_ingest,
     validate_connector_role_scope,
+};
+pub use functions::{
+    apply_post_process, apply_pre_process, apply_rerank_pre_process, eval_connector_painless,
+    extract_similarity_scores,
 };
 pub use local::{
     BertConfig, BertLayerWeights, BertWeights, CandleBertBackend, DEFAULT_CHUNK_SIZE,

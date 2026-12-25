@@ -7,8 +7,34 @@ use std::collections::BTreeMap;
 
 use super::json::JsonValue;
 
-/// OpenSearch 3.10.1 ISM policy schema version default.
+/// OpenSearch 3.10.1 ISM policy schema version default for stored/fetched policies.
 pub const DEFAULT_ISM_SCHEMA_VERSION: u32 = 31;
+
+/// Schema version echoed by OpenSearch 3.10.1 `PUT /_plugins/_ism/policies/{id}` when omitted.
+pub const DEFAULT_ISM_PUT_SCHEMA_VERSION: u32 = 1;
+
+/// Typed error produced when parsing or validating an ISM policy JSON document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PolicyParseError {
+    pub(crate) error_type: &'static str,
+    pub(crate) reason: String,
+}
+
+impl PolicyParseError {
+    fn illegal(reason: impl Into<String>) -> Self {
+        Self {
+            error_type: "illegal_argument_exception",
+            reason: reason.into(),
+        }
+    }
+
+    fn parsing(reason: impl Into<String>) -> Self {
+        Self {
+            error_type: "parsing_exception",
+            reason: reason.into(),
+        }
+    }
+}
 
 /// Index State Management policy document.
 #[derive(Debug, Clone, PartialEq)]
@@ -123,15 +149,27 @@ impl IsmPolicy {
             "states",
             JsonValue::Array(self.states.iter().map(IsmState::to_json).collect()),
         );
-        obj.insert(
-            "ism_template",
-            JsonValue::Array(self.ism_template.iter().map(IsmTemplate::to_json).collect()),
-        );
+        if self.ism_template.is_empty() {
+            obj.insert("ism_template", JsonValue::Null);
+        } else {
+            obj.insert(
+                "ism_template",
+                JsonValue::Array(self.ism_template.iter().map(IsmTemplate::to_json).collect()),
+            );
+        }
         if let Some(error) = &self.error_notification {
             obj.insert("error_notification", error.to_json());
         } else {
             obj.insert("error_notification", JsonValue::Null);
         }
+        obj
+    }
+
+    /// Serializes the policy document with an explicit `schema_version` value.
+    #[must_use]
+    pub fn to_policy_json_with_schema(&self, schema_version: u32) -> JsonValue {
+        let mut obj = self.to_policy_json();
+        obj.insert("schema_version", JsonValue::u64(u64::from(schema_version)));
         obj
     }
 
@@ -141,6 +179,35 @@ impl IsmPolicy {
         let mut obj = JsonValue::object();
         obj.insert("_id", JsonValue::string(&self.policy_id));
         obj.insert("_version", JsonValue::u64(self.seq_no.saturating_add(1)));
+        obj.insert("_seq_no", JsonValue::u64(self.seq_no));
+        obj.insert("_primary_term", JsonValue::u64(self.primary_term));
+        obj.insert("policy", self.to_policy_json());
+        obj
+    }
+
+    /// Serializes the OpenSearch 3.10.1 `PUT /_plugins/_ism/policies/{id}` envelope (double-nested
+    /// `"policy": {"policy": ...}`).
+    #[must_use]
+    pub fn to_put_envelope_json(&self, put_schema_version: u32) -> JsonValue {
+        let mut inner_wrap = JsonValue::object();
+        inner_wrap.insert(
+            "policy",
+            self.to_policy_json_with_schema(put_schema_version),
+        );
+        let mut obj = JsonValue::object();
+        obj.insert("_id", JsonValue::string(&self.policy_id));
+        obj.insert("_version", JsonValue::u64(self.seq_no.saturating_add(1)));
+        obj.insert("_seq_no", JsonValue::u64(self.seq_no));
+        obj.insert("_primary_term", JsonValue::u64(self.primary_term));
+        obj.insert("policy", inner_wrap);
+        obj
+    }
+
+    /// Serializes an OpenSearch `GET /_plugins/_ism/policies` list entry (without `_version`).
+    #[must_use]
+    pub fn to_list_entry_json(&self) -> JsonValue {
+        let mut obj = JsonValue::object();
+        obj.insert("_id", JsonValue::string(&self.policy_id));
         obj.insert("_seq_no", JsonValue::u64(self.seq_no));
         obj.insert("_primary_term", JsonValue::u64(self.primary_term));
         obj.insert("policy", self.to_policy_json());
@@ -158,9 +225,25 @@ impl IsmPolicy {
         fallback_id: Option<&str>,
         now_ms: u64,
     ) -> Result<Self, String> {
-        let policy_obj = value.get("policy").unwrap_or(value);
+        Self::parse_with_meta(value, fallback_id, now_ms)
+            .map(|(policy, _)| policy)
+            .map_err(|err| err.reason)
+    }
+
+    pub(crate) fn parse_with_meta(
+        value: &JsonValue,
+        fallback_id: Option<&str>,
+        now_ms: u64,
+    ) -> Result<(Self, u32), PolicyParseError> {
+        let first = value.get("policy").unwrap_or(value);
+        let policy_obj = match first.get("policy") {
+            Some(inner) if inner.as_object().is_some() => inner,
+            _ => first,
+        };
         if policy_obj.as_object().is_none() {
-            return Err("policy payload must be a JSON object".to_owned());
+            return Err(PolicyParseError::parsing(
+                "policy payload must be a JSON object",
+            ));
         }
         let policy_id = fallback_id
             .map(str::to_owned)
@@ -168,41 +251,64 @@ impl IsmPolicy {
             .or_else(|| value.get_str("policy_id").map(str::to_owned))
             .unwrap_or_default();
         if policy_id.trim().is_empty() {
-            return Err("policy_id is required".to_owned());
+            return Err(PolicyParseError::illegal("Missing policy ID"));
         }
         let description = policy_obj
             .get_str("description")
             .unwrap_or_default()
             .to_owned();
-        let default_state = policy_obj
-            .get_str("default_state")
-            .ok_or_else(|| "policy.default_state is required".to_owned())?
-            .to_owned();
-        let schema_version = policy_obj
-            .get_u64("schema_version")
-            .map_or(DEFAULT_ISM_SCHEMA_VERSION, |v| v as u32);
-        let states_json = policy_obj
-            .get("states")
-            .and_then(JsonValue::as_array)
-            .ok_or_else(|| "policy.states must be an array".to_owned())?;
+        let default_state = match policy_obj.get("default_state") {
+            None | Some(JsonValue::Null) => {
+                return Err(PolicyParseError::illegal("default_state is null"));
+            }
+            Some(v) => v
+                .as_str()
+                .ok_or_else(|| PolicyParseError::illegal("default_state must be a string"))?
+                .to_owned(),
+        };
+        let requested_schema = policy_obj.get_u64("schema_version").map(|v| v as u32);
+        let schema_version = requested_schema.unwrap_or(DEFAULT_ISM_SCHEMA_VERSION);
+        let put_schema_version = requested_schema.unwrap_or(DEFAULT_ISM_PUT_SCHEMA_VERSION);
+        let states_json = match policy_obj.get("states") {
+            None | Some(JsonValue::Null) => {
+                return Err(PolicyParseError::illegal(
+                    "Policy must contain at least one State",
+                ));
+            }
+            Some(v) => v
+                .as_array()
+                .ok_or_else(|| PolicyParseError::parsing("policy.states must be an array"))?,
+        };
+        if states_json.is_empty() {
+            return Err(PolicyParseError::illegal(
+                "Policy must contain at least one State",
+            ));
+        }
         let mut states = Vec::with_capacity(states_json.len());
         for state_json in states_json {
-            states.push(IsmState::from_json(state_json)?);
+            states.push(IsmState::from_json_typed(state_json)?);
         }
         let ism_template = match policy_obj.get("ism_template") {
             Some(JsonValue::Array(items)) => {
                 let mut templates = Vec::with_capacity(items.len());
                 for item in items {
-                    templates.push(IsmTemplate::from_json(item)?);
+                    templates
+                        .push(IsmTemplate::from_json(item).map_err(PolicyParseError::parsing)?);
                 }
                 templates
             }
             None | Some(JsonValue::Null) => Vec::new(),
-            Some(_) => return Err("policy.ism_template must be an array".to_owned()),
+            Some(_) => {
+                return Err(PolicyParseError::parsing(
+                    "policy.ism_template must be an array",
+                ));
+            }
         };
         let error_notification = match policy_obj.get("error_notification") {
             None | Some(JsonValue::Null) => None,
-            Some(value) => Some(ErrorNotification::from_json(value)?),
+            Some(value) => {
+                Some(ErrorNotification::from_json(value).map_err(PolicyParseError::parsing)?)
+            }
         };
         let policy = Self {
             policy_id,
@@ -216,8 +322,8 @@ impl IsmPolicy {
             ism_template,
             error_notification,
         };
-        policy.validate()?;
-        Ok(policy)
+        policy.validate().map_err(PolicyParseError::illegal)?;
+        Ok((policy, put_schema_version))
     }
 }
 
@@ -383,34 +489,44 @@ impl IsmState {
         obj
     }
 
-    fn from_json(value: &JsonValue) -> Result<Self, String> {
+    fn from_json_typed(value: &JsonValue) -> Result<Self, PolicyParseError> {
         let name = value
             .get_str("name")
-            .ok_or_else(|| "state.name is required".to_owned())?
+            .ok_or_else(|| PolicyParseError::parsing("state.name is required"))?
             .to_owned();
         let mut action_options = Vec::new();
         let actions = match value.get("actions") {
             Some(JsonValue::Array(items)) => {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
-                    action_options.push(ActionOptions::from_action_json(item)?);
-                    out.push(IsmAction::from_json(item)?);
+                    action_options.push(
+                        ActionOptions::from_action_json(item).map_err(PolicyParseError::parsing)?,
+                    );
+                    out.push(IsmAction::from_json_typed(item)?);
                 }
                 out
             }
             None | Some(JsonValue::Null) => Vec::new(),
-            Some(_) => return Err(format!("state [{name}].actions must be an array")),
+            Some(_) => {
+                return Err(PolicyParseError::parsing(format!(
+                    "state [{name}].actions must be an array"
+                )));
+            }
         };
         let transitions = match value.get("transitions") {
             Some(JsonValue::Array(items)) => {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
-                    out.push(IsmTransition::from_json(item)?);
+                    out.push(IsmTransition::from_json(item).map_err(PolicyParseError::parsing)?);
                 }
                 out
             }
             None | Some(JsonValue::Null) => Vec::new(),
-            Some(_) => return Err(format!("state [{name}].transitions must be an array")),
+            Some(_) => {
+                return Err(PolicyParseError::parsing(format!(
+                    "state [{name}].transitions must be an array"
+                )));
+            }
         };
         Ok(Self {
             name,
@@ -820,41 +936,50 @@ impl IsmAction {
         wrapper
     }
 
-    fn from_json(value: &JsonValue) -> Result<Self, String> {
+    fn from_json_typed(value: &JsonValue) -> Result<Self, PolicyParseError> {
         let map = value
             .as_object()
-            .ok_or_else(|| "action entry must be an object".to_owned())?;
+            .ok_or_else(|| PolicyParseError::parsing("action entry must be an object"))?;
         let mut kinds = map
             .iter()
             .filter(|(key, _)| key.as_str() != "retry" && key.as_str() != "timeout");
         let (Some((name, body)), None) = (kinds.next(), kinds.next()) else {
-            return Err("action entry must contain exactly one action key".to_owned());
+            return Err(PolicyParseError::parsing(
+                "action entry must contain exactly one action key",
+            ));
         };
-        match name.as_str() {
+        Self::from_named_body(name, body)
+    }
+
+    fn from_named_body(name: &str, body: &JsonValue) -> Result<Self, PolicyParseError> {
+        match name {
             "rollover" => Ok(Self::Rollover {
-                min_size_bytes: optional_size(body, "min_size")?,
-                min_doc_count: optional_u64(body, "min_doc_count")?,
-                min_index_age_ms: optional_duration(body, "min_index_age")?,
-                min_primary_shard_size_bytes: optional_size(body, "min_primary_shard_size")?,
+                min_size_bytes: optional_size(body, "min_size")
+                    .map_err(PolicyParseError::parsing)?,
+                min_doc_count: optional_u64(body, "min_doc_count")
+                    .map_err(PolicyParseError::parsing)?,
+                min_index_age_ms: optional_duration(body, "min_index_age")
+                    .map_err(PolicyParseError::parsing)?,
+                min_primary_shard_size_bytes: optional_size(body, "min_primary_shard_size")
+                    .map_err(PolicyParseError::parsing)?,
                 copy_alias: body.get_bool("copy_alias").unwrap_or(false),
             }),
             "read_only" => Ok(Self::ReadOnly),
             "read_write" => Ok(Self::ReadWrite),
             "replica_count" => Ok(Self::ReplicaCount {
-                number_of_replicas: body
-                    .get_u64("number_of_replicas")
-                    .ok_or_else(|| "replica_count.number_of_replicas is required".to_owned())?
-                    as u32,
+                number_of_replicas: body.get_u64("number_of_replicas").ok_or_else(|| {
+                    PolicyParseError::parsing("replica_count.number_of_replicas is required")
+                })? as u32,
             }),
             "force_merge" => Ok(Self::ForceMerge {
-                max_num_segments: body
-                    .get_u64("max_num_segments")
-                    .ok_or_else(|| "force_merge.max_num_segments is required".to_owned())?
-                    as u32,
+                max_num_segments: body.get_u64("max_num_segments").ok_or_else(|| {
+                    PolicyParseError::parsing("force_merge.max_num_segments is required")
+                })? as u32,
             }),
             "shrink" => Ok(Self::Shrink {
                 num_new_shards: body.get_u64("num_new_shards").map(|v| v as u32),
-                max_shard_size_bytes: optional_size(body, "max_shard_size")?,
+                max_shard_size_bytes: optional_size(body, "max_shard_size")
+                    .map_err(PolicyParseError::parsing)?,
                 percentage_of_source_shards: body.get_f64("percentage_of_source_shards"),
                 target_index_name_template: body
                     .get_str("target_index_name_template")
@@ -866,11 +991,11 @@ impl IsmAction {
             "snapshot" => Ok(Self::Snapshot {
                 repository: body
                     .get_str("repository")
-                    .ok_or_else(|| "snapshot.repository is required".to_owned())?
+                    .ok_or_else(|| PolicyParseError::parsing("snapshot.repository is required"))?
                     .to_owned(),
                 snapshot: body
                     .get_str("snapshot")
-                    .ok_or_else(|| "snapshot.snapshot is required".to_owned())?
+                    .ok_or_else(|| PolicyParseError::parsing("snapshot.snapshot is required"))?
                     .to_owned(),
             }),
             "notification" => {
@@ -884,10 +1009,9 @@ impl IsmAction {
                         Some(JsonValue::String(text)) => (text.clone(), false),
                         Some(other @ JsonValue::Object(_)) => (other.to_json_string(), false),
                         _ => {
-                            return Err(
-                                "notification.channel or notification.destination is required"
-                                    .to_owned(),
-                            );
+                            return Err(PolicyParseError::parsing(
+                                "notification.channel or notification.destination is required",
+                            ));
                         }
                     }
                 };
@@ -905,14 +1029,16 @@ impl IsmAction {
             "index_priority" => Ok(Self::IndexPriority {
                 priority: body
                     .get_u64("priority")
-                    .ok_or_else(|| "index_priority.priority is required".to_owned())?
+                    .ok_or_else(|| {
+                        PolicyParseError::parsing("index_priority.priority is required")
+                    })?
                     .min(u64::from(u32::MAX)) as u32,
             }),
             "alias" => {
                 let items = body
                     .get("actions")
                     .and_then(JsonValue::as_array)
-                    .ok_or_else(|| "alias.actions must be an array".to_owned())?;
+                    .ok_or_else(|| PolicyParseError::parsing("alias.actions must be an array"))?;
                 let mut actions = Vec::with_capacity(items.len());
                 for item in items {
                     let (add, inner) = if let Some(inner) = item.get("add") {
@@ -920,7 +1046,9 @@ impl IsmAction {
                     } else if let Some(inner) = item.get("remove") {
                         (false, inner)
                     } else {
-                        return Err("alias action entries must be [add] or [remove]".to_owned());
+                        return Err(PolicyParseError::parsing(
+                            "alias action entries must be [add] or [remove]",
+                        ));
                     };
                     let mut aliases = Vec::new();
                     if let Some(name) = inner.get_str("alias") {
@@ -931,7 +1059,9 @@ impl IsmAction {
                             .extend(list.iter().filter_map(JsonValue::as_str).map(str::to_owned));
                     }
                     if aliases.is_empty() {
-                        return Err("alias action needs [alias] or [aliases]".to_owned());
+                        return Err(PolicyParseError::parsing(
+                            "alias action needs [alias] or [aliases]",
+                        ));
                     }
                     actions.push(AliasOp {
                         add,
@@ -942,12 +1072,17 @@ impl IsmAction {
                 Ok(Self::Alias { actions })
             }
             "allocation" => Ok(Self::Allocation {
-                require: parse_string_map(body.get("require"))?,
-                include: parse_string_map(body.get("include"))?,
-                exclude: parse_string_map(body.get("exclude"))?,
+                require: parse_string_map(body.get("require"))
+                    .map_err(PolicyParseError::parsing)?,
+                include: parse_string_map(body.get("include"))
+                    .map_err(PolicyParseError::parsing)?,
+                exclude: parse_string_map(body.get("exclude"))
+                    .map_err(PolicyParseError::parsing)?,
                 wait_for: body.get_str("wait_for").map(str::to_owned),
             }),
-            other => Err(format!("unknown ISM action [{other}]")),
+            other => Err(PolicyParseError::illegal(format!(
+                "Invalid field: [{other}] found in Actions."
+            ))),
         }
     }
 }
@@ -1667,10 +1802,10 @@ pub fn parse_size_bytes(input: &str) -> Result<u64, String> {
     }
 }
 
-/// Formats milliseconds into a compact OpenSearch duration string.
+/// Formats milliseconds into a compact OpenSearch duration string (`TimeValue.toString()`
+/// stops at days, never weeks).
 #[must_use]
 pub fn format_duration_ms(ms: u64) -> String {
-    const WEEK: u64 = 604_800_000;
     const DAY: u64 = 86_400_000;
     const HOUR: u64 = 3_600_000;
     const MINUTE: u64 = 60_000;
@@ -1678,9 +1813,7 @@ pub fn format_duration_ms(ms: u64) -> String {
     if ms == 0 {
         return "0s".to_owned();
     }
-    if ms.is_multiple_of(WEEK) {
-        format!("{}w", ms / WEEK)
-    } else if ms.is_multiple_of(DAY) {
+    if ms.is_multiple_of(DAY) {
         format!("{}d", ms / DAY)
     } else if ms.is_multiple_of(HOUR) {
         format!("{}h", ms / HOUR)

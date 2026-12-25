@@ -144,7 +144,7 @@ fn json_type_rank(value: &Value) -> u8 {
     }
 }
 
-fn normalize_f64(x: f64) -> f64 {
+pub(crate) fn normalize_f64(x: f64) -> f64 {
     if x == 0.0 { 0.0 } else { x }
 }
 
@@ -260,7 +260,7 @@ fn count_of(object: &Value, key: &str) -> u64 {
 }
 
 /// Adds the shard counts of `answers` and the extra failures.
-fn merge_shard_counts(answers: &[Value], failed: &[Value], failed_shards: u64) -> Value {
+pub(crate) fn merge_shard_counts(answers: &[Value], failed: &[Value], failed_shards: u64) -> Value {
     let mut total = 0u64;
     let mut successful = 0u64;
     let mut skipped = 0u64;
@@ -291,7 +291,7 @@ fn merge_shard_counts(answers: &[Value], failed: &[Value], failed_shards: u64) -
 }
 
 /// The sum of the totals of the answers, capped as the request asks.
-fn merge_total(answers: &[Value], track: TotalHits) -> Option<Value> {
+pub(crate) fn merge_total(answers: &[Value], track: TotalHits) -> Option<Value> {
     if track == TotalHits::Off {
         return None;
     }
@@ -671,9 +671,22 @@ pub fn merge_search(
     failed: &[Value],
     failed_shards: u64,
 ) -> Result<(Value, BucketOrder), String> {
+    merge_search_with_collapse(answers, body, query, failed, failed_shards, None)
+}
+
+/// Same as [`merge_search`], optionally deduplicating merged hits by `collapse_field` (keeping
+/// the highest-ranked hit per distinct value; missing values form one `null` group).
+pub fn merge_search_with_collapse(
+    answers: &[Value],
+    body: &Value,
+    query: &str,
+    failed: &[Value],
+    failed_shards: u64,
+    collapse_field: Option<&str>,
+) -> Result<(Value, BucketOrder), String> {
     let window = window_of(query, body);
     let keys = sort_keys(body);
-    let (page, max_score) = merge_hit_lists(answers, &keys, window);
+    let (page, max_score) = merge_hit_lists_collapsed(answers, &keys, window, collapse_field);
     let mut hits_out = Map::new();
     if let Some(total) = merge_total(answers, total_hits_of(query, body)) {
         hits_out.insert("total".to_owned(), total);
@@ -726,10 +739,88 @@ pub fn merge_search(
     Ok((Value::Object(out), bucket_order))
 }
 
+struct OrdGroupKey<'a>(&'a Value);
+
+impl PartialEq for OrdGroupKey<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for OrdGroupKey<'_> {}
+
+impl PartialOrd for OrdGroupKey<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OrdGroupKey<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        compare_values(self.0, other.0)
+    }
+}
+
+/// Extracts the collapse field value for `hit` (first element of `fields[field]`, or `null`).
+#[must_use]
+pub fn collapse_value_of<'a>(hit: &'a Value, field: &str) -> &'a Value {
+    hit.get("fields")
+        .and_then(Value::as_object)
+        .and_then(|fields| fields.get(field))
+        .and_then(Value::as_array)
+        .and_then(|values| values.first())
+        .unwrap_or(&NULL)
+}
+
+/// Compares two hits according to `keys` (or `_score` desc when `keys` is empty), breaking ties
+/// by part slot order `sa`/`sb`.
+#[must_use]
+pub fn compare_hits(keys: &[SortKey], sa: usize, a: &Value, sb: usize, b: &Value) -> Ordering {
+    let by_sort = if keys.is_empty() {
+        Ordering::Equal
+    } else {
+        let sa_vals = a
+            .get("sort")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let sb_vals = b
+            .get("sort")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        compare_sort(keys, sa_vals, sb_vals)
+    };
+    by_sort
+        .then_with(|| {
+            if keys.is_empty() {
+                let (x, y) = (score_of(a), score_of(b));
+                match (x, y) {
+                    (Some(x), Some(y)) => normalize_f64(y).total_cmp(&normalize_f64(x)),
+                    (Some(_), None) => Ordering::Less,
+                    (None, Some(_)) => Ordering::Greater,
+                    (None, None) => Ordering::Equal,
+                }
+            } else {
+                Ordering::Equal
+            }
+        })
+        .then(sa.cmp(&sb))
+}
+
 fn merge_hit_lists(
     answers: &[Value],
     keys: &[SortKey],
     window: Window,
+) -> (Vec<Value>, Option<f64>) {
+    merge_hit_lists_collapsed(answers, keys, window, None)
+}
+
+fn merge_hit_lists_collapsed(
+    answers: &[Value],
+    keys: &[SortKey],
+    window: Window,
+    collapse_field: Option<&str>,
 ) -> (Vec<Value>, Option<f64>) {
     let mut hits: Vec<(usize, &Value)> = Vec::new();
     for (slot, answer) in answers.iter().enumerate() {
@@ -737,34 +828,11 @@ fn merge_hit_lists(
             hits.extend(list.iter().map(|hit| (slot, hit)));
         }
     }
-    let sort_of = |hit: &Value| -> Vec<Value> {
-        hit.get("sort")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
-    };
-    hits.sort_by(|(sa, a), (sb, b)| {
-        let by_sort = if keys.is_empty() {
-            Ordering::Equal
-        } else {
-            compare_sort(keys, &sort_of(a), &sort_of(b))
-        };
-        by_sort
-            .then_with(|| {
-                if keys.is_empty() {
-                    let (x, y) = (score_of(a), score_of(b));
-                    match (x, y) {
-                        (Some(x), Some(y)) => normalize_f64(y).total_cmp(&normalize_f64(x)),
-                        (Some(_), None) => Ordering::Less,
-                        (None, Some(_)) => Ordering::Greater,
-                        (None, None) => Ordering::Equal,
-                    }
-                } else {
-                    Ordering::Equal
-                }
-            })
-            .then(sa.cmp(sb))
-    });
+    hits.sort_by(|(sa, a), (sb, b)| compare_hits(keys, *sa, a, *sb, b));
+    if let Some(field) = collapse_field {
+        let mut seen: BTreeSet<OrdGroupKey<'_>> = BTreeSet::new();
+        hits.retain(|(_, hit)| seen.insert(OrdGroupKey(collapse_value_of(hit, field))));
+    }
     let page: Vec<Value> = hits
         .into_iter()
         .skip(window.from)

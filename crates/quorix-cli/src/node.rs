@@ -250,6 +250,57 @@ impl QuorixNode {
         quorix_http::set_reindex_remote_allowlist(config.reindex_remote_allowlist.clone());
         engine.set_remote_cluster_allowlist(config.remote_cluster_allowlist.clone());
         engine.set_remote_cluster_credentials(config.remote_cluster_credentials.clone());
+        // Wire remote ML connector runtime, envelope-encryption KMS, and NeuralInferenceProvider.
+        let ml_roles = crate::ml_kms::ml_node_roles_from_config(&config.node_roles);
+        engine.set_ml_node_roles(ml_roles);
+        engine.set_ml_runtime_handle(tokio::runtime::Handle::current());
+        match crate::ml_kms::load_ml_kms(
+            config.ml_keystore_path.as_deref(),
+            &state_dir,
+            config.is_clustered(),
+        ) {
+            Ok(Some(kms)) => {
+                if !config.is_clustered()
+                    && config.ml_keystore_path.is_none()
+                    && !state_dir
+                        .join(crate::ml_kms::STANDALONE_ML_KEYSTORE_NAME)
+                        .exists()
+                    && engine.ml_state().has_encrypted_connectors()
+                {
+                    let msg = format!(
+                        "ML keystore [{}] is missing while encrypted connector credentials exist; restore the original keystore or recreate connector credentials",
+                        state_dir
+                            .join(crate::ml_kms::STANDALONE_ML_KEYSTORE_NAME)
+                            .display()
+                    );
+                    logger.error("quorix-cli", "ml_keystore_missing", &[("error", &msg)]);
+                    engine.ml_runtime().set_kms_error(msg);
+                } else {
+                    engine.set_ml_kms(kms);
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                let msg = err.to_string();
+                logger.error("quorix-cli", "ml_keystore_load_failed", &[("error", &msg)]);
+                engine.ml_runtime().set_kms_error(msg);
+            }
+        }
+        engine.apply_ml_node_defaults(quorix_http::ml_runtime::MlNodeDefaults {
+            trusted_connector_endpoints_regex: config.ml_trusted_connector_endpoints_regex.clone(),
+            trusted_connector_private_endpoints_regex: config
+                .ml_trusted_connector_private_endpoints_regex
+                .clone(),
+            private_ip_enabled: config.ml_connector_private_ip_enabled,
+            restricted_ip_patterns: config.ml_connector_restricted_ip_patterns.clone(),
+            max_json_size: config.ml_max_json_size,
+        })?;
+        engine.set_neural_provider(Arc::new(
+            quorix_http::ml_runtime::MlHttpNeuralProvider::new(
+                Arc::clone(engine.ml_state()),
+                Arc::clone(engine.ml_runtime()),
+            ),
+        ));
         if let Some(ref value) = config.auto_create_index {
             engine.set_node_auto_create_index(value.clone())?;
         }
@@ -994,6 +1045,11 @@ fn register_alone(
             .map(|n| n.http_addr.clone())
             .unwrap_or_default(),
     };
+    let mut attributes = config.node_attributes.clone();
+    attributes.insert(
+        quorix_common::ML_ENCRYPTED_CREDENTIALS_ATTR.to_owned(),
+        "true".to_owned(),
+    );
     let node = ClusterNode {
         id: node_id.clone(),
         raft_id: ClusterNode::raft_id_for(node_id),
@@ -1003,7 +1059,7 @@ fn register_alone(
         http_addr,
         roles: config.node_roles.clone(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
-        attributes: config.node_attributes.clone(),
+        attributes,
         present: true,
         placement_version: 0,
         process_id: String::new(),
@@ -1142,6 +1198,43 @@ mod tests {
                 outside.display()
             )),
             "unexpected error: {err}"
+        );
+
+        node.shutdown_gracefully(Duration::from_secs(30))
+            .await
+            .expect("shutdown node");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn missing_ml_keystore_does_not_abort_node_startup() {
+        let base = std::env::temp_dir().join(format!(
+            "quorix-cli-missing-ml-ks-test-{}",
+            std::process::id()
+        ));
+        let data_dir = base.join("data");
+        let missing_ks = base.join("does-not-exist.keystore");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+
+        let config = NodeConfig {
+            http_port: 0,
+            transport_port: 0,
+            transport_control_port: 0,
+            path_data: vec![data_dir],
+            ml_keystore_path: Some(missing_ks),
+            ..NodeConfig::default()
+        };
+        let node = QuorixNode::start(config)
+            .await
+            .expect("node must still start when ml keystore is missing");
+        let engine = node.engine().expect("data node engine");
+        assert!(engine.ml_runtime().kms().is_none());
+        assert!(
+            engine
+                .ml_runtime()
+                .kms_error()
+                .is_some_and(|e| e.contains("keystore"))
         );
 
         node.shutdown_gracefully(Duration::from_secs(30))

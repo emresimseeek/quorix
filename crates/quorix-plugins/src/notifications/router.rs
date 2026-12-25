@@ -176,22 +176,25 @@ impl NotificationsPluginRouter {
         let mut body = NotifyJson::object();
         body.insert("start_index", NotifyJson::u64(0));
         body.insert("total_hits", NotifyJson::u64(list.len() as u64));
+        body.insert("total_hit_relation", NotifyJson::string("eq"));
         body.insert("channel_list", NotifyJson::Array(list));
         json_response(200, &body)
     }
 
     fn handle_list_features(&self) -> PluginResponse {
         let allowed_config_types = [
-            NotificationConfigType::Webhook,
             NotificationConfigType::Slack,
-            NotificationConfigType::MicrosoftTeams,
             NotificationConfigType::Chime,
-            NotificationConfigType::SmtpAccount,
-            NotificationConfigType::SesAccount,
-            NotificationConfigType::EmailGroup,
+            NotificationConfigType::MicrosoftTeams,
+            NotificationConfigType::Webhook,
             NotificationConfigType::Email,
             NotificationConfigType::Sns,
+            NotificationConfigType::SesAccount,
+            NotificationConfigType::SmtpAccount,
+            NotificationConfigType::EmailGroup,
         ];
+        let mut features = NotifyJson::object();
+        features.insert("tooltip_support", NotifyJson::string("true"));
         let mut body = NotifyJson::object();
         body.insert(
             "allowed_config_type_list",
@@ -202,7 +205,7 @@ impl NotificationsPluginRouter {
                     .collect(),
             ),
         );
-        body.insert("plugin_features", NotifyJson::object());
+        body.insert("plugin_features", features);
         json_response(200, &body)
     }
 
@@ -212,6 +215,7 @@ impl NotificationsPluginRouter {
         let mut body = NotifyJson::object();
         body.insert("start_index", NotifyJson::u64(0));
         body.insert("total_hits", NotifyJson::u64(configs.len() as u64));
+        body.insert("total_hit_relation", NotifyJson::string("eq"));
         body.insert(
             "config_list",
             NotifyJson::Array(configs.iter().map(|c| c.to_redacted_json()).collect()),
@@ -274,6 +278,7 @@ impl NotificationsPluginRouter {
                 let mut body = NotifyJson::object();
                 body.insert("start_index", NotifyJson::u64(0));
                 body.insert("total_hits", NotifyJson::u64(1));
+                body.insert("total_hit_relation", NotifyJson::string("eq"));
                 body.insert(
                     "config_list",
                     NotifyJson::Array(vec![cfg.to_redacted_json()]),
@@ -306,11 +311,17 @@ impl NotificationsPluginRouter {
     fn handle_delete_config(&self, config_id: &str) -> PluginResponse {
         match self.store.delete(config_id) {
             Ok(cfg) => {
+                let mut status_map = NotifyJson::object();
+                status_map.insert(&cfg.config_id, NotifyJson::string("OK"));
                 let mut body = NotifyJson::object();
-                body.insert("config_id", NotifyJson::string(&cfg.config_id));
-                body.insert("result", NotifyJson::string("deleted"));
+                body.insert("delete_response_list", status_map);
                 json_response(200, &body)
             }
+            Err(QuorixError::ResourceNotFound { .. }) => error_response(
+                404,
+                "status_exception",
+                &format!("NotificationConfig {config_id} not found"),
+            ),
             Err(err) => quorix_error(&err),
         }
     }

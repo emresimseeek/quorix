@@ -907,3 +907,98 @@ async fn restore_over_closed_index_takes_max_primary_term() {
         .await
         .expect("shutdown");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn data_stream_is_snapshotted_and_restored_by_stream_name() {
+    let tmp = TempDir::new("ds-by-name");
+    let (node, addr) = start_node(&tmp).await;
+    register_repo(addr).await;
+    let (st, body) = call(
+        addr,
+        "PUT",
+        "/_index_template/logs-tpl",
+        json!({
+            "index_patterns": ["logs*"],
+            "data_stream": {},
+            "template": {"mappings": {"properties": {"@timestamp": {"type": "date"}}}}
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    let (st, body) = call(addr, "PUT", "/_data_stream/logs", Value::Null).await;
+    assert_eq!(st, 200, "{body}");
+    let (st, body) = call(
+        addr,
+        "PUT",
+        "/logs/_create/1?refresh=true",
+        json!({"@timestamp": "2026-01-01T00:00:00Z", "m": "one"}),
+    )
+    .await;
+    assert!(st == 200 || st == 201, "{body}");
+    let (st, body) = call(
+        addr,
+        "PUT",
+        "/other/_doc/1?refresh=true",
+        json!({"m": "other"}),
+    )
+    .await;
+    assert!(st == 200 || st == 201, "{body}");
+
+    // Snapshot created with the data stream name directly.
+    let (st, body) = call(
+        addr,
+        "PUT",
+        "/_snapshot/repo1/ds_only?wait_for_completion=true",
+        json!({"indices": "logs"}),
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(body["snapshot"]["data_streams"], json!(["logs"]), "{body}");
+
+    // Snapshot of all indices, then restore only the data stream by name (without rename).
+    let (st, body) = call(
+        addr,
+        "PUT",
+        "/_snapshot/repo1/with_other?wait_for_completion=true",
+        json!({"indices": "_all"}),
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    let (st, _) = call(addr, "DELETE", "/_data_stream/logs", Value::Null).await;
+    assert_eq!(st, 200);
+    let (st, _) = call(addr, "DELETE", "/other", Value::Null).await;
+    assert_eq!(st, 200);
+
+    let (st, body) = call(
+        addr,
+        "POST",
+        "/_snapshot/repo1/ds_only/_restore?wait_for_completion=true",
+        json!({"indices": "logs"}),
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    let (st, body) = call(addr, "POST", "/logs/_search", json!({"size": 10})).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(body["hits"]["total"]["value"], 1, "{body}");
+    assert_eq!(call(addr, "GET", "/other", Value::Null).await.0, 404);
+
+    // Restore from the multi-index snapshot with `_all` and exclusion `-other`.
+    let (st, _) = call(addr, "DELETE", "/_data_stream/logs", Value::Null).await;
+    assert_eq!(st, 200);
+    let (st, body) = call(
+        addr,
+        "POST",
+        "/_snapshot/repo1/with_other/_restore?wait_for_completion=true",
+        json!({"indices": "_all,-other"}),
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    let (st, body) = call(addr, "POST", "/logs/_search", json!({"size": 10})).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(body["hits"]["total"]["value"], 1, "{body}");
+    assert_eq!(call(addr, "GET", "/other", Value::Null).await.0, 404);
+
+    node.shutdown_gracefully(Duration::from_secs(30))
+        .await
+        .expect("shutdown");
+}

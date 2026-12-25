@@ -1484,3 +1484,460 @@ async fn terminate_after_counts_duplicate_id_per_unit_without_collision() {
     assert_eq!(resp["terminated_early"], true);
     assert_eq!(resp["hits"]["total"]["value"], 2);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_bulk_preserves_same_id_order_and_contiguous_seq_nos() {
+    let node = start_node().await;
+    node.engine.enable_multi_shard_for_test("pbulk_ord");
+    assert_eq!(
+        node.send(
+            "PUT",
+            "/pbulk_ord",
+            r#"{"settings":{"number_of_shards":3,"number_of_replicas":0},"mappings":{"properties":{"v":{"type":"long"}}}}"#,
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let math = shard_math_of(&node.engine, "pbulk_ord");
+    let dup_id = id_for_unit(math, 1, "hot-dup");
+    let mixed_id = id_for_unit(math, 2, "hot-mix");
+    let mut body = String::new();
+    let mut expected_ids = Vec::with_capacity(96);
+    for unit in 0..3u32 {
+        for n in 0..30u32 {
+            let id = id_for_unit(math, unit, &format!("u{unit}-{n}"));
+            body.push_str(&format!(
+                "{{\"index\":{{\"_id\":\"{id}\"}}}}\n{{\"v\":{n}}}\n"
+            ));
+            expected_ids.push(id);
+        }
+    }
+    // Duplicate index ops on one _id plus mixed index/create/index on another _id.
+    body.push_str(&format!(
+        concat!(
+            "{{\"index\":{{\"_id\":\"{dup}\"}}}}\n{{\"v\":1}}\n",
+            "{{\"index\":{{\"_id\":\"{dup}\"}}}}\n{{\"v\":2}}\n",
+            "{{\"index\":{{\"_id\":\"{dup}\"}}}}\n{{\"v\":3}}\n",
+            "{{\"index\":{{\"_id\":\"{mix}\"}}}}\n{{\"v\":10}}\n",
+            "{{\"create\":{{\"_id\":\"{mix}\"}}}}\n{{\"v\":99}}\n",
+            "{{\"index\":{{\"_id\":\"{mix}\"}}}}\n{{\"v\":20}}\n",
+        ),
+        dup = dup_id,
+        mix = mixed_id,
+    ));
+    expected_ids.extend([
+        dup_id.clone(),
+        dup_id.clone(),
+        dup_id.clone(),
+        mixed_id.clone(),
+        mixed_id.clone(),
+        mixed_id.clone(),
+    ]);
+
+    let (status, resp) = node
+        .send("POST", "/pbulk_ord/_bulk?refresh=true", &body)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(resp["errors"], true);
+    let items = resp["items"].as_array().expect("items");
+    assert_eq!(items.len(), expected_ids.len());
+    for (pos, (item, expected_id)) in items.iter().zip(&expected_ids).enumerate() {
+        let inner = item
+            .get("index")
+            .or_else(|| item.get("create"))
+            .expect("action");
+        assert_eq!(inner["_id"], expected_id.as_str(), "item {pos} id order");
+    }
+    // The conflicting `create` on `mixed_id` failed with 409, while the final `index` won.
+    assert_eq!(items[94]["create"]["status"], 409);
+    assert_eq!(items[95]["index"]["status"], 200);
+
+    let (_, dup_doc) = node
+        .send("GET", &format!("/pbulk_ord/_doc/{dup_id}"), "")
+        .await;
+    assert_eq!(dup_doc["_source"]["v"], 3);
+    assert_eq!(dup_doc["_version"], 3);
+    let (_, mix_doc) = node
+        .send("GET", &format!("/pbulk_ord/_doc/{mixed_id}"), "")
+        .await;
+    assert_eq!(mix_doc["_source"]["v"], 20);
+    assert_eq!(mix_doc["_version"], 2);
+
+    // Every unit's sequence numbers are contiguous (local_checkpoint == max_seq_no).
+    let uuid = node
+        .engine
+        .get_index_metadata("pbulk_ord")
+        .expect("meta")
+        .uuid;
+    for unit in 0..3u32 {
+        let cp = node
+            .engine
+            .checkpoints_of(ShardKey::new(uuid, unit))
+            .expect("checkpoints");
+        assert_eq!(cp.local, cp.max_seq_no, "gap on shard {unit}");
+    }
+}
+
+struct ParallelBulkHook {
+    fail_shard: Option<u32>,
+    drain_shard: Option<u32>,
+    permits_live: Arc<std::sync::atomic::AtomicUsize>,
+    drain_saw_zero_permits: Arc<std::sync::atomic::AtomicBool>,
+    replicate_batches_calls: Arc<std::sync::atomic::AtomicUsize>,
+    replicated_shards: Mutex<Vec<u32>>,
+}
+
+struct CountingPermit(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for CountingPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+impl ReplicationHook for ParallelBulkHook {
+    fn begin_write(
+        &self,
+        _uuid: &IndexUuid,
+        _index: &str,
+        _wait_for_active_shards: Option<&str>,
+    ) -> QuorixResult<WritePermit> {
+        self.permits_live
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Ok(WritePermit {
+            term: 1,
+            guard: Box::new(CountingPermit(Arc::clone(&self.permits_live))),
+        })
+    }
+
+    fn begin_write_shard(
+        &self,
+        key: ShardKey,
+        index: &str,
+        _wait_for_active_shards: Option<&str>,
+        timeout: Option<std::time::Duration>,
+    ) -> QuorixResult<WritePermit> {
+        if self.fail_shard == Some(key.shard) {
+            return Err(QuorixError::Replication {
+                fault: quorix_common::ReplicationFault::NotPrimary,
+                reason: "shard moved".to_owned(),
+            });
+        }
+        if self.drain_shard == Some(key.shard) {
+            if timeout == Some(std::time::Duration::ZERO) {
+                return Err(QuorixError::UnavailableShards {
+                    index: index.to_owned(),
+                    index_uuid: Some(key.uuid.to_string()),
+                    shard: Some(quorix_common::ShardId::new(key.shard)),
+                    reason: "promotion drain in progress".to_owned(),
+                });
+            }
+            // Blocking acquisition must only happen once earlier shard permits were released.
+            assert_eq!(
+                self.permits_live.load(std::sync::atomic::Ordering::Acquire),
+                0,
+                "blocked on draining shard while holding sibling write permits"
+            );
+            self.drain_saw_zero_permits
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        self.permits_live
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Ok(WritePermit {
+            term: 1,
+            guard: Box::new(CountingPermit(Arc::clone(&self.permits_live))),
+        })
+    }
+
+    fn replicate(&self, batch: OpBatch) -> QuorixResult<ShardAck> {
+        self.replicated_shards
+            .lock()
+            .expect("lock")
+            .push(batch.key.shard);
+        Ok(ShardAck::single())
+    }
+
+    fn replicate_batches(
+        &self,
+        batches: Vec<(OpBatch, Option<WritePermit>)>,
+    ) -> std::collections::BTreeMap<ShardKey, QuorixResult<ShardAck>> {
+        self.replicate_batches_calls
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let mut out = std::collections::BTreeMap::new();
+        for (batch, permit) in batches {
+            let key = batch.key;
+            let res = self.replicate(batch);
+            drop(permit);
+            out.insert(key, res);
+        }
+        out
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_bulk_isolates_failed_shard_while_siblings_succeed() {
+    let permits_live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hook = Arc::new(ParallelBulkHook {
+        fail_shard: Some(1),
+        drain_shard: None,
+        permits_live: Arc::clone(&permits_live),
+        drain_saw_zero_permits: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        replicate_batches_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        replicated_shards: Mutex::new(Vec::new()),
+    });
+    let engine = SingleNodeEngine::new().expect("engine");
+    engine
+        .set_replication_hook(Arc::clone(&hook) as Arc<dyn ReplicationHook>)
+        .expect("hook");
+    engine.enable_multi_shard_for_test("pbulk_fail");
+    let node = start_node_with_engine(engine).await;
+    assert_eq!(
+        node.send(
+            "PUT",
+            "/pbulk_fail",
+            r#"{"settings":{"number_of_shards":3,"number_of_replicas":1}}"#,
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let math = shard_math_of(&node.engine, "pbulk_fail");
+    let mut body = String::new();
+    let mut units = Vec::with_capacity(90);
+    for n in 0..30u32 {
+        for unit in 0..3u32 {
+            let id = id_for_unit(math, unit, &format!("f{unit}-{n}"));
+            body.push_str(&format!(
+                "{{\"index\":{{\"_id\":\"{id}\"}}}}\n{{\"v\":{n}}}\n"
+            ));
+            units.push((unit, id));
+        }
+    }
+    let (status, resp) = node
+        .send("POST", "/pbulk_fail/_bulk?refresh=true", &body)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(resp["errors"], true);
+    let items = resp["items"].as_array().expect("items");
+    assert_eq!(items.len(), 90);
+    for (item, (unit, id)) in items.iter().zip(&units) {
+        let inner = &item["index"];
+        assert_eq!(inner["_id"], id.as_str());
+        if *unit == 1 {
+            assert!(inner["error"].is_object(), "expected error for shard 1");
+        } else {
+            assert_eq!(inner["status"], 201, "expected 201 for shard {unit}");
+        }
+    }
+    assert_eq!(permits_live.load(std::sync::atomic::Ordering::Acquire), 0);
+    assert_eq!(
+        hook.replicate_batches_calls
+            .load(std::sync::atomic::Ordering::Acquire),
+        1
+    );
+    let mut replicated = hook.replicated_shards.lock().expect("lock").clone();
+    replicated.sort_unstable();
+    assert_eq!(replicated, vec![0, 2]);
+    let (_, search) = node
+        .send(
+            "POST",
+            "/pbulk_fail/_search",
+            r#"{"query":{"match_all":{}}}"#,
+        )
+        .await;
+    assert_eq!(search["hits"]["total"]["value"], 60);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_bulk_releases_held_permits_before_waiting_on_draining_shard() {
+    let permits_live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let drain_saw_zero = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hook = Arc::new(ParallelBulkHook {
+        fail_shard: None,
+        drain_shard: Some(1),
+        permits_live: Arc::clone(&permits_live),
+        drain_saw_zero_permits: Arc::clone(&drain_saw_zero),
+        replicate_batches_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        replicated_shards: Mutex::new(Vec::new()),
+    });
+    let engine = SingleNodeEngine::new().expect("engine");
+    engine
+        .set_replication_hook(Arc::clone(&hook) as Arc<dyn ReplicationHook>)
+        .expect("hook");
+    engine.enable_multi_shard_for_test("pbulk_drain");
+    let node = start_node_with_engine(engine).await;
+    assert_eq!(
+        node.send(
+            "PUT",
+            "/pbulk_drain",
+            r#"{"settings":{"number_of_shards":3,"number_of_replicas":1}}"#,
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let math = shard_math_of(&node.engine, "pbulk_drain");
+    let mut body = String::new();
+    for unit in 0..3u32 {
+        for n in 0..30u32 {
+            let id = id_for_unit(math, unit, &format!("d{unit}-{n}"));
+            body.push_str(&format!(
+                "{{\"index\":{{\"_id\":\"{id}\"}}}}\n{{\"v\":{n}}}\n"
+            ));
+        }
+    }
+    let (status, resp) = node
+        .send("POST", "/pbulk_drain/_bulk?refresh=true", &body)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(resp["errors"], false);
+    assert!(drain_saw_zero.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(permits_live.load(std::sync::atomic::Ordering::Acquire), 0);
+    let mut replicated = hook.replicated_shards.lock().expect("lock").clone();
+    replicated.sort_unstable();
+    assert_eq!(replicated, vec![0, 1, 2]);
+    let (_, search) = node
+        .send(
+            "POST",
+            "/pbulk_drain/_search",
+            r#"{"query":{"match_all":{}}}"#,
+        )
+        .await;
+    assert_eq!(search["hits"]["total"]["value"], 90);
+}
+
+#[tokio::test]
+async fn percolate_emits_document_slots_and_highlights() {
+    let node = start_node_with_engine(SingleNodeEngine::new().expect("engine")).await;
+    let (st, _) = node
+        .send(
+            "PUT",
+            "/perc_q",
+            r#"{"settings":{"number_of_shards":1,"number_of_replicas":0},"mappings":{"properties":{"pq":{"type":"percolator"},"t":{"type":"text"},"n":{"type":"integer"}}}}"#,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = node
+        .send(
+            "PUT",
+            "/perc_q/_doc/q0?refresh=true",
+            r#"{"pq":{"match":{"t":"red"}}}"#,
+        )
+        .await;
+    assert!(st == StatusCode::OK || st == StatusCode::CREATED);
+    let (st, _) = node
+        .send(
+            "PUT",
+            "/perc_q/_doc/q1?refresh=true",
+            r#"{"pq":{"range":{"n":{"gte":10}}}}"#,
+        )
+        .await;
+    assert!(st == StatusCode::OK || st == StatusCode::CREATED);
+    let (st, _) = node
+        .send(
+            "PUT",
+            "/perc_q/_doc/q2?refresh=true",
+            r#"{"pq":{"match":{"t":"blue"}}}"#,
+        )
+        .await;
+    assert!(st == StatusCode::OK || st == StatusCode::CREATED);
+
+    // Single document + highlight + stored_fields: _none_
+    let (st, body) = node
+        .send(
+            "POST",
+            "/perc_q/_search",
+            r#"{"stored_fields":"_none_","query":{"percolate":{"field":"pq","document":{"t":"red fox","n":25}}},"highlight":{"fields":{"t":{}}},"sort":[{"_id":"asc"}]}"#,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let hits = body["hits"]["hits"].as_array().expect("hits");
+    assert_eq!(hits.len(), 2, "{body}");
+    assert!(hits[0].get("_id").is_none(), "{body}");
+    assert_eq!(
+        hits[0]["fields"]["_percolator_document_slot"],
+        serde_json::json!([0])
+    );
+    assert_eq!(
+        hits[0]["highlight"]["t"],
+        serde_json::json!(["<em>red</em> fox"])
+    );
+    assert!(hits[1].get("_id").is_none(), "{body}");
+    assert_eq!(
+        hits[1]["fields"]["_percolator_document_slot"],
+        serde_json::json!([0])
+    );
+    assert!(hits[1].get("highlight").is_none(), "{hits:?}");
+
+    // Single-element documents array keeps unprefixed highlight keys.
+    let (st, body) = node
+        .send(
+            "POST",
+            "/perc_q/_search",
+            r#"{"query":{"percolate":{"field":"pq","documents":[{"t":"red fox"}]}},"highlight":{"fields":{"t":{}}}}"#,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["hits"]["hits"][0]["fields"]["_percolator_document_slot"],
+        serde_json::json!([0])
+    );
+    assert_eq!(
+        body["hits"]["hits"][0]["highlight"]["t"],
+        serde_json::json!(["<em>red</em> fox"])
+    );
+
+    // Multiple documents emit all matching slots and slot-prefixed highlights.
+    let (st, body) = node
+        .send(
+            "POST",
+            "/perc_q/_search",
+            r#"{"query":{"percolate":{"field":"pq","documents":[{"t":"blue","n":15},{"t":"red","n":25}]}},"highlight":{"fields":{"t":{}}},"sort":[{"_id":"asc"}]}"#,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let hits = body["hits"]["hits"].as_array().expect("hits");
+    assert_eq!(hits.len(), 3, "{body}");
+    assert_eq!(hits[0]["_id"], "q0");
+    assert_eq!(
+        hits[0]["fields"]["_percolator_document_slot"],
+        serde_json::json!([1])
+    );
+    assert_eq!(
+        hits[0]["highlight"]["1_t"],
+        serde_json::json!(["<em>red</em>"])
+    );
+    assert_eq!(hits[1]["_id"], "q1");
+    assert_eq!(
+        hits[1]["fields"]["_percolator_document_slot"],
+        serde_json::json!([0, 1])
+    );
+    assert!(hits[1].get("highlight").is_none(), "{hits:?}");
+    assert_eq!(hits[2]["_id"], "q2");
+    assert_eq!(
+        hits[2]["fields"]["_percolator_document_slot"],
+        serde_json::json!([0])
+    );
+    assert_eq!(
+        hits[2]["highlight"]["0_t"],
+        serde_json::json!(["<em>blue</em>"])
+    );
+
+    // Multiple percolate clauses suffix the slot field with the field name (or explicit name).
+    let (st, body) = node
+        .send(
+            "POST",
+            "/perc_q/_search",
+            r#"{"query":{"bool":{"must":[{"percolate":{"field":"pq","document":{"t":"red"}}}],"filter":[{"percolate":{"field":"pq","document":{"t":"red","n":25}}}]}},"sort":[{"_id":"asc"}]}"#,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let hits = body["hits"]["hits"].as_array().expect("hits");
+    assert_eq!(hits.len(), 1, "{body}");
+    assert_eq!(hits[0]["_id"], "q0");
+    assert_eq!(
+        hits[0]["fields"]["_percolator_document_slot_pq"],
+        serde_json::json!([0, 0])
+    );
+}

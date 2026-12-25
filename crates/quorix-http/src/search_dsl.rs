@@ -82,8 +82,12 @@ pub struct ParsedSearch {
     pub(crate) range_checks: Vec<crate::range_strict::RangeCheck>,
     /// Parsed `ext.ltr_log.log_specs` entries.
     pub(crate) ltr_log_specs: Vec<crate::ltr_sltr::HttpLtrLogSpec>,
+    /// Whether `ext.semantic_highlighting_batch: true` was specified on the search request.
+    pub(crate) semantic_highlighting_batch: bool,
     /// Resolved `sltr` queries parsed for this request.
     pub(crate) sltr_queries: Vec<quorix_query::sltr::SltrQuery>,
+    /// Matched document slots of any `percolate` clauses rewritten on this node.
+    pub(crate) percolate: Option<std::sync::Arc<crate::percolate_body::PercolateMatches>>,
 }
 
 /// Top-level `collapse` clause.
@@ -93,6 +97,8 @@ pub struct CollapseSpec {
     pub field: String,
     /// Searches that expand every group, by the name they get in the response.
     pub inner_hits: Vec<(String, ParsedSearch)>,
+    /// Optional concurrency cap for group expansion searches (`max_concurrent_group_searches`).
+    pub max_concurrent_group_searches: Option<usize>,
 }
 
 /// Result of parsing a `_count` request.
@@ -855,6 +861,7 @@ fn parse_collapse_value(
     };
     let mut field = None;
     let mut inner_hits = Vec::new();
+    let mut max_concurrent_group_searches = None;
     for entry in obj.iter() {
         match (entry.key, &entry.value) {
             ("field", ArenaValue::Str("")) => {
@@ -875,7 +882,32 @@ fn parse_collapse_value(
                 }
             }
             ("inner_hits", item) => inner_hits.push(parse_group_hits(item, max_clause_count)?),
-            ("max_concurrent_group_searches", ArenaValue::Number(_)) => {}
+            ("max_concurrent_group_searches", ArenaValue::Number(num)) => {
+                let raw = num.as_raw_str();
+                let parsed = raw.parse::<i64>().map_err(|_| QuorixError::Parsing {
+                    reason: "[collapse] failed to parse field [max_concurrent_group_searches]"
+                        .to_owned(),
+                    line: None,
+                    col: None,
+                    caused_by: Some(Box::new(quorix_common::CausedBy::new(
+                        "illegal_argument_exception",
+                        format!("For input string: \"{raw}\""),
+                    ))),
+                })?;
+                if parsed <= 0 {
+                    return Err(QuorixError::Parsing {
+                        reason: "[collapse] failed to parse field [max_concurrent_group_searches]"
+                            .to_owned(),
+                        line: None,
+                        col: None,
+                        caused_by: Some(Box::new(quorix_common::CausedBy::new(
+                            "illegal_argument_exception",
+                            "maxConcurrentGroupRequests` must be positive",
+                        ))),
+                    });
+                }
+                max_concurrent_group_searches = Some(usize::try_from(parsed).unwrap_or(usize::MAX));
+            }
             ("field" | "max_concurrent_group_searches", _) => {
                 return Err(parse_err(format!(
                     "[collapse] {} doesn't support values of this type",
@@ -890,6 +922,7 @@ fn parse_collapse_value(
     Ok(CollapseSpec {
         field: field.ok_or_else(|| parse_err("[collapse] requires [field]"))?,
         inner_hits,
+        max_concurrent_group_searches,
     })
 }
 
@@ -1491,6 +1524,8 @@ pub fn parse_search_request_with_limit(
     let mut fetch_fields: Vec<crate::fetch_fields::FieldAndFormat> = Vec::new();
     let mut terminate_after: Option<u64> = None;
     let mut ltr_log_specs: Vec<crate::ltr_sltr::HttpLtrLogSpec> = Vec::new();
+    let mut semantic_highlighting_batch = false;
+    let mut rerank_ext_json: Option<String> = None;
     let mut suggest: Option<quorix_search::SuggestRequest> = None;
     let mut total_in_body = false;
     let mut timeout_in_body = false;
@@ -1518,6 +1553,8 @@ pub fn parse_search_request_with_limit(
             &mut fetch_fields,
             &mut terminate_after,
             &mut ltr_log_specs,
+            &mut semantic_highlighting_batch,
+            &mut rerank_ext_json,
         )?;
         // `search_after` needs final `sort` specs; reparse its slot with the resolved sort.
         if let Some(ArenaValue::Array(items)) = doc.root.get("search_after") {
@@ -1676,6 +1713,11 @@ pub fn parse_search_request_with_limit(
     if has_query {
         crate::inner_hits_check::check(&request.query, max_clause_count)?;
     }
+    if let Some(ext_json) = rerank_ext_json {
+        request.pipeline_source.rerank_ext_json = Some(ext_json);
+        request.pipeline_source.search_source_json =
+            Some(String::from_utf8_lossy(trimmed).into_owned());
+    }
     let timeout_off =
         request.timeout.is_none() && (timeout_in_body || params.contains_key("timeout"));
     Ok(ParsedSearch {
@@ -1702,7 +1744,9 @@ pub fn parse_search_request_with_limit(
         suggest_only,
         range_checks,
         ltr_log_specs,
+        semantic_highlighting_batch,
         sltr_queries: quorix_query::sltr::parsed(),
+        percolate: None,
     })
 }
 
@@ -1823,6 +1867,8 @@ fn apply_body(
     fetch_fields: &mut Vec<crate::fetch_fields::FieldAndFormat>,
     terminate_after: &mut Option<u64>,
     ltr_log_specs: &mut Vec<crate::ltr_sltr::HttpLtrLogSpec>,
+    semantic_highlighting_batch: &mut bool,
+    rerank_ext_json: &mut Option<String>,
 ) -> QuorixResult<()> {
     for field in root.iter() {
         let key = field.key;
@@ -1917,6 +1963,30 @@ fn apply_body(
                 for entry in obj.iter() {
                     if entry.key == "ltr_log" {
                         *ltr_log_specs = crate::ltr_sltr::parse_ltr_log_ext(&entry.value)?;
+                    } else if entry.key == "semantic_highlighting_batch" {
+                        *semantic_highlighting_batch = match &entry.value {
+                            ArenaValue::Bool(b) => *b,
+                            ArenaValue::Str(s) => s.eq_ignore_ascii_case("true"),
+                            other => {
+                                return Err(parse_err(format!(
+                                    "ext.semantic_highlighting_batch must be a boolean, got token [{}]",
+                                    match other {
+                                        ArenaValue::Object(_) => "START_OBJECT",
+                                        ArenaValue::Array(_) => "START_ARRAY",
+                                        ArenaValue::Number(_) => "VALUE_NUMBER_INT",
+                                        ArenaValue::Null => "VALUE_NULL",
+                                        _ => "UNKNOWN",
+                                    }
+                                )));
+                            }
+                        };
+                    } else if entry.key == "rerank" {
+                        let ArenaValue::Object(_) = entry.value else {
+                            return Err(parse_err("[rerank] must be an object"));
+                        };
+                        let mut buf = Vec::with_capacity(64);
+                        write_arena_value(&mut buf, &entry.value);
+                        *rerank_ext_json = Some(String::from_utf8_lossy(&buf).into_owned());
                     } else {
                         return Err(parse_err(format!(
                             "Unknown search_ext_builder name [{}]",

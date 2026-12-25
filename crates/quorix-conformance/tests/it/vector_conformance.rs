@@ -497,7 +497,7 @@ async fn search_pipeline_crud_and_neural_validation_smoke() {
     let ulid = SegmentUlid::from_bytes([0x12; 16]);
     assert!(qvec_filename(ulid).ends_with(".qvec"));
 
-    // Verify neural query fails closed with HTTP 400 when no embedding provider is configured.
+    // A neural query without a model is refused as in OpenSearch.
     send_json_ok(
         &client,
         "PUT",
@@ -512,7 +512,7 @@ async fn search_pipeline_crud_and_neural_validation_smoke() {
         })),
     )
     .await;
-    let (status, _) = send_json(
+    let (status, body) = send_json(
         &client,
         "POST",
         "/neural_smoke/_search",
@@ -521,7 +521,11 @@ async fn search_pipeline_crud_and_neural_validation_smoke() {
         })),
     )
     .await;
-    assert_eq!(status, 400, "neural query without provider must return 400");
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(
+        body["error"]["reason"],
+        "Invalid neural query: model_id must be provided."
+    );
 
     // Verify search_pipeline GET / DELETE CRUD round-trip.
     send_json_ok(

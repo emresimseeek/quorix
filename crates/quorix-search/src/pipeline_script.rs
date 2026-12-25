@@ -21,6 +21,11 @@ pub struct PipelineSource {
     pub extras: BTreeMap<String, ScriptValue>,
     /// State request processors leave for response processors.
     pub request_context: BTreeMap<String, ScriptValue>,
+    /// Raw JSON object of `ext.rerank` when present on the search request.
+    pub rerank_ext_json: Option<String>,
+    /// Raw JSON of the search request body (populated when `ext.rerank` is present, for
+    /// `query_text_path` resolution).
+    pub search_source_json: Option<String>,
 }
 
 impl PipelineSource {

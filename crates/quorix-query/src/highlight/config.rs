@@ -54,20 +54,68 @@ pub enum HighlightType {
     Fvh,
     /// Plain highlighter (on-the-fly re-analysis + linear/sentence fragmenter).
     Plain,
+    /// Semantic highlighter (remote sentence-highlighting model returning span offsets).
+    Semantic,
 }
 
 impl HighlightType {
-    /// Parses an OpenSearch highlighter type string (`"unified"`, `"fvh"`, `"plain"`).
+    /// Parses an OpenSearch highlighter type string (`"unified"`, `"fvh"`, `"plain"`, `"semantic"`).
     pub fn parse(s: &str) -> QuorixResult<Self> {
         match s {
             "unified" => Ok(Self::Unified),
             "fvh" => Ok(Self::Fvh),
             "plain" => Ok(Self::Plain),
+            "semantic" => Ok(Self::Semantic),
             other => Err(QuorixError::IllegalArgument {
                 reason: format!(
-                    "unsupported highlighter type [{other}]; expected one of [unified, fvh, plain]"
+                    "unsupported highlighter type [{other}]; expected one of [unified, fvh, plain, semantic]"
                 ),
             }),
+        }
+    }
+}
+
+/// Value of `options.model_id` for the `semantic` highlighter, preserving invalid types for
+/// OpenSearch 3.10.1 error parity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SemanticModelId {
+    /// String `model_id` (an empty string is treated as missing).
+    Text(String),
+    /// Non-string value carrying its OpenSearch Java simple type name (e.g. `"Integer"`).
+    NonString(String),
+}
+
+/// Options block (`highlight.options` / `highlight.fields.<f>.options`) used by the `semantic`
+/// highlighter.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SemanticHighlightOptions {
+    /// Model ID (`options.model_id`).
+    pub model_id: Option<SemanticModelId>,
+    /// Explicit batch inference opt-in (`options.batch_inference`, bool or `"true"`/`"false"`).
+    pub batch_inference: Option<bool>,
+    /// Maximum rows sent per model inference call (`options.max_inference_batch_size`).
+    pub max_inference_batch_size: Option<i64>,
+    /// Optional encoder override (`options.encoder`, e.g. `"html"`).
+    pub encoder: Option<String>,
+    /// Optional snippet length when no sentences match (`options.no_match_size`).
+    pub no_match_size: Option<i64>,
+}
+
+impl SemanticHighlightOptions {
+    /// Overlays field-level options onto global options (field values win).
+    #[must_use]
+    pub fn overlaid(&self, field: Option<&Self>) -> Self {
+        let Some(field) = field else {
+            return self.clone();
+        };
+        Self {
+            model_id: field.model_id.clone().or_else(|| self.model_id.clone()),
+            batch_inference: field.batch_inference.or(self.batch_inference),
+            max_inference_batch_size: field
+                .max_inference_batch_size
+                .or(self.max_inference_batch_size),
+            encoder: field.encoder.clone().or_else(|| self.encoder.clone()),
+            no_match_size: field.no_match_size.or(self.no_match_size),
         }
     }
 }
@@ -201,6 +249,8 @@ pub struct HighlightFieldConfig {
     pub invalid_max_analyzer_offset: Option<i64>,
     /// Options of the `fvh` highlighter.
     pub fvh: FvhOptions,
+    /// Options of the `semantic` highlighter (`fields.<f>.options`).
+    pub options: SemanticHighlightOptions,
 }
 
 /// Top-level OpenSearch 3.10.1 `highlight` request configuration.
@@ -238,6 +288,8 @@ pub struct HighlightRequest {
     pub fvh: FvhOptions,
     /// Whether the text is escaped for HTML (`encoder: html`).
     pub html: bool,
+    /// Global options of the `semantic` highlighter (`highlight.options`).
+    pub options: SemanticHighlightOptions,
     /// Per-field highlight overrides keyed by field name.
     pub fields: BTreeMap<String, HighlightFieldConfig>,
 }
@@ -261,6 +313,7 @@ impl Default for HighlightRequest {
             invalid_max_analyzer_offset: None,
             fvh: FvhOptions::default(),
             html: false,
+            options: SemanticHighlightOptions::default(),
             fields: BTreeMap::new(),
         }
     }
@@ -301,6 +354,8 @@ pub struct ResolvedHighlightConfig<'a> {
     pub fvh: FvhOptions,
     /// Whether the text is escaped for HTML.
     pub html: bool,
+    /// Merged `semantic` highlighter options.
+    pub options: SemanticHighlightOptions,
 }
 
 impl FvhOptions {
@@ -323,6 +378,14 @@ impl FvhOptions {
 }
 
 impl HighlightRequest {
+    /// Returns `true` when at least one configured field resolves to [`HighlightType::Semantic`].
+    #[must_use]
+    pub fn has_semantic(&self) -> bool {
+        self.fields
+            .values()
+            .any(|f| f.highlight_type.unwrap_or(self.highlight_type) == HighlightType::Semantic)
+    }
+
     /// Resolves effective highlight settings for `field`, overlaying any per-field overrides.
     #[must_use]
     pub fn resolve_for_field<'a>(&'a self, field: &str) -> ResolvedHighlightConfig<'a> {
@@ -369,6 +432,7 @@ impl HighlightRequest {
                 .or(self.max_analyzer_offset),
             fvh: self.fvh.overlaid(ov.map(|o| &o.fvh)),
             html: self.html,
+            options: self.options.overlaid(ov.map(|o| &o.options)),
         }
     }
 }
@@ -683,6 +747,129 @@ impl<'a> HighlightParser<'a> {
         Err(self.err("unterminated JSON container"))
     }
 
+    fn parse_semantic_options(&mut self) -> QuorixResult<SemanticHighlightOptions> {
+        let mut opts = SemanticHighlightOptions::default();
+        match self.skip_ws() {
+            Some(b'n') => {
+                if self.input[self.pos..].starts_with(b"null") {
+                    self.pos += 4;
+                    return Ok(opts);
+                }
+                return Err(self.err("expected object or null for [options]"));
+            }
+            Some(b'{') => self.pos += 1,
+            _ => return Err(self.err("expected object or null for [options]")),
+        }
+        if self.skip_ws() == Some(b'}') {
+            self.pos += 1;
+            return Ok(opts);
+        }
+        loop {
+            let key = self.parse_string()?;
+            self.expect_byte(b':')?;
+            match key.as_str() {
+                "model_id" => opts.model_id = self.parse_model_id_option()?,
+                "batch_inference" => {
+                    opts.batch_inference = match self.skip_ws() {
+                        Some(b't' | b'f') => Some(self.parse_bool()?),
+                        Some(b'"') => Some(self.parse_string()?.eq_ignore_ascii_case("true")),
+                        Some(_) => {
+                            self.skip_json_value()?;
+                            None
+                        }
+                        None => return Err(self.err("unexpected EOF in options.batch_inference")),
+                    };
+                }
+                "max_inference_batch_size" => {
+                    opts.max_inference_batch_size = self.parse_optional_i64_option()?;
+                }
+                "no_match_size" => {
+                    opts.no_match_size = self.parse_optional_i64_option()?;
+                }
+                "encoder" => {
+                    opts.encoder = match self.skip_ws() {
+                        Some(b'"') => Some(self.parse_string()?),
+                        Some(_) => {
+                            self.skip_json_value()?;
+                            None
+                        }
+                        None => return Err(self.err("unexpected EOF in options.encoder")),
+                    };
+                }
+                _ => self.skip_json_value()?,
+            }
+            match self.skip_ws() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(opts);
+                }
+                _ => return Err(self.err("expected ',' or '}' in highlight options")),
+            }
+        }
+    }
+
+    fn parse_model_id_option(&mut self) -> QuorixResult<Option<SemanticModelId>> {
+        match self.skip_ws() {
+            Some(b'"') => Ok(Some(SemanticModelId::Text(self.parse_string()?))),
+            Some(b'n') => {
+                if self.input[self.pos..].starts_with(b"null") {
+                    self.pos += 4;
+                    Ok(None)
+                } else {
+                    self.skip_json_value()?;
+                    Ok(Some(SemanticModelId::NonString("Object".to_owned())))
+                }
+            }
+            Some(b't' | b'f') => {
+                let _ = self.parse_bool()?;
+                Ok(Some(SemanticModelId::NonString("Boolean".to_owned())))
+            }
+            Some(b'[') => {
+                self.skip_balanced(b'[', b']')?;
+                Ok(Some(SemanticModelId::NonString("ArrayList".to_owned())))
+            }
+            Some(b'{') => {
+                self.skip_balanced(b'{', b'}')?;
+                Ok(Some(SemanticModelId::NonString("LinkedHashMap".to_owned())))
+            }
+            Some(_) => {
+                let slice = self.capture_json_value_slice()?;
+                let s = std::str::from_utf8(slice).unwrap_or("");
+                let java_type = if s.contains('.') || s.contains('e') || s.contains('E') {
+                    "Double"
+                } else if s.parse::<i32>().is_ok() {
+                    "Integer"
+                } else {
+                    "Long"
+                };
+                Ok(Some(SemanticModelId::NonString(java_type.to_owned())))
+            }
+            None => Err(self.err("unexpected EOF in options.model_id")),
+        }
+    }
+
+    fn parse_optional_i64_option(&mut self) -> QuorixResult<Option<i64>> {
+        match self.skip_ws() {
+            Some(b'"') => Ok(self.parse_string()?.parse::<i64>().ok()),
+            Some(b'-' | b'0'..=b'9') => {
+                let slice = self.capture_json_value_slice()?;
+                let s = std::str::from_utf8(slice).unwrap_or("");
+                Ok(s.parse::<i64>().ok().or_else(|| {
+                    s.parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite())
+                        .map(|v| v as i64)
+                }))
+            }
+            Some(_) => {
+                self.skip_json_value()?;
+                Ok(None)
+            }
+            None => Err(self.err("unexpected EOF in highlight options integer")),
+        }
+    }
+
     fn parse_root(&mut self) -> QuorixResult<HighlightRequest> {
         let mut req = HighlightRequest::default();
         self.expect_byte(b'{')?;
@@ -722,6 +909,7 @@ impl<'a> HighlightParser<'a> {
                 "boundary_chars" => req.fvh.boundary_chars = Some(self.parse_string()?),
                 "boundary_max_scan" => req.fvh.boundary_max_scan = Some(self.parse_i64()?),
                 "phrase_limit" => req.fvh.phrase_limit = Some(self.parse_i64()?),
+                "options" => req.options = self.parse_semantic_options()?,
                 other if IGNORED_OPTIONS.contains(&other) => self.skip_json_value()?,
                 other => return Err(self.err(format!("unknown field [{other}]"))),
             }
@@ -819,6 +1007,7 @@ impl<'a> HighlightParser<'a> {
                 "boundary_chars" => cfg.fvh.boundary_chars = Some(self.parse_string()?),
                 "boundary_max_scan" => cfg.fvh.boundary_max_scan = Some(self.parse_i64()?),
                 "phrase_limit" => cfg.fvh.phrase_limit = Some(self.parse_i64()?),
+                "options" => cfg.options = self.parse_semantic_options()?,
                 other if IGNORED_OPTIONS.contains(&other) => self.skip_json_value()?,
                 other => return Err(self.err(format!("unknown field [{other}]"))),
             }
@@ -839,7 +1028,6 @@ const IGNORED_OPTIONS: &[&str] = &[
     "highlight_filter",
     "boundary_scanner_locale",
     "force_source",
-    "options",
 ];
 
 #[cfg(test)]

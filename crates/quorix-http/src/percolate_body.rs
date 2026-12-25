@@ -80,24 +80,152 @@ fn at_path<'a>(source: &'a Value, path: &str) -> Option<&'a Value> {
     None
 }
 
+/// Matched stored queries and document slots of one `percolate` clause.
+#[derive(Debug)]
+pub(crate) struct PercolateClauseMatches {
+    /// Hit `fields` key (`"_percolator_document_slot"` or `"_percolator_document_slot_{name}"`).
+    pub slot_field: String,
+    /// `true` when the clause carried a single document (highlight keys stay unprefixed).
+    pub single_doc: bool,
+    /// Raw JSON bytes of each percolated document when highlighting is requested.
+    pub documents: Vec<Vec<u8>>,
+    /// Matched `(index, id)` -> `(sorted 0-based document slots, optional parsed query)`.
+    pub hits: BTreeMap<(String, String), (Vec<usize>, Option<Query>)>,
+}
+
+/// Matched slots across every `percolate` clause in one search body.
+#[derive(Debug, Default)]
+pub(crate) struct PercolateMatches {
+    /// One entry per `percolate` clause encountered during rewriting.
+    pub clauses: Vec<PercolateClauseMatches>,
+}
+
+impl PercolateMatches {
+    /// Appends `_percolator_document_slot` entries for `hit` into `hit.fields`.
+    pub(crate) fn apply_fields(&self, hit: &mut quorix_search::SearchHitDocument) {
+        for clause in &self.clauses {
+            let key = (hit.index.clone(), hit.id.clone());
+            if let Some((slots, _)) = clause.hits.get(&key) {
+                let values = hit.fields.entry(clause.slot_field.clone()).or_default();
+                for &slot in slots {
+                    values.push(quorix_search::FieldValue::I64(slot as i64));
+                }
+            }
+        }
+    }
+
+    /// Computes percolate document highlights for `hits` against their matched stored queries.
+    pub(crate) fn compute_highlights(
+        &self,
+        engine: &SingleNodeEngine,
+        request: &quorix_query::HighlightRequest,
+        hits: &[quorix_search::SearchHitDocument],
+        sec: &SecurityContext,
+    ) -> QuorixResult<Vec<Option<Map<String, Value>>>> {
+        let mut out = Vec::with_capacity(hits.len());
+        for hit in hits {
+            let analyzers = engine.analyzers_for_index(&hit.index);
+            let ctx = quorix_query::HighlightContext::without_segment(&analyzers, sec);
+            let mut merged = Map::new();
+            let key = (hit.index.clone(), hit.id.clone());
+            for clause in &self.clauses {
+                let Some((slots, Some(query))) = clause.hits.get(&key) else {
+                    continue;
+                };
+                for &slot in slots {
+                    let Some(bytes) = clause.documents.get(slot) else {
+                        continue;
+                    };
+                    let Ok(source) = serde_json::from_slice::<Value>(bytes) else {
+                        continue;
+                    };
+                    let mut extracted: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                    for field in request.fields.keys() {
+                        if let Some(value) = at_path(&source, field) {
+                            let mut texts = Vec::new();
+                            collect_highlight_strings(value, &mut texts);
+                            if !texts.is_empty() {
+                                extracted.insert(field.clone(), texts);
+                            }
+                        }
+                    }
+                    if extracted.is_empty() {
+                        continue;
+                    }
+                    let field_values = |field: &str| -> Option<Vec<&str>> {
+                        extracted
+                            .get(field)
+                            .map(|vals| vals.iter().map(String::as_str).collect())
+                    };
+                    let result = quorix_query::highlight_document_values(
+                        field_values,
+                        query,
+                        request,
+                        &ctx,
+                    )?;
+                    for (field, frags) in result.fields {
+                        let out_key = if clause.single_doc {
+                            field
+                        } else {
+                            format!("{slot}_{field}")
+                        };
+                        merged.insert(out_key, serde_json::json!(frags));
+                    }
+                }
+            }
+            if merged.is_empty() {
+                out.push(None);
+            } else {
+                let mut extra = Map::new();
+                extra.insert("highlight".to_owned(), Value::Object(merged));
+                out.push(Some(extra));
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn collect_highlight_strings(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(text) => out.push(text.clone()),
+        Value::Number(n) => out.push(n.to_string()),
+        Value::Bool(b) => out.push(b.to_string()),
+        Value::Array(items) => {
+            for item in items {
+                collect_highlight_strings(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 impl SingleNodeEngine {
-    /// Replaces each `percolate` query of `body`. `None` when the body holds none.
+    /// Replaces each `percolate` query of `body` and returns the matched slots. `None` when the
+    /// body holds no `percolate` clause.
     pub(crate) fn resolve_percolate_in_body(
         &self,
         targets: &[String],
         body: &[u8],
         sec: &SecurityContext,
-    ) -> QuorixResult<Option<Vec<u8>>> {
+    ) -> QuorixResult<Option<(Vec<u8>, PercolateMatches)>> {
         if !body.windows(11).any(|w| w == b"\"percolate\"") {
             return Ok(None);
         }
         let Ok(mut doc) = serde_json::from_slice::<Value>(body) else {
             return Ok(None);
         };
-        if !self.walk_percolate(targets, &mut doc, sec, 0)? {
+        let want_highlight = doc.get("highlight").is_some_and(Value::is_object);
+        let mut matches = PercolateMatches::default();
+        if !self.walk_percolate(targets, &mut doc, sec, 0, want_highlight, &mut matches)? {
             return Ok(None);
         }
-        Ok(serde_json::to_vec(&doc).ok())
+        if matches.clauses.len() == 1 {
+            matches.clauses[0].slot_field = "_percolator_document_slot".to_owned();
+        }
+        let Some(bytes) = serde_json::to_vec(&doc).ok() else {
+            return Ok(None);
+        };
+        Ok(Some((bytes, matches)))
     }
 
     fn walk_percolate(
@@ -106,6 +234,8 @@ impl SingleNodeEngine {
         value: &mut Value,
         sec: &SecurityContext,
         depth: usize,
+        want_highlight: bool,
+        matches: &mut PercolateMatches,
     ) -> QuorixResult<bool> {
         if depth > MAX_DEPTH {
             return Ok(false);
@@ -114,20 +244,36 @@ impl SingleNodeEngine {
         match value {
             Value::Array(items) => {
                 for item in items {
-                    changed |= self.walk_percolate(targets, item, sec, depth + 1)?;
+                    changed |= self.walk_percolate(
+                        targets,
+                        item,
+                        sec,
+                        depth + 1,
+                        want_highlight,
+                        matches,
+                    )?;
                 }
             }
             Value::Object(map) => {
                 if let Some(Value::Object(spec)) = map.get("percolate")
                     && spec.get("field").is_some_and(Value::is_string)
                 {
-                    let replacement = self.percolate_clause(targets, spec, sec)?;
+                    let (replacement, clause_matches) =
+                        self.percolate_clause(targets, spec, sec, want_highlight)?;
+                    matches.clauses.push(clause_matches);
                     map.remove("percolate");
                     map.extend(replacement);
                     return Ok(true);
                 }
                 for child in map.values_mut() {
-                    changed |= self.walk_percolate(targets, child, sec, depth + 1)?;
+                    changed |= self.walk_percolate(
+                        targets,
+                        child,
+                        sec,
+                        depth + 1,
+                        want_highlight,
+                        matches,
+                    )?;
                 }
             }
             _ => {}
@@ -183,23 +329,28 @@ impl SingleNodeEngine {
         Ok(out)
     }
 
-    /// The query that stands in for one `percolate` clause.
+    /// The query that stands in for one `percolate` clause and its matched document slots.
     fn percolate_clause(
         &self,
         targets: &[String],
         spec: &Map<String, Value>,
         sec: &SecurityContext,
-    ) -> QuorixResult<Map<String, Value>> {
+        want_highlight: bool,
+    ) -> QuorixResult<(Map<String, Value>, PercolateClauseMatches)> {
         let field = spec
             .get("field")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        let suffix = spec.get("name").and_then(Value::as_str).unwrap_or(field);
         let documents = self.percolate_documents(spec, sec)?;
+        let single_doc = documents.len() == 1;
         let mut parsed = Vec::with_capacity(documents.len());
         for bytes in &documents {
             parsed.push(PercolatorDocument::from_json_bytes(bytes)?);
         }
         let mut clauses: Vec<Value> = Vec::new();
+        let mut clause_hits: BTreeMap<(String, String), (Vec<usize>, Option<Query>)> =
+            BTreeMap::new();
         let mut found_field = false;
         for index in targets {
             let Ok(shard) = self.shard(index) else {
@@ -240,6 +391,7 @@ impl SingleNodeEngine {
                     "index [{index}] holds more than [{MAX_STORED_QUERIES}] stored queries"
                 )));
             }
+            let mut stored_queries: BTreeMap<String, Query> = BTreeMap::new();
             for hit in &found.response.hits {
                 let Some(source) = hit
                     .source
@@ -253,14 +405,30 @@ impl SingleNodeEngine {
                 };
                 // A stored query that cannot be read matches nothing.
                 if let Ok(query) = quorix_query::parse_query_dsl(&query.to_string()) {
+                    if want_highlight {
+                        stored_queries.insert(hit.id.clone(), query.clone());
+                    }
                     stored.register(PercolatedQuery::new(hit.id.clone(), query), &analyzers)?;
                 }
             }
             let mut best: BTreeMap<String, f32> = BTreeMap::new();
-            for document in &parsed {
+            for (slot, document) in parsed.iter().enumerate() {
                 for matched in stored.percolate(document, &analyzers, sec)? {
-                    let score = best.entry(matched.id).or_insert(matched.score);
+                    let score = best.entry(matched.id.clone()).or_insert(matched.score);
                     *score = score.max(matched.score);
+                    let entry = clause_hits
+                        .entry((index.clone(), matched.id.clone()))
+                        .or_insert_with(|| {
+                            (
+                                Vec::new(),
+                                want_highlight
+                                    .then(|| stored_queries.get(&matched.id).cloned())
+                                    .flatten(),
+                            )
+                        });
+                    if entry.0.last().copied() != Some(slot) {
+                        entry.0.push(slot);
+                    }
                 }
             }
             // Matches that share a score travel in one clause.
@@ -293,7 +461,19 @@ impl SingleNodeEngine {
                 json!({"should": clauses, "minimum_should_match": 1}),
             );
         }
-        Ok(out)
+        Ok((
+            out,
+            PercolateClauseMatches {
+                slot_field: format!("_percolator_document_slot_{suffix}"),
+                single_doc,
+                documents: if want_highlight {
+                    documents
+                } else {
+                    Vec::new()
+                },
+                hits: clause_hits,
+            },
+        ))
     }
 }
 

@@ -1260,6 +1260,20 @@ impl IsmEngine {
     /// `_explain` in the format of OpenSearch for the indices matching `pattern` (comma
     /// separated names and wildcards; everything that is managed when `None`).
     pub(super) fn native_explain(&self, pattern: Option<&str>) -> JsonValue {
+        self.native_explain_with_options(pattern, false, false)
+            .unwrap_or_else(|_| {
+                let mut root = JsonValue::object();
+                root.insert("total_managed_indices", JsonValue::u64(0));
+                root
+            })
+    }
+
+    pub(crate) fn native_explain_with_options(
+        &self,
+        pattern: Option<&str>,
+        show_policy: bool,
+        validate_action: bool,
+    ) -> Result<JsonValue, String> {
         let st = self.lock_state();
         let patterns: Vec<&str> = pattern
             .map(|p| {
@@ -1285,8 +1299,13 @@ impl IsmEngine {
                             found.push(name);
                         }
                     }
-                } else if !found.iter().any(|n| n == p) {
-                    found.push((*p).to_owned());
+                } else {
+                    if !st.managed.contains_key(*p) && self.backend.metrics(p).is_none() {
+                        return Err("Validation Failed: 1: no documents to get;".to_owned());
+                    }
+                    if !found.iter().any(|n| n == p) {
+                        found.push((*p).to_owned());
+                    }
                 }
             }
             found
@@ -1294,10 +1313,10 @@ impl IsmEngine {
         let mut root = JsonValue::object();
         let mut managed_count = 0u64;
         for name in names {
-            match st.managed.get(&name) {
+            let mut entry = match st.managed.get(&name) {
                 Some(m) => {
                     managed_count += 1;
-                    root.insert(name, self.native_entry(&st, m));
+                    self.native_entry(&st, m, show_policy)
                 }
                 None => {
                     if patterns.is_empty() {
@@ -1313,15 +1332,37 @@ impl IsmEngine {
                         JsonValue::Null,
                     );
                     e.insert("enabled", JsonValue::Null);
-                    root.insert(name, e);
+                    e
                 }
+            };
+            if validate_action {
+                let mut v = JsonValue::object();
+                v.insert(
+                    "validation_message",
+                    JsonValue::string("Starting Validation"),
+                );
+                v.insert("validation_status", JsonValue::string("passed"));
+                entry.insert("validate", v);
             }
+            root.insert(name, entry);
         }
         root.insert("total_managed_indices", JsonValue::u64(managed_count));
-        root
+        Ok(root)
     }
 
-    fn native_entry(&self, st: &EngineState, m: &ManagedIndex) -> JsonValue {
+    pub(crate) fn explain_with_options(
+        &self,
+        index: Option<&str>,
+        show_policy: bool,
+        validate_action: bool,
+    ) -> Result<JsonValue, String> {
+        if self.is_native() {
+            return self.native_explain_with_options(index, show_policy, validate_action);
+        }
+        Ok(self.explain_json(index))
+    }
+
+    fn native_entry(&self, st: &EngineState, m: &ManagedIndex, show_policy: bool) -> JsonValue {
         let rt = &m.rt;
         let mut e = JsonValue::object();
         e.insert(
@@ -1418,6 +1459,9 @@ impl IsmEngine {
                 info.insert("conditions", conditions.clone());
             }
             e.insert("info", info);
+            if show_policy && let Some(policy) = policy {
+                e.insert("policy", policy.to_policy_json());
+            }
         }
         e.insert("enabled", JsonValue::Bool(!rt.disabled));
         e

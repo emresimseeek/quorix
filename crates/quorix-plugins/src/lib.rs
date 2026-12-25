@@ -164,6 +164,7 @@ pub use security_analytics::{
     SigmaRule,
 };
 
+pub use quorix_ml;
 pub use quorix_sql_ppl;
 
 pub use router::{

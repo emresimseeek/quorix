@@ -678,6 +678,7 @@ impl ForwardingHandler {
                 let doc_routing = effective_routing.clone();
                 let src = ctx.body.clone();
                 let ov = override_pipeline.clone();
+                let sec = ctx.security_context.clone();
                 let work = tokio::task::spawn_blocking(move || {
                     engine.shard_run_ingest_pipeline(
                         &idx,
@@ -685,6 +686,7 @@ impl ForwardingHandler {
                         doc_routing.as_deref(),
                         &src,
                         ov.as_deref(),
+                        Some(&sec),
                     )
                 });
                 let ran = match tokio::time::timeout_at(deadline, work).await {
@@ -1020,13 +1022,10 @@ impl ForwardingHandler {
         cursor: Option<IdKind>,
     ) -> Response<FullBytesBody> {
         let group = ctx.matched.route.operation_group;
-        if quorix_http::remote_clusters::has_remote_target(indices.as_deref()) {
-            if group == "create_pit" {
-                return self.run_local(ctx, None).await;
-            }
-            if matches!(group, "search" | "count" | "field_caps") {
-                return self.read_with_remotes(ctx, indices).await;
-            }
+        if quorix_http::remote_clusters::has_remote_target(indices.as_deref())
+            && matches!(group, "search" | "count" | "field_caps" | "create_pit")
+        {
+            return self.read_with_remotes(ctx, indices).await;
         }
         if group == "create_pit"
             && let Some(response) = self.create_pit_across(&ctx, indices.as_deref()).await
@@ -2007,6 +2006,7 @@ impl ForwardingHandler {
             let job_positions: Vec<usize> = pipeline_jobs.iter().map(|(p, ..)| *p).collect();
             let engine = Arc::clone(&self.engine);
             let pipeline_body = raw_body.clone();
+            let pipeline_sec = sec.clone();
             let work = tokio::task::spawn_blocking(move || {
                 let jobs: Vec<quorix_http::engine::RoutedPipelineJob<'_>> = pipeline_jobs
                     .iter()
@@ -2025,7 +2025,7 @@ impl ForwardingHandler {
                         }
                     })
                     .collect();
-                let batch_results = engine.run_ingest_pipeline_batch(&jobs);
+                let batch_results = engine.run_ingest_pipeline_batch(&jobs, Some(&pipeline_sec));
                 pipeline_jobs
                     .into_iter()
                     .zip(batch_results)
@@ -2986,6 +2986,11 @@ fn sweep_search_steps(engine: &Arc<quorix_http::SingleNodeEngine>) {
 }
 
 impl HttpHandler for ForwardingHandler {
+    fn bind_http_security(&self, state: Arc<quorix_http::security_gate::HttpSecurityState>) {
+        self.engine.set_http_security_state(Arc::clone(&state));
+        self.inner.bind_http_security(state);
+    }
+
     fn handle(&self, ctx: HttpRequestContext) -> BoxFuture<'_, Response<FullBytesBody>> {
         Box::pin(self.route(ctx))
     }

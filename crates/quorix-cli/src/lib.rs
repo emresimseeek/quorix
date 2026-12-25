@@ -10,6 +10,7 @@ pub mod http_client;
 pub mod keystore;
 pub mod logging;
 pub mod migrate;
+pub mod ml_kms;
 pub mod node;
 mod recovery_files;
 pub mod split_files;

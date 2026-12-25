@@ -1145,13 +1145,15 @@ impl ForwardingHandler {
         names: &[String],
         body: &[u8],
         deadline: Instant,
+        sec: Option<&quorix_common::SecurityContext>,
     ) -> Result<Option<Vec<u8>>, Failed> {
         let remaining = Arc::new(AtomicUsize::new(MAX_DOC_REFS_PER_REQUEST));
         let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_REF_FETCHES));
-        self.resolve_doc_refs_inner(base, names, body, deadline, remaining, permits)
+        self.resolve_doc_refs_inner(base, names, body, deadline, remaining, permits, sec)
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn resolve_doc_refs_inner(
         &self,
         base: &NodeHttpRequest,
@@ -1160,6 +1162,7 @@ impl ForwardingHandler {
         deadline: Instant,
         remaining: Arc<AtomicUsize>,
         permits: Arc<Semaphore>,
+        sec: Option<&quorix_common::SecurityContext>,
     ) -> Result<Option<Vec<u8>>, Failed> {
         if !may_have_doc_refs(body) {
             return Ok(None);
@@ -1245,6 +1248,7 @@ impl ForwardingHandler {
                     deadline,
                     Arc::clone(&remaining),
                     Arc::clone(&permits),
+                    sec,
                 )
                 .await?;
             fetched.push((slot, item.path, resolved));
@@ -1325,6 +1329,7 @@ impl ForwardingHandler {
         deadline: Instant,
         remaining: Arc<AtomicUsize>,
         permits: Arc<Semaphore>,
+        sec: Option<&quorix_common::SecurityContext>,
     ) -> Result<ResolvedRef, Failed> {
         let wrapped = serde_json::to_vec(&json!({"query": inner_query})).unwrap_or_default();
         let resolved_inner = Box::pin(self.resolve_doc_refs_inner(
@@ -1334,6 +1339,7 @@ impl ForwardingHandler {
             deadline,
             remaining,
             Arc::clone(&permits),
+            sec,
         ))
         .await?;
         let inner_query = match resolved_inner {
@@ -1395,7 +1401,7 @@ impl ForwardingHandler {
                     params: BTreeMap::new(),
                     body: search_body,
                 };
-                match Box::pin(self.search_in_steps(base, &sub, &copies)).await {
+                match Box::pin(self.search_in_steps(base, &sub, &copies, sec)).await {
                     Some(Ok(rendered)) => rendered.response(),
                     Some(Err(err)) => return Err(err),
                     None => {

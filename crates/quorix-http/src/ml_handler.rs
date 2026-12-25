@@ -24,7 +24,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hyper::body::Bytes;
@@ -186,6 +186,8 @@ pub struct MlHttpState {
     agentic_memories: RwLock<BTreeMap<String, Value>>,
     /// Last serialized state known to be durable (rollback target and change detector).
     durable_last: std::sync::Mutex<Option<String>>,
+    /// Set when `import_json` removed at least one legacy plaintext `credential` field.
+    legacy_credential_stripped: AtomicBool,
 }
 
 macro_rules! ml_maps {
@@ -259,6 +261,14 @@ impl MlHttpState {
             memory_containers,
             agentic_memories,
         ) = ml_maps!(parse);
+        let mut connectors: BTreeMap<String, Value> = connectors;
+        // Strip any legacy plaintext `credential` fields from older data directories so they are
+        // never kept in memory, returned over REST, or re-persisted.
+        let stripped = strip_legacy_credentials_from_map(&mut connectors);
+        if stripped {
+            self.legacy_credential_stripped
+                .store(true, Ordering::Release);
+        }
         macro_rules! store {
             ($($field:ident),*) => {$(
                 *self.$field.write().unwrap_or_else(|p| p.into_inner()) = $field;
@@ -282,8 +292,29 @@ impl MlHttpState {
             root.get("seq").and_then(Value::as_u64).unwrap_or(0),
             Ordering::Relaxed,
         );
-        *self.durable_last.lock().unwrap_or_else(|p| p.into_inner()) = Some(raw.to_owned());
+        // Never keep raw legacy plaintext inside `durable_last`.
+        let baseline = if stripped {
+            self.export_json()
+        } else {
+            raw.to_owned()
+        };
+        *self.durable_last.lock().unwrap_or_else(|p| p.into_inner()) = Some(baseline);
         Ok(())
+    }
+
+    /// Consumes and returns whether the last `import_json` stripped a legacy plaintext credential.
+    pub(crate) fn take_legacy_credential_stripped(&self) -> bool {
+        self.legacy_credential_stripped
+            .swap(false, Ordering::AcqRel)
+    }
+
+    /// Returns `true` if any stored connector contains envelope-encrypted credentials.
+    #[must_use]
+    pub fn has_encrypted_connectors(&self) -> bool {
+        self.connectors
+            .read()
+            .ok()
+            .is_some_and(|g| g.values().any(|v| v.get("encrypted_credentials").is_some()))
     }
 
     /// Writes the state through `persist` when it changed since the last durable write; on
@@ -322,6 +353,16 @@ impl MlHttpState {
             .and_then(|g| g.get(model_id).cloned())
     }
 
+    /// Returns a cloned connector record (containing ciphertext envelopes only, never plaintext
+    /// credentials) by `connector_id`.
+    #[must_use]
+    pub(crate) fn get_connector_raw(&self, connector_id: &str) -> Option<Value> {
+        self.connectors
+            .read()
+            .ok()
+            .and_then(|g| g.get(connector_id).cloned())
+    }
+
     fn next_id(&self, prefix: &str) -> String {
         let n = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
         format!("{prefix}-{n:06}")
@@ -343,6 +384,13 @@ fn parse_body(ctx: &HttpRequestContext) -> Value {
 
 fn param<'a>(ctx: &'a HttpRequestContext, name: &str) -> &'a str {
     ctx.matched.param(name).unwrap_or("")
+}
+
+fn query_param<'a>(ctx: &'a HttpRequestContext, name: &str) -> Option<&'a str> {
+    ctx.uri.query()?.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == name).then_some(v)
+    })
 }
 
 fn ok_json_value(status: StatusCode, value: Value) -> QuorixResult<Resp> {
@@ -384,10 +432,10 @@ fn search_hits_envelope(items: Vec<Value>, id_field: &str) -> Value {
 
 fn redact_connector(value: &Value) -> Value {
     let mut cloned = value.clone();
-    if let Some(obj) = cloned.as_object_mut()
-        && obj.contains_key("credential")
-    {
-        obj.insert("credential".to_owned(), json!({}));
+    if let Some(obj) = cloned.as_object_mut() {
+        obj.remove("credential");
+        obj.remove("encrypted_credentials");
+        obj.remove("legacy_credential_dropped");
     }
     cloned
 }
@@ -441,25 +489,67 @@ fn security_context_from_headers(ctx: &HttpRequestContext) -> SecurityContext {
     )
 }
 
-fn is_group_accessible(group: &Value, sec: &SecurityContext) -> bool {
+fn strip_legacy_credentials_from_map(connectors: &mut BTreeMap<String, Value>) -> bool {
+    let mut stripped = false;
+    for conn in connectors.values_mut() {
+        if let Some(obj) = conn.as_object_mut()
+            && obj.remove("credential").is_some()
+        {
+            stripped = true;
+            if !obj.contains_key("encrypted_credentials") {
+                obj.insert("legacy_credential_dropped".to_owned(), json!(true));
+            }
+        }
+    }
+    stripped
+}
+
+/// Strips legacy plaintext `credential` fields from a serialized `ml_state` JSON document.
+/// Returns `Some(sanitized)` only when at least one connector contained a `credential` field.
+#[must_use]
+pub fn strip_legacy_ml_credentials_json(raw: &str) -> Option<String> {
+    let mut root: Value = serde_json::from_str(raw).ok()?;
+    let conns = root.get_mut("connectors")?.as_object_mut()?;
+    let mut stripped = false;
+    for conn in conns.values_mut() {
+        if let Some(obj) = conn.as_object_mut()
+            && obj.remove("credential").is_some()
+        {
+            stripped = true;
+            if !obj.contains_key("encrypted_credentials") {
+                obj.insert("legacy_credential_dropped".to_owned(), json!(true));
+            }
+        }
+    }
+    stripped.then(|| root.to_string())
+}
+
+fn is_ml_admin(sec: &SecurityContext) -> bool {
     let anonymous_unrestricted = sec.principal.username.is_empty()
         && sec.principal.roles.is_empty()
         && sec.is_unrestricted();
-    if anonymous_unrestricted
+    anonymous_unrestricted
         || sec
             .principal
             .roles
             .iter()
             .any(|r| r == "all_access" || r == "superadmin" || r == "ml_full_access")
-    {
+}
+
+fn is_group_accessible(group: &Value, sec: &SecurityContext) -> bool {
+    if is_ml_admin(sec) {
         return true;
     }
     let access = group
         .get("access")
+        .or_else(|| group.get("access_mode"))
         .and_then(Value::as_str)
-        .unwrap_or("public");
+        .unwrap_or("public")
+        .trim()
+        .to_ascii_lowercase();
     let owner = group.get("owner").and_then(Value::as_str).unwrap_or("");
-    match access {
+    match access.as_str() {
+        "public" => true,
         "private" => !sec.principal.username.is_empty() && sec.principal.username == owner,
         "restricted" => {
             if !sec.principal.username.is_empty() && sec.principal.username == owner {
@@ -475,7 +565,159 @@ fn is_group_accessible(group: &Value, sec: &SecurityContext) -> bool {
                 })
                 .unwrap_or(false)
         }
-        _ => true,
+        // Fail closed on unknown access modes.
+        _ => !sec.principal.username.is_empty() && sec.principal.username == owner,
+    }
+}
+
+fn is_connector_accessible(conn: &Value, sec: &SecurityContext) -> bool {
+    is_group_accessible(conn, sec)
+}
+
+fn is_model_accessible(state: &MlHttpState, model: &Value, sec: &SecurityContext) -> bool {
+    if is_ml_admin(sec) {
+        return true;
+    }
+    if let Some(mg_id) = model
+        .get("model_group_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        let group_ok = state
+            .model_groups
+            .read()
+            .ok()
+            .and_then(|g| g.get(mg_id).cloned())
+            .is_some_and(|group| is_group_accessible(&group, sec));
+        if !group_ok {
+            return false;
+        }
+    }
+    if let Some(cid) = model
+        .get("connector_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        && let Some(conn) = state.get_connector_raw(cid)
+        && !is_connector_accessible(&conn, sec)
+    {
+        return false;
+    }
+    true
+}
+
+fn check_cluster_supports_encrypted_credentials(engine: &SingleNodeEngine) -> QuorixResult<()> {
+    let state = engine.metadata_store().current_state();
+    if let Some(old_node) = state
+        .nodes
+        .values()
+        .find(|n| !quorix_common::node_supports_encrypted_ml_credentials(n))
+    {
+        return Err(QuorixError::IllegalState {
+            reason: format!(
+                "Cannot create or update connector credentials while node [{}] does not advertise support for encrypted ML credentials ({}=true)",
+                old_node.id,
+                quorix_common::ML_ENCRYPTED_CREDENTIALS_ATTR
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn is_anonymous_unrestricted(sec: &SecurityContext) -> bool {
+    sec.principal.username.is_empty() && sec.principal.roles.is_empty() && sec.is_unrestricted()
+}
+
+/// Validates and selects the caller identity for ML pipeline execution.
+///
+/// In a clustered node with enforced security, missing or anonymous unrestricted callers are
+/// refused so model-group access control cannot be bypassed on inter-node or forwarded paths.
+pub(crate) fn resolve_ml_caller_security<'a>(
+    engine: &SingleNodeEngine,
+    sec: Option<&'a SecurityContext>,
+) -> QuorixResult<Option<&'a SecurityContext>> {
+    let require_user = engine.cluster().is_clustered() && engine.is_security_enforced();
+    match sec {
+        Some(s) if !is_anonymous_unrestricted(s) => Ok(Some(s)),
+        Some(s) if !require_user => Ok(Some(s)),
+        None if !require_user => Ok(None),
+        _ => Err(QuorixError::Forbidden {
+            reason: "User doesn't have privilege to perform this operation on this model"
+                .to_owned(),
+        }),
+    }
+}
+
+thread_local! {
+    static ML_CALLER_SECURITY: std::cell::RefCell<Option<SecurityContext>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct CallerSecurityGuard(Option<SecurityContext>);
+
+impl Drop for CallerSecurityGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        let _ = ML_CALLER_SECURITY.try_with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+/// Temporarily binds `sec` as the caller identity for synchronous ML inference checks
+/// (`neural` queries, `semantic` fields, and ingest/search processors) on the current thread.
+pub(crate) fn with_ml_caller_security<R>(sec: &SecurityContext, f: impl FnOnce() -> R) -> R {
+    let prev = ML_CALLER_SECURITY.with(|cell| cell.borrow_mut().replace(sec.clone()));
+    let _guard = CallerSecurityGuard(prev);
+    f()
+}
+
+/// Variant of [`with_ml_caller_security`] for write paths where `opts.user` is optional.
+pub(crate) fn with_optional_ml_caller_security<R>(
+    sec: Option<&SecurityContext>,
+    f: impl FnOnce() -> R,
+) -> R {
+    match sec {
+        Some(sec) => with_ml_caller_security(sec, f),
+        None => f(),
+    }
+}
+
+/// Enforces model group (and connector) access control for synchronous inference paths using the
+/// caller bound by [`with_ml_caller_security`], matching OpenSearch `TransportPredictionTaskAction`.
+pub(crate) fn check_model_access_for_inference(
+    state: &MlHttpState,
+    _model_id: &str,
+    model: &Value,
+) -> QuorixResult<()> {
+    let sec = ML_CALLER_SECURITY.with(|cell| cell.borrow().clone());
+    let Some(sec) = sec else {
+        return Ok(());
+    };
+    if is_model_accessible(state, model, &sec) {
+        Ok(())
+    } else {
+        Err(QuorixError::Forbidden {
+            reason: "User doesn't have privilege to perform this operation on this model"
+                .to_owned(),
+        })
+    }
+}
+
+fn check_model_access(
+    state: &MlHttpState,
+    model_id: &str,
+    model: &Value,
+    sec: &SecurityContext,
+) -> QuorixResult<()> {
+    if is_model_accessible(state, model, sec) {
+        Ok(())
+    } else {
+        Err(QuorixError::Forbidden {
+            reason: format!(
+                "User [name={}] cannot access model [{model_id}]",
+                sec.principal.username
+            ),
+        })
     }
 }
 
@@ -559,6 +801,59 @@ fn stats_payload(
     Value::Object(out)
 }
 
+fn is_mutating_ml_op(op: &str) -> bool {
+    !matches!(
+        op,
+        "ml.search_model_group.0"
+            | "ml.search_model_group.1"
+            | "ml.get_model_group.0"
+            | "ml.search_connectors.0"
+            | "ml.search_connectors.1"
+            | "ml.get_connector.0"
+            | "ml.search_models.0"
+            | "ml.search_models.1"
+            | "ml.get_model.0"
+            | "ml.predict.0"
+            | "ml.predict_model.0"
+            | "ml.predict_model_stream.0"
+            | "ml.execute_algorithm.0"
+            | "ml.train_predict.0"
+            | "ml.get_controller.0"
+            | "ml.search_tasks.0"
+            | "ml.search_tasks.1"
+            | "ml.get_task.0"
+            | "ml.get_all_tools.0"
+            | "ml.get_tool.0"
+            | "ml.execute_tool.0"
+            | "ml.search_agents.0"
+            | "ml.search_agents.1"
+            | "ml.get_agent.0"
+            | "ml.get_all_memories.0"
+            | "ml.search_memory.0"
+            | "ml.search_memory.1"
+            | "ml.get_memory.0"
+            | "ml.get_all_messages.0"
+            | "ml.search_message.0"
+            | "ml.search_message.1"
+            | "ml.get_message.0"
+            | "ml.get_message_traces.0"
+            | "ml.search_memory_container.0"
+            | "ml.search_memory_container.1"
+            | "ml.get_memory_container.0"
+            | "ml.search_agentic_memory.0"
+            | "ml.get_agentic_memory.0"
+            | "ml.get_profile.0"
+            | "ml.get_profile_models.0"
+            | "ml.get_profile_models.1"
+            | "ml.get_profile_tasks.0"
+            | "ml.get_profile_tasks.1"
+            | "ml.get_stats.0"
+            | "ml.get_stats.1"
+            | "ml.get_stats.2"
+            | "ml.get_stats.3"
+    )
+}
+
 /// Dispatches any matched `/_plugins/_ml/*` route (`89` OpenSearch 3.10.1 operations).
 ///
 /// Returns `None` when the request is not an `ml.*` route.
@@ -572,12 +867,64 @@ pub fn dispatch_ml(
         return None;
     }
     let result = handle_ml(engine, info, ctx, op);
-    if !matches!(ctx.method.as_str(), "GET" | "HEAD")
+    if result.is_ok()
+        && !matches!(ctx.method.as_str(), "GET" | "HEAD")
+        && is_mutating_ml_op(op)
         && let Err(err) = engine.persist_ml_state()
     {
         return Some(Err(err));
     }
     Some(result)
+}
+
+/// Async variant of [`dispatch_ml`] that awaits remote `_predict` requests directly on the HTTP
+/// task instead of blocking Tokio worker threads with `block_in_place`.
+pub async fn dispatch_ml_async(
+    engine: &SingleNodeEngine,
+    info: &NodeHandshakeInfo,
+    ctx: &HttpRequestContext,
+) -> Option<QuorixResult<Resp>> {
+    let op = ctx.matched.route.operation_id;
+    if !op.starts_with("ml.") {
+        return None;
+    }
+    if matches!(
+        op,
+        "ml.predict.0" | "ml.predict_model.0" | "ml.predict_model_stream.0"
+    ) {
+        let state = engine.ml_state();
+        let sec = security_context_from_headers(ctx);
+        let body = parse_body(ctx);
+        let model_id = param(ctx, "model_id");
+        if let Some(model) = state.get_model(model_id)
+            && let Err(err) = check_model_access(state, model_id, &model, &sec)
+        {
+            return Some(Err(err));
+        }
+        let mut result = match crate::ml_runtime::predict_model_http_async(
+            state,
+            engine.ml_runtime(),
+            model_id,
+            &body,
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(err) => return Some(Err(err)),
+        };
+        if let Some(obj) = result.as_object_mut() {
+            if op == "ml.predict.0" {
+                obj.insert("algorithm".to_owned(), json!(param(ctx, "algorithm_name")));
+            }
+            obj.insert("model_id".to_owned(), json!(model_id));
+            obj.insert("served_by_node".to_owned(), json!(info.name));
+            if op.ends_with("stream.0") {
+                obj.insert("stream".to_owned(), json!(true));
+            }
+        }
+        return Some(ok_json_value(StatusCode::OK, result));
+    }
+    dispatch_ml(engine, info, ctx)
 }
 
 fn handle_ml(
@@ -594,54 +941,63 @@ fn handle_ml(
         // --- Algorithms ---
         "ml.execute_algorithm.0" => {
             let algo = param(ctx, "algorithm_name");
-            ok_json_value(
-                StatusCode::OK,
-                json!({
-                    "algorithm": algo,
-                    "status": "COMPLETED",
-                    "result": body
-                }),
-            )
+            Err(QuorixError::Typed {
+                status: 501,
+                error_type: "not_implemented_exception".to_owned(),
+                reason: format!("ML algorithm execution [{algo}] is not implemented"),
+                caused_by: None,
+            })
         }
         "ml.predict.0" => {
+            let algo = param(ctx, "algorithm_name");
             let model_id = param(ctx, "model_id");
-            Err(quorix_search::model_unavailable_error(model_id))
+            if let Some(model) = state.get_model(model_id) {
+                check_model_access(state, model_id, &model, &sec)?;
+            }
+            let mut result =
+                crate::ml_runtime::predict_model_http(state, engine.ml_runtime(), model_id, &body)?;
+            if let Some(obj) = result.as_object_mut() {
+                obj.insert("algorithm".to_owned(), json!(algo));
+                obj.insert("model_id".to_owned(), json!(model_id));
+                obj.insert("served_by_node".to_owned(), json!(info.name));
+            }
+            ok_json_value(StatusCode::OK, result)
         }
         "ml.train.0" => {
             let algo = param(ctx, "algorithm_name");
-            let (tid, _) = record_task(
-                state,
-                "TRAINING",
-                None,
-                algo,
-                json!({ "status": "COMPLETED" }),
-            );
-            ok_json_value(
-                StatusCode::OK,
-                json!({ "task_id": tid, "status": "COMPLETED", "algorithm": algo }),
-            )
+            Err(QuorixError::Typed {
+                status: 501,
+                error_type: "not_implemented_exception".to_owned(),
+                reason: format!("ML training [{algo}] is not implemented"),
+                caused_by: None,
+            })
         }
         "ml.train_predict.0" => {
             let algo = param(ctx, "algorithm_name");
-            ok_json_value(
-                StatusCode::OK,
-                json!({
-                    "algorithm": algo,
-                    "status": "COMPLETED",
-                    "inference_results": []
-                }),
-            )
+            Err(QuorixError::Typed {
+                status: 501,
+                error_type: "not_implemented_exception".to_owned(),
+                reason: format!("ML train_predict [{algo}] is not implemented"),
+                caused_by: None,
+            })
         }
 
         // --- Model Groups ---
         "ml.register_model_group.0" => {
             let mg_id = state.next_id("mg");
             let now = now_ms();
+            let access = body
+                .get("access_mode")
+                .or_else(|| body.get("access"))
+                .and_then(Value::as_str)
+                .unwrap_or("public")
+                .trim()
+                .to_ascii_lowercase();
             let rec = json!({
                 "model_group_id": mg_id,
                 "name": body.get("name").and_then(Value::as_str).unwrap_or("default-group"),
                 "description": body.get("description").and_then(Value::as_str).unwrap_or(""),
-                "access": body.get("access_mode").or_else(|| body.get("access")).and_then(Value::as_str).unwrap_or("public"),
+                "access": access,
                 "backend_roles": body.get("backend_roles").cloned().unwrap_or_else(|| json!([])),
                 "owner": sec.principal.username,
                 "latest_version": 0,
@@ -713,7 +1069,17 @@ fn handle_ml(
             if let Some(dst) = group.as_object_mut()
                 && let Some(src) = body.as_object()
             {
+                let admin = is_ml_admin(&sec);
                 for (k, v) in src {
+                    if k == "model_group_id" || (k == "owner" && !admin) {
+                        continue;
+                    }
+                    if k == "access" || k == "access_mode" {
+                        let normalized =
+                            v.as_str().unwrap_or("private").trim().to_ascii_lowercase();
+                        dst.insert("access".to_owned(), json!(normalized));
+                        continue;
+                    }
                     dst.insert(k.clone(), v.clone());
                 }
                 dst.insert("last_updated_time".to_owned(), json!(now_ms()));
@@ -747,13 +1113,45 @@ fn handle_ml(
             ok_json_value(StatusCode::OK, json!({ "_id": mg_id, "result": "deleted" }))
         }
 
-        // --- Connectors (strict credential redaction) ---
+        // --- Connectors (envelope-encrypted credentials, strict redaction) ---
         "ml.create_connector.0" => {
+            if body.get("encrypted_credentials").is_some() {
+                return Err(QuorixError::IllegalArgument {
+                    reason: "field [encrypted_credentials] is reserved and cannot be supplied by clients".to_owned(),
+                });
+            }
+            check_cluster_supports_encrypted_credentials(engine)?;
+            let plaintext_creds = crate::ml_runtime::parse_connector_credentials(&body)?;
+            let config = crate::ml_runtime::parse_connector_config(&body)?;
+            let policy = engine.ml_runtime().ssrf_policy();
+            crate::ml_runtime::validate_connector_urls(&config, &policy)?;
             let cid = state.next_id("conn");
+            let encrypted = crate::ml_runtime::seal_connector_credentials(
+                &cid,
+                &plaintext_creds,
+                engine.ml_runtime(),
+                1,
+            )?;
+            let encrypted_json =
+                serde_json::to_value(&encrypted).map_err(|err| QuorixError::Internal {
+                    reason: format!("failed to serialize encrypted connector credentials: {err}"),
+                    caused_by: None,
+                })?;
             let now = now_ms();
             let mut stored = body;
             if let Some(obj) = stored.as_object_mut() {
+                obj.remove("credential");
+                obj.insert("encrypted_credentials".to_owned(), encrypted_json);
                 obj.insert("connector_id".to_owned(), json!(cid));
+                obj.insert("owner".to_owned(), json!(sec.principal.username));
+                if let Some(acc) = obj
+                    .get("access_mode")
+                    .or_else(|| obj.get("access"))
+                    .and_then(Value::as_str)
+                {
+                    let normalized = acc.trim().to_ascii_lowercase();
+                    obj.insert("access".to_owned(), json!(normalized));
+                }
                 obj.insert("created_time".to_owned(), json!(now));
                 obj.insert("last_updated_time".to_owned(), json!(now));
             }
@@ -766,7 +1164,12 @@ fn handle_ml(
             let items: Vec<Value> = state
                 .connectors
                 .read()
-                .map(|g| g.values().map(redact_connector).collect())
+                .map(|g| {
+                    g.values()
+                        .filter(|v| is_connector_accessible(v, &sec))
+                        .map(redact_connector)
+                        .collect()
+                })
                 .unwrap_or_default();
             ok_json_value(StatusCode::OK, search_hits_envelope(items, "connector_id"))
         }
@@ -777,11 +1180,105 @@ fn handle_ml(
                 .read()
                 .ok()
                 .and_then(|g| g.get(cid).cloned())
-                .ok_or_else(|| not_found("connector", cid))?;
+                .ok_or_else(|| QuorixError::Typed {
+                    status: 404,
+                    error_type: "status_exception".to_owned(),
+                    reason: format!(
+                        "Failed to find connector with the provided connector id: {cid}"
+                    ),
+                    caused_by: None,
+                })?;
+            if !is_connector_accessible(&conn, &sec) {
+                return Err(QuorixError::Forbidden {
+                    reason: format!(
+                        "User [name={}] cannot access connector [{cid}]",
+                        sec.principal.username
+                    ),
+                });
+            }
             ok_json_value(StatusCode::OK, redact_connector(&conn))
         }
         "ml.update_connector.0" => {
             let cid = param(ctx, "connector_id");
+            if body.get("encrypted_credentials").is_some() {
+                return Err(QuorixError::IllegalArgument {
+                    reason: "field [encrypted_credentials] is reserved and cannot be supplied by clients".to_owned(),
+                });
+            }
+            let current = state
+                .connectors
+                .read()
+                .ok()
+                .and_then(|g| g.get(cid).cloned())
+                .ok_or_else(|| not_found("connector", cid))?;
+            if !is_connector_accessible(&current, &sec) {
+                return Err(QuorixError::Forbidden {
+                    reason: format!(
+                        "User [name={}] cannot update connector [{cid}]",
+                        sec.principal.username
+                    ),
+                });
+            }
+            let mut candidate = current.clone();
+            let has_new_cred = body.get("credential").is_some();
+            if let Some(dst) = candidate.as_object_mut()
+                && let Some(src) = body.as_object()
+            {
+                let admin = is_ml_admin(&sec);
+                for (k, v) in src {
+                    if k == "credential"
+                        || k == "encrypted_credentials"
+                        || k == "connector_id"
+                        || (k == "owner" && !admin)
+                    {
+                        continue;
+                    }
+                    if k == "access" || k == "access_mode" {
+                        let normalized =
+                            v.as_str().unwrap_or("private").trim().to_ascii_lowercase();
+                        dst.insert("access".to_owned(), json!(normalized));
+                        continue;
+                    }
+                    dst.insert(k.clone(), v.clone());
+                }
+                dst.remove("credential");
+                dst.insert("last_updated_time".to_owned(), json!(now_ms()));
+            }
+            let config = crate::ml_runtime::parse_connector_config(&candidate)?;
+            let policy = engine.ml_runtime().ssrf_policy();
+            crate::ml_runtime::validate_connector_urls(&config, &policy)?;
+            if has_new_cred {
+                check_cluster_supports_encrypted_credentials(engine)?;
+                let plaintext_creds = crate::ml_runtime::parse_connector_credentials(&body)?;
+                let next_ver = current
+                    .get("encrypted_credentials")
+                    .and_then(|v| v.get("envelopes"))
+                    .and_then(Value::as_object)
+                    .and_then(|m| {
+                        m.values()
+                            .filter_map(|e| e.get("version").and_then(Value::as_u64))
+                            .max()
+                    })
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                let encrypted = crate::ml_runtime::seal_connector_credentials(
+                    cid,
+                    &plaintext_creds,
+                    engine.ml_runtime(),
+                    next_ver,
+                )?;
+                let encrypted_json =
+                    serde_json::to_value(&encrypted).map_err(|err| QuorixError::Internal {
+                        reason: format!(
+                            "failed to serialize encrypted connector credentials: {err}"
+                        ),
+                        caused_by: None,
+                    })?;
+                if let Some(dst) = candidate.as_object_mut() {
+                    dst.insert("encrypted_credentials".to_owned(), encrypted_json);
+                    dst.remove("legacy_credential_dropped");
+                }
+            }
             let mut guard = state
                 .connectors
                 .write()
@@ -789,17 +1286,7 @@ fn handle_ml(
                     reason: "connectors lock poisoned".to_owned(),
                     caused_by: None,
                 })?;
-            let conn = guard
-                .get_mut(cid)
-                .ok_or_else(|| not_found("connector", cid))?;
-            if let Some(dst) = conn.as_object_mut()
-                && let Some(src) = body.as_object()
-            {
-                for (k, v) in src {
-                    dst.insert(k.clone(), v.clone());
-                }
-                dst.insert("last_updated_time".to_owned(), json!(now_ms()));
-            }
+            guard.insert(cid.to_owned(), candidate);
             ok_json_value(
                 StatusCode::OK,
                 json!({ "connector_id": cid, "result": "updated" }),
@@ -814,9 +1301,16 @@ fn handle_ml(
                     reason: "connectors lock poisoned".to_owned(),
                     caused_by: None,
                 })?;
-            guard
-                .remove(cid)
-                .ok_or_else(|| not_found("connector", cid))?;
+            let conn = guard.get(cid).ok_or_else(|| not_found("connector", cid))?;
+            if !is_connector_accessible(conn, &sec) {
+                return Err(QuorixError::Forbidden {
+                    reason: format!(
+                        "User [name={}] cannot delete connector [{cid}]",
+                        sec.principal.username
+                    ),
+                });
+            }
+            guard.remove(cid);
             ok_json_value(StatusCode::OK, json!({ "_id": cid, "result": "deleted" }))
         }
 
@@ -825,6 +1319,40 @@ fn handle_ml(
         | "ml.register_model_meta.0"
         | "ml.upload_model.0"
         | "ml.create_model_meta.0" => {
+            if let Some(mg_id) = body
+                .get("model_group_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                let group = state
+                    .model_groups
+                    .read()
+                    .ok()
+                    .and_then(|g| g.get(mg_id).cloned())
+                    .ok_or_else(|| not_found("model_group", mg_id))?;
+                if !is_group_accessible(&group, &sec) {
+                    return Err(QuorixError::Forbidden {
+                        reason: format!(
+                            "User [name={}] cannot register a model in model group [{mg_id}]",
+                            sec.principal.username
+                        ),
+                    });
+                }
+            }
+            if let Some(cid) = body
+                .get("connector_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                && let Some(conn) = state.get_connector_raw(cid)
+                && !is_connector_accessible(&conn, &sec)
+            {
+                return Err(QuorixError::Forbidden {
+                    reason: format!(
+                        "User [name={}] cannot attach connector [{cid}] to a model",
+                        sec.principal.username
+                    ),
+                });
+            }
             let mid = state.next_id("model");
             let now = now_ms();
             let algo = body
@@ -832,19 +1360,26 @@ fn handle_ml(
                 .or_else(|| body.get("algorithm"))
                 .and_then(Value::as_str)
                 .unwrap_or("TEXT_EMBEDDING")
-                .to_owned();
+                .to_ascii_uppercase();
+            let deploy_flag = query_param(ctx, "deploy").map(|v| v.eq_ignore_ascii_case("true"));
+            let should_deploy = deploy_flag.unwrap_or_else(|| algo == "REMOTE");
+            let (model_state, deployed_nodes) = if should_deploy {
+                ("DEPLOYED", json!([info.name]))
+            } else {
+                ("REGISTERED", json!([]))
+            };
             let model = json!({
                 "model_id": mid,
                 "name": body.get("name").and_then(Value::as_str).unwrap_or("unnamed-model"),
                 "model_group_id": body.get("model_group_id").cloned().unwrap_or(Value::Null),
                 "model_version": "1",
                 "algorithm": algo,
-                "model_state": "REGISTERED",
+                "model_state": model_state,
                 "description": body.get("description").and_then(Value::as_str).unwrap_or(""),
                 "connector_id": body.get("connector_id").cloned().unwrap_or(Value::Null),
                 "model_format": body.get("model_format").cloned().unwrap_or(Value::Null),
                 "model_config": body.get("model_config").cloned().unwrap_or_else(|| json!({})),
-                "deployed_nodes": [],
+                "deployed_nodes": deployed_nodes,
                 "total_chunks": 0,
                 "predict_count": 0,
                 "created_time": now,
@@ -873,7 +1408,12 @@ fn handle_ml(
             let items: Vec<Value> = state
                 .models
                 .read()
-                .map(|g| g.values().cloned().collect())
+                .map(|g| {
+                    g.values()
+                        .filter(|m| is_model_accessible(state, m, &sec))
+                        .cloned()
+                        .collect()
+                })
                 .unwrap_or_default();
             ok_json_value(StatusCode::OK, search_hits_envelope(items, "model_id"))
         }
@@ -884,11 +1424,58 @@ fn handle_ml(
                 .read()
                 .ok()
                 .and_then(|g| g.get(mid).cloned())
-                .ok_or_else(|| not_found("model", mid))?;
+                .ok_or_else(|| QuorixError::Typed {
+                    status: 404,
+                    error_type: "status_exception".to_owned(),
+                    reason: format!("Failed to find model with the provided model id: {mid}"),
+                    caused_by: None,
+                })?;
+            check_model_access(state, mid, &model, &sec)?;
             ok_json_value(StatusCode::OK, model)
         }
         "ml.update_model.0" => {
             let mid = param(ctx, "model_id");
+            if let Some(mg_id) = body
+                .get("model_group_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                let group = state
+                    .model_groups
+                    .read()
+                    .ok()
+                    .and_then(|g| g.get(mg_id).cloned())
+                    .ok_or_else(|| not_found("model_group", mg_id))?;
+                if !is_group_accessible(&group, &sec) {
+                    return Err(QuorixError::Forbidden {
+                        reason: format!(
+                            "User [name={}] cannot move model [{mid}] into model group [{mg_id}]",
+                            sec.principal.username
+                        ),
+                    });
+                }
+            }
+            if let Some(cid) = body
+                .get("connector_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                && let Some(conn) = state.get_connector_raw(cid)
+                && !is_connector_accessible(&conn, &sec)
+            {
+                return Err(QuorixError::Forbidden {
+                    reason: format!(
+                        "User [name={}] cannot attach connector [{cid}] to model [{mid}]",
+                        sec.principal.username
+                    ),
+                });
+            }
+            let current = state
+                .models
+                .read()
+                .ok()
+                .and_then(|g| g.get(mid).cloned())
+                .ok_or_else(|| not_found("model", mid))?;
+            check_model_access(state, mid, &current, &sec)?;
             let mut guard = state.models.write().map_err(|_| QuorixError::Internal {
                 reason: "models lock poisoned".to_owned(),
                 caused_by: None,
@@ -898,6 +1485,9 @@ fn handle_ml(
                 && let Some(src) = body.as_object()
             {
                 for (k, v) in src {
+                    if k == "model_id" {
+                        continue;
+                    }
                     dst.insert(k.clone(), v.clone());
                 }
                 dst.insert("last_updated_time".to_owned(), json!(now_ms()));
@@ -906,6 +1496,13 @@ fn handle_ml(
         }
         "ml.delete_model.0" => {
             let mid = param(ctx, "model_id");
+            let current = state
+                .models
+                .read()
+                .ok()
+                .and_then(|g| g.get(mid).cloned())
+                .ok_or_else(|| not_found("model", mid))?;
+            check_model_access(state, mid, &current, &sec)?;
             let mut guard = state.models.write().map_err(|_| QuorixError::Internal {
                 reason: "models lock poisoned".to_owned(),
                 caused_by: None,
@@ -915,6 +1512,13 @@ fn handle_ml(
         }
         "ml.deploy_model.0" | "ml.load_model.0" => {
             let mid = param(ctx, "model_id");
+            let current = state
+                .models
+                .read()
+                .ok()
+                .and_then(|g| g.get(mid).cloned())
+                .ok_or_else(|| not_found("model", mid))?;
+            check_model_access(state, mid, &current, &sec)?;
             let mut guard = state.models.write().map_err(|_| QuorixError::Internal {
                 reason: "models lock poisoned".to_owned(),
                 caused_by: None,
@@ -940,6 +1544,13 @@ fn handle_ml(
         }
         "ml.undeploy_model.0" | "ml.unload_model.0" => {
             let mid = param(ctx, "model_id");
+            let current = state
+                .models
+                .read()
+                .ok()
+                .and_then(|g| g.get(mid).cloned())
+                .ok_or_else(|| not_found("model", mid))?;
+            check_model_access(state, mid, &current, &sec)?;
             let mut guard = state.models.write().map_err(|_| QuorixError::Internal {
                 reason: "models lock poisoned".to_owned(),
                 caused_by: None,
@@ -967,15 +1578,28 @@ fn handle_ml(
                         .collect()
                 })
                 .unwrap_or_default();
+            let snapshot: Vec<(String, Value)> = state
+                .models
+                .read()
+                .map(|g| g.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                .unwrap_or_default();
+            let allowed_ids: Vec<String> = snapshot
+                .into_iter()
+                .filter(|(mid, model)| {
+                    (model_ids.is_empty() || model_ids.contains(mid))
+                        && is_model_accessible(state, model, &sec)
+                })
+                .map(|(mid, _)| mid)
+                .collect();
             let mut stats = Map::new();
             if let Ok(mut guard) = state.models.write() {
-                for (mid, model) in guard.iter_mut() {
-                    if model_ids.is_empty() || model_ids.contains(mid) {
-                        if let Some(obj) = model.as_object_mut() {
-                            obj.insert("model_state".to_owned(), json!("UNDEPLOYED"));
-                            obj.insert("deployed_nodes".to_owned(), json!([]));
-                        }
-                        stats.insert(mid.clone(), json!("undeployed"));
+                for mid in allowed_ids {
+                    if let Some(model) = guard.get_mut(&mid)
+                        && let Some(obj) = model.as_object_mut()
+                    {
+                        obj.insert("model_state".to_owned(), json!("UNDEPLOYED"));
+                        obj.insert("deployed_nodes".to_owned(), json!([]));
+                        stats.insert(mid, json!("undeployed"));
                     }
                 }
             }
@@ -985,18 +1609,19 @@ fn handle_ml(
         }
         "ml.predict_model.0" | "ml.predict_model_stream.0" => {
             let mid = param(ctx, "model_id");
-            let exists = state
-                .models
-                .read()
-                .map_err(|_| QuorixError::Internal {
-                    reason: "models lock poisoned".to_owned(),
-                    caused_by: None,
-                })?
-                .contains_key(mid);
-            if !exists {
-                return Err(not_found("model", mid));
+            if let Some(model) = state.get_model(mid) {
+                check_model_access(state, mid, &model, &sec)?;
             }
-            Err(quorix_search::model_unavailable_error(mid))
+            let mut result =
+                crate::ml_runtime::predict_model_http(state, engine.ml_runtime(), mid, &body)?;
+            if let Some(obj) = result.as_object_mut() {
+                obj.insert("model_id".to_owned(), json!(mid));
+                obj.insert("served_by_node".to_owned(), json!(info.name));
+                if op.ends_with("stream.0") {
+                    obj.insert("stream".to_owned(), json!(true));
+                }
+            }
+            ok_json_value(StatusCode::OK, result)
         }
         "ml.chunk_model.0" | "ml.upload_chunk.0" => {
             let mid = param(ctx, "model_id");
@@ -1107,17 +1732,12 @@ fn handle_ml(
         }
         "ml.execute_tool.0" => {
             let name = param(ctx, "tool_name");
-            ok_json_value(
-                StatusCode::OK,
-                json!({
-                    "inference_results": [{
-                        "output": [{
-                            "name": name,
-                            "dataAsMap": { "response": format!("executed:{name}") }
-                        }]
-                    }]
-                }),
-            )
+            Err(QuorixError::Typed {
+                status: 501,
+                error_type: "not_implemented_exception".to_owned(),
+                reason: format!("ML tool execution [{name}] is not implemented"),
+                caused_by: None,
+            })
         }
 
         // --- Agents ---
@@ -1164,52 +1784,20 @@ fn handle_ml(
         }
         "ml.execute_agent.0" | "ml.execute_agent_stream.0" => {
             let aid = param(ctx, "agent_id");
-            let agent = state
+            let exists = state
                 .agents
                 .read()
                 .ok()
-                .and_then(|g| g.get(aid).cloned())
-                .ok_or_else(|| not_found("agent", aid))?;
-            let mem_id = state.next_id("mem");
-            let msg_id = state.next_id("msg");
-            let tools = agent
-                .get("tools")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let mut outputs = Vec::new();
-            let mut traces = Vec::new();
-            for (idx, t) in tools.iter().enumerate() {
-                let name = t
-                    .get("name")
-                    .or_else(|| t.get("type"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("tool");
-                outputs.push(json!({
-                    "name": name,
-                    "dataAsMap": { "response": format!("executed:{name}:step={}", idx + 1) }
-                }));
-                traces.push(json!({
-                    "trace_id": state.next_id("trace"),
-                    "message_id": msg_id,
-                    "trace_number": idx + 1,
-                    "origin": name,
-                    "response": format!("executed:{name}:step={}", idx + 1)
-                }));
+                .is_some_and(|g| g.contains_key(aid));
+            if !exists {
+                return Err(not_found("agent", aid));
             }
-            if let Ok(mut g) = state.traces.write() {
-                g.insert(msg_id.clone(), traces);
-            }
-            ok_json_value(
-                StatusCode::OK,
-                json!({
-                    "agent_id": aid,
-                    "memory_id": mem_id,
-                    "message_id": msg_id,
-                    "stream": op.ends_with("stream.0"),
-                    "inference_results": [{ "output": outputs }]
-                }),
-            )
+            Err(QuorixError::Typed {
+                status: 501,
+                error_type: "not_implemented_exception".to_owned(),
+                reason: format!("ML agent execution [{aid}] is not implemented"),
+                caused_by: None,
+            })
         }
 
         // --- Conversational Memory, Messages, Traces ---
@@ -1571,21 +2159,38 @@ fn handle_ml(
         }
 
         // --- Profile ---
-        "ml.get_profile.0" => ok_json_value(
-            StatusCode::OK,
-            json!({
-                "models": state.models.read().map(|g| g.clone()).unwrap_or_default(),
-                "tasks": state.tasks.read().map(|g| g.clone()).unwrap_or_default()
-            }),
-        ),
-        "ml.get_profile_models.0" => ok_json_value(
-            StatusCode::OK,
-            json!({ "models": state.models.read().map(|g| g.clone()).unwrap_or_default() }),
-        ),
+        "ml.get_profile.0" => {
+            let models: Map<String, Value> = state
+                .models
+                .read()
+                .map(|g| {
+                    g.iter()
+                        .filter(|(_, m)| is_model_accessible(state, m, &sec))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let tasks = state.tasks.read().map(|g| g.clone()).unwrap_or_default();
+            ok_json_value(StatusCode::OK, json!({ "models": models, "tasks": tasks }))
+        }
+        "ml.get_profile_models.0" => {
+            let models: Map<String, Value> = state
+                .models
+                .read()
+                .map(|g| {
+                    g.iter()
+                        .filter(|(_, m)| is_model_accessible(state, m, &sec))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            ok_json_value(StatusCode::OK, json!({ "models": models }))
+        }
         "ml.get_profile_models.1" => {
             let mid = param(ctx, "model_id");
             let mut map = Map::new();
             if let Some(m) = state.models.read().ok().and_then(|g| g.get(mid).cloned()) {
+                check_model_access(state, mid, &m, &sec)?;
                 map.insert(mid.to_owned(), m);
             }
             ok_json_value(StatusCode::OK, json!({ "models": map }))

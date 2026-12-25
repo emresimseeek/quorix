@@ -314,7 +314,9 @@ fn hybrid_bm25_plus_knn_rrf_minmax_and_l2() {
             combination: CombinationTechnique::ArithmeticMean {
                 weights: Some(vec![0.7, 0.3]),
             },
-            lower_bound: None,
+            lower_bounds: None,
+            upper_bounds: None,
+            rrf_rank_constant: None,
         },
     );
     req_mm.size = 4;
@@ -336,7 +338,9 @@ fn hybrid_bm25_plus_knn_rrf_minmax_and_l2() {
         HybridFusionConfig::NormalizationAndCombination {
             normalization: NormalizationTechnique::L2,
             combination: CombinationTechnique::ArithmeticMean { weights: None },
-            lower_bound: None,
+            lower_bounds: None,
+            upper_bounds: None,
+            rrf_rank_constant: None,
         },
     );
     req_l2.size = 4;
@@ -446,4 +450,45 @@ fn hybrid_pagination_from_size_and_depth() {
     assert_eq!(page.hits.len(), 2);
     assert_eq!(page.hits[0].id, all.hits[1].id);
     assert_eq!(page.hits[1].id, all.hits[2].id);
+}
+
+#[test]
+fn query_hybrid_keeps_per_shard_candidates_before_fusion() {
+    let seg_a = build_hybrid_segment(None);
+    let seg_b = build_hybrid_segment(None);
+    let coord = LocalSearchCoordinator::new(make_pools());
+    let analyzers = AnalyzerRegistry::with_builtins();
+    let sec = SecurityContext::unrestricted();
+
+    let query = parse_query_dsl(&build_bm25_knn_hybrid_json(None, Some(2))).expect("parse");
+    let req_a = SearchRequest::new("idx_a", query.clone());
+    let req_b = SearchRequest::new("idx_b", query);
+    let groups = vec![
+        quorix_search::SearchGroup {
+            segments: 0..1,
+            request: req_a,
+        },
+        quorix_search::SearchGroup {
+            segments: 1..2,
+            request: req_b,
+        },
+    ];
+    let (_candidates, subqueries, _state) = coord
+        .query_hybrid(
+            &[seg_a, seg_b],
+            &groups,
+            &analyzers,
+            &sec,
+            CancellationToken::new(),
+            2,
+        )
+        .expect("query_hybrid");
+    // Each shard produces up to `fetch_depth` (2) hits for each sub-query, so two co-located
+    // shards must retain hits from both groups instead of truncating across shards to 2.
+    assert_eq!(subqueries.len(), 2);
+    for hits in &subqueries {
+        assert_eq!(hits.len(), 4, "expected 2 hits from each shard: {hits:?}");
+        assert!(hits.iter().any(|h| h.group == 0));
+        assert!(hits.iter().any(|h| h.group == 1));
+    }
 }

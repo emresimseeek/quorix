@@ -366,6 +366,56 @@ impl SingleNodeEngine {
         Ok(())
     }
 
+    /// Attempts to acquire a primary write permit for `shard` without waiting. Used by parallel
+    /// multi-shard bulk waves so waiting on one shard never holds permits for sibling shards.
+    pub(super) fn try_begin_primary_write_now(
+        &self,
+        batch: &mut WriteBatch,
+        shard: &IndexShard,
+    ) -> QuorixResult<()> {
+        let detached_err = |name: &str| QuorixError::Replication {
+            fault: ReplicationFault::NotPrimary,
+            reason: format!(
+                "this node is no longer holding [{name}] as opened (layout changed); retry"
+            ),
+        };
+        if shard.is_detached() {
+            return Err(detached_err(&shard.name));
+        }
+        let Some(hook) = self.replication_hook.get() else {
+            return self.check_local_active_copies(batch, shard, &WriteOptions::default());
+        };
+        if batch.permits.contains_key(&shard.key) {
+            batch.last_key = Some(shard.key);
+            return Ok(());
+        }
+        let wait_for_active_shards = batch.wait_for_active_shards.as_deref();
+        let permit = hook.begin_write_shard(
+            shard.key,
+            &shard.name,
+            wait_for_active_shards,
+            Some(Duration::ZERO),
+        )?;
+        if shard.is_detached() {
+            return Err(detached_err(&shard.name));
+        }
+        if shard.repl.term() > permit.term {
+            return Err(QuorixError::Replication {
+                fault: ReplicationFault::NotPrimary,
+                reason: format!(
+                    "this node is not the primary of [{}]: it serves term [{}] and the shard knows term [{}]",
+                    shard.name,
+                    permit.term,
+                    shard.repl.term()
+                ),
+            });
+        }
+        self.raise_shard_term(shard, permit.term)?;
+        batch.permits.insert(shard.key, permit);
+        batch.last_key = Some(shard.key);
+        Ok(())
+    }
+
     /// Flushes and replicates everything currently held in `batch`, releasing its permits while
     /// keeping `touched`, `deadline`, `flushes`, and request-wide settings intact.
     pub(super) fn flush_partial_batch(&self, batch: &mut WriteBatch) -> QuorixResult<()> {
@@ -395,10 +445,10 @@ impl SingleNodeEngine {
             return done.clone();
         }
         let (replicas, setting) = {
-            let guard = Self::lock(shard);
-            let extra = &guard.metadata.settings.extra;
+            let meta = shard.metadata_snapshot.load();
+            let extra = &meta.settings.extra;
             (
-                u64::from(guard.metadata.settings.number_of_replicas),
+                u64::from(meta.settings.number_of_replicas),
                 extra
                     .get("index.write.wait_for_active_shards")
                     .or_else(|| extra.get("write.wait_for_active_shards"))
@@ -633,24 +683,38 @@ impl SingleNodeEngine {
                 fences.insert(key);
             }
         }
-        let mut acks = BatchAcks::new();
+        let mut pending_batches: Vec<(OpBatch, Option<WritePermit>)> =
+            Vec::with_capacity(ops.len());
         for (key, (index, mut list)) in ops {
             if list.is_empty() && !fences.contains(&key) {
                 continue;
             }
             list.sort_by_key(|op| op.seq_no);
             let primary_term = list.iter().map(|op| op.primary_term).max().unwrap_or(1);
-            let res = hook.replicate(OpBatch {
-                index,
-                key,
-                primary_term,
-                ops: list,
-                refresh,
-                timeout,
-            });
-            drop(permits.remove(&key));
-            acks.insert(key, res);
+            pending_batches.push((
+                OpBatch {
+                    index,
+                    key,
+                    primary_term,
+                    ops: list,
+                    refresh,
+                    timeout,
+                },
+                permits.remove(&key),
+            ));
         }
+        let acks = if pending_batches.len() <= 1 {
+            let mut acks = BatchAcks::new();
+            for (batch, permit) in pending_batches {
+                let key = batch.key;
+                let res = hook.replicate(batch);
+                drop(permit);
+                acks.insert(key, res);
+            }
+            acks
+        } else {
+            hook.replicate_batches(pending_batches)
+        };
         drop(permits);
         acks
     }
@@ -1056,6 +1120,7 @@ impl SingleNodeEngine {
                         state.pending.insert(
                             done.id.clone(),
                             PendingDoc {
+                                seq_no: i64::try_from(done.seq_no).unwrap_or(i64::MAX),
                                 source: Bytes::copy_from_slice(source),
                                 routing: done.routing.clone(),
                             },

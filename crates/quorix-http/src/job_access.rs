@@ -157,6 +157,94 @@ fn send(
     }
 }
 
+fn security_denied_json(username: &str) -> String {
+    let reason = if username.is_empty() {
+        "no permissions for job creator".to_owned()
+    } else {
+        format!("no permissions for user [{username}]")
+    };
+    serde_json::json!({
+        "error": {
+            "root_cause": [{"type": "security_exception", "reason": reason}],
+            "type": "security_exception",
+            "reason": reason,
+        },
+        "status": 403,
+    })
+    .to_string()
+}
+
+/// Runs a search with the rights of `sec` and returns the raw JSON response or `(status, body)`.
+pub(crate) fn search_raw(
+    engine: &SingleNodeEngine,
+    expression: &str,
+    body: &str,
+    sec: &SecurityContext,
+) -> Result<String, (u16, String)> {
+    if sec.access.is_some() && sec.principal.roles.is_empty() {
+        return Err((403, security_denied_json(&sec.principal.username)));
+    }
+    if is_local(engine, expression, Access::Read) {
+        let mut out = Vec::with_capacity(4096);
+        let outcome = crate::core_handler::run_search(
+            engine,
+            Some(expression),
+            body.as_bytes(),
+            &std::collections::BTreeMap::new(),
+            sec,
+            &mut out,
+            None,
+        );
+        return match outcome {
+            Ok(_) => String::from_utf8(out).map_err(|_| (500, "invalid response".to_owned())),
+            Err(err) => {
+                let response = crate::server::error_response(&err);
+                Err((
+                    response.status().as_u16(),
+                    String::from_utf8_lossy(response.body().as_bytes()).into_owned(),
+                ))
+            }
+        };
+    }
+    if let Ok(mut stuck) = STUCK.lock() {
+        match stuck.get(expression) {
+            Some(since) if since.elapsed() < STUCK_FOR => {
+                return Err((
+                    503,
+                    format!("no answer from the node that holds [{expression}]"),
+                ));
+            }
+            Some(_) => {
+                stuck.remove(expression);
+            }
+            None => {}
+        }
+    }
+    let path = format!("/{}/_search", encode_expression(expression));
+    let answer = engine
+        .cluster()
+        .job_http(
+            None,
+            job_request("POST", path, body.as_bytes().to_vec(), sec),
+        )
+        .map_err(|err| {
+            if let Ok(mut stuck) = STUCK.lock() {
+                if stuck.len() >= STUCK_MAX {
+                    stuck.clear();
+                }
+                stuck.insert(expression.to_owned(), Instant::now());
+            }
+            (503, err.to_string())
+        })?;
+    let text = String::from_utf8(answer.body.to_vec())
+        .map_err(|_| (500, "invalid response".to_owned()))?;
+    if (200..300).contains(&answer.status) {
+        Ok(text)
+    } else {
+        Err((answer.status, text))
+    }
+}
+
 /// Runs a search with the rights of `sec` and returns the response.
 pub(crate) fn search(
     engine: &SingleNodeEngine,
@@ -164,6 +252,11 @@ pub(crate) fn search(
     body: &str,
     sec: &SecurityContext,
 ) -> Result<Value, String> {
+    if sec.access.is_some() && sec.principal.roles.is_empty() {
+        let parsed: Value = serde_json::from_str(&security_denied_json(&sec.principal.username))
+            .unwrap_or(Value::Null);
+        return Err(reason_of(403, &parsed));
+    }
     if is_local(engine, expression, Access::Read) {
         let mut out = Vec::with_capacity(4096);
         crate::core_handler::run_search(

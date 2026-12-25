@@ -829,6 +829,19 @@ impl SecurityConfigStore {
         access
     }
 
+    /// Permissions of `user` from only the roles in `assigned`, without role-mapping expansion.
+    #[must_use]
+    pub fn access_for_roles(&self, user: UserIdentity, assigned: &[String]) -> Arc<UserAccess> {
+        let evaluator = self.rbac_evaluator();
+        let roles: BTreeMap<String, RoleDefinition> = assigned
+            .iter()
+            .filter_map(|name| evaluator.role(name))
+            .map(|role| (role.name.clone(), role.clone()))
+            .collect();
+        let roles: Vec<RoleDefinition> = roles.into_values().collect();
+        Arc::new(UserAccess::new(user, &roles, evaluator.action_groups()))
+    }
+
     /// Returns a sanitized snapshot of every managed resource kind.
     #[must_use]
     pub fn snapshot(&self) -> Value {

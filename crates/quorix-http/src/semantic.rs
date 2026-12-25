@@ -32,7 +32,7 @@ use crate::ingest::{IngestDoc, IngestValue};
 use crate::ml_handler::MlHttpState;
 
 const DEFAULT_PRUNE_RATIO: f64 = 0.1;
-const DEFAULT_TOKEN_LIMIT: usize = 100;
+const DEFAULT_TOKEN_LIMIT: usize = 384;
 /// Default document batch size for automatic semantic field ingestion, matching OpenSearch
 /// `neural-search` 3.10 (`SemanticFieldProcessorFactory.DEFAULT_BATCH_SIZE` and
 /// `index.neural_search.semantic_ingest_batch_size`).
@@ -59,7 +59,9 @@ fn missing_model_err(model_id: &str) -> QuorixError {
     QuorixError::Typed {
         status: 500,
         error_type: "runtime_exception".to_owned(),
-        reason: format!("Failed to fetch model [{model_id}]: Fail to find model"),
+        reason: format!(
+            "Failed to fetch model [{model_id}]: Failed to find model with the provided model id: {model_id}"
+        ),
         caused_by: None,
     }
 }
@@ -228,7 +230,7 @@ struct PendingSemanticField {
 ///
 /// Returns `Ok(None)` when the body contains no `semantic` fields (zero DOM allocation).
 pub(crate) fn transform_semantic_mapping(
-    _index_name: &str,
+    index_name: &str,
     body: &[u8],
     ml_state: &MlHttpState,
     is_create_index: bool,
@@ -262,7 +264,7 @@ pub(crate) fn transform_semantic_mapping(
     };
 
     let mut collected = Vec::new();
-    collect_semantic_from_json(properties, "", 0, &mut collected)?;
+    collect_semantic_from_json(index_name, properties, "", 0, &mut collected)?;
     if collected.is_empty() {
         return Ok(None);
     }
@@ -311,6 +313,7 @@ pub(crate) fn transform_semantic_mapping(
 }
 
 fn collect_semantic_from_json(
+    index_name: &str,
     properties: &Map<String, Value>,
     prefix: &str,
     depth: usize,
@@ -373,13 +376,17 @@ fn collect_semantic_from_json(
                     .as_str()
                     .is_some_and(|s| SUPPORTED_RAW_FIELD_TYPES.contains(&s));
                 if !ok {
-                    return Err(illegal(format!(
-                        "raw_field_type {} is not supported. It should be one of [{}]",
-                        raw_ft
-                            .as_str()
-                            .map_or_else(|| raw_ft.to_string(), str::to_owned),
-                        SUPPORTED_RAW_FIELD_TYPES.join(", ")
-                    )));
+                    return Err(QuorixError::MapperParsing {
+                        reason: format!(
+                            "Failed to parse mapping [_doc]: raw_field_type {} is not supported. It should be one of [{}]",
+                            raw_ft
+                                .as_str()
+                                .map_or_else(|| raw_ft.to_string(), str::to_owned),
+                            SUPPORTED_RAW_FIELD_TYPES.join(", ")
+                        ),
+                        index: Some(index_name.to_owned()),
+                        caused_by: None,
+                    });
                 }
             }
             let chunking_enabled = match obj.get("chunking") {
@@ -427,7 +434,7 @@ fn collect_semantic_from_json(
             });
         }
         if let Some(sub_props) = obj.get("properties").and_then(Value::as_object) {
-            collect_semantic_from_json(sub_props, &full_path, depth + 1, out)?;
+            collect_semantic_from_json(index_name, sub_props, &full_path, depth + 1, out)?;
         }
     }
     Ok(())
@@ -766,9 +773,7 @@ fn run_one_chunker(text: &str, chunker: &ChunkerSpec) -> Vec<String> {
             if delimiter.is_empty() {
                 vec![text.to_owned()]
             } else {
-                text.split(delimiter.as_str())
-                    .map(str::trim)
-                    .filter(|part| !part.is_empty())
+                text.split_inclusive(delimiter.as_str())
                     .map(str::to_owned)
                     .collect()
             }
@@ -922,17 +927,14 @@ fn collect_doc_work_obj(
                 if ctx.spec.chunking_enabled {
                     let chunks = apply_chunkers(text, &ctx.spec.chunkers);
                     if chunks.is_empty() {
-                        if info_val_opt.is_some() {
-                            ctx.cleanups.push(InfoCleanup::Remove(info_path));
-                        }
-                    } else {
-                        ctx.pending.push(PendingWorkItem {
-                            doc_idx: ctx.doc_idx,
-                            spec_idx: ctx.spec_idx,
-                            info_path,
-                            chunks: PendingChunks::Many(chunks),
-                        });
+                        return Err(illegal("empty docs"));
                     }
+                    ctx.pending.push(PendingWorkItem {
+                        doc_idx: ctx.doc_idx,
+                        spec_idx: ctx.spec_idx,
+                        info_path,
+                        chunks: PendingChunks::Many(chunks),
+                    });
                 } else {
                     ctx.pending.push(PendingWorkItem {
                         doc_idx: ctx.doc_idx,
@@ -1008,17 +1010,14 @@ fn collect_doc_work_obj(
                             if ctx.spec.chunking_enabled {
                                 let chunks = apply_chunkers(text, &ctx.spec.chunkers);
                                 if chunks.is_empty() {
-                                    if info_elem.is_some_and(|v| !matches!(v, IngestValue::Null)) {
-                                        ctx.cleanups.push(InfoCleanup::SetNull(info_path));
-                                    }
-                                } else {
-                                    ctx.pending.push(PendingWorkItem {
-                                        doc_idx: ctx.doc_idx,
-                                        spec_idx: ctx.spec_idx,
-                                        info_path,
-                                        chunks: PendingChunks::Many(chunks),
-                                    });
+                                    return Err(illegal("empty docs"));
                                 }
+                                ctx.pending.push(PendingWorkItem {
+                                    doc_idx: ctx.doc_idx,
+                                    spec_idx: ctx.spec_idx,
+                                    info_path,
+                                    chunks: PendingChunks::Many(chunks),
+                                });
                             } else {
                                 ctx.pending.push(PendingWorkItem {
                                     doc_idx: ctx.doc_idx,

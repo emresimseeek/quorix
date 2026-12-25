@@ -5391,43 +5391,8 @@ fn eval_knn_window(
 
                 let metric = scoped_vec.metric();
                 let has_score_transform = scoped_vec.score_transform().is_some();
-                let radial = if let Some(min_s) = q.min_score {
-                    if !min_s.is_finite() || min_s <= 0.0_f32 {
-                        return Err(QuorixError::IllegalArgument {
-                            reason: "[knn] min_score must be > 0".to_owned(),
-                        });
-                    }
-                    if has_score_transform {
-                        Some(RadialConstraint::MinScore(min_s))
-                    } else {
-                        let internal_min = match metric {
-                            Some(DistanceMetric::L2) => -((1.0_f32 / min_s) - 1.0_f32),
-                            Some(DistanceMetric::Cosine) => 2.0_f32 * min_s - 1.0_f32,
-                            Some(DistanceMetric::InnerProduct) => {
-                                if min_s > 1.0_f32 {
-                                    min_s - 1.0_f32
-                                } else {
-                                    1.0_f32 - (1.0_f32 / min_s)
-                                }
-                            }
-                            None => min_s,
-                        };
-                        Some(RadialConstraint::MinScore(internal_min))
-                    }
-                } else if let Some(max_d) = q.max_distance {
-                    if has_score_transform {
-                        Some(RadialConstraint::MaxDistance(max_d))
-                    } else {
-                        match metric {
-                            Some(DistanceMetric::InnerProduct) => {
-                                Some(RadialConstraint::MinScore(max_d))
-                            }
-                            _ => Some(RadialConstraint::MaxDistance(max_d)),
-                        }
-                    }
-                } else {
-                    None
-                };
+                let radial =
+                    compile_knn_radial(metric, has_score_transform, q.min_score, q.max_distance)?;
                 let mut params = match (q.k, radial) {
                     (Some(k), Some(r)) => FilteredSearchParams::new(k).with_radial(r),
                     (Some(k), None) => FilteredSearchParams::new(k),
@@ -6141,8 +6106,51 @@ fn eval_script_query_window(
     Ok(())
 }
 
+pub(crate) fn compile_knn_radial(
+    metric: Option<DistanceMetric>,
+    has_score_transform: bool,
+    min_score: Option<f32>,
+    max_distance: Option<f32>,
+) -> QuorixResult<Option<RadialConstraint>> {
+    if let Some(min_s) = min_score {
+        if !min_s.is_finite() || min_s <= 0.0_f32 {
+            return Err(QuorixError::IllegalArgument {
+                reason: "[knn] min_score must be > 0".to_owned(),
+            });
+        }
+        if has_score_transform {
+            Ok(Some(RadialConstraint::MinScore(min_s)))
+        } else {
+            let internal_min = match metric {
+                Some(DistanceMetric::L2) => -((1.0_f32 / min_s) - 1.0_f32),
+                Some(DistanceMetric::Cosine) => 2.0_f32 * min_s - 1.0_f32,
+                Some(DistanceMetric::InnerProduct) => {
+                    if min_s > 1.0_f32 {
+                        min_s - 1.0_f32
+                    } else {
+                        1.0_f32 - (1.0_f32 / min_s)
+                    }
+                }
+                None => min_s,
+            };
+            Ok(Some(RadialConstraint::MinScore(internal_min)))
+        }
+    } else if let Some(max_d) = max_distance {
+        if has_score_transform {
+            Ok(Some(RadialConstraint::MaxDistance(max_d)))
+        } else {
+            match metric {
+                Some(DistanceMetric::InnerProduct) => Ok(Some(RadialConstraint::MinScore(max_d))),
+                _ => Ok(Some(RadialConstraint::MaxDistance(max_d))),
+            }
+        }
+    } else {
+        Ok(None)
+    }
+}
+
 #[inline]
-fn to_opensearch_knn_score(metric: Option<DistanceMetric>, score: f32) -> f32 {
+pub(crate) fn to_opensearch_knn_score(metric: Option<DistanceMetric>, score: f32) -> f32 {
     match metric {
         Some(DistanceMetric::L2) => {
             let d_sq = (-score).max(0.0_f32);
@@ -13248,7 +13256,7 @@ pub fn execute_top_k_on_shard(
         }
     }
 
-    let (result_hits, total_hits, max_score) = if let Some(merged) = merged_result {
+    let (mut result_hits, total_hits, max_score) = if let Some(merged) = merged_result {
         merged
     } else {
         let result = collector.finish();
@@ -13257,6 +13265,7 @@ pub fn execute_top_k_on_shard(
     let total_hits = if let Query::Knn(knn) = query
         && let Some(knn_k) = knn.k
     {
+        result_hits.truncate(knn_k);
         let capped = total_hits.value.min(knn_k as u64);
         match options.track_total_hits {
             TrackTotalHits::Accurate => TotalHits {

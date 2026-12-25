@@ -5,9 +5,9 @@ use std::collections::BTreeSet;
 use super::{
     ClusterNode, ClusterState, ClusterStateDelta, DataStreamMetadata, HISTORY_PLACEMENT_VERSION,
     IndexAllocation, IndexMapping, IndexMetadata, IndexSettings, IndexSettingsUpdate,
-    PLACEMENT_VERSION, PRIMARY_TERM_PLACEMENT_VERSION, SHARD_PLACEMENT_VERSION,
-    SPLIT_INDICES_ENABLED, ShardState, cluster::derive_shards_units, reported_placement_version,
-    should_split_new_index, should_split_new_index_with,
+    ML_ENCRYPTED_CREDENTIALS_ATTR, PLACEMENT_VERSION, PRIMARY_TERM_PLACEMENT_VERSION,
+    SHARD_PLACEMENT_VERSION, SPLIT_INDICES_ENABLED, ShardState, cluster::derive_shards_units,
+    reported_placement_version, should_split_new_index, should_split_new_index_with,
 };
 use crate::error::QuorixError;
 use crate::ids::{IndexUuid, NodeId};
@@ -2067,6 +2067,30 @@ fn placement_version_two_waits_for_all_nodes_and_enables_switch() {
     );
     assert_eq!(reported_placement_version(false), PLACEMENT_VERSION);
     assert_eq!(reported_placement_version(true), HISTORY_PLACEMENT_VERSION);
+
+    // Placement version 5 is rejected so clusters remain readable by 1.0.7 nodes.
+    let mut v4_node = node_v("a", true, HISTORY_PLACEMENT_VERSION);
+    v4_node
+        .attributes
+        .insert(ML_ENCRYPTED_CREDENTIALS_ATTR.to_owned(), "true".to_owned());
+    let mut v4_state = step(&empty(), ClusterStateDelta::NodeJoined { node: v4_node });
+    assert!(
+        v4_state
+            .apply_delta_pure(ClusterStateDelta::SetPlacementVersion {
+                version: 1,
+                nodes: vec![NodeId::new("a").expect("id")],
+            })
+            .is_ok()
+    );
+    v4_state.placement_version = HISTORY_PLACEMENT_VERSION;
+    assert!(
+        v4_state
+            .apply_delta_pure(ClusterStateDelta::SetPlacementVersion {
+                version: HISTORY_PLACEMENT_VERSION + 1,
+                nodes: vec![NodeId::new("a").expect("id")],
+            })
+            .is_err()
+    );
 
     let state = step(
         &empty(),

@@ -9,7 +9,7 @@
 //! `WWW-Authenticate: Basic realm="Quorix"` challenge.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use hyper::header::{AUTHORIZATION, HeaderMap, HeaderValue, WWW_AUTHENTICATE};
 use hyper::{Response, StatusCode};
@@ -25,6 +25,19 @@ use crate::server::{FullBytesBody, error_response};
 
 /// `WWW-Authenticate` challenge emitted on all `401` responses in enforced mode.
 pub const WWW_AUTHENTICATE_BASIC: &str = r#"Basic realm="Quorix""#;
+
+/// Value of [`on_behalf_of::AUTHENTICATED_BY_ATTRIBUTE`] for static API keys.
+pub(crate) const AUTHENTICATED_BY_API_KEY: &str = "api_key";
+/// Non-secret API key identifier attached to authenticated principals.
+pub(crate) const API_KEY_ID_ATTR: &str = "quorix_api_key_id";
+/// Value of [`on_behalf_of::AUTHENTICATED_BY_ATTRIBUTE`] for static bearer tokens.
+pub(crate) const AUTHENTICATED_BY_BEARER: &str = "bearer_token";
+/// Non-secret SHA-256 hex digest of a static bearer token attached to authenticated principals.
+pub(crate) const TOKEN_HASH_ATTR: &str = "quorix_token_hash";
+/// Expiration timestamp (epoch seconds) of an on-behalf-of token.
+pub(crate) const TOKEN_EXP_ATTR: &str = "quorix_token_exp";
+/// Whether an on-behalf-of token belonged to an internal user when issued.
+pub(crate) const TOKEN_INTERNAL_ATTR: &str = "quorix_token_internal";
 
 /// Global HTTP security enforcement mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -49,15 +62,20 @@ struct ApiKeyEntry {
     identity: TokenIdentity,
 }
 
+#[derive(Debug, Default)]
+struct DynamicSecurityState {
+    bearer_tokens: BTreeMap<String, TokenIdentity>,
+    api_keys: BTreeMap<String, ApiKeyEntry>,
+    /// Seconds since the epoch; the system clock when unset.
+    clock_secs: Option<fn() -> u64>,
+}
+
 /// Shared HTTP authentication/RBAC state attached to [`crate::server::QuorixHttpServer`].
 #[derive(Debug, Clone, Default)]
 pub struct HttpSecurityState {
     mode: HttpSecurityMode,
     store: Option<Arc<SecurityConfigStore>>,
-    bearer_tokens: BTreeMap<String, TokenIdentity>,
-    api_keys: BTreeMap<String, ApiKeyEntry>,
-    /// Seconds since the epoch; the system clock when unset.
-    clock_secs: Option<fn() -> u64>,
+    dynamic: Arc<RwLock<DynamicSecurityState>>,
     /// Secret that makes a request a call of a background job of this node; only the internal
     /// listener of a clustered node has one.
     node_identity_secret: Option<Arc<str>>,
@@ -110,13 +128,61 @@ impl HttpSecurityState {
         username: impl Into<String>,
         roles: Vec<String>,
     ) {
-        self.bearer_tokens.insert(
-            sha256_hex(token.as_ref().as_bytes()),
-            TokenIdentity {
-                username: username.into(),
-                roles,
-            },
-        );
+        self.dynamic
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .bearer_tokens
+            .insert(
+                sha256_hex(token.as_ref().as_bytes()),
+                TokenIdentity {
+                    username: username.into(),
+                    roles,
+                },
+            );
+    }
+
+    /// Removes a static bearer token; returns `true` if it existed.
+    pub fn remove_bearer_token(&self, token: &str) -> bool {
+        self.dynamic
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .bearer_tokens
+            .remove(&sha256_hex(token.as_bytes()))
+            .is_some()
+    }
+
+    /// Looks up `(username, roles)` for a bearer token hash.
+    pub(crate) fn bearer_token_identity(&self, hash: &str) -> Option<(String, Vec<String>)> {
+        self.dynamic
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .bearer_tokens
+            .get(hash)
+            .map(|entry| (entry.username.clone(), entry.roles.clone()))
+    }
+
+    /// Looks up `(username, roles)` for an API key ID.
+    pub(crate) fn api_key_identity(&self, id: &str) -> Option<(String, Vec<String>)> {
+        self.dynamic
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .api_keys
+            .get(id)
+            .map(|entry| {
+                (
+                    entry.identity.username.clone(),
+                    entry.identity.roles.clone(),
+                )
+            })
+    }
+
+    /// Current clock time in seconds since the epoch.
+    pub(crate) fn now_secs(&self) -> u64 {
+        self.dynamic
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clock_secs
+            .map_or_else(system_secs, |clock| clock())
     }
 
     /// Sets the secret of this process that [`NODE_IDENTITY_HEADER`] must carry.
@@ -178,7 +244,18 @@ impl HttpSecurityState {
                         }
                     }
                 }
-                context_for(store, identity, &string_list(who.get("r")))
+                let has_auth_marker =
+                    who.get("a")
+                        .and_then(Value::as_object)
+                        .is_some_and(|attrs| {
+                            attrs.contains_key(on_behalf_of::AUTHENTICATED_BY_ATTRIBUTE)
+                        });
+                let roles = string_list(who.get("r"));
+                if has_auth_marker {
+                    context_for_roles(store, identity, &roles)
+                } else {
+                    context_for(store, identity, &roles)
+                }
             }
         };
         authorize_operation(operation_group, &context).map_err(forbidden_response)?;
@@ -187,7 +264,10 @@ impl HttpSecurityState {
 
     /// Replaces the clock that checks the validity window of on-behalf-of tokens.
     pub fn set_clock_secs(&mut self, clock: fn() -> u64) {
-        self.clock_secs = Some(clock);
+        self.dynamic
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clock_secs = Some(clock);
     }
 
     /// Registers a static API key (`Authorization: ApiKey base64(id:secret)`).
@@ -198,16 +278,30 @@ impl HttpSecurityState {
         username: impl Into<String>,
         roles: Vec<String>,
     ) {
-        self.api_keys.insert(
-            id.into(),
-            ApiKeyEntry {
-                secret_hash: sha256_hex(secret.as_bytes()),
-                identity: TokenIdentity {
-                    username: username.into(),
-                    roles,
+        self.dynamic
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .api_keys
+            .insert(
+                id.into(),
+                ApiKeyEntry {
+                    secret_hash: sha256_hex(secret.as_bytes()),
+                    identity: TokenIdentity {
+                        username: username.into(),
+                        roles,
+                    },
                 },
-            },
-        );
+            );
+    }
+
+    /// Removes a static API key; returns `true` if it existed.
+    pub fn remove_api_key(&self, id: &str) -> bool {
+        self.dynamic
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .api_keys
+            .remove(id)
+            .is_some()
     }
 
     /// Authenticates `headers` and authorizes `operation_group`, returning the verified
@@ -314,10 +408,23 @@ impl HttpSecurityState {
             return Err(unauthorized_response("missing bearer token"));
         }
         let hash = sha256_hex(token.as_bytes());
-        let Some(identity) = self.bearer_tokens.get(&hash) else {
+        let identity = self
+            .dynamic
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .bearer_tokens
+            .get(&hash)
+            .cloned();
+        let Some(identity) = identity else {
             return self.authenticate_on_behalf_of(token, client_ip);
         };
-        self.context_from_identity(identity, client_ip)
+        self.context_from_identity(
+            &identity,
+            client_ip,
+            AUTHENTICATED_BY_BEARER,
+            TOKEN_HASH_ATTR,
+            hash,
+        )
     }
 
     fn authenticate_on_behalf_of(
@@ -333,7 +440,7 @@ impl HttpSecurityState {
         if !on_behalf_of::verification_enabled(&section) {
             return Err(invalid());
         }
-        let now = self.clock_secs.map_or_else(system_secs, |clock| clock());
+        let now = self.now_secs();
         let verified = on_behalf_of::OnBehalfOfKeys::from_section(&section)
             .ok()
             .and_then(|keys| on_behalf_of::verify(&keys, token, &store.cluster_name(), now))
@@ -356,8 +463,17 @@ impl HttpSecurityState {
             .with_attribute(
                 on_behalf_of::AUTHENTICATED_BY_ATTRIBUTE,
                 on_behalf_of::AUTHENTICATED_BY_TOKEN,
+            )
+            .with_attribute(TOKEN_EXP_ATTR, verified.exp.to_string())
+            .with_attribute(
+                TOKEN_INTERNAL_ATTR,
+                if verified.internal_user {
+                    "true"
+                } else {
+                    "false"
+                },
             );
-        Ok(context_for(store, identity, &roles))
+        Ok(context_for_roles(store, identity, &roles))
     }
 
     fn authenticate_api_key(
@@ -375,20 +491,46 @@ impl HttpSecurityState {
                 let (id, secret) = text.split_once(':')?;
                 Some((id.to_owned(), secret.to_owned()))
             });
-        if let Some((id, secret)) = parsed
-            && let Some(entry) = self.api_keys.get(&id)
-        {
-            if constant_time_eq(
-                entry.secret_hash.as_bytes(),
-                sha256_hex(secret.as_bytes()).as_bytes(),
-            ) {
-                return self.context_from_identity(&entry.identity, client_ip);
+        if let Some((id, secret)) = parsed {
+            let entry = self
+                .dynamic
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .api_keys
+                .get(&id)
+                .cloned();
+            if let Some(entry) = entry {
+                if constant_time_eq(
+                    entry.secret_hash.as_bytes(),
+                    sha256_hex(secret.as_bytes()).as_bytes(),
+                ) {
+                    return self.context_from_identity(
+                        &entry.identity,
+                        client_ip,
+                        AUTHENTICATED_BY_API_KEY,
+                        API_KEY_ID_ATTR,
+                        id,
+                    );
+                }
+                return Err(unauthorized_response("invalid API key secret"));
             }
-            return Err(unauthorized_response("invalid API key secret"));
         }
         let hash = sha256_hex(token.as_bytes());
-        if let Some(identity) = self.bearer_tokens.get(&hash) {
-            return self.context_from_identity(identity, client_ip);
+        let identity = self
+            .dynamic
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .bearer_tokens
+            .get(&hash)
+            .cloned();
+        if let Some(identity) = identity {
+            return self.context_from_identity(
+                &identity,
+                client_ip,
+                AUTHENTICATED_BY_BEARER,
+                TOKEN_HASH_ATTR,
+                hash,
+            );
         }
         Err(unauthorized_response("invalid API key"))
     }
@@ -397,17 +539,20 @@ impl HttpSecurityState {
         &self,
         identity: &TokenIdentity,
         client_ip: std::net::IpAddr,
+        auth_by: &str,
+        marker_key: &str,
+        marker_value: String,
     ) -> Result<SecurityContext, Response<FullBytesBody>> {
         let Some(store) = self.store.as_ref() else {
             return Err(unauthorized_response(
                 "security configuration store unavailable",
             ));
         };
-        Ok(context_for(
-            store,
-            UserIdentity::new(identity.username.clone()).with_host(client_ip.to_string()),
-            &identity.roles,
-        ))
+        let user = UserIdentity::new(identity.username.clone())
+            .with_host(client_ip.to_string())
+            .with_attribute(on_behalf_of::AUTHENTICATED_BY_ATTRIBUTE, auth_by)
+            .with_attribute(marker_key, marker_value);
+        Ok(context_for_roles(store, user, &identity.roles))
     }
 }
 
@@ -420,6 +565,18 @@ fn context_for(
 ) -> SecurityContext {
     let epoch = store.current_security_epoch();
     let access = store.access_for(user.clone(), assigned);
+    let principal = user.to_principal(access.roles().to_vec());
+    SecurityContext::new(principal, Tenant::Global, epoch).with_access(access)
+}
+
+/// Context of an authenticated credential limited to the roles in `assigned`.
+fn context_for_roles(
+    store: &SecurityConfigStore,
+    user: UserIdentity,
+    assigned: &[String],
+) -> SecurityContext {
+    let epoch = store.current_security_epoch();
+    let access = store.access_for_roles(user.clone(), assigned);
     let principal = user.to_principal(access.roles().to_vec());
     SecurityContext::new(principal, Tenant::Global, epoch).with_access(access)
 }

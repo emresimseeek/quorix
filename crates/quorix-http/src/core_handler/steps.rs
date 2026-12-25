@@ -167,11 +167,11 @@ impl Step {
         sec: &SecurityContext,
         out: &mut Vec<u8>,
     ) -> QuorixResult<()> {
-        match self.kind {
+        crate::ml_handler::with_ml_caller_security(sec, || match self.kind {
             Kind::Dfs => {
                 let message: DfsStep = decode(payload)?;
                 let asked = Asked::Dfs { message: &message };
-                return moment::at(Some(message.now), || {
+                moment::at(Some(message.now), || {
                     run_search_as(
                         engine,
                         expr,
@@ -182,28 +182,29 @@ impl Step {
                         None,
                         Some(&asked),
                     )
-                });
+                })
             }
-            Kind::Query => {}
-            Kind::Scroll => return scroll_page(engine, &decode(payload)?, &self.peer, sec, out),
-            Kind::Fetch => return fetch(engine, &decode(payload)?, &self.peer, sec, out),
-        }
-        let message: QueryStep = decode(payload)?;
-        let asked = Asked::Query {
-            message: &message,
-            peer: &self.peer,
-        };
-        moment::at(Some(message.now), || {
-            run_search_as(
-                engine,
-                expr,
-                message.body.as_bytes(),
-                params,
-                sec,
-                out,
-                None,
-                Some(&asked),
-            )
+            Kind::Query => {
+                let message: QueryStep = decode(payload)?;
+                let asked = Asked::Query {
+                    message: &message,
+                    peer: &self.peer,
+                };
+                moment::at(Some(message.now), || {
+                    run_search_as(
+                        engine,
+                        expr,
+                        message.body.as_bytes(),
+                        params,
+                        sec,
+                        out,
+                        None,
+                        Some(&asked),
+                    )
+                })
+            }
+            Kind::Scroll => scroll_page(engine, &decode(payload)?, &self.peer, sec, out),
+            Kind::Fetch => fetch(engine, &decode(payload)?, &self.peer, sec, out),
         })
     }
 }
@@ -477,6 +478,7 @@ pub(super) fn query(
             && !kept.snapshot.segments.is_empty()
             && !engine.scope_has_nested_fields(&kept)
             && !aggs_skip_early_termination(tree)
+            && query_supports_early_termination(&request.query)
         {
             reply.terminated_early = true;
         }
@@ -756,7 +758,7 @@ fn fetch_held(
         if !message.scores.is_empty() && message.scores.len() == result.response.hits.len() {
             for (hit, &bits) in result.response.hits.iter_mut().zip(&message.scores) {
                 let score = f32::from_bits(bits);
-                hit.score = Some(score);
+                hit.score = (!score.is_nan()).then_some(score);
                 for (spec, value) in held.request.sort.iter().zip(&mut hit.sort) {
                     if matches!(spec.field, quorix_search::SortField::Score) {
                         *value = SortValue::Score(score);
@@ -796,11 +798,12 @@ fn fetch_held(
 }
 
 /// One search that fills the `inner_hits` of the groups of a collapsed search.
+/// One search that fills the `inner_hits` of the groups of a collapsed search.
 #[derive(Debug, Clone)]
 pub struct InnerSearch {
     /// Its name in the answer.
     pub name: String,
-    body: Map<String, Value>,
+    pub(crate) body: Map<String, Value>,
 }
 
 /// How a search over several nodes runs.
@@ -829,6 +832,9 @@ pub struct Plan {
     pub pipeline: Option<Arc<quorix_search::SearchPipelineDefinition>>,
     /// Request context passed to response processors of `pipeline`.
     pub pipeline_request: Option<SearchRequest>,
+    /// Semantic highlighting plan executed once on the coordinating node after response
+    /// processors and after DLS/FLS source filtering.
+    pub semantic_highlight: Option<Arc<crate::semantic_highlight::SemanticHighlightPlan>>,
     /// Telemetry gathered during request/phase-results processors when `verbose_pipeline` or
     /// `profile` is requested.
     pub telemetry: Option<quorix_search::PipelineExecutionTelemetry>,
@@ -871,25 +877,45 @@ impl Plan {
     /// The body of the search for the group `value` of the collapse field.
     #[must_use]
     pub fn inner_body(&self, inner: &InnerSearch, value: &Value) -> Vec<u8> {
-        let field = self.field.clone().unwrap_or_default();
-        let in_group = if value.is_null() {
-            json!({"bool": {"must_not": [{"exists": {"field": field}}]}})
-        } else {
-            json!({"match": {field: value}})
-        };
-        // Without a query the hits of a group have no score.
-        let query = match &self.query {
-            Some(query) => json!({"bool": {"must": [query], "filter": [in_group]}}),
-            None => json!({"bool": {"filter": [{"match_all": {}}, in_group]}}),
-        };
-        let mut body = inner.body.clone();
-        body.insert("query".to_owned(), query);
-        body.insert("search_pipeline".to_owned(), json!("_none"));
-        if let Some(filter) = &self.post_filter {
-            body.insert("post_filter".to_owned(), filter.clone());
-        }
-        serde_json::to_vec(&Value::Object(body)).unwrap_or_default()
+        let field = self.field.as_deref().unwrap_or_default();
+        let body = build_collapse_inner_body(
+            field,
+            self.query.as_ref(),
+            self.post_filter.as_ref(),
+            &inner.body,
+            value,
+        );
+        serde_json::to_vec(&body).unwrap_or_default()
     }
+}
+
+/// Builds the search request body for expanding one collapsed group value (`null` matches docs
+/// missing the collapse field).
+#[must_use]
+pub(crate) fn build_collapse_inner_body(
+    field: &str,
+    outer_query: Option<&Value>,
+    post_filter: Option<&Value>,
+    inner_spec: &Map<String, Value>,
+    value: &Value,
+) -> Value {
+    let in_group = if value.is_null() {
+        json!({"bool": {"must_not": [{"exists": {"field": field}}]}})
+    } else {
+        json!({"match": {field: value}})
+    };
+    // Without a query the hits of a group have no score.
+    let query = match outer_query {
+        Some(query) => json!({"bool": {"must": [query], "filter": [in_group]}}),
+        None => json!({"bool": {"filter": [{"match_all": {}}, in_group]}}),
+    };
+    let mut body = inner_spec.clone();
+    body.insert("query".to_owned(), query);
+    body.insert("search_pipeline".to_owned(), json!("_none"));
+    if let Some(filter) = post_filter {
+        body.insert("post_filter".to_owned(), filter.clone());
+    }
+    Value::Object(body)
 }
 
 /// How the search `body` over `indices` runs in two steps; `None` for a request that needs the
@@ -1141,12 +1167,7 @@ fn plan_at(
         Some((hybrid, _)) => {
             hybrid.validate().ok()?;
             let fusion = request.hybrid_fusion.clone().unwrap_or_default();
-            let base_window = request.from.saturating_add(request.size);
-            let mut fetch_depth = hybrid
-                .pagination_depth
-                .unwrap_or(base_window)
-                .max(base_window)
-                .max(1);
+            let mut fetch_depth = hybrid.pagination_depth.unwrap_or(request.size).max(1);
             if let quorix_query::HybridFusionConfig::Rrf(ref rrf) = fusion
                 && let Some(ws) = rrf.window_size
             {
@@ -1160,6 +1181,8 @@ fn plan_at(
                 fusion,
                 boost: hybrid.boost,
                 min_score: request.min_score,
+                sort: request.sort.clone(),
+                track_scores: request.track_scores,
                 track_total_hits: if params.contains_key("scroll") {
                     quorix_query::TrackTotalHits::Accurate
                 } else {
@@ -1206,6 +1229,12 @@ fn plan_at(
             batched_reduce_size,
             now,
         });
+    let semantic_highlight = crate::semantic_highlight::resolve_plan(
+        parsed.highlight.as_ref(),
+        &request.query,
+        parsed.semantic_highlighting_batch,
+    )
+    .map(Arc::new);
     Some(Plan {
         refusal: aggs
             .as_ref()
@@ -1243,6 +1272,7 @@ fn plan_at(
         hybrid,
         pipeline_request: active_pipeline.as_ref().map(|_| request.clone()),
         pipeline: active_pipeline,
+        semantic_highlight,
         telemetry,
         step_body,
         rollup: has_rollup.then(|| Arc::new(rollup)),
@@ -1261,8 +1291,26 @@ pub(super) fn aggs_skip_early_termination(tree: &quorix_agg::AggTree) -> bool {
             quorix_agg::AggKind::Sampler(_)
                 | quorix_agg::AggKind::DiversifiedSampler(_)
                 | quorix_agg::AggKind::Parent(_)
+                | quorix_agg::AggKind::GeohexGrid(_)
         ) || aggs_skip_early_termination(&spec.sub_aggs)
     })
+}
+
+/// Queries whose hit count terminates early on OpenSearch 3.10.1 (`Weight.count()`).
+pub(super) fn query_supports_early_termination(query: &quorix_query::Query) -> bool {
+    use quorix_query::Query;
+    match query {
+        Query::MatchAll(_) | Query::Term(_) | Query::Match(_) | Query::Exists(_) => true,
+        Query::ConstantScore(cs) => query_supports_early_termination(&cs.filter),
+        Query::Bool(b) => {
+            b.should.is_empty()
+                && b.must_not.is_empty()
+                && (!b.must.is_empty() || !b.filter.is_empty())
+                && b.must.iter().all(query_supports_early_termination)
+                && b.filter.iter().all(query_supports_early_termination)
+        }
+        _ => false,
+    }
 }
 
 /// Replaces `{"percolate": {"field": ...}}` clauses with `{"match_all": {}}` for coordinator-side
@@ -1357,6 +1405,7 @@ fn refusal_plan_with(error: (u16, Value), now: i64) -> Plan {
         hybrid: None,
         pipeline: None,
         pipeline_request: None,
+        semantic_highlight: None,
         telemetry: None,
         step_body: None,
         rollup: None,
@@ -1373,7 +1422,7 @@ fn refusal_plan_with(error: (u16, Value), now: i64) -> Plan {
 }
 
 /// The `inner_hits` of the `collapse` of a body, as search bodies.
-fn inner_searches(raw: &Map<String, Value>) -> Option<Vec<InnerSearch>> {
+pub(crate) fn inner_searches(raw: &Map<String, Value>) -> Option<Vec<InnerSearch>> {
     let listed = match raw.get("collapse").and_then(|c| c.get("inner_hits")) {
         None => return Some(Vec::new()),
         Some(Value::Array(list)) => list.clone(),
@@ -1541,12 +1590,14 @@ pub fn apply_response_pipeline(
     engine: &SingleNodeEngine,
     plan: &Plan,
     out: &mut Rendered,
+    sec: Option<&SecurityContext>,
 ) -> QuorixResult<()> {
     let mut telemetry = plan.telemetry.clone();
     let mut rag_answer = None;
     if let Some(pipeline) = &plan.pipeline
         && !pipeline.response_processors.is_empty()
     {
+        let caller = crate::ml_handler::resolve_ml_caller_security(engine, sec)?;
         let mut originals: Vec<Map<String, Value>> = Vec::with_capacity(out.hits.len());
         let mut docs: Vec<quorix_search::SearchHitDocument> = Vec::with_capacity(out.hits.len());
         for (pos, raw_hit) in out.hits.iter().enumerate() {
@@ -1597,12 +1648,14 @@ pub fn apply_response_pipeline(
             rag_answer: None,
         };
         let neural = engine.neural_provider();
-        pipeline.execute_response_processors_with_neural(
-            &mut response,
-            plan.pipeline_request.as_ref(),
-            neural.as_deref(),
-            telemetry.as_mut(),
-        )?;
+        crate::ml_handler::with_optional_ml_caller_security(caller, || {
+            pipeline.execute_response_processors_with_neural(
+                &mut response,
+                plan.pipeline_request.as_ref(),
+                neural.as_deref(),
+                telemetry.as_mut(),
+            )
+        })?;
         let mut updated = Vec::with_capacity(response.hits.len());
         for doc in response.hits {
             let mut map = originals[doc.segment_index].clone();
@@ -1626,7 +1679,11 @@ pub fn apply_response_pipeline(
             updated.push(serde_json::to_string(&Value::Object(map)).map_err(internal)?);
         }
         out.hits = updated;
+        out.max_score = response.max_score;
         rag_answer = response.rag_answer;
+    }
+    if let Some(ref sem) = plan.semantic_highlight {
+        crate::semantic_highlight::apply_to_rendered(engine, sem, &mut out.hits, sec)?;
     }
     if telemetry.is_some() || rag_answer.is_some() {
         let mut ext = Vec::with_capacity(128);
@@ -1753,6 +1810,47 @@ mod tests {
         )));
         assert!(aggs_skip_early_termination(&parse(
             r#"{"f":{"filter":{"match_all":{}},"aggs":{"p":{"parent":{"type":"parent"}}}}}"#
+        )));
+        assert!(aggs_skip_early_termination(&parse(
+            r#"{"h":{"geohex_grid":{"field":"loc","precision":3}}}"#
+        )));
+    }
+
+    #[test]
+    fn query_supports_early_termination_matches_opensearch() {
+        let parse = |raw: &str| quorix_query::parse_query_dsl(raw).expect("parse query");
+        assert!(query_supports_early_termination(&parse(
+            r#"{"match_all":{}}"#
+        )));
+        assert!(query_supports_early_termination(&parse(
+            r#"{"term":{"k":"k1"}}"#
+        )));
+        assert!(query_supports_early_termination(&parse(
+            r#"{"match":{"t":"red"}}"#
+        )));
+        assert!(query_supports_early_termination(&parse(
+            r#"{"exists":{"field":"k"}}"#
+        )));
+        assert!(query_supports_early_termination(&parse(
+            r#"{"constant_score":{"filter":{"term":{"k":"k1"}}}}"#
+        )));
+        assert!(query_supports_early_termination(&parse(
+            r#"{"bool":{"filter":[{"term":{"k":"k1"}}]}}"#
+        )));
+        assert!(!query_supports_early_termination(&parse(
+            r#"{"range":{"n":{"lt":40}}}"#
+        )));
+        assert!(!query_supports_early_termination(&parse(
+            r#"{"bool":{"filter":[{"range":{"n":{"lt":40}}}]}}"#
+        )));
+        assert!(!query_supports_early_termination(&parse(
+            r#"{"terms":{"k":["k1","k2"]}}"#
+        )));
+        assert!(!query_supports_early_termination(&parse(
+            r#"{"prefix":{"k":"k"}}"#
+        )));
+        assert!(!query_supports_early_termination(&parse(
+            r#"{"match_none":{}}"#
         )));
     }
 }

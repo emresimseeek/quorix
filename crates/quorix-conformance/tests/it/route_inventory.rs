@@ -75,8 +75,17 @@ async fn start_live_node() -> LiveNode {
     }
 }
 
+/// Operations that a node refuses with 501 on purpose: they need models, algorithms or tools that
+/// run on the node itself. The known differences in `README.md` name them.
+const REFUSED_OPERATIONS: [&str; 4] = [
+    "ml.execute_algorithm",
+    "ml.execute_tool",
+    "ml.train",
+    "ml.train_predict",
+];
+
 #[tokio::test]
-async fn all_815_openapi_routes_plus_alerting_and_ad_achieve_100pct_coverage() {
+async fn all_openapi_routes_answer_except_the_refused_ones() {
     let node = start_live_node().await;
     let audit = RouteInventoryAudit::run_live(node.addr).await;
     let m = &audit.matrix;
@@ -161,14 +170,22 @@ async fn all_815_openapi_routes_plus_alerting_and_ad_achieve_100pct_coverage() {
         m.alerting_routes
     );
     assert!(m.ad_routes >= 28, "ad_routes={}", m.ad_routes);
-    assert_eq!(m.unimplemented_501, 0, "found 501 routes: {unimpl:#?}");
+    let mut refused: Vec<&str> = audit
+        .unimplemented_probes()
+        .iter()
+        .map(|p| p.operation_group.as_ref())
+        .collect();
+    refused.sort_unstable();
+    assert_eq!(refused, REFUSED_OPERATIONS, "found 501 routes: {unimpl:#?}");
     assert_eq!(m.method_not_allowed_405, 0, "found 405 routes: {mna:#?}");
     assert_eq!(
         m.unrouted_404, 0,
         "found unrouted 404 routes: {unrouted:#?}"
     );
-    assert_eq!(m.implemented_openapi, m.total_openapi);
-    assert!((m.coverage_pct - 100.0).abs() < f64::EPSILON);
+    assert_eq!(
+        m.implemented_openapi + REFUSED_OPERATIONS.len(),
+        m.total_openapi
+    );
 }
 
 #[tokio::test]
