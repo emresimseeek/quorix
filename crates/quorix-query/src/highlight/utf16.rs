@@ -125,3 +125,139 @@ pub fn truncate_utf16_safe(text: &str, max_utf16_units: usize) -> &str {
     let end_byte = utf16_offset_to_byte_floor(text, end_utf16);
     &text[..end_byte]
 }
+
+/// Forward cursor mapping sorted UTF-16 code-unit offsets and UTF-8 byte offsets in one pass.
+pub(crate) struct Utf16Cursor<'a> {
+    text: &'a str,
+    byte_pos: usize,
+    u16_pos: u32,
+}
+
+impl<'a> Utf16Cursor<'a> {
+    #[inline]
+    pub(crate) const fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            byte_pos: 0,
+            u16_pos: 0,
+        }
+    }
+
+    /// Returns the valid UTF-8 byte offset for `target_u16`, snapping down inside a surrogate pair.
+    #[inline]
+    pub(crate) fn byte_floor(&mut self, target_u16: u32) -> usize {
+        if target_u16 < self.u16_pos {
+            self.byte_pos = 0;
+            self.u16_pos = 0;
+        }
+        if target_u16 == self.u16_pos {
+            return self.byte_pos;
+        }
+        let bytes = self.text.as_bytes();
+        let len = bytes.len();
+        while self.byte_pos < len && self.u16_pos < target_u16 {
+            let b = bytes[self.byte_pos];
+            if b < 0x80 {
+                // Fast run across contiguous ASCII bytes where 1 byte == 1 UTF-16 code unit.
+                let rem = (target_u16 - self.u16_pos) as usize;
+                let max_end = len.min(self.byte_pos + rem);
+                let mut i = self.byte_pos + 1;
+                while i < max_end && bytes[i] < 0x80 {
+                    i += 1;
+                }
+                let step = i - self.byte_pos;
+                self.byte_pos = i;
+                self.u16_pos += step as u32;
+            } else {
+                let Some(ch) = self.text[self.byte_pos..].chars().next() else {
+                    break;
+                };
+                let ch_units = ch.len_utf16() as u32;
+                if self.u16_pos + ch_units > target_u16 {
+                    return self.byte_pos;
+                }
+                self.byte_pos += ch.len_utf8();
+                self.u16_pos += ch_units;
+            }
+        }
+        self.byte_pos
+    }
+
+    /// Returns the valid UTF-8 byte offset for `target_u16`, snapping up inside a surrogate pair.
+    #[inline]
+    pub(crate) fn byte_ceil(&mut self, target_u16: u32) -> usize {
+        let pos = self.byte_floor(target_u16);
+        if self.u16_pos < target_u16
+            && pos < self.text.len()
+            && let Some(ch) = self.text[pos..].chars().next()
+        {
+            self.byte_pos += ch.len_utf8();
+            self.u16_pos += ch.len_utf16() as u32;
+            return self.byte_pos;
+        }
+        pos
+    }
+
+    /// Converts `[start_u16, end_u16)` to a non-empty valid UTF-8 byte range, preserving the
+    /// cursor at `start_u16` so repeated or overlapping start offsets stay O(1).
+    #[inline]
+    pub(crate) fn span_to_byte_range(
+        &mut self,
+        start_u16: u32,
+        end_u16: u32,
+    ) -> Option<(usize, usize)> {
+        if end_u16 <= start_u16 {
+            return None;
+        }
+        let start_byte = self.byte_floor(start_u16);
+        let saved_u16 = self.u16_pos;
+        let end_byte = self.byte_ceil(end_u16);
+        self.byte_pos = start_byte;
+        self.u16_pos = saved_u16;
+        if start_byte < end_byte
+            && end_byte <= self.text.len()
+            && self.text.is_char_boundary(start_byte)
+            && self.text.is_char_boundary(end_byte)
+        {
+            Some((start_byte, end_byte))
+        } else {
+            None
+        }
+    }
+
+    /// Returns the UTF-16 offset at `target_byte`, snapping down to a char boundary.
+    #[inline]
+    pub(crate) fn u16_of_byte(&mut self, target_byte: usize) -> u32 {
+        let safe = target_byte.min(self.text.len());
+        if safe < self.byte_pos {
+            self.byte_pos = 0;
+            self.u16_pos = 0;
+        }
+        if safe == self.byte_pos {
+            return self.u16_pos;
+        }
+        let bytes = self.text.as_bytes();
+        while self.byte_pos < safe {
+            let b = bytes[self.byte_pos];
+            if b < 0x80 {
+                let mut i = self.byte_pos + 1;
+                while i < safe && bytes[i] < 0x80 {
+                    i += 1;
+                }
+                self.u16_pos += (i - self.byte_pos) as u32;
+                self.byte_pos = i;
+            } else {
+                let Some(ch) = self.text[self.byte_pos..].chars().next() else {
+                    break;
+                };
+                let next_byte = self.byte_pos + ch.len_utf8();
+                if next_byte > safe {
+                    break;
+                }
+                self.byte_pos = next_byte;
+                self.u16_pos += ch.len_utf16() as u32;
+            }
+        }
+        self.u16_pos
+    }
+}

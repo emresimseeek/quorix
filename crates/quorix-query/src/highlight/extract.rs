@@ -1,7 +1,7 @@
 //! Query term extraction and dual-path UTF-16 offset resolution (`POSITIONS_OFFSETS` fast path
 //! with automatic `quorix-analysis` re-analysis fallback).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use quorix_analysis::{AnalysisScratch, AnalyzerRegistry, TokenStream as _};
 use quorix_common::{InternalSystemPrivilege, QuorixResult, SecurityContext};
@@ -11,7 +11,7 @@ use crate::automaton::{Dfa, Fuzziness, bounded_edit_distance, compile_regexp, co
 use crate::dsl::{FuzzyOptions, FuzzyQuery, IntervalRule, MultiMatchType, Query, SpanQuery};
 use crate::multi_field::parse_field_boost_spec;
 
-use super::utf16::utf16_span_to_byte_range;
+use super::utf16::Utf16Cursor;
 
 /// Resolved match occurrence inside a field's source text.
 #[derive(Debug, Clone, PartialEq)]
@@ -1242,7 +1242,11 @@ pub fn extract_spans_from_positions_offsets(
         InternalSystemPrivilege::acquire_audited_internal("quorix-query::highlighter_idf");
     let max_doc = f64::from(seg.doc_count_internal(&priv_token).max(1));
 
-    let mut spans = Vec::new();
+    let has_mtq = !extracted.prefixes.is_empty()
+        || !extracted.wildcards.is_empty()
+        || !extracted.regexps.is_empty()
+        || !extracted.fuzzies.is_empty();
+    let mut raw: Vec<(u32, u32, usize, String, f32)> = Vec::new();
     let mut occs: Vec<PositionOccurrence> = Vec::new();
     let mut seen_terms: HashSet<String> = HashSet::new();
 
@@ -1256,28 +1260,18 @@ pub fn extract_spans_from_positions_offsets(
         if reader.read_doc_occurrences(doc_id, &mut occs)? {
             for occ in &occs {
                 if let (Some(s_u16), Some(e_u16)) = (occ.start_utf16, occ.end_utf16)
-                    && let Some((s_b, e_b)) = utf16_span_to_byte_range(text, s_u16, e_u16)
+                    && e_u16 > s_u16
                 {
-                    spans.push(HighlightSpan {
-                        start_utf16: s_u16,
-                        end_utf16: e_u16,
-                        start_byte: s_b,
-                        end_byte: e_b,
-                        term_id,
-                        term: term.clone(),
-                        weight,
-                    });
+                    raw.push((s_u16, e_u16, term_id, term.clone(), weight));
                 }
             }
         }
-        seen_terms.insert(term.clone());
+        if has_mtq {
+            seen_terms.insert(term.clone());
+        }
     }
 
     // 2. Scan prefixes / wildcards / regexps / fuzzies if present.
-    let has_mtq = !extracted.prefixes.is_empty()
-        || !extracted.wildcards.is_empty()
-        || !extracted.regexps.is_empty()
-        || !extracted.fuzzies.is_empty();
     if has_mtq {
         let mut iter = dict.iter_all();
         while let Some((term_bytes, meta)) = iter.next_ref()? {
@@ -1295,29 +1289,37 @@ pub fn extract_spans_from_positions_offsets(
             if reader.read_doc_occurrences(doc_id, &mut occs)? {
                 for occ in &occs {
                     if let (Some(s_u16), Some(e_u16)) = (occ.start_utf16, occ.end_utf16)
-                        && let Some((s_b, e_b)) = utf16_span_to_byte_range(text, s_u16, e_u16)
+                        && e_u16 > s_u16
                     {
-                        spans.push(HighlightSpan {
-                            start_utf16: s_u16,
-                            end_utf16: e_u16,
-                            start_byte: s_b,
-                            end_byte: e_b,
-                            term_id,
-                            term: term_str.to_owned(),
-                            weight,
-                        });
+                        raw.push((s_u16, e_u16, term_id, term_str.to_owned(), weight));
                     }
                 }
             }
         }
     }
 
+    raw.sort_by_key(|&(s_u16, e_u16, term_id, _, _)| (s_u16, e_u16, term_id));
+    let mut cursor = Utf16Cursor::new(text);
+    let mut spans = Vec::with_capacity(raw.len());
+    for (s_u16, e_u16, term_id, term, weight) in raw {
+        if let Some((s_b, e_b)) = cursor.span_to_byte_range(s_u16, e_u16) {
+            spans.push(HighlightSpan {
+                start_utf16: s_u16,
+                end_utf16: e_u16,
+                start_byte: s_b,
+                end_byte: e_b,
+                term_id,
+                term,
+                weight,
+            });
+        }
+    }
     spans.sort_by_key(|s| (s.start_byte, s.end_byte, s.term_id));
     Ok(Some(spans))
 }
 
-/// Fallback path: re-analyzes `text` on the fly using `AnalyzerRegistry` and collects UTF-16
-/// match spans safely converted to UTF-8 byte ranges.
+/// Fallback path: streams `text` through `AnalyzerRegistry`, allocates only for matching tokens,
+/// and converts UTF-16 match spans to UTF-8 byte ranges in one forward pass.
 #[must_use]
 pub fn extract_spans_by_reanalysis(
     text: &str,
@@ -1325,47 +1327,94 @@ pub fn extract_spans_by_reanalysis(
     registry: &AnalyzerRegistry,
     analyzer_name: &str,
 ) -> Vec<HighlightSpan> {
-    let tokens = analyze_to_tokens(registry, analyzer_name, text);
-    if tokens.is_empty() {
-        return Vec::new();
+    let mut raw: Vec<(u32, u32, usize, String)> = Vec::new();
+    match analyzer_kind(analyzer_name) {
+        AnalyzerKind::Plain(name) | AnalyzerKind::SaytRoot(name) => {
+            let Some(analyzer) = registry.get(name).or_else(|| registry.get("standard")) else {
+                return Vec::new();
+            };
+            let buf_cap = if analyzer.char_filter_count() > 0 || analyzer.has_stream_filter() {
+                text.len()
+            } else {
+                64
+            };
+            let mut scratch = AnalysisScratch::with_capacity(
+                buf_cap,
+                16,
+                analyzer.char_filter_count(),
+                analyzer.token_filter_count(),
+            );
+            let mut stream = analyzer.pipeline(text, &mut scratch);
+            while let Some(tok) = stream.next_token() {
+                if tok.end_utf16 > tok.start_utf16
+                    && let Some(term_id) = extracted.matches_term(tok.text)
+                {
+                    raw.push((tok.start_utf16, tok.end_utf16, term_id, tok.text.to_owned()));
+                }
+            }
+        }
+        AnalyzerKind::Shingle(size, base) => {
+            let Some(analyzer) = registry.get(base).or_else(|| registry.get("standard")) else {
+                return Vec::new();
+            };
+            let buf_cap = if analyzer.char_filter_count() > 0 || analyzer.has_stream_filter() {
+                text.len()
+            } else {
+                64
+            };
+            let mut scratch = AnalysisScratch::with_capacity(
+                buf_cap,
+                16,
+                analyzer.char_filter_count(),
+                analyzer.token_filter_count(),
+            );
+            let mut stream = analyzer.pipeline(text, &mut scratch);
+            let mut window: VecDeque<(String, u32, u32)> = VecDeque::with_capacity(size);
+            let mut joined = String::new();
+            while let Some(tok) = stream.next_token() {
+                if window.len() == size {
+                    window.pop_front();
+                }
+                window.push_back((tok.text.to_owned(), tok.start_utf16, tok.end_utf16));
+                if window.len() == size {
+                    joined.clear();
+                    for (idx, (t, _, _)) in window.iter().enumerate() {
+                        if idx > 0 {
+                            joined.push(' ');
+                        }
+                        joined.push_str(t);
+                    }
+                    let start_u16 = window[0].1;
+                    let end_u16 = window[size - 1].2;
+                    if end_u16 > start_u16
+                        && let Some(term_id) = extracted.matches_term(&joined)
+                    {
+                        raw.push((start_u16, end_u16, term_id, joined.clone()));
+                    }
+                }
+            }
+        }
     }
 
-    let mut spans = Vec::new();
-    for (tok, _pos, start_u16, end_u16) in &tokens {
-        if let Some(term_id) = extracted.matches_term(tok)
-            && let Some((start_byte, end_byte)) =
-                utf16_span_to_byte_range(text, *start_u16, *end_u16)
-        {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    raw.sort_by_key(|&(s_u16, e_u16, term_id, _)| (s_u16, e_u16, term_id));
+    let mut cursor = Utf16Cursor::new(text);
+    let mut spans = Vec::with_capacity(raw.len());
+    for (start_u16, end_u16, term_id, term) in raw {
+        if let Some((start_byte, end_byte)) = cursor.span_to_byte_range(start_u16, end_u16) {
             spans.push(HighlightSpan {
-                start_utf16: *start_u16,
-                end_utf16: *end_u16,
+                start_utf16: start_u16,
+                end_utf16: end_u16,
                 start_byte,
                 end_byte,
                 term_id,
-                term: tok.clone(),
+                term,
                 weight: 1.0,
             });
         }
     }
-
-    // Phrase-only refinement: if we have phrases and also single terms, ensure matched phrase
-    // tokens stay present (all phrase terms were already interned in `exact_terms`).
-    if !extracted.phrases.is_empty() {
-        let mut by_term: HashMap<&str, Vec<(u32, u32, u32)>> = HashMap::new();
-        for (tok, pos, s, e) in &tokens {
-            by_term
-                .entry(tok.as_str())
-                .or_default()
-                .push((*pos, *s, *e));
-        }
-        for phrase in &extracted.phrases {
-            if phrase.tokens.len() <= 1 {
-                continue;
-            }
-            let _ = (&phrase.slop, &phrase.term_ids, &by_term);
-        }
-    }
-
     spans.sort_by_key(|s| (s.start_byte, s.end_byte, s.term_id));
     spans
 }

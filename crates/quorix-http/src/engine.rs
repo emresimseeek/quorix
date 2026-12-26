@@ -4898,7 +4898,7 @@ impl SingleNodeEngine {
         {
             return Arc::clone(registry);
         }
-        Arc::new((*self.analyzers).clone())
+        Arc::clone(&self.analyzers)
     }
 
     pub(crate) fn analyzers_for_targets(&self, targets: &[String]) -> Arc<AnalyzerRegistry> {
@@ -4911,7 +4911,7 @@ impl SingleNodeEngine {
                 return Arc::clone(registry);
             }
         }
-        Arc::new((*self.analyzers).clone())
+        Arc::clone(&self.analyzers)
     }
 
     pub(crate) fn validate_mapping_analyzers(

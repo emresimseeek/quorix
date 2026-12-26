@@ -2285,12 +2285,13 @@ impl SearchRun<'_> {
                     sec,
                 )
                 .map_err(|err| self.fetch_failed(err))?;
-                compute_highlights(
+                crate::highlight_hits::compute_highlights_in_scope(
                     engine,
                     highlight,
                     &request.query,
                     &result.response.hits,
                     &derived_sources,
+                    Some(scope),
                     sec,
                 )
                 .map_err(|err| self.fetch_failed(err))?
