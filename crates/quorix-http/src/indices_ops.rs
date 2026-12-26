@@ -1967,8 +1967,17 @@ impl SingleNodeEngine {
                     .shard(idx)
                     .ok()
                     .map(|shard| Arc::clone(&Self::lock(&shard).metadata));
+                let registry = self.analyzers_for_index(idx);
                 if let Some(meta) = meta.as_deref()
                     && let Err(err) = crate::validate_query::check_against_mapping(meta, &query)
+                {
+                    return Some(crate::validate_query::exception_text(&err));
+                }
+                if let Err(err) = quorix_search::rewrite_neural_sparse_queries_with_analyzers(
+                    &query,
+                    Some(&registry),
+                    None,
+                ) && !matches!(err, QuorixError::IllegalArgument { ref reason } if reason.contains("cannot be called"))
                 {
                     return Some(crate::validate_query::exception_text(&err));
                 }
@@ -2039,6 +2048,14 @@ impl SingleNodeEngine {
                                     &meta.mapping,
                                 )
                                 .unwrap_or(unit_query);
+                                let unit_query =
+                                    quorix_search::rewrite_neural_sparse_queries_with_analyzers(
+                                        &unit_query,
+                                        Some(&registry),
+                                        None,
+                                    )
+                                    .map(|(q, _)| q)
+                                    .unwrap_or(unit_query);
                                 quorix_search::lucene::query_text(
                                     &unit_query,
                                     &meta.mapping,
@@ -2075,6 +2092,13 @@ impl SingleNodeEngine {
                         }
                         let query = crate::engine::rewrite_query_for_index(&query, &meta.mapping)
                             .unwrap_or(query);
+                        let query = quorix_search::rewrite_neural_sparse_queries_with_analyzers(
+                            &query,
+                            Some(&registry),
+                            None,
+                        )
+                        .map(|(q, _)| q)
+                        .unwrap_or(query);
                         quorix_search::lucene::query_text(
                             &query,
                             &meta.mapping,
@@ -2186,8 +2210,12 @@ impl SingleNodeEngine {
         // The query a search of this index runs.
         self.rewrite_index_field(&scope, 0, &mut query, sec)?;
         let query = crate::engine::rewrite_query_for_index(&query, &meta.mapping)?;
-        let query =
-            self.rewrite_neural_for_search_with_mapping(&query, Some(&meta.mapping), false)?;
+        let query = self.rewrite_neural_for_search_with_mapping_and_analyzers(
+            &query,
+            Some(&meta.mapping),
+            Some(&analyzers),
+            false,
+        )?;
         let plan = quorix_query::PreparedShardPlan::prepare_unfolded(
             &query,
             &seg_refs,

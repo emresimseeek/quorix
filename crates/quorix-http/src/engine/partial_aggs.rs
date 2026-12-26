@@ -168,7 +168,12 @@ impl SingleNodeEngine {
                 if scope.segment_range(position).is_empty() {
                     check_values_against_mapping(&own, &mapping, sec)?;
                 }
-                own = self.rewrite_neural_for_search_with_mapping(&own, Some(&mapping), false)?;
+                own = self.rewrite_neural_for_search_with_mapping_and_analyzers(
+                    &own,
+                    Some(&mapping),
+                    Some(&self.analyzers_for_index(&shard.name)),
+                    false,
+                )?;
             } else {
                 own = self.rewrite_neural_for_search(&own, false)?;
             }

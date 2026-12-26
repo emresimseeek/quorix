@@ -6,3 +6,4 @@ mod language_analyzers;
 mod standard_tokenizer_golden;
 mod token_filters;
 mod tokenizers_char_filters;
+mod wordpiece;

@@ -69,6 +69,31 @@ impl TokenBuffer {
         self.cursor = 0;
     }
 
+    /// Applies char-filter offset corrections in place to all currently staged tokens.
+    pub(crate) fn correct_offsets(
+        &mut self,
+        char_filters: &[Box<dyn CharFilter + Send + Sync>],
+        char_correctors: &[OffsetCorrector],
+    ) {
+        if char_filters.is_empty() {
+            return;
+        }
+        let cf_count = char_filters.len();
+        for tok in &mut self.tokens {
+            for (filter, corrector) in char_filters
+                .iter()
+                .zip(char_correctors[..cf_count].iter())
+                .rev()
+            {
+                tok.start_utf16 = filter.correct_offset(tok.start_utf16, corrector);
+                tok.end_utf16 = filter.correct_offset(tok.end_utf16, corrector);
+            }
+            if tok.end_utf16 < tok.start_utf16 {
+                tok.end_utf16 = tok.start_utf16;
+            }
+        }
+    }
+
     /// Returns the total number of staged tokens currently stored in this buffer.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -504,6 +529,24 @@ pub trait Tokenizer {
     fn trailing_pos_inc(&self, _input: &str, _cursor: &TokenizerCursor) -> u32 {
         0
     }
+
+    /// Returns `true` when this tokenizer emits tokens through [`Self::tokenize_into`] instead of
+    /// zero-copy [`Self::next_token`].
+    fn is_buffered(&self) -> bool {
+        false
+    }
+
+    /// Optional bulk tokenization path for tokenizers that normalize or synthesize token text.
+    /// Returns `true` when handled and `out` has been populated with all tokens for `input`.
+    fn tokenize_into(&self, _input: &str, _out: &mut TokenBuffer) -> bool {
+        false
+    }
+
+    /// Optional precomputed sparse query token weight for `token` (e.g. IDF tables for
+    /// `bert-uncased` and `mbert-uncased`). Returns `None` for ordinary analyzers.
+    fn sparse_token_weight(&self, _token: &str) -> Option<f32> {
+        None
+    }
 }
 
 /// A [`TokenStream`] that can be rewound onto a new input slice while reusing allocated buffers.
@@ -913,7 +956,7 @@ impl<'a, 's, 'i> AnalyzerPipeline<'a, 's, 'i> {
             self.analyzer
                 .tokenizer
                 .reset_cursor(self.input, &mut self.scratch.tokenizer_cursor);
-            if self.analyzer.has_stream_filter() {
+            if self.analyzer.has_stream_filter() || self.analyzer.tokenizer.is_buffered() {
                 self.buffer_full_stream();
             }
             return;
@@ -970,7 +1013,7 @@ impl<'a, 's, 'i> AnalyzerPipeline<'a, 's, 'i> {
                 .tokenizer
                 .reset_cursor(&self.scratch.char_buf_b, &mut self.scratch.tokenizer_cursor),
         }
-        if self.analyzer.has_stream_filter() {
+        if self.analyzer.has_stream_filter() || self.analyzer.tokenizer.is_buffered() {
             self.buffer_full_stream();
         }
     }
@@ -1000,30 +1043,45 @@ impl<'a, 's, 'i> AnalyzerPipeline<'a, 's, 'i> {
         self.scratch.stage_a.set_final_offset(end);
         self.scratch.stage_b.set_final_offset(end);
         self.scratch.stage_a.clear();
-        loop {
-            let raw_opt = match self.scratch.active_text {
-                ActiveText::Original => self
-                    .analyzer
-                    .tokenizer
-                    .next_token(self.input, &mut self.scratch.tokenizer_cursor),
-                ActiveText::BufA => self
-                    .analyzer
-                    .tokenizer
-                    .next_token(&self.scratch.char_buf_a, &mut self.scratch.tokenizer_cursor),
-                ActiveText::BufB => self
-                    .analyzer
-                    .tokenizer
-                    .next_token(&self.scratch.char_buf_b, &mut self.scratch.tokenizer_cursor),
-            };
-            let Some(mut tok) = raw_opt else {
-                break;
-            };
-            correct_token_offsets(
-                &self.analyzer.char_filters,
-                &self.scratch.char_correctors,
-                &mut tok,
-            );
-            self.scratch.stage_a.push_token_ref(tok);
+        let active_str = match self.scratch.active_text {
+            ActiveText::Original => self.input,
+            ActiveText::BufA => &self.scratch.char_buf_a,
+            ActiveText::BufB => &self.scratch.char_buf_b,
+        };
+        if self
+            .analyzer
+            .tokenizer
+            .tokenize_into(active_str, &mut self.scratch.stage_a)
+        {
+            self.scratch
+                .stage_a
+                .correct_offsets(&self.analyzer.char_filters, &self.scratch.char_correctors);
+        } else {
+            loop {
+                let raw_opt = match self.scratch.active_text {
+                    ActiveText::Original => self
+                        .analyzer
+                        .tokenizer
+                        .next_token(self.input, &mut self.scratch.tokenizer_cursor),
+                    ActiveText::BufA => self
+                        .analyzer
+                        .tokenizer
+                        .next_token(&self.scratch.char_buf_a, &mut self.scratch.tokenizer_cursor),
+                    ActiveText::BufB => self
+                        .analyzer
+                        .tokenizer
+                        .next_token(&self.scratch.char_buf_b, &mut self.scratch.tokenizer_cursor),
+                };
+                let Some(mut tok) = raw_opt else {
+                    break;
+                };
+                correct_token_offsets(
+                    &self.analyzer.char_filters,
+                    &self.scratch.char_correctors,
+                    &mut tok,
+                );
+                self.scratch.stage_a.push_token_ref(tok);
+            }
         }
 
         let mut src_is_a = true;

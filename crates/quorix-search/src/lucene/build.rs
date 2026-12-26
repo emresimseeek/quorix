@@ -612,14 +612,43 @@ impl<'a> Fields<'a> {
             Query::Neural(q) => {
                 self.other(query, format!("neural(field={}, k={:?})", q.field, q.k))
             }
-            Query::NeuralSparse(q) => self.other(
-                query,
-                format!(
-                    "neural_sparse(field={}, tokens={})",
-                    q.field,
-                    q.query_tokens.len()
-                ),
-            ),
+            Query::NeuralSparse(q) => {
+                if q.query_tokens.len() == 1 {
+                    let (tok, w) = &q.query_tokens[0];
+                    boosted(
+                        Node::Feature {
+                            field: q.field.clone(),
+                            feature: tok.clone(),
+                            function: quorix_query::RankFeatureFunction::Linear,
+                        },
+                        *w * q.boost,
+                    )
+                } else if !q.query_tokens.is_empty() {
+                    let clauses = q
+                        .query_tokens
+                        .iter()
+                        .map(|(tok, w)| {
+                            (
+                                Occur::Should,
+                                boosted(
+                                    Node::Feature {
+                                        field: q.field.clone(),
+                                        feature: tok.clone(),
+                                        function: quorix_query::RankFeatureFunction::Linear,
+                                    },
+                                    *w * q.boost,
+                                ),
+                            )
+                        })
+                        .collect();
+                    Node::Bool {
+                        clauses,
+                        required: 0,
+                    }
+                } else {
+                    self.other(query, format!("neural_sparse(field={}, tokens=0)", q.field))
+                }
+            }
             Query::TermsLookup(q) => self.other(
                 query,
                 format!("terms_lookup(field={}, index={})", q.field, q.index),
