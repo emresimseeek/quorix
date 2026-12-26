@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Speed up highlighting over long texts by reusing segment `POSITIONS_OFFSETS`, caching per-index highlight state and `AnalyzerRegistry` handles, extracting only requested `_source` fields without allocating a JSON DOM, streaming fallback re-analysis without allocating non-matching tokens, and bounding sentence/word segmentation lazily around match offsets.
+
 ### Added
 
 - `neural_sparse` queries work without a model ([#131](https://github.com/emresimseeek/quorix/issues/131)): the analyzers
