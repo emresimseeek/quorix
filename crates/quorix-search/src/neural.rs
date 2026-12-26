@@ -9,7 +9,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use quorix_common::{QuorixError, QuorixResult};
-use quorix_query::{EmbeddingProvider, Query};
+use quorix_query::{AnalyzerRegistry, EmbeddingProvider, Query};
+
+/// Default analyzer used for `neural_sparse` queries when neither `model_id` nor `query_tokens`
+/// is provided, matching OpenSearch 3.10.1 (`NeuralSparseQueryBuilder.DEFAULT_ANALYZER`).
+pub const DEFAULT_NEURAL_SPARSE_ANALYZER: &str = "bert-uncased";
 
 /// Default vector dimension produced by [`DeterministicNeuralProvider`].
 pub const DEFAULT_FALLBACK_DIM: usize = 16;
@@ -96,15 +100,92 @@ impl EmbeddingProvider for NeuralEmbeddingAdapter {
     }
 }
 
+/// Validates coordinator-level `Query::NeuralSparse` constraints (`model_id` cannot coexist with
+/// `analyzer`, and neither `model_id`, `analyzer`, nor `query_text` may be empty when encoding is
+/// requested).
+pub fn validate_neural_sparse_conflicts(query: &Query) -> QuorixResult<()> {
+    match query {
+        Query::NeuralSparse(q)
+            if !q.query_tokens_present && q.query_tokens.is_empty() && q.query_text.is_some() =>
+        {
+            if let (Some(model_id), Some(analyzer)) = (&q.model_id, &q.analyzer) {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!(
+                        "Cannot use both [model_id: {model_id}] and [analyzer: {analyzer}] for neural sparse query tokenization. Specify only one tokenization method. These parameters can be set either in the query or through the neural_query_enricher search processor."
+                    ),
+                });
+            }
+            Ok(())
+        }
+        Query::Hybrid(q) => {
+            for sub in &q.queries {
+                validate_neural_sparse_conflicts(sub)?;
+            }
+            if let Some(f) = q.filter.as_deref() {
+                validate_neural_sparse_conflicts(f)?;
+            }
+            Ok(())
+        }
+        Query::Bool(b) => {
+            for c in b
+                .must
+                .iter()
+                .chain(&b.filter)
+                .chain(&b.should)
+                .chain(&b.must_not)
+            {
+                validate_neural_sparse_conflicts(c)?;
+            }
+            Ok(())
+        }
+        Query::ConstantScore(cs) => validate_neural_sparse_conflicts(&cs.filter),
+        Query::Boosting(b) => {
+            validate_neural_sparse_conflicts(&b.positive)?;
+            validate_neural_sparse_conflicts(&b.negative)
+        }
+        Query::DisMax(dm) => {
+            for sub in &dm.queries {
+                validate_neural_sparse_conflicts(sub)?;
+            }
+            Ok(())
+        }
+        Query::FunctionScore(fs) => {
+            validate_neural_sparse_conflicts(&fs.query)?;
+            for f in &fs.functions {
+                if let Some(ref flt) = f.filter {
+                    validate_neural_sparse_conflicts(flt)?;
+                }
+            }
+            Ok(())
+        }
+        Query::Pinned(p) => validate_neural_sparse_conflicts(&p.organic),
+        Query::Nested(n) => validate_neural_sparse_conflicts(&n.query),
+        Query::HasChild(hc) => validate_neural_sparse_conflicts(&hc.query),
+        Query::HasParent(hp) => validate_neural_sparse_conflicts(&hp.query),
+        Query::Knn(k) => k
+            .filter
+            .as_deref()
+            .map_or(Ok(()), validate_neural_sparse_conflicts),
+        Query::Neural(n) => n
+            .filter
+            .as_deref()
+            .map_or(Ok(()), validate_neural_sparse_conflicts),
+        _ => Ok(()),
+    }
+}
+
 /// Returns `true` when `query` contains any `Query::NeuralSparse` node that requires
-/// server-side encoding (`query_text` present and `query_tokens` empty).
+/// remote/local model inference (`model_id` set, `query_text` present, and `query_tokens` absent).
+///
+/// Analyzer-based `neural_sparse` queries (explicit `analyzer` or default `bert-uncased`) return
+/// `false` because they require no model provider.
 #[must_use]
 pub fn contains_pending_neural_sparse(query: &Query) -> bool {
     first_pending_neural_sparse(query).is_some()
 }
 
-/// Returns the `model_id` of the first `Query::NeuralSparse` node requiring server-side
-/// encoding, if that node sets one.
+/// Returns the `model_id` of the first `Query::NeuralSparse` node requiring model inference, if
+/// any.
 #[must_use]
 pub fn pending_neural_sparse_model_id(query: &Query) -> Option<&str> {
     first_pending_neural_sparse(query).and_then(|q| q.model_id.as_deref())
@@ -112,7 +193,15 @@ pub fn pending_neural_sparse_model_id(query: &Query) -> Option<&str> {
 
 fn first_pending_neural_sparse(query: &Query) -> Option<&quorix_query::NeuralSparseQuery> {
     match query {
-        Query::NeuralSparse(q) if q.query_text.is_some() && q.query_tokens.is_empty() => Some(q),
+        Query::NeuralSparse(q)
+            if !q.query_tokens_present
+                && q.query_tokens.is_empty()
+                && q.query_text.is_some()
+                && q.model_id.is_some()
+                && q.analyzer.is_none() =>
+        {
+            Some(q)
+        }
         Query::Hybrid(q) => q
             .queries
             .iter()
@@ -152,43 +241,107 @@ pub fn rewrite_neural_sparse_queries(
     query: &Query,
     provider: &dyn NeuralInferenceProvider,
 ) -> QuorixResult<(Query, usize)> {
+    rewrite_neural_sparse_queries_with_analyzers(query, None, Some(provider))
+}
+
+/// Recursively resolves `Query::NeuralSparse` clauses:
+/// - When `query_tokens` was explicitly provided, leaves it unchanged.
+/// - When both `model_id` and `analyzer` are set, returns OpenSearch 3.10.1's
+///   `illegal_argument_exception`.
+/// - When `model_id` is set, encodes `query_text` via `provider` (returning
+///   [`model_unavailable_error`] if `provider` is `None`).
+/// - Otherwise tokenizes `query_text` with `analyzer` (defaulting to
+///   [`DEFAULT_NEURAL_SPARSE_ANALYZER`]) against `analyzers` (returning `query_shard_exception`
+///   if the analyzer is missing).
+///
+/// Returns `(rewritten_query, model_encoded_count)`.
+pub fn rewrite_neural_sparse_queries_with_analyzers(
+    query: &Query,
+    analyzers: Option<&AnalyzerRegistry>,
+    provider: Option<&dyn NeuralInferenceProvider>,
+) -> QuorixResult<(Query, usize)> {
     match query {
-        Query::NeuralSparse(q) if q.query_text.is_some() && q.query_tokens.is_empty() => {
+        Query::NeuralSparse(q)
+            if !q.query_tokens_present && q.query_tokens.is_empty() && q.query_text.is_some() =>
+        {
+            if q.model_id.as_deref() == Some("") {
+                return Err(QuorixError::IllegalArgument {
+                    reason: "model_id field can not be empty".to_owned(),
+                });
+            }
+            if q.analyzer.as_deref() == Some("") {
+                return Err(QuorixError::IllegalArgument {
+                    reason: "analyzer field can not be empty".to_owned(),
+                });
+            }
+            if q.query_text.as_deref() == Some("") {
+                return Err(QuorixError::IllegalArgument {
+                    reason: "query_text field can not be empty".to_owned(),
+                });
+            }
+            if let (Some(model_id), Some(analyzer)) = (&q.model_id, &q.analyzer) {
+                return Err(QuorixError::IllegalArgument {
+                    reason: format!(
+                        "Cannot use both [model_id: {model_id}] and [analyzer: {analyzer}] for neural sparse query tokenization. Specify only one tokenization method. These parameters can be set either in the query or through the neural_query_enricher search processor."
+                    ),
+                });
+            }
             let text = q.query_text.as_deref().unwrap_or_default();
-            let model_id = q
-                .model_id
-                .as_deref()
-                .ok_or_else(|| QuorixError::IllegalArgument {
-                    reason: "Invalid neural_sparse query: model_id must be provided.".to_owned(),
+            if let Some(model_id) = q.model_id.as_deref() {
+                let provider = provider.ok_or_else(|| model_unavailable_error(model_id))?;
+                let mut batch = provider.encode_sparse(model_id, &[text.to_owned()])?;
+                let weights = batch.pop().ok_or_else(|| QuorixError::Internal {
+                    reason: "neural provider returned empty sparse encoding batch".to_owned(),
+                    caused_by: None,
                 })?;
-            let mut batch = provider.encode_sparse(model_id, &[text.to_owned()])?;
-            let weights = batch.pop().ok_or_else(|| QuorixError::Internal {
-                reason: "neural provider returned empty sparse encoding batch".to_owned(),
-                caused_by: None,
-            })?;
-            let mut tokens: Vec<(String, f32)> = weights
-                .into_iter()
-                .filter(|(_, w)| w.is_finite() && *w > 0.0)
-                .map(|(t, w)| match q.max_token_score {
-                    Some(cap) if cap.is_finite() && cap > 0.0 => (t, w.min(cap)),
-                    _ => (t, w),
-                })
-                .collect();
-            tokens.sort_by(|a, b| a.0.cmp(&b.0));
-            let mut out = q.clone();
-            out.query_tokens = tokens;
-            Ok((Query::NeuralSparse(out), 1))
+                let mut tokens: Vec<(String, f32)> = weights
+                    .into_iter()
+                    .filter(|(_, w)| w.is_finite() && *w > 0.0)
+                    .collect();
+                tokens.sort_by(|a, b| a.0.cmp(&b.0));
+                let mut out = q.clone();
+                out.query_tokens = tokens;
+                out.query_tokens_present = true;
+                Ok((Query::NeuralSparse(out), 1))
+            } else {
+                let analyzer_name = q
+                    .analyzer
+                    .as_deref()
+                    .unwrap_or(DEFAULT_NEURAL_SPARSE_ANALYZER);
+                let Some(registry) = analyzers else {
+                    return Err(QuorixError::QueryShard {
+                        reason: format!(
+                            "failed to create query: Analyzer [{analyzer_name}] not found in shard context. "
+                        ),
+                        cause: None,
+                    });
+                };
+                let Some(tokens) = registry.analyze_sparse_tokens(analyzer_name, text) else {
+                    return Err(QuorixError::QueryShard {
+                        reason: format!(
+                            "failed to create query: Analyzer [{analyzer_name}] not found in shard context. "
+                        ),
+                        cause: None,
+                    });
+                };
+                let mut out = q.clone();
+                out.analyzer = Some(analyzer_name.to_owned());
+                out.query_tokens = tokens;
+                out.query_tokens_present = true;
+                Ok((Query::NeuralSparse(out), 0))
+            }
         }
         Query::Hybrid(q) => {
             let mut out = q.clone();
             let mut count = 0;
             for sub in &mut out.queries {
-                let (rw, c) = rewrite_neural_sparse_queries(sub, provider)?;
+                let (rw, c) =
+                    rewrite_neural_sparse_queries_with_analyzers(sub, analyzers, provider)?;
                 *sub = rw;
                 count += c;
             }
             if let Some(ref mut f) = out.filter {
-                let (rw, c) = rewrite_neural_sparse_queries(f, provider)?;
+                let (rw, c) = rewrite_neural_sparse_queries_with_analyzers(f, analyzers, provider)?;
                 **f = rw;
                 count += c;
             }
@@ -204,7 +357,8 @@ pub fn rewrite_neural_sparse_queries(
                 .chain(&mut out.should)
                 .chain(&mut out.must_not)
             {
-                let (rw, c) = rewrite_neural_sparse_queries(clause, provider)?;
+                let (rw, c) =
+                    rewrite_neural_sparse_queries_with_analyzers(clause, analyzers, provider)?;
                 *clause = rw;
                 count += c;
             }
@@ -212,14 +366,17 @@ pub fn rewrite_neural_sparse_queries(
         }
         Query::ConstantScore(cs) => {
             let mut out = cs.clone();
-            let (rw, c) = rewrite_neural_sparse_queries(&out.filter, provider)?;
+            let (rw, c) =
+                rewrite_neural_sparse_queries_with_analyzers(&out.filter, analyzers, provider)?;
             *out.filter = rw;
             Ok((Query::ConstantScore(out), c))
         }
         Query::Boosting(b) => {
             let mut out = b.clone();
-            let (pos, c1) = rewrite_neural_sparse_queries(&out.positive, provider)?;
-            let (neg, c2) = rewrite_neural_sparse_queries(&out.negative, provider)?;
+            let (pos, c1) =
+                rewrite_neural_sparse_queries_with_analyzers(&out.positive, analyzers, provider)?;
+            let (neg, c2) =
+                rewrite_neural_sparse_queries_with_analyzers(&out.negative, analyzers, provider)?;
             *out.positive = pos;
             *out.negative = neg;
             Ok((Query::Boosting(out), c1 + c2))
@@ -228,7 +385,8 @@ pub fn rewrite_neural_sparse_queries(
             let mut out = dm.clone();
             let mut count = 0;
             for sub in &mut out.queries {
-                let (rw, c) = rewrite_neural_sparse_queries(sub, provider)?;
+                let (rw, c) =
+                    rewrite_neural_sparse_queries_with_analyzers(sub, analyzers, provider)?;
                 *sub = rw;
                 count += c;
             }
@@ -236,11 +394,13 @@ pub fn rewrite_neural_sparse_queries(
         }
         Query::FunctionScore(fs) => {
             let mut out = fs.clone();
-            let (rw, mut count) = rewrite_neural_sparse_queries(&out.query, provider)?;
+            let (rw, mut count) =
+                rewrite_neural_sparse_queries_with_analyzers(&out.query, analyzers, provider)?;
             *out.query = rw;
             for func in &mut out.functions {
                 if let Some(ref mut f) = func.filter {
-                    let (rwf, c) = rewrite_neural_sparse_queries(f, provider)?;
+                    let (rwf, c) =
+                        rewrite_neural_sparse_queries_with_analyzers(f, analyzers, provider)?;
                     *f = rwf;
                     count += c;
                 }
@@ -249,25 +409,29 @@ pub fn rewrite_neural_sparse_queries(
         }
         Query::Pinned(p) => {
             let mut out = p.clone();
-            let (rw, c) = rewrite_neural_sparse_queries(&out.organic, provider)?;
+            let (rw, c) =
+                rewrite_neural_sparse_queries_with_analyzers(&out.organic, analyzers, provider)?;
             *out.organic = rw;
             Ok((Query::Pinned(out), c))
         }
         Query::Nested(n) => {
             let mut out = n.clone();
-            let (rw, c) = rewrite_neural_sparse_queries(&out.query, provider)?;
+            let (rw, c) =
+                rewrite_neural_sparse_queries_with_analyzers(&out.query, analyzers, provider)?;
             *out.query = rw;
             Ok((Query::Nested(out), c))
         }
         Query::HasChild(hc) => {
             let mut out = hc.clone();
-            let (rw, c) = rewrite_neural_sparse_queries(&out.query, provider)?;
+            let (rw, c) =
+                rewrite_neural_sparse_queries_with_analyzers(&out.query, analyzers, provider)?;
             *out.query = rw;
             Ok((Query::HasChild(out), c))
         }
         Query::HasParent(hp) => {
             let mut out = hp.clone();
-            let (rw, c) = rewrite_neural_sparse_queries(&out.query, provider)?;
+            let (rw, c) =
+                rewrite_neural_sparse_queries_with_analyzers(&out.query, analyzers, provider)?;
             *out.query = rw;
             Ok((Query::HasParent(out), c))
         }
@@ -275,7 +439,7 @@ pub fn rewrite_neural_sparse_queries(
             let mut out = k.clone();
             let mut count = 0;
             if let Some(ref mut f) = out.filter {
-                let (rw, c) = rewrite_neural_sparse_queries(f, provider)?;
+                let (rw, c) = rewrite_neural_sparse_queries_with_analyzers(f, analyzers, provider)?;
                 **f = rw;
                 count = c;
             }
@@ -285,7 +449,7 @@ pub fn rewrite_neural_sparse_queries(
             let mut out = n.clone();
             let mut count = 0;
             if let Some(ref mut f) = out.filter {
-                let (rw, c) = rewrite_neural_sparse_queries(f, provider)?;
+                let (rw, c) = rewrite_neural_sparse_queries_with_analyzers(f, analyzers, provider)?;
                 **f = rw;
                 count = c;
             }

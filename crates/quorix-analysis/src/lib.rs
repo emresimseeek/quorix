@@ -14,6 +14,7 @@ pub mod token;
 pub mod tokenizers;
 mod uax29_tables;
 pub mod utf16;
+pub mod wordpiece;
 
 pub use analyze_api::{
     AnalyzeDetail, AnalyzeRequest, AnalyzeResponse, AnalyzeText, AnalyzeToken, AnalyzerDetail,
@@ -77,6 +78,7 @@ pub use tokenizers::{
     is_lucene_whitespace,
 };
 pub use utf16::{CharFilterOffsetEntry, OffsetCorrector, Utf16OffsetTracker, utf8_to_utf16_len};
+pub use wordpiece::{WordPieceModel, WordPieceTokenizer};
 
 /// Canonical crate identifier for diagnostics and workspace checks.
 pub const CRATE_NAME: &str = "quorix-analysis";

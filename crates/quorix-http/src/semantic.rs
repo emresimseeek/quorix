@@ -1782,6 +1782,79 @@ pub(crate) struct SemanticQueryCache {
 
 /// Returns `true` if any `Query::Neural` node in `query` targets a non-sparse field (either a
 /// dense semantic field or a regular `knn_vector` field) and therefore requires a dense provider.
+/// Returns `true` when any `Query::Neural` inside `query` requires a model call (i.e. is not a
+/// sparse `semantic` field configured with `semantic_field_search_analyzer` and no explicit
+/// `model_id`).
+#[must_use]
+pub(crate) fn query_needs_model_for_mapping(query: &Query, mapping: &IndexMapping) -> bool {
+    match query {
+        Query::Neural(q) => {
+            if q.model_id.is_none()
+                && let Some(field) = mapping.get_field_path(&q.field)
+                && field.field_type == FieldType::Semantic
+                && semantic_search_analyzer(field).is_some()
+            {
+                let info_path = semantic_info_field_path(&q.field, field);
+                let emb_path = if semantic_chunking_enabled(field) {
+                    format!("{info_path}.chunks.embedding")
+                } else {
+                    format!("{info_path}.embedding")
+                };
+                if let Some(emb) = mapping.get_field_path(&emb_path)
+                    && emb.field_type == FieldType::RankFeatures
+                {
+                    return q
+                        .filter
+                        .as_deref()
+                        .is_some_and(|f| query_needs_model_for_mapping(f, mapping));
+                }
+            }
+            true
+        }
+        Query::Bool(b) => b
+            .must
+            .iter()
+            .chain(&b.filter)
+            .chain(&b.should)
+            .chain(&b.must_not)
+            .any(|c| query_needs_model_for_mapping(c, mapping)),
+        Query::ConstantScore(cs) => query_needs_model_for_mapping(&cs.filter, mapping),
+        Query::Boosting(b) => {
+            query_needs_model_for_mapping(&b.positive, mapping)
+                || query_needs_model_for_mapping(&b.negative, mapping)
+        }
+        Query::DisMax(dm) => dm
+            .queries
+            .iter()
+            .any(|c| query_needs_model_for_mapping(c, mapping)),
+        Query::FunctionScore(fs) => {
+            query_needs_model_for_mapping(&fs.query, mapping)
+                || fs.functions.iter().any(|f| {
+                    f.filter
+                        .as_ref()
+                        .is_some_and(|c| query_needs_model_for_mapping(c, mapping))
+                })
+        }
+        Query::Hybrid(h) => {
+            h.queries
+                .iter()
+                .any(|c| query_needs_model_for_mapping(c, mapping))
+                || h.filter
+                    .as_deref()
+                    .is_some_and(|f| query_needs_model_for_mapping(f, mapping))
+        }
+        Query::Pinned(p) => query_needs_model_for_mapping(&p.organic, mapping),
+        Query::Nested(n) => query_needs_model_for_mapping(&n.query, mapping),
+        Query::HasChild(hc) => query_needs_model_for_mapping(&hc.query, mapping),
+        Query::HasParent(hp) => query_needs_model_for_mapping(&hp.query, mapping),
+        Query::Knn(k) => k
+            .filter
+            .as_deref()
+            .is_some_and(|f| query_needs_model_for_mapping(f, mapping)),
+        _ => false,
+    }
+}
+
 #[must_use]
 pub(crate) fn query_needs_dense_embedding_for_mapping(
     query: &Query,
@@ -2263,11 +2336,6 @@ fn rewrite_one_semantic_neural(
             Ok((wrapped, filter_count + own_count))
         }
         FieldType::RankFeatures => {
-            if semantic_search_analyzer(field).is_some() && q.model_id.is_none() {
-                return Err(illegal(
-                    "[semantic_field_search_analyzer] query-time tokenization is not supported yet; omit it or pass [model_id] in the neural query",
-                ));
-            }
             let mut dense_only = Vec::new();
             if q.query_image.is_some() {
                 dense_only.push("query_image");
@@ -2301,35 +2369,50 @@ fn rewrite_one_semantic_neural(
                     "Invalid neural query: query_text field can not be empty",
                 ));
             }
-            let sparse_provider = sparse_provider
-                .ok_or_else(|| quorix_search::model_unavailable_error(search_model_id))?;
-            let key = (search_model_id.to_owned(), text.to_owned());
-            let tokens = if let Some(cached) = cache.sparse.get(&key) {
-                cached.clone()
+            let ns = if let Some(search_analyzer) = semantic_search_analyzer(field)
+                && q.model_id.is_none()
+            {
+                Query::NeuralSparse(NeuralSparseQuery {
+                    field: emb_path,
+                    query_text: Some(text.to_owned()),
+                    model_id: None,
+                    analyzer: Some(search_analyzer.to_owned()),
+                    boost: q.boost,
+                    name: q.name.clone(),
+                    ..NeuralSparseQuery::default()
+                })
             } else {
-                let mut batch =
-                    sparse_provider.encode_sparse(search_model_id, &[text.to_owned()])?;
-                let weights = batch.pop().ok_or_else(|| QuorixError::Internal {
-                    reason: "neural provider returned empty sparse encoding batch".to_owned(),
-                    caused_by: None,
-                })?;
-                let mut toks: Vec<(String, f32)> = weights
-                    .into_iter()
-                    .filter(|(_, w)| w.is_finite() && *w > 0.0)
-                    .collect();
-                toks.sort_by(|a, b| a.0.cmp(&b.0));
-                cache.sparse.insert(key, toks.clone());
-                toks
+                let sparse_provider = sparse_provider
+                    .ok_or_else(|| quorix_search::model_unavailable_error(search_model_id))?;
+                let key = (search_model_id.to_owned(), text.to_owned());
+                let tokens = if let Some(cached) = cache.sparse.get(&key) {
+                    cached.clone()
+                } else {
+                    let mut batch =
+                        sparse_provider.encode_sparse(search_model_id, &[text.to_owned()])?;
+                    let weights = batch.pop().ok_or_else(|| QuorixError::Internal {
+                        reason: "neural provider returned empty sparse encoding batch".to_owned(),
+                        caused_by: None,
+                    })?;
+                    let mut toks: Vec<(String, f32)> = weights
+                        .into_iter()
+                        .filter(|(_, w)| w.is_finite() && *w > 0.0)
+                        .collect();
+                    toks.sort_by(|a, b| a.0.cmp(&b.0));
+                    cache.sparse.insert(key, toks.clone());
+                    toks
+                };
+                Query::NeuralSparse(NeuralSparseQuery {
+                    field: emb_path,
+                    query_text: Some(text.to_owned()),
+                    model_id: Some(search_model_id.to_owned()),
+                    query_tokens: tokens,
+                    query_tokens_present: true,
+                    boost: q.boost,
+                    name: q.name.clone(),
+                    ..NeuralSparseQuery::default()
+                })
             };
-            let ns = Query::NeuralSparse(NeuralSparseQuery {
-                field: emb_path,
-                query_text: Some(text.to_owned()),
-                model_id: Some(search_model_id.to_owned()),
-                query_tokens: tokens,
-                boost: q.boost,
-                name: q.name.clone(),
-                ..NeuralSparseQuery::default()
-            });
             let wrapped = if chunking {
                 Query::Nested(NestedQuery {
                     path: chunks_path,

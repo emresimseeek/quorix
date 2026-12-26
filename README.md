@@ -76,7 +76,7 @@ Answers are compared with a real OpenSearch 3.10.1 node before each release. The
   `ChoiceFormat`, `MessageFormat`, `Currency`, `Formatter`, `DateTimeFormatterBuilder`, `ZoneRules`, `Spliterator`,
   `Character.UnicodeBlock`, `Character.UnicodeScript`, `StackTraceElement`, and calendars other than ISO; texts of dates and
   numbers know the English names and the signs of common locales
-- machine learning models are called over remote connectors; models on the node itself, training, tools and agents are not supported; `neural_sparse` needs such a model or `query_tokens`
+- machine learning models are called over remote connectors; models on the node itself, training, tools and agents are not supported
 - searches over remote clusters (`remote:index`) support `scroll`, point in time (with `search_after`) and `collapse` (including `inner_hits`) over HTTP(S) against Quorix 1.0.4+ and OpenSearch 3.10.1; `_shard_doc` sort is refused across more than one cluster, `GET/DELETE /_search/point_in_time/_all` operates on local contexts only, and an idle remote scroll context can expire if one cluster dominates consecutive pages longer than the `scroll` keep-alive
 
 Please report differences with the [compatibility label](https://github.com/emresimseeek/quorix/issues?q=label%3Acompatibility).

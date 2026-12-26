@@ -4337,6 +4337,7 @@ impl SingleNodeEngine {
         scope: &SearchScope,
         query: &Query,
     ) -> QuorixResult<()> {
+        quorix_search::validate_neural_sparse_conflicts(query)?;
         if self.neural_provider().is_some() {
             return Ok(());
         }
@@ -4345,6 +4346,14 @@ impl SingleNodeEngine {
             return Err(no_embedding_provider(model_id));
         }
         if !quorix_query::neural::contains_neural(query) {
+            return Ok(());
+        }
+        if !scope.snapshot.shards.is_empty()
+            && scope.snapshot.shards.iter().all(|shard| {
+                let mapping = shard.mapping_snapshot.load();
+                !crate::semantic::query_needs_model_for_mapping(query, &mapping)
+            })
+        {
             return Ok(());
         }
         if self.embedding_provider().is_some() {
@@ -4373,13 +4382,19 @@ impl SingleNodeEngine {
         query: &Query,
         record_stats: bool,
     ) -> QuorixResult<Query> {
-        self.rewrite_neural_for_search_with_mapping(query, None, record_stats)
+        self.rewrite_neural_for_search_with_mapping_and_analyzers(
+            query,
+            None,
+            Some(&self.analyzers),
+            record_stats,
+        )
     }
 
-    pub(crate) fn rewrite_neural_for_search_with_mapping(
+    pub(crate) fn rewrite_neural_for_search_with_mapping_and_analyzers(
         &self,
         query: &Query,
         mapping: Option<&IndexMapping>,
+        analyzers: Option<&AnalyzerRegistry>,
         record_stats: bool,
     ) -> QuorixResult<Query> {
         if record_stats {
@@ -4427,16 +4442,19 @@ impl SingleNodeEngine {
             }
             current = rewritten;
         }
-        if quorix_search::contains_pending_neural_sparse(&current) {
-            let Some(neural) = self.neural_provider() else {
-                let model_id = quorix_search::pending_neural_sparse_model_id(&current);
-                return Err(no_embedding_provider(model_id));
-            };
-            let (rewritten, _count) =
-                quorix_search::rewrite_neural_sparse_queries(&current, neural.as_ref())?;
-            current = rewritten;
+        let has_model_pending = quorix_search::contains_pending_neural_sparse(&current);
+        let neural = self.neural_provider();
+        if has_model_pending && neural.is_none() {
+            let model_id = quorix_search::pending_neural_sparse_model_id(&current);
+            return Err(no_embedding_provider(model_id));
         }
-        Ok(current)
+        let effective_analyzers = analyzers.unwrap_or(&self.analyzers);
+        let (rewritten, _count) = quorix_search::rewrite_neural_sparse_queries_with_analyzers(
+            &current,
+            Some(effective_analyzers),
+            neural.as_deref(),
+        )?;
+        Ok(rewritten)
     }
 
     /// Number of shards that a search over `targets` looks at: all shards of an index, or the
@@ -13090,16 +13108,22 @@ impl SingleNodeEngine {
                         .shards
                         .get(target)
                         .map(|s| s.mapping_snapshot.load());
-                    req.query = self.rewrite_neural_for_search_with_mapping(
+                    let target_analyzers = scope
+                        .indices
+                        .get(target)
+                        .map(|n| self.analyzers_for_index(n));
+                    req.query = self.rewrite_neural_for_search_with_mapping_and_analyzers(
                         &req.query,
                         target_mapping.as_deref().map(|v| &**v),
+                        target_analyzers.as_deref(),
                         target == 0,
                     )?;
                     req.counted_segments = quorix_search::CountedSegments(scope.counted.clone());
                     for clause in &mut req.rescore {
-                        clause.query = self.rewrite_neural_for_search_with_mapping(
+                        clause.query = self.rewrite_neural_for_search_with_mapping_and_analyzers(
                             &clause.query,
                             target_mapping.as_deref().map(|v| &**v),
+                            target_analyzers.as_deref(),
                             false,
                         )?;
                     }
@@ -13180,9 +13204,10 @@ impl SingleNodeEngine {
             .shards
             .first()
             .map(|s| s.mapping_snapshot.load());
-        req.query = self.rewrite_neural_for_search_with_mapping(
+        req.query = self.rewrite_neural_for_search_with_mapping_and_analyzers(
             &req.query,
             target_mapping.as_deref().map(|v| &**v),
+            Some(&analyzers),
             true,
         )?;
         let seg_refs: Vec<&dyn SegmentReader> =
@@ -13340,9 +13365,14 @@ impl SingleNodeEngine {
                 .shards
                 .get(position)
                 .map(|s| s.mapping_snapshot.load());
-            req.query = self.rewrite_neural_for_search_with_mapping(
+            req.query = self.rewrite_neural_for_search_with_mapping_and_analyzers(
                 &req.query,
                 target_mapping.as_deref().map(|v| &**v),
+                scope
+                    .indices
+                    .get(position)
+                    .map(|n| self.analyzers_for_index(n))
+                    .as_deref(),
                 false,
             )?;
             let range = scope.segment_range(position);
@@ -13457,9 +13487,14 @@ impl SingleNodeEngine {
                             .shards
                             .get(target)
                             .map(|s| s.mapping_snapshot.load());
-                        req.query = self.rewrite_neural_for_search_with_mapping(
+                        req.query = self.rewrite_neural_for_search_with_mapping_and_analyzers(
                             &req.query,
                             target_mapping.as_deref().map(|v| &**v),
+                            scope
+                                .indices
+                                .get(target)
+                                .map(|n| self.analyzers_for_index(n))
+                                .as_deref(),
                             target == 0,
                         )?;
                         if cache_templates {
@@ -13971,7 +14006,12 @@ impl SingleNodeEngine {
                     if scope.segment_range(idx_pos).is_empty() {
                         check_values_against_mapping(&q, &mapping, sec)?;
                     }
-                    q = self.rewrite_neural_for_search_with_mapping(&q, Some(&mapping), false)?;
+                    q = self.rewrite_neural_for_search_with_mapping_and_analyzers(
+                        &q,
+                        Some(&mapping),
+                        Some(&self.analyzers_for_index(&shard.name)),
+                        false,
+                    )?;
                 } else {
                     q = self.rewrite_neural_for_search(&q, false)?;
                 }
@@ -14211,7 +14251,12 @@ impl SingleNodeEngine {
                 q = self.resolve_terms_lookups(&q, sec)?;
                 q = rewrite_query_for_index(&q, &mapping)?;
                 self.rewrite_index_field(scope, idx_pos, &mut q, sec)?;
-                q = self.rewrite_neural_for_search_with_mapping(&q, Some(&mapping), false)?;
+                q = self.rewrite_neural_for_search_with_mapping_and_analyzers(
+                    &q,
+                    Some(&mapping),
+                    Some(&self.analyzers_for_index(&shard.name)),
+                    false,
+                )?;
             } else {
                 q = self.rewrite_neural_for_search(&q, false)?;
             }
@@ -14288,7 +14333,12 @@ impl SingleNodeEngine {
                 q = self.resolve_terms_lookups(&q, sec)?;
                 q = rewrite_query_for_index(&q, &mapping)?;
                 self.rewrite_index_field(scope, idx_pos, &mut q, sec)?;
-                q = self.rewrite_neural_for_search_with_mapping(&q, Some(&mapping), false)?;
+                q = self.rewrite_neural_for_search_with_mapping_and_analyzers(
+                    &q,
+                    Some(&mapping),
+                    Some(&self.analyzers_for_index(&shard.name)),
+                    false,
+                )?;
             } else {
                 q = self.rewrite_neural_for_search(&q, false)?;
             }
@@ -14417,8 +14467,16 @@ impl SingleNodeEngine {
                 let query = self.resolve_terms_lookups(query, sec)?;
                 let mut query = rewrite_query_for_index(&query, &mapping)?;
                 self.rewrite_index_field(scope, target, &mut query, sec)?;
-                let query =
-                    self.rewrite_neural_for_search_with_mapping(&query, Some(&mapping), false)?;
+                let query = self.rewrite_neural_for_search_with_mapping_and_analyzers(
+                    &query,
+                    Some(&mapping),
+                    scope
+                        .indices
+                        .get(target)
+                        .map(|n| self.analyzers_for_index(n))
+                        .as_deref(),
+                    false,
+                )?;
                 let scores = self.coordinator.score_docs(
                     &scope.snapshot.segments[range.clone()],
                     &query,
@@ -15764,9 +15822,10 @@ impl SingleNodeEngine {
                 if scope.segment_range(position).is_empty() {
                     check_values_against_mapping(&req.query, &mapping, sec)?;
                 }
-                req.query = self.rewrite_neural_for_search_with_mapping(
+                req.query = self.rewrite_neural_for_search_with_mapping_and_analyzers(
                     &req.query,
                     Some(&mapping),
+                    Some(&self.analyzers_for_index(&shard.name)),
                     position == 0,
                 )?;
                 self.coordinator.count(

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `neural_sparse` queries work without a model ([#131](https://github.com/emresimseeek/quorix/issues/131)): the analyzers
+  `bert-uncased` and `mbert-uncased` are built in, `analyzer` can be set in the query, and `bert-uncased` is used when
+  neither a model nor `query_tokens` is given. Sparse `semantic` fields accept `semantic_field_search_analyzer`.
+
 ## [1.0.8] - 2026-12-26
 
 Nodes can be updated one after the other, and a cluster can go back to 1.0.7. Before going back, search pipelines of a kind
@@ -667,15 +673,12 @@ Answers are compared with OpenSearch 3.10.1 before each release. What still diff
 
 - Models that run on the node itself, the training of models, and the execution of tools and agents over
   `_plugins/_ml` are refused; remote models work.
-- A `neural_sparse` query needs a remote model or `query_tokens`; the analyzers `bert-uncased` and `mbert-uncased` do not exist
-  ([#131](https://github.com/emresimseeek/quorix/issues/131)).
 - Index files are Quorix segments: data directories and snapshots of OpenSearch are not read, and JVM plugins do not load.
   `quorix migrate` copies the data of a running cluster.
 - Indices created before 1.0.6 stay unsplit until `POST /{index}/_convert_shards` is run in a cluster.
 - A `_bulk` request over very many shards of one node is slower than in OpenSearch ([#119](https://github.com/emresimseeek/quorix/issues/119)).
 - Painless leaves out Java classes that scripts rarely need; [README.md](README.md#compatibility) lists them.
-- Fields of the type `semantic`: `model_selection`, `skip_existing_embedding: true`, `fixed_char_length` chunking and
-  `semantic_field_search_analyzer` are refused. A field that is set to `null`, emptied or removed also loses its
+- Fields of the type `semantic`: `model_selection`, `skip_existing_embedding: true` and `fixed_char_length` chunking are refused. A field that is set to `null`, emptied or removed also loses its
   `*_semantic_info`, which OpenSearch keeps.
 - Searches over remote clusters (`remote:index`) support `scroll`, point in time (with `search_after`) and `collapse` (including `inner_hits`) over HTTP(S) against Quorix 1.0.4+ and OpenSearch 3.10.1 ([#125](https://github.com/emresimseeek/quorix/issues/125)); `_shard_doc` sort is refused across more than one cluster, `GET/DELETE /_search/point_in_time/_all` operates on local contexts only, and an idle remote scroll context can expire if one cluster dominates consecutive pages longer than the `scroll` keep-alive.
 - If `_split`, `_shrink` or `_clone` is interrupted before it finishes, the target index stays blocked for reads and writes;

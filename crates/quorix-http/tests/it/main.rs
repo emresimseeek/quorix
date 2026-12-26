@@ -73,6 +73,7 @@ mod shard_search;
 mod shard_units;
 mod signed_zero_range_sqs;
 mod snapshot_http;
+mod sparse_analyzer;
 mod sql_ppl_api_25_ops;
 mod sql_ppl_float_values;
 mod templates_and_filtered_aliases;
