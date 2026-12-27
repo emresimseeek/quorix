@@ -52,16 +52,13 @@ jobs:
           fi
           echo "code=$code" >> "$GITHUB_OUTPUT"
 
-  check:
-    name: Build, Lint, Test & License Check
+  lint:
+    name: Lint & License Check
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
-      - name: Free disk space
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
-
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -74,10 +71,10 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Install cargo-nextest and cargo-deny
+      - name: Install cargo-deny
         uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
-          tool: cargo-nextest@0.9.152,cargo-deny@0.22.3
+          tool: cargo-deny@0.22.3
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -97,8 +94,64 @@ jobs:
         if: failure() && steps.clippy.outcome == 'failure'
         run: cargo clippy --workspace --all-targets --keep-going
 
-      - name: Run workspace unit tests
-        run: cargo nextest run --workspace --tests
+  test:
+    name: Tests (${{ matrix.part }} of 3)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      # One failure must not hide those of the other parts.
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
+    steps:
+      # Takes one to three minutes, so it goes on beside the next steps; the space is needed only by the linker.
+      - name: Free disk space
+        run: sudo nohup rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL > /dev/null 2>&1 &
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15
+        with:
+          toolchain: 1.100.1
+
+      # All parts compile the same, so they share one cache and one of them writes it.
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: tests
+          save-if: ${{ matrix.part == 1 }}
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-nextest@0.9.152
+
+      - name: Build the tests
+        run: cargo nextest run --workspace --tests --no-run
+
+      - name: Run the tests
+        run: cargo nextest run --workspace --tests --partition slice:${{ matrix.part }}/3
+
+  # The rules of the main branch ask for a check of this name.
+  check:
+    name: Build, Lint, Test & License Check
+    needs: [changes, lint, test]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: All parts passed
+        env:
+          CODE: ${{ needs.changes.outputs.code }}
+          LINT: ${{ needs.lint.result }}
+          TEST: ${{ needs.test.result }}
+        run: |
+          echo "code changed: $CODE, lint: $LINT, tests: $TEST"
+          if [ "$CODE" = false ]; then [ "$LINT $TEST" = "skipped skipped" ]; else [ "$LINT $TEST" = "success success" ]; fi
 
   miri:
     name: Miri UB Check (quorix-common & quorix-storage)
