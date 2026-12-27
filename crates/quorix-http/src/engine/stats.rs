@@ -65,7 +65,7 @@ impl SingleNodeEngine {
         let mut data = StatsData {
             docs_count,
             docs_deleted,
-            store_bytes: state.store_size_bytes,
+            store_bytes: state.store_size_bytes(),
             index_total: load(&shard.index_total),
             index_millis: ms(&c.index_nanos),
             index_failed: load(&c.index_failed),
@@ -124,7 +124,7 @@ impl SingleNodeEngine {
             data.file_sizes.insert(
                 "qseg".to_owned(),
                 FileSize {
-                    size_in_bytes: state.store_size_bytes,
+                    size_in_bytes: state.store_size_bytes(),
                     description: "Immutable segment file".to_owned(),
                 },
             );
@@ -182,7 +182,7 @@ impl SingleNodeEngine {
                     shard.key.shard,
                     docs_count,
                     docs_deleted,
-                    state.store_size_bytes,
+                    state.store_size_bytes(),
                 )
             })
             .collect())
@@ -279,7 +279,7 @@ impl<'a> MergeWatch<'a> {
             let state = SingleNodeEngine::lock(shard);
             (
                 state.segments.iter().map(|s| u64::from(s.doc_count)).sum(),
-                state.store_size_bytes,
+                state.store_size_bytes(),
                 state.segments.len(),
             )
         };

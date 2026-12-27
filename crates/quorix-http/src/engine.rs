@@ -1666,7 +1666,6 @@ pub(crate) struct ShardState {
     pub(crate) segments: Vec<SegmentEntry>,
     pub(crate) registered_flushes: HashSet<SegmentUlid>,
     pub(crate) pending: HashMap<String, PendingDoc>,
-    pub(crate) store_size_bytes: u64,
     pub(crate) last_refresh_at: Instant,
     /// Highest sequence number `n` for which a refresh saw every operation up to `n` in a
     /// flushed segment of [`Self::segments`] (`-1` before the first refresh). Live docs whose
@@ -1684,6 +1683,19 @@ pub(crate) struct ShardState {
     pub(crate) deferred_retire: Vec<SegmentUlid>,
     /// When a commit last persisted live docs (or the shard was created).
     pub(crate) last_live_docs_commit: Instant,
+}
+
+impl ShardState {
+    /// Bytes of every written segment: the registered ones and those that no refresh has
+    /// registered yet. Computed when asked, so that a refresh or write that fails after it wrote
+    /// a segment cannot leave an old size behind.
+    pub(crate) fn store_size_bytes(&self) -> u64 {
+        self.segments
+            .iter()
+            .map(|s| s.qseg_bytes_len)
+            .sum::<u64>()
+            .saturating_add(self.sink.unregistered_bytes())
+    }
 }
 
 /// Proof that the caller currently holds `shard.refresh_lock` (must be acquired before
@@ -6053,7 +6065,6 @@ impl SingleNodeEngine {
                 segments: Vec::new(),
                 registered_flushes: HashSet::new(),
                 pending: HashMap::new(),
-                store_size_bytes: 0,
                 last_refresh_at: Instant::now(),
                 durable_seq_floor: -1,
                 commit_pending: false,
@@ -6184,7 +6195,6 @@ impl SingleNodeEngine {
                     persisted_del_gen,
                 });
             }
-            Self::recompute_store_size_bytes(&mut state);
             if let Some(orphan) = live_docs.keys().next() {
                 return Err(QuorixError::StorageCorruption {
                     reason: format!(
@@ -6250,7 +6260,6 @@ impl SingleNodeEngine {
                     persisted_del_gen: 0,
                 });
             }
-            Self::recompute_store_size_bytes(&mut state);
             shard.readers.publish(readers_snapshot);
         }
         let mut indices = self.indices.write().unwrap_or_else(|p| p.into_inner());
@@ -6486,7 +6495,8 @@ impl SingleNodeEngine {
                     if let Some(units) = indices.get(backing) {
                         for shard in units {
                             let st = Self::lock(shard);
-                            store_size_bytes = store_size_bytes.saturating_add(st.store_size_bytes);
+                            store_size_bytes =
+                                store_size_bytes.saturating_add(st.store_size_bytes());
                             drop(st);
                             if let Some(ts) =
                                 Self::max_timestamp_of_shard(shard, &ds.timestamp_field)
@@ -6952,8 +6962,8 @@ impl SingleNodeEngine {
             let st = Self::lock(shard);
             let (live, _) = Self::searchable_docs(shard);
             docs = docs.saturating_add(Self::rollover_doc_count(shard, &st, live));
-            size_bytes = size_bytes.saturating_add(st.store_size_bytes);
-            max_unit_bytes = max_unit_bytes.max(st.store_size_bytes);
+            size_bytes = size_bytes.saturating_add(st.store_size_bytes());
+            max_unit_bytes = max_unit_bytes.max(st.store_size_bytes());
             if idx == 0 {
                 num_shards = u64::from(st.metadata.settings.number_of_shards.max(1));
                 multi_unit = self.unit_count_for(&st.metadata) > 1;
@@ -7537,7 +7547,7 @@ impl SingleNodeEngine {
             stats.segments_count += state.segments.len() as u64;
             stats.store_size_bytes = stats
                 .store_size_bytes
-                .saturating_add(state.store_size_bytes);
+                .saturating_add(state.store_size_bytes());
             stats.indexing_index_total += shard.index_total.load(Ordering::Relaxed);
             stats.indexing_delete_total += shard.delete_total.load(Ordering::Relaxed);
             stats.search_query_total += shard.search_total.load(Ordering::Relaxed);
@@ -8323,15 +8333,6 @@ impl SingleNodeEngine {
         Ok(work_left)
     }
 
-    fn recompute_store_size_bytes(state: &mut ShardState) {
-        state.store_size_bytes = state
-            .segments
-            .iter()
-            .map(|s| s.qseg_bytes_len)
-            .sum::<u64>()
-            .saturating_add(state.sink.unregistered_bytes());
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn finish_refresh_at_cut(
         shard: &IndexShard,
@@ -8391,7 +8392,6 @@ impl SingleNodeEngine {
                         state.sink.restore_flushed(ulid, meta, cap);
                     }
                 }
-                Self::recompute_store_size_bytes(state);
             };
         for ulid in flushed.iter() {
             if state.registered_flushes.contains(ulid) || held_back.contains(ulid) {
@@ -8455,9 +8455,6 @@ impl SingleNodeEngine {
                 newly_flushed.push((*ulid, doc_count, bytes, xxh3));
             }
         }
-        // Recompute from registered + unregistered segments so rollback + retry never loses or
-        // double-counts segment sizes.
-        Self::recompute_store_size_bytes(state);
 
         // The deletes reach the live docs before the commit below: a commit never claims a
         // delete that is not part of the segment set it writes (see `covered_seq_no`).
@@ -9140,7 +9137,6 @@ impl SingleNodeEngine {
                 }
                 state.segments.retain(|s| !retired_ulids.contains(&s.ulid));
                 state.sink.retire_segments(&retired_ulids);
-                Self::recompute_store_size_bytes(&mut state);
                 for ulid in &retired_ulids {
                     state.registered_flushes.remove(ulid);
                 }
@@ -9287,7 +9283,6 @@ impl SingleNodeEngine {
                             shard
                                 .pool
                                 .replace_sealed_since_cut(&retired_ulids, summary.segment_ulid);
-                            Self::recompute_store_size_bytes(&mut state);
                             Self::relocate_merged_documents(
                                 &vmap,
                                 &retired_ulids,
@@ -9446,7 +9441,6 @@ impl SingleNodeEngine {
                     },
                 );
                 state.sink.retire_segments(&retired_ulids);
-                Self::recompute_store_size_bytes(&mut state);
                 for ulid in &retired_ulids {
                     state.registered_flushes.remove(ulid);
                 }
@@ -10148,9 +10142,6 @@ impl SingleNodeEngine {
                 target.shard.stats.on_index_failed(conflicts);
             }
             if flushed_any {
-                // Recompute from live registered + unregistered segments so an intervening
-                // refresh cannot cause an auto-flushed segment to be counted twice.
-                Self::recompute_store_size_bytes(&mut state);
                 // Bulk writes serve unrefreshed GETs straight from DWPT buffers rather than
                 // duplicating `_source` and `_id` into `state.pending`; only single-doc/replica
                 // entries left in `state.pending` need pruning after a flush.
@@ -11975,9 +11966,6 @@ impl SingleNodeEngine {
             }
         };
         if res.stale {
-            if res.auto_flushed_bytes > 0 {
-                Self::recompute_store_size_bytes(state);
-            }
             drop(nested_slices);
             drop(nested_field_vecs);
             drop(prepared_nested);
@@ -12002,7 +11990,6 @@ impl SingleNodeEngine {
         drop(prepared);
 
         if res.auto_flushed_bytes > 0 {
-            Self::recompute_store_size_bytes(state);
             let vmap = shard.pool.live_version_map();
             prune_pending_and_shrink(state, &vmap);
             if vmap.get(&res.id).is_some_and(|entry| {
@@ -23217,6 +23204,8 @@ mod tests {
         replaced: Vec<u64>,
         fail_write_shards: HashSet<u32>,
         fail_write_all: bool,
+        /// Segment writes that still succeed before every later one fails.
+        writes_until_failure: Option<usize>,
         fail_persist_live_docs: bool,
         fail_on_flushed: bool,
         fail_on_replaced: bool,
@@ -23237,8 +23226,17 @@ mod tests {
         ) -> QuorixResult<(QsegWriteSummary, Arc<QsegReader>)> {
             let ulid = writer.segment_ulid();
             let hook = {
-                let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                if st.fail_write_all || st.fail_write_shards.contains(&self.key.shard) {
+                let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                let disk_full = match st.writes_until_failure.as_mut() {
+                    Some(0) => true,
+                    Some(left) => {
+                        *left -= 1;
+                        false
+                    }
+                    None => false,
+                };
+                if disk_full || st.fail_write_all || st.fail_write_shards.contains(&self.key.shard)
+                {
                     return Err(QuorixError::Io {
                         reason: "injected write_segment failure".to_owned(),
                         caused_by: None,
@@ -23284,6 +23282,11 @@ mod tests {
 
         fn state(&self) -> MutexGuard<'_, FaultyStoreState> {
             self.state.lock().unwrap_or_else(|p| p.into_inner())
+        }
+
+        /// Bytes of all segment files that were written and not discarded.
+        fn bytes_on_disk(&self) -> u64 {
+            self.state().segments.values().map(|b| b.len() as u64).sum()
         }
     }
 
@@ -24461,9 +24464,51 @@ mod tests {
         let expected: u64 = state.segments.iter().map(|s| s.qseg_bytes_len).sum();
         assert!(expected > 0);
         assert_eq!(
-            state.store_size_bytes, expected,
+            state.store_size_bytes(),
+            expected,
             "store_size_bytes must equal registered segment bytes after rollback + retry"
         );
+    }
+
+    #[test]
+    fn store_size_counts_the_segments_a_failed_refresh_has_written() {
+        let p = FaultyPersistence::new(true);
+        let engine = faulty_engine(&p);
+        engine
+            .create_index(
+                "part",
+                br#"{"settings":{"number_of_replicas":0,"refresh_interval":"-1"}}"#,
+            )
+            .expect("create");
+        let store_size = || engine.index_stats("part").expect("stats").store_size_bytes;
+        let index = |id: &str| {
+            engine
+                .index_doc("part", Some(id), br#"{"v":1}"#, &WriteOptions::default())
+                .expect("index");
+        };
+
+        // The buffer of the first refresh is kept, so the second refresh writes two segments.
+        index("d0");
+        p.state().writes_until_failure = Some(0);
+        assert!(
+            engine.refresh_index("part").is_err(),
+            "no segment is written"
+        );
+        assert_eq!(store_size(), 0);
+        index("d1");
+        p.state().writes_until_failure = Some(1);
+        assert!(
+            engine.refresh_index("part").is_err(),
+            "one segment is written"
+        );
+        assert_eq!(p.state().segments.len(), 1);
+        assert_eq!(store_size(), p.bytes_on_disk());
+
+        p.state().writes_until_failure = None;
+        engine.refresh_index("part").expect("refresh");
+        assert_eq!(p.state().segments.len(), 2);
+        assert_eq!(store_size(), p.bytes_on_disk());
+        assert_eq!(count_hits(&engine, "part", r#"{"match_all":{}}"#), 2);
     }
 
     #[test]
@@ -24537,6 +24582,15 @@ mod tests {
         }
         let (input, mut outcomes) =
             flushed_batch.expect("expected bulk worker auto-flush before commit_bulk_outcomes");
+        assert!(p.bytes_on_disk() > 0);
+        assert_eq!(
+            engine
+                .index_stats("sz_bulk")
+                .expect("stats")
+                .store_size_bytes,
+            p.bytes_on_disk(),
+            "an auto-flushed segment counts before its bulk request is finished"
+        );
         // Simulate a refresh registering the auto-flushed segment before commit_bulk_outcomes runs.
         engine
             .refresh_index("sz_bulk")
@@ -24546,13 +24600,14 @@ mod tests {
             let sum: u64 = state.segments.iter().map(|s| s.qseg_bytes_len).sum();
             assert!(sum > 0, "refresh must have registered the flushed segment");
             assert_eq!(state.sink.unregistered_bytes(), 0);
-            assert_eq!(state.store_size_bytes, sum);
+            assert_eq!(state.store_size_bytes(), sum);
             sum
         };
         engine.commit_bulk_outcomes(&target, &input, Instant::now(), &mut outcomes);
         let state = SingleNodeEngine::lock(&target.shard);
         assert_eq!(
-            state.store_size_bytes, expected,
+            state.store_size_bytes(),
+            expected,
             "commit_bulk_outcomes must not count a segment already registered by refresh twice"
         );
     }

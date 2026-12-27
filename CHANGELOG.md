@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The store size of an index counts every segment that is on the disk, also after a refresh or write that failed
+  ([#148](https://github.com/emresimseeek/quorix/issues/148)). `_stats` and `_cat/indices` showed too little until the next refresh that succeeded,
+  and a rollover by size could come late.
+
 ## [1.1.0] - 2026-12-27
 
 For indices that are larger than the memory of the machine. Searches no longer load whole parts of an index into memory,
